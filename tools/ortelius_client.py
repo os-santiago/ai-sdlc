@@ -77,6 +77,9 @@ RELEASE_SBOM = '''query ReleaseSbom($name: String!, $version: String!) {
 SBOM_SHA = re.compile(r'[0-9a-f]{64}')
 
 
+ABSENT = object()  # _post's 404 sentinel (absent_ok): no JSON body decodes to it
+
+
 class OrteliusError(RuntimeError):
     """An Ortelius call failed or exceeded a bound. Messages never carry bodies, cookies or passwords."""
 
@@ -149,7 +152,9 @@ class Ortelius:
     def authenticated(self):
         return self._cookie is not None
 
-    def _post(self, path, body, what, method='POST', absent_ok=False, limit=MAX_RESPONSE_BYTES):
+    def _post(self, path, body, what, method='POST', absent_ok=False, limit=MAX_RESPONSE_BYTES, statuses=(200, 201)):
+        """(decoded JSON body, Set-Cookie headers) of a call answered with one of statuses. With absent_ok, a 404
+        returns (ABSENT, decoded 404 body or None), never a value a 2xx body can produce."""
         headers = {'Accept': 'application/json', 'User-Agent': self._agent}
         data = None
         if body is not None:
@@ -169,9 +174,16 @@ class Ortelius:
         except OrteliusError:
             raise
         except urllib.error.HTTPError as error:
-            error.close()
             if absent_ok and error.code == 404:
-                return None, []
+                try:
+                    raw = error.read(MAX_RESPONSE_BYTES + 1)
+                    body = json.loads(raw.decode('utf-8')) if len(raw) <= MAX_RESPONSE_BYTES else None
+                except (OSError, ValueError, RecursionError, http.client.HTTPException):
+                    body = None
+                finally:
+                    error.close()
+                return ABSENT, body
+            error.close()
             raise OrteliusError(f'Ortelius {what} on {self.host} failed with HTTP {error.code}') from None
         except (OSError, ValueError, http.client.HTTPException):
             raise OrteliusError(f'Ortelius {what} on {self.host} could not be read') from None
@@ -179,7 +191,7 @@ class Ortelius:
             raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
         if length.isdigit() and len(raw) < int(length):
             raise OrteliusError(f'Ortelius {what} on {self.host} was truncated')
-        if status not in (200, 201, 207):  # 207: Ortelius sync with per-release errors
+        if status not in statuses:
             raise OrteliusError(f'Ortelius {what} on {self.host} returned HTTP {status}')
         try:
             data = json.loads(raw.decode('utf-8')) if raw.strip() else {}
@@ -238,12 +250,20 @@ class Ortelius:
 
     def release_exists(self, content_sha):
         """Whether a release with this content SHA (git commit, or image digest for projecttype docker)
-        exists: GET /api/v1/releases/exists answers 200 or 404."""
+        exists. Only the two answers Ortelius v12 gives count: HTTP 200 {"exists": true} and HTTP 404
+        {"exists": false}. Anything else (another 2xx, a null or other body) raises: a wrong "absent" would let
+        the publisher re-post an existing release, which can wipe its SBOM and CVE links."""
         if not isinstance(content_sha, str) or not CONTENT_SHA.fullmatch(content_sha):
             raise OrteliusError('The content SHA must be a 40-hex commit or a sha256: digest')
-        data, _ = self._post('/api/v1/releases/exists?contentsha=' + urllib.parse.quote(content_sha, safe=':'),
-                             None, 'release lookup', method='GET', absent_ok=True)
-        return data is not None
+        data, body = self._post('/api/v1/releases/exists?contentsha=' + urllib.parse.quote(content_sha, safe=':'),
+                                None, 'release lookup', method='GET', absent_ok=True, statuses=(200,))
+        if data is ABSENT:
+            if isinstance(body, dict) and body.get('exists') is False:
+                return False
+            raise OrteliusError(f'Ortelius release lookup on {self.host} answered 404 without "exists": false')
+        if isinstance(data, dict) and data.get('exists') is True:
+            return True
+        raise OrteliusError(f'Ortelius release lookup on {self.host} answered 200 without "exists": true')
 
     def release(self, name, version):
         """The release record, or None when Ortelius answers release: null (not found)."""
@@ -255,7 +275,8 @@ class Ortelius:
     def release_sbom(self, name, version):
         """(release record, stored SBOM) of one release: (None, None) when Ortelius answers release: null.
         The SBOM is None when the release has none, else {'contentsha': 64 hex, 'content': decoded JSON
-        object}. Any other shape raises: a caller about to replace the SBOM must fail closed."""
+        CycloneDX object}. The answer must name exactly this release. Any other shape raises: a caller about to
+        replace the SBOM must fail closed."""
         what = 'release SBOM read'
         data = self.graphql(RELEASE_SBOM, {'name': name, 'version': version}, what, limit=MAX_SBOM_RESPONSE_BYTES)
         row = self._field(data, 'release', what)
@@ -267,6 +288,8 @@ class Ortelius:
                 key not in row or not (row[key] is None or isinstance(row[key], str))
                 for key in ('git_commit', 'docker_sha')):
             raise OrteliusError(f'Ortelius {what} on {self.host} returned release in an unexpected shape')
+        if row.get('name') != name or row.get('version') != version:
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned another release than the one asked for')
         stored = row['sbom']
         if stored is None:
             return row, None
@@ -277,8 +300,12 @@ class Ortelius:
             content = json.loads(stored['content'])
         except (ValueError, RecursionError):
             raise OrteliusError(f'Ortelius {what} on {self.host} returned SBOM content that is not JSON') from None
-        if not isinstance(content, dict):
-            raise OrteliusError(f'Ortelius {what} on {self.host} returned SBOM content that is not an object')
+        # The inventory comparison needs a real document: {} or a non-CycloneDX object compares as "different"
+        # to anything and would let any SBOM through.
+        if not isinstance(content, dict) or content.get('bomFormat') != 'CycloneDX' \
+                or not isinstance(content.get('components'), list):
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned SBOM content that is not a CycloneDX '
+                                'document with a component list')
         return row, {'contentsha': stored['contentsha'], 'content': content}
 
     def post_release(self, payload):
@@ -294,7 +321,7 @@ class Ortelius:
     def post_sync(self, payload):
         """Sync an endpoint's releases. An errors counter that is not an int (a bool, float or string) is an
         unreadable answer and raises; a positive int is a per-release failure the caller reports."""
-        data, _ = self._post('/api/v1/sync', payload, 'sync')
+        data, _ = self._post('/api/v1/sync', payload, 'sync', statuses=(200, 201, 207))  # 207: per-release errors
         if isinstance(data, dict) and 'errors' in data and error_count(data['errors']) is None:
             raise OrteliusError(f'Ortelius sync on {self.host} returned an errors counter that is not a count')
         return data

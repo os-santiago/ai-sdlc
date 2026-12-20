@@ -93,8 +93,8 @@ class FakeOrtelius:
         self.requests = []
         self.posted_releases = []
         self.posted_syncs = []
-        self.fail_paths = {}  # path -> HTTP status to return
-        self.reply_paths = {}  # path -> (HTTP status, raw body bytes) to return instead of the real answer
+        self.fail_paths = {}  # path (without query) -> HTTP status to return
+        self.reply_paths = {}  # path (without query) -> (HTTP status, raw body bytes) instead of the real answer
         self.content_shas = set()   # content SHAs of releases posted through /releases
         self.duplicates = []        # (name, version) copies created by a sync without the content SHA
         self.wiped = []             # (name, version) whose SBOM an identical re-post wiped
@@ -129,9 +129,20 @@ class FakeOrtelius:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _raw(self, status, raw):
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
             def do_GET(self):  # noqa: N802
                 fake.requests.append({'path': self.path, 'headers': dict(self.headers), 'body': None})
                 parts = urllib.parse.urlsplit(self.path)
+                if parts.path in fake.fail_paths:
+                    return self._reply(fake.fail_paths[parts.path], {'error': 'injected failure'})
+                if parts.path in fake.reply_paths:
+                    return self._raw(*fake.reply_paths[parts.path])
                 if parts.path == '/api/v1/releases/exists':
                     sha = urllib.parse.parse_qs(parts.query).get('contentsha', [''])[0]
                     if sha in fake.content_shas:
@@ -150,13 +161,7 @@ class FakeOrtelius:
                 if self.path in fake.fail_paths:
                     return self._reply(fake.fail_paths[self.path], {'error': 'injected failure'})
                 if self.path in fake.reply_paths:
-                    status, raw = fake.reply_paths[self.path]
-                    self.send_response(status)
-                    self.send_header('Content-Type', 'application/json')
-                    self.send_header('Content-Length', str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                    return None
+                    return self._raw(*fake.reply_paths[self.path])
                 authed = self.headers.get('Cookie') == f'auth_token={fake.cookie}'
                 if self.path == '/api/v1/auth/login':
                     if body.get('username') == fake.username and body.get('password') == fake.password:

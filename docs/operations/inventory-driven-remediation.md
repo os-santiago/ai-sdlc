@@ -216,10 +216,13 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
 ```
 
 - **Calls.**
-  1. `GET /api/v1/releases/exists?contentsha=<image digest>`. A 200 means the
-     release is already published, so the POST is skipped: re-posting an
-     identical release wipes its SBOM and CVE links.
-  2. `POST /api/v1/releases` only on a 404. It carries the release with the
+  1. `GET /api/v1/releases/exists?contentsha=<image digest>`. A 200
+     `{"exists": true}` means the release is already published, so the POST
+     is skipped: re-posting an identical release wipes its SBOM and CVE links.
+     Only that answer and a 404 `{"exists": false}` count. Any other status
+     or body (for example a 207, or a 200 with a `null` body) stops the run
+     before any write, with exit code 1.
+  2. `POST /api/v1/releases` only on that 404. It carries the release with the
      inline SBOM; `org` is the part of `--name` before the slash;
      `projecttype: docker`, `gitcommit`, `dockersha`, `giturl`.
   3. `POST /api/v1/sync`: endpoint `<cluster>/<namespace>`,
@@ -260,10 +263,12 @@ and rebuilds its CVE links (`restapi/modules/releases/handlers.go`, steps
 3–6), while the **identical** SBOM deletes them. `--replace-sbom` therefore
 reads before it writes, and posts only when every check passes:
 
-1. `GET /api/v1/releases/exists?contentsha=<image digest>` answers 200.
-2. `release(name, version) { git_commit docker_sha sbom { contentsha content } }`
-   returns the release, with `docker_sha` equal to `--image-digest`,
-   `git_commit` equal to `--commit`, and a stored SBOM.
+1. `GET /api/v1/releases/exists?contentsha=<image digest>` answers 200
+   `{"exists": true}`.
+2. `release(name, version) { name version git_commit docker_sha sbom { contentsha content } }`
+   returns exactly that `name` and `version`, with `docker_sha` equal to
+   `--image-digest`, `git_commit` equal to `--commit`, and a stored SBOM
+   whose content is a CycloneDX document with a component list.
 3. The new SBOM's subject is exactly `--image-digest`.
 4. The new SBOM differs from the stored one: its ingest SHA-256 differs from
    `contentsha`, and its document differs once `serialNumber` and
@@ -272,14 +277,20 @@ reads before it writes, and posts only when every check passes:
 A missing release (publish it without `--replace-sbom`), another digest or
 commit, an identical SBOM, or a stored release without an SBOM is refused
 with exit code 3; a stored commit or digest that is null counts as another
-release. A failed or malformed read exits 1: that covers a missing
-`git_commit`, `docker_sha` or `sbom` field, a non-string identity field, and
-a stored SBOM whose answer exceeds the 128 MiB bound of this read (a
-publishable SBOM is at most 32 MiB; the JSON string escaping grows it). Both
-stop before the POST, so nothing is written. The replacement sends no sync,
-since the deployment is already recorded, so `--endpoint` is refused.
+release. A failed or malformed read exits 1. That covers:
+- an answer for another name or version;
+- a missing `name`, `version`, `git_commit`, `docker_sha` or `sbom` field;
+- a non-string identity field;
+- stored content that is not a CycloneDX document with a component list
+  (`{}` included);
+- a stored SBOM whose answer exceeds the 128 MiB bound of this read (a
+  publishable SBOM is at most 32 MiB; the JSON string escaping grows it).
 
-After the POST, the tool reads the SBOM back and exits 1 unless the stored
+Both stop before the POST, so nothing is written. The replacement sends no
+sync, since the deployment is already recorded, so `--endpoint` is refused.
+
+After the POST, the tool reads the release back with the same checks and exits
+1 unless it still names this release, digest and commit and its stored
 `contentsha` is the new one; the output's `replace` block then names the
 previous and the new SBOM SHA-256 with `verified: true`. Ortelius v12 has no
 conditional write, so two replacements of the same release can both pass the
@@ -638,8 +649,11 @@ CI job `inventory-remediation / test`
     and models the wipe: a different SBOM replaced; refused for an identical
     SBOM, the same inventory with only volatile fields changed, a missing
     release, another digest or commit, an unbound subject, and a stored
-    release without an SBOM; any read error (including malformed identity
-    fields) fails closed before the POST; a stored SBOM above the general
+    release without an SBOM; any read error fails closed before the POST,
+    with the complete request trace asserted (exists answers other than 200
+    `{"exists": true}` / 404 `{"exists": false}`, malformed identity fields,
+    another name or version, stored content `{}` or not CycloneDX); a
+    read-back naming another release, digest or commit exits 1; a stored SBOM above the general
     8 MiB response bound is read; a concurrent replacement that wipes the SBOM
     is reported by the read-back
   - dry run, and no request on invalid input

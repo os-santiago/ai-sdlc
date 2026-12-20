@@ -266,7 +266,12 @@ def main(argv=None, opener=None, now=None):
                 result['releaseResponse'] = _summary(client.post_release(release))
                 # Ortelius v12 has no conditional write, so two replacements of one release can both pass
                 # the read; the later, now identical, post wipes the SBOM. Read back and say so.
-                _, stored = client.release_sbom(release['name'], release['version'])
+                stored_release, stored = client.release_sbom(release['name'], release['version'])
+                if stored_release is None or stored_release.get('docker_sha') != release['dockersha'] \
+                        or stored_release.get('git_commit') != release['gitcommit']:
+                    raise ortelius_client.OrteliusError(
+                        'The replacement was posted but the release read back is not this digest and commit; check '
+                        "the release's SBOM and CVE links before anything else")
                 if stored is None or stored['contentsha'] != expected:
                     raise ortelius_client.OrteliusError(
                         'The replacement was posted but the stored SBOM is not the new one (a concurrent replacement '

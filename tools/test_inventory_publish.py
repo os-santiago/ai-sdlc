@@ -135,12 +135,29 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.ortelius.duplicates, [])
 
     def test_exists_lookup_failure_stops_before_any_write(self):
-        with unittest.mock.patch.object(publish.ortelius_client.Ortelius, 'release_exists',
-                                        side_effect=publish.ortelius_client.OrteliusError('lookup failed with HTTP 500')):
-            code, _, err = self.run_main()
+        self.ortelius.fail_paths['/api/v1/releases/exists'] = 500
+        code, _, err = self.run_main()
         self.assertEqual(code, 1)
-        self.assertIn('lookup failed', err)
+        self.assertIn('release lookup on ortelius.test failed with HTTP 500', err)
+        self.assertEqual([r['path'] for r in self.ortelius.requests],
+                         ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}'])
         self.assertEqual((self.ortelius.posted_releases, self.ortelius.posted_syncs), ([], []))
+
+    def test_only_the_two_documented_exists_answers_count(self):
+        """200 {"exists": true} and 404 {"exists": false} only. A 200 null body used to read as "absent", so an
+        existing release was re-posted identically and wiped; any other answer now stops before any write."""
+        self.assertEqual(self.run_main('--skip-sync')[0], 0)  # the release exists now
+        for status, raw in EXISTS_ANSWERS_REFUSED:
+            with self.subTest(status=status, body=raw):
+                self.ortelius.requests.clear()
+                self.ortelius.reply_paths['/api/v1/releases/exists'] = (status, raw)
+                code, _, err = self.run_main()
+                self.assertEqual(code, 1, err)
+                self.assertIn('release lookup', err)
+                self.assertEqual([r['path'] for r in self.ortelius.requests],
+                                 ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}'])
+                self.assertEqual(len(self.ortelius.posted_releases), 1)
+                self.assertEqual((self.ortelius.wiped, self.ortelius.posted_syncs), ([], []))
 
     def test_ingest_failure_stops_before_sync(self):
         self.ortelius.fail_paths['/api/v1/releases'] = 500
@@ -252,6 +269,9 @@ class ReplaceSbom(unittest.TestCase):
     def stored(self):
         return self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['record']['sbom']
 
+    def assert_paths(self, *paths):
+        self.assertEqual([r['path'] for r in self.ortelius.requests], ['/api/v1/auth/login', *paths])
+
     def assert_nothing_written(self):
         self.assertEqual(len(self.ortelius.posted_releases), 1)  # the setUp publication only
         self.assertEqual(self.ortelius.posted_syncs[1:], [])
@@ -285,6 +305,7 @@ class ReplaceSbom(unittest.TestCase):
         self.assertEqual(code, 3, err)
         self.assertIn('identical to the stored one', err)
         self.assertEqual(out, '')
+        self.assert_paths(EXISTS, '/api/v1/graphql')
         self.assert_nothing_written()
 
     def test_same_inventory_with_only_volatile_fields_changed_is_refused(self):
@@ -294,60 +315,90 @@ class ReplaceSbom(unittest.TestCase):
         code, _, err = self.replace(rerun)
         self.assertEqual(code, 3, err)
         self.assertIn('same inventory', err)
+        self.assert_paths(EXISTS, '/api/v1/graphql')
         self.assert_nothing_written()
 
     def test_missing_release_is_refused(self):
         other = 'sha256:' + '1e' * 32
         cases = {
-            'no release with this digest': (['--image-digest', other], other),
-            'no release with this name and version': (['--version', '1.0.4'], DIGEST),
+            'no release with this digest': (['--image-digest', other], other,
+                                            [f'/api/v1/releases/exists?contentsha={other}']),
+            'no release with this name and version': (['--version', '1.0.4'], DIGEST, [EXISTS, '/api/v1/graphql']),
         }
-        for name, (extra, digest) in cases.items():
+        for name, (extra, digest, paths) in cases.items():
             with self.subTest(name):
+                self.ortelius.requests.clear()
                 new = corrected(self.published)
                 new['metadata']['component']['version'] = digest
                 code, _, err = self.replace(new, *extra)
                 self.assertEqual(code, 3, err)
                 self.assertIn('publish it without --replace-sbom', err)
+                self.assert_paths(*paths)
                 self.assert_nothing_written()
 
     def test_read_error_fails_closed(self):
-        cases = {
-            'exists lookup HTTP 500': ('/api/v1/releases/exists', None),
-            'graphql HTTP 500': ('/api/v1/graphql', None),
-            'graphql error': ('/api/v1/graphql', {'data': None, 'errors': [{'message': 'boom'}]}),
-            'no release field': ('/api/v1/graphql', {'data': {}}),
-            'no sbom field': ('/api/v1/graphql', {'data': {'release': {'docker_sha': DIGEST, 'git_commit': COMMIT}}}),
-            'no git_commit field': ('/api/v1/graphql', {'data': {'release': {'docker_sha': DIGEST, 'sbom': None}}}),
-            'docker_sha not a string': ('/api/v1/graphql', {'data': {'release': {
-                'docker_sha': 1, 'git_commit': COMMIT, 'sbom': None}}}),
-            'git_commit a list': ('/api/v1/graphql', {'data': {'release': {
-                'docker_sha': DIGEST, 'git_commit': [COMMIT], 'sbom': None}}}),
-            'sbom without contentsha': ('/api/v1/graphql', {'data': {'release': {
-                'docker_sha': DIGEST, 'git_commit': COMMIT, 'sbom': {'content': '{}'}}}}),
-            'content not JSON': ('/api/v1/graphql', {'data': {'release': {
-                'docker_sha': DIGEST, 'git_commit': COMMIT, 'sbom': {'contentsha': '0' * 64, 'content': '{'}}}}),
-            'not JSON': ('/api/v1/graphql', b'<html>gateway</html>'),
+        ident = {'name': 'os-santiago/otel-example-quarkus', 'version': '1.0.3', 'docker_sha': DIGEST,
+                 'git_commit': COMMIT}
+        cdx = json.dumps({'bomFormat': 'CycloneDX', 'components': []})
+
+        def release(**fields):
+            return {'data': {'release': {k: v for k, v in dict(ident, **fields).items() if v is not ...}}}
+        graphql_cases = {
+            'graphql HTTP 500': (500, None),
+            'graphql error': (200, {'data': None, 'errors': [{'message': 'boom'}]}),
+            'no release field': (200, {'data': {}}),
+            'no sbom field': (200, release()),
+            'no git_commit field': (200, release(git_commit=..., sbom=None)),
+            'docker_sha not a string': (200, release(docker_sha=1, sbom=None)),
+            'git_commit a list': (200, release(git_commit=[COMMIT], sbom=None)),
+            'another release name': (200, release(name='different', sbom={'contentsha': '0' * 64, 'content': cdx})),
+            'another release version': (200, release(version='9.9.9', sbom={'contentsha': '0' * 64, 'content': cdx})),
+            'no name field': (200, release(name=..., sbom={'contentsha': '0' * 64, 'content': cdx})),
+            'sbom without contentsha': (200, release(sbom={'content': cdx})),
+            'content not JSON': (200, release(sbom={'contentsha': '0' * 64, 'content': '{'})),
+            'content an empty object': (200, release(sbom={'contentsha': '0' * 64, 'content': '{}'})),
+            'content not CycloneDX': (200, release(sbom={'contentsha': '0' * 64, 'content': '{"components": []}'})),
+            'content without components': (200, release(sbom={'contentsha': '0' * 64,
+                                                              'content': '{"bomFormat": "CycloneDX"}'})),
+            'not JSON': (200, b'<html>gateway</html>'),
         }
-        for name, (path, body) in cases.items():
+        cases = {f'exists {status} {raw!r}': ('/api/v1/releases/exists', status, raw, [EXISTS])
+                 for status, raw in [(500, b'{}'), *EXISTS_ANSWERS_REFUSED]}
+        cases.update({name: ('/api/v1/graphql', status, body, [EXISTS, '/api/v1/graphql'])
+                      for name, (status, body) in graphql_cases.items()})
+        for name, (path, status, body, paths) in cases.items():
             with self.subTest(name):
-                self.ortelius.fail_paths.clear()
+                self.ortelius.requests.clear()
                 self.ortelius.reply_paths.clear()
-                if path == '/api/v1/releases/exists':
-                    with unittest.mock.patch.object(publish.ortelius_client.Ortelius, 'release_exists',
-                                                    side_effect=publish.ortelius_client.OrteliusError(
-                                                        'Ortelius release lookup failed with HTTP 500')):
-                        code, _, err = self.replace(corrected(self.published))
-                elif body is None:
-                    self.ortelius.fail_paths[path] = 500
-                    code, _, err = self.replace(corrected(self.published))
-                else:
-                    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-                    self.ortelius.reply_paths[path] = (200, raw)
-                    code, _, err = self.replace(corrected(self.published))
+                raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.ortelius.reply_paths[path] = (status, raw)
+                code, _, err = self.replace(corrected(self.published))
                 self.assertEqual(code, 1, err)
                 self.assertIn('Ortelius', err)
+                self.assert_paths(*paths)
                 self.assert_nothing_written()
+
+    def test_read_back_must_name_this_release_digest_and_commit(self):
+        """After the POST, the read-back is checked like the first read; a mismatch is never "verified"."""
+        key = ('os-santiago/otel-example-quarkus', '1.0.3')
+        real_post = publish.ortelius_client.Ortelius.post_release
+        for field, value, message in (('name', 'different', 'another release than the one asked for'),
+                                      ('version', '9.9.9', 'another release than the one asked for'),
+                                      ('docker_sha', 'sha256:' + 'cd' * 32, 'not this digest and commit'),
+                                      ('git_commit', 'f' * 40, 'not this digest and commit')):
+            with self.subTest(field=field):
+                self.setUp()
+
+                def post_then_change(client, payload, field=field, value=value):
+                    answer = real_post(client, payload)
+                    self.ortelius.releases[key]['record'][field] = value
+                    return answer
+                with unittest.mock.patch.object(publish.ortelius_client.Ortelius, 'post_release', post_then_change):
+                    code, out, err = self.replace(corrected(self.published))
+                self.assertEqual(code, 1, err)
+                self.assertIn(message, err)
+                self.assertEqual(out, '')
+                self.assert_paths(EXISTS, '/api/v1/graphql', '/api/v1/releases', '/api/v1/graphql')
 
     def test_subject_mismatch_is_refused(self):
         """The SBOM subject and the stored release must both be this image (and this commit)."""
@@ -365,14 +416,18 @@ class ReplaceSbom(unittest.TestCase):
         record = self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['record']
         for name, (field, value, message) in {
                 'stored release of another image': ('docker_sha', 'sha256:' + 'cd' * 32, 'another image digest'),
-                'stored release of another commit': ('git_commit', 'f' * 40, 'another commit')}.items():
+                'stored release of another commit': ('git_commit', 'f' * 40, 'another commit'),
+                'stored release of another name': ('name', 'different',
+                                                   'another release than the one asked for')}.items():
             with self.subTest(name):
                 saved = record[field]
                 record[field] = value
+                self.ortelius.requests.clear()
                 code, _, err = self.replace(corrected(self.published))
                 record[field] = saved
-                self.assertEqual(code, 3, err)
+                self.assertEqual(code, 1 if field == 'name' else 3, err)
                 self.assertIn(message, err)
+                self.assert_paths(EXISTS, '/api/v1/graphql')
                 self.assert_nothing_written()
 
     def test_the_fake_wipes_on_an_identical_repost(self):
@@ -390,6 +445,7 @@ class ReplaceSbom(unittest.TestCase):
         code, _, err = self.replace(corrected(self.published))
         self.assertEqual(code, 3, err)
         self.assertIn('another commit', err)
+        self.assert_paths(EXISTS, '/api/v1/graphql')
         self.assert_nothing_written()
 
     def test_concurrent_replacement_that_wipes_is_detected(self):
@@ -422,6 +478,7 @@ class ReplaceSbom(unittest.TestCase):
         code, _, err = self.replace(corrected(self.published))
         self.assertEqual(code, 3, err)
         self.assertIn('no SBOM to compare with', err)
+        self.assert_paths(EXISTS, '/api/v1/graphql')
         self.assert_nothing_written()
 
     def test_replace_refuses_an_endpoint_and_dry_run_sends_nothing(self):
@@ -434,6 +491,13 @@ class ReplaceSbom(unittest.TestCase):
         self.assertIsNone(json.loads(out)['sync'])
 
 
+EXISTS = f'/api/v1/releases/exists?contentsha={DIGEST}'
+# Lookup answers other than 200 {"exists": true} / 404 {"exists": false}: each must stop before any write.
+EXISTS_ANSWERS_REFUSED = [
+    (207, b'{"exists": true}'), (201, b'{"exists": true}'), (200, b'null'), (200, b''), (200, b'{}'),
+    (200, b'{"exists": "true"}'), (200, b'{"exists": false}'), (404, b'not json'), (404, b'{}'),
+    (404, b'{"exists": true}'),
+]
 REPLACE_BASE = ['--name', 'os-santiago/otel-example-quarkus', '--version', '1.0.3', '--commit', COMMIT,
                 '--image-digest', DIGEST, '--repository', 'os-santiago/otel-example-quarkus']
 
