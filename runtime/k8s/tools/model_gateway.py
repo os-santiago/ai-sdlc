@@ -26,15 +26,19 @@ destructive ``edit_file`` (one deleting much of a read file) only from
 the request's own messages, never the workspace.
 
 A completion that fails with a transient upstream failure (``transient``: a
-backend failure without an HTTP status, such as a connection reset or an
-interrupted stream, or an upstream HTTP 429, 502, 503, 504 or 529) is attempted once
-more inside the same call (``TRANSIENT_RETRIES``), only when at least
-``TRANSIENT_RETRY_MIN_SECONDS`` of the call's budget remain and the adapter
-keeps to the deadline it is given. The retry ends at the original deadline. It
-is the same logical call: the broker still sees one request and one response,
-the failed attempt's partial answer is discarded, and each attempt keeps the
-adapter's own response bounds. The call's one event records it
-(``"retried": 1``, ``"retriedReason"``).
+backend failure without an HTTP status, such as a refused or reset connection,
+a DNS failure or an interrupted stream, or an upstream HTTP 429, 502, 503, 504
+or 529) is attempted again inside the same call, up to ``TRANSIENT_RETRIES``
+times, after a bounded, jittered backoff (``TRANSIENT_BACKOFF_SECONDS``) or the
+upstream's own short ``Retry-After``, only while at least
+``TRANSIENT_RETRY_MIN_SECONDS`` of the call's budget remain after the wait and
+the adapter keeps to the deadline it is given (issue #1550: a 40 s outage of
+the model bridge used to spend the one immediate retry in about 2 s). Every
+retry ends at the original deadline. It is the same logical call: the broker
+still sees one request and one response, a failed attempt's partial answer is
+discarded, and each attempt keeps the adapter's own response bounds. The
+call's one event records it (``"retried": N``, ``"retriedReason"``,
+``"retryWaitSeconds"``).
 
 Every upstream body is bounded by the upstream's request limit (issue #1015):
 the installation's optional ``AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES``,
@@ -79,25 +83,34 @@ STAGGER_MAX = 120
 RECHECK_FRACTION = 0.8
 # The broker's remaining wait for this call (modelbroker.CallSecondsHeader).
 CALL_SECONDS_HEADER = "X-AI-SDLC-Call-Seconds"
-# One more attempt after a transient upstream failure (issue #1006), only when
-# at least this much of the call's budget remains: the observed failures came
-# 30-70 s into calls of about 250 s, a retry with less time rarely finishes a
-# real turn, and failing then names the first cause instead of a ``deadline``.
-TRANSIENT_RETRIES = 1
+# More attempts after a transient upstream failure (issues #1006, #1550), each
+# only when at least TRANSIENT_RETRY_MIN_SECONDS of the call's budget remain
+# after its wait: the observed failures came 30-70 s into calls of about 250 s,
+# a retry with less time rarely finishes a real turn, and failing then names
+# the first cause instead of a ``deadline``.
 TRANSIENT_RETRY_MIN_SECONDS = 30
-# A short pause before the retry lets a reset connection or a restarting
-# upstream settle; it is counted in the call's budget.
+# The wait before each retry of a failure without a usable Retry-After (a
+# refused or reset connection, DNS, a timeout, a 502/503/504/529), each
+# scaled by a random factor in 1 +/- TRANSIENT_BACKOFF_JITTER so gateways
+# sharing one upstream do not return together. A connection-level outage
+# fails each attempt fast; the ladder waits out one of about a minute (at
+# least 50 s at the lowest jitter) instead of spending every attempt at once.
+# Its length is the most retries of one call.
+TRANSIENT_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
+TRANSIENT_BACKOFF_JITTER = 0.25
+TRANSIENT_RETRIES = len(TRANSIENT_BACKOFF_SECONDS)
+# The shortest wait honoured for an upstream Retry-After (a "0" included).
 TRANSIENT_RETRY_PAUSE_SECONDS = 1
 # Upstream HTTP statuses retried: busy or rate-limited (429; the evaluation
 # simulator refuses excess concurrency at once with it), gateway errors,
 # unavailable and Anthropic's "overloaded". Any other status (a refused,
 # unauthorized or invalid request) is deterministic: never retried.
 TRANSIENT_STATUSES = frozenset((429, 502, 503, 504, 529))
-# A busy upstream (429) needs more than the reset pause: its Retry-After, when
-# it sends whole seconds (a longer one than this is not retried: the provider
-# asked for more than a short wait); otherwise a random wait in
-# BUSY_WAIT_SECONDS so gateways sharing one upstream do not return together.
-# The wait is spent from the call's budget like the pause.
+# An upstream's Retry-After on a transient status is honoured when it sends
+# whole seconds (a longer one than BUSY_WAIT_MAX_SECONDS is not retried: the
+# provider asked for more than a short wait). A busy upstream (429) without
+# one is first retried after a random wait in BUSY_WAIT_SECONDS, then on the
+# backoff ladder. Every wait is spent from the call's budget.
 BUSY_STATUS = 429
 BUSY_WAIT_MAX_SECONDS = 30
 BUSY_WAIT_SECONDS = (2, 5)
@@ -106,7 +119,7 @@ BUSY_WAIT_SECONDS = (2, 5)
 def log_call(outcome, started, seconds, reason=None, prompt=None, completion=None, estimated=None, recounted=0,
              degenerate_retries=0, withheld=0, rewrite_retries=0, rewrite_passed=0, copy_retries=0, copy_passed=0,
              delete_retries=0, delete_passed=0, retried_reason=None, request_bytes=None, compacted=0, size_retries=0,
-             upstream_status=None, retried_status=None):
+             upstream_status=None, retried_status=None, retries=0, retry_wait=None):
     """One bounded event per completion: outcome, duration, the call budget,
     token counts, how many edit_file patches had their hunk counts repaired,
     when the degenerate-output guard fired, how many retries it spent
@@ -116,8 +129,10 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     (``copyRetries``, ``copyPassed``) and a refused destructive edit_file
     (``deleteRetries``, ``deletePassed``), each present only as 1, and, when the installation
     narrows the tools, how many tool definitions the model did not see
-    (``toolsWithheld``). A call attempted once more after a transient upstream
-    failure records ``"retried": 1`` and the first attempt's bounded class
+    (``toolsWithheld``). A call attempted again after a transient upstream
+    failure records how many retries it spent (``"retried": N``, at most
+    ``TRANSIENT_RETRIES``), the seconds waited between attempts
+    (``retryWaitSeconds``), the first failed attempt's bounded class
     (``retriedReason``) and, when it was an upstream HTTP status, that status
     (``retriedStatus``); a failed call answered by the upstream with an HTTP
     error records the status (``upstreamStatus``: 401, 403, 429, ...), so an
@@ -141,10 +156,12 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
             event[key] = value
     if type(withheld) is int and 0 < withheld <= 64:
         event["toolsWithheld"] = withheld
-    if retried_reason in TRANSIENT_CLASSES:
-        event["retried"], event["retriedReason"] = 1, retried_reason
+    if retried_reason in TRANSIENT_CLASSES and type(retries) is int and 1 <= retries <= TRANSIENT_RETRIES:
+        event["retried"], event["retriedReason"] = retries, retried_reason
         if type(retried_status) is int and 100 <= retried_status <= 599:
             event["retriedStatus"] = retried_status
+    if type(retry_wait) in (int, float) and 0 < retry_wait <= 3600:
+        event["retryWaitSeconds"] = round(retry_wait, 1)
     if outcome == "failed" and type(upstream_status) is int and 100 <= upstream_status <= 599:
         event["upstreamStatus"] = upstream_status
     if type(request_bytes) is int and 0 < request_bytes <= 64 * 1024 * 1024:
@@ -206,33 +223,44 @@ def transient(error):
     return status is None or status in TRANSIENT_STATUSES
 
 
-def retry_pause(error):
-    """Seconds to wait before the retry, or ``None`` for no retry: a busy
-    upstream's (429) Retry-After (at least the reset pause; ``None`` above
-    ``BUSY_WAIT_MAX_SECONDS``), or a random ``BUSY_WAIT_SECONDS`` without
-    one; ``TRANSIENT_RETRY_PAUSE_SECONDS`` for any other transient failure."""
-    if getattr(error, "upstream_status", None) != BUSY_STATUS:
-        return TRANSIENT_RETRY_PAUSE_SECONDS
+def backoff_seconds(retry):
+    """The jittered wait before retry number ``retry`` (0 for the first) on
+    the ``TRANSIENT_BACKOFF_SECONDS`` ladder."""
+    base = TRANSIENT_BACKOFF_SECONDS[min(retry, len(TRANSIENT_BACKOFF_SECONDS) - 1)]
+    return base * random.uniform(1 - TRANSIENT_BACKOFF_JITTER, 1 + TRANSIENT_BACKOFF_JITTER)
+
+
+def retry_pause(error, retry=0):
+    """Seconds to wait before retry number ``retry`` (0 for the first), or
+    ``None`` for no retry: an upstream HTTP status's Retry-After in whole
+    seconds (at least ``TRANSIENT_RETRY_PAUSE_SECONDS``; ``None`` above
+    ``BUSY_WAIT_MAX_SECONDS``); without one, a random ``BUSY_WAIT_SECONDS``
+    for a busy upstream's (429) first retry, otherwise the jittered backoff
+    (``backoff_seconds``)."""
+    status = getattr(error, "upstream_status", None)
     after = getattr(error, "retry_after", None)
-    if type(after) is int and 0 <= after:
+    if status is not None and type(after) is int and 0 <= after:
         return max(TRANSIENT_RETRY_PAUSE_SECONDS, after) if after <= BUSY_WAIT_MAX_SECONDS else None
-    return random.uniform(*BUSY_WAIT_SECONDS)
+    if status == BUSY_STATUS and retry == 0:
+        return random.uniform(*BUSY_WAIT_SECONDS)
+    return backoff_seconds(retry)
 
 
-def _retries(first, second, name):
-    """A guard counter (0 or 1) over both attempts of one call."""
-    return max(getattr(first, name, 0) if type(getattr(first, name, 0)) is int else 0,
-               getattr(second, name, 0) if type(getattr(second, name, 0)) is int else 0)
+def _retries(failures, outcome, name):
+    """A guard counter (0 or 1) over every attempt of one call: the failed
+    attempts before a transient retry (``failures``) and the last one."""
+    values = [getattr(attempt, name, 0) for attempt in list(failures) + [outcome]]
+    return max(value if type(value) is int else 0 for value in values)
 
 
-def _sizes(first, outcome):
+def _sizes(failures, outcome):
     """The upstream body size fields of one call: the last attempt's body
     size and compaction (``outcome``, its completion or error), and a size
-    retry spent by either attempt (``first`` is the failed attempt before a
-    transient retry, or None), like the guard counters (``_retries``)."""
+    retry spent by any attempt (``failures`` are the failed attempts before a
+    transient retry), like the guard counters (``_retries``)."""
     return {"request_bytes": getattr(outcome, "request_bytes", None),
             "compacted": getattr(outcome, "tool_results_compacted", 0),
-            "size_retries": _retries(first, outcome, "size_retries")}
+            "size_retries": _retries(failures, outcome, "size_retries")}
 
 
 class GatewayHandler(Handler):
@@ -251,55 +279,80 @@ class GatewayHandler(Handler):
         except Exception as error:
             log_call("failed", started, seconds, reason=failure_class(error), withheld=withheld)
             raise
-        first = retried_reason = None
+        failures, waited, budget = [], 0.0, seconds
         try:
-            try:
-                completion = self.server.adapter.complete(request, seconds)
-            except Exception as error:
-                remaining = self.retry_seconds(error, started, seconds)
-                if remaining is None:
-                    raise
-                # The same logical call: one broker request, one response and
-                # one event; the failed attempt's partial answer is discarded.
-                first, retried_reason = error, failure_class(error)
-                completion = self.server.adapter.complete(request, remaining)
+            while True:
+                try:
+                    completion = self.server.adapter.complete(request, budget)
+                    break
+                except Exception as error:
+                    retry = self.retry_seconds(error, started, seconds, len(failures))
+                    if retry is None:
+                        raise
+                    # A wait is spent (and recorded) even when the budget
+                    # left after it no longer admits the retry.
+                    budget, slept = retry
+                    waited += slept
+                    if budget is None:
+                        raise
+                    # The same logical call: one broker request, one response
+                    # and one event; a failed attempt's partial answer is
+                    # discarded.
+                    failures.append(error)
         except Exception as error:
             log_call("failed", started, seconds, reason=failure_class(error),
-                     degenerate_retries=_retries(first, error, "degenerate_retries"), withheld=withheld,
-                     rewrite_retries=_retries(first, error, "rewrite_retries"),
-                     copy_retries=_retries(first, error, "copy_retries"),
-                     delete_retries=_retries(first, error, "delete_retries"), retried_reason=retried_reason,
+                     degenerate_retries=_retries(failures, error, "degenerate_retries"), withheld=withheld,
+                     rewrite_retries=_retries(failures, error, "rewrite_retries"),
+                     copy_retries=_retries(failures, error, "copy_retries"),
+                     delete_retries=_retries(failures, error, "delete_retries"),
                      upstream_status=getattr(error, "upstream_status", None),
-                     retried_status=getattr(first, "upstream_status", None), **_sizes(first, error))
+                     **self._retried(failures, waited), **_sizes(failures, error))
             raise
         log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens, estimated=completion.estimated,
                  recounted=getattr(completion, "edit_patches_recounted", 0),
-                 degenerate_retries=_retries(first, completion, "degenerate_retries"), withheld=withheld,
-                 rewrite_retries=_retries(first, completion, "rewrite_retries"),
+                 degenerate_retries=_retries(failures, completion, "degenerate_retries"), withheld=withheld,
+                 rewrite_retries=_retries(failures, completion, "rewrite_retries"),
                  rewrite_passed=getattr(completion, "rewrite_passed", 0),
-                 copy_retries=_retries(first, completion, "copy_retries"),
+                 copy_retries=_retries(failures, completion, "copy_retries"),
                  copy_passed=getattr(completion, "copy_passed", 0),
-                 delete_retries=_retries(first, completion, "delete_retries"),
-                 delete_passed=getattr(completion, "delete_passed", 0), retried_reason=retried_reason,
-                 retried_status=getattr(first, "upstream_status", None), **_sizes(first, completion))
+                 delete_retries=_retries(failures, completion, "delete_retries"),
+                 delete_passed=getattr(completion, "delete_passed", 0),
+                 **self._retried(failures, waited), **_sizes(failures, completion))
         return completion.message
 
-    def retry_seconds(self, error, started, seconds):
-        """The budget left for the one retry of a transient failure, ending at
-        the call's original deadline, or ``None`` when it is not retried: a
-        failure that is not transient, an adapter that does not keep to the
-        seconds it is given (the agent CLI runs on its own timeout), or less
-        than ``TRANSIENT_RETRY_MIN_SECONDS`` left after the pause
-        (``retry_pause``)."""
-        if TRANSIENT_RETRIES < 1 or not transient(error) or not getattr(self.server.adapter, "honors_deadline", False):
+    @staticmethod
+    def _retried(failures, waited):
+        """The transient retry fields of one call's event: how many retries,
+        the seconds waited between attempts (also a last wait whose retry the
+        remaining budget then refused), and the first failed attempt's class
+        and upstream status."""
+        if not failures:
+            return {"retry_wait": waited} if waited > 0 else {}
+        return {"retries": len(failures), "retry_wait": waited, "retried_reason": failure_class(failures[0]),
+                "retried_status": getattr(failures[0], "upstream_status", None)}
+
+    def retry_seconds(self, error, started, seconds, retry=0):
+        """``(budget, waited)`` for retry number ``retry`` (0 for the first)
+        of a transient failure, after waiting ``retry_pause`` seconds
+        (``waited`` is the time the wait really took);
+        the budget ends at the call's original deadline, and is ``None`` when
+        less than ``TRANSIENT_RETRY_MIN_SECONDS`` is left after the wait (the
+        wait was still spent). ``None`` without waiting when it is not
+        retried: ``TRANSIENT_RETRIES`` already spent, a failure that is not
+        transient, an adapter that does not keep to the seconds it is given
+        (the agent CLI runs on its own timeout), a Retry-After longer than a
+        short wait, or too little budget for the wait and the minimum."""
+        if retry >= TRANSIENT_RETRIES or not transient(error) or not getattr(self.server.adapter, "honors_deadline", False):
             return None
         deadline = started + seconds
-        pause = retry_pause(error)
+        pause = retry_pause(error, retry)
         if pause is None or deadline - time.monotonic() < TRANSIENT_RETRY_MIN_SECONDS + pause:
             return None
+        slept = time.monotonic()
         time.sleep(pause)
-        remaining = deadline - time.monotonic()
-        return remaining if remaining >= TRANSIENT_RETRY_MIN_SECONDS else None
+        woke = time.monotonic()
+        remaining = deadline - woke
+        return (remaining if remaining >= TRANSIENT_RETRY_MIN_SECONDS else None), max(0.0, woke - slept)
 
     def call_seconds(self, profile):
         """The benchmarked timeout admits the model; each real call may run up
