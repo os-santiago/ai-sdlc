@@ -2,7 +2,9 @@
 
 - **Status**: Accepted (design). Nothing in this record is implemented yet;
   the [migration plan](#migration-plan) lists the work, tracked in the
-  epic named under [Tracking](#tracking). The TPA facts below come from a
+  epic named under [Tracking](#tracking). That work is planned for a later
+  stage (label `next-stage`): the current scope is the functional
+  end-to-end flow. The TPA facts below come from a
   spike on Trustify 0.4.21 ([what the TPA spike found](#what-the-tpa-spike-found)).
 - **Date**: 2026-12-20
 - **Deciders**: Sergio Canales (maintainer), "Option A", 2026-12-20. The
