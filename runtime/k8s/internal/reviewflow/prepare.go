@@ -505,6 +505,8 @@ func dependencyVersionList(changes []project.DependencyVersionChange) string {
 		}
 		section := ""
 		switch {
+		case c.Plugin:
+			section = " (build plugin, moved with the platform BOM)"
 		case c.BOM:
 			section = " (BOM import in dependencyManagement: moves all versions it manages)"
 		case c.Managed:

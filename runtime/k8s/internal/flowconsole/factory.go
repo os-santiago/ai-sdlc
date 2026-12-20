@@ -390,7 +390,7 @@ var runStations = map[string]bool{"generation": true, "verification": true, "rev
 // terminalSteps are the steps whose failed or stopped-safely event ends a
 // station's unit of work. A failed or stopped-safely event of any other step
 // cannot be attributed to a known cause and classifies a flow unclassified.
-var terminalSteps = map[string]bool{"verdict": true, "stop": true, "round": true, "repair": true, "decision": true}
+var terminalSteps = map[string]bool{"verdict": true, "stop": true, "round": true, "repair": true, "decision": true, "superseded": true}
 
 // label reports admission steps that only label a rejection after the work
 // ended (see admissions in derive.go): never a stop or a start.

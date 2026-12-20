@@ -8,7 +8,8 @@ CRI-O, OVN-Kubernetes). It is not yet a supported installation path.
 
 For the disposable beta cluster (epic #1141), one reviewed file describes the
 whole stack and one command stands it up or tears it down, so the cluster can
-be recreated whenever needed:
+be recreated whenever needed. Before reusing the configuration, follow the
+[beta cluster rotation checklist](#beta-cluster-rotation).
 
 ```bash
 cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, model endpoint, credential paths
@@ -513,17 +514,75 @@ It never deletes:
 - the registry patch;
 - GitHub state.
 
-For a cluster that is already destroyed, `down --forget-state` removes only the
-local state, so that `up` can record the new cluster. It also accepts a state
-directory that holds only the pending CSV record, which an interrupted
-operators-only `down` (no installer record) leaves behind. It refuses a
-directory with anything else in it.
+### Beta cluster rotation
+
+1. Keep the old configuration and installer state until cleanup finishes.
+   Run normal `down` before destroying the cluster when possible. If the
+   cluster is already gone, use the old file with its original `modelBridge`
+   settings on the installer host. Confirm destruction independently first.
+2. Preview the local state and the exact bridge networks to remove, then
+   confirm the same operation without `--plan`.
+
+   ```bash
+   ./install.sh openshift down --config ocp.json --forget-state --plan
+   ./install.sh openshift down --config ocp.json --forget-state
+   ```
+
+3. Check that cleanup succeeded before reusing the name or addresses.
+   Both teardown paths remove the recorded UID from the local Caddy
+   allowlist, keep shared and foreign entries and configured
+   `additionalCIDRs`, and restart the proxy before forgetting local state.
+   If the managed comment is unreadable, both preview and cleanup stop
+   before changing the allowlist or forgetting the UID. Restore the complete
+   comment from a known-good copy before retrying. The prefix must be intact
+   and the JSON must contain the integer `"version": 1`.
+   The header's two phrases are reserved in the environment file: any line
+   that, ignoring case, spaces and punctuation, contains `ai-sdlc-up managed`
+   or `CLUSTER_EGRESS entries (do not edit)` is read as the header. Keep
+   them out of your own comments, or cleanup refuses the file.
+   After a failed restart, rerun cleanup to finish activation. Without `modelBridge`,
+   `--forget-state` only removes local state. A pending CSV record alone
+   from an interrupted operators-only teardown can also be forgotten.
+
+During `up`, `model-bridge-stale-owners` lists other owners that cannot be
+verified through their saved local contexts or whose UIDs differ. An outage
+or missing local record can also cause a warning. Check the UID before using
+the suggested command with that owner's file. Cleanup needs the original
+installer record and never guesses a UID from a name. If the record is lost,
+review the allowlist manually. `up` never prunes another owner.
 
 kubectl and helm always run with the file's kubeconfig and context.
 `tools/openshift_up.py` itself never gets a Secret: it lists the Helm release
 with `helm list` only. Helm still reads its release-storage Secrets internally
 for `list` and `uninstall`; nothing from them is printed. The installer that up
 runs handles its own Secrets as before.
+
+### Upgrading with published pull requests
+
+An upgrade that changes the worker or model mailbox image, the review or
+execution profile, the verification recipe, the authority or the intake
+configuration strands every published ai-sdlc pull request that still waits
+for its merge: the merge controller can no longer merge it, closes it with a
+comment after 30 minutes, and the issue is delivered again as a new
+generation (a new model run; see
+[stranded publications](merge-controller.md#stranded-publications)). With
+`install.merge` on, `up` over an existing installation therefore lists the
+open pull requests of `install.repository` on publication branches
+(`ai-sdlc/issue-N-…`) with the operator's `gh` credential, read-only, before
+any change, and refuses while any is open:
+
+```text
+Published ai-sdlc pull requests are still waiting for their merge in OWNER/REPO: #7 (issue #5). ...
+or rerun with --accept-stranding to proceed (...). Nothing was changed
+```
+
+Merge or close them first, or acknowledge with `--accept-stranding`; `up` then
+proceeds and reports them in `strandedPublications` and as a warning. A rerun
+that changes neither images nor configuration strands nothing, but `up` cannot
+tell that in advance, so it asks for the acknowledgement too. If the list
+cannot be read, `up` warns and proceeds (the installer itself needs the same
+`gh` credential for merge). No Secret and no cluster object is read for this
+check.
 
 ### Operator upgrades (InstallPlan approval)
 
@@ -1852,7 +1911,8 @@ and `pods/exec`) and act as an identity no guard matches.
   `ai-sdlc-executors/execution-controller`, `ai-sdlc-reviewers/review-controller`,
   `ai-sdlc-verifiers/ai-sdlc-ci-cache-sealer`,
   `ai-sdlc-verifiers/ai-sdlc-ci-overlay-sealer`,
-  `ai-sdlc-verifiers/verification-controller`, and
+  `ai-sdlc-verifiers/verification-controller`,
+  `ai-sdlc-verifiers/execution-format` (with `verification.format`), and
   `ai-sdlc-delivery-controller` in production), and the vulnerability
   intake's `ai-sdlc-vuln-intake/vulnerability-intake-scheduler`, which
   `install.vulnerabilityIntake` applies outside the chart. Production's
@@ -2059,6 +2119,35 @@ With `ai_sdlc_production_exposure: route`:
 
 The default, `nodeport`, renders the module manifests byte for byte as
 before.
+
+The role deploys quarkus-super-heroes' modules by default. `./install.sh
+openshift up` selects another repository's modules with three `production`
+fields, set together ([another repository](production-delivery.md#another-repository)):
+
+```json
+"production": {
+  "exposure": "route", "appsDomain": "apps.beta.example.net",
+  "linkModule": "otel-example-quarkus",
+  "repository": "os-santiago/otel-example-quarkus",
+  "catalog": "runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json",
+  "modules": [{"name": "otel-example-quarkus", "path": ".", "port": 8080,
+               "smoke": "/api/users", "page": ""}],
+  "bootstrap": {}
+}
+```
+
+up checks them before any change and passes them as
+`ai_sdlc_production_repository`, `ai_sdlc_production_project` and
+`ai_sdlc_production_modules` (it prints them among the role's variables).
+`catalog` must be a committed catalog of `repository`, and each module's
+`path` (default its `name`; `"."` for a root module) one of its `supported`
+modules. A module takes `name` (its Route, Service, Deployment and image),
+`port`, `smoke` (its API path), optionally `page` (a path whose answer
+contains `<html`, default `/`, empty for none) and, with `nodeport` exposure
+only, `nodePort`. These modules have no database: up's installer identity
+reads only the default modules' database Secrets. The project manifest's
+delivery module must use the same name (and `path`), so up predicts the
+console link for it.
 
 With the default platform, `kind`, the rest of the role is unchanged: it
 maps the zot registry on the production node's containerd, builds the base

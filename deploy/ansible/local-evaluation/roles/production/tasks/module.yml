@@ -2,6 +2,7 @@
 # Recheck after bootstrap in case storage or Secret presence changed.
 - name: Recheck database storage before creating the Secret
   ansible.builtin.include_tasks: database-guard.yml
+  when: ai_sdlc_production_module.database_service is defined
 
 # Keep the original application and database password across pod replacements.
 - name: Create the database Secret of {{ ai_sdlc_production_module.name }}
@@ -15,7 +16,7 @@
          | to_json }}
   changed_when: true
   no_log: true
-  when: not ai_sdlc_production_secret_exists
+  when: ai_sdlc_production_module.database_service is defined and not ai_sdlc_production_secret_exists
 
 - name: Read the running image of {{ ai_sdlc_production_module.name }}
   ansible.builtin.command:
@@ -61,9 +62,9 @@
       {{ ai_sdlc_kubectl + ['rollout', 'status', 'deployment/' + item, '-n', ai_sdlc_production_namespace,
                             '--timeout', ai_sdlc_production_rollout_seconds | string + 's'] }}
   changed_when: false
-  loop:
-    - "{{ ai_sdlc_production_module.database_service }}"
-    - "{{ ai_sdlc_production_module.name }}"
+  loop: >-
+    {{ ([ai_sdlc_production_module.database_service] if ai_sdlc_production_module.database_service is defined else [])
+       + [ai_sdlc_production_module.name] }}
 
 # The host a router admitted (status.ingress[] with Admitted=True) for the
 # current spec.host (the configured one, or the one it assigned): a status
@@ -92,7 +93,7 @@
     ai_sdlc_production_urls: "{{ ai_sdlc_production_urls + [[ai_sdlc_production_module.name, ai_sdlc_production_url + '/']] }}"
 
 # From this host, through the NodePort (or the Route, with the router's
-# certificate verified): readiness, the Qute page and the API.
+# certificate verified): readiness, the page (a Qute page) and the API.
 - name: Check from this host {{ ai_sdlc_production_module.name }}
   ansible.builtin.uri:
     url: "{{ ai_sdlc_production_url }}{{ item.path }}"
@@ -107,9 +108,11 @@
   until: >-
     ai_sdlc_production_smoke.status | default(0) == 200
     and (item.contains == '' or item.contains in ai_sdlc_production_smoke.content | default(''))
-  loop:
-    - {path: /q/health/ready, contains: '"UP"'}
-    - {path: /, contains: '<html'}
-    - {path: "{{ ai_sdlc_production_module.smoke }}", contains: ''}
+  # page (default /): a module without a page sets it empty.
+  loop: >-
+    {{ [{'path': '/q/health/ready', 'contains': '"UP"'}]
+       + ([{'path': ai_sdlc_production_module.page | default('/'), 'contains': '<html'}]
+          if ai_sdlc_production_module.page | default('/') != '' else [])
+       + [{'path': ai_sdlc_production_module.smoke, 'contains': ''}] }}
   loop_control:
     label: "{{ item.path }}"

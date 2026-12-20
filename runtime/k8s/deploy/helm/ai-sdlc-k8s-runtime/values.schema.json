@@ -1182,6 +1182,10 @@
         },
         "generatorTools": {
           "type": "boolean"
+        },
+        "formatStep": {
+          "description": "Run the project manifest's verification.format formatter on each exported candidate before capture (only when the manifest declares one).",
+          "type": "boolean"
         }
       }
     },

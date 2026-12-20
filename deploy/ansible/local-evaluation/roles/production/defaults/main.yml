@@ -1,8 +1,11 @@
 ---
 # Production baseline of the delivery demo (docs/operations/production-delivery.md):
-# a delivery registry, the runtime base image, and each module with its
-# PostgreSQL in the production namespace, bootstrapped from a Tekton image
-# build of the source repository. Every value is a name, an address or a
+# a delivery registry, the runtime base image, and each module (with its
+# PostgreSQL when it declares one) in the production namespace, bootstrapped
+# from a Tekton image build of the source repository. The defaults deploy
+# quarkus-super-heroes; another single- or multi-module Quarkus JVM
+# repository sets the repository, the Tekton CI catalog and the modules
+# below (docs/operations/production-delivery.md#another-repository). Every value is a name, an address or a
 # pinned image; the registry push credential is generated on the host,
 # kept under the cluster state directory (0600) and never printed.
 
@@ -26,14 +29,20 @@ ai_sdlc_production_registry_user: ai-sdlc-ci
 # Empty: <cluster>-control-plane.
 ai_sdlc_production_node: ""
 
-# Runtime base: the modules' src/main/docker/Dockerfile.jvm without its COPY
-# lines (templates/Containerfile.base.j2), built once on this host with
-# podman and pushed by digest. The upstream base is pinned by digest.
+# Runtime base: quarkus-super-heroes' src/main/docker/Dockerfile.jvm without
+# its COPY lines (templates/Containerfile.base.j2), built once on this host
+# with podman and pushed by digest. The upstream base is pinned by digest.
+# Nothing in it is specific to that repository: run-java.sh starts
+# /deployments/quarkus-run.jar, the Quarkus fast-jar any module appends, and
+# the JDK 25 runtime runs Java 21 (or older) bytecode. The repository name
+# is kept so existing installations keep their base.
 ai_sdlc_production_base_from: registry.access.redhat.com/ubi10/openjdk-25-runtime:1.24@sha256:2ae7ec188336501d8be84045495c742708fe931a0d8e919f821f27af3a537ca5
 ai_sdlc_production_base_repository: superheroes-jvm-base
 
 # Source of the bootstrap images: an ai-sdlc-maven-image run per module.
 ai_sdlc_production_repository: os-santiago/quarkus-super-heroes
+# The "system" label of every production object.
+ai_sdlc_production_system: "{{ ai_sdlc_production_repository.split('/') | last | lower }}"
 ai_sdlc_production_base_branch: main
 # Full commit SHA to bootstrap from; empty: the base-branch head.
 ai_sdlc_production_revision: ""
@@ -61,6 +70,17 @@ ai_sdlc_production_database_storage_class: "{{ 'standard' if ai_sdlc_production_
 # module the project manifest delivers declares the same NodePort as its
 # delivery.modules[].nodePort: ./install.sh local derives the flow console's
 # production link from it (docs/operations/delivery-controller.md#production-link).
+# Each module also takes, optionally:
+# - path: the module directory, a key of the catalog's modules (default: the
+#   name), for example "." for a single-module repository whose pom.xml is at
+#   the root; the name stays the image repository, Deployment and Service
+#   (the manifest's delivery.modules[].path);
+# - no database_service (with no database, database_user or datasource): no
+#   PostgreSQL, claim, Secret, wait-for-database init container or
+#   datasource environment, for an application that needs no database (for
+#   example in-memory H2);
+# - page: a path whose answer must contain <html (default /); empty skips
+#   that check for a module without a page.
 ai_sdlc_production_modules:
   - name: rest-villains
     port: 8084

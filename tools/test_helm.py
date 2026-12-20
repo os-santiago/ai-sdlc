@@ -262,7 +262,7 @@ class ChartTests(unittest.TestCase):
         docs = [d for d in yaml.safe_load_all(enabled.stdout) if d and d['metadata'].get('name') == 'ai-sdlc-generator-tools']
         self.assertEqual(sorted((d['kind'], d['metadata']['namespace']) for d in docs), [('Role', 'ai-sdlc-ci'), ('RoleBinding', 'ai-sdlc-ci')])
         role = next(d for d in docs if d['kind'] == 'Role')
-        self.assertEqual(role['rules'], [{'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get', 'patch']},
+        self.assertEqual(role['rules'], [{'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get', 'patch', 'list']},
                                          {'apiGroups': [''], 'resources': ['configmaps'], 'verbs': ['create', 'patch', 'delete', 'list']}])
         binding = next(d for d in docs if d['kind'] == 'RoleBinding')
         self.assertEqual(binding['subjects'], [{'kind': 'ServiceAccount', 'name': 'ai-sdlc-execution-controller', 'namespace': 'ai-sdlc-runtime'}])
@@ -1385,6 +1385,50 @@ class ProjectManifestChartTests(unittest.TestCase):
         values.update(extra)
         return values
 
+    def test_format_step_renders_only_for_a_manifest_formatter(self):
+        """#1512: a manifest with verification.format gives the execution
+        controller one Role in ai-sdlc-verifiers (no list, watch or Secret
+        access) and the worker the variable enabling format pods; without
+        one, or with candidate.formatStep false, the render is unchanged."""
+        before = self.render_values(self.cache_auto_values())
+        self.assertEqual(before.returncode, 0, before.stderr)
+        values = self.cache_auto_values()
+        manifest = json.loads(values['project']['manifestJSON'])
+        manifest['verification']['format'] = {'command': ['mvn', '-o', 'spotless:apply'], 'timeoutSeconds': 60}
+        values['project']['manifestJSON'] = json.dumps(manifest, separators=(',', ':'))
+        on = self.render_values(values)
+        self.assertEqual(on.returncode, 0, on.stderr)
+        docs = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']): d for d in yaml.safe_load_all(on.stdout) if d}
+        old = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']) for d in yaml.safe_load_all(before.stdout) if d}
+        # The project ConfigMap's name follows the manifest's content.
+        added = {k for k in set(docs) - old if not (k[0] == 'ConfigMap' and k[2].startswith('ai-sdlc-project-'))}
+        self.assertEqual(added, {('Role', 'ai-sdlc-verifiers', 'execution-format'), ('RoleBinding', 'ai-sdlc-verifiers', 'execution-format')})
+        role = docs[('Role', 'ai-sdlc-verifiers', 'execution-format')]
+        for rule in role['rules']:
+            self.assertFalse({'list', 'watch', 'update', 'patch'} & set(rule['verbs']) and rule['resources'] != ['networkpolicies'], rule)
+            self.assertNotIn('secrets', rule['resources'])
+        self.assertIn(['persistentvolumeclaims'], [r['resources'] for r in role['rules']], 'dependencies: the cache claim is readable')
+        # Without verification.dependencies the Role cannot read claims.
+        nodeps = json.loads(values['project']['manifestJSON'])
+        del nodeps['verification']['dependencies']
+        plain = dict(values, project={'manifestJSON': json.dumps(nodeps, separators=(',', ':'))})
+        rendered = self.render_values(plain)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        plain_role = next(d for d in yaml.safe_load_all(rendered.stdout) if d and d['kind'] == 'Role' and d['metadata']['name'] == 'execution-format')
+        self.assertNotIn(['persistentvolumeclaims'], [r['resources'] for r in plain_role['rules']])
+        binding = docs[('RoleBinding', 'ai-sdlc-verifiers', 'execution-format')]
+        self.assertEqual(binding['subjects'][0]['name'], 'ai-sdlc-execution-controller')
+        worker = next(d for k, d in docs.items() if k[0] == 'Deployment' and k[2].endswith('-worker'))
+        env = {e['name']: e.get('value') for e in worker['spec']['template']['spec']['containers'][0]['env']}
+        self.assertEqual(env.get('AI_SDLC_CANDIDATE_FORMAT'), 'pods')
+        values['candidate']['formatStep'] = False
+        off = self.render_values(values)
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertNotIn('execution-format', off.stdout)
+        self.assertNotIn('AI_SDLC_CANDIDATE_FORMAT', off.stdout)
+        self.assertNotIn('execution-format', before.stdout)
+        self.assertNotIn('AI_SDLC_CANDIDATE_FORMAT', before.stdout)
+
     def test_dependency_cache_auto_is_off_by_default_and_grants_only_bounded_writes(self):
         """#1057: enabled, the verifier may only create and read cache runs
         pinned to the manifest's modules, and the cache sealer may only write
@@ -1613,6 +1657,32 @@ class ProjectManifestChartTests(unittest.TestCase):
         self.assertEqual(sorted(p['port'] for p in production_egress['ports']), [8083, 8084])
         api = next(e for e in egress if e['to'][0].get('ipBlock', {}).get('cidr') == '10.96.0.1/32')
         self.assertEqual(sorted(p['port'] for p in api['ports']), [443, 6443])
+
+    def test_delivery_root_module_builds_its_own_directory(self):
+        """A root module (delivery.modules[].path "."): the image run names the
+        module and builds ".", and a refresh fills "." (CEL-tested in
+        internal/tektontasks/delivery_image_cel_test.go); the Deployment
+        policy keeps naming the image by the module name."""
+        section = dict(self.DELIVERY_SECTION, modules=[
+            {'name': 'otel-example-quarkus', 'path': '.', 'paths': ['src/main/java/**'], 'deployment': 'otel-example-quarkus',
+             'container': 'otel-example-quarkus', 'port': 8080, 'smoke': ['/q/health/ready', '/api/users']},
+            self.DELIVERY_SECTION['modules'][0]])
+        manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': section,
+                               'tekton': {'modules': {'.': {'services': ['none']}, 'rest-villains': {'services': ['postgres']}}}},
+                              separators=(',', ':'))
+        rendered = self.render_values(self.delivery_values({'enabled': True, 'dependencyRefresh': True}, manifest_json=manifest))
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        docs = [d for d in yaml.safe_load_all(rendered.stdout) if d]
+        policy = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-pipelineruns')
+        text = ' '.join(v['expression'] for v in policy['spec']['validations'])
+        self.assertNotIn('__', text)
+        self.assertIn('["otel-example-quarkus",".","rest-villains"]', text)
+        self.assertIn("m.value in {'otel-example-quarkus': '.', 'rest-villains': 'rest-villains'}", text)
+        self.assertIn("p.value == {'otel-example-quarkus': '.', 'rest-villains': 'rest-villains'}[m.value]", text)
+        self.assertIn("s.value == {'.': 'none', 'rest-villains': 'postgres'}[m.value]", text)
+        deployments = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-deployments')
+        self.assertIn("{'otel-example-quarkus': 'otel-example-quarkus', 'rest-villains': 'rest-villains'}",
+                      ' '.join(v['expression'] for v in deployments['spec']['validations']))
 
     def test_delivery_dependency_refresh_admits_only_reviewed_fills(self):
         manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': self.DELIVERY_SECTION,

@@ -1,5 +1,8 @@
-{# One module and its PostgreSQL, adapted from the fork's
-   <module>/deploy/k8s/java25-kubernetes.yml: no get-data init container (the
+{# One module and, when it declares database_service, its PostgreSQL,
+   adapted from quarkus-super-heroes' <module>/deploy/k8s/java25-kubernetes.yml
+   (a module without database_service gets no database, Secret, wait or
+   datasource environment, for example an application on in-memory H2):
+   no get-data init container (the
    %prod profile drops and recreates the schema and loads import.sql, so every
    rollout resets the demo data), OpenTelemetry off (no collector), images
    pinned by digest, restricted Pod Security, the production node, a NodePort
@@ -20,8 +23,10 @@
    so a database that never comes up shows as Init:Error (the kubelet then
    retries with back-off) rather than as a silent hang. #}
 {% set database_wait_seconds = 240 %}
-{% set db = m.database_service %}
+{% set db = m.database_service | default('') %}
 {% set ns = ai_sdlc_production_namespace %}
+{% set system = ai_sdlc_production_system %}
+{% if db %}
 # The claim preserves rows across database pod replacements while the
 # application stays up. A kind node reboot also restarts the application,
 # whose %prod profile drops and recreates the schema (#1258).
@@ -37,7 +42,7 @@ metadata:
     app.kubernetes.io/name: {{ db }}
     app.kubernetes.io/component: database
     app.kubernetes.io/part-of: ai-sdlc
-    system: quarkus-super-heroes
+    system: {{ system | to_json }}
 spec:
   accessModes: [ReadWriteOnce]
 {% if ai_sdlc_production_database_storage_class %}
@@ -55,7 +60,7 @@ metadata:
   labels:
     app.kubernetes.io/name: {{ db }}
     app.kubernetes.io/part-of: ai-sdlc
-    system: quarkus-super-heroes
+    system: {{ system | to_json }}
 spec:
   type: ClusterIP
   selector:
@@ -74,7 +79,7 @@ metadata:
     app.kubernetes.io/name: {{ db }}
     app.kubernetes.io/component: database
     app.kubernetes.io/part-of: ai-sdlc
-    system: quarkus-super-heroes
+    system: {{ system | to_json }}
 spec:
   replicas: 1
   strategy:
@@ -87,7 +92,7 @@ spec:
       labels:
         app.kubernetes.io/name: {{ db }}
         app.kubernetes.io/component: database
-        system: quarkus-super-heroes
+        system: {{ system | to_json }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -155,15 +160,16 @@ spec:
           emptyDir:
             sizeLimit: 64Mi
 ---
+{% endif %}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ m.name }}
+  name: {{ m.name | to_json }}
   namespace: {{ ns }}
   labels:
-    app.kubernetes.io/name: {{ m.name }}
+    app.kubernetes.io/name: {{ m.name | to_json }}
     app.kubernetes.io/part-of: ai-sdlc
-    system: quarkus-super-heroes
+    system: {{ system | to_json }}
 spec:
 {% if ai_sdlc_production_exposure == 'route' %}
   type: ClusterIP
@@ -171,7 +177,7 @@ spec:
   type: NodePort
 {% endif %}
   selector:
-    app.kubernetes.io/name: {{ m.name }}
+    app.kubernetes.io/name: {{ m.name | to_json }}
   ports:
     - name: http
       port: {{ m.port }}
@@ -187,19 +193,19 @@ spec:
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: {{ m.name }}
+  name: {{ m.name | to_json }}
   namespace: {{ ns }}
   labels:
-    app.kubernetes.io/name: {{ m.name }}
+    app.kubernetes.io/name: {{ m.name | to_json }}
     app.kubernetes.io/part-of: ai-sdlc
-    system: quarkus-super-heroes
+    system: {{ system | to_json }}
 spec:
 {% if ai_sdlc_production_route_host %}
   host: {{ ai_sdlc_production_route_host }}
 {% endif %}
   to:
     kind: Service
-    name: {{ m.name }}
+    name: {{ m.name | to_json }}
     weight: 100
   port:
     targetPort: http
@@ -212,24 +218,24 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ m.name }}
+  name: {{ m.name | to_json }}
   namespace: {{ ns }}
   labels:
-    app.kubernetes.io/name: {{ m.name }}
+    app.kubernetes.io/name: {{ m.name | to_json }}
     app.kubernetes.io/component: application
     app.kubernetes.io/part-of: ai-sdlc
-    system: quarkus-super-heroes
+    system: {{ system | to_json }}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ m.name }}
+      app.kubernetes.io/name: {{ m.name | to_json }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ m.name }}
+        app.kubernetes.io/name: {{ m.name | to_json }}
         app.kubernetes.io/component: application
-        system: quarkus-super-heroes
+        system: {{ system | to_json }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -245,6 +251,7 @@ spec:
 {% endif %}
         seccompProfile:
           type: RuntimeDefault
+{% if db %}
       # rest-heroes (Hibernate Reactive) drops and recreates its schema only
       # at startup and keeps running without it when the database refuses
       # connections then (every request answers 500), so the application
@@ -282,8 +289,9 @@ spec:
             limits:
               cpu: 100m
               memory: 64Mi
+{% endif %}
       containers:
-        - name: {{ m.name }}
+        - name: {{ m.name | to_json }}
           image: {{ ai_sdlc_production_module_image }}
           imagePullPolicy: IfNotPresent
           env:
@@ -291,13 +299,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-{% if m.datasource == 'reactive' %}
+{% if db and m.datasource == 'reactive' %}
             - name: QUARKUS_DATASOURCE_REACTIVE_URL
               value: postgresql://{{ db }}:5432/{{ m.database }}
-{% else %}
+{% elif db %}
             - name: QUARKUS_DATASOURCE_JDBC_URL
               value: jdbc:postgresql://{{ db }}:5432/{{ m.database }}
 {% endif %}
+{% if db %}
             - name: QUARKUS_DATASOURCE_USERNAME
               value: {{ m.database_user }}
             - name: QUARKUS_DATASOURCE_PASSWORD
@@ -305,6 +314,7 @@ spec:
                 secretKeyRef:
                   name: {{ m.name }}-database
                   key: password
+{% endif %}
             # No OpenTelemetry collector runs in this namespace.
             - name: QUARKUS_OTEL_SDK_DISABLED
               value: "true"
@@ -361,22 +371,22 @@ spec:
 {% if ai_sdlc_production_exposure == 'route' %}
 # The application answers on its port only to the OpenShift router (Route,
 # smoke checks from the host) and to the delivery controller (its in-cluster
-# smoke checks and soak), and may reach only cluster DNS and its own database.
+# smoke checks and soak), and may reach only cluster DNS{{ ' and its own database' if db else '' }}.
 {% else %}
 # The application answers on its port from anywhere (NodePort, smoke
-# checks) and may reach only cluster DNS and its own database.
+# checks) and may reach only cluster DNS{{ ' and its own database' if db else '' }}.
 {% endif %}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ m.name }}
+  name: {{ m.name | to_json }}
   namespace: {{ ns }}
   labels:
     app.kubernetes.io/part-of: ai-sdlc
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: {{ m.name }}
+      app.kubernetes.io/name: {{ m.name | to_json }}
   policyTypes: [Ingress, Egress]
   ingress:
 {% if ai_sdlc_production_exposure == 'route' %}
@@ -405,6 +415,7 @@ spec:
           port: {{ m.port }}
 {% endif %}
   egress:
+{% if db %}
     - to:
         - podSelector:
             matchLabels:
@@ -412,6 +423,7 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
+{% endif %}
 {% if ai_sdlc_production_exposure == 'route' %}
     # OpenShift DNS pods listen on 5353 behind the dns-default Service.
     - to:
@@ -440,6 +452,7 @@ spec:
         - protocol: TCP
           port: 53
 {% endif %}
+{% if db %}
 ---
 # The database accepts only its application and reaches nothing (Egress
 # without rules).
@@ -459,7 +472,8 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: {{ m.name }}
+              app.kubernetes.io/name: {{ m.name | to_json }}
       ports:
         - protocol: TCP
           port: 5432
+{% endif %}

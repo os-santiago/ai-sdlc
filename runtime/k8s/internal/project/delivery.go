@@ -46,9 +46,16 @@ type Delivery struct {
 // DeliveryModule is one deliverable module: a tekton.modules entry built
 // into an image and rolled out to one container of one Deployment.
 type DeliveryModule struct {
-	// Name is the module directory, a key of tekton.modules; it also names
-	// the module's image repository in the registry.
+	// Name is the module directory, a key of tekton.modules, unless Path
+	// names the directory; it also names the module's image repository in
+	// the registry, hence a DNS label.
 	Name string `json:"name"`
+	// Path is the module directory the image is built from when it differs
+	// from Name: another key of tekton.modules, for example "." for a
+	// single-module repository whose pom.xml is at the root, whose name
+	// cannot be a DNS label. Empty (the default, omitted so manifests
+	// without it keep their canonical form and digest): Name.
+	Path string `json:"path,omitempty"`
 	// Paths select the module for a merge: a change to a matching path
 	// delivers it. Each glob is within one publication allow pattern.
 	Paths      []string `json:"paths"`
@@ -151,6 +158,15 @@ func (d Delivery) Module(name string) (DeliveryModule, bool) {
 	return DeliveryModule{}, false
 }
 
+// Source is the module directory the reviewed Maven pipelines build: Path,
+// or Name when Path is empty.
+func (module DeliveryModule) Source() string {
+	if module.Path != "" {
+		return module.Path
+	}
+	return module.Name
+}
+
 // SelectModules returns the modules a merge that changed the given paths
 // delivers, in declaration order: every module with a path glob matching a
 // changed path, or every module when none matches (for example a change to
@@ -239,13 +255,15 @@ func (d Delivery) validate(m Manifest) error {
 		len(d.Modules) == 0 || len(d.Modules) > MaxDeliveryModules {
 		return ErrManifest
 	}
-	names, deployments, nodePorts := map[string]bool{}, map[string]bool{}, map[int]bool{}
+	names, sources, deployments, nodePorts := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[int]bool{}
 	for _, module := range d.Modules {
-		if err := module.validate(m); err != nil || names[module.Name] || deployments[module.Deployment] ||
+		// One image per module directory: two modules built from the same
+		// directory would release one build under two names.
+		if err := module.validate(m); err != nil || names[module.Name] || sources[module.Source()] || deployments[module.Deployment] ||
 			(module.NodePort != 0 && nodePorts[module.NodePort]) {
 			return ErrManifest
 		}
-		names[module.Name], deployments[module.Deployment] = true, true
+		names[module.Name], sources[module.Source()], deployments[module.Deployment] = true, true, true
 		if module.NodePort != 0 {
 			nodePorts[module.NodePort] = true
 		}
@@ -256,7 +274,10 @@ func (d Delivery) validate(m Manifest) error {
 func (module DeliveryModule) validate(m Manifest) error {
 	// The module is built by the reviewed Maven pipeline, so it must be a
 	// declared tekton.modules entry (with its reviewed services and
-	// switches); it also names an image repository, hence a DNS label.
+	// switches), by Name or, when set, by Path; Name also names an image
+	// repository, hence a DNS label. A Path is a different key (a Path equal
+	// to Name would be a second spelling of the same module) and, as every
+	// tekton.modules key, a relative directory without dot segments or ".".
 	if m.Tekton == nil || !dnsLabel.MatchString(module.Name) || !dnsLabel.MatchString(module.Deployment) ||
 		!dnsLabel.MatchString(module.Container) || module.Port < 1 || module.Port > 65535 ||
 		(module.NodePort != 0 && (module.NodePort < MinDeliveryNodePort || module.NodePort > MaxDeliveryNodePort)) ||
@@ -264,7 +285,10 @@ func (module DeliveryModule) validate(m Manifest) error {
 		len(module.Smoke) == 0 || len(module.Smoke) > MaxDeliverySmoke {
 		return ErrManifest
 	}
-	if _, ok := m.Tekton.Modules[module.Name]; !ok {
+	if module.Path != "" && (module.Path == module.Name || !TektonTargetPath(module.Path, true)) {
+		return ErrManifest
+	}
+	if _, ok := m.Tekton.Modules[module.Source()]; !ok {
 		return ErrManifest
 	}
 	seen := map[string]bool{}

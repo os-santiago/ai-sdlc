@@ -149,6 +149,22 @@ Open the workflow of the required check and compare it with
    }
    ```
 
+   A formatting gate (Spotless `spotless:check`, Prettier `--check`, or
+   for Go `["sh", "-c", "files=$(gofmt -l .) && test -z \"$files\""]`,
+   which keeps gofmt's own failure; a check must exit non-zero on a
+   difference) belongs in the command too, but declare the matching
+   formatter as `verification.format`, so a candidate that is only
+   misformatted is formatted before verification instead of spending a
+   repair (see [the format step](operations/project-manifest-installation.md#the-format-step)).
+   For Maven with the dependency cache:
+
+   ```json
+   "format": {
+     "command": ["mvn", "-B", "-o", "-Dmaven.repo.local=/tmp/m2", "-Dmaven.repo.local.tail=/deps", "spotless:apply"],
+     "timeoutSeconds": 180
+   }
+   ```
+
 4. **Same toolchain version**, through `verification.image`.
 5. **One JUnit report within the parser's bounds**: at most 512 test cases
    (`MaxTests`), 64 MiB, names up to 1 KiB. The runner refuses a larger
@@ -480,3 +496,9 @@ JUnit report, and its install failed offline (`ENOTCACHED`).
   (`uses:` steps) is chosen by its name.
 - At most 512 test cases per report, a 600-second command timeout, a 1 GiB
   workspace for the tree and build output, and the publication limits above.
+- Production delivery (`--delivery`) builds Quarkus JVM fast-jars only, on
+  the reviewed JDK 25 runtime base, and the production role provisions no
+  database other than PostgreSQL. A single-module repository with `pom.xml`
+  at the root delivers through `delivery.modules[].path: "."`; its `%prod`
+  profile must start without other external services
+  ([production-delivery.md](operations/production-delivery.md#another-repository)).
