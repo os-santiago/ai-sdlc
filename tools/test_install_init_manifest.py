@@ -1938,7 +1938,7 @@ class OutputTests(unittest.TestCase):
                 with self.subTest(workflow=workflow):
                     # Trigger detection first, apart from job discovery.
                     events = document.get(True, document.get('on'))
-                    self.assertEqual(init._pull_request_trigger(init._read(workflow_file))[0],
+                    self.assertEqual(init._pull_request_trigger(init._read_workflow(workflow_file))[0],
                                      'pull_request' in events)
                     lenient = sorted(job['id'] for job in init._workflow_jobs(root))
                     # Without a choice to make, the jobs read stay usable.
@@ -1967,6 +1967,27 @@ class OutputTests(unittest.TestCase):
                 workflow = f'\ufeff{parent}:\n  build:{body}\non: [pull_request]\n'
                 with self.subTest(parent=parent, body=body):
                     self.check_writers(next(iter(FIXTURES)), workflow, reason, expected)
+
+    def test_bom_is_dropped_only_from_workflows(self):
+        # #1483: only the workflow reader drops a leading BOM. Other checkout
+        # files keep the text they had, so a BOM before the first property
+        # still hides it and project inference stays as on main.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            resources = root / 'src' / 'main' / 'resources'
+            resources.mkdir(parents=True)
+            properties = resources / 'application.properties'
+            url = 'spring.datasource.url=jdbc:postgresql://localhost/app\n'
+            properties.write_text('\ufeff' + url, encoding='utf-8')
+            self.assertEqual(init._read(properties), '\ufeff' + url)
+            self.assertIsNone(init._datasource(root, 'spring-boot org.postgresql'))
+            # Without the BOM the same property is read, as on main.
+            properties.write_text(url, encoding='utf-8')
+            self.assertEqual(init._datasource(root, 'spring-boot org.postgresql'), ('jdbc', 'app', 'spring'))
+            # Exactly one leading BOM is dropped from a workflow.
+            workflow = root / 'ci.yml'
+            workflow.write_text('\ufeff\ufeffon: [pull_request]\n', encoding='utf-8')
+            self.assertEqual(init._read_workflow(workflow), '\ufeffon: [pull_request]\n')
 
     def test_explicit_check_keeps_the_readable_jobs(self):
         # Only a writer that must choose refuses; with --check the block job

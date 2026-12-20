@@ -157,14 +157,12 @@ def _direct(path):
 
 def _read(path):
     """Bounded text of a regular file inside the checkout, or ''. No
-    component of the path may be a symbolic link. One leading UTF-8 byte
-    order mark is dropped: it is an encoding mark, never part of the first
-    key or token (#1483)."""
+    component of the path may be a symbolic link."""
     try:
         if not _direct(path) or not path.is_file():
             return ''
         with path.open('rb') as stream:
-            return stream.read(MAX_READ).decode('utf-8', 'replace').removeprefix('\ufeff')
+            return stream.read(MAX_READ).decode('utf-8', 'replace')
     except OSError:
         return ''
 
@@ -483,7 +481,7 @@ def _workflow_jobs(root, *, require_job_syntax=False):
         return jobs
     budget = MAX_WORKFLOW_BYTES
     for workflow in sorted(workflows)[:MAX_WORKFLOWS]:
-        text = _read(workflow)[:budget]
+        text = _read_workflow(workflow)[:budget]
         budget -= len(text)
         if budget <= 0:
             break
@@ -508,6 +506,14 @@ def _workflow_jobs(root, *, require_job_syntax=False):
             job['anonymousPulls'] = not job['reusable'] and _anonymous_pulls(environment + block)
             jobs.append(job)
     return jobs
+
+
+def _read_workflow(path):
+    """Bounded text of a workflow file, as _read, without one leading UTF-8
+    byte order mark: in YAML it is an encoding mark, never part of the first
+    key, so both the trigger scan and the job scan must not see it (#1483).
+    Other checkout files keep _read's text unchanged."""
+    return _read(path).removeprefix('\ufeff')
 
 
 def _significant(lines):
