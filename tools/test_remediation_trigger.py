@@ -903,6 +903,23 @@ class Credentials(Fixture):
         text = (self.tmp / 'decisions.json').read_text() + output + ' '.join(argv)
         self.assertNotIn(ISSUES_TOKEN, text)
 
+    def test_the_read_credential_is_read_once(self):
+        """The GitHub client is built from the validated snapshot: a second read could see a rotated
+        document for another repository."""
+        read = self.tmp / 'github-client.json'
+        read.write_text(credential_document())
+        real, seen = fetch.read_github_credential, []
+
+        def counting(path, repository=None):
+            seen.append(str(path))
+            return real(path, repository)
+        with mock.patch.object(fetch, 'read_github_credential', counting), \
+                mock.patch.object(fetch, 'GitHub', side_effect=lambda token: self.no_issues()) as client:
+            code, _, output = self.run_main('--token-file', str(read))
+        self.assertEqual(code, 0, output)
+        self.assertEqual(seen.count(str(read)), 1)
+        client.assert_called_once_with(ISSUES_TOKEN)
+
     def no_issues(self):
         index = rootpom.tree_index(rootpom.ROOT_ONLY, REPO)
         patcher = mock.patch.object(fetch, 'repository_index', lambda client, repository, revision=None: index)
@@ -1162,11 +1179,15 @@ class Example(unittest.TestCase):
         # The installer-managed GitHub credentials, mounted by reference (credential.json, #1542).
         volumes = {v['name']: v for v in pod['volumes']}
         self.assertEqual(volumes['github']['secret']['secretName'], 'ai-sdlc-github-client')
-        self.assertEqual(volumes['github-issues']['secret']['secretName'], 'ai-sdlc-publication-client')
-        for name in ('github', 'github-issues'):
-            self.assertEqual(volumes[name]['secret']['items'], [{'key': 'credential.json', 'path': 'credential.json'}])
+        self.assertEqual(volumes['github']['secret']['items'], [{'key': 'credential.json', 'path': 'credential.json'}])
         self.assertEqual(Path(parsed.token_file), Path(mounts['github']) / 'credential.json')
-        self.assertIn(f'# - {mounts["github-issues"]}/credential.json', (EXAMPLE_DIR / 'cronjob.yaml').read_text())
+        # The issues credential is mounted only for --mode create: in plan mode it is commented out.
+        self.assertNotIn('github-issues', volumes)
+        self.assertNotIn('github-issues', mounts)
+        self.assertIsNone(parsed.issues_token_file)
+        text = (EXAMPLE_DIR / 'cronjob.yaml').read_text()
+        self.assertIn('#     secretName: ai-sdlc-publication-client', text)
+        self.assertIn('# - /var/run/remediation-trigger/github-issues/credential.json', text)
 
     def test_configmap_script_uses_server_side_apply(self):
         """#1542: the code ConfigMap exceeds the 262,144-byte last-applied annotation of a client-side apply."""
@@ -1178,6 +1199,30 @@ class Example(unittest.TestCase):
             self.assertIn('--server-side', line)
             self.assertIn('--field-manager="$manager"', line)
         self.assertIn('manager=ai-sdlc-remediation-trigger', script)
+        # Run it against a recording kubectl: --force-conflicts only with the explicit --take-over opt-in.
+        import os
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir, log = Path(tmp) / 'bin', Path(tmp) / 'kubectl.log'
+            bin_dir.mkdir()
+            fake = bin_dir / 'kubectl'
+            fake.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$KUBECTL_LOG"\ncat > /dev/null\n')
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}', KUBECTL_LOG=str(log))
+            for argv, forced in ((['ns-a'], False), (['--take-over', 'ns-a'], True)):
+                log.write_text('')
+                done = subprocess.run(['sh', str(EXAMPLE_DIR / 'create-configmaps.sh'), *argv], cwd=ROOT, env=env,
+                                      stdin=subprocess.DEVNULL,
+                                      capture_output=True, text=True, check=False)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                calls = [line for line in log.read_text().splitlines() if line.startswith('apply')]
+                self.assertEqual(len(calls), 2)
+                for call in calls:
+                    self.assertIn('--server-side --field-manager=ai-sdlc-remediation-trigger', call)
+                    self.assertEqual('--force-conflicts' in call, forced)
+            done = subprocess.run(['sh', str(EXAMPLE_DIR / 'create-configmaps.sh'), '--force', 'ns-a'], cwd=ROOT,
+                                  env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            self.assertEqual(done.returncode, 2)
         shipped = re.findall(r'--from-file=(tools/[a-z_]+\.py)', script)
         size = sum((ROOT / path).stat().st_size for path in shipped)
         self.assertGreater(size, 262144, 'the reason for server-side apply still holds')

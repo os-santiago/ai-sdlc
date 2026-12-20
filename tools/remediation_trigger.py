@@ -530,6 +530,7 @@ def plan_summary(output_dir, repository):
         'replanned': [{'number': u['number'], 'title': clean(u.get('title'), 200), 'armed': bool(u.get('armed'))}
                       for u in plan.get('updates') or [] if isinstance(u, dict) and type(u.get('number')) is int],
         'updated': [{'number': u['number'], 'updated': u.get('updated') is True,
+                     **({'reason': clean(u['reason'], 200)} if isinstance(u.get('reason'), str) else {}),
                      'url': f'https://github.com/{repository}/issues/{u["number"]}'}
                     for u in updated if isinstance(u, dict) and type(u.get('number')) is int],
     }
@@ -752,11 +753,16 @@ def check_credentials(args, mapping):
     """Each GitHub credential file holds a plain token or the installer-managed credential.json
     document (vuln_fetch.read_github_credential). A document is scoped to one repository, so every
     mapped repository must be that one; the issues credential's account must be --intake-login, the
-    only account whose markers de-duplicate. Nothing of either file is logged."""
+    only account whose markers de-duplicate. Nothing of either file is logged. Returns the validated
+    read credential (or None): the trigger's GitHub client is built from that snapshot, never from a
+    second read of the file, so a rotation in between cannot bring in another repository's document."""
+    validated = None
     for path, what in ((args.token_file, 'the read credential'), (args.issues_token_file, 'the issues credential')):
         if not path:
             continue
         credential = fetch.read_github_credential(path)
+        if path == args.token_file and what == 'the read credential':
+            validated = credential
         if credential['repository'] is not None:
             others = sorted({c['repository'] for c in mapping['components'].values()} - {credential['repository']})
             if others:
@@ -765,6 +771,7 @@ def check_credentials(args, mapping):
         if (path == args.issues_token_file and credential['actorLogin'] and args.intake_login
                 and credential['actorLogin'].lower() != args.intake_login.lower()):
             raise TriggerError('the issues credential belongs to another account than --intake-login')
+    return validated
 
 
 def main(argv=None, ortelius_opener=None, lightwell_opener=None, github=None, runner=run_intake):
@@ -790,14 +797,12 @@ def main(argv=None, ortelius_opener=None, lightwell_opener=None, github=None, ru
                 'intakeLogin': args.intake_login}
     try:
         mapping = load_mapping(args.mapping)
-        if args.token_file or args.issues_token_file:
-            check_credentials(args, mapping)
+        read_credential = check_credentials(args, mapping) if (args.token_file or args.issues_token_file) else None
         ortelius = ortelius_client.Ortelius(args.ortelius_url, opener=ortelius_opener, user_agent='ai-sdlc-remediation-trigger')
         if args.ortelius_user:
             ortelius.login(args.ortelius_user, ortelius_client.read_password(args.ortelius_password_file))
         if github is None and (args.token_file or args.gh):
-            github = fetch.GitHub(fetch.read_github_credential(args.token_file)['token'] if args.token_file
-                                  else fetch.gh_token())
+            github = fetch.GitHub(read_credential['token'] if args.token_file else fetch.gh_token())
         log = evaluate(settings, mapping, ortelius, github=github, lightwell_opener=lightwell_opener, runner=runner)
     except (TriggerError, ortelius_client.OrteliusError, fetch.FetchError) as error:
         print(f'remediation-trigger: {error}', file=sys.stderr)

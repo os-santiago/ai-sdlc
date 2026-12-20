@@ -406,20 +406,24 @@ Other decisions are:
 - **Credentials.** The Lightwell token and the Ortelius password come from
   two Secrets, each created from a file (commands in the manifest header).
   The GitHub credentials are the installer-managed `credential.json` Secrets,
-  mounted by reference, so nobody reads or copies them:
-  `ai-sdlc-github-client` for reads, and `ai-sdlc-publication-client`
-  (optional) for `create`. Both exist in `ai-sdlc-runtime` only, so the
-  example runs there. Each document is scoped to the installation's
+  mounted by reference, so nobody reads or copies them. `ai-sdlc-github-client`
+  is for reads. `ai-sdlc-publication-client` is for `create`; its volume and
+  mount stay commented out until you switch to `create`, so plan and dry-run
+  never mount an issues credential. Both Secrets exist in `ai-sdlc-runtime`
+  only, so the example runs there. Each document is scoped to the installation's
   repository, so the mapping may list only that repository. `--intake-login`
   must be the document's account (`actorLogin`). The trigger refuses either
-  mismatch before its first request. A Secret made from plain token files
-  still works, for another namespace or repository.
+  mismatch before its first request, and builds its GitHub client from the
+  credential it validated, without reading the file again. A Secret made
+  from plain token files still works, for another namespace or repository.
 - **ConfigMaps.** The script applies them server-side (`kubectl apply
-  --server-side --field-manager=ai-sdlc-remediation-trigger
-  --force-conflicts`). The code ConfigMap, about 360 KB, is larger than the
-  262,144-byte `last-applied-configuration` annotation of a client-side apply.
-  `--force-conflicts` takes over the keys of a ConfigMap created by an earlier
-  client-side apply.
+  --server-side --field-manager=ai-sdlc-remediation-trigger`). The code
+  ConfigMap, about 360 KB, is larger than the 262,144-byte
+  `last-applied-configuration` annotation of a client-side apply. A field
+  that another manager owns, for example from an earlier client-side apply
+  or a manual edit, makes the apply fail with a conflict. To take those keys
+  over, run `create-configmaps.sh --take-over NS`. This explicit opt-in adds
+  `--force-conflicts`, so review what the other manager set first.
 - **Network.** The NetworkPolicy allows only DNS, port 443 (the feed Route and
   GitHub), and the Ortelius API Service (`http://ortelius.ortelius.svc:8080`) in the `ortelius` namespace.
 
@@ -485,8 +489,10 @@ Observed on a demo install of v12.0.556:
   It arms the advised override only under the example policy and contract
   above, with the `known_affected` version that the BOM really manages. An
   issue filed unarmed before that (for example by an older catalog or policy)
-  is re-planned in place on the next `create` run while it stays open, unarmed
-  and authored by the intake account. A closed issue stays closed.
+  is re-planned in place on the next `create` run. That requires the issue to
+  stay open, unarmed and authored by the intake account, unedited since the
+  listing, and with a label history that only the intake account wrote and
+  that never held the trigger label. A closed issue stays closed.
 - **Lookup.** Ortelius has no query by purl or CVE. The trigger reads every
   deployed or affected release on each run, which suits demo-scale
   inventories (bounded to 500 releases). `affectedReleases` reports only each
@@ -531,7 +537,7 @@ CI job `inventory-remediation / test`
   - mapping refusals
   - the CronJob, including the credential Secrets mounted by reference, and
     the ConfigMap script against the modules actually imported, applied
-    server-side
+    server-side, with `--force-conflicts` only under `--take-over`
 - `tools/test_inventory_publish.py`:
   - payloads and call order, the existence check before the POST, and the
     content SHA fields in the sync

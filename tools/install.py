@@ -1335,11 +1335,12 @@ def _main(argv, stack):
             # cannot turn off its own approval gate.
             delivery['approval'] = {'required': True, **({'timeoutHours': args.delivery_approval_timeout_hours}
                                                          if args.delivery_approval_timeout_hours is not None else {})}
-    intake_plan = None
+    intake_plan = intake_policy = None
     if args.vulnerability_intake or args.vulnerability_intake_login is not None or args.vulnerability_intake_policy is not None:
-        # Offline and before any effect: the options and the rendering.
+        # Offline and before any effect: the options and the rendering. The
+        # policy file is read once here; install applies this document.
         import vulnerability_intake_install
-        intake_plan = vulnerability_intake_install.installer_plan(args)
+        intake_plan, intake_policy = vulnerability_intake_install.installer_prepare(args)
     # Derived when the console links production and none was given; refused
     # before any effect when it cannot be.
     production_source = production_reason = None
@@ -2206,8 +2207,8 @@ def _main(argv, stack):
                                                                     intake_endpoints,
                                                                     **({'storage_class': args.storage_class}
                                                                        if args.storage_class else {}),
-                                                                    **({'policy_path': args.vulnerability_intake_policy}
-                                                                       if args.vulnerability_intake_policy else {}))
+                                                                    **({'policy_document': intake_policy}
+                                                                       if intake_policy is not None else {}))
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).

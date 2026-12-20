@@ -42,6 +42,11 @@ def as_issue(rendered, number=NUMBER, state='open', login=LOGIN, extra_labels=('
             'title': rendered['title'], 'labels': [{'name': n} for n in list(rendered['labels']) + list(extra_labels)]}
 
 
+def events(labels, actor=LOGIN, extra=()):
+    """The issue events of an issue filed with labels by actor (GitHub emits one labeled event each)."""
+    return [{'event': 'labeled', 'actor': {'login': actor}, 'label': {'name': n}} for n in labels] + list(extra)
+
+
 class Replan(RecordedRepository, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -51,39 +56,43 @@ class Replan(RecordedRepository, unittest.TestCase):
         self.assertEqual((self.unarmed['kind'], self.unarmed['armed']), ('dependency-update', False))
         self.trigger = issues.load_policy(ENABLED)['triggerLabel']
 
-    def test_an_unarmed_intake_issue_is_updated_with_the_armed_plan(self):
-        result, doc = run(ENABLED, [as_issue(self.unarmed)])
+    def test_an_unarmed_intake_issue_is_planned_as_an_armed_update(self):
+        listed = as_issue(self.unarmed)
+        result, doc = run(ENABLED, [listed])
         self.assertEqual(result['issues'], [])
         [update] = result['updates']
         self.assertEqual((update['number'], update['kind'], update['armed']), (NUMBER, 'advised-override', True))
         self.assertEqual(update['findings'], [by_name(doc, OTEL)['fingerprint']])
         self.assertIn('<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->', update['body'])
-        # The armed labels, plus the label a person added; the unarmed dependency label is replaced.
-        self.assertEqual(update['labels'], ['security', 'vulnerability-intake', self.trigger, 'team-payments'])
+        # The rendered labels only: the writer merges them with the issue's labels as read just before the update.
+        self.assertEqual(update['labels'], ['security', 'vulnerability-intake', self.trigger])
+        self.assertEqual(update['snapshot'], issues.snapshot(listed))
         [skipped] = result['skipped']
-        self.assertIn(f'#{NUMBER} (open, unarmed); re-planned as an armed update', skipped['reason'])
+        self.assertIn(f'#{NUMBER} (open, unarmed); planned as an armed update', skipped['reason'])
 
     def test_the_update_is_the_same_rendering_as_a_new_issue(self):
         fresh, _ = run(ENABLED, [])
         [update] = run(ENABLED, [as_issue(self.unarmed)])[0]['updates']
-        for key in ('title', 'body', 'kind', 'severity', 'findings'):
+        for key in ('title', 'body', 'kind', 'severity', 'findings', 'labels'):
             self.assertEqual(update[key], fresh['issues'][0][key], key)
 
     def test_idempotent_once_updated(self):
         [update] = run(ENABLED, [as_issue(self.unarmed)])[0]['updates']
-        updated = dict(as_issue(update), labels=[{'name': n} for n in update['labels']])
-        result, _ = run(ENABLED, [updated])
+        result, _ = run(ENABLED, [as_issue(update)])
         self.assertEqual((result['issues'], result['updates']), ([], []))
         self.assertIn(f'already filed as #{NUMBER} (open)', result['skipped'][0]['reason'])
 
     def test_never_replanned(self):
+        other = 'f' * 64
         cases = {
             'closed': as_issue(self.unarmed, state='closed'),
             'armed by a person': as_issue(dict(self.unarmed, labels=self.unarmed['labels'] + [self.trigger])),
-            # A maintainer keeps an issue out of re-planning by removing its unarmed label; an issue someone
-            # disarmed by removing the trigger label carries no unarmed label either.
             'without the unarmed label': as_issue(dict(self.unarmed, labels=['security', 'vulnerability-intake'])),
             'without a marker': dict(as_issue(self.unarmed), body='no markers'),
+            # Exact markers: an issue that also carries a finding the report no longer holds is left alone, or
+            # the update would drop that finding's marker.
+            'a marker the report does not hold': dict(as_issue(self.unarmed),
+                                                      body=self.unarmed['body'] + f'<!-- ai-sdlc-finding: {other} -->\n'),
         }
         for name, issue in cases.items():
             with self.subTest(name):
@@ -93,6 +102,13 @@ class Replan(RecordedRepository, unittest.TestCase):
                     self.assertEqual(result['issues'], [])
                     self.assertTrue(result['skipped'][0]['reason'].startswith(f'already filed as #{NUMBER}'))
 
+    def test_a_marker_another_intake_issue_carries_is_never_replanned(self):
+        for state in ('open', 'closed'):
+            with self.subTest(state=state):
+                other = as_issue(self.unarmed, number=7, state=state, extra_labels=())
+                result, _ = run(ENABLED, [as_issue(self.unarmed), other])
+                self.assertEqual((result['issues'], result['updates']), ([], []))
+
     def test_another_authors_issue_is_never_touched(self):
         result, _ = run(ENABLED, [as_issue(self.unarmed, login='someone-else')])
         self.assertEqual(result['updates'], [])
@@ -100,19 +116,13 @@ class Replan(RecordedRepository, unittest.TestCase):
         self.assertEqual([i['armed'] for i in result['issues']], [True])
 
     def test_not_without_an_intake_login(self):
-        policy = dict(ENABLED, intakeLogin=None)
-        result, _ = run(policy, [as_issue(self.unarmed)])
+        result, _ = run(dict(ENABLED, intakeLogin=None), [as_issue(self.unarmed)])
         self.assertEqual(result['updates'], [])
 
     def test_not_when_no_path_arms_it_now(self):
         result, _ = run(POLICY, [as_issue(self.unarmed)])
         self.assertEqual((result['issues'], result['updates']), ([], []))
         self.assertEqual(result['skipped'][0]['reason'], f'already filed as #{NUMBER} (open)')
-
-    def test_not_when_another_intake_issue_carries_the_finding(self):
-        other = as_issue(self.unarmed, number=7, state='closed')
-        result, _ = run(ENABLED, [as_issue(self.unarmed), other])
-        self.assertEqual((result['issues'], result['updates']), ([], []))
 
     def test_updates_count_towards_the_run_limit(self):
         result, _ = run(dict(ENABLED, maxIssuesPerRun=0), [as_issue(self.unarmed)])
@@ -125,14 +135,27 @@ class Replan(RecordedRepository, unittest.TestCase):
         self.assertFalse(issues.may_arm(finding, issues.load_policy(POLICY)))
         self.assertFalse(issues.may_arm(finding, issues.load_policy({'schema': issues.POLICY_SCHEMA})))
 
+    def test_wrongly_typed_policy_values_are_policy_errors(self):
+        for change in ({'maxIssuesPerRun': {}}, {'maxIssuesPerRun': []}, {'triggerLabel': {}}, {'triggerLabel': 7},
+                       {'intakeLogin': {}}, {'minSeverity': {}}, {'trigger': {'fixTypes': 7}},
+                       {'labels': {'base': 7}}, {'dependencyTrigger': {'ecosystems': 'maven'}}):
+            with self.subTest(change=change), self.assertRaises(issues.PolicyError):
+                issues.load_policy(dict({'schema': issues.POLICY_SCHEMA}, **change))
+
 
 class FakeGitHub:
-    def __init__(self, current):
-        self.current, self.calls = current, []
+    def __init__(self, current, history=None):
+        self.current, self.history, self.calls = current, history, []
 
     def get_json(self, path):
         self.calls.append(('GET', path))
         return copy.deepcopy(self.current)
+
+    def get_pages(self, path, max_pages=30):
+        self.calls.append(('PAGES', path, max_pages))
+        if isinstance(self.history, Exception):
+            raise self.history
+        return copy.deepcopy(self.history)
 
     def patch_json(self, path, body):
         self.calls.append(('PATCH', path, body))
@@ -147,37 +170,85 @@ class Update(RecordedRepository, unittest.TestCase):
         super().setUp()
         [self.unarmed] = run(POLICY, [])[0]['issues']
         self.policy = issues.load_policy(ENABLED)
-        self.plan = run(ENABLED, [as_issue(self.unarmed)])[0]
+        self.trigger = self.policy['triggerLabel']
+        self.listed = as_issue(self.unarmed)
+        self.plan = run(ENABLED, [self.listed])[0]
+        self.filed = events(self.unarmed['labels'] + ['team-payments'])
 
-    def test_one_patch_sets_title_body_and_labels(self):
-        client = FakeGitHub(as_issue(self.unarmed, extra_labels=('team-payments', 'added-later')))
+    def apply(self, current, history=None):
+        client = FakeGitHub(current, self.filed if history is None else history)
         [done] = issues.update(client, 'os-santiago/otel-example-quarkus', self.plan, self.policy)
-        self.assertTrue(done['updated'])
-        [get, patch] = client.calls
+        return done, client
+
+    def test_one_patch_sets_title_body_and_the_fresh_labels(self):
+        # Since the listing a person removed team-payments and added added-later: the fresh labels count.
+        fresh = dict(self.listed, labels=[{'name': n} for n in self.unarmed['labels'] + ['added-later']])
+        done, client = self.apply(fresh)
+        self.assertTrue(done['updated'], done)
+        [get, pages, patch] = client.calls
         self.assertEqual(get, ('GET', f'/repos/os-santiago/otel-example-quarkus/issues/{NUMBER}'))
-        self.assertEqual(patch[1], f'/repos/os-santiago/otel-example-quarkus/issues/{NUMBER}')
+        self.assertEqual(pages, ('PAGES', f'/repos/os-santiago/otel-example-quarkus/issues/{NUMBER}/events?per_page=100',
+                                 issues.MAX_EVENT_PAGES))
         self.assertEqual(set(patch[2]), {'title', 'body', 'labels'})
         self.assertEqual(patch[2]['body'], self.plan['updates'][0]['body'])
-        # Labels are recomputed from the issue as read now: a label added since the listing is kept.
-        self.assertEqual(patch[2]['labels'], ['security', 'vulnerability-intake', self.policy['triggerLabel'],
-                                              'team-payments', 'added-later'])
+        self.assertEqual(patch[2]['labels'], ['security', 'vulnerability-intake', self.trigger, 'added-later'])
 
     def test_an_issue_changed_since_the_listing_is_left_alone(self):
+        other = 'f' * 64
         changed = {
             'closed': as_issue(self.unarmed, state='closed'),
-            'armed': as_issue(dict(self.unarmed, labels=self.unarmed['labels'] + [self.policy['triggerLabel']])),
+            'armed': as_issue(dict(self.unarmed, labels=self.unarmed['labels'] + [self.trigger])),
             'another author': as_issue(self.unarmed, login='someone-else'),
-            'marker removed': dict(as_issue(self.unarmed), body='edited'),
+            'maintainer notes': dict(self.listed, body=self.listed['body'] + '\nNote: blocked on the vendor.\n'),
+            'retitled': dict(self.listed, title='Investigate first'),
+            'marker removed': dict(self.listed, body='edited'),
+            'marker added': dict(self.listed, body=self.listed['body'] + f'<!-- ai-sdlc-finding: {other} -->\n'),
         }
         for name, current in changed.items():
             with self.subTest(name):
-                client = FakeGitHub(current)
-                [done] = issues.update(client, 'os-santiago/otel-example-quarkus', self.plan, self.policy)
+                done, client = self.apply(current)
                 self.assertFalse(done['updated'])
-                self.assertEqual([c[0] for c in client.calls], ['GET'])
+                self.assertNotIn('PATCH', [c[0] for c in client.calls])
+
+    def test_untrusted_label_history_is_refused(self):
+        dependency = self.policy['labels']['dependency']
+        histories = {
+            # An armed issue a person disarmed: the trigger label removed and the unarmed label added back.
+            'human disarm with the unarmed label restored': events(
+                ['security', 'vulnerability-intake', self.trigger],
+                extra=[{'event': 'unlabeled', 'actor': {'login': 'maintainer'}, 'label': {'name': self.trigger}},
+                       {'event': 'labeled', 'actor': {'login': 'maintainer'}, 'label': {'name': dependency}}]),
+            'a label edited by another account': self.filed + [
+                {'event': 'labeled', 'actor': {'login': 'maintainer'}, 'label': {'name': 'team-payments'}}],
+            'the trigger label added in the past, even by the intake': self.filed + events(
+                [self.trigger]) + [{'event': 'unlabeled', 'actor': {'login': LOGIN}, 'label': {'name': self.trigger}}],
+            'an unreadable label event': self.filed + [{'event': 'labeled', 'actor': None, 'label': {'name': 'x'}}],
+            'an unreadable event': self.filed + ['labeled'],
+            'not a list': {'events': []},
+        }
+        for name, history in histories.items():
+            with self.subTest(name):
+                done, client = self.apply(self.listed, history)
+                self.assertFalse(done['updated'])
+                self.assertTrue(done['reason'])
+                self.assertNotIn('PATCH', [c[0] for c in client.calls])
+
+    def test_a_history_that_cannot_be_read_is_refused(self):
+        for error in (RuntimeError('GitHub listing exceeded the page bound'), OSError('reset'), ValueError('json')):
+            with self.subTest(error=error):
+                done, client = self.apply(self.listed, error)
+                self.assertFalse(done['updated'])
+                self.assertIn('label history is not readable', done['reason'])
+                self.assertNotIn('PATCH', [c[0] for c in client.calls])
+
+    def test_other_events_do_not_count(self):
+        history = self.filed + [{'event': 'commented', 'actor': {'login': 'maintainer'}},
+                                {'event': 'mentioned', 'actor': {'login': 'someone'}}]
+        done, _ = self.apply(self.listed, history)
+        self.assertTrue(done['updated'], done)
 
     def test_a_failed_patch_fails_the_run(self):
-        client = FakeGitHub(as_issue(self.unarmed))
+        client = FakeGitHub(self.listed, self.filed)
         client.patch_json = lambda path, body: (403, {})
         with self.assertRaisesRegex(RuntimeError, 'Issue update failed'):
             issues.update(client, 'os-santiago/otel-example-quarkus', self.plan, self.policy)
@@ -185,13 +256,13 @@ class Update(RecordedRepository, unittest.TestCase):
     def test_issues_create_cli_applies_the_update(self):
         """`issues --create` re-plans and updates through the issues credential; nothing new is filed."""
         doc = otel_document()
-        client = FakeGitHub(as_issue(self.unarmed))
+        client = FakeGitHub(self.listed, self.filed)
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / 'findings.json').write_text(json.dumps(doc))
             (tmp / 'policy.json').write_text(json.dumps(ENABLED))
             (tmp / 'project.json').write_text(json.dumps(CONTRACT))
-            (tmp / 'existing.json').write_text(json.dumps([as_issue(self.unarmed)]))
+            (tmp / 'existing.json').write_text(json.dumps([self.listed]))
             (tmp / 'maven.config').write_text('-B\n')
             (tmp / 'issues-token').write_text('fixture_issues_token_for_tests\n')  # a plain test value
             err = io.StringIO()
@@ -210,7 +281,7 @@ class Update(RecordedRepository, unittest.TestCase):
         self.assertEqual(plan['created'], [])
         self.assertEqual([(u['number'], u['updated']) for u in plan['updated']], [(NUMBER, True)])
         self.assertEqual(summary['updates'], [f'#{NUMBER} {plan["updates"][0]["title"]}'])
-        self.assertEqual([c[0] for c in client.calls], ['GET', 'PATCH'])
+        self.assertEqual([c[0] for c in client.calls], ['GET', 'PAGES', 'PATCH'])
 
 
 if __name__ == '__main__':

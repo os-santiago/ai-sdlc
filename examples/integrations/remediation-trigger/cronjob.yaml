@@ -5,13 +5,13 @@
 # Run it in a namespace the Ortelius API NetworkPolicy admits (the demo install allows ai-sdlc-runtime,
 # ai-sdlc-ci and ai-sdlc-vuln-intake): Ortelius login is not a security boundary, so network isolation is.
 # GitHub credentials: by default the installer-managed credential.json Secrets, mounted by reference
-# (nobody reads or copies them): ai-sdlc-github-client for reads and ai-sdlc-publication-client for
-# --mode create. They exist in ai-sdlc-runtime only, so apply this example with -n ai-sdlc-runtime
+# (nobody reads or copies them): ai-sdlc-github-client for reads and, only when switching to
+# --mode create, ai-sdlc-publication-client (commented out below until then). They exist in ai-sdlc-runtime only, so apply this example with -n ai-sdlc-runtime
 # (the Ortelius API NetworkPolicy of the demo install admits it). Each document is scoped to the installation's
 # repository: the mapping may list only that repository, and --intake-login must be the document's
 # account (actorLogin). The trigger refuses either mismatch before any request.
 # Alternative, for another namespace or repository: one Secret made from plain token files, set as
-# the github volume's secretName (drop its items and the github-issues volume), with the arguments
+# the github volume's secretName (drop its items; leave github-issues commented out), with the arguments
 # changed to /var/run/remediation-trigger/github/token and .../github/issues-token:
 #   kubectl -n NS create secret generic remediation-trigger-github --from-file=token=GITHUB_READ_TOKEN_FILE \
 #     --from-file=issues-token=GITHUB_ISSUES_TOKEN_FILE
@@ -79,7 +79,8 @@ spec:
                 - INTAKE_ACCOUNT
                 - --mode
                 - plan
-                # For --mode create also pass:
+                # For --mode create only: also pass these two arguments and uncomment the github-issues
+                # volumeMount and volume below. Plan and dry-run never mount the issues credential.
                 # - --issues-token-file
                 # - /var/run/remediation-trigger/github-issues/credential.json
               env:
@@ -115,9 +116,10 @@ spec:
                 - name: github
                   mountPath: /var/run/remediation-trigger/github
                   readOnly: true
-                - name: github-issues
-                  mountPath: /var/run/remediation-trigger/github-issues
-                  readOnly: true
+                # --mode create only:
+                # - name: github-issues
+                #   mountPath: /var/run/remediation-trigger/github-issues
+                #   readOnly: true
                 - name: tmp
                   mountPath: /tmp
           volumes:
@@ -142,16 +144,14 @@ spec:
                 items:
                   - key: credential.json
                     path: credential.json
-            - name: github-issues
-              secret:
-                secretName: ai-sdlc-publication-client
-                defaultMode: 0440
-                # Optional: plan and dry-run need no issues credential, and an install without
-                # publication has no such Secret.
-                optional: true
-                items:
-                  - key: credential.json
-                    path: credential.json
+            # --mode create only (Issues: write; the installer's publication credential):
+            # - name: github-issues
+            #   secret:
+            #     secretName: ai-sdlc-publication-client
+            #     defaultMode: 0440
+            #     items:
+            #       - key: credential.json
+            #         path: credential.json
             - name: tmp
               emptyDir:
                 sizeLimit: 64Mi
