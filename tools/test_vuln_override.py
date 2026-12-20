@@ -32,9 +32,20 @@ ADVISORY = ('GHSA-ccrj-gw8r-854m', 'CVE-2026-118259')
 SOURCES = ['dependabot/dependabot', 'lightwell/csaf-vex']
 
 
+# The recorded quarkus-bom manages io.quarkus:quarkus-opentelemetry, an artifact built against
+# io.opentelemetry internals (advisedOverride.dependents), so an override of the family is armed only with
+# a compatibility entry for the platform release and family version. The arming tests below record one for
+# the fixture's releases, to exercise the other gates; CompatibilityTests covers the gate itself, and the
+# live case (quarkus-bom 3.33.5 with opentelemetry-bom 1.67.0) is in fact incompatible.
+FIXTURE_COMPATIBLE = {'platform': 'io.quarkus.platform:quarkus-bom', 'platformVersion': '3.32.1',
+                      'bom': 'io.opentelemetry:opentelemetry-bom', 'version': '1.67.0',
+                      'evidence': 'test fixture: the arming tests record this pair to exercise the other gates'}
+
+
 def override_policy(**settings):
     return dict(POLICY, dependencyTrigger=dict(POLICY['dependencyTrigger'], allowedSources=SOURCES),
-                advisedOverride={'enabled': True, 'allowedSources': SOURCES, 'minSeverity': 'medium', **settings})
+                advisedOverride={'enabled': True, 'allowedSources': SOURCES, 'minSeverity': 'medium',
+                                 'compatible': [FIXTURE_COMPATIBLE], **settings})
 
 
 ENABLED = override_policy()
@@ -83,7 +94,8 @@ def context(doc, policy, manifest=None, repository=None):
     override = policy['advisedOverride']
     return platform.prepare(doc['findings'], lambda path: pom() if manifest is None else manifest,
                             repository or platform.MavenRepository(directory=RECORDED),
-                            override_boms=override['boms'] if override['enabled'] else None)
+                            override_boms=override['boms'] if override['enabled'] else None,
+                            override_dependents=override['dependents'])
 
 
 def run_plan(policy=ENABLED, project=CONTRACT, doc=None, manifest=None, repository=None, existing=()):
@@ -173,7 +185,8 @@ class OtelOverrideTests(RecordedRepository, unittest.TestCase):
         # The platform upgrade is planned as before, next to the override.
         self.assertEqual([i['kind'] for i in result['issues']], ['platform-upgrade', 'advised-override'])
         self.assertEqual(result['overrides'], [{'manifest': 'pom.xml', 'bom': OTEL_BOM, 'version': '1.67.0', 'armed': True,
-                                                'covers': [by_name(doc, OTEL)['id']], 'reason': None}])
+                                                'covers': [by_name(doc, OTEL)['id']], 'reason': None, 'refusal': None}])
+        self.assertNotIn('## Compatibility', body)
         self.assertTrue(any(OTEL in w and 'an advised override issue covers it' in w for w in result['warnings']))
         self.assertFalse(any(OTEL in w and 'keeps the per-package path' in w for w in result['warnings']))
 
@@ -203,7 +216,11 @@ class OtelOverrideTests(RecordedRepository, unittest.TestCase):
     def test_policy_validation(self):
         self.assertEqual(issues.load_policy(None)['advisedOverride'],
                          {'enabled': False, 'allowedSources': [], 'minSeverity': 'high',
-                          'boms': {'io.opentelemetry': OTEL_BOM}})
+                          'boms': {'io.opentelemetry': OTEL_BOM},
+                          'dependents': {'io.opentelemetry': ['io.quarkus:quarkus-opentelemetry*',
+                                                              'io.quarkus:quarkus-micrometer-opentelemetry*',
+                                                              'io.opentelemetry.instrumentation:*']},
+                          'compatible': []})
         # The override's own minimum never changes the global gates.
         loaded = issues.load_policy(ENABLED)
         self.assertEqual((loaded['dependencyTrigger']['minSeverity'], loaded['trigger']['minSeverity']), ('high', 'high'))
@@ -403,6 +420,120 @@ class GatedTargetTests(RecordedRepository, unittest.TestCase):
             excluded_finding(doc)['severity'] = 'medium'
             result, _ = run_plan(doc=doc, repository=repository)
         self.assertEqual([(o['version'], o['armed']) for o in result['overrides']], [('1.68.0', False)])
+
+
+class CompatibilityTests(RecordedRepository, unittest.TestCase):
+    """An advised override is armed only when no BOM import of the module manages an artifact built
+    against the family (advisedOverride.dependents), or a reviewed advisedOverride.compatible entry names
+    that platform release and the family version. The live case: quarkus-bom 3.33.5 manages
+    io.quarkus:quarkus-opentelemetry, and with opentelemetry-bom 1.67.0 imported ahead of it Quarkus
+    fails to start (NoSuchMethodError on ExporterBuilderUtil.validateEndpoint). The recorded 3.32.1
+    manages it too."""
+
+    REASON = ('override not armed: quarkus-bom 3.32.1 manages io.quarkus:quarkus-opentelemetry, which depends on '
+              'io.opentelemetry internals; no compatibility evidence for opentelemetry-bom 1.67.0 '
+              '(advisedOverride.compatible)')
+
+    def assertRefusedUnarmed(self, result, doc, reason=REASON):
+        issue = holder(result, doc)
+        self.assertEqual(issue['kind'], 'advised-override')  # still filed, so a person sees it
+        self.assertFalse(issue['armed'])
+        self.assertIn('dependency-update', issue['labels'])
+        self.assertNotIn(issues.load_policy(ENABLED)['triggerLabel'], issue['labels'])
+        self.assertEqual([(o['armed'], o['reason'], o['refusal']) for o in result['overrides']],
+                         [(False, None, reason)])
+        self.assertIn(f'pom.xml: advised override for {OTEL} {reason}', result['warnings'])
+        self.assertIn('## Compatibility\n\nThe intake filed this issue unarmed: '
+                      + reason.removeprefix('override not armed: '), issue['body'])
+        self.assertEqual(OPERATIONAL.findall(issue['body']), [])
+        # The marker is unchanged: arming it later (a person adding the label) is a reviewed decision.
+        self.assertIn(MARKER_LINE + '\n', issue['body'])
+
+    def without_dependent(self):
+        """The recorded repository with the installed quarkus-bom managing no io.quarkus:quarkus-opentelemetry."""
+        path = Path(RECORDED) / 'io/quarkus/platform/quarkus-bom/3.32.1/quarkus-bom-3.32.1.pom'
+        text = path.read_text()
+        trimmed = re.sub(r'\s*<dependency>\s*<groupId>io\.quarkus</groupId>\s*<artifactId>quarkus-opentelemetry'
+                         r'</artifactId>\s*<version>[^<]*</version>\s*</dependency>', '', text)
+        self.assertNotEqual(trimmed, text)
+        path.write_text(trimmed)
+
+    def test_the_demo_case_is_filed_unarmed_with_the_reason(self):
+        result, doc = run_plan(override_policy(compatible=[]))
+        self.assertRefusedUnarmed(result, doc)
+        # The default policy names the dependents; nothing else (gates, contract) is the cause.
+        self.assertEqual(issues.load_policy(override_policy())['advisedOverride']['dependents'],
+                         platform.DEFAULT_OVERRIDE_DEPENDENTS)
+
+    def test_a_compatibility_entry_permits_arming(self):
+        result, doc = run_plan(override_policy(compatible=[FIXTURE_COMPATIBLE]))
+        self.assertTrue(holder(result, doc)['armed'])
+        self.assertEqual([(o['armed'], o['refusal']) for o in result['overrides']], [(True, None)])
+
+    def test_an_entry_for_other_releases_does_not_permit_arming(self):
+        for field, value in (('platformVersion', '3.33.5'), ('version', '1.66.0'),
+                             ('platform', 'io.quarkus:quarkus-bom'), ('bom', 'io.opentelemetry:opentelemetry-api')):
+            with self.subTest(field=field):
+                result, doc = run_plan(override_policy(compatible=[dict(FIXTURE_COMPATIBLE, **{field: value})]))
+                self.assertRefusedUnarmed(result, doc)
+
+    def test_without_a_platform_managed_dependent_the_override_arms(self):
+        self.without_dependent()
+        result, doc = run_plan(override_policy(compatible=[]))
+        self.assertTrue(holder(result, doc)['armed'])
+        self.assertEqual([(o['armed'], o['refusal']) for o in result['overrides']], [(True, None)])
+        self.assertFalse(any('compatibility' in w for w in result['warnings']))
+
+    def test_a_family_without_dependents_in_the_mapping_arms(self):
+        result, doc = run_plan(override_policy(compatible=[], dependents={}))
+        self.assertTrue(holder(result, doc)['armed'])
+
+    def test_the_refusal_comes_before_the_other_gates(self):
+        result, doc = run_plan(override_policy(compatible=[], allowedSources=['lightwell/csaf-vex']))
+        self.assertRefusedUnarmed(result, doc)
+        self.assertFalse(any('allowedSources' in w for w in result['warnings']))
+
+    def test_dependents_matching(self):
+        managed = platform.Managed({'io.quarkus:quarkus-opentelemetry': '3.32.1',
+                                    'io.quarkus:quarkus-opentelemetry-deployment': '3.32.1',
+                                    'io.quarkus:quarkus-opentelemetry-exporter-otlp': None,
+                                    'io.quarkus:quarkus-arc': '3.32.1',
+                                    'io.opentelemetry:opentelemetry-api': '1.57.0',
+                                    'io.opentelemetry.instrumentation:opentelemetry-instrumentation-api': '2.20.0'})
+        managed.variants.add('io.quarkus:quarkus-micrometer-opentelemetry')
+        found = platform.override_dependents_of('io.opentelemetry', [('io.quarkus.platform:quarkus-bom', '3.32.1', managed)],
+                                                platform.DEFAULT_OVERRIDE_DEPENDENTS)
+        self.assertEqual(found, [{'platform': 'io.quarkus.platform:quarkus-bom', 'platformVersion': '3.32.1', 'artifacts': [
+            'io.quarkus:quarkus-opentelemetry', 'io.quarkus:quarkus-opentelemetry-deployment',
+            'io.quarkus:quarkus-opentelemetry-exporter-otlp', 'io.quarkus:quarkus-micrometer-opentelemetry',
+            'io.opentelemetry.instrumentation:opentelemetry-instrumentation-api']}])
+        # The family's own artifacts are never its dependents; a family without patterns has none.
+        self.assertEqual(platform.override_dependents_of('io.opentelemetry', [('g:bom', '1', managed)],
+                                                         {'io.opentelemetry': ['io.opentelemetry:*']}), [])
+        self.assertEqual(platform.override_dependents_of('io.netty', [('g:bom', '1', managed)],
+                                                         platform.DEFAULT_OVERRIDE_DEPENDENTS), [])
+        # An unusable import manages unknown artifacts: absence cannot be proven.
+        [unknown] = platform.override_dependents_of('io.opentelemetry', [], platform.DEFAULT_OVERRIDE_DEPENDENTS,
+                                                    ['the BOM import x has no literal coordinates or version'])
+        self.assertIsNone(unknown['platform'])
+        reason = issues.override_compatibility({'bom': OTEL_BOM, 'version': '1.67.0', 'dependents': [unknown]},
+                                               issues.load_policy(ENABLED))
+        self.assertIn('override not armed: the BOM import x has no literal coordinates or version', reason)
+
+    def test_policy_validation(self):
+        for value in ({'dependents': []}, {'dependents': {'io.opentelemetry': 'io.quarkus:*'}},
+                      {'dependents': {'io.opentelemetry': ['io.quarkus']}}, {'dependents': {'io.opentelemetry': [':x']}},
+                      {'dependents': {'io.opentelemetry': ['io.*.quarkus:x']}}, {'dependents': {'io/x': ['a:b']}},
+                      {'compatible': {}}, {'compatible': [{}]},
+                      {'compatible': [dict(FIXTURE_COMPATIBLE, evidence='')]},
+                      {'compatible': [dict(FIXTURE_COMPATIBLE, evidence='a\nb')]},
+                      {'compatible': [dict(FIXTURE_COMPATIBLE, version='1.67.0-SNAPSHOT')]},
+                      {'compatible': [dict(FIXTURE_COMPATIBLE, platform='quarkus-bom')]},
+                      {'compatible': [dict(FIXTURE_COMPATIBLE, extra=True)]}):
+            with self.subTest(value=value), self.assertRaises(issues.PolicyError):
+                issues.load_policy(dict(ENABLED, advisedOverride=dict(ENABLED['advisedOverride'], **value)))
+        loaded = issues.load_policy(override_policy(dependents={'io.opentelemetry': ['io.quarkus:*', 'org.x*:y']}))
+        self.assertEqual(loaded['advisedOverride']['dependents'], {'io.opentelemetry': ['io.quarkus:*', 'org.x*:y']})
 
 
 class ReadBudgetTests(unittest.TestCase):

@@ -96,8 +96,20 @@ The project contract
 lets the factory deliver that change. It lists `pom.xml` in
 `dependencies.keyGlobs` and not in `harnessGlobs`, so a key file may carry the
 override, and it publishes `pom.xml`. Its delivery module also selects a merge
-that changes `pom.xml`. With these three files, the intake files one **armed**
-issue, `fix(deps): import opentelemetry-bom 1.67.0 ahead of quarkus-bom`.
+that changes `pom.xml`. With these three files, the intake files one issue,
+`fix(deps): import opentelemetry-bom 1.67.0 ahead of quarkus-bom`, **unarmed**.
+
+The override is not deliverable on this repository. `quarkus-bom` manages
+`io.quarkus:quarkus-opentelemetry`, which uses OpenTelemetry internals that
+changed in 1.67.0. In the live run of 2026-12-20 the armed override was
+generated twice, and both verifications failed with `Failed to start quarkus`
+(`NoSuchMethodError` on `ExporterBuilderUtil.validateEndpoint(String)`). The
+intake now refuses to arm an override while a platform BOM manages an artifact
+built against the family, unless `advisedOverride.compatible` records that
+platform release and family version as known compatible (see
+[platform compatibility](../architecture/vulnerability-intake.md#advised-dependency-overrides)).
+The refusal is in the plan warnings, the `overrides` entry of the trigger's
+decision log, and the issue body.
 
 ## Simulated Lightwell service
 
@@ -603,8 +615,10 @@ Observed on a demo install of v12.0.556:
   finding to the root `pom.xml` because the contract declares the root as its
   only module and the repository index proves it is the only Maven manifest
   ([single-module repositories](vulnerability-intake-lightwell-demo.md#single-module-repositories-root-pomxml)).
-  It arms the advised override only under the example policy and contract
-  above, with the `known_affected` version that the BOM really manages. An
+  It plans the advised override only under the example policy and contract
+  above, with the `known_affected` version that the BOM really manages, and
+  arms it only with a compatibility entry for the platform release
+  (`advisedOverride.compatible`), which the example policy does not have. An
   issue filed unarmed before that is re-planned in place on the next `create`
   run only when the report still holds the same findings, with the same
   fingerprints as the issue's markers. A policy change (for example enabling
@@ -660,9 +674,10 @@ CI job `inventory-remediation / test`
     when that issue also carries findings the advisory does not hold, with
     the matching `deduplication` note
   - the shipped catalog, policy and contract, through the real intake
-    (offline, with recorded Quarkus and OpenTelemetry BOMs): one armed advised
-    override from 1.57.0 to 1.67.0, and unarmed with the old 1.62.0 or a
-    contract that protects `pom.xml`
+    (offline, with recorded Quarkus and OpenTelemetry BOMs): one advised
+    override from 1.57.0 to 1.67.0, filed unarmed because `quarkus-bom`
+    manages `quarkus-opentelemetry`, armed with a compatibility entry, and
+    unarmed with the old 1.62.0 or a contract that protects `pom.xml`
   - installer-managed `credential.json` documents: accepted by path, refused
     for another repository or account before any request
   - credential confinement per host

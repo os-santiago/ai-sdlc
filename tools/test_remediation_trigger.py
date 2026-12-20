@@ -854,14 +854,23 @@ class RootPomDeduplication(unittest.TestCase):
         self.assertEqual(len(self.runs), 0)
 
 
-class ShippedExampleArmsTheAdvisedOverride(unittest.TestCase):
+class ShippedExampleAdvisedOverride(unittest.TestCase):
     """Issue #1542 item 1: the shipped catalog (known_affected 1.57.0, the version quarkus-bom resolves in
     production), the shipped policy (advisedOverride for lightwell/csaf-vex at medium) and the shipped
-    project contract arm one advised override of opentelemetry-api 1.57.0 -> 1.67.0 in the root pom.xml.
+    project contract plan one advised override of opentelemetry-api 1.57.0 -> 1.67.0 in the root pom.xml.
     The intake runs for real, offline: the recorded pom of os-santiago/otel-example-quarkus and the
     recorded Quarkus BOMs (tools/fixtures/vulnerability-intake/platform/; the installed 3.32.1 manages
     opentelemetry-api 1.57.0, as production's 3.33.5 does, and no 3.x release manages 1.67.0) plus the
-    recorded opentelemetry-bom 1.67.0."""
+    recorded opentelemetry-bom 1.67.0.
+
+    The BOMs also manage io.quarkus:quarkus-opentelemetry, built against io.opentelemetry internals: in
+    the live run the override made Quarkus fail to start (NoSuchMethodError), so without a reviewed
+    advisedOverride.compatible entry the override is filed unarmed, with the reason in the warnings and
+    the decision log."""
+
+    REFUSAL = ('override not armed: quarkus-bom 3.32.1 manages io.quarkus:quarkus-opentelemetry, which depends on '
+               'io.opentelemetry internals; no compatibility evidence for opentelemetry-bom 1.67.0 '
+               '(advisedOverride.compatible)')
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='trigger-shipped-'))
@@ -902,8 +911,36 @@ class ShippedExampleArmsTheAdvisedOverride(unittest.TestCase):
         for version in advisory['knownAffected']:  # inside the OSV range: affected <= 1.66.0, fixed in 1.67.0
             self.assertLess(issues.schema.maven_compare(version, advisory['affectedRange']['fixed']), 0)
 
-    def test_the_shipped_policy_and_contract_arm_the_advised_override(self):
+    def compatible_policy(self):
+        """The shipped policy plus a compatibility entry for the recorded releases (a test record: it
+        exercises the arming path, it does not claim that pair works)."""
+        policy = json.loads((EXAMPLE_DIR / 'lightwell-policy.json').read_text())
+        policy['advisedOverride']['compatible'] = [{
+            'platform': 'io.quarkus.platform:quarkus-bom', 'platformVersion': '3.32.1',
+            'bom': 'io.opentelemetry:opentelemetry-bom', 'version': '1.67.0', 'evidence': 'test record'}]
+        path = self.tmp / 'compatible-policy.json'
+        path.write_text(json.dumps(policy))
+        return str(path)
+
+    def test_the_shipped_policy_files_the_incompatible_override_unarmed(self):
         plan, log = self.intake()
+        [issue] = plan['issues']
+        self.assertEqual((issue['kind'], issue['armed']), ('advised-override', False), log)
+        self.assertNotIn('ai-sdlc:shadow', issue['labels'])
+        self.assertIn('<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->',
+                      issue['body'])
+        self.assertIn('## Compatibility', issue['body'])
+        self.assertEqual([(o['bom'], o['version'], o['armed'], o['refusal']) for o in plan['overrides']],
+                         [('io.opentelemetry:opentelemetry-bom', '1.67.0', False, self.REFUSAL)])
+        self.assertIn(self.REFUSAL, log)
+        # The trigger's decision log carries the plan warnings and the override refusal.
+        summary = trigger.plan_summary(self.tmp / 'out', REPO)
+        self.assertTrue(any(self.REFUSAL in w for w in summary['warnings']), summary['warnings'])
+        self.assertEqual(summary['overrides'], [{'bom': 'io.opentelemetry:opentelemetry-bom', 'version': '1.67.0',
+                                                 'armed': False, 'refusal': self.REFUSAL}])
+
+    def test_a_compatibility_entry_arms_the_advised_override(self):
+        plan, log = self.intake('--policy', self.compatible_policy())
         [issue] = plan['issues']
         self.assertEqual((issue['kind'], issue['armed']), ('advised-override', True), log)
         self.assertIn('<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->',
@@ -928,9 +965,9 @@ class ShippedExampleArmsTheAdvisedOverride(unittest.TestCase):
         contract['verification']['harnessGlobs'].append('pom.xml')
         path = self.tmp / 'protected.project.json'
         path.write_text(json.dumps(contract))
-        plan, log = self.intake('--project-manifest', str(path))
+        plan, log = self.intake('--project-manifest', str(path), '--policy', self.compatible_policy())
         self.assertEqual([i['armed'] for i in plan['issues']], [False])
-        self.assertIn('advised override not armed', log)
+        self.assertIn('advised override not armed, the project contract protects the manifest', log)
 
 
 def credential_document(repository=REPO, login='ai-sdlc-intake', token=ISSUES_TOKEN):
