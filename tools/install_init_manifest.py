@@ -1241,10 +1241,10 @@ def _anonymous_pulls(*groups):
     Only what the runner receives counts (#1516). Each group's YAML is
     decoded first (ci_text.decode_yaml: quotes, escapes, comments, literal
     and folded scalars), then the shell reads each value: a login is a
-    `docker login` command in a `run:` value (shlex words, after the shell's
-    own comments are removed), so `run: "echo # docker login"`, `run: echo
-    "docker login"` and `name: docker login` log nothing in; or a `uses:
-    docker/login-action` step. A node outside the decoder's strict subset
+    `docker login` command in command position (ci_text.runs) in a step's
+    own `run:` value, so `run: "echo # docker login"`, `run: echo "docker"
+    "login"`, `name: docker login` and a `run:` key under `env:` or `with:`
+    log nothing in; or a step's own `uses: docker/login-action`. A node outside the decoder's strict subset
     proves nothing, so it never silences the warning (fail closed)."""
     texts, login = [], False
     for lines in groups:
@@ -1253,8 +1253,12 @@ def _anonymous_pulls(*groups):
                 continue
             key = node.key or ''
             texts.append('%s: %s' % (key, ci_text.strip_shell_comments(node.value)))
-            login = (login or key == 'uses' and bool(_LOGIN_ACTION.match(node.value.strip()))
-                     or key == 'run' and ci_text.runs(node.value, ('docker', 'login')))
+            # Only a step's own `run:` or `uses:` runs (a job block's steps
+            # sit at ('steps', '-')); the same key under `env:` or `with:`
+            # is data.
+            step = node.path == ('steps', '-')
+            login = (login or step and key == 'uses' and bool(_LOGIN_ACTION.match(node.value.strip()))
+                     or step and key == 'run' and ci_text.runs(node.value, ('docker', 'login')))
     text = '\n'.join(texts)
     if login or _HUB_IMAGE_NAME_PREFIX.search(text):
         return None

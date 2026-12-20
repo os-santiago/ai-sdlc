@@ -453,6 +453,34 @@ class ShellDifferentialRules(unittest.TestCase):
                                  '-o Acquire::Retries=5" install -y curl', False)):
             self.assertEqual(checker_results(script), (covered, covered), script)
 
+    def test_commented_out_writes_configure_nothing(self):
+        # A comment that looks like a config write writes nothing (#1516
+        # audit round 5): in the same step, in an earlier step, and in a
+        # Containerfile line; each control on its own.
+        comment = '# Acquire::Retries "3"; > /etc/apt/apt.conf.d/80retries'
+        same_step = workflow(JOB + '    - run: |\n        %s\n        sudo apt-get update\n' % comment)
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': same_step})), 1)
+        earlier = workflow(JOB + '    - run: |\n        %s\n        echo hi\n' % comment + STEP_INSTALL)
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': earlier})), 1)
+        trailing = workflow(JOB + "    - run: echo hi '#' && echo x # %s\n" % comment[2:] + STEP_INSTALL)
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': trailing})), 1)
+        image = BASE + 'RUN echo hi %s\n' % comment + INSTALL
+        self.assertEqual(len(findings({'Containerfile': image})), 1)
+        # Positive controls: a real write, also through a here-document.
+        self.assertEqual(findings({'.github/workflows/ci.yml': workflow(JOB + STEP_CONFIG + STEP_INSTALL)}), [])
+        heredoc = workflow(JOB + "    - run: |\n        sudo tee /etc/apt/apt.conf.d/80retries <<'EOF'\n"
+                                 '        Acquire::Retries "3";\n        EOF\n' + STEP_INSTALL)
+        self.assertEqual(findings({'.github/workflows/ci.yml': heredoc}), [])
+
+    def test_grouped_short_options_end_with_o(self):
+        # apt reads `-qo X` as -q then -o X: the last value (0) wins.
+        for script, covered in (('apt-get -o Acquire::Retries=3 -qo Acquire::Retries=0 update', False),
+                                ('apt-get -o Acquire::Retries=3 -qoAcquire::Retries=0 update', False),
+                                ('apt-get -o Acquire::Retries=0 -yqo Acquire::Retries=3 update', True),
+                                ('apt-get -o Acquire::Retries=3 -qq update', True),
+                                ('apt-get -o Acquire::Retries=3 -t Acquire::Retries=0 update', True)):
+            self.assertEqual(checker_results(script), (covered, covered), script)
+
     def test_nested_scripts_and_heredocs_are_read(self):
         for script in ('sh -c "apt-get -o Acquire::Retries=0 update"',
                        'echo "$(apt-get -o Acquire::Retries=0 update)"',

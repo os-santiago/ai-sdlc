@@ -73,7 +73,12 @@ def config_writes(body):
     in the same line or step) configures nothing; every other occurrence —
     like ``printf 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries`` —
     writes configuration that persists for the rest of the stage or job.
+
+    Only executable text counts: shell comments are removed first (#1516),
+    so `# Acquire::Retries "3"; > /etc/apt/apt.conf.d/80retries` writes
+    nothing. Here-document bodies stay: they are the written file's text.
     """
+    body = ci_text.strip_shell_comments(body)
     if not APT_CONF.search(body):
         return []
     inline = set()
@@ -147,7 +152,8 @@ def last_retries(words):
     command's words (apt keeps the last value, #1433), '' for the name
     without a value, or None when no option names it. Only an option word
     counts: `-o` or `--option` followed by the setting word, or the setting
-    attached (`-oAcquire::Retries=3`, `--option=...`). An option whose name
+    attached (`-oAcquire::Retries=3`, `--option=...`), also at the end of
+    grouped short options (`-qo Acquire::Retries=0`). An option whose name
     only matches after trimming blanks may be the setting: it counts as an
     unreadable value."""
     value, index = None, 0
@@ -161,8 +167,22 @@ def last_retries(words):
             index += 1
         elif word.startswith('--option='):
             setting = word[len('--option='):]
-        elif word.startswith('-o') and not word.startswith('--'):
-            setting = word[2:].removeprefix('=')
+        elif word.startswith('-') and not word.startswith('--') and len(word) > 1:
+            # Grouped short options (`-qo Acquire::Retries=0`): apt reads
+            # them left to right, and an option that takes a value (-o, -c,
+            # -t) takes the rest of the word or else the next word.
+            setting = None
+            for position, letter in enumerate(word[1:], 1):
+                if letter in 'oct':
+                    attached = word[position + 1:]
+                    if not attached and index < len(words):
+                        attached = words[index]
+                        index += 1
+                    if letter == 'o':
+                        setting = attached.removeprefix('=')
+                    break
+            if setting is None:
+                continue
         else:
             continue
         name, equals, rest = setting.partition('=')
@@ -196,7 +216,9 @@ def first_uncovered(script, configured, context=''):
     A command whose words cannot be read is covered only by a persistent
     configuration it does not mention (fail closed)."""
     for offset, kind, rest, text in apt_uses(script):
-        persistent = configured or bool(config_writes(context + script[:offset]))
+        # Each text is read on its own: a quote left open in an earlier
+        # step's value must not hide this script's comments.
+        persistent = configured or bool(config_writes(context)) or bool(config_writes(script[:offset]))
         if kind == 'deps':
             covered = persistent
         elif kind == 'unknown':
@@ -271,7 +293,9 @@ def check_workflow(path, root):
                                      'job %s runs apt without %s configured earlier in the job' % (name, RETRY)))
                     break
                 if node.value is not None:
-                    context += '%s: %s\n' % (node.key or '', node.value)
+                    # Only executable text: a commented-out write configures
+                    # nothing for this step or the job's later steps.
+                    context += '%s: %s\n' % (node.key or '', ci_text.strip_shell_comments(node.value))
             if config_writes(context):
                 configured = True
     return findings

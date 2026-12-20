@@ -39,7 +39,10 @@ import shlex
 # line its value text starts on; key: the decoded mapping key or None;
 # value: the decoded scalar ('' when the node holds a nested block or
 # nothing), or None when it cannot be decoded; raw: the node's raw lines.
-Node = namedtuple('Node', 'line end value_line key value raw')
+# path: the labels of the node's ancestors in the given lines, outermost
+# first: a mapping key's name, or '-' for a sequence entry (a step's own
+# keys have the path ('steps', '-') in a job block).
+Node = namedtuple('Node', 'line end value_line key value raw path', defaults=((),))
 Command = namedtuple('Command', 'offset text words')
 Script = namedtuple('Script', 'commands bodies text')
 
@@ -74,14 +77,37 @@ def decode_yaml(lines):
     """[Node] for the block-style YAML lines (see the module docstring)."""
     lines = [line.rstrip('\r\n') for line in lines]
     nodes, index = [], 0
+    stack = []  # (column, label) of the open ancestors
     while index < len(lines):
         line = lines[index]
         if _blank(line) or _comment_line(line):
             index += 1
             continue
-        nodes.append(_node(lines, index))
-        index = nodes[-1].end + 1
+        node = _node(lines, index)
+        indent, dashes, key_column = _structure(line)
+        # Close the ancestors this line is not inside. A sequence may sit
+        # at its key's own column (`steps:` then `- run: x`).
+        while stack and (stack[-1][0] > indent or stack[-1][0] == indent
+                         and not (dashes and stack[-1][1] != '-')):
+            stack.pop()
+        stack.extend((column, '-') for column in dashes)
+        nodes.append(node._replace(path=tuple(label for _, label in stack)))
+        if node.key is not None and node.value == '':
+            stack.append((key_column, node.key))
+        index = node.end + 1
     return nodes
+
+
+def _structure(line):
+    """(indentation, columns of its `- ` entries, column after them)."""
+    position = _indent(line)
+    indent, dashes = position, []
+    while line.startswith('-', position) and (position + 1 == len(line) or line[position + 1] in ' \t'):
+        dashes.append(position)
+        position += 1
+        while position < len(line) and line[position] in ' \t':
+            position += 1
+    return indent, dashes, position
 
 
 def _deeper_end(lines, index, column):
@@ -511,6 +537,9 @@ def shell_script(text):
                         break
                     body.append(line)
                 bodies.append((body_start, '\n'.join(body)))
+                # A body is data, not a comment: its text stays (a config
+                # file written through `cat <<EOF > file`).
+                kept.append('\n'.join(body) + '\n')
             pending = []
             continue
         if (char in ';|()`' or char == '&' and text[index - 1:index] not in ('<', '>')
@@ -538,24 +567,62 @@ def shell_script(text):
 
 
 def strip_shell_comments(text):
-    """text without its shell comments and line continuations."""
+    """text without its shell comments and line continuations (here-document
+    bodies are data and stay)."""
     return shell_script(text).text
 
 
+# Commands that run the rest of their words as a command: a login after
+# them is still in command position (`sudo -E docker login`).
+_WRAPPERS = {'sudo', 'env', 'command', 'exec', 'nohup', 'time', 'nice', 'stdbuf'}
+_SHELLS = {'sh', 'bash', 'dash', 'zsh', 'ksh'}
+
+
+def _command_words(words):
+    """The words from the command name on: variable assignments, the
+    wrappers in _WRAPPERS with their options, and `timeout [options]
+    DURATION` are skipped. A wrapper option that takes a value (`sudo -u
+    user`) leaves the value as the command name, so such a command is not
+    recognized (fail closed)."""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        name = word.rsplit('/', 1)[-1]
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.S):
+            index += 1
+        elif name in _WRAPPERS or name == 'timeout':
+            index += 1
+            while index < len(words) and words[index].startswith('-'):
+                index += 1
+            if name == 'timeout':
+                index += 1  # the duration
+        else:
+            break
+    return words[index:]
+
+
 def runs(text, words, depth=0):
-    """Whether the shell script text runs a command whose words include the
-    given consecutive words, the first matched by its base name (`docker
-    login` matches `sudo /usr/bin/docker login -u u`). A script passed as the
-    argument of `-c` (`sh -c "docker login"`) is read too; a quoted string
-    elsewhere (`echo "docker login"`), a here-document body and a command
-    with an unclosed quote are not."""
+    """Whether the shell script text runs the command whose leading words
+    are words, the first matched by its base name: `docker login` matches
+    `sudo /usr/bin/docker login -u u` and `echo $P | docker login ...`,
+    never `echo docker login` nor `printf '%s' docker login`, where the
+    words are arguments. The script a shell runs with -c (`bash -c "docker
+    login"`) is read too; a here-document body and a command with an
+    unclosed quote are not."""
     for command in shell_script(text).commands:
-        found = command.words or []
-        for position, word in enumerate(found):
-            if (word.rsplit('/', 1)[-1] == words[0]
-                    and found[position + 1:position + len(words)] == list(words[1:])):
-                return True
-            if (depth < 4 and position and found[position - 1] == '-c'
-                    and runs(word, words, depth + 1)):
-                return True
+        found = _command_words(command.words or [])
+        if not found:
+            continue
+        name = found[0].rsplit('/', 1)[-1]
+        if name == words[0] and found[1:len(words)] == list(words[1:]):
+            return True
+        if name in _SHELLS and depth < 4:
+            for position in range(1, len(found) - 1):
+                option = found[position]
+                if not option.startswith('-') or option.startswith('--'):
+                    break
+                if 'c' in option[1:]:
+                    if runs(found[position + 1], words, depth + 1):
+                        return True
+                    break
     return False

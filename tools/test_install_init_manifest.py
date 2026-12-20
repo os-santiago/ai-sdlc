@@ -1741,6 +1741,35 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
             self.assertIn('build (ci.yml)', self.warning(notes), step)
 
+    def step_warning(self, step):
+        return self.warning(self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))[1])
+
+    def test_login_words_as_arguments_do_not_log_in(self):
+        # `docker login` must be the command, not words another command
+        # prints (#1516 audit round 5); each control on its own.
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: echo "docker" "login"\n'))
+        self.assertIn('build (ci.yml)', self.step_warning("      - run: printf '%s\\n' docker login\n"))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: echo docker login\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: env "docker" login-helper\n'))
+        # A command a shell runs with -c counts; another program's -c does not.
+        self.assertFalse(self.step_warning('      - run: bash -c "docker login -u u -p p"\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: python3 -c "docker login"\n'))
+        # Positive controls: the command after a wrapper or a pipe.
+        self.assertFalse(self.step_warning('      - run: sudo -E docker login -u u -p p\n'))
+        self.assertFalse(self.step_warning('      - run: echo "$P" | docker login -u u --password-stdin\n'))
+
+    def test_run_and_uses_count_only_as_step_keys(self):
+        # A `run:` or `uses:` nested under env: or with: is data (#1516
+        # audit round 5); each control on its own.
+        self.assertIn('build (ci.yml)', self.step_warning(
+            '      - env:\n          run: docker login -u u -p p\n        run: echo hello\n'))
+        self.assertIn('build (ci.yml)', self.step_warning(
+            '      - uses: actions/github-script@v7\n        with:\n          run: docker login -u u -p p\n'))
+        self.assertIn('build (ci.yml)', self.step_warning(
+            '      - run: echo hello\n        with:\n          uses: docker/login-action@v3\n'))
+        # Positive control: the same login as the step's own key.
+        self.assertFalse(self.step_warning('      - env:\n          X: y\n        run: docker login -u u -p p\n'))
+
     def test_a_called_workflow_read_whole_or_not_at_all(self):
         # A called workflow larger than MAX_READ is not judged on a cut text:
         # the jobs after the cut (here the uncovered test job) would vanish
@@ -2770,6 +2799,11 @@ RUN_CONTENTS = (
     ['echo # note', '  more', 'docker login -u u -p p'],
     ['docker login -u u -p p # done'],
     ['echo "a # b"', 'echo # docker login'],
+    ['echo "docker" "login"'],
+    ["printf '%s\\n' docker login"],
+    ['echo docker login'],
+    ['sudo docker login -u u -p p'],
+    ['echo $P | docker login -u u --password-stdin'],
 )
 
 
@@ -2795,17 +2829,34 @@ RUN_STYLES = (
 
 
 def shell_logs_in(script):
-    """The reference reading: shlex (posix, with the shell's operators as
-    punctuation and `#` comments) finds the words `docker login` in a
-    command. An unclosed quote is a syntax error: nothing runs."""
-    lexer = shlex.shlex(script.replace('\\\n', ''), posix=True, punctuation_chars='();<>|&\n')
+    """The reference reading, written apart from ci_text: shlex (posix, the
+    shell's operators as punctuation, `#` comments) splits the script into
+    commands, and a login is a command whose name is `docker` and whose
+    first argument is `login`, after variable assignments and a `sudo`. An
+    unclosed quote is a syntax error: nothing runs. Each newline is doubled
+    because shlex consumes the newline that ends a comment."""
+    operators = '();<>|&\n'
+    lexer = shlex.shlex(script.replace('\\\n', '').replace('\n', '\n\n'), posix=True,
+                        punctuation_chars=operators)
     lexer.whitespace = ' \t\r'
     lexer.whitespace_split = True
     try:
         tokens = list(lexer)
     except ValueError:
         return False
-    return any(a == 'docker' and b == 'login' for a, b in zip(tokens, tokens[1:]))
+    commands, current = [], []
+    for token in tokens + [';']:
+        if token and all(char in operators for char in token):
+            commands.append(current)
+            current = []
+        else:
+            current.append(token)
+    for words in commands:
+        while words and (re.fullmatch(r'[A-Za-z_]\w*=.*', words[0]) or words[0] == 'sudo'):
+            words = words[1:]
+        if words[:2] == ['docker', 'login']:
+            return True
+    return False
 
 
 def run_cases():
