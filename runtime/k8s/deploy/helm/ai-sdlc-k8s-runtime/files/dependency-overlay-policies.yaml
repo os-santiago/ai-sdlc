@@ -8,6 +8,12 @@
 #
 # Each entry is one ValidatingAdmissionPolicy (spec) and the
 # matchResources of its Deny binding.
+#
+# Every core-group matchConstraints narrows apiVersions to v1: the core
+# group serves only v1, so the default matchPolicy Equivalent keeps each
+# match identical while a wildcard version would leave status.typeChecking
+# empty (#1429). The tekton.dev rules keep the wildcard version until the
+# installed Tekton's v1beta1 conversion is confirmed (#1429 follow-up).
 ai-sdlc-verifier-dependency-overlay-runs:
   # The verifier's overlay PipelineRuns: exactly the shape
   # podtransport.DependencyOverlayRun builds (platform-dependencies only for a BOM or
@@ -82,7 +88,7 @@ ai-sdlc-ci-overlay-sealer-claims:
     matchConstraints:
       resourceRules:
         - apiGroups: [""]
-          apiVersions: ["*"]
+          apiVersions: ["v1"]
           operations: [CREATE, UPDATE, DELETE]
           resources: [persistentvolumeclaims]
     matchConditions:
@@ -130,7 +136,7 @@ ai-sdlc-ci-overlay-sealer-volumes:
     matchConstraints:
       resourceRules:
         - apiGroups: [""]
-          apiVersions: ["*"]
+          apiVersions: ["v1"]
           operations: [UPDATE]
           resources: [persistentvolumes]
     matchConditions:
@@ -221,7 +227,7 @@ ai-sdlc-ci-overlay-sealer-pods:
     matchConstraints:
       resourceRules:
         - apiGroups: [""]
-          apiVersions: ["*"]
+          apiVersions: ["v1"]
           operations: [DELETE]
           resources: [pods]
     matchConditions:

@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 82)
+	db, name, source := upgradeFenceFixture(t, 83)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0084_merge_strandings.sql" {
+	if last != "0085_flow_console_held_decision.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -272,7 +272,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%module-mismatch%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%already-satisfied-unconfirmed-modified%'
  AND (SELECT count(*) FROM pg_constraint WHERE conname IN ('verification_stops_review_decision_check','stop_feedback_stop_check') AND convalidated)=2
- AND to_regclass('public.merge_strandings') IS NULL`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND to_regclass('public.merge_strandings') IS NOT NULL
+ AND to_regprocedure('public.flow_console_held_decision(text,integer)') IS NULL`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.
