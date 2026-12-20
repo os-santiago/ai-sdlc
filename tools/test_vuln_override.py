@@ -158,7 +158,10 @@ class OtelOverrideTests(RecordedRepository, unittest.TestCase):
         # The marker is exactly what the verifier reads, on a line of its own.
         line = next(l for l in body.splitlines() if 'ai-sdlc-advised-override' in l)
         self.assertTrue(verifier_marker().fullmatch(line), line)
-        self.assertEqual(issues.OVERRIDE_MARKER.findall(body), [('pom.xml', OTEL_BOM, '1.67.0')])
+        self.assertEqual(issues.parse_advised_override(body), {'manifest': 'pom.xml', 'groupId': 'io.opentelemetry',
+                                                               'artifactId': 'opentelemetry-bom', 'version': '1.67.0'})
+        # The reservation's grammar is the verifier's, character for character.
+        self.assertEqual(verifier_marker().pattern, '^' + issues.OVERRIDE_MARKER.pattern + '$')
         # Admission: no delivery obligation, baseline comparison or operational note.
         criteria = body.split('## Acceptance criteria\n\n', 1)[1].split('\n\n', 1)[0].splitlines()
         self.assertEqual(len(criteria), 4)
@@ -338,6 +341,66 @@ class RefusalTests(RecordedRepository, unittest.TestCase):
         self.assertEqual(result['overrides'], [])
 
 
+CONTEXT = 'io.opentelemetry:opentelemetry-context'
+
+
+def excluded_finding(doc, fixed='1.68.0'):
+    """A low-severity opentelemetry-context finding from sarif/other, fixed at fixed: below the global
+    minimum (trigger.minSeverity medium) and in neither allowlist, so it never passes the gates."""
+    finding = copy.deepcopy(by_name(doc, OTEL))
+    finding['component'].update(name=CONTEXT, fixedVersion=fixed)
+    key = issues.schema.fingerprint_key('dependency', ecosystem='maven', manifest='pom.xml', package=CONTEXT,
+                                        version='1.57.0', fixed_version=fixed)
+    fp = issues.schema.fingerprint(doc['repository'], key)
+    finding.update(fingerprint=fp, id=issues.schema.finding_id(fp), severity='low',
+                   title=f'Vulnerable maven package {CONTEXT} 1.57.0 in pom.xml',
+                   sources=[{'provider': 'sarif', 'tool': 'other', 'providerId': 'ctx-1'}],
+                   identifiers={'cwe': [], 'cve': [], 'ghsa': [], 'rules': ['ctx-1']},
+                   evidence=['ctx-1 (low, fixed in ' + fixed + ')'])
+    doc['findings'].append(finding)
+    return finding
+
+
+def two_family_boms(directory):
+    """The recorded Quarkus BOMs with opentelemetry-context 1.57.0 added to the installed 3.32.1, and
+    opentelemetry-bom 1.67.0 and 1.68.0, each managing the API and context at its own version."""
+    repository = with_bom(directory, '1.67.0', {OTEL: '1.67.0', CONTEXT: '1.67.0'})
+    with_bom(directory, '1.68.0', {OTEL: '1.68.0', CONTEXT: '1.68.0'})
+    installed = Path(directory) / 'io/quarkus/platform/quarkus-bom/3.32.1/quarkus-bom-3.32.1.pom'
+    text = installed.read_text()
+    entry = ('<dependency><groupId>io.opentelemetry</groupId><artifactId>opentelemetry-context</artifactId>'
+             '<version>1.57.0</version></dependency>')
+    installed.write_text(text.replace('<dependencies>', '<dependencies>' + entry, 1))
+    return repository
+
+
+class GatedTargetTests(RecordedRepository, unittest.TestCase):
+    """The override version comes only from the findings the issue covers (Codex review of #1535)."""
+
+    def test_an_excluded_finding_does_not_move_the_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repository = two_family_boms(tmp)
+            doc = advisory_document()
+            excluded = excluded_finding(doc)
+            result, _ = run_plan(doc=doc, repository=repository)
+        issue = holder(result, doc)
+        self.assertEqual((issue['kind'], issue['armed']), ('advised-override', True))
+        self.assertIn('<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->', issue['body'])
+        self.assertNotIn('1.68.0', issue['body'])
+        self.assertNotIn(excluded['fingerprint'], issue['findings'])
+        self.assertEqual([(o['version'], o['armed']) for o in result['overrides']], [('1.67.0', True)])
+
+    def test_a_pending_but_ungated_finding_leaves_the_override_unarmed(self):
+        # The same finding at medium passes the global minimum, so it is pending, but its source is in no
+        # allowlist: the override that would cover it (at 1.68.0) is filed unarmed, never armed.
+        with tempfile.TemporaryDirectory() as tmp:
+            repository = two_family_boms(tmp)
+            doc = advisory_document()
+            excluded_finding(doc)['severity'] = 'medium'
+            result, _ = run_plan(doc=doc, repository=repository)
+        self.assertEqual([(o['version'], o['armed']) for o in result['overrides']], [('1.68.0', False)])
+
+
 class DedupTests(RecordedRepository, unittest.TestCase):
     def existing(self, state='open', login='intake-bot', body=None):
         result, _ = run_plan()
@@ -362,6 +425,68 @@ class DedupTests(RecordedRepository, unittest.TestCase):
             self.assertEqual(issues.existing_advised_overrides(other, 'intake-bot'), {})
             result, _ = run_plan(existing=other)
             self.assertEqual(len(overrides(result)), 1)
+
+
+MARKER_CASES = ROOT / 'runtime' / 'k8s' / 'internal' / 'project' / 'testdata' / 'advised-override-markers.json'
+
+
+class MarkerParityTests(unittest.TestCase):
+    """The reservation reads a marker exactly as the verifier does (Codex review of #1535): the cases are
+    shared with pomoverride_test.go, so a marker the verifier refuses never reserves a manifest and BOM."""
+
+    def test_the_shared_marker_cases(self):
+        cases = json.loads(MARKER_CASES.read_text())['cases']
+        self.assertGreater(len(cases), 30)
+        for case in cases:
+            with self.subTest(case['label']):
+                want = case['want']
+                self.assertEqual(issues.parse_advised_override(case['body']), want)
+                reserved = issues.existing_advised_overrides(
+                    [{'number': 9, 'state': 'open', 'user': {'login': 'intake-bot'}, 'body': case['body']}], 'intake-bot')
+                self.assertEqual(reserved, {} if want is None else
+                                 {(want['manifest'], f'{want["groupId"]}:{want["artifactId"]}'): 9})
+
+    def test_a_refused_marker_does_not_suppress_a_valid_override(self):
+        for label in ('inline', 'two', 'bare snapshot'):
+            body = next(c['body'] for c in json.loads(MARKER_CASES.read_text())['cases'] if c['label'] == label)
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                global RECORDED
+                shutil.copytree(MAVEN, tmp, dirs_exist_ok=True)
+                shutil.copytree(OVERRIDE_MAVEN, tmp, dirs_exist_ok=True)
+                RECORDED = tmp
+                result, _ = run_plan(existing=[{'number': 9, 'state': 'open', 'user': {'login': 'intake-bot'},
+                                                'body': body}])
+                self.assertEqual([(o['version'], o['armed'], o['reason']) for o in result['overrides']],
+                                 [('1.67.0', True, None)])
+
+
+ENVELOPE_CASES = ROOT / 'runtime' / 'k8s' / 'internal' / 'project' / 'testdata' / 'pom-prolog-epilog-mutations.json'
+
+
+class PomEnvelopeTests(unittest.TestCase):
+    """The prolog and epilog insertions pomoverride_test.go runs against the verifier's parser: each recorded
+    ElementTree verdict is re-checked here, so the Go test compares against ElementTree itself."""
+
+    def test_recorded_verdicts_are_element_tree_verdicts(self):
+        import xml.etree.ElementTree as ET
+        pom_text = (ROOT / 'runtime' / 'k8s' / 'internal' / 'project' / 'testdata' / 'otel-example-quarkus-pom.xml'
+                    ).read_text(encoding='utf-8')
+        declaration, rest = pom_text.split('\n', 1)
+        cases = json.loads(ENVELOPE_CASES.read_text())['cases']
+        labels = {c['label'].split(': ', 1)[1] for c in cases}
+        self.assertLessEqual({'cdata space', 'decimal character reference space', 'hex character reference space',
+                              'predefined entity reference', 'processing instruction', 'comment', 'doctype'}, labels)
+        self.assertEqual({c['where'] for c in cases}, {'prolog', 'epilog'})
+        for case in cases:
+            with self.subTest(case['label']):
+                text = (declaration + '\n' + case['insert'] + rest if case['where'] == 'prolog'
+                        else pom_text + case['insert'])
+                try:
+                    ET.fromstring(text.encode('utf-8'))
+                    verdict = True
+                except ET.ParseError:
+                    verdict = False
+                self.assertEqual(verdict, case['elementTree'])
 
 
 class CliTests(RecordedRepository, unittest.TestCase):

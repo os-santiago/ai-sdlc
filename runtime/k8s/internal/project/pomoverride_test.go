@@ -1,6 +1,7 @@
 package project
 
 import (
+	"encoding/json"
 	"math/rand"
 	"os"
 	"strings"
@@ -34,38 +35,44 @@ func withOverride(base, entry string) string {
 	return strings.Replace(base, platformImport, entry+platformImport, 1)
 }
 
+// TestParseAdvisedOverride runs the marker cases shared with the intake's
+// reservation (tools/vuln_issues.py parse_advised_override, run by
+// tools/test_vuln_override.py): a marker this parser refuses must never
+// reserve a manifest and BOM there, and one it accepts must.
 func TestParseAdvisedOverride(t *testing.T) {
-	line := "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->"
-	if o, ok := ParseAdvisedOverride("Upgrade it.\n\n" + line + "\n<!-- ai-sdlc-finding: x -->\n"); !ok || o != overrideMarker {
-		t.Fatal(o, ok)
+	raw, err := os.ReadFile("testdata/advised-override-markers.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if o, ok := ParseAdvisedOverride(strings.Replace(line, "pom.xml", "a/b/pom.xml", 1) + "\r\n"); !ok || o.Manifest != "a/b/pom.xml" {
-		t.Fatal("module manifest", o, ok)
+	var fixture struct {
+		Cases []struct {
+			Label string `json:"label"`
+			Body  string `json:"body"`
+			Want  *struct {
+				Manifest   string `json:"manifest"`
+				GroupID    string `json:"groupId"`
+				ArtifactID string `json:"artifactId"`
+				Version    string `json:"version"`
+			} `json:"want"`
+		} `json:"cases"`
 	}
-	for label, body := range map[string]string{
-		"none":              "no marker",
-		"two":               line + "\n" + line,
-		"two, one broken":   line + "\n<!-- ai-sdlc-advised-override: x -->",
-		"inline":            "text " + line,
-		"trailing":          line + " ",
-		"not a pom":         strings.Replace(line, "pom.xml", "build.gradle", 1),
-		"unclean path":      strings.Replace(line, "pom.xml", "a/../pom.xml", 1),
-		"absolute path":     strings.Replace(line, "pom.xml", "/pom.xml", 1),
-		"snapshot":          strings.Replace(line, "1.67.0", "1.67.0-SNAPSHOT", 1),
-		"property version":  strings.Replace(line, "1.67.0", "${otel.version}", 1),
-		"range":             strings.Replace(line, "1.67.0", "[1.67.0,)", 1),
-		"meta version":      strings.Replace(line, "1.67.0", "LATEST", 1),
-		"no version":        strings.Replace(line, ":1.67.0", "", 1),
-		"extra token":       strings.Replace(line, " -->", " io.opentelemetry:opentelemetry-api -->", 1),
-		"interpolated":      strings.Replace(line, "io.opentelemetry:", "${g}:", 1),
-		"leading dot group": strings.Replace(line, "io.opentelemetry:", ".io:", 1),
-		"double space":      strings.Replace(line, " pom.xml", "  pom.xml", 1),
-		"tab":               strings.Replace(line, " pom.xml", "\tpom.xml", 1),
-		"upper prefix":      strings.Replace(line, "ai-sdlc-advised", "AI-SDLC-ADVISED", 1),
-	} {
-		if o, ok := ParseAdvisedOverride(body); ok {
-			t.Error(label, o)
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if len(fixture.Cases) < 30 {
+		t.Fatal("too few shared marker cases:", len(fixture.Cases))
+	}
+	for _, c := range fixture.Cases {
+		o, ok := ParseAdvisedOverride(c.Body)
+		switch {
+		case c.Want == nil && ok:
+			t.Error(c.Label, "accepted:", o)
+		case c.Want != nil && (!ok || o != AdvisedOverride{Manifest: c.Want.Manifest, GroupID: c.Want.GroupID, ArtifactID: c.Want.ArtifactID, Version: c.Want.Version}):
+			t.Error(c.Label, "got", o, ok)
 		}
+	}
+	if o, ok := ParseAdvisedOverride("Upgrade it.\n\n<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->\n"); !ok || o != overrideMarker {
+		t.Fatal(o, ok)
 	}
 }
 
@@ -293,5 +300,62 @@ func TestAdvisedOverrideOverlayInputs(t *testing.T) {
 	list, ok := PlatformDependencies([]byte(candidate))
 	if !ok || !strings.HasPrefix(list, "bom:io.opentelemetry:opentelemetry-bom:1.67.0\nbom:io.quarkus.platform:quarkus-bom:3.32.1\n") {
 		t.Fatal(list, ok)
+	}
+}
+
+// TestPOMEnvelopeAgreesWithElementTree inserts text into the prolog and the
+// epilog of the fork pom, and of the valid override candidate, and requires
+// that parsePOM (and so AdvisedOverrideChange) never accepts a document that
+// xml.etree.ElementTree refuses: RawToken decodes a CDATA section or a
+// character reference outside the root to plain whitespace, which is not
+// well-formed there. The verdicts are recorded in the fixture and re-checked
+// against ElementTree by tools/test_vuln_override.py.
+func TestPOMEnvelopeAgreesWithElementTree(t *testing.T) {
+	raw, err := os.ReadFile("testdata/pom-prolog-epilog-mutations.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Cases []struct {
+			Label       string `json:"label"`
+			Where       string `json:"where"`
+			Insert      string `json:"insert"`
+			ElementTree bool   `json:"elementTree"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	base := forkPOM(t)
+	good := withOverride(base, overrideBOM)
+	insert := func(doc, where, text string) string {
+		if where == "prolog" {
+			decl, rest, ok := strings.Cut(doc, "\n")
+			if !ok || !strings.HasPrefix(decl, "<?xml ") {
+				t.Fatal("fixture has no XML declaration line")
+			}
+			return decl + "\n" + text + rest
+		}
+		return doc + text
+	}
+	// Literal whitespace and comments are well-formed anywhere outside the root
+	// and must stay accepted, or every POM with a trailing newline would refuse.
+	mustAccept := map[string]bool{"whitespace": true, "nothing": true, "comment": true}
+	seen := 0
+	for _, c := range fixture.Cases {
+		_, parseErr := parsePOM([]byte(insert(base, c.Where, c.Insert)))
+		_, ok := AdvisedOverrideChange("pom.xml", []byte(base), []byte(insert(good, c.Where, c.Insert)), overrideMarker)
+		if (parseErr == nil || ok) && !c.ElementTree {
+			t.Errorf("%s: accepted (parse %v, override %v), ElementTree refuses it", c.Label, parseErr == nil, ok)
+		}
+		if _, kind, _ := strings.Cut(c.Label, ": "); mustAccept[kind] {
+			seen++
+			if parseErr != nil || !ok {
+				t.Errorf("%s: refused (parse %v, override %v)", c.Label, parseErr, ok)
+			}
+		}
+	}
+	if seen != 6 {
+		t.Fatal("benign cases missing from the fixture:", seen)
 	}
 }

@@ -1,0 +1,195 @@
+{
+  "comment": "Advised-override issue markers (issue #1531). The verifier (pomoverride.go ParseAdvisedOverride) and the intake's reservation (tools/vuln_issues.py parse_advised_override) must agree on every case: want is the override a body names, or null when it names none.",
+  "cases": [
+    {
+      "label": "issue body",
+      "body": "Upgrade it.\n\n<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->\n<!-- ai-sdlc-finding: x -->\n",
+      "want": {
+        "manifest": "pom.xml",
+        "groupId": "io.opentelemetry",
+        "artifactId": "opentelemetry-bom",
+        "version": "1.67.0"
+      }
+    },
+    {
+      "label": "marker only",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": {
+        "manifest": "pom.xml",
+        "groupId": "io.opentelemetry",
+        "artifactId": "opentelemetry-bom",
+        "version": "1.67.0"
+      }
+    },
+    {
+      "label": "crlf module manifest",
+      "body": "<!-- ai-sdlc-advised-override: a/b/pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->\r\n",
+      "want": {
+        "manifest": "a/b/pom.xml",
+        "groupId": "io.opentelemetry",
+        "artifactId": "opentelemetry-bom",
+        "version": "1.67.0"
+      }
+    },
+    {
+      "label": "qualified release",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0-alpha -->",
+      "want": {
+        "manifest": "pom.xml",
+        "groupId": "io.opentelemetry",
+        "artifactId": "opentelemetry-bom",
+        "version": "1.67.0-alpha"
+      }
+    },
+    {
+      "label": "none",
+      "body": "no marker",
+      "want": null
+    },
+    {
+      "label": "two",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->\n<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "two, one broken",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->\n<!-- ai-sdlc-advised-override: x -->",
+      "want": null
+    },
+    {
+      "label": "two on one line",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 --><!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "inline",
+      "body": "text <!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "trailing text",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 --> ",
+      "want": null
+    },
+    {
+      "label": "leading space",
+      "body": " <!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "vertical tab separator",
+      "body": "text\u000b<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "line separator",
+      "body": "text\u2028<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "carriage return only",
+      "body": "text\r<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "not a pom",
+      "body": "<!-- ai-sdlc-advised-override: build.gradle io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "pom suffix",
+      "body": "<!-- ai-sdlc-advised-override: my-pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "unclean path",
+      "body": "<!-- ai-sdlc-advised-override: a/../pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "dot segment",
+      "body": "<!-- ai-sdlc-advised-override: ./pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "git segment",
+      "body": "<!-- ai-sdlc-advised-override: .git/pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "absolute path",
+      "body": "<!-- ai-sdlc-advised-override: /pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "snapshot",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0-SNAPSHOT -->",
+      "want": null
+    },
+    {
+      "label": "bare snapshot",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1-SNAPSHOT -->",
+      "want": null
+    },
+    {
+      "label": "lower snapshot",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0-snapshot -->",
+      "want": null
+    },
+    {
+      "label": "timestamped snapshot",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0-20261201.123456-7 -->",
+      "want": null
+    },
+    {
+      "label": "property version",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:${otel.version} -->",
+      "want": null
+    },
+    {
+      "label": "range",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:[1.67.0,) -->",
+      "want": null
+    },
+    {
+      "label": "meta version",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:LATEST -->",
+      "want": null
+    },
+    {
+      "label": "no version",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom -->",
+      "want": null
+    },
+    {
+      "label": "extra token",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 io.opentelemetry:opentelemetry-api -->",
+      "want": null
+    },
+    {
+      "label": "interpolated",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml ${g}:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "leading dot group",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml .io:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "double space",
+      "body": "<!-- ai-sdlc-advised-override:  pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "tab",
+      "body": "<!-- ai-sdlc-advised-override:\tpom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    },
+    {
+      "label": "upper prefix",
+      "body": "<!-- AI-SDLC-ADVISED-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->",
+      "want": null
+    }
+  ]
+}

@@ -48,11 +48,17 @@ MARKER = re.compile(r'<!-- ai-sdlc-finding: ([0-9a-f]{64}) -->')
 PLATFORM_MARKER = re.compile(
     r'<!-- ai-sdlc-platform: ([A-Za-z0-9._@+/-]{1,1024}) ([A-Za-z0-9_.-]{1,100}:[A-Za-z0-9_.-]{1,100}) -->')
 # The manifest and family BOM an open advised-override issue reserves (render_advised_override). The
-# verifier reads the same marker (runtime/k8s/internal/project/pomoverride.go) to accept exactly that
-# pom.xml change, so its grammar is the verifier's.
+# verifier reads the same marker (runtime/k8s/internal/project/pomoverride.go ParseAdvisedOverride) to
+# accept exactly that pom.xml change, so parse_advised_override applies its grammar and checks exactly;
+# both test suites run the shared cases in runtime/k8s/internal/project/testdata/advised-override-markers.json.
+OVERRIDE_PREFIX = '<!-- ai-sdlc-advised-override:'
 OVERRIDE_MARKER = re.compile(
-    r'<!-- ai-sdlc-advised-override: ([A-Za-z0-9._@+/-]{1,1024}) ([A-Za-z0-9_][A-Za-z0-9_.-]{0,99}:'
-    r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}):([0-9][0-9A-Za-z._+-]{0,63}) -->')
+    r'<!-- ai-sdlc-advised-override: ([A-Za-z0-9._@+/-]+) ([A-Za-z0-9_][A-Za-z0-9_.-]{0,99}):'
+    r'([A-Za-z0-9_][A-Za-z0-9_.-]{0,99}):([0-9][0-9A-Za-z._+-]{0,63}) -->')
+# project.overlayCoordinate, project.releaseVersion and project.timestampedSnapshot.
+OVERLAY_COORDINATE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}')
+RELEASE_VERSION = re.compile(r'[0-9][0-9A-Za-z._+-]{0,63}')
+TIMESTAMPED_SNAPSHOT = re.compile(r'-[0-9]{8}\.[0-9]{6}-[0-9]+')
 LABEL = re.compile(r'[^,\n\r]{1,50}')
 MAX_BODY = 60_000
 
@@ -1043,7 +1049,8 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides):
 
     unreachable is {manifest: [finding, ...]} from plan_platform (pending findings only). Returns
     (issues, covered fingerprints, summary, warnings). An override is planned per manifest and family
-    BOM that vuln_platform.advised_overrides accepted (reason None), covering its pending findings;
+    BOM that vuln_platform.advised_overrides read, covering its pending findings, at the version
+    vuln_platform.select_override derives from exactly those findings (reason None);
     it is armed only under override_gates and the project contract, otherwise filed unarmed with a
     warning. While an open advised-override issue reserves the manifest and BOM, none is planned and
     the findings keep the per-package path with a reason."""
@@ -1053,10 +1060,13 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides):
     for manifest, findings in sorted(unreachable.items()):
         context = platform['manifests'][manifest]
         pending = {f['fingerprint']: f for f in findings}
-        for coordinates, override in sorted((context.get('overrides') or {}).items()):
-            members = [pending[fp] for fp in override['findings'] if fp in pending]
+        for coordinates, family in sorted((context.get('overrides') or {}).items()):
+            members = [pending[fp] for fp in family['findings'] if fp in pending]
             if not members:
                 continue
+            # The version comes from the covered (pending) findings only, and the issue is armed only
+            # when every one of them passes the gates, so a filtered or ungated finding never moves it.
+            override = platform_bom.select_override(family, members)
             names = ', '.join(sorted({f['component']['name'] for f in members}))
             entry = {'manifest': manifest, 'bom': coordinates, 'version': override['version'], 'armed': False,
                      'covers': [], 'reason': override['reason']}
@@ -1092,10 +1102,41 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides):
     return issues, covered, summary, warnings
 
 
+def release_version(version):
+    """project.ReleaseVersion: a literal release, never a snapshot, range, property or meta version."""
+    upper = version.upper()
+    return (bool(RELEASE_VERSION.fullmatch(version)) and not TIMESTAMPED_SNAPSHOT.search(version)
+            and 'SNAPSHOT' not in upper and upper not in ('LATEST', 'RELEASE'))
+
+
+def parse_advised_override(body):
+    """The override an issue body names, as project.ParseAdvisedOverride reads it: {'manifest',
+    'groupId', 'artifactId', 'version'}, or None unless the body holds the marker prefix exactly
+    once, on a line of its own (lines split on LF, one trailing CR dropped) that is exactly the
+    marker grammar, naming a clean path to a pom.xml and a literal release."""
+    if not isinstance(body, str) or body.count(OVERRIDE_PREFIX) != 1:
+        return None
+    for line in body.split('\n'):
+        line = line[:-1] if line.endswith('\r') else line
+        if OVERRIDE_PREFIX not in line:
+            continue
+        m = OVERRIDE_MARKER.fullmatch(line)
+        if m is None:
+            return None
+        manifest, group, artifact, version = m.groups()
+        if not (clean_path(manifest) and posixpath.basename(manifest) == 'pom.xml' and release_version(version)
+                and OVERLAY_COORDINATE.fullmatch(group) and OVERLAY_COORDINATE.fullmatch(artifact)):
+            return None
+        return {'manifest': manifest, 'groupId': group, 'artifactId': artifact, 'version': version}
+    return None
+
+
 def existing_advised_overrides(issues, login=None):
     """(manifest, group:artifact) -> issue number of each open advised-override issue, exactly as
     existing_platform_upgrades: an open one reserves its manifest and family BOM, a closed one
-    nothing, and with a login only that account's issues count."""
+    nothing, and with a login only that account's issues count. Only a marker the verifier accepts
+    (parse_advised_override) reserves: an issue the verifier would refuse cannot deliver the override,
+    so it must not suppress a valid one."""
     found = {}
     for issue in issues:
         if not isinstance(issue, dict) or 'pull_request' in issue or type(issue.get('number')) is not int:
@@ -1104,9 +1145,10 @@ def existing_advised_overrides(issues, login=None):
             continue
         if login is not None and ((issue.get('user') or {}).get('login') or '').lower() != login.lower():
             continue
-        for manifest, bom, _version in OVERRIDE_MARKER.findall(issue.get('body') or ''):
-            if clean_path(manifest):
-                found.setdefault((manifest, bom), issue['number'])
+        override = parse_advised_override(issue.get('body') or '')
+        if override is not None:
+            found.setdefault((override['manifest'], f'{override["groupId"]}:{override["artifactId"]}'),
+                             issue['number'])
     return found
 
 

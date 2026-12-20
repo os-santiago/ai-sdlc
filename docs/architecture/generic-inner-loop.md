@@ -385,8 +385,11 @@ exactly one dependency with exactly the marker's literal `groupId`,
 `artifactId` and release `version`, `type` `pom` and `scope` `import`, no
 attributes and no other child, placed before every BOM import of the base;
 the base lists at least one BOM import and not that BOM, and nothing else in
-the POM changes. A second marker, even a malformed one, or a marker anywhere
-but on a line of its own refuses. The change is recorded as a managed `bom`
+the POM changes. Like every POM comparison, both files must be well-formed.
+Outside the root element only literal whitespace and comments are allowed;
+a CDATA section or a character reference there is refused, even though it
+decodes to whitespace. A second marker, even a malformed one, or a marker
+anywhere but on a line of its own refuses. The change is recorded as a managed `bom`
 change with `added` set (`from` empty), so the overlay resolves the candidate
 POM's BOM imports in order, the override first, and the reviewer is told the
 import was accepted only because the issue names it. It is never an upgrade

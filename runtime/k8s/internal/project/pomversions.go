@@ -420,7 +420,9 @@ func sameAttrs(a, b []xml.Attr) bool {
 // and no entity can be declared; strict mode refuses undeclared entities
 // beyond the five predefined ones), no processing instruction other than a
 // leading XML declaration, comments without "--", matching end elements, one
-// root element, bounded depth and node count. Names are kept raw, prefix
+// root element, only literal whitespace outside it (no CDATA section or
+// character reference, which RawToken would decode to whitespace), bounded
+// depth and node count. Names are kept raw, prefix
 // and local name as written (RawToken), because Maven reads POMs without
 // namespace processing: <p:plugin> is not <plugin> to Maven, whatever p is
 // bound to, so it is not to the comparison either. The project and its
@@ -435,6 +437,7 @@ func parsePOM(raw []byte) (*pomNode, error) {
 	stack := []*pomNode{}
 	nodes := 0
 	for first := true; ; first = false {
+		start := d.InputOffset()
 		token, err := d.RawToken()
 		if err == io.EOF {
 			break
@@ -458,7 +461,13 @@ func parsePOM(raw []byte) (*pomNode, error) {
 			}
 		case xml.CharData:
 			if len(stack) == 0 {
-				if xmlTrim(string(t)) != "" {
+				// Outside the root only literal whitespace is well-formed.
+				// RawToken decodes a CDATA section or a character
+				// reference there to text, so the raw span is checked:
+				// <![CDATA[ ]]> or &#32; after </project> is refused, as
+				// any XML parser refuses it.
+				end := d.InputOffset()
+				if start < 0 || end > int64(len(raw)) || start > end || xmlTrim(string(raw[start:end])) != "" {
 					return nil, errNotVersionUpdate
 				}
 				continue
