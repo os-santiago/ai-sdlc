@@ -311,8 +311,11 @@ read the SBOM yet; a later slice verifies it at the release stage.
    the copies equal). It decodes syft's document with Python's standard
    `json` module, never by text matching, and refuses anything that is not
    one complete JSON object: truncated, trailing data, a stray character, a
-   repeated key, `NaN`. It then checks the document (CycloneDX 1.5, the
-   expected subject, at least one Maven package, at most 16 MiB) and corrects
+   repeated key, `NaN`, a number that is not finite (`1e400`). It then checks
+   the document (CycloneDX 1.5, the expected subject, at least one Maven
+   package, meaning a purl `pkg:maven/<groupId>/<artifactId>@<version>` with
+   every part non-empty and optional `key=value` qualifiers, at most 16 MiB)
+   and corrects
    the guessed Maven coordinates ([Maven coordinates](#maven-coordinates)).
    syft writes a random `serialNumber` and the scan time; the step replaces
    them with a UUID derived from `<registry>/<module>@<digest>` and the

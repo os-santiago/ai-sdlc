@@ -3246,6 +3246,18 @@ class ImageSBOMTests(unittest.TestCase):
             self.assertIn('sbom: the document is not valid JSON', run.stderr)
             self.assertFalse(Path(directory, 'refused.json').exists())
 
+    def test_a_qualified_maven_purl_counts_as_a_maven_package(self):
+        parsed = json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST, maven=0))
+        parsed['components'].insert(0, {'type': 'library', 'name': 'core', 'version': '1.0',
+                                        'purl': 'pkg:maven/io.quarkus/core@1.0?type=jar&classifier=linux-x86_64'})
+        parsed['metadata']['properties'].append({'name': 'ai-sdlc:test:ratio', 'value': 'x', 'score': 0.5})
+        with tempfile.TemporaryDirectory() as directory:
+            result, _ = self.sbom(directory, json.dumps(parsed, indent=2) + '\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('3 components (1 Maven)', result.stdout)
+            self.assertEqual(json.loads(Path(directory, 'work/sbom.cdx.json').read_text())['metadata']['properties'][-1]['score'], 0.5,
+                             'finite numbers pass')
+
     def test_normalize_step_embeds_the_coordinates_tool_byte_for_byte(self):
         script = step('oci-image-append', 'normalize')['script']
         start = script.index("<<'PY'\n") + len("<<'PY'\n")
@@ -3270,11 +3282,29 @@ class ImageSBOMTests(unittest.TestCase):
             'empty output': dict(document=''),
             'oversized': dict(document=big),
         }
+
+        def with_purls(*purls):
+            parsed = json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST, maven=0))
+            parsed['components'] = [{'type': 'library', 'name': 'x', 'version': '1', 'purl': purl} for purl in purls]
+            return json.dumps(parsed, indent=2) + '\n'
+
+        plain = cyclonedx(self.NAME, self.IMAGE_DIGEST)
+        cases.update({
+            'infinite version': dict(document=plain.replace('  "version": 1,', '  "version": 1e400,', 1)),
+            'negative infinite version': dict(document=plain.replace('  "version": 1,', '  "version": -1e400,', 1)),
+            'empty maven purl': dict(document=with_purls('pkg:maven/')),
+            'maven purl without a group': dict(document=with_purls('pkg:maven//core@1.0')),
+            'maven purl without an artifact': dict(document=with_purls('pkg:maven/io.quarkus/@1.0')),
+            'maven purl without a version': dict(document=with_purls('pkg:maven/io.quarkus/core@', 'pkg:maven/io.quarkus/core')),
+            'maven purl with a malformed qualifier': dict(document=with_purls('pkg:maven/io.quarkus/core@1.0?type')),
+        })
         messages = {'no digest': 'no pushed image digest', 'malformed digest': 'no pushed image digest',
                     'layout of another image': 'OCI layout does not hold', 'commit time': 'commit-time must be',
                     'spec version': 'not CycloneDX 1.5', 'format': 'not CycloneDX 1.5', 'another image': 'does not describe',
                     'another name': 'does not describe', 'no maven package': 'no Maven package',
-                    'no serial number': 'lacks serialNumber', 'empty output': 'not valid JSON', 'oversized': 'over 16777216 bytes'}
+                    'no serial number': 'lacks serialNumber', 'empty output': 'not valid JSON', 'oversized': 'over 16777216 bytes',
+                    'infinite version': 'not finite', 'negative infinite version': 'not finite'}
+        messages.update((label, 'no Maven package') for label in cases if 'maven purl' in label)
         self.assertEqual(set(messages), set(cases))
         for label, case in cases.items():
             with tempfile.TemporaryDirectory() as directory:

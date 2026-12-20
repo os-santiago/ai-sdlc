@@ -10,7 +10,9 @@ carries the real groupId.
 
 The document is decoded as JSON, never as text: any input that is not one
 complete JSON object (truncated, trailing data, a stray character, a
-duplicate key, NaN) is refused. A component is rewritten only when all of
+duplicate key, NaN, a number that is not finite such as 1e400) is refused,
+and so is one without a Maven package (a purl
+pkg:maven/<groupId>/<artifactId>@<version>, each part non-empty). A component is rewritten only when all of
 these hold; anything that does not match exactly is left as syft wrote it:
 
 - syft's java-archive-cataloger found it at exactly one
@@ -48,6 +50,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import re
 import sys
 
@@ -61,6 +64,10 @@ VERSION = re.compile(r'[0-9][A-Za-z0-9._-]*')
 GROUP = re.compile(r'[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*')
 PURL = re.compile(r'pkg:maven/([A-Za-z0-9._-]+)/(.+)')
 BOUNDARY = re.compile(r'-[0-9]')
+# A Maven package URL: pkg:maven/<groupId>/<artifactId>@<version>, each part
+# non-empty, with optional qualifiers (key=value&...) and subpath.
+MAVEN_PURL = re.compile(r'pkg:maven/[^/@?#]+/[^/@?#]+@[^/@?#]+'
+                        r'(?:\?[A-Za-z0-9._-]+=[^&#=]+(?:&[A-Za-z0-9._-]+=[^&#=]+)*)?(?:#[^#]+)?')
 
 
 class Refused(Exception):
@@ -78,11 +85,18 @@ def _constant(name):
     raise Refused('the document holds %s, which is not JSON' % name)
 
 
+def _float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise Refused('the document holds the number %s, which is not finite' % text)
+    return value
+
+
 def decode(data):
     """One complete JSON object, or Refused."""
     try:
         text = data.decode('utf-8')
-        document = json.loads(text, object_pairs_hook=_unique, parse_constant=_constant)
+        document = json.loads(text, object_pairs_hook=_unique, parse_constant=_constant, parse_float=_float)
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise Refused('the document is not valid JSON: %s' % error) from None
     if not isinstance(document, dict):
@@ -195,10 +209,13 @@ def process(data, subject_name=None, subject_version=None, commit_time=None):
         if verdict:
             counts[verdict] += 1
     maven = sum(1 for c in components
-                if isinstance(c, dict) and isinstance(c.get('purl'), str) and c['purl'].startswith('pkg:maven/'))
+                if isinstance(c, dict) and isinstance(c.get('purl'), str) and MAVEN_PURL.fullmatch(c['purl']))
     if not maven:
         raise Refused('the SBOM lists no Maven package; the fast-jar was not inventoried')
-    output = (json.dumps(document, indent=2, ensure_ascii=True) + '\n').encode()
+    try:
+        output = (json.dumps(document, indent=2, ensure_ascii=True, allow_nan=False) + '\n').encode()
+    except (ValueError, TypeError, RecursionError) as error:
+        raise Refused('the document cannot be written as JSON: %s' % error) from None
     return output, {'components': len(components), 'maven': maven, 'corrected': counts[FROM_NAME],
                     'inferred': counts[INFERRED], 'created': created}
 
