@@ -142,6 +142,21 @@
       "want": null
     },
     {
+      "label": "timestamped snapshot, short",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.0-20260101.010101-1 -->",
+      "want": null
+    },
+    {
+      "label": "timestamp-like release with a suffix",
+      "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.0-20260101.010101-1.Final -->",
+      "want": {
+        "manifest": "pom.xml",
+        "groupId": "io.opentelemetry",
+        "artifactId": "opentelemetry-bom",
+        "version": "1.0-20260101.010101-1.Final"
+      }
+    },
+    {
       "label": "property version",
       "body": "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:${otel.version} -->",
       "want": null

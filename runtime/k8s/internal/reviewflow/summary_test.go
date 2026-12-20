@@ -155,6 +155,12 @@ func TestReviewerSeesAnAdvisedOverride(t *testing.T) {
 	}
 	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}, DependencyVersionChanges: []project.DependencyVersionChange{added}}})
 	text := dependencyVersionsNote("issue", verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	// The fail-to-pass is not presented as proof of the resolved version: the
+	// rules do not check what the test asserts, so the reviewer is asked to.
+	if strings.Contains(text, "shows the resolved version moved") ||
+		!strings.Contains(text, "Check that the new test asserts the resolved version of the advised package") {
+		t.Fatal("override evidence overstated", text)
+	}
 	if !strings.Contains(text, "accepted only because the issue names exactly this advised dependency override") || strings.Contains(text, "Not an upgrade") {
 		t.Fatal(text)
 	}

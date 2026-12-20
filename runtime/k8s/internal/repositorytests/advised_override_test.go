@@ -194,3 +194,12 @@ func TestBuildTreesWithoutOverrideIsUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// Accepting an advised override widens what a candidate may change, so the
+// rules version moves (decide/v13): commands signed under decide/v12 no
+// longer verify, and no candidate passes under rules it was not signed for.
+func TestAdvisedOverrideChangesTheRulesVersion(t *testing.T) {
+	if RulesVersion != "decide/v13" {
+		t.Fatal("rules version", RulesVersion)
+	}
+}

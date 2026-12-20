@@ -57,8 +57,11 @@ OVERRIDE_MARKER = re.compile(
     r'([A-Za-z0-9_][A-Za-z0-9_.-]{0,99}):([0-9][0-9A-Za-z._+-]{0,63}) -->')
 # project.overlayCoordinate, project.releaseVersion and project.timestampedSnapshot.
 OVERLAY_COORDINATE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}')
+# One groupId or artifactId of the marker: an advisedOverride.boms entry must fit it, or the issue it
+# files would carry a marker that neither the reservation nor the verifier accepts.
+MARKER_COORDINATE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
 RELEASE_VERSION = re.compile(r'[0-9][0-9A-Za-z._+-]{0,63}')
-TIMESTAMPED_SNAPSHOT = re.compile(r'-[0-9]{8}\.[0-9]{6}-[0-9]+')
+TIMESTAMPED_SNAPSHOT = re.compile(r'-[0-9]{8}\.[0-9]{6}-[0-9]+\Z')  # anchored at the end, as in Go
 LABEL = re.compile(r'[^,\n\r]{1,50}')
 MAX_BODY = 60_000
 
@@ -186,6 +189,7 @@ def load_policy(value=None):
             or not isinstance(override['boms'], dict) or len(override['boms']) > 64
             or not all(isinstance(g, str) and isinstance(c, str) and platform_bom.COORDINATE.fullmatch(g)
                        and platform_bom.PACKAGE.fullmatch(c) and c.split(':', 1)[0] == g
+                       and all(MARKER_COORDINATE.fullmatch(part) for part in c.split(':', 1))
                        for g, c in override['boms'].items())):
         raise PolicyError('Policy advisedOverride values are out of range')
     if override['enabled'] and not upgrade['enabled']:
@@ -854,6 +858,7 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None, ope
         else:
             blocked.setdefault((manifest, index), []).append(finding)
     targets, shadowed = _platform_targets(platform, groups)
+    platform_covered = {}  # manifest -> findings a platform-upgrade issue of this plan covers
     # Findings no candidate release fixes (and not shadowed by an earlier import): an advised
     # override may cover them (plan_overrides). The not-fixed warnings wait for that decision.
     unreachable, not_fixed_notes = {}, []
@@ -905,10 +910,11 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None, ope
             continue
         issues.append(issue)
         covered |= fixed
+        platform_covered.setdefault(manifest, []).extend(chosen)
         entry.update(armed=armed, covers=[f['id'] for f in chosen])
         summary.append(entry)
     override_issues, override_covered, override_summary, override_warnings = plan_overrides(
-        unreachable, platform, policy, project, open_overrides or {})
+        unreachable, platform, policy, project, open_overrides or {}, platform_covered)
     issues += override_issues
     covered |= override_covered
     warnings += override_warnings
@@ -1044,7 +1050,7 @@ def override_gates(members, policy):
             and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for f in members for s in f['sources']))
 
 
-def plan_overrides(unreachable, platform, policy, project, open_overrides):
+def plan_overrides(unreachable, platform, policy, project, open_overrides, platform_covered=None):
     """Advised overrides for the findings no candidate release of their platform BOM fixes.
 
     unreachable is {manifest: [finding, ...]} from plan_platform (pending findings only). Returns
@@ -1053,7 +1059,10 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides):
     vuln_platform.select_override derives from exactly those findings (reason None);
     it is armed only under override_gates and the project contract, otherwise filed unarmed with a
     warning. While an open advised-override issue reserves the manifest and BOM, none is planned and
-    the findings keep the per-package path with a reason."""
+    the findings keep the per-package path with a reason. platform_covered is {manifest: [finding, ...]}
+    covered by this plan's platform-upgrade issues: the override is imported ahead of the platform BOM,
+    so it would select the version of every package it manages, and it is not planned when it manages
+    a package one of those issues covers (that issue's fix would no longer be the platform BOM's)."""
     issues, covered, summary, warnings = [], set(), [], []
     if not policy['advisedOverride']['enabled']:
         return issues, covered, summary, warnings
@@ -1074,6 +1083,11 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides):
             number = open_overrides.get((manifest, coordinates))
             if override['reason'] is None and number is not None:
                 entry['reason'] = f'{coordinates} already has an open advised-override issue #{number}'
+            clashes = sorted({f['component']['name'] for f in (platform_covered or {}).get(manifest, [])
+                              if override['familyManaged'].get(f['component']['name']) is not None})
+            if entry['reason'] is None and clashes:
+                entry['reason'] = (f'a platform upgrade in this plan covers {clashes[0]}, which {coordinates} '
+                                   f'{override["version"]} would also select ahead of the platform BOM')
             if entry['reason'] is not None:
                 warnings.append(f'{manifest}: no advised override for {names}, {entry["reason"]}; '
                                 'it keeps the per-package path')

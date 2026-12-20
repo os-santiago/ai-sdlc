@@ -158,7 +158,9 @@ func AdvisedOverrideChange(file string, base, candidate []byte, o AdvisedOverrid
 
 // overrideInserted reports whether the candidate's managed dependencies q
 // are the base's p with exactly the override's import inserted before every
-// BOM import of p.
+// BOM import of p, and before every entry whose scope is interpolated (it
+// may resolve to import); a possible import with interpolated coordinates
+// refuses, since it may be the family BOM.
 func overrideInserted(space string, p, q *pomNode, o AdvisedOverride) bool {
 	if p.name != q.name || !sameAttrs(p.attrs, q.attrs) || len(q.children) != len(p.children)+1 {
 		return false
@@ -196,14 +198,33 @@ func overrideInserted(space string, p, q *pomNode, o AdvisedOverride) bool {
 		if !ok {
 			return false
 		}
-		if bom {
-			if i < at {
+		// An interpolated scope may resolve to import, as
+		// PlatformDependencies resolves it, so such an entry counts as a
+		// possible import: the override must come before it too. A possible
+		// import with interpolated coordinates may be the family BOM itself.
+		if bom || interpolatedScope(space, d.children) {
+			if i < at || strings.Contains(group, "${") || strings.Contains(artifact, "${") {
 				return false
 			}
+		}
+		if bom {
 			imports++
 		}
 	}
 	return imports > 0
+}
+
+// interpolatedScope reports whether a dependency's scope holds a property
+// reference.
+func interpolatedScope(space string, children []*pomNode) bool {
+	for _, c := range children {
+		if c.element(space, "scope") {
+			if scope, ok := leafText(c); !ok || strings.Contains(scope, "${") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // overrideImport reports whether d is exactly the override's BOM import.

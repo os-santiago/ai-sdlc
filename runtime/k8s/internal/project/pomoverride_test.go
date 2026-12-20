@@ -182,7 +182,14 @@ func TestAdvisedOverrideChangeBaseShapes(t *testing.T) {
 		"split scope before":       {dm(strings.Replace(pin, "</version>", "</version><scope>imp<!-- -->ort</scope>", 1), imp), dm(strings.Replace(pin, "</version>", "</version><scope>imp<!-- -->ort</scope>", 1), over, imp), false},
 		"interpolated coordinates": {dm(strings.Replace(pin, "<groupId>a", "<groupId>${g}", 1), imp), dm(over, strings.Replace(pin, "<groupId>a", "<groupId>${g}", 1), imp), true},
 		"no management":            {head + "</project>", dm(over), false},
-		"two dependencies lists":   {head + "<dependencyManagement><dependencies>" + imp + "</dependencies><dependencies/></dependencyManagement></project>", head + "<dependencyManagement><dependencies>" + over + imp + "</dependencies><dependencies/></dependencyManagement></project>", false},
+		// An interpolated scope may resolve to import (PlatformDependencies
+		// resolves it), so the override may not come after it; an import
+		// whose coordinates are interpolated may be the family BOM itself.
+		"after an interpolated scope":        {dm(strings.Replace(pin, "</version>", "</version><scope>${bomScope}</scope>", 1), imp), dm(strings.Replace(pin, "</version>", "</version><scope>${bomScope}</scope>", 1), over, imp), false},
+		"after an interpolated import scope": {dm(strings.Replace(imp, "<scope>import", "<scope>${bomScope}", 1), strings.Replace(imp, "quarkus-bom", "other-bom", 1)), dm(strings.Replace(imp, "<scope>import", "<scope>${bomScope}", 1), over, strings.Replace(imp, "quarkus-bom", "other-bom", 1)), false},
+		"interpolated import coordinates":    {dm(strings.Replace(imp, "<artifactId>quarkus-bom", "<artifactId>${bom}", 1), imp), dm(over, strings.Replace(imp, "<artifactId>quarkus-bom", "<artifactId>${bom}", 1), imp), false},
+		"interpolated scope and coordinates": {dm(strings.Replace(strings.Replace(pin, "</version>", "</version><scope>${s}</scope>", 1), "<groupId>a", "<groupId>${g}", 1), imp), dm(over, strings.Replace(strings.Replace(pin, "</version>", "</version><scope>${s}</scope>", 1), "<groupId>a", "<groupId>${g}", 1), imp), false},
+		"two dependencies lists":             {head + "<dependencyManagement><dependencies>" + imp + "</dependencies><dependencies/></dependencyManagement></project>", head + "<dependencyManagement><dependencies>" + over + imp + "</dependencies><dependencies/></dependencyManagement></project>", false},
 	} {
 		changes, ok := AdvisedOverrideChange("pom.xml", []byte(c.base), []byte(c.candidate), overrideMarker)
 		if ok != c.want {

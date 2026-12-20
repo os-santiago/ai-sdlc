@@ -14,6 +14,7 @@ import re
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 
 import vuln_issues as issues
@@ -209,6 +210,9 @@ class OtelOverrideTests(RecordedRepository, unittest.TestCase):
         for value in ({'enabled': 'yes'}, {'minSeverity': 'urgent'}, {'minSeverity': None}, {'allowedSources': ['nope']}, {'allowedSources': 'lightwell/csaf-vex'},
                       {'boms': []}, {'boms': {'io.opentelemetry': 'io.other:opentelemetry-bom'}},
                       {'boms': {'io.opentelemetry': 'io.opentelemetry:bad bom'}}, {'boms': {'io/x': 'io/x:y'}},
+                      # Coordinates the marker grammar refuses would file an issue no verifier accepts.
+                      {'boms': {'io.opentelemetry': 'io.opentelemetry:-bom'}}, {'boms': {'-io': '-io:bom'}},
+                      {'boms': {'io.opentelemetry': 'io.opentelemetry:.bom'}},
                       {'unknown': True}):
             with self.assertRaises(issues.PolicyError, msg=value):
                 issues.load_policy(dict(POLICY, advisedOverride=value))
@@ -401,6 +405,51 @@ class GatedTargetTests(RecordedRepository, unittest.TestCase):
         self.assertEqual([(o['version'], o['armed']) for o in result['overrides']], [('1.68.0', False)])
 
 
+class ReadBudgetTests(unittest.TestCase):
+    def test_family_bom_reads_are_bounded_per_run(self):
+        # The intake grants MAX_OVERRIDES extra reads for the whole run, so the bound is shared across
+        # manifests: once spent, a later manifest's family BOM is not read and that version is refused.
+        class Counting:
+            reads = 0
+
+            def managed(self, group, artifact, version):
+                Counting.reads += 1
+                raise platform.PlatformError('not recorded')
+
+        budget = {'reads': 0}
+        pom_info = {'declared': set(), 'refused': {}, 'imported': []}
+        for manifest in range(platform.MAX_OVERRIDES + 2):
+            family = [{'fingerprint': f'{manifest}', 'component': {'name': OTEL, 'fixedVersion': '1.67.0'}}]
+            with unittest.mock.patch.object(platform, 'override_candidates', lambda *a: {OTEL_BOM: family}):
+                result = platform.advised_overrides(family, pom_info, {}, Counting(), {}, budget)
+            reason = result[OTEL_BOM]['versions']['1.67.0']['reason']
+            self.assertIn('more than' if manifest >= platform.MAX_OVERRIDES else 'cannot be read', reason)
+        self.assertEqual(Counting.reads, platform.MAX_OVERRIDES)
+
+
+class PlatformConflictTests(RecordedRepository, unittest.TestCase):
+    """An override takes precedence over the platform BOM for every package it manages, so it must not
+    move a package that a platform upgrade in the same plan covers (CodeRabbit review of #1535)."""
+
+    def test_an_override_never_moves_a_platform_covered_package(self):
+        # opentelemetry-context is managed by the installed Quarkus BOM at 1.57.0 and fixed by 3.36.3
+        # (1.60.1): the platform upgrade covers it, and opentelemetry-bom 1.67.0 also manages it.
+        for path in Path(RECORDED, 'io/quarkus/platform/quarkus-bom').glob('*/*.pom'):
+            version = '1.57.0' if path.parent.name in ('3.32.1', '3.33.2.1') else '1.60.1'
+            entry = ('<dependency><groupId>io.opentelemetry</groupId><artifactId>opentelemetry-context</artifactId>'
+                     f'<version>{version}</version></dependency>')
+            path.write_text(path.read_text().replace('<dependencies>', '<dependencies>' + entry, 1))
+        doc = advisory_document()
+        context_finding = excluded_finding(doc, fixed='1.60.1')
+        context_finding.update(severity='medium', sources=by_name(doc, OTEL)['sources'])
+        result, _ = run_plan(doc=doc)
+        platform_issue = next(i for i in result['issues'] if context_finding['fingerprint'] in i['findings'])
+        self.assertEqual(platform_issue['kind'], 'platform-upgrade')
+        self.assertEqual(overrides(result), [])
+        self.assertEqual(holder(result, doc)['kind'], 'dependency-update')
+        self.assertIn(f'a platform upgrade in this plan covers {CONTEXT}', result['overrides'][0]['reason'])
+
+
 class DedupTests(RecordedRepository, unittest.TestCase):
     def existing(self, state='open', login='intake-bot', body=None):
         result, _ = run_plan()
@@ -490,6 +539,28 @@ class PomEnvelopeTests(unittest.TestCase):
 
 
 class CliTests(RecordedRepository, unittest.TestCase):
+    def test_the_read_budget_grows_only_with_the_override(self):
+        # Off, the platform path's Maven read budget is exactly what it was before advised overrides.
+        import argparse
+        from unittest import mock
+        seen = []
+        real = cli.platform_bom.MavenRepository
+
+        def recording(*args, **kwargs):
+            seen.append(kwargs['max_reads'])
+            return real(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'maven.config').write_text('-B\n')
+            args = argparse.Namespace(manifest_file=[f'pom.xml={FIXTURES / "otel-pom.xml"}',
+                                                     f'.mvn/maven.config={Path(tmp) / "maven.config"}'],
+                                      offline=True, maven_repository=None, maven_repository_dir=RECORDED)
+            with mock.patch.object(cli.platform_bom, 'MavenRepository', recording), redirect_stderr(io.StringIO()):
+                for policy in (POLICY, ENABLED):
+                    cli.platform_context(args, issues.load_policy(policy), advisory_document(), None)
+        base = issues.load_policy(POLICY)['platformUpgrade']['maxCandidates'] + 2 * platform.MAX_IMPORTS
+        self.assertEqual(seen, [base, base + platform.MAX_OVERRIDES])
+
     def test_issues_dry_run_offline_against_recorded_fixtures(self):
         doc = advisory_document()
         with tempfile.TemporaryDirectory() as tmp:

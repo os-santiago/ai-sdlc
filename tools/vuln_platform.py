@@ -793,8 +793,9 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
 
     With override_boms ({groupId: 'group:artifact'} of official family BOMs; advisedOverride in the
     intake policy), each manifest's context also gets 'overrides' (advised_overrides): the family
-    BOM read at the advised version for the findings no candidate release fixes."""
-    context, warnings = {}, []
+    BOM read at each advised fixed version of the findings no candidate release fixes, at most
+    MAX_OVERRIDES reads per run."""
+    context, warnings, budget = {}, [], {'reads': 0}
     by_manifest = {}
     for finding in findings:
         if eligible(finding):
@@ -842,7 +843,7 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
             continue
         if override_boms:
             context[manifest]['overrides'] = advised_overrides(members, pom, context[manifest], repository,
-                                                               override_boms)
+                                                               override_boms, budget)
     return {'manifests': context, 'warnings': warnings}
 
 
@@ -874,7 +875,7 @@ def override_candidates(members, manifest_context, override_boms):
     return families
 
 
-def advised_overrides(members, pom, manifest_context, repository, override_boms):
+def advised_overrides(members, pom, manifest_context, repository, override_boms, budget=None):
     """{family BOM coordinates: override} for the findings of one manifest that only an advised
     override can fix (override_candidates). An override is {'bom', 'findings', 'reason', 'versions'}.
     reason is None when the family can have an override at all, else why not (the findings keep the
@@ -888,19 +889,24 @@ def advised_overrides(members, pom, manifest_context, repository, override_boms)
     The version to import is not chosen here: findings is every candidate, before the intake's
     filters and gates, and the target must come only from the findings the issue covers
     (vuln_issues.plan_overrides, select_override). So versions is {fixed version: read} for each
-    distinct advised fixed version of the family, a read being {'managed': {package: version or None},
-    'packages', 'reason'}: the family BOM at that version, with reason None or why it cannot be used:
+    distinct advised fixed version of the family, a read being {'managed': {package: version or None}
+    for every package of the manifest's findings in the family, 'packages', 'reason'}: the family BOM at that version, with reason None or why it cannot be used:
 
     - the BOM cannot be read, or is outside the model check_bom_model accepts (no parent, no nested
-      import, no relocation, inert profiles), or the read bound (MAX_OVERRIDES per manifest) is spent;
+      import, no relocation, inert profiles), or the read bound is spent: MAX_OVERRIDES family BOM reads
+      per run, counted in budget ({'reads': n}, shared by prepare across manifests), so the reads the
+      intake grants for overrides never take the platform path's;
     - it manages any package outside its own groupId (it would move more than the family).
 
     Whether it fixes every covered finding is decided with the covered findings (select_override)."""
     families = override_candidates(members, manifest_context, override_boms)
-    overrides, reads = {}, 0
+    overrides = {}
+    budget = {'reads': 0} if budget is None else budget
     for count, (coordinates, family) in enumerate(sorted(families.items())):
         group, artifact = coordinates.split(':', 1)
-        names = sorted({f['component']['name'] for f in family})
+        # Every package of the manifest's findings in the family, not only the override's: the
+        # planner also checks the packages a platform upgrade covers (vuln_issues.plan_overrides).
+        names = sorted({f['component']['name'] for f in members if f['component']['name'].split(':', 1)[0] == group})
         entry = {'bom': coordinates, 'findings': [f['fingerprint'] for f in family], 'reason': None, 'versions': {}}
         overrides[coordinates] = entry
         family_owned = sorted(p for p in set(pom['declared']) | set(pom['refused']) if p.split(':', 1)[0] == group)
@@ -919,10 +925,10 @@ def advised_overrides(members, pom, manifest_context, repository, override_boms)
         for version in versions:
             read = {'managed': {}, 'packages': 0, 'reason': None}
             entry['versions'][version] = read
-            if reads >= MAX_OVERRIDES:
-                read['reason'] = f'more than {MAX_OVERRIDES} family BOM reads in one manifest'
+            if budget['reads'] >= MAX_OVERRIDES:
+                read['reason'] = f'more than {MAX_OVERRIDES} family BOM reads in one run'
                 continue
-            reads += 1
+            budget['reads'] += 1
             try:
                 managed = repository.managed(group, artifact, version)
             except PlatformError as error:
@@ -939,13 +945,15 @@ def advised_overrides(members, pom, manifest_context, repository, override_boms)
 
 def select_override(override, covered):
     """The advised override for exactly the covered findings (a subset of override['findings'] that
-    passed the intake's filters): {'bom', 'version', 'managed', 'packages', 'reason'}. The version is
+    passed the intake's filters): {'bom', 'version', 'managed', 'familyManaged', 'packages', 'reason'}. The version is
     the highest advised fixed version among the covered findings only, so a finding that is filtered
-    out or not covered never moves it. reason is None, or why the family BOM at that version cannot
+    out or not covered never moves it. familyManaged is what that BOM manages of every family package
+    among the manifest's findings (None: not managed). reason is None, or why the family BOM at that version cannot
     be used: the family's reason, the read's reason, or a covered package it does not manage at its
     fixed version or later."""
     target = max((f['component']['fixedVersion'] for f in covered), key=functools.cmp_to_key(_ordered))
-    selected = {'bom': override['bom'], 'version': target, 'managed': {}, 'packages': 0, 'reason': override['reason']}
+    selected = {'bom': override['bom'], 'version': target, 'managed': {}, 'familyManaged': {}, 'packages': 0,
+                'reason': override['reason']}
     if selected['reason'] is not None:
         return selected
     read = override['versions'].get(target)
@@ -960,7 +968,7 @@ def select_override(override, covered):
                                   'later')
         else:
             selected.update(managed={f['component']['name']: read['managed'][f['component']['name']] for f in covered},
-                            packages=read['packages'])
+                            familyManaged=dict(read['managed']), packages=read['packages'])
     return selected
 
 

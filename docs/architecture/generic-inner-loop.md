@@ -394,8 +394,12 @@ change with `added` set (`from` empty), so the overlay resolves the candidate
 POM's BOM imports in order, the override first, and the reviewer is told the
 import was accepted only because the issue names it. It is never an upgrade
 for the dependency maintenance rule, so the pass needs a test that fails on
-the base code (the regression test asserting the resolved version). Without
-the marker every decision is unchanged.
+the base code. The rules do not check what that test asserts, so the reviewer
+is asked to check that it asserts the resolved version. Without
+the marker every decision is unchanged. Accepting the override is a rules
+change, `decide/v13`: as with every rules version, work signed under
+`decide/v12` is not carried forward after the upgrade, so upgrade with no
+lane in flight or re-label the affected work.
 
 The decision summary lists every change as `dependencyVersionChanges`
 (`path`, `groupId`, `artifactId`, `managed`, `bom`, `from`, `to`, which

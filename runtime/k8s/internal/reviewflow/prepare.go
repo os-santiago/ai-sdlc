@@ -469,7 +469,7 @@ func dependencyVersionsNote(body string, b verificationflow.BehaviorProof) strin
 		". Judge whether this is the update the issue asks for; a release missing from the offline dependency cache would have failed the candidate run."
 	for _, c := range d.Summary.DependencyVersionChanges {
 		if c.Added {
-			note += " The added BOM import is accepted only because the issue names exactly this advised dependency override (issue #1531); dependency maintenance mode never accepts it, so a test failing on the base code shows the resolved version moved. Judge whether the import is the one the issue names."
+			note += " The added BOM import is accepted only because the issue names exactly this advised dependency override (issue #1531); dependency maintenance mode never accepts it, so it passed on a test that fails on the base code and passes with the candidate, but the rules do not check what that test asserts. Check that the new test asserts the resolved version of the advised package, not only a code change, and judge whether the import is the one the issue names."
 			break
 		}
 	}

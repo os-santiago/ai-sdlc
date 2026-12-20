@@ -68,8 +68,11 @@ const Recipe = "repository-tests/v1"
 // accepts, as already-satisfied evidence of its own kind
 // (EvidenceModifiedFiles), test files the candidate modified only by adding
 // lines whose tests all ran and passed on the base code and on the
-// candidate (modifiedEvidence), without a new test identity.
-const RulesVersion = "decide/v12"
+// candidate (modifiedEvidence), without a new test identity; v13 accepts an
+// advised dependency override (issue #1531, BuildTreesWith): for an issue
+// whose marker names it, one BOM import added ahead of every import of the
+// named pom.xml, which is never an upgrade for the maintenance rule.
+const RulesVersion = "decide/v13"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
 // than a defect of the candidate: the candidate changes only test files, and
