@@ -1268,8 +1268,8 @@ def label_names(issue):
 
 def _trusted(issue, login):
     return (isinstance(issue, dict) and 'pull_request' not in issue and type(issue.get('number')) is int
-            and isinstance(issue.get('user'), dict)
-            and (issue['user'].get('login') or '').lower() == login.lower())
+            and isinstance(issue.get('user'), dict) and isinstance(issue['user'].get('login'), str)
+            and issue['user']['login'].lower() == login.lower())
 
 
 def _text(issue, key):
@@ -1285,7 +1285,8 @@ def issue_markers(issue):
 def snapshot(issue):
     """A digest of an issue's title and body as listed: an update applies only while the issue is
     still exactly this text (update), so a maintainer's edit since the listing is never overwritten."""
-    raw = json.dumps([_text(issue, 'title'), _text(issue, 'body')], ensure_ascii=False).encode('utf-8')
+    # surrogatepass: a lone surrogate (an escaped U+D800 in the JSON) still digests, to bytes no valid text has.
+    raw = json.dumps([_text(issue, 'title'), _text(issue, 'body')], ensure_ascii=False).encode('utf-8', 'surrogatepass')
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -1782,6 +1783,28 @@ class SplitWriteError(RuntimeError):
         self.done = done
 
 
+def _digest(text):
+    """A short sha256 of a text for diagnostics; text that is not UTF-8 encodable (a lone surrogate) is unreadable."""
+    try:
+        return 'sha256:' + hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]
+    except UnicodeEncodeError:
+        return 'unreadable (not UTF-8 encodable)'
+
+
+def _safe_text(error, limit=200):
+    """An exception's message for a diagnostic: bounded, single-line, printable ASCII only."""
+    return ''.join(c if ' ' <= c <= '~' else ' ' for c in str(error))[:limit].strip()
+
+
+def _checked_patch(status, value, item, labels, policy, number):
+    """split_patch_mismatch, guarded: a response the check cannot even read (any exception while parsing it) is
+    a mismatch with a diagnostic, never an exception escaping before the run saves its plan."""
+    try:
+        return split_patch_mismatch(status, value, item, labels, policy, number)
+    except Exception as error:  # every failure to read the response is a mismatch, by design
+        return [f'the response could not be checked ({error.__class__.__name__})']
+
+
 def split_patch_mismatch(status, value, item, labels, policy, number):
     """What the PATCH response of a split shows that differs from the planned issue, as short diagnostics (an
     empty list when it matches). The response must be the issue, open, by the intake account, unarmed, with
@@ -1805,10 +1828,11 @@ def split_patch_mismatch(status, value, item, labels, policy, number):
         if labels is None or sorted(names) != sorted(labels):
             found.append(f'labels {sorted(names)}, expected {sorted(labels or [])}')
     for key in ('title', 'body'):
-        if _text(value, key) != item[key]:
-            digest = hashlib.sha256(_text(value, key).encode('utf-8')).hexdigest()[:12]
-            planned = hashlib.sha256(item[key].encode('utf-8')).hexdigest()[:12]
-            found.append(f'{key} sha256:{digest}, expected the rewritten {key} sha256:{planned}')
+        observed = value.get(key)
+        if not isinstance(observed, str):
+            found.append(f'{key} unreadable (not a string)')
+        elif observed != item[key]:
+            found.append(f'{key} {_digest(observed)}, expected the rewritten {key} {_digest(item[key])}')
     remaining = set(item['markers']) - set(item['findings'])
     markers = issue_markers(value)
     if markers != remaining:
@@ -1833,8 +1857,10 @@ def split(client, repository, issue_plan, policy):
     - then one POST files the armed issue (the same rendering a new issue gets), and a comment on the
       old issue links it.
     The order never loses a finding: the moved markers leave the old issue before the new issue exists,
-    so if the POST fails (the run fails), the next run sees those findings unfiled and files them through
-    the normal path. Residual windows: the two of update (an edit between the last read and the PATCH; a
+    so if the POST fails, the next run sees those findings unfiled and files them through the normal path.
+    Any failure while an item is processed (a request error, a response the checks cannot read) stops the
+    run with SplitWriteError, never another exception: its done list holds the earlier splits and the
+    stopped one (patched True once the PATCH was sent, so it may have applied), for the caller to save. Residual windows: the two of update (an edit between the last read and the PATCH; a
     label added and removed between the last history read and the PATCH), and, between the PATCH and the
     POST (one request), a concurrent run that lists the rewritten issue may file the same findings too,
     as two concurrent runs already can for any new finding. A failed comment is recorded, never fatal.
@@ -1845,29 +1871,43 @@ def split(client, repository, issue_plan, policy):
         if type(number) is not int or number <= 0:
             raise RuntimeError('Issue split failed')
         path = f'/repos/{repository}/issues/{number}'
-        reason, current = _verified_read(client, path, item, policy, number, item['markers'])
-        created, comment = None, None
-        if reason is None:
-            status, value = client.patch_json(path, {'title': item['title'], 'body': item['body']})
-            mismatch = split_patch_mismatch(status, value, item, label_names(current), policy, number)
-            if mismatch:
-                # The PATCH may have applied: the moved markers may be gone from the issue, or the issue may now be
-                # armed or unchanged. Filing the armed issue then could duplicate a marker or arm twice, so nothing
-                # is filed; the next run lists the issue as it really is and plans again (or refuses).
-                raise SplitWriteError(
-                    f'#{number}: split stopped after the PATCH of its title and body (HTTP {status}), before the '
-                    f'armed issue was filed: the response does not show the planned issue ({"; ".join(mismatch)})',
-                    done + [{'number': number, 'findings': item['findings'], 'split': False, 'patched': True,
-                             'reason': 'the PATCH response does not show the planned issue: ' + '; '.join(mismatch),
-                             'created': None, 'comment': None}])
-            [created] = create(client, repository, {'issues': [item['issue']]})
-            try:
-                status, _ = client.post_json(f'{path}/comments', {
-                    'body': f'The vulnerability intake split {len(item["findings"])} finding(s) of this issue into '
-                            f'#{created["number"]}, armed. The other findings stay here, unarmed.'})
-                comment = status == 201
-            except (RuntimeError, OSError, ValueError):
-                comment = False
+        created, comment, stage = None, None, None
+        try:
+            reason, current = _verified_read(client, path, item, policy, number, item['markers'])
+            if reason is None:
+                stage = 'at the PATCH of its title and body'
+                status, value = client.patch_json(path, {'title': item['title'], 'body': item['body']})
+                mismatch = _checked_patch(status, value, item, label_names(current), policy, number)
+                if mismatch:
+                    # The PATCH may have applied: the moved markers may be gone from the issue, or the issue may now
+                    # be armed or unchanged. Filing the armed issue then could duplicate a marker or arm twice, so
+                    # nothing is filed; the next run lists the issue as it really is and plans again (or refuses).
+                    raise SplitWriteError(
+                        f'#{number}: split stopped after the PATCH of its title and body (HTTP {status}), before the '
+                        f'armed issue was filed: the response does not show the planned issue ({"; ".join(mismatch)})',
+                        done + [{'number': number, 'findings': item['findings'], 'split': False, 'patched': True,
+                                 'reason': 'the PATCH response does not show the planned issue: ' + '; '.join(mismatch),
+                                 'created': None, 'comment': None}])
+                stage = 'after the PATCH of its title and body, while the armed issue was filed'
+                [created] = create(client, repository, {'issues': [item['issue']]})
+                stage = None
+                try:
+                    status, _ = client.post_json(f'{path}/comments', {
+                        'body': f'The vulnerability intake split {len(item["findings"])} finding(s) of this issue into '
+                                f'#{created["number"]}, armed. The other findings stay here, unarmed.'})
+                    comment = status == 201
+                except Exception:  # the link comment is best effort: a failure is a warning
+                    comment = False
+        except SplitWriteError:
+            raise
+        except Exception as error:  # any failure stops the run with what was written, so the plan is saved
+            where = stage or 'before any write'
+            diagnostic = f'{error.__class__.__name__}: {_safe_text(error)}'
+            raise SplitWriteError(
+                f'#{number}: split stopped {where}, before the armed issue was filed ({diagnostic})',
+                done + [{'number': number, 'findings': item['findings'], 'split': False, 'patched': stage is not None,
+                         'reason': f'split stopped {where} ({diagnostic})', 'created': None,
+                         'comment': None}]) from error
         done.append({'number': number, 'findings': item['findings'], 'split': reason is None, 'reason': reason,
                      'created': created, 'comment': comment})
     return done

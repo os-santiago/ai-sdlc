@@ -750,6 +750,69 @@ class Split(RecordedRepository, unittest.TestCase):
         self.assertEqual([c[1] for c in client.calls if c[0] == 'POST'],
                          [f'/repos/{self.REPO}/issues', f'/repos/{self.REPO}/issues/{NUMBER}/comments'])
 
+    def trace(self, client, listed, stopped_at_patch=True):
+        """The complete expected call trace of the batch: #41 split in full, then #42 verified and patched only."""
+        calls = []
+        for number in (NUMBER, NUMBER + 1):
+            path = f'/repos/{self.REPO}/issues/{number}'
+            pages = ('PAGES', f'{path}/events?per_page=100', issues.MAX_EVENT_PAGES)
+            calls += [('GET', path), pages, ('GET', path), pages, ('GET', path), 'PATCH']
+            if number == NUMBER:
+                calls += [('POST', f'/repos/{self.REPO}/issues'), ('POST', f'{path}/comments')]
+        observed = [c[0] if c[0] == 'PATCH' else (c[:2] if c[0] == 'POST' else c) for c in client.calls]
+        self.assertEqual(observed, calls)
+        patches = [c[1] for c in client.calls if c[0] == 'PATCH']
+        self.assertEqual(patches, [f'/repos/{self.REPO}/issues/{NUMBER}', f'/repos/{self.REPO}/issues/{NUMBER + 1}'])
+
+    def assert_stopped_last(self, response, diagnostic):
+        doc, listed, histories = self.batch()
+        client = MultiGitHub({i['number']: i for i in listed}, histories, patch={NUMBER + 1: response})
+        code, plan, err = self.cli(client, listed, doc)
+        self.assertEqual(code, 1, err)
+        self.assertNotIn('Traceback', err)
+        self.assertIn(f'error: #{NUMBER + 1}: split stopped', err)
+        self.assertIn(diagnostic, err)
+        self.assertIn(diagnostic, plan['error'])
+        self.assertEqual([(d['number'], d['split'], d.get('patched', False)) for d in plan['split']],
+                         [(NUMBER, True, False), (NUMBER + 1, False, True)])
+        self.assertEqual(plan['split'][0]['created']['number'], 77)
+        self.trace(client, listed)
+
+    def test_cli_last_split_patch_response_with_a_non_string_login(self):
+        self.assert_stopped_last(lambda issue, body: dict(issue, user={'login': 123}), 'author is not the intake account')
+
+    def test_cli_last_split_patch_response_with_a_lone_surrogate(self):
+        self.assert_stopped_last(lambda issue, body: dict(issue, body=issue['body'] + '\ud800'),
+                                 'body unreadable (not UTF-8 encodable)')
+
+    def test_cli_last_split_patch_request_error(self):
+        def fails(issue, body):
+            raise RuntimeError('GitHub request failed')
+        self.assert_stopped_last(fails, 'split stopped at the PATCH of its title and body')
+
+    def test_cli_last_split_unreadable_response_check(self):
+        with mock.patch.object(issues, 'split_patch_mismatch', side_effect=[[], KeyError('state')]):
+            self.assert_stopped_last(lambda issue, body: issue, 'the response could not be checked (KeyError)')
+
+    def test_cli_last_split_read_error_before_any_write(self):
+        doc, listed, histories = self.batch()
+        client = MultiGitHub({i['number']: i for i in listed}, histories)
+        reads = client.get_json
+
+        def get_json(path):
+            if path.endswith(f'/issues/{NUMBER + 1}'):
+                client.calls.append(('GET', path))
+                raise OSError('reset')
+            return reads(path)
+        client.get_json = get_json
+        code, plan, err = self.cli(client, listed, doc)
+        self.assertEqual(code, 1, err)
+        self.assertIn(f'error: #{NUMBER + 1}: split stopped before any write', err)
+        self.assertEqual([(d['number'], d['split'], d.get('patched', False)) for d in plan['split']],
+                         [(NUMBER, True, False), (NUMBER + 1, False, False)])
+        self.assertEqual([c[0] for c in client.calls][-1:], ['GET'])
+        self.assertEqual(sum(1 for c in client.calls if c[0] in ('PATCH', 'POST')), 3)
+
     def test_cli_refuses_a_single_split_with_untrusted_history(self):
         history = self.filed + [{'event': 'unlabeled', 'actor': {'login': 'maintainer'}, 'label': {'name': 'team-payments'}},
                                 {'event': 'labeled', 'actor': {'login': 'maintainer'}, 'label': {'name': 'team-payments'}}]
