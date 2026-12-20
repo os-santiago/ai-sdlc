@@ -166,14 +166,14 @@ names.
 syft guesses the groupId of a jar without `pom.properties` (every
 OpenTelemetry and gRPC jar), and Ortelius matches on purl, so correct the
 coordinates from the Quarkus fast-jar file names with the same program the
-Tekton `sbom` step runs
-([Maven coordinates](tekton-ci.md#maven-coordinates)). It reads syft's
-pretty-printed output, so keep `SYFT_FORMAT_PRETTY=true`:
+Tekton `normalize` step runs
+([Maven coordinates](tekton-ci.md#maven-coordinates)). It refuses a document
+that is not complete JSON and writes nothing then:
 
 ```bash
-SYFT_FORMAT_PRETTY=true SYFT_JAVA_USE_NETWORK=false SYFT_CHECK_FOR_APP_UPDATE=false \
+SYFT_JAVA_USE_NETWORK=false SYFT_CHECK_FOR_APP_UPDATE=false \
   syft registry.example/ns/otel-example-quarkus@sha256:<digest> -o cyclonedx-json@1.5=sbom.raw.json
-awk -f tools/sbom_quarkus_coordinates.awk sbom.raw.json > sbom.cdx.json
+python3 -I tools/sbom_quarkus_coordinates.py sbom.raw.json sbom.cdx.json
 python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
   --ortelius-user publisher --ortelius-password-file ~/.config/ai-sdlc/ortelius.password \
   --sbom sbom.cdx.json --name os-santiago/otel-example-quarkus --version 1.0.3 \

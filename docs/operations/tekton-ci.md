@@ -304,16 +304,25 @@ read the SBOM yet; a later slice verifies it at the release stage.
    example) gives syft no groupId, and syft guesses one
    (`pkg:maven/io.opentelemetry.api/opentelemetry-api` instead of
    `pkg:maven/io.opentelemetry/opentelemetry-api`), which hides it from
-   purl-matching advisories ([Maven coordinates](#maven-coordinates)). syft writes a
-   random `serialNumber` and the scan time; the step replaces them with a UUID
-   derived from `<registry>/<module>@<digest>` and the commit's committer time
-   (the new `commit-time` result of `source-checkout`), so the same image
-   always yields the same bytes. It then checks the document: CycloneDX 1.5,
-   the expected subject, at least one Maven package, at most 16 MiB. Any other
-   output fails the task.
-   Between syft and those checks, the step corrects the guessed Maven
-   coordinates ([Maven coordinates](#maven-coordinates)).
-3. **attach** (pinned `ghcr.io/oras-project/oras:<version>`, push
+   purl-matching advisories ([Maven coordinates](#maven-coordinates)).
+3. **normalize** (the catalog's pinned Python image, the one
+   `dependency-overlay-claim` uses; no credential): runs
+   `tools/sbom_quarkus_coordinates.py`, embedded byte for byte (a test keeps
+   the copies equal). It decodes syft's document with Python's standard
+   `json` module, never by text matching, and refuses anything that is not
+   one complete JSON object: truncated, trailing data, a stray character, a
+   repeated key, `NaN`. It then checks the document (CycloneDX 1.5, the
+   expected subject, at least one Maven package, at most 16 MiB) and corrects
+   the guessed Maven coordinates ([Maven coordinates](#maven-coordinates)).
+   syft writes a random `serialNumber` and the scan time; the step replaces
+   them with a UUID derived from `<registry>/<module>@<digest>` and the
+   commit's committer time (the new `commit-time` result of
+   `source-checkout`). The output is canonical,
+   `json.dumps(indent=2, ensure_ascii=True)` in syft's key order plus a line
+   feed, so the same image and commit time always yield the same bytes,
+   whatever syft's own formatting. Any refused document fails the task
+   before a digest or result is written.
+4. **attach** (pinned `ghcr.io/oras-project/oras:<version>`, push
    credential): checks the SBOM's SHA-256 against the `sbom-sha256` result,
    runs `oras attach --artifact-type application/vnd.cyclonedx+json` with the
    commit time as `org.opencontainers.image.created` (so the referrer's own
@@ -372,14 +381,17 @@ built without one (every OpenTelemetry and gRPC jar, for example) gets a
 guessed groupId: on `otel-example-quarkus`, 41 of 233 jars came out wrong, so
 purl-matching consumers (Ortelius, OSV) missed their advisories (#1541).
 Quarkus names every fast-jar library `lib/main/<groupId>.<artifactId>-<version>.jar`
-(`lib/boot` alike), and that name carries the real groupId. After syft, the
-`sbom` step runs `tools/sbom_quarkus_coordinates.awk` (embedded byte for byte
-in the task; a test keeps the copies equal) over syft's pretty-printed output:
+(`lib/boot` alike), and that name carries the real groupId. The `normalize`
+step's program (`tools/sbom_quarkus_coordinates.py`) works on the decoded
+JSON, so every spelling of the same document (escapes, whitespace) gets the
+same decision:
 
 - It touches only components syft's `java-archive-cataloger` found at exactly
   one `/deployments/lib/{main,boot}/*.jar` path, outside any other archive,
-  with no `pom.properties` evidence (no `syft:metadata:-:groupID` property).
-  Everything else passes through byte for byte.
+  with no `group` and no `pom.properties` evidence (no
+  `syft:metadata:-:groupID` or `syft:metadata:-:artifactID` property), and
+  whose properties are all exactly `{"name": string, "value": string}`.
+  Anything it does not recognize is left as syft wrote it, never rewritten.
 - When the file name is exactly `<group>.<name>-<version>.jar` with syft's own
   name and version, the name holds no dot, `<name>-<version>` has exactly one
   `-<digit>` boundary, and the purl is `pkg:maven/<x>/<name>@<version>` with
@@ -389,8 +401,8 @@ in the task; a test keeps the copies equal) over syft's pretty-printed output:
 - Otherwise it leaves the component as syft wrote it and records
   `ai-sdlc:maven:coordinates=syft-inferred`: the groupId is syft's guess.
 
-Deterministic and offline: no lookup, no new image, the same bytes for the same
-input. The file name comes from the same build output as `pom.properties`,
+Deterministic and offline: no lookup, an image the catalog already pins, the
+same bytes for the same input. The file name comes from the same build output as `pom.properties`,
 which syft already trusts. A build that can rename a jar in `lib/main` can
 also write a `pom.properties`, so the name is no weaker evidence than what syft
 reads. The property records which source set the coordinates, so a consumer
@@ -402,7 +414,8 @@ fast-jar (234 jars, pinned syft, 2026-12-20): of 250 top-level jar packages,
 201 carry `pom.properties` and are untouched, 45 get their coordinates from the
 file name (33 of them had a wrong groupId, every OpenTelemetry and gRPC jar
 among them), and 4 stay `syft-inferred`; the 8 packages nested in other jars
-pass through.
+pass through. The normalize step ran in the pinned Python image as UID 65532
+with a read-only root filesystem.
 
 Limits of this slice:
 
@@ -412,6 +425,9 @@ Limits of this slice:
   or a name syft took from the manifest rather than the file. `bom-ref` and
   `cpe` keep syft's guess; `dependencies` refers to `bom-ref`, so it stays
   consistent.
+- The canonical output escapes every non-ASCII character (`\uXXXX`) and does
+  not keep syft's own escaping of `<`, `>` and `&`. The document is the same
+  JSON, not the same bytes as syft's.
 - syft reads `pom.properties`: a shaded or relocated jar without it outside
   `lib/main` or `lib/boot` gets a heuristic purl or none, and the
   Quarkus-generated jars are not packages.

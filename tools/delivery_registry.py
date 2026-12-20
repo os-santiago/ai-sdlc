@@ -244,8 +244,10 @@ _PUSH_BASE = 'base="$REGISTRY_ADDRESS/${BASE_IMAGE#"$host"/}"'
 _PUSH_TARGET = 'target="$REGISTRY_ADDRESS/$MODULE:$REVISION"'
 # The pushed image by digest: read back (crane config) and pulled for the SBOM.
 _PUSH_IMAGE = '"$REGISTRY_ADDRESS/$MODULE@$digest"'
-# The sbom step names the SBOM's subject after the registry.
+# The sbom step names the SBOM's subject after the registry, and the
+# normalize step checks that subject.
 _SBOM_HOST = _PUSH_HOST
+_NORMALIZE_HOST = _PUSH_HOST
 # The attach step (oras): the image, the referrer, and the plain-HTTP client
 # of the zot registry.
 _ATTACH_HOST = _PUSH_HOST
@@ -255,7 +257,7 @@ _ATTACH_CLIENT = ('# The registry speaks plain HTTP inside the cluster.\n'
                   'registry() { oras "$@" --plain-http --registry-config "$DOCKER_CONFIG/config.json"; }\n')
 # The steps the reviewed Task holds, in order: only push and attach mount the
 # push credential.
-PUSH_TASK_STEPS = ('layer', 'push', 'sbom', 'attach')
+PUSH_TASK_STEPS = ('layer', 'push', 'sbom', 'normalize', 'attach')
 CREDENTIAL_STEPS = ('push', 'attach')
 REVIEWED_AUTH_MOUNT = {'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}
 REVIEWED_DOCKER_CONFIG = {'name': 'DOCKER_CONFIG', 'value': '/registry-auth'}
@@ -401,7 +403,7 @@ def _reviewed_calls(selection):
                     + REGISTRY_TOKEN_DIR + '/token > /dev/null')
         login = ["oras login '" + selection['host'] + "' --username " + PUSHER + ' --password-stdin --registry-config '
                  '"$DOCKER_CONFIG/config.json" < ' + REGISTRY_TOKEN_DIR + '/token > /dev/null']
-    return {'layer': [], 'push': push, 'sbom': [], 'attach': login + [_LAYOUT_CALL] + client + attach}
+    return {'layer': [], 'push': push, 'sbom': [], 'normalize': [], 'attach': login + [_LAYOUT_CALL] + client + attach}
 
 
 def _check_clients(spec, selection):
@@ -502,7 +504,7 @@ def push_task(items, selection):
       the namespace's openshift-service-ca.crt ConfigMap;
     - external: mounts the operator's push Secret by name (never read here)
       and verifies TLS unless the selection is explicitly insecure.
-    The sbom step never holds a credential in any mode. Credential isolation
+    The sbom and normalize steps never hold a credential in any mode. Credential isolation
     and the registry clients are checked on the rewritten Task (its final
     mount graph and call sites), never only on the input.
     """
@@ -539,6 +541,7 @@ def push_task(items, selection):
         script = script.replace('# registry speaks plain HTTP inside the cluster (--insecure).', '# registry is reached over verified TLS.')
     push['script'] = script
     steps['sbom']['script'] = _replace_once(steps['sbom']['script'], _SBOM_HOST, 'host=' + registry)
+    steps['normalize']['script'] = _replace_once(steps['normalize']['script'], _NORMALIZE_HOST, 'host=' + registry)
     attach = steps['attach']
     script = _replace_once(attach['script'], _ATTACH_HOST, 'host=' + registry)
     script = _replace_once(script, _ATTACH_IMAGE, 'image="$host/$MODULE@$digest"')

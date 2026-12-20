@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -328,11 +329,11 @@ class ManifestTests(unittest.TestCase):
             'items': [{'key': '.dockerconfigjson', 'path': 'config.json'}]}})
         mounts = {s['name']: [m for m in s.get('volumeMounts', []) if m['name'] == 'registry-auth'] for s in task['steps']}
         auth = [{'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}]
-        self.assertEqual(mounts, {'layer': [], 'push': auth, 'sbom': [], 'attach': auth})
-        self.assertEqual([s['name'] for s in task['steps']], ['layer', 'push', 'sbom', 'attach'])
-        sbom = step('oci-image-append', 'sbom')
-        self.assertNotIn('DOCKER_CONFIG', json.dumps(sbom))
-        self.assertNotIn('registry-auth', json.dumps(sbom))
+        self.assertEqual(mounts, {'layer': [], 'push': auth, 'sbom': [], 'normalize': [], 'attach': auth})
+        self.assertEqual([s['name'] for s in task['steps']], ['layer', 'push', 'sbom', 'normalize', 'attach'])
+        for name in ('sbom', 'normalize'):
+            self.assertNotIn('DOCKER_CONFIG', json.dumps(step('oci-image-append', name)), name)
+            self.assertNotIn('registry-auth', json.dumps(step('oci-image-append', name)), name)
         self.assertNotIn('registry-auth', json.dumps(task['stepTemplate']))
         self.assertEqual({w['name']: w.get('readOnly') for w in task['workspaces']}, {'source': True})
         for name, other in by_kind('Task').items():
@@ -2928,7 +2929,7 @@ def cyclonedx(name, version, maven=2, rpm=1, serial='0f8fad5b-d9cb-469f-a165-708
     return json.dumps(document, indent=2) + '\n'
 
 
-COORDINATES_AWK = Path(__file__).resolve().parent / 'sbom_quarkus_coordinates.awk'
+COORDINATES_TOOL = Path(__file__).resolve().parent / 'sbom_quarkus_coordinates.py'
 
 
 def syft_jar(name, version, guessed_group, file_name, pom_group=None, lib='main', extra_location=False):
@@ -3010,7 +3011,8 @@ class ImageSBOMTests(unittest.TestCase):
     REFERRER = 'sha256:' + 'e' * 64
 
     def sbom(self, directory, document=None, digest=None, layout=None, **change):
-        """Run the sbom step; the stub syft writes document (default: a valid one) where --output names."""
+        """Run the sbom step (the stub syft writes document, default a valid
+        one, where --output names) and, when it succeeds, the normalize step."""
         work = Path(directory, 'work')
         (work / 'oci').mkdir(parents=True, exist_ok=True)
         (work / 'image.digest').write_text(self.IMAGE_DIGEST if digest is None else digest)
@@ -3023,15 +3025,26 @@ class ImageSBOMTests(unittest.TestCase):
             '#!/bin/sh\nprintf \'%%s\\n\' "$*" >> "%s"\nfor a in "$@"; do case "$a" in cyclonedx-json@1.5=*) cp "%s" "${a#*=}";; esac; done\n'
             % (log, Path(directory, 'fixture.json')))
         Path(directory, 'syft').chmod(0o755)
-        task = step('oci-image-append', 'sbom')
-        text = (task['script'].replace('#!/busybox/sh', '#!/bin/sh', 1).replace('/work/', str(work) + '/')
-                .replace('/syft scan', directory + '/syft scan'))
-        env = {e['name']: e['value'] for e in task['env'] if not e['value'].startswith('$(')}
-        env.update(HOME=directory, TMPDIR=str(work / 'tmp'), MODULE='rest-villains', COMMIT_TIME='1734660000',
-                   SHA256_RESULT=directory + '/sha256', COMPONENTS_RESULT=directory + '/components')
-        env.update(change)
-        result = execute(text, env)
+        base = {'HOME': directory, 'MODULE': 'rest-villains', 'COMMIT_TIME': '1734660000',
+                'SHA256_RESULT': directory + '/sha256', 'COMPONENTS_RESULT': directory + '/components'}
+        base.update(change)
+        result = None
+        for name in ('sbom', 'normalize'):
+            task = step('oci-image-append', name)
+            text = (task['script'].replace('#!/busybox/sh', '#!/bin/sh', 1).replace('/work/', str(work) + '/')
+                    .replace('/syft scan', directory + '/syft scan'))
+            env = {e['name']: e['value'] for e in task['env'] if not e['value'].startswith('$(')}
+            env.update(base, TMPDIR=str(work / 'tmp'))
+            result = execute(text, env)
+            if result.returncode:
+                break
         return result, (log.read_text().splitlines() if log.exists() else [])
+
+    def assert_refused(self, directory, result, message, label=None):
+        self.assertNotEqual(result.returncode, 0, (label, result.stderr))
+        self.assertIn(message, result.stderr, label)
+        for name in ('sha256', 'components', 'work/sbom.created', 'work/sbom.cdx.json'):
+            self.assertFalse(Path(directory, name).exists(), (label, name))
 
     def test_sbom_inventories_the_pulled_image_offline_and_normalizes_its_volatile_fields(self):
         outputs = []
@@ -3041,7 +3054,7 @@ class ImageSBOMTests(unittest.TestCase):
                 result, calls = self.sbom(directory, cyclonedx(self.NAME, self.IMAGE_DIGEST, serial=serial, timestamp=timestamp))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(calls, ['scan oci-dir:%s/work/oci --source-name %s --source-version %s --quiet '
-                                         '--output cyclonedx-json@1.5=%s/work/sbom.raw.json'
+                                         '--output cyclonedx-json@1.5=%s/work/sbom.syft.json'
                                          % (directory, self.NAME, self.IMAGE_DIGEST, directory)])
                 document = Path(directory, 'work/sbom.cdx.json').read_bytes()
                 parsed = json.loads(document)
@@ -3049,17 +3062,29 @@ class ImageSBOMTests(unittest.TestCase):
                 self.assertRegex(parsed['serialNumber'], '^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$')
                 expected = hashlib.sha256((self.NAME + '@' + self.IMAGE_DIGEST).encode()).hexdigest()
                 self.assertEqual(parsed['serialNumber'].replace('-', '')[9:17], expected[:8])
-                # Only the two volatile fields changed.
+                # Only the two volatile fields changed, in the canonical form.
                 raw = json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST))
                 raw['serialNumber'], raw['metadata']['timestamp'] = parsed['serialNumber'], parsed['metadata']['timestamp']
                 self.assertEqual(parsed, raw)
+                self.assertEqual(document, (json.dumps(raw, indent=2) + '\n').encode())
                 self.assertEqual(Path(directory, 'sha256').read_text(), 'sha256:' + hashlib.sha256(document).hexdigest())
                 self.assertEqual(Path(directory, 'components').read_text(), '4')
                 self.assertEqual(Path(directory, 'work/sbom.created').read_text(), '2024-12-20T02:00:00Z')
-                self.assertFalse(Path(directory, 'work/sbom.raw.json').exists())
+                self.assertFalse(Path(directory, 'work/sbom.syft.json').exists())
+                self.assertFalse(Path(directory, 'work/normalize').exists())
                 self.assertIn('4 components (2 Maven)', result.stdout)
                 outputs.append(document)
         self.assertEqual(outputs[0], outputs[1], 'the same image and commit time give the same bytes')
+
+    def test_normalize_output_does_not_depend_on_syft_formatting(self):
+        raw = fast_jar_cyclonedx(self.NAME, self.IMAGE_DIGEST)
+        outputs = []
+        for document in (raw, json.dumps(json.loads(raw)), json.dumps(json.loads(raw), indent=7)):
+            with tempfile.TemporaryDirectory() as directory:
+                result, _ = self.sbom(directory, document)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs.append(Path(directory, 'work/sbom.cdx.json').read_bytes())
+        self.assertEqual(len(set(outputs)), 1, 'compact, pretty and re-indented syft output give the same bytes')
 
     def test_sbom_step_holds_no_credential_and_turns_every_lookup_off(self):
         task = by_kind('Task')['oci-image-append']['spec']
@@ -3074,8 +3099,15 @@ class ImageSBOMTests(unittest.TestCase):
         self.assertEqual(env['SYFT_FILE_METADATA_SELECTION'], 'none')
         self.assertTrue(env['TMPDIR'].startswith('/work/') and env['SYFT_CACHE_DIR'].startswith('/home/ci/'),
                         'the root filesystem is read-only')
-        self.assertNotIn('volumeMounts', sbom)
-        self.assertNotIn('securityContext', sbom, 'the restricted step template applies')
+        names = [s['name'] for s in task['steps']]
+        self.assertEqual(names[names.index('sbom'):names.index('attach') + 1], ['sbom', 'normalize', 'attach'])
+        normalize = step('oci-image-append', 'normalize')
+        # The pinned Python image the catalog already uses (dependency-overlay-claim).
+        self.assertEqual(normalize['image'], step('dependency-overlay-claim', 'claim')['image'])
+        self.assertTrue(tekton.PINNED_IMAGE.fullmatch(normalize['image']))
+        for current in (sbom, normalize):
+            self.assertNotIn('volumeMounts', current)
+            self.assertNotIn('securityContext', current, 'the restricted step template applies')
         self.assertEqual(task['stepTemplate']['securityContext']['runAsNonRoot'], True)
         self.assertEqual(task['stepTemplate']['securityContext']['readOnlyRootFilesystem'], True)
         attach = step('oci-image-append', 'attach')
@@ -3125,35 +3157,101 @@ class ImageSBOMTests(unittest.TestCase):
                          'pom-backed jars, other paths, the RPM and the OS pass through')
         self.assertEqual(parsed['dependencies'], json.loads(raw)['dependencies'])
 
-    def test_coordinates_program_is_deterministic_and_keeps_syft_formatting(self):
-        raw = fast_jar_cyclonedx(self.NAME, self.IMAGE_DIGEST)
-        runs = [subprocess.run(['awk', '-f', str(COORDINATES_AWK)], input=raw, capture_output=True, text=True, timeout=30)
-                for _ in range(2)]
-        for run in runs:
-            self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(runs[0].stdout, runs[1].stdout)
-        corrected = json.loads(runs[0].stdout)
-        self.assertEqual(runs[0].stdout, json.dumps(corrected, indent=2) + '\n', 'still pretty-printed as syft writes it')
-        # A document with no Quarkus jar passes through byte for byte.
-        plain = cyclonedx(self.NAME, self.IMAGE_DIGEST)
-        run = subprocess.run(['awk', '-f', str(COORDINATES_AWK)], input=plain, capture_output=True, text=True, timeout=30)
-        self.assertEqual((run.returncode, run.stdout), (0, plain))
+    def test_pom_evidence_protects_a_jar_whatever_its_json_spelling(self):
+        """Equivalent JSON spellings of pom.properties evidence (escapes,
+        whitespace) must never let the file name override it."""
+        def document(component):
+            parsed = json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST))
+            parsed['components'].insert(0, component)
+            return json.dumps(parsed, indent=2) + '\n'
 
-    def test_coordinates_program_refuses_a_truncated_document(self):
+        with_group = syft_jar('core', '1.0', 'real', 'other.core-1.0.jar', pom_group='real')
+        # Only the groupID property is left as pom.properties evidence.
+        without_group = {k: v for k, v in with_group.items() if k != 'group'}
+        without_group['properties'] = [q for q in with_group['properties'] if q['name'] != 'syft:metadata:-:artifactID']
+        canonical = document(without_group)
+        variants = {
+            'canonical, with group': document(with_group),
+            'canonical, no group': canonical,
+            'escaped I in groupID': canonical.replace('"syft:metadata:-:groupID"', '"syft:metadata:-:group\\u0049D"'),
+            'space before the name': canonical.replace('"name": "syft:metadata:-:groupID"',
+                                                       '"name":  "syft:metadata:-:groupID"'),
+            'space before the value': canonical.replace('"name": "syft:metadata:-:groupID",\n          "value"',
+                                                        '"name": "syft:metadata:-:groupID",\n           "value"'),
+            'escaped slash in the path': canonical.replace('/deployments/lib/main/other', '\\/deployments\\/lib\\/main\\/other'),
+        }
+        for label, text in variants.items():
+            if not label.startswith('canonical'):
+                self.assertNotEqual(text, canonical, label)
+                self.assertEqual(json.loads(text), json.loads(canonical), label)
+            with tempfile.TemporaryDirectory() as directory:
+                result, _ = self.sbom(directory, text)
+                self.assertEqual(result.returncode, 0, (label, result.stderr))
+                core = next(c for c in json.loads(Path(directory, 'work/sbom.cdx.json').read_text())['components']
+                            if c.get('name') == 'core')
+            self.assertEqual(core['purl'], 'pkg:maven/real/core@1.0', label)
+            self.assertNotIn('ai-sdlc:maven:coordinates', [p['name'] for p in core['properties']], label)
+
+    def test_sbom_refuses_a_document_that_is_not_complete_json(self):
         raw = fast_jar_cyclonedx(self.NAME, self.IMAGE_DIGEST)
-        truncated = raw[:raw.index('"name": "grpc-core"')]
+        components = raw.index('  "components": [')
+        dependencies = raw.index('  "dependencies": [')
+        grpc = raw.index('"name": "grpc-core"') + len('"name": "grpc-core"')
+        cases = {
+            'root brace removed': raw.rstrip()[:-1] + '\n',
+            'garbage appended': raw + 'garbage\n',
+            'bang after the grpc-core name': raw[:grpc] + '!' + raw[grpc:],
+            'cut before the components': raw[:components],
+            'cut inside the components': raw[:grpc],
+            'cut after the components': raw[:dependencies],
+            'a second document': raw + raw,
+            'a repeated key': raw.replace('  "bomFormat": "CycloneDX",', '  "bomFormat": "CycloneDX",\n  "bomFormat": "CycloneDX",', 1),
+            'NaN': raw.replace('"version": 1,', '"version": NaN,', 1),
+            'an array': '[' + raw + ']',
+        }
+        for label, text in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                if label not in ('a repeated key', 'NaN', 'an array'):
+                    self.assertRaises(ValueError, json.loads, text)
+                result, _ = self.sbom(directory, text)
+                self.assert_refused(directory, result, 'sbom: ', label)
+
+    def test_coordinates_tool_is_deterministic_and_leaves_other_documents_alone(self):
+        raw = fast_jar_cyclonedx(self.NAME, self.IMAGE_DIGEST)
         with tempfile.TemporaryDirectory() as directory:
-            result, _ = self.sbom(directory, truncated)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('the document ended inside the component list', result.stderr)
-            self.assertFalse(Path(directory, 'sha256').exists())
+            source = Path(directory, 'in.json')
+            source.write_text(raw)
+            outputs = []
+            for n in range(2):
+                run = subprocess.run([sys.executable, '-I', str(COORDINATES_TOOL), str(source), '%s/out%d.json' % (directory, n)],
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                outputs.append(Path(directory, 'out%d.json' % n).read_bytes())
+            self.assertEqual(outputs[0], outputs[1])
+            corrected = json.loads(outputs[0])
+            self.assertEqual(outputs[0], (json.dumps(corrected, indent=2) + '\n').encode())
+            self.assertEqual(corrected['serialNumber'], json.loads(raw)['serialNumber'], 'manual runs keep the serial')
+            # A document with no Quarkus jar comes out as it went in.
+            plain = cyclonedx(self.NAME, self.IMAGE_DIGEST)
+            source.write_text(plain)
+            run = subprocess.run([sys.executable, '-I', str(COORDINATES_TOOL), str(source), directory + '/plain.json'],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(Path(directory, 'plain.json').read_text(), plain)
+            # A refused document writes nothing.
+            source.write_text(raw[:-3])
+            run = subprocess.run([sys.executable, '-I', str(COORDINATES_TOOL), str(source), directory + '/refused.json'],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn('sbom: the document is not valid JSON', run.stderr)
+            self.assertFalse(Path(directory, 'refused.json').exists())
 
-    def test_sbom_step_embeds_the_coordinates_program_byte_for_byte(self):
-        script = step('oci-image-append', 'sbom')['script']
-        start = script.index("<<'AWK'\n") + len("<<'AWK'\n")
-        embedded = script[start:script.index('\nAWK\n', start) + 1]
-        self.assertEqual(embedded, COORDINATES_AWK.read_text(),
-                         'the task embeds tools/sbom_quarkus_coordinates.awk unchanged')
+    def test_normalize_step_embeds_the_coordinates_tool_byte_for_byte(self):
+        script = step('oci-image-append', 'normalize')['script']
+        start = script.index("<<'PY'\n") + len("<<'PY'\n")
+        embedded = script[start:script.index('\nPY\n', start) + 1]
+        self.assertEqual(embedded, COORDINATES_TOOL.read_text(),
+                         'the task embeds tools/sbom_quarkus_coordinates.py unchanged')
         self.assertNotIn('$(', embedded, 'Tekton would substitute it')
 
     def test_sbom_refuses_an_unexpected_document_and_publishes_nothing(self):
@@ -3169,25 +3267,19 @@ class ImageSBOMTests(unittest.TestCase):
             'another name': dict(document=cyclonedx(runner.DELIVERY_REGISTRY + '/rest-heroes', self.IMAGE_DIGEST)),
             'no maven package': dict(document=cyclonedx(self.NAME, self.IMAGE_DIGEST, maven=0)),
             'no serial number': dict(document=cyclonedx(self.NAME, self.IMAGE_DIGEST).replace('  "serialNumber"', '  "serial"')),
-            'compact output': dict(document=json.dumps(json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST)))),
             'empty output': dict(document=''),
             'oversized': dict(document=big),
         }
-        shape = 'unexpected shape'
         messages = {'no digest': 'no pushed image digest', 'malformed digest': 'no pushed image digest',
                     'layout of another image': 'OCI layout does not hold', 'commit time': 'commit-time must be',
                     'spec version': 'not CycloneDX 1.5', 'format': 'not CycloneDX 1.5', 'another image': 'does not describe',
-                    'another name': 'does not describe', 'no maven package': 'no Maven package', 'no serial number': shape,
-                    'compact output': shape, 'empty output': shape, 'oversized': 'over 16 MiB'}
+                    'another name': 'does not describe', 'no maven package': 'no Maven package',
+                    'no serial number': 'lacks serialNumber', 'empty output': 'not valid JSON', 'oversized': 'over 16777216 bytes'}
         self.assertEqual(set(messages), set(cases))
         for label, case in cases.items():
             with tempfile.TemporaryDirectory() as directory:
                 result, _ = self.sbom(directory, **case)
-                self.assertNotEqual(result.returncode, 0, (label, result.stderr))
-                self.assertIn(messages[label], result.stderr, label)
-                self.assertFalse(Path(directory, 'sha256').exists(), label)
-                self.assertFalse(Path(directory, 'components').exists(), label)
-                self.assertFalse(Path(directory, 'work/sbom.created').exists(), label)
+                self.assert_refused(directory, result, messages[label], label)
 
     KIND = 'application/vnd.cyclonedx+json'
 
