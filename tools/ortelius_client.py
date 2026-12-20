@@ -32,6 +32,9 @@ import urllib.parse
 import urllib.request
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+# A release SBOM read returns the stored document as a JSON string. A publishable SBOM may be 32 MiB
+# (inventory_publish.MAX_SBOM_BYTES) and string escaping can grow it, so that one read gets 4x.
+MAX_SBOM_RESPONSE_BYTES = 128 * 1024 * 1024
 MAX_PASSWORD_BYTES = 1024
 SECONDS = 30
 USERNAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.@+-]{0,127}')
@@ -146,7 +149,7 @@ class Ortelius:
     def authenticated(self):
         return self._cookie is not None
 
-    def _post(self, path, body, what, method='POST', absent_ok=False):
+    def _post(self, path, body, what, method='POST', absent_ok=False, limit=MAX_RESPONSE_BYTES):
         headers = {'Accept': 'application/json', 'User-Agent': self._agent}
         data = None
         if body is not None:
@@ -160,9 +163,9 @@ class Ortelius:
                 status = response.status
                 length = (response.headers.get('Content-Length') if response.headers else None) or ''
                 cookies = response.headers.get_all('Set-Cookie') if response.headers else None
-                if length.isdigit() and int(length) > MAX_RESPONSE_BYTES:
+                if length.isdigit() and int(length) > limit:
                     raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                raw = response.read(limit + 1)
         except OrteliusError:
             raise
         except urllib.error.HTTPError as error:
@@ -172,7 +175,7 @@ class Ortelius:
             raise OrteliusError(f'Ortelius {what} on {self.host} failed with HTTP {error.code}') from None
         except (OSError, ValueError, http.client.HTTPException):
             raise OrteliusError(f'Ortelius {what} on {self.host} could not be read') from None
-        if len(raw) > MAX_RESPONSE_BYTES:
+        if len(raw) > limit:
             raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
         if length.isdigit() and len(raw) < int(length):
             raise OrteliusError(f'Ortelius {what} on {self.host} was truncated')
@@ -196,8 +199,8 @@ class Ortelius:
                 return
         raise OrteliusError(f'Ortelius login on {self.host} returned no auth_token cookie')
 
-    def graphql(self, query, variables, what):
-        data, _ = self._post('/api/v1/graphql', {'query': query, 'variables': variables}, what)
+    def graphql(self, query, variables, what, limit=MAX_RESPONSE_BYTES):
+        data, _ = self._post('/api/v1/graphql', {'query': query, 'variables': variables}, what, limit=limit)
         if not isinstance(data, dict):
             raise OrteliusError(f'Ortelius {what} on {self.host} returned an unexpected shape')
         errors = data.get('errors')
@@ -254,10 +257,15 @@ class Ortelius:
         The SBOM is None when the release has none, else {'contentsha': 64 hex, 'content': decoded JSON
         object}. Any other shape raises: a caller about to replace the SBOM must fail closed."""
         what = 'release SBOM read'
-        row = self._field(self.graphql(RELEASE_SBOM, {'name': name, 'version': version}, what), 'release', what)
+        data = self.graphql(RELEASE_SBOM, {'name': name, 'version': version}, what, limit=MAX_SBOM_RESPONSE_BYTES)
+        row = self._field(data, 'release', what)
         if row is None:
             return None, None
-        if not isinstance(row, dict) or 'sbom' not in row:
+        # An identity field may be null (no stored value: a different release); any other non-string, or a
+        # missing field, is a malformed answer rather than another identity.
+        if not isinstance(row, dict) or 'sbom' not in row or any(
+                key not in row or not (row[key] is None or isinstance(row[key], str))
+                for key in ('git_commit', 'docker_sha')):
             raise OrteliusError(f'Ortelius {what} on {self.host} returned release in an unexpected shape')
         stored = row['sbom']
         if stored is None:

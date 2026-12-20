@@ -29,7 +29,10 @@ tool reads the stored SBOM first and posts only when all of this holds:
        serialNumber and metadata.timestamp aside)
 
 Anything else, including any read error, stops before the POST. It sends no
-sync (the deployment is already recorded) and exits 3 on a refusal.
+sync (the deployment is already recorded) and exits 3 on a refusal. After the
+POST it reads the SBOM back and exits 1 unless it is the new one: Ortelius v12
+has no conditional write, so concurrent replacements of one release cannot be
+excluded, only detected. Run one replacement per release at a time.
 
 The SBOM subject (metadata.component.version) is bound to the image: syft
 v1.58.0 writes the digest of the scanned reference there (verified on a
@@ -258,9 +261,17 @@ def main(argv=None, opener=None, now=None):
                     raise ReplaceRefused('Ortelius has no release with this image digest; publish it without '
                                          '--replace-sbom')
                 previous = check_replacement(release, *client.release_sbom(release['name'], release['version']))
-                result['replace'] = {'previousSbomSha256': previous,
-                                     'sbomSha256': ortelius_client.sbom_content_sha256(sbom)}
+                expected = ortelius_client.sbom_content_sha256(sbom)
+                result['replace'] = {'previousSbomSha256': previous, 'sbomSha256': expected}
                 result['releaseResponse'] = _summary(client.post_release(release))
+                # Ortelius v12 has no conditional write, so two replacements of one release can both pass
+                # the read; the later, now identical, post wipes the SBOM. Read back and say so.
+                _, stored = client.release_sbom(release['name'], release['version'])
+                if stored is None or stored['contentsha'] != expected:
+                    raise ortelius_client.OrteliusError(
+                        'The replacement was posted but the stored SBOM is not the new one (a concurrent replacement '
+                        "may have wiped it); check the release's SBOM and CVE links before anything else")
+                result['replace']['verified'] = True
             # Re-posting an existing release with the same SBOM makes Ortelius v12 delete its SBOM and CVE
             # links, so post only when no release has this content SHA (the image digest, for docker).
             elif client.release_exists(release['dockersha']):

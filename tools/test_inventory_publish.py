@@ -264,7 +264,7 @@ class ReplaceSbom(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual([r['path'] for r in self.ortelius.requests],
                          ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}', '/api/v1/graphql',
-                          '/api/v1/releases'])
+                          '/api/v1/releases', '/api/v1/graphql'])
         self.assertIn('release(name: $name, version: $version)', self.ortelius.requests[2]['body']['query'])
         self.assertEqual(self.ortelius.requests[2]['body']['variables'],
                          {'name': 'os-santiago/otel-example-quarkus', 'version': '1.0.3'})
@@ -274,7 +274,7 @@ class ReplaceSbom(unittest.TestCase):
         self.assertEqual(len(self.ortelius.posted_syncs), 1)  # no sync for a replacement
         result = json.loads(out)
         self.assertEqual(result['replace'], {'previousSbomSha256': before['contentsha'],
-                                             'sbomSha256': self.stored()['contentsha']})
+                                             'sbomSha256': self.stored()['contentsha'], 'verified': True})
         self.assertNotEqual(before['contentsha'], self.stored()['contentsha'])
         self.assertEqual(publish.ortelius_client.sbom_content_sha256(new), self.stored()['contentsha'])
         self.assertNotIn(self.ortelius.password, out + err)
@@ -318,6 +318,11 @@ class ReplaceSbom(unittest.TestCase):
             'graphql error': ('/api/v1/graphql', {'data': None, 'errors': [{'message': 'boom'}]}),
             'no release field': ('/api/v1/graphql', {'data': {}}),
             'no sbom field': ('/api/v1/graphql', {'data': {'release': {'docker_sha': DIGEST, 'git_commit': COMMIT}}}),
+            'no git_commit field': ('/api/v1/graphql', {'data': {'release': {'docker_sha': DIGEST, 'sbom': None}}}),
+            'docker_sha not a string': ('/api/v1/graphql', {'data': {'release': {
+                'docker_sha': 1, 'git_commit': COMMIT, 'sbom': None}}}),
+            'git_commit a list': ('/api/v1/graphql', {'data': {'release': {
+                'docker_sha': DIGEST, 'git_commit': [COMMIT], 'sbom': None}}}),
             'sbom without contentsha': ('/api/v1/graphql', {'data': {'release': {
                 'docker_sha': DIGEST, 'git_commit': COMMIT, 'sbom': {'content': '{}'}}}}),
             'content not JSON': ('/api/v1/graphql', {'data': {'release': {
@@ -378,6 +383,39 @@ class ReplaceSbom(unittest.TestCase):
         self.assertEqual(self.ortelius.wiped, [('os-santiago/otel-example-quarkus', '1.0.3')])
         self.assertIsNone(self.stored())
         self.assertEqual(self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['vulnerabilities'], [])
+
+    def test_null_stored_identity_is_another_release(self):
+        record = self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['record']
+        record['git_commit'] = None
+        code, _, err = self.replace(corrected(self.published))
+        self.assertEqual(code, 3, err)
+        self.assertIn('another commit', err)
+        self.assert_nothing_written()
+
+    def test_concurrent_replacement_that_wipes_is_detected(self):
+        """Two replacements pass the read; the second post is identical and wipes. The read-back reports it."""
+        new = corrected(self.published)
+        real_post = publish.ortelius_client.Ortelius.post_release
+
+        def racing_post(client, payload):
+            real_post(client, payload)  # the concurrent run's replacement lands first
+            return real_post(client, payload)
+
+        with unittest.mock.patch.object(publish.ortelius_client.Ortelius, 'post_release', racing_post):
+            code, out, err = self.replace(new)
+        self.assertEqual(code, 1, err)
+        self.assertIn('stored SBOM is not the new one', err)
+        self.assertEqual(self.ortelius.wiped, [('os-santiago/otel-example-quarkus', '1.0.3')])
+        self.assertEqual(out, '')
+
+    def test_large_stored_sbom_is_read_within_its_own_bound(self):
+        big = corrected(self.published)
+        big['components'].append({'type': 'file', 'name': 'x' * (9 * 1024 * 1024)})
+        self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['record']['sbom'] = {
+            'contentsha': publish.ortelius_client.sbom_content_sha256(big),
+            'content': json.dumps(big, separators=(',', ':'))}
+        code, _, err = self.replace(corrected(self.published))
+        self.assertEqual(code, 0, err)
 
     def test_stored_release_without_sbom_is_refused(self):
         self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['record']['sbom'] = None

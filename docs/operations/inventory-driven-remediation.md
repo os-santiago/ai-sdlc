@@ -271,11 +271,21 @@ reads before it writes, and posts only when every check passes:
 
 A missing release (publish it without `--replace-sbom`), another digest or
 commit, an identical SBOM, or a stored release without an SBOM is refused
-with exit code 3. A failed or malformed read exits 1. Both stop before the
-POST, so nothing is written. A stored SBOM whose answer exceeds the client's
-8 MiB response bound is a read error. The replacement sends no sync, since
-the deployment is already recorded, so `--endpoint` is refused. The output's
-`replace` block names the previous and the new SBOM SHA-256.
+with exit code 3; a stored commit or digest that is null counts as another
+release. A failed or malformed read exits 1: that covers a missing
+`git_commit`, `docker_sha` or `sbom` field, a non-string identity field, and
+a stored SBOM whose answer exceeds the 128 MiB bound of this read (a
+publishable SBOM is at most 32 MiB; the JSON string escaping grows it). Both
+stop before the POST, so nothing is written. The replacement sends no sync,
+since the deployment is already recorded, so `--endpoint` is refused.
+
+After the POST, the tool reads the SBOM back and exits 1 unless the stored
+`contentsha` is the new one; the output's `replace` block then names the
+previous and the new SBOM SHA-256 with `verified: true`. Ortelius v12 has no
+conditional write, so two replacements of the same release can both pass the
+read, and the later post, now identical, wipes the SBOM. That cannot be
+excluded from the client, only detected: run one replacement per release at a
+time, and treat an exit 1 after the POST as a release to inspect.
 
 Regenerate, correct and replace in one chain, so that a failed scan or a
 refusal stops the run:
@@ -628,6 +638,9 @@ CI job `inventory-remediation / test`
     and models the wipe: a different SBOM replaced; refused for an identical
     SBOM, the same inventory with only volatile fields changed, a missing
     release, another digest or commit, an unbound subject, and a stored
-    release without an SBOM; any read error fails closed before the POST
+    release without an SBOM; any read error (including malformed identity
+    fields) fails closed before the POST; a stored SBOM above the general
+    8 MiB response bound is read; a concurrent replacement that wipes the SBOM
+    is reported by the read-back
   - dry run, and no request on invalid input
   - login failure, and ingest failure before sync
