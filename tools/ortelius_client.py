@@ -182,14 +182,29 @@ class Ortelius:
             raise OrteliusError(f'Ortelius {what} on {self.host} returned no data')
         return data['data']
 
+    def _field(self, data, field, what):
+        """data[field] of a GraphQL answer. A missing field is an error (an incomplete answer), unlike an
+        empty list or an explicit null (a Go nil slice), which both mean "none"."""
+        if field not in data:
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned no {field} field')
+        return data[field]
+
+    def _rows(self, data, field, what):
+        rows = self._field(data, field, what)
+        if rows is None:
+            return []
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned {field} in an unexpected shape')
+        return rows
+
     def synced_endpoints(self, org='', limit=1000):
-        rows = self.graphql(SYNCED_ENDPOINTS, {'limit': limit, 'org': org or ''}, 'syncedEndpoints').get('syncedEndpoints')
-        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+        data = self.graphql(SYNCED_ENDPOINTS, {'limit': limit, 'org': org or ''}, 'syncedEndpoints')
+        return self._rows(data, 'syncedEndpoints', 'syncedEndpoints')
 
     def affected_releases(self, severity, org='', limit=1000):
-        rows = self.graphql(AFFECTED_RELEASES, {'severity': severity, 'limit': limit, 'org': org or ''},
-                            f'affectedReleases({severity})').get('affectedReleases')
-        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+        what = f'affectedReleases({severity})'
+        data = self.graphql(AFFECTED_RELEASES, {'severity': severity, 'limit': limit, 'org': org or ''}, what)
+        return self._rows(data, 'affectedReleases', what)
 
     def release_exists(self, content_sha):
         """Whether a release with this content SHA (git commit, or image digest for projecttype docker)
@@ -201,11 +216,20 @@ class Ortelius:
         return data is not None
 
     def release(self, name, version):
-        row = self.graphql(RELEASE, {'name': name, 'version': version}, 'release').get('release')
-        return row if isinstance(row, dict) else None
+        """The release record, or None when Ortelius answers release: null (not found)."""
+        row = self._field(self.graphql(RELEASE, {'name': name, 'version': version}, 'release'), 'release', 'release')
+        if row is not None and not isinstance(row, dict):
+            raise OrteliusError(f'Ortelius release on {self.host} returned release in an unexpected shape')
+        return row
 
     def post_release(self, payload):
+        """Ingest a release with its SBOM. Only an answer that states success (success: true and no
+        counted errors) is accepted: anything else raises, so no sync can follow a failed ingest."""
         data, _ = self._post('/api/v1/releases', payload, 'release ingest')
+        if not isinstance(data, dict) or data.get('success') is not True:
+            raise OrteliusError(f'Ortelius release ingest on {self.host} did not report success')
+        if type(data.get('errors')) is int and data['errors'] > 0:
+            raise OrteliusError(f'Ortelius release ingest on {self.host} reported errors')
         return data
 
     def post_sync(self, payload):

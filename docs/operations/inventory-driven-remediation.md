@@ -32,8 +32,7 @@ flowchart LR
   LW -- "1 poll feed (bearer token)" --> TR
   TR -- "2 GraphQL: endpoints,<br/>releases, vulnerabilities" --> OR
   MAP -. "3 owner" .-> TR
-  TR -- "4 exposed + mapped + fix exists" --> IN
-  IN -- "fetches the same CSAF document" --> LW
+  TR -- "4 exposed + mapped + fix exists:<br/>the evaluated CSAF snapshot (--report)" --> IN
   IN --> GH --> FA --> PR
   PR -- "5 new SBOM: POST /releases,<br/>deployment: POST /sync" --> OR
   OR -. "6 next run: no exposure<br/>(lifecycle: remediated)" .-> TR
@@ -187,6 +186,11 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
 - **Checks.** Inputs are checked before any request: CycloneDX 1.4–1.6, at
   least one purl, a 40-hex commit, a `sha256:` digest. `--dry-run` sends
   nothing.
+- **Ingest before sync.** The sync is sent only after the release ingest
+  answers `success: true` with no counted errors. Any other answer
+  (`success: false`, a missing or non-boolean `success`, a non-object or
+  non-JSON body) stops the run before the sync, so a deployment is never
+  recorded without its SBOM.
 - **Exit codes.** It exits 1 when Ortelius reports an error. That includes a
   sync answered with 207 and a per-release error.
 
@@ -219,12 +223,22 @@ exposure.
    - its SBOM holds the advisory's package at a `known_affected` version.
 
    A release on the fixed version does not match.
+
+   **Incomplete inventory fails the run.** A GraphQL answer without the
+   requested field, a list or row of the wrong shape, a row without a release
+   name and version, or an enumerated release that `release()` does not
+   resolve stops the run with exit 1 and no intake. Deciding on part of the
+   inventory could log `no-exposure` for a deployed release. Empty lists, and
+   explicit `null` lists, are complete answers meaning "none".
 3. **Scope.** Exposures in environments outside the mapping's `environments`
    (default `production`, `staging`) are logged as `ignored`.
 4. **Ownership.** The release name must be listed in the reviewed mapping.
    Otherwise the decision is `refused`: the repository is never guessed from a
    name. If Ortelius records a git URL for the release that names another
-   repository, the decision is also `refused`.
+   repository, or that is not a recognised GitHub repository URL, the decision
+   is also `refused`. Only the canonical `owner/name` is logged (as
+   `inventoryEvidence.repository`); the recorded URL is not, because an
+   authenticated remote carries credentials in its userinfo.
 5. **Severity and fix.** An advisory below the trigger's floor is skipped.
    The floor is the mapping's `minSeverity` or `--min-severity`, default
    `medium`. An advisory without a fixed version is skipped too. The intake
@@ -236,12 +250,18 @@ exposure.
    `parse_csaf_vex`, deterministic triage. It skips the repository when the
    intake account (`--intake-login`) already filed every one of them, open or
    closed. The intake checks the markers again itself.
-7. **Handoff.** One intake run per advisory and mapped repository:
+7. **Handoff.** One intake run per advisory and mapped repository. The trigger
+   reads each advisory document once and hands the intake that exact snapshot,
+   written to a private temporary directory (mode 0700, file 0600):
 
    ```
-   vulnerability_intake.py run --repository R --provider lightwell --lightwell-url <advisory> \
-     --lightwell-token-file F --project-manifest P --policy POL --intake-login L --dry-run|--create
+   vulnerability_intake.py run --repository R --provider lightwell --report <advisory-snapshot> \
+     --project-manifest P --policy POL --intake-login L --dry-run|--create
    ```
+
+   The intake never fetches the advisory URL again, so a revision published
+   between the trigger's decision and the handoff cannot change what is
+   filed, and the feed token is not passed to the intake.
 
 **Mapping** (`ai-sdlc.remediation-trigger-mapping/v1`,
 [example](../../examples/integrations/remediation-trigger/mapping.json)):
@@ -308,9 +328,10 @@ stderr. Below is an excerpt from the test fixture: four endpoints, one in
     {"decision": "refused", "reason": "release os-santiago/legacy-app is not in the reviewed mapping; the repository is never guessed from a release name"},
     {"decision": "would-run-intake", "repository": "os-santiago/otel-example-quarkus",
      "reason": "LW-2026-0001 (CVE-2026-118259, GHSA-ccrj-gw8r-854m, medium) is deployed in ai-sdlc-kind/otel-prod (production); fix: io.opentelemetry:opentelemetry-api 1.62.0 -> 1.67.0",
-     "inventoryEvidence": {"os-santiago/otel-example-quarkus@1.0.3": {"git_commit": "ae00455c…", "docker_sha": "sha256:abab…"}},
+     "inventoryEvidence": {"os-santiago/otel-example-quarkus@1.0.3": {"git_commit": "ae00455c…", "docker_sha": "sha256:abab…",
+                                                                      "repository": "os-santiago/otel-example-quarkus"}},
      "command": ["python3", "-B", ".../vulnerability_intake.py", "run", "--repository", "os-santiago/otel-example-quarkus",
-                 "--provider", "lightwell", "--lightwell-url", "https://lightwell.test/csaf/v2/advisories/lw-2026-0001.json", "…"]}]}],
+                 "--provider", "lightwell", "--report", "<advisory-snapshot>", "…"]}]}],
  "summary": {"advisories": 1, "exposedAdvisories": 1, "decisions": {"refused": 1, "would-run-intake": 1}}
 }
 ```
@@ -323,6 +344,8 @@ Other decisions are:
 - `intake-ran`: the intake exited 0. The log records its planned issues and,
   in `create`, the created issue numbers.
 - `intake-failed` and `error`: the trigger exits 1.
+- An incomplete inventory writes no decision log: the trigger exits 1 with
+  `incomplete inventory: …` on stderr and runs no intake.
 
 **CronJob** ([example](../../examples/integrations/remediation-trigger/cronjob.yaml)):
 
@@ -346,6 +369,7 @@ Review a decision log (`kubectl logs`) before switching to `dry-run`, then to
 
 - **Credentials.** All credentials are files:
   - The Lightwell token goes only to the feed host. Redirects are refused.
+    The intake never receives it: it reads the trigger's advisory snapshot.
   - The Ortelius password goes only in the login body to the Ortelius origin.
     The session cookie stays in memory.
   - The GitHub tokens are passed to the intake by path.

@@ -147,6 +147,39 @@ class Publish(unittest.TestCase):
         self.assertIn('release ingest on ortelius.test failed with HTTP 500', err)
         self.assertEqual(self.ortelius.posted_syncs, [])
 
+    def test_unsuccessful_or_malformed_ingest_never_reaches_sync(self):
+        """Ortelius answers the release ingest without a clear success: no sync may record the deployment
+        (it would carry no SBOM). The full request trace stops at the ingest."""
+        cases = {
+            'success false': (201, {'success': False, 'message': 'SBOM rejected'}),
+            'success missing': (201, {'message': 'Release processed'}),
+            'success as a string': (201, {'success': 'true'}),
+            'not an object': (201, ['ok']),
+            'empty body': (201, None),
+            'not JSON': (201, b'<html>gateway</html>'),
+            'errors counted': (201, {'success': True, 'errors': 1}),
+        }
+        for name, (status, body) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                raw = body if isinstance(body, bytes) else b'' if body is None else json.dumps(body).encode()
+                self.ortelius.reply_paths['/api/v1/releases'] = (status, raw)
+                code, out, err = self.run_main()
+                self.assertEqual(code, 1, err)
+                self.assertEqual([r['path'] for r in self.ortelius.requests],
+                                 ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}',
+                                  '/api/v1/releases'])
+                self.assertEqual(self.ortelius.posted_syncs, [])
+                self.assertIn('release ingest', err)
+
+    def test_successful_ingest_then_sync_trace(self):
+        self.ortelius.reply_paths['/api/v1/releases'] = (201, json.dumps({'success': True, 'message': 'ok'}).encode())
+        code, _, err = self.run_main()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([r['path'] for r in self.ortelius.requests],
+                         ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}', '/api/v1/releases',
+                          '/api/v1/sync'])
+
 
 if __name__ == '__main__':
     unittest.main()

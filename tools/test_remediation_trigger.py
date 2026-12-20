@@ -145,7 +145,9 @@ class TriggerDecisions(Fixture):
         self.assertEqual(planned['inventoryEvidence'][f'{RELEASE}@1.0.3']['docker_sha'], DIGEST)
         self.assertIn('not checked here', planned['deduplication'])
         command = planned['command']
-        self.assertEqual(command[command.index('--lightwell-url') + 1], ADVISORY)
+        self.assertEqual(command[command.index('--report') + 1], '<advisory-snapshot>')
+        self.assertNotIn('--lightwell-url', command)
+        self.assertNotIn('--lightwell-token-file', command)
         self.assertIn('--dry-run', command)
         self.assertNotIn('--create', command)
         self.assertEqual(self.runs, [], 'plan mode never runs the intake')
@@ -160,11 +162,12 @@ class TriggerDecisions(Fixture):
                     'issuesTokenFile': '/t/issues'}
         for mode in ('dry-run', 'create'):
             with self.subTest(mode=mode):
-                command = trigger.intake_command(settings, ADVISORY, target, mode, '/t/out')
+                command = trigger.intake_command(settings, '/t/advisory.json', target, mode, '/t/out')
                 args = vulnerability_intake.parser().parse_args(command[3:])
-                self.assertEqual((args.command, args.repository, args.provider, args.lightwell_url, args.intake_login,
-                                  args.lightwell_token_file, args.token_file, args.output_dir),
-                                 ('run', REPO, ['lightwell'], ADVISORY, 'ai-sdlc-intake', '/t/lw', '/t/gh', '/t/out'))
+                self.assertEqual((args.command, args.repository, args.provider, args.report, args.lightwell_url,
+                                  args.intake_login, args.lightwell_token_file, args.token_file, args.output_dir),
+                                 ('run', REPO, ['lightwell'], ['/t/advisory.json'], None, 'ai-sdlc-intake', None,
+                                  '/t/gh', '/t/out'))
                 self.assertEqual((args.dry_run, args.create), (mode == 'dry-run', mode == 'create'))
                 self.assertEqual(args.issues_token_file, '/t/issues' if mode == 'create' else None)
                 self.assertEqual(Path(args.project_manifest).name, 'otel-example-quarkus.project.json')
@@ -179,7 +182,7 @@ class TriggerDecisions(Fixture):
         [argv] = self.runs
         self.assertIn('--create', argv)
         self.assertEqual(argv[argv.index('--issues-token-file') + 1], str(self.tmp / 'issues'))
-        self.assertEqual(argv[argv.index('--lightwell-token-file') + 1], str(self.tmp / 'lw-token'))
+        self.assertNotIn('--lightwell-token-file', argv, 'the intake reads the evaluated snapshot, not the feed')
         decision = log['advisories'][0]['decisions'][1]
         self.assertEqual(decision['decision'], 'intake-ran')
         self.assertEqual(decision['intake']['created'], [{'number': 42, 'title': created[0]['title'],
@@ -195,7 +198,7 @@ class TriggerDecisions(Fixture):
 
     def test_dry_run_through_the_real_intake(self):
         """The handoff argv runs the real intake (in-process, offline: no repository index or issue listing),
-        which fetches the same advisory with the same token and plans the upgrade issue."""
+        which reads the advisory snapshot the trigger evaluated and plans the upgrade issue."""
         def real_intake(argv):
             self.runs.append(argv)
             out, err = io.StringIO(), io.StringIO()
@@ -214,7 +217,56 @@ class TriggerDecisions(Fixture):
         self.assertEqual(issue['title'], 'fix(deps): update 1 vulnerable maven packages in . (medium)')
         self.assertFalse(issue['armed'], 'without an index the root pom.xml is not located, so nothing is armed')
         advisory_fetches = [r for r in self.opener.requests if r['url'] == ADVISORY]
-        self.assertEqual(len(advisory_fetches), 2, 'the trigger and the intake each read the advisory once')
+        self.assertEqual(len(advisory_fetches), 1, 'the intake reads the trigger\'s snapshot, not the URL again')
+
+    def test_intake_acts_on_the_evaluated_document_when_the_feed_changes(self):
+        """The provider revises the advisory between the trigger's read and the handoff: the intake still
+        plans from the document the trigger decided on (one GET of the document, revision B never read)."""
+        served = []
+
+        class RevisingOpener:
+            def __init__(self, inner):
+                self.inner, self.requests = inner, inner.requests
+
+            def open(self, request, timeout=None):
+                if request.full_url != ADVISORY:
+                    return self.inner.open(request, timeout=timeout)
+                with self.inner.open(request, timeout=timeout) as response:
+                    document = json.loads(response.read())
+                if served:  # revision B: another fixed version and another product
+                    text = json.dumps(document).replace('1.67.0', '9.9.9')
+                    document = json.loads(text)
+                served.append(request.full_url)
+                self.requests.append({'method': 'GET', 'url': ADVISORY, 'headers': {}, 'body': None})
+                return _Response(json.dumps(document).encode())
+
+        revising = RevisingOpener(self.opener)
+
+        def real_intake(argv):
+            self.runs.append(argv)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(fetch.urllib.request, 'build_opener', lambda *handlers: revising), \
+                    redirect_stdout(out), redirect_stderr(err):
+                try:
+                    code = vulnerability_intake.main(argv[3:] + ['--no-index', '--offline']) or 0
+                except SystemExit as stop:
+                    code = stop.code if isinstance(stop.code, int) else 1
+            output = Path(argv[argv.index('--output-dir') + 1])
+            self.plans.append(json.loads((output / 'plan.json').read_text()))
+            return code, ''
+        self.plans = []
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = trigger.main(self.args(mode='dry-run'), ortelius_opener=self.opener, lightwell_opener=revising,
+                                runner=real_intake)
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(served, [ADVISORY], 'exactly one GET of the advisory document')
+        [argv] = self.runs
+        self.assertNotIn('--lightwell-url', argv)
+        self.assertNotIn('--lightwell-token-file', argv)
+        [plan] = self.plans
+        self.assertIn('1.67.0', json.dumps(plan))
+        self.assertNotIn('9.9.9', json.dumps(plan))
 
     def test_failed_intake_fails_the_run(self):
         code, log, output = self.run_main(mode='dry-run', runner=self.runner(code=3, last='Cannot read JSON'))
@@ -267,6 +319,31 @@ class TriggerDecisions(Fixture):
         self.assertIn('the reviewed mapping says os-santiago/otel-example-quarkus', decisions[1]['reason'])
         self.assertEqual(self.runs, [])
 
+    def test_git_url_userinfo_never_reaches_any_output(self):
+        sentinel = 'SENTINELuserinfo0042'
+        cases = {
+            'same repository, authenticated remote': (f'https://x-access-token:{sentinel}@github.com/{REPO}.git',
+                                                      'would-run-intake'),
+            'another host': (f'https://{sentinel}:{sentinel}@gitlab.example/{REPO}', 'refused'),
+            'garbage': (f'{sentinel}@@::not a url', 'refused'),
+        }
+        for name, (url, expected) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.ortelius.releases[(RELEASE, '1.0.3')]['record']['git_url'] = url
+                code, log, output = self.run_main()
+                text = (self.tmp / 'decisions.json').read_text()
+                self.assertNotIn(sentinel, text)
+                self.assertNotIn(sentinel, output)
+                decision = [d for d in log['advisories'][0]['decisions'] if REPO in json.dumps(d.get('releases'))][0]
+                self.assertEqual(decision['decision'], expected, decision)
+                if expected == 'refused':
+                    self.assertIn('not a recognised GitHub repository URL', decision['reason'])
+                else:
+                    evidence = decision['inventoryEvidence'][f'{RELEASE}@1.0.3']
+                    self.assertEqual(evidence['repository'], REPO)
+                    self.assertNotIn('git_url', evidence)
+
     def test_match_by_package_version_without_advisory_id(self):
         """Ortelius knows another advisory on the same package version: the CSAF known_affected version is
         enough evidence that the affected version is deployed."""
@@ -305,6 +382,77 @@ class TriggerDecisions(Fixture):
         ignored = [e for e in advisory['ignored'] if e['release'] == 'os-santiago/legacy-app']
         self.assertEqual([(e['endpoint'], e['reason']) for e in ignored], [(None, 'not synced to any endpoint')])
         self.assertEqual([d['decision'] for d in advisory['decisions']], ['would-run-intake'])
+
+    def assert_incomplete(self, mode='dry-run'):
+        code, log, output = self.run_main(mode=mode)
+        self.assertEqual(code, 1, output)
+        self.assertIsNone(log, 'no decision log claims a result from an incomplete inventory')
+        self.assertIn('incomplete inventory', output)
+        self.assertEqual(self.runs, [], 'an incomplete inventory never reaches the intake')
+        return output
+
+    def graphql_override(self, field, value):
+        original = self.ortelius.graphql
+
+        def graphql(query, variables):
+            answer = original(query, variables)
+            if field in query:
+                return value(answer) if callable(value) else value
+            return answer
+        self.ortelius.graphql = graphql
+
+    def test_graphql_without_the_requested_field_is_incomplete_inventory(self):
+        for field in ('syncedEndpoints', 'affectedReleases', 'release('):
+            with self.subTest(field=field):
+                self.setUp()
+                self.graphql_override(field, {'data': {}})
+                self.assert_incomplete()
+
+    def test_wrongly_shaped_inventory_is_incomplete(self):
+        cases = {
+            'syncedEndpoints not a list': ('syncedEndpoints', {'data': {'syncedEndpoints': {'rows': []}}}),
+            'endpoint row not an object': ('syncedEndpoints', {'data': {'syncedEndpoints': ['x']}}),
+            'endpoint releases missing': ('syncedEndpoints', lambda a: {'data': {'syncedEndpoints': [
+                {k: v for k, v in r.items() if k != 'releases'} for r in a['data']['syncedEndpoints']]}}),
+            'endpoint release without a name': ('syncedEndpoints', lambda a: {'data': {'syncedEndpoints': [
+                dict(r, releases=[{'release_version': '1.0.0'}]) for r in a['data']['syncedEndpoints']]}}),
+            'affected row without a version': ('affectedReleases', {'data': {'affectedReleases': [
+                {'release_name': RELEASE}]}}),
+            'release not an object': ('release(', {'data': {'release': ['x']}}),
+            'release without vulnerabilities': ('release(', lambda a: {'data': {'release': {
+                k: v for k, v in (a['data']['release'] or {}).items() if k != 'vulnerabilities'}}}),
+            'release without synced_endpoints': ('release(', lambda a: {'data': {'release': {
+                k: v for k, v in (a['data']['release'] or {}).items() if k != 'synced_endpoints'}}}),
+        }
+        for name, (field, value) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.graphql_override(field, value)
+                self.assert_incomplete()
+
+    def test_enumerated_release_that_cannot_be_resolved_is_incomplete(self):
+        """syncedEndpoints lists a release that release(name, version) does not find."""
+        self.ortelius.add_endpoint('ai-sdlc-kind/ghost-prod', 'production', [('os-santiago/ghost', '0.1.0')])
+        output = self.assert_incomplete(mode='plan')
+        self.assertIn('os-santiago/ghost@0.1.0', output)
+
+    def test_valid_empty_inventory_is_a_no_exposure_decision(self):
+        """Empty arrays are a complete answer: nothing is deployed, the run succeeds."""
+        self.ortelius.endpoints, self.ortelius.releases = {}, {}
+        code, log, output = self.run_main(mode='dry-run')
+        self.assertEqual(code, 0, output)
+        self.assertEqual(log['inventory']['releases'], 0)
+        self.assertEqual([d['decision'] for d in log['advisories'][0]['decisions']], ['no-exposure'])
+        self.assertEqual(self.runs, [])
+
+    def test_explicit_null_collections_are_empty(self):
+        """A GraphQL null list (a Go nil slice) is an explicit empty answer, unlike a missing field."""
+        self.graphql_override('syncedEndpoints', {'data': {'syncedEndpoints': None}})
+        self.graphql_override('affectedReleases', {'data': {'affectedReleases': None}})
+        code, log, output = self.run_main()
+        self.assertEqual(code, 0, output)
+        self.assertEqual((log['inventory']['releases'], log['inventory']['endpoints']), (0, 0))
+        self.assertEqual([d['decision'] for d in log['advisories'][0]['decisions']], ['no-exposure'])
 
     def test_advisory_filter(self):
         _, log, _ = self.run_main('--advisory', 'LW-2099-0001')

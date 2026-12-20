@@ -23,7 +23,8 @@ Deterministic join of three structured sources; no model is involved:
      whose recorded git URL names another repository is refused.
 
 The trigger runs the existing intake (tools/vulnerability_intake.py run
---provider lightwell --lightwell-url <advisory>) only for exposed releases
+--provider lightwell --report <snapshot>: the advisory document exactly as
+the trigger read and evaluated it) only for exposed releases
 deployed in the configured environments (default production and staging),
 only at or above the trigger's severity floor (mapping minSeverity or
 --min-severity, default medium), only when the advisory states a fixed version, and skips repositories where
@@ -77,7 +78,10 @@ MAX_FEED_ENTRIES = 200
 MAX_RELEASES = 500
 MAX_FEED_BYTES = 4 * 1024 * 1024
 INTAKE_SECONDS = 900
-GIT_REPOSITORY = re.compile(r'(?:https://github\.com/|git@github\.com:)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?')
+REPOSITORY_PATH = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?')
+COMMIT = re.compile(r'[0-9a-f]{40}')
+DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+SNAPSHOT_NAME = 'advisory.json'
 
 
 class TriggerError(RuntimeError):
@@ -199,7 +203,8 @@ def feed_entries(feed_url, token, opener=None):
 
 
 def read_advisory(url, token, opener=None):
-    """(document, advisory summary) of one CSAF 2.0 VEX document, parsed by the intake's parser."""
+    """(raw bytes, document, advisory summary) of one CSAF 2.0 VEX document, parsed by the intake's parser.
+    The raw bytes are the snapshot handed to the intake: each document is read once per run."""
     raw = fetch.download_report(url, token, opener, what='Advisory')
     try:
         document = json.loads(raw.decode('utf-8'))
@@ -233,7 +238,7 @@ def read_advisory(url, token, opener=None):
         'packages': [{'name': name, 'purl': p['purl'], 'affected': sorted(p['affected']), 'fixed': sorted(p['fixed'])}
                      for name, p in sorted(packages.items())],
     }
-    return document, advisory
+    return raw, document, advisory
 
 
 # ---------------------------------------------------------------- inventory
@@ -252,29 +257,63 @@ def inventory(client, org=''):
 
     Releases are enumerated from syncedEndpoints and from affectedReleases at every severity
     (affectedReleases returns nothing without a severity). Each one is then read with
-    release(name, version) { vulnerabilities, synced_endpoints }, the query verified on v12."""
+    release(name, version) { vulnerabilities, synced_endpoints }, the query verified on v12.
+
+    Any answer the trigger cannot read completely (a missing field, a wrongly shaped row, an enumerated
+    release that release() does not resolve) raises TriggerError "incomplete inventory": deciding on part
+    of the inventory could report "no exposure" for a deployed release. Empty lists, and explicit nulls
+    (a Go nil slice), are complete answers meaning "none"."""
+    try:
+        return _inventory(client, org)
+    except ortelius_client.OrteliusError as error:
+        raise TriggerError(f'incomplete inventory: {error}') from None
+
+
+def _release_key(row, what):
+    name, version = row.get('release_name'), row.get('release_version')
+    if not (isinstance(name, str) and 0 < len(name) <= 256 and isinstance(version, str) and 0 < len(version) <= 128):
+        raise TriggerError(f'incomplete inventory: a {what} row has no release name and version')
+    return name, version
+
+
+def _collection(record, field, what):
+    if field not in record:
+        raise TriggerError(f'incomplete inventory: {what} has no {field} field')
+    rows = record[field]
+    if rows is None:
+        return []
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise TriggerError(f'incomplete inventory: {what} has {field} in an unexpected shape')
+    return rows
+
+
+def _inventory(client, org):
     pairs = set()
     for row in client.synced_endpoints(org):
-        for release in row.get('releases') or []:
-            if isinstance(release, dict) and isinstance(release.get('release_name'), str):
-                pairs.add((release['release_name'], str(release.get('release_version') or '')))
+        for release in _collection(row, 'releases', 'a syncedEndpoints row'):
+            pairs.add(_release_key(release, 'syncedEndpoints release'))
     for severity in ortelius_client.SEVERITIES:
         for row in client.affected_releases(severity, org):
-            if isinstance(row.get('release_name'), str):
-                pairs.add((row['release_name'], str(row.get('release_version') or '')))
-    pairs = {(n, v) for n, v in pairs if 0 < len(n) <= 256 and 0 < len(v) <= 128}
+            pairs.add(_release_key(row, 'affectedReleases'))
     if len(pairs) > MAX_RELEASES:
         raise TriggerError('Ortelius returned more releases than the trigger bound')
     out = []
     for name, version in sorted(pairs):
+        label = f'{clean(name, 120)}@{clean(version, 60)}'
         record = client.release(name, version)
         if record is None:
-            continue
-        endpoints = sorted({(e['endpoint_name'], (e.get('environment') or '').strip().lower())
-                            for e in record.get('synced_endpoints') or []
-                            if isinstance(e, dict) and isinstance(e.get('endpoint_name'), str)})
-        out.append({'name': name, 'version': version, 'record': record, 'endpoints': endpoints,
-                    'vulnerabilities': [v for v in record.get('vulnerabilities') or [] if isinstance(v, dict)]})
+            raise TriggerError(f'incomplete inventory: Ortelius lists release {label} but release() does not resolve it')
+        endpoints = set()
+        for e in _collection(record, 'synced_endpoints', f'release {label}'):
+            if not isinstance(e.get('endpoint_name'), str) or not e['endpoint_name']:
+                raise TriggerError(f'incomplete inventory: release {label} has a synced endpoint without a name')
+            environment = e.get('environment')
+            if environment is not None and not isinstance(environment, str):
+                raise TriggerError(f'incomplete inventory: release {label} has an endpoint environment in an unexpected shape')
+            endpoints.add((e['endpoint_name'], (environment or '').strip().lower()))
+        vulnerabilities = _collection(record, 'vulnerabilities', f'release {label}')
+        out.append({'name': name, 'version': version, 'record': record, 'endpoints': sorted(endpoints),
+                    'vulnerabilities': vulnerabilities})
     return out
 
 
@@ -328,13 +367,14 @@ def already_filed(github, repository, document, policy_path, intake_login):
 
 # ---------------------------------------------------------------- intake handoff
 
-def intake_command(settings, advisory_url, target, mode, output_dir):
-    """The vulnerability_intake.py argv for one advisory and one mapped repository. Paths only, no secrets."""
+def intake_command(settings, snapshot, target, mode, output_dir):
+    """The vulnerability_intake.py argv for one advisory and one mapped repository. Paths only, no secrets.
+    The intake reads the advisory snapshot the trigger evaluated (--report), never the feed again: a
+    revision published between the two reads cannot change what is filed, and the intake never receives
+    the feed token."""
     argv = [sys.executable, '-B', str(TOOLS / 'vulnerability_intake.py'), 'run',
-            '--repository', target['repository'], '--provider', 'lightwell', '--lightwell-url', advisory_url]
-    if settings.get('lightwellTokenFile'):
-        argv += ['--lightwell-token-file', settings['lightwellTokenFile']]
-    argv += ['--project-manifest', target['projectManifest']]
+            '--repository', target['repository'], '--provider', 'lightwell', '--report', snapshot,
+            '--project-manifest', target['projectManifest']]
     if target.get('policy'):
         argv += ['--policy', target['policy']]
     if settings.get('intakeLogin'):
@@ -411,7 +451,7 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
     log['minSeverity'] = minimum
     for entry in entries:
         try:
-            document, advisory = read_advisory(entry['url'], token, lightwell_opener)
+            raw, document, advisory = read_advisory(entry['url'], token, lightwell_opener)
         except (TriggerError, fetch.FetchError) as error:
             log['advisories'].append({'id': entry['id'], 'url': entry['url'], 'decisions': [
                 {'decision': 'error', 'reason': clean(error)}]})
@@ -459,7 +499,7 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
             group['endpoints'].add(f'{exposure["endpoint"]} ({exposure["environment"]})')
             group['evidence'][label] = evidence
         for (repository, _, _), group in sorted(targets.items()):
-            record['decisions'].append(decide(settings, advisory, document, group, github, runner))
+            record['decisions'].append(decide(settings, advisory, raw, document, group, github, runner))
     log['summary'] = {
         'advisories': len(log['advisories']),
         'exposedAdvisories': sum(1 for a in log['advisories'] if a.get('exposures')),
@@ -470,19 +510,59 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
     return log
 
 
+def canonical_repository(value):
+    """owner/name of a GitHub repository reference (https URL, with or without userinfo, git@github.com:,
+    or owner/name), or None. Userinfo is dropped, never returned: an authenticated remote must not leak."""
+    if not isinstance(value, str) or not value.strip() or len(value) > 500:
+        return None
+    text = value.strip()
+    if text.startswith('git@github.com:'):
+        path = text[len('git@github.com:'):]
+    elif '://' in text:
+        try:
+            parts = urllib.parse.urlsplit(text)
+            host = (parts.hostname or '').lower()
+            port = parts.port
+        except ValueError:
+            return None
+        if parts.scheme != 'https' or host != 'github.com' or port or parts.query or parts.fragment:
+            return None
+        path = parts.path.lstrip('/')
+    else:
+        path = text
+    match = REPOSITORY_PATH.fullmatch(path)
+    if not match:
+        return None
+    try:
+        fetch.validate_repository(match[1])
+    except fetch.FetchError:
+        return None
+    return match[1]
+
+
 def check_release(release, name, version, target):
-    """(refusal reason or None, evidence) for an inventory release record against its mapping entry."""
-    evidence = {k: clean(release.get(k), 120) for k in ('git_commit', 'docker_sha', 'git_url') if release.get(k)}
+    """(refusal reason or None, evidence) for an inventory release record against its mapping entry.
+    Evidence holds only validated values: the commit, the image digest and the canonical owner/name.
+    The recorded git URL itself is never logged (it may carry credentials in its userinfo)."""
+    evidence = {}
+    if isinstance(release.get('git_commit'), str) and COMMIT.fullmatch(release['git_commit']):
+        evidence['git_commit'] = release['git_commit']
+    if isinstance(release.get('docker_sha'), str) and DIGEST.fullmatch(release['docker_sha']):
+        evidence['docker_sha'] = release['docker_sha']
     recorded = release.get('git_url') or release.get('git_repo')
-    if isinstance(recorded, str) and recorded:
-        match = GIT_REPOSITORY.fullmatch(recorded.strip())
-        if not match or match[1].lower() != target['repository'].lower():
-            return (f'the inventory records repository {clean(recorded, 120)} for {name}@{version}, the reviewed mapping '
+    if recorded:
+        repository = canonical_repository(recorded)
+        if repository is None:
+            return (f'the inventory records a git URL for {name}@{version} that is not a recognised GitHub repository '
+                    f'URL; the reviewed mapping says {target["repository"]}'), evidence
+        evidence['repository'] = repository
+        if repository.lower() != target['repository'].lower():
+            return (f'the inventory records repository {repository} for {name}@{version}, the reviewed mapping '
                     f'says {target["repository"]}'), evidence
     return None, evidence
 
 
-def decide(settings, advisory, document, group, github, runner):
+def decide(settings, advisory, raw, document, group, github, runner):
     target = group['target']
     decision = {'decision': None, 'reason': None, 'repository': target['repository'], 'module': target['module'],
                 'projectManifest': Path(target['projectManifest']).name,
@@ -504,14 +584,20 @@ def decide(settings, advisory, document, group, github, runner):
     fixed = ', '.join(f'{p["name"]} {"/".join(p["affected"])} -> {"/".join(p["fixed"])}' for p in advisory['packages'] if p['fixed'])
     reason = (f'{advisory["id"]} ({", ".join(advisory["ids"])}, {advisory["severity"]}) is deployed in '
               f'{", ".join(sorted(group["endpoints"]))}; fix: {fixed}')
-    with tempfile.TemporaryDirectory(prefix='remediation-trigger-') as tmp:
-        argv = intake_command(settings, advisory['url'], target, settings['mode'], tmp)
-        shown = [a if a != tmp else '<output-dir>' for a in argv]
+    with tempfile.TemporaryDirectory(prefix='remediation-trigger-') as tmp:  # private: mode 0700
+        snapshot = Path(tmp) / SNAPSHOT_NAME
+        output_dir = Path(tmp) / 'out'
+        output_dir.mkdir(mode=0o700)
+        argv = intake_command(settings, str(snapshot), target, settings['mode'], str(output_dir))
+        shown = [{str(output_dir): '<output-dir>', str(snapshot): '<advisory-snapshot>'}.get(a, a) for a in argv]
         if settings['mode'] == 'plan':
             decision.update(decision='would-run-intake', reason=reason, command=shown)
             return decision
+        fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(raw)
         code, last = runner(argv)
-        decision.update(command=shown, intakeExitCode=code, intake=plan_summary(tmp, target['repository']))
+        decision.update(command=shown, intakeExitCode=code, intake=plan_summary(output_dir, target['repository']))
         if code != 0:
             decision.update(decision='intake-failed', reason=f'the intake exited {code}: {clean(last)}')
         else:
