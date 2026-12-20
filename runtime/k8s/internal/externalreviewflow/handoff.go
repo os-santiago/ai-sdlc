@@ -35,6 +35,14 @@ func (p Planner) record(ctx context.Context, l externalreview.Lineage, items []e
 	return nil
 }
 
+// HandOff is the shared handoff of a planned round, used by this package's
+// planner (handoff) and by cifailureflow: a CI-failure round is recorded by
+// store.PlanCIFailureRound instead, but derives identically, so it is signed
+// and queued here. records are the publication's rounds in round order.
+func HandOff(ctx context.Context, db *store.DB, identity IdentityLoader, now func() time.Time, s Subject, records []store.ExternalRepairRound, round store.ExternalRepairRound) error {
+	return Planner{DB: db, Identity: identity, Now: now}.handoff(ctx, s, records, round)
+}
+
 // handoff signs the derivation command of a planned round that was not
 // handed off yet and appends it to the outbox in the transaction that marks
 // the round handed off, so a round is handed off at most once and a round
