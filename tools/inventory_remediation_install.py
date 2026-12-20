@@ -65,6 +65,9 @@ ORTELIUS_URL = 'http://ortelius.ortelius.svc:8080'
 ORTELIUS_SECRETS = ('arangodb', 'token-encryption', 'ortelius-admin-bootstrap', 'ortelius-admin')
 ARANGO_PVC = 'arangodata-arangodb-0'
 MODE_MARKER = 'remediation-trigger-mode'
+# Records the UID of the ArangoDB claim this installer's StatefulSet created: the proof that
+# uninstall --delete-data needs before deleting a claim (claims carry no label of their own).
+CLAIM_RECORD = 'ortelius-data-claim'
 PRIVATE_RANGES = [ipaddress.ip_network(c) for c in
                   ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16', '127.0.0.0/8')]
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
@@ -486,6 +489,7 @@ class Installer:
             objects.add(('ConfigMap', self.o.trigger_namespace, MODE_MARKER))
         if self.selected('ortelius'):
             objects.update(('Secret', ORTELIUS_NAMESPACE, n) for n in ORTELIUS_SECRETS)
+            objects.add(('ConfigMap', ORTELIUS_NAMESPACE, CLAIM_RECORD))
         return objects
 
     def check_ownership(self):
@@ -636,6 +640,8 @@ class Installer:
             self.steps.append(('generate Secret %s/%s (never printed)' if name in missing else
                                'keep Secret %s/%s') % (ORTELIUS_NAMESPACE, name))
         self.steps.append('apply Ortelius (ArangoDB, API, frontend, NetworkPolicies, db-init and admin-rotate Jobs)')
+        self.steps.append('record the UID of PVC %s/%s in ConfigMap %s (the proof uninstall --delete-data needs)'
+                          % (ORTELIUS_NAMESPACE, ARANGO_PVC, CLAIM_RECORD))
         if apply:
             values = {}
             if 'arangodb' in missing:
@@ -655,6 +661,7 @@ class Installer:
             self.k.apply(base)
             for workload in ('statefulset/arangodb', 'deployment/ortelius', 'deployment/frontend'):
                 self.k('-n', ORTELIUS_NAMESPACE, 'rollout', 'status', workload, '--timeout=' + ROLLOUT_TIMEOUT)
+            self.record_claim()
             for job in ('ortelius-db-init', 'ortelius-admin-rotate'):
                 self.k('-n', ORTELIUS_NAMESPACE, 'wait', '--for=condition=complete', 'job/' + job, '--timeout=900s')
         self.steps.append('restart the Ortelius API once after the admin rotation, so the pod log that holds the '
@@ -680,6 +687,30 @@ class Installer:
         else:
             self.steps.append('initial OSV load still running (about 45 minutes): run apply again after it '
                               'completes to add the incremental CronJob (status shows progress)')
+
+    def claim_uid(self):
+        return self.k.jsonpath('pvc', ARANGO_PVC, '{.metadata.uid}', ORTELIUS_NAMESPACE)
+
+    def recorded_claim_uid(self):
+        if self.k.owner('configmap', CLAIM_RECORD, ORTELIUS_NAMESPACE) != OWNER:
+            return ''
+        return self.k.jsonpath('configmap', CLAIM_RECORD, '{.data.uid}', ORTELIUS_NAMESPACE)
+
+    def record_claim(self):
+        """Record the UID of the claim ArangoDB is running on, the first time; a later claim with another UID
+        is a replacement this installer did not create, and stops the run."""
+        uid = self.claim_uid()
+        if not uid:
+            raise InstallError('ArangoDB is ready but PVC %s/%s is missing' % (ORTELIUS_NAMESPACE, ARANGO_PVC))
+        recorded = self.recorded_claim_uid()
+        if recorded and recorded != uid:
+            raise InstallError('PVC %s/%s is not the claim this installer recorded (UID changed); it was replaced '
+                               'outside the installer. Inspect it before going on' % (ORTELIUS_NAMESPACE, ARANGO_PVC))
+        if not recorded:
+            self.k.apply(json.dumps({'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {
+                'name': CLAIM_RECORD, 'namespace': ORTELIUS_NAMESPACE,
+                'labels': {OWNER_LABEL: OWNER, COMPONENT_LABEL: 'ortelius', RETAIN_LABEL: 'true'}},
+                'data': {'claim': ARANGO_PVC, 'uid': uid}}))
 
     def purge_bootstrap_log(self):
         """The backend prints the bootstrap password once, when it creates the admin user (upstream
@@ -709,8 +740,9 @@ class Installer:
         self.k.apply(self.rendered['trigger'])
         if self.o.trigger_mode == 'plan':
             # A marker left by an earlier dry-run or create install would misreport the mode.
-            self.k('-n', self.o.trigger_namespace, 'delete', 'configmap', MODE_MARKER, '-l',
-                   '%s=%s' % (OWNER_LABEL, OWNER), '--ignore-not-found')
+            # kubectl refuses a name together with a selector, so the name is a field selector.
+            self.k('-n', self.o.trigger_namespace, 'delete', 'configmap', '-l', '%s=%s' % (OWNER_LABEL, OWNER),
+                   '--field-selector=metadata.name=' + MODE_MARKER, '--ignore-not-found')
 
     def seed(self, apply):
         if not self.o.seed:
@@ -775,6 +807,9 @@ class Installer:
         if self.selected('lightwell-sim'):
             plan.append((SIM_NAMESPACE, 'lightwell-sim',
                          OWNED_KINDS + (',route' if self.o.platform == 'openshift' else '')))
+        delete_claim = False
+        if self.selected('ortelius') and self.o.delete_data:
+            delete_claim = self.check_claim_provenance()
         for namespace, component, kinds in plan:
             if not self.k.exists('namespace', namespace):
                 self.steps.append('namespace %s does not exist' % namespace)
@@ -787,7 +822,7 @@ class Installer:
                 self.k('-n', namespace, 'delete', kinds, '-l', selector, '--ignore-not-found', '--wait=true')
             if component == 'ortelius':
                 if self.o.delete_data:
-                    self.delete_data(apply)
+                    self.delete_data(apply, delete_claim)
                 else:
                     self.steps.append('retain PVC %s/%s and the Secrets labelled %s=true (the data and its '
                                       'credentials); uninstall --delete-data removes them' % (
@@ -795,12 +830,29 @@ class Installer:
             self.steps.append('retain namespace %s' % namespace)
         return self.steps
 
-    def delete_data(self, apply):
-        """The ArangoDB claim carries no label (StatefulSet claim templates), so it is deleted by name, and only in
-        a namespace this installer created."""
+    def check_claim_provenance(self):
+        """Before deleting any data or credential: the claim, if present, must be the one recorded when this
+        installer's StatefulSet created it, in a namespace this installer created. Returns whether a claim is to
+        be deleted; refuses on missing or mismatched proof."""
+        uid = self.claim_uid()
+        if not uid:
+            return False
         if self.k.owner('namespace', ORTELIUS_NAMESPACE) != OWNER:
-            self.steps.append('keep PVC %s/%s: namespace %s was not created by this installer'
-                              % (ORTELIUS_NAMESPACE, ARANGO_PVC, ORTELIUS_NAMESPACE))
+            raise InstallError('--delete-data: namespace %s was not created by this installer; nothing was deleted'
+                               % ORTELIUS_NAMESPACE)
+        recorded = self.recorded_claim_uid()
+        if not recorded or recorded != uid:
+            raise InstallError('--delete-data: PVC %s/%s is not the claim this installer recorded (%s); nothing was '
+                               'deleted. Delete it yourself if it is no longer needed' % (
+                                   ORTELIUS_NAMESPACE, ARANGO_PVC,
+                                   'no record' if not recorded else 'UID differs'))
+        return True
+
+    def delete_data(self, apply, delete_claim):
+        """The ArangoDB claim carries no label (StatefulSet claim templates): it is deleted by name, after
+        check_claim_provenance matched its UID with the installer's record."""
+        if not delete_claim:
+            self.steps.append('PVC %s/%s does not exist' % (ORTELIUS_NAMESPACE, ARANGO_PVC))
             return
         self.steps.append('delete PVC %s/%s (the Ortelius data)' % (ORTELIUS_NAMESPACE, ARANGO_PVC))
         if apply:

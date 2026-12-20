@@ -82,7 +82,7 @@ class FakeKubectl(inst.Kubectl):
         self.objects = {}
         for item in objects:
             meta = objects[item] if isinstance(objects, dict) else {}
-            self.objects[item] = {'labels': dict(meta.get('labels', {})), 'keys': set(meta.get('keys', ()))}
+            self.objects[item] = self.entry(meta.get('labels', {}), meta.get('keys', ()), meta.get('uid'))
         self.answers = dict(answers or {})
         self.network = network
         self.routes = routes
@@ -92,6 +92,11 @@ class FakeKubectl(inst.Kubectl):
         self.forwards = []
         self._run = self.fake_run
         self._popen = self.fake_popen
+
+    def entry(self, labels=(), keys=(), uid=None, data=None):
+        self.uids = getattr(self, 'uids', 0) + 1
+        return {'labels': dict(labels), 'keys': set(keys), 'uid': uid or 'uid-%04d' % self.uids,
+                'data': dict(data or {})}
 
     def fake_popen(self, argv, **kwargs):
         self.calls.append((tuple(argv[1:]), None))
@@ -103,9 +108,15 @@ class FakeKubectl(inst.Kubectl):
         for document in documents(text):
             meta = document['metadata']
             key = (document['kind'].lower(), meta.get('namespace'), meta['name'])
-            entry = self.objects.setdefault(key, {'labels': {}, 'keys': set()})
+            entry = self.objects.get(key) or self.objects.setdefault(key, self.entry())
             entry['labels'] = dict(meta.get('labels') or {})
             entry['keys'] = set(document.get('stringData') or document.get('data') or {})
+            if document['kind'] == 'ConfigMap':
+                entry['data'] = dict(document.get('data') or {})
+            if key == ('statefulset', 'ortelius', 'arangodb'):
+                # The StatefulSet controller creates the claim from the claim template, without labels.
+                pvc = ('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC)
+                self.objects.setdefault(pvc, self.entry())
 
     def fake_run(self, argv, input=None, **kwargs):
         args = list(argv[1:])
@@ -136,6 +147,11 @@ class FakeKubectl(inst.Kubectl):
             label = re.fullmatch(r'\{\.metadata\.labels\.(.+)\}', path)
             if label:
                 return Done(entry['labels'].get(label.group(1).replace('\\.', '.'), '') if entry else '')
+            if path == '{.metadata.uid}' and kind != 'job':
+                return Done(entry['uid'] if entry else '')
+            data = re.fullmatch(r'\{\.data\.([A-Za-z0-9._-]+)\}', path)
+            if data:
+                return Done(entry['data'].get(data.group(1), '') if entry else '')
             return Done(self.answers.get((kind, name, path), ''))
         if verb in ('create', 'replace'):
             if self.fail_secret_writes and '"kind": "Secret"' in input:
@@ -149,8 +165,19 @@ class FakeKubectl(inst.Kubectl):
             kinds = [ALIASES.get(k, k) for k in args[1].split(',')]
             name = args[2] if len(args) > 2 and not args[2].startswith('-') else None
             selector = args[args.index('-l') + 1] if '-l' in args else None
+            fields = [a.split('=', 1)[1] for a in args if a.startswith('--field-selector=')]
+            if name and (selector or fields):
+                # kubectl (cli-runtime resource builder) rejects this before --ignore-not-found applies.
+                return Done('', 1, 'error: name cannot be provided when a selector is specified')
+            field_name = None
+            for field in fields:
+                key, _, value = field.partition('=')
+                if key != 'metadata.name':
+                    return Done('', 1, 'error: unsupported field selector in this fake: ' + field)
+                field_name = value
             for key in list(self.objects):
                 if key[0] in kinds and key[1] == namespace and (name is None or key[2] == name) and (
+                        field_name is None or key[2] == field_name) and (
                         selector is None or matches(self.objects[key]['labels'], selector)):
                     del self.objects[key]
         return Done()
@@ -359,10 +386,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(run(APPLY, fake)[0], 0)
         unrelated_after = {('configmap', 'ortelius', 'after'): {},
                            ('deployment', 'lightwell-sim', 'after'): {},
-                           ('secret', 'ortelius', 'after'): {'labels': {inst.OWNER_LABEL: 'other'}},
-                           ('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC): {}}
+                           ('secret', 'ortelius', 'after'): {'labels': {inst.OWNER_LABEL: 'other'}}}
         for key, meta in unrelated_after.items():
-            fake.objects[key] = {'labels': dict(meta.get('labels', {})), 'keys': set()}
+            fake.objects[key] = fake.entry(meta.get('labels', {}))
         installed = set(fake.objects)
         code, stdout, err = run(['uninstall', '--platform', 'openshift'], fake)
         self.assertEqual(code, 0, err)
@@ -390,7 +416,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn(('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC), fake.objects)
         self.assertFalse([k for k in fake.objects if k[0] == 'secret' and k[1] == 'ortelius' and k[2] != 'after'])
-        for key in list(unrelated_before) + [k for k in unrelated_after if k[0] != 'persistentvolumeclaim']:
+        for key in list(unrelated_before) + list(unrelated_after):
             self.assertIn(key, fake.objects)
         self.assertIn(('namespace', None, 'ortelius'), fake.objects)
         # Repeating it is safe; a missing namespace is reported, not created.
@@ -398,19 +424,83 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('namespace ortelius does not exist', stdout)
 
-    def test_delete_data_keeps_a_claim_in_a_namespace_it_did_not_create(self):
-        fake = FakeKubectl({('namespace', None, 'ortelius'): {},
-                            ('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC): {}})
-        code, stdout, err = run(['uninstall', '--platform', 'openshift', '--components', 'ortelius',
-                                 '--delete-data'], fake)
+    def test_delete_data_needs_the_recorded_claim(self):
+        pvc = ('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC)
+        record = ('configmap', 'ortelius', inst.CLAIM_RECORD)
+
+        def installed():
+            fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
+            self.assertEqual(run(APPLY, fake)[0], 0)
+            self.assertEqual(fake.objects[record]['data'], {'claim': inst.ARANGO_PVC, 'uid': fake.objects[pvc]['uid']})
+            self.assertEqual(run(['uninstall', '--platform', 'openshift'], fake)[0], 0)
+            self.assertIn(pvc, fake.objects)
+            self.assertIn(record, fake.objects, 'the record is retained with the data')
+            fake.calls.clear()
+            return fake
+
+        def refused(fake, message):
+            before = set(fake.objects)
+            code, _, err = run(['uninstall', '--platform', 'openshift', '--delete-data'], fake)
+            self.assertEqual(code, 1)
+            self.assertIn(message, err)
+            self.assertIn('nothing was deleted', err)
+            self.assertEqual(fake.mutations(), [])
+            self.assertEqual(set(fake.objects), before)
+            self.assertIn(pvc, fake.objects)
+
+        # A replacement claim of the same name in the retained, installer-owned namespace.
+        fake = installed()
+        fake.objects[pvc] = fake.entry()
+        refused(fake, 'UID differs')
+        # No record (for example deleted by hand).
+        fake = installed()
+        del fake.objects[record]
+        refused(fake, 'no record')
+        # A record that is not the installer's.
+        fake = installed()
+        fake.objects[record]['labels'] = {}
+        refused(fake, 'no record')
+        # A namespace the installer did not create.
+        fake = FakeKubectl({('namespace', None, 'ortelius'): {}, pvc: {}})
+        refused(fake, 'namespace ortelius was not created by this installer')
+        # The recorded claim: deleted, with its credentials and the record.
+        fake = installed()
+        code, stdout, err = run(['uninstall', '--platform', 'openshift', '--delete-data'], fake)
         self.assertEqual(code, 0, err)
-        self.assertIn(('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC), fake.objects)
-        self.assertIn('keep PVC ortelius/%s' % inst.ARANGO_PVC, stdout)
+        self.assertNotIn(pvc, fake.objects)
+        self.assertNotIn(record, fake.objects)
+        # A later apply that finds a replaced claim stops instead of recording it.
+        fake = installed()
+        fake.objects[pvc] = fake.entry()
+        code, _, err = run(APPLY, fake)
+        self.assertEqual(code, 1)
+        self.assertIn('not the claim this installer recorded', err)
+
+    def test_trigger_plan_removes_the_mode_marker_the_way_kubectl_accepts(self):
+        # Fresh plan install: no marker exists; the delete must be a valid kubectl call.
+        fake = FakeKubectl(with_tokens(TRIGGER_SECRETS), openshift_answers())
+        code, _, err = run(['apply', '--platform', 'openshift', '--components', 'trigger', '--intake-login',
+                            'intake-bot'], fake)
+        self.assertEqual(code, 0, err)
+        [delete] = [a for a, _ in fake.calls if 'delete' in a]
+        self.assertEqual(delete, ('-n', 'ai-sdlc-runtime', 'delete', 'configmap', '-l',
+                                  'ai-sdlc.io/installed-by=inventory-remediation',
+                                  '--field-selector=metadata.name=' + inst.MODE_MARKER, '--ignore-not-found'))
+        # The fake rejects a name with a selector, as kubectl does.
+        self.assertEqual(fake('-n', 'x', 'delete', 'configmap', 'name', '-l', 'a=b', check=False).returncode, 1)
+        # create, then plan: the owned marker goes; an unowned ConfigMap of that name would be refused earlier.
+        self.assertEqual(run(['apply', '--platform', 'openshift', '--components', 'trigger', '--intake-login',
+                              'intake-bot', '--trigger-mode', 'create'], fake)[0], 0)
+        self.assertIn(('configmap', 'ai-sdlc-runtime', inst.MODE_MARKER), fake.objects)
+        self.assertEqual(run(['apply', '--platform', 'openshift', '--components', 'trigger', '--intake-login',
+                              'intake-bot'], fake)[0], 0)
+        self.assertNotIn(('configmap', 'ai-sdlc-runtime', inst.MODE_MARKER), fake.objects)
+        self.assertIn(('configmap', 'ai-sdlc-runtime', 'remediation-trigger-params'), fake.objects)
 
     def test_initialized_ortelius_refuses_missing_or_incomplete_credentials(self):
         fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
         self.assertEqual(run(APPLY, fake)[0], 0)
-        fake.objects[('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC)] = {'labels': {}, 'keys': set()}
+        self.assertIn(('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC), fake.objects)
         for name in ('ortelius-admin', 'arangodb', 'token-encryption'):
             with self.subTest(missing=name):
                 saved = fake.objects.pop(('secret', 'ortelius', name))
@@ -740,7 +830,7 @@ class InstallerTests(unittest.TestCase):
 class AdminRotateTests(unittest.TestCase):
     """deploy/inventory-remediation/ortelius/base/admin_rotate.py against a fake Ortelius login API."""
 
-    def load(self, passwords, accepted, change_status=200):
+    def load(self, passwords, accepted, change_status=200, rejected_status=401):
         spec = importlib.util.spec_from_file_location(
             'admin_rotate', ROOT / 'deploy/inventory-remediation/ortelius/base/admin_rotate.py')
         module = importlib.util.module_from_spec(spec)
@@ -749,7 +839,7 @@ class AdminRotateTests(unittest.TestCase):
         module.read = lambda path: passwords[path]
 
         def login(password):
-            return None, 200 if password in state['accepted'] else 401
+            return None, 200 if password in state['accepted'] else rejected_status
 
         def post(opener, path, body):
             self.assertEqual(path, '/auth/change-password')
@@ -781,6 +871,18 @@ class AdminRotateTests(unittest.TestCase):
         self.assertIn('still accepted', output)
         module, state = self.load(paths, {bootstrap}, change_status=500)
         self.assertEqual(self.run_main(module)[0], 1)
+        # Only the explicit invalid-login response proves revocation, in both paths.
+        for ambiguous in (429, 500, 503):
+            for already_rotated in (True, False):
+                with self.subTest(status=ambiguous, already_rotated=already_rotated):
+                    module, state = self.load(paths, {final} if already_rotated else {bootstrap},
+                                              rejected_status=ambiguous)
+                    code, output = self.run_main(module)
+                    self.assertEqual(code, 1)
+                    self.assertIn('HTTP %d' % ambiguous, output)
+                    if not already_rotated:
+                        # An ambiguous answer to the final password is no reason to change anything.
+                        self.assertEqual(state['changes'], 0)
         for value in (final, bootstrap):
             self.assertNotIn(value, output)
 

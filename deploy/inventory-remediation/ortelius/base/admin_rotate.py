@@ -38,8 +38,14 @@ def login(password):
     return opener, post(opener, '/auth/login', {'username': 'admin', 'password': password})
 
 
+# The response of the login endpoint to a wrong password (upstream restapi/modules/auth: 401 "Invalid
+# credentials"). Anything else (429, 5xx, ...) proves nothing about revocation, so it fails the run and
+# the Job retries.
+INVALID_LOGIN = 401
+
+
 def verified():
-    """0 when the final password logs in and the bootstrap password does not."""
+    """0 when the final password logs in and the bootstrap password gets the invalid-login response."""
     final, bootstrap = read(FINAL), read(BOOTSTRAP)
     _, status = login(final)
     if status != 200:
@@ -48,6 +54,9 @@ def verified():
     _, status = login(bootstrap)
     if status == 200:
         print('the bootstrap password is still accepted', file=sys.stderr)
+        return 1
+    if status != INVALID_LOGIN:
+        print('cannot confirm the bootstrap password is revoked: HTTP %d' % status, file=sys.stderr)
         return 1
     print('admin uses the final password; the bootstrap password is rejected (HTTP %d)' % status)
     return 0
@@ -61,6 +70,9 @@ def main():
     _, status = login(final)
     if status == 200:
         return verified()
+    if status != INVALID_LOGIN:
+        print('login with the final password failed: HTTP %d' % status, file=sys.stderr)
+        return 1
     opener, status = login(bootstrap)
     if status != 200:
         print('bootstrap login failed: HTTP %d' % status, file=sys.stderr)
