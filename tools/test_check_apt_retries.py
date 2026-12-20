@@ -657,7 +657,8 @@ try:
             parse(f.read(), values)
     # The command line, in order: -o settings and -c files override the
     # files read so far. Long names match case-insensitively; -o takes the
-    # rest of its word (an `=` dropped) or the next word, also at the end of
+    # rest of its word (one leading `=` dropped) or the next word
+    # verbatim, also at the end of
     # grouped short options.
     args, i = sys.argv[1:], 0
     while i < len(args):
@@ -674,11 +675,13 @@ try:
             for position, letter in enumerate(arg[1:], 1):
                 if letter in 'oct':
                     attached = arg[position + 1:]
-                    if not attached and i + 1 < len(args):
+                    if attached.startswith('='):
+                        attached = attached[1:]  # only an attached suffix drops its `=`
+                    elif not attached and i + 1 < len(args):
                         i += 1
                         attached = args[i]
                     if letter == 'o':
-                        setting = attached[1:] if attached.startswith('=') else attached
+                        setting = attached
                     elif letter == 'c':
                         config = attached
                     break
@@ -910,8 +913,19 @@ OPTION_MATRIX = tuple(
 ) + (('-o Acquire::Retries=5 -o=Acquire::Retries=0', '0'), ('-o Acquire::Retries=5 -oAcquire::Retries=0', '0'),
      ('-o Acquire::Retries=5 -qo Acquire::Retries=0', '0'), ('-o Acquire::Retries=5 -o acquire::retries=0', '0'),
      ('-o=Acquire::Retries=5', '5'))
+# Round 17 (#1516 audit): a zero first, then -o, -qo or -qqo with the
+# setting attached, attached after `=`, separate, or separate with a leading
+# `=`. apt drops the `=` only from an attached suffix, so the separate
+# `=Acquire::Retries=5` names another key and the 0 stays.
+OPTION_EQUALS_MATRIX = tuple(
+    ('-o Acquire::Retries=0 ' + form % flag, '0' if form == '%s =Acquire::Retries=5' else '5')
+    for flag in ('-o', '-qo', '-qqo')
+    for form in ('%sAcquire::Retries=5', '%s=Acquire::Retries=5', '%s Acquire::Retries=5',
+                 '%s =Acquire::Retries=5'))
+OPTION_MATRIX += OPTION_EQUALS_MATRIX + (('-qo=Acquire::Retries=5', '5'), ('-qqoAcquire::Retries=5', '5'))
 # Retries mentions this scan does not read: refused, whatever apt does.
-OPTION_UNREAD = ('-o Acquire::Retries=5 --opt=Acquire::Retries=0', '-o Acquire::Retries=5 -c /dev/null',
+OPTION_UNREAD = ('-o Acquire::Retries=5 -o =Acquire::Retries=0', '-o Acquire::Retries=5 -qo =Acquire::Retries=0',
+                 '-o Acquire::Retries=5 --opt=Acquire::Retries=0', '-o Acquire::Retries=5 -c /dev/null',
                  '-o Acquire::Retries=5 --config-file=/dev/null', 'install retries-tool -o Acquire::Retries=5')
 
 
@@ -1196,6 +1210,19 @@ class BashOracleRules(unittest.TestCase):
         write = _set(5, PART + '80retries')
         self.assertFalse(lint_covered(write, 'export APT_CONFIG=/tmp/zero; apt-get update'))
         self.assertFalse(image_covered(write, 'APT_CONFIG=/tmp/zero apt-get update'))
+
+    def test_audit_round_17_cases(self):
+        # A separate word keeps its leading `=`: not the retries key, so the
+        # zero before it stands. Attached, the `=` is dropped and 5 wins.
+        for flag in ('-o', '-qo', '-qqo'):
+            use = 'apt-get -o Acquire::Retries=0 %s =Acquire::Retries=5 update' % flag
+            self.assertFalse(bash_covered(use), flag)
+            self.assertFalse(lint_covered(use), flag)
+            self.assertFalse(image_covered(use), flag)
+            use = 'apt-get -o Acquire::Retries=0 %s=Acquire::Retries=5 update' % flag
+            self.assertTrue(bash_covered(use), flag)
+            self.assertTrue(lint_covered(use), flag)
+            self.assertTrue(image_covered(use), flag)
 
     @unittest.skipIf(APT_CONFIG is None, 'apt-config is not installed')
     def test_option_matrix_against_real_apt_config(self):

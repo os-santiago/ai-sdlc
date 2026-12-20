@@ -351,7 +351,10 @@ def last_retries(words):
     `-oSETTING`, `-o=SETTING`, `--option SETTING` and `--option=SETTING`
     (apt matches long option names case-insensitively, so `--Option` and
     `--OPTION` too, #1516 round 16), also at the end of grouped short
-    options (`-qo Acquire::Retries=0`). Setting names compare
+    options (`-qo Acquire::Retries=0`). apt drops one leading `=` only from
+    an attached suffix (`-o=X`, `-qo=X`); a separate word keeps it, so a
+    separate setting that starts with `=` and mentions retries gives ''
+    (#1516 round 17). Setting names compare
     case-insensitively. Fail closed: a word that mentions `retries` (any
     case) in any other place, such as an abbreviated or unknown option, or
     a config file option (`-c`, `--config-file`) that may set it, gives ''
@@ -363,10 +366,11 @@ def last_retries(words):
         index += 1
         lower = word.lower()
         setting = None
+        separate = False
         if lower in ('-o', '--option'):
             if index == len(words):
                 break
-            setting = words[index]
+            setting, separate = words[index], True
             index += 1
         elif lower.startswith('--option='):
             setting = word[len('--option='):]
@@ -381,11 +385,15 @@ def last_retries(words):
             for position, letter in enumerate(word[1:], 1):
                 if letter in 'oct':
                     attached = word[position + 1:]
-                    if not attached and index < len(words):
-                        attached = words[index]
+                    if attached:
+                        # apt drops one `=` from an attached suffix only
+                        # (`-o=X`, `-qo=X`), never from a separate word.
+                        attached = attached.removeprefix('=')
+                    elif index < len(words):
+                        attached, separate = words[index], True
                         index += 1
                     if letter == 'o':
-                        setting = attached.removeprefix('=')
+                        setting = attached
                     elif letter == 'c':
                         unread = True
                     break
@@ -396,6 +404,9 @@ def last_retries(words):
         else:
             if 'retries' in lower:
                 unread = True  # a mention this scan does not read
+            continue
+        if separate and setting.startswith('=') and 'retries' in setting.lower():
+            unread = True  # `-o =Acquire::Retries=5`: apt keeps the `=` (#1516 round 17)
             continue
         name, equals, rest = setting.partition('=')
         if name.lower() == RETRY.lower():
