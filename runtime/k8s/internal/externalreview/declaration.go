@@ -42,7 +42,7 @@ func Addressed(ids []string, items []Item) ([]string, error) {
 	}
 	index := map[string]int{}
 	for i, it := range items {
-		if !threadID.MatchString(it.Thread) {
+		if !itemID(it.Thread) {
 			return nil, ErrDeclaration
 		}
 		if _, dup := index[it.Thread]; dup {
@@ -157,8 +157,10 @@ const (
 )
 
 var (
-	itemLine   = regexp.MustCompile(`^ITEM (PRRT_[A-Za-z0-9_-]{1,96}): (addressed|not_addressed)$`)
-	itemMarker = regexp.MustCompile(`(?i)^\s*item\s+prrt_`)
+	// A verdict line names an item of either kind: a review thread ID or a
+	// check-failure item ID (itemkind.go).
+	itemLine   = regexp.MustCompile(`^ITEM (PRRT_[A-Za-z0-9_-]{1,96}|CHECK_[a-f0-9]{24}): (addressed|not_addressed)$`)
+	itemMarker = regexp.MustCompile(`(?i)^\s*item\s+(prrt_|check_)`)
 )
 
 // ParseItemVerdicts reads the per-item verdicts from a reviewer's final
@@ -176,7 +178,7 @@ func ParseItemVerdicts(message string, addressed []string) ([]string, error) {
 	}
 	declared := map[string]bool{}
 	for _, id := range addressed {
-		if !threadID.MatchString(id) || declared[id] {
+		if !itemID(id) || declared[id] {
 			return nil, ErrDeclaration
 		}
 		declared[id] = true
@@ -237,7 +239,7 @@ func (r ItemReview) Shape() bool {
 	}
 	seen := map[string]bool{}
 	for _, id := range r.Addressed {
-		if !threadID.MatchString(id) || seen[id] {
+		if !itemID(id) || seen[id] {
 			return false
 		}
 		seen[id] = true

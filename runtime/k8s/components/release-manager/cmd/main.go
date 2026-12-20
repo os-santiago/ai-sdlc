@@ -211,6 +211,12 @@ func main() {
 			return
 		}
 		planner := cifailureflow.Planner{Rounds: c.DB, Policy: ciFailurePolicy, Checks: gateFailedChecks{client: client, policy: gatePolicy}}
+		// Recording and handing off a round needs the installation to enable
+		// the signed derivation (AI_SDLC_EXTERNAL_REVIEW); otherwise the
+		// planner stops at plan-ready and records nothing.
+		if bootstrap.ExternalReviewEnabled() {
+			planner.DB, planner.Identity = c.DB, c.Authority
+		}
 		outcome, e := planner.Step(ctx, cifailureflow.Subject{PublicationID: wait.PublicationID, CandidateID: wait.CandidateID, Expected: wait.Expected})
 		if e != nil {
 			metrics.Stop("release-manager", "ci-failure-repair", metrics.Unclassified)
@@ -296,15 +302,19 @@ func main() {
 			return
 		}
 		r := publicationflow.Runtime{DB: c.DB, Policy: policy, Review: review, Writer: w, Reconciler: reconciler, Observer: observer, Base: observer, ExternalReview: bootstrap.ExternalReviewEnabled()}
-		// External review repair candidates are republished only while the
-		// installed policy enables the feature; the republisher re-reads it
-		// before its write.
-		if cfg, e := externalReviewPolicy(); e == nil && cfg.Enabled {
+		// External review and CI-failure repair candidates are republished
+		// only while an installed policy enables its feature; the
+		// republisher re-reads both before its write.
+		repairEnabled := func() bool {
+			if cfg, e := externalReviewPolicy(); e == nil && cfg.Enabled {
+				return true
+			}
+			cfg, e := ciFailurePolicy()
+			return e == nil && cfg.Enabled
+		}
+		if repairEnabled() {
 			if forge, e := externalreview.NewWriter(value); e == nil {
-				r.Republisher = publicationflow.ForgeRepublisher{Writer: forge, Enabled: func() bool {
-					current, e := externalReviewPolicy()
-					return e == nil && current.Enabled
-				}}
+				r.Republisher = publicationflow.ForgeRepublisher{Writer: forge, Enabled: repairEnabled}
 			}
 		}
 		state, e := r.PollOnce(ctx)
