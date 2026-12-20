@@ -1011,7 +1011,7 @@ yet: it is covered by unit tests only.
 | Mode | Images | Push | Pull | TLS |
 |---|---|---|---|---|
 | `zot` (default) | `registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>` | the generated `ai-sdlc-registry-push` Secret ([production-delivery.md](production-delivery.md)) | anonymous | plain HTTP, as before |
-| `internal` | `image-registry.openshift-image-registry.svc:5000/<delivery namespace>/<module>` | the dedicated `ai-sdlc-delivery-pusher` ServiceAccount in `ai-sdlc-ci`, which the chart creates. RoleBinding `ai-sdlc-delivery-image-builder` grants it `system:image-builder` in the delivery namespace. Only the push step of the push Task mounts its token | RoleBinding `ai-sdlc-delivery-image-puller` grants `system:image-puller` to `system:serviceaccounts:<delivery namespace>` and to the delivery controller | verified against the namespace's `openshift-service-ca.crt` |
+| `internal` | `image-registry.openshift-image-registry.svc:5000/<delivery namespace>/<module>` | the dedicated `ai-sdlc-delivery-pusher` ServiceAccount in `ai-sdlc-ci`, which the chart creates. RoleBinding `ai-sdlc-delivery-image-builder` grants it `system:image-builder` in the delivery namespace. Only the push and attach steps of the push Task mount its token | RoleBinding `ai-sdlc-delivery-image-puller` grants `system:image-puller` to `system:serviceaccounts:<delivery namespace>` and to the delivery controller | verified against the namespace's `openshift-service-ca.crt` |
 | `external` | `<host[:port][/path]>/<module>` | a `kubernetes.io/dockerconfigjson` Secret that the operator creates in `ai-sdlc-ci`, named with `--delivery-registry-push-secret` | the operator's pull configuration in production | verified against the public roots, unless `--delivery-registry-insecure` is given (this requires an explicit port) |
 
 Chart values (with `openshift.enabled: true`). The project manifest's
@@ -1085,9 +1085,12 @@ kubectl -n ai-sdlc-ci annotate secret ai-sdlc-delivery-pusher-token \
 kubectl -n ai-sdlc-ci label secret ai-sdlc-delivery-pusher-token app.kubernetes.io/managed-by=Helm
 ```
 
-Only the push step mounts the token. crane's docker config, which holds the
-token after login, lives on a memory-backed emptyDir that only the push step
-mounts, so the token never reaches the node's disk.
+Only the push step and the attach step, which pushes the image's SBOM as a
+referrer ([Delivery SBOM](tekton-ci.md#delivery-sbom)), mount the token. Each
+logs its client (crane, oras) in with it on standard input. The docker config
+that holds the token after login lives on a memory-backed emptyDir that only
+those two steps mount, so the token never reaches the node's disk. The sbom
+step between them mounts no credential.
 
 To rotate the token, delete the Secret and run `helm upgrade` again (the
 installer's `local` or `openshift up` does this; on a chart that predates
@@ -1165,7 +1168,22 @@ is not the case today.
 - **Wired into the Tekton CI install.** For the CI catalog,
   `delivery_registry.catalog()` (with `push_task()` and `network_policy()`)
   builds the mode's `oci-image-append` Task: registry prefix, the pusher
-  token or the external Secret mounted only into the push step, and TLS. It
+  token or the external Secret mounted only into the push and attach steps,
+  and TLS (oras verifies it too; an explicitly insecure external registry
+  gets HTTPS without verification, and plain HTTP only when an anonymous
+  probe of the image, made before any credential is used, fails with both
+  the pinned oras's ordinary error status (1) and exactly its transport
+  mismatch for the selected endpoint: an HTTP error, whatever its body says,
+  a timeout or signal status even with that text, or a refused connection
+  keeps HTTPS). `push_task()` decides credential isolation and the registry
+  clients on the rewritten Task, not on its input: only the push and attach
+  steps may mount the credential volume and the generated docker config, at
+  the reviewed paths (no step template, other step, sidecar, workspace or
+  second Secret volume reaches them), and every crane and oras call must be
+  one of the reviewed calls, with no flag that turns TLS verification off
+  in a verified mode. The generated lines that carry the registry host and
+  path are data, never read as a call or a flag, so a registry such as
+  `oras.example.org/team` or `registry.example.org/insecure` is accepted. It
   also builds the `ai-sdlc-ci-registry` egress: DNS plus the integrated
   registry pods, or the external networks. The Tekton CI install applies this
   rewrite when it receives an `internal` or `external` selection

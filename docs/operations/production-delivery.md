@@ -89,7 +89,7 @@ need no override.
 | --- | --- | --- |
 | zot registry (pinned by digest, the reviewed image of `ai-sdlc-registry`) | `ai-sdlc-delivery` | fixed ClusterIP `10.96.200.50:5000`, 5Gi claim, plain HTTP, anonymous pull, push only for the htpasswd account `ai-sdlc-ci`; default-deny, ingress only from `oci-image-append` pods, the delivery controller's pods (anonymous reads) and the production node address |
 | `registry-htpasswd` Secret | `ai-sdlc-delivery` | bcrypt of the generated password |
-| `ai-sdlc-registry-push` Secret | `ai-sdlc-ci` | Docker config for `10.96.200.50:5000`, mounted only into the push step of `oci-image-append` |
+| `ai-sdlc-registry-push` Secret | `ai-sdlc-ci` | Docker config for `10.96.200.50:5000`, mounted only into the push and attach steps of `oci-image-append` |
 | `/etc/containerd/certs.d/registry.ai-sdlc-delivery.svc.cluster.local:5000/hosts.toml` | production node | nodes cannot resolve cluster DNS; containerd 2.3 reads `certs.d` by default and pulls the name from `http://10.96.200.50:5000` |
 | `superheroes-jvm-base` | registry | `src/main/docker/Dockerfile.jvm` of both modules without its COPY lines (and EXPOSE), from the pinned `ubi10/openjdk-25-runtime:1.24`, built once with podman and pushed through a loopback `kubectl port-forward`. Nothing in it is specific to the repository: `run-java.sh` starts `/deployments/quarkus-run.jar`, so any Quarkus fast-jar built for Java 25 or older runs on it |
 | `rest-villains`, `rest-heroes` + `villains-db`, `heroes-db` (each with a `<db>-data` claim) | `ai-sdlc-production` | restricted Pod Security, `nodeSelector` on the control plane (the workers are tainted for CI), images by digest, NodePorts 30084 and 30083 |

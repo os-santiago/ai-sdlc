@@ -403,7 +403,20 @@ def summarize(pipeline_run_object):
     if meta.get('labels', {}).get('ai-sdlc.io/pipeline') == 'ai-sdlc-maven-image':
         image = results.get('image')
         observed['image'] = image if isinstance(image, str) and len(image) <= 300 else None
+        observed['sbom'] = sbom_results(results)
     return observed
+
+
+def sbom_results(results):
+    """The image run's CycloneDX SBOM facts (oci-image-append sbom and attach
+    steps): the referrer, the document's SHA-256 and its component count, or
+    None when any of them is absent or malformed (runs before the SBOM step)."""
+    reference, sha256, components = (results.get(k) for k in ('sbom', 'sbom-sha256', 'sbom-components'))
+    if not (isinstance(reference, str) and len(reference) <= 300 and re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', reference)
+            and isinstance(sha256, str) and re.fullmatch('sha256:[0-9a-f]{64}', sha256)
+            and isinstance(components, str) and re.fullmatch('0|[1-9][0-9]{0,8}', components)):
+        return None
+    return {'reference': reference, 'sha256': sha256, 'components': int(components)}
 
 
 def cancel(kubectl, name):
