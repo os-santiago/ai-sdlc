@@ -784,7 +784,8 @@ def manifests_needed(findings):
     return sorted({f['component']['manifest'] for f in findings if eligible(f)})
 
 
-def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CANDIDATES, override_boms=None):
+def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CANDIDATES, override_boms=None,
+            override_dependents=None):
     """The platform context of each manifest with eligible findings:
     {manifest: {'declared': set, 'boms': [{groupId, artifactId, installed, property, plugins,
     installedManaged, candidates: [[version, managed], ...]}]}}, and warnings. A manifest whose
@@ -794,8 +795,12 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
     With override_boms ({groupId: 'group:artifact'} of official family BOMs; advisedOverride in the
     intake policy), each manifest's context also gets 'overrides' (advised_overrides): the family
     BOM read at each advised fixed version of the findings no candidate release fixes, at most
-    MAX_OVERRIDES reads per run."""
+    MAX_OVERRIDES reads per run. override_dependents ({groupId: [pattern, ...]}; advisedOverride.dependents,
+    default DEFAULT_OVERRIDE_DEPENDENTS) names the platform-managed artifacts built against each family:
+    every BOM import's installed managed list is matched against it (override_dependents_of)."""
     context, warnings, budget = {}, [], {'reads': 0}
+    if override_dependents is None:
+        override_dependents = DEFAULT_OVERRIDE_DEPENDENTS
     by_manifest = {}
     for finding in findings:
         if eligible(finding):
@@ -809,7 +814,7 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
                 group, artifact = name.split(':', 1)
                 if any(g in ('*', group) and a in ('*', artifact) for g, a in pom['exclusions']):
                     refused.setdefault(name, f'{name} is matched by an exclusion in the manifest')
-            boms = []
+            boms, platforms = [], []
 
             def note_variants(managed, label):
                 for name in sorted(managed.variants & names):
@@ -818,6 +823,9 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
             for entry in pom['imports']:
                 installed = repository.managed(entry['groupId'], entry['artifactId'], entry['version'])
                 note_variants(installed, f'{entry["artifactId"]} {entry["version"]}')
+                # Every import's installed managed list, used or not: an advised override is imported ahead
+                # of all of them, so any of them can manage an artifact built against the family.
+                platforms.append((f'{entry["groupId"]}:{entry["artifactId"]}', entry['version'], installed))
                 relevant = names - pom['declared']
                 if not relevant & set(installed):
                     continue
@@ -843,7 +851,8 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
             continue
         if override_boms:
             context[manifest]['overrides'] = advised_overrides(members, pom, context[manifest], repository,
-                                                               override_boms, budget)
+                                                               override_boms, budget, platforms,
+                                                               override_dependents)
     return {'manifests': context, 'warnings': warnings}
 
 
@@ -855,6 +864,56 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
 # version). Only BOMs that manage nothing outside their own groupId qualify (advised_overrides).
 DEFAULT_OVERRIDE_BOMS = {'io.opentelemetry': 'io.opentelemetry:opentelemetry-bom'}
 MAX_OVERRIDES = 8
+
+# Platform-managed artifacts built against a family's internals (reviewed mapping): {family groupId:
+# [group:artifact pattern, ...]}, a trailing * in either part matching any suffix. A platform BOM that
+# manages one of them pins it at the version it was built and tested with, and the override moves the
+# family under it. Recorded case: io.quarkus:quarkus-opentelemetry of quarkus-bom 3.33.5 calls
+# io.opentelemetry.exporter.internal.ExporterBuilderUtil.validateEndpoint(String), an internal API that
+# changed in 1.67.0: with opentelemetry-bom 1.67.0 imported first, Quarkus fails to start (NoSuchMethodError). An override whose platform
+# manages a dependent is armed only with a matching advisedOverride.compatible entry
+# (vuln_issues.override_compatibility).
+DEFAULT_OVERRIDE_DEPENDENTS = {
+    'io.opentelemetry': ['io.quarkus:quarkus-opentelemetry*', 'io.quarkus:quarkus-micrometer-opentelemetry*',
+                         'io.opentelemetry.instrumentation:*'],
+}
+DEPENDENT_PATTERN = re.compile(r'[A-Za-z0-9_.-]{0,100}\*?:[A-Za-z0-9_.-]{0,100}\*?')
+
+
+def dependent_pattern(pattern):
+    """Whether pattern is an advisedOverride.dependents entry: group:artifact, each part a literal or a
+    prefix ending in *, and neither part empty."""
+    return (isinstance(pattern, str) and bool(DEPENDENT_PATTERN.fullmatch(pattern))
+            and all(pattern.split(':', 1)))
+
+
+def _part_matches(pattern, value):
+    return value.startswith(pattern[:-1]) if pattern.endswith('*') else value == pattern
+
+
+def override_dependents_of(group, platforms, override_dependents, unusable=()):
+    """The platform-managed dependents of the family group: [{'platform', 'platformVersion',
+    'artifacts'}] for each BOM import (platforms: [(group:artifact, installed version, Managed)])
+    whose installed release manages (default key or a variant) an artifact outside the family that
+    matches an override_dependents[group] pattern, artifacts sorted by pattern order then name. An
+    unusable import (unusable: analyze_pom's reasons) manages unknown artifacts, so with patterns for
+    the family it is one entry with platform None: absence of a dependent cannot be proven."""
+    patterns = override_dependents.get(group) or []
+    if not patterns:
+        return []
+    found = []
+    for coordinates, version, managed in platforms:
+        keys = sorted(set(managed) | managed.variants)
+        artifacts = []
+        for pattern in patterns:
+            pg, pa = pattern.split(':', 1)
+            artifacts += [k for k in keys if k.split(':', 1)[0] != group and k not in artifacts
+                          and _part_matches(pg, k.split(':', 1)[0]) and _part_matches(pa, k.split(':', 1)[1])]
+        if artifacts:
+            found.append({'platform': coordinates, 'platformVersion': version, 'artifacts': artifacts})
+    if unusable:
+        found.append({'platform': None, 'platformVersion': None, 'artifacts': [], 'reason': unusable[0]})
+    return found
 
 
 def override_candidates(members, manifest_context, override_boms):
@@ -875,7 +934,8 @@ def override_candidates(members, manifest_context, override_boms):
     return families
 
 
-def advised_overrides(members, pom, manifest_context, repository, override_boms, budget=None):
+def advised_overrides(members, pom, manifest_context, repository, override_boms, budget=None, platforms=(),
+                      override_dependents=None):
     """{family BOM coordinates: override} for the findings of one manifest that only an advised
     override can fix (override_candidates). An override is {'bom', 'findings', 'reason', 'versions'}.
     reason is None when the family can have an override at all, else why not (the findings keep the
@@ -900,8 +960,13 @@ def advised_overrides(members, pom, manifest_context, repository, override_boms,
       intake grants for overrides never take the platform path's;
     - it manages any package outside its own groupId (it would move more than the family).
 
-    Whether it fixes every covered finding is decided with the covered findings (select_override)."""
+    Whether it fixes every covered finding is decided with the covered findings (select_override).
+
+    dependents is override_dependents_of the family: the platform-managed artifacts built against it.
+    Whether the platform and family versions are known compatible depends on the version to import, so
+    it is decided when the override is planned (vuln_issues.override_compatibility)."""
     families = override_candidates(members, manifest_context, override_boms)
+    override_dependents = DEFAULT_OVERRIDE_DEPENDENTS if override_dependents is None else override_dependents
     overrides = {}
     budget = {'reads': 0} if budget is None else budget
     for count, (coordinates, family) in enumerate(sorted(families.items())):
@@ -909,7 +974,8 @@ def advised_overrides(members, pom, manifest_context, repository, override_boms,
         # Every package of the manifest's findings in the family, not only the override's: the
         # planner also checks the packages a platform upgrade covers (vuln_issues.plan_overrides).
         names = sorted({f['component']['name'] for f in members if f['component']['name'].split(':', 1)[0] == group})
-        entry = {'bom': coordinates, 'findings': [f['fingerprint'] for f in family], 'reason': None, 'versions': {}}
+        entry = {'bom': coordinates, 'findings': [f['fingerprint'] for f in family], 'reason': None, 'versions': {},
+                 'dependents': override_dependents_of(group, platforms, override_dependents, pom.get('unusable') or ())}
         overrides[coordinates] = entry
         family_owned = sorted(p for p in set(pom['declared']) | set(pom['refused']) if p.split(':', 1)[0] == group)
         if count >= MAX_OVERRIDES:
@@ -951,16 +1017,16 @@ def advised_overrides(members, pom, manifest_context, repository, override_boms,
 
 def select_override(override, covered):
     """The advised override for exactly the covered findings (a subset of override['findings'] that
-    passed the intake's filters): {'bom', 'version', 'managed', 'familyManaged', 'packages', 'reason'}. The version is
+    passed the intake's filters): {'bom', 'version', 'managed', 'familyManaged', 'packages', 'reason', 'dependents'}. The version is
     the highest advised fixed version among the covered findings only, so a finding that is filtered
     out or not covered never moves it. familyManaged is the read's managed map: a key for every family
     package among the manifest's findings that the BOM manages (value None: managed at an unknown
     version), none for a package it does not manage. reason is None, or why the family BOM at that version cannot
     be used: the family's reason, the read's reason, or a covered package it does not manage at its
-    fixed version or later."""
+    fixed version or later. dependents is the family's (advised_overrides), for the compatibility gate."""
     target = max((f['component']['fixedVersion'] for f in covered), key=functools.cmp_to_key(_ordered))
     selected = {'bom': override['bom'], 'version': target, 'managed': {}, 'familyManaged': {}, 'packages': 0,
-                'reason': override['reason']}
+                'reason': override['reason'], 'dependents': list(override.get('dependents') or [])}
     if selected['reason'] is not None:
         return selected
     read = override['versions'].get(target)

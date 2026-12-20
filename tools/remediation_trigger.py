@@ -549,6 +549,13 @@ def plan_summary(output_dir, repository):
                    for i in plan.get('issues') or [] if isinstance(i, dict)],
         'skipped': [clean(s.get('reason'), 200) for s in plan.get('skipped') or [] if isinstance(s, dict)],
         'warnings': [clean(w, 300) for w in plan.get('warnings') or []],
+        # Advised overrides (vuln_issues.plan_overrides): why each was not planned (reason) or filed unarmed
+        # because the platform manages an artifact built against the family (refusal).
+        'overrides': [{'bom': clean(o.get('bom'), 200), 'version': clean(o.get('version'), 64),
+                       'armed': o.get('armed') is True,
+                       **({'reason': clean(o['reason'], 300)} if isinstance(o.get('reason'), str) else {}),
+                       **({'refusal': clean(o['refusal'], 300)} if isinstance(o.get('refusal'), str) else {})}
+                      for o in plan.get('overrides') or [] if isinstance(o, dict)],
         # vuln_issues.create records {number, title, findings} per created issue.
         'created': [{'number': c['number'], 'title': clean(c.get('title'), 200),
                      'url': f'https://github.com/{repository}/issues/{c["number"]}'}
