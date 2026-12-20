@@ -1,0 +1,537 @@
+"""Inventory-driven remediation trigger: SIMULATED Lightwell feed x Ortelius inventory -> intake handoff.
+
+The Lightwell side is the real simulated service (examples/integrations/
+lightwell-sim/lightwell_sim.py) on a local port; Ortelius is an in-process
+fake of its v12 API (fake_ortelius.py). Both keep their production https://
+URLs; LocalOpener routes them to 127.0.0.1. The intake handoff is a fake
+runner that records the argv, except where noted.
+"""
+import io
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+import fake_ortelius
+import ortelius_client
+import remediation_trigger as trigger
+import vuln_fetch as fetch
+import vuln_parsers as parsers
+import vuln_triage as triage
+import vulnerability_intake
+
+ROOT = Path(__file__).resolve().parents[1]
+SIM_DIR = ROOT / 'examples' / 'integrations' / 'lightwell-sim'
+EXAMPLE_DIR = ROOT / 'examples' / 'integrations' / 'remediation-trigger'
+sys.path.insert(0, str(SIM_DIR))
+import lightwell_sim  # noqa: E402
+
+FEED = 'https://lightwell.test/csaf/v2/vex/feed.json'
+ADVISORY = 'https://lightwell.test/csaf/v2/advisories/lw-2026-0001.json'
+ORTELIUS = 'https://ortelius.test'
+LW_TOKEN = 'lw-sim-TOKEN-0123456789abcdef'
+REPO = 'os-santiago/otel-example-quarkus'
+RELEASE = 'os-santiago/otel-example-quarkus'
+SHA = 'ae00455c01a7a50d89ae8f1db99483abd27abe25'
+DIGEST = 'sha256:' + 'ab' * 32
+OTEL_VULN = {'cve_id': 'GHSA-ccrj-gw8r-854m', 'aliases': ['CVE-2026-118259'],
+             'package': 'pkg:maven/io.opentelemetry/opentelemetry-api', 'affected_version': '< 1.67.0',
+             'full_purl': 'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0', 'fixed_in': ['1.67.0'],
+             'severity_rating': 'MEDIUM'}
+TEXT4SHELL = {'cve_id': 'GHSA-599f-7c49-w659', 'aliases': ['CVE-2022-42889'],
+              'package': 'pkg:maven/org.apache.commons/commons-text', 'affected_version': '>= 1.5, < 1.10.0',
+              'full_purl': 'pkg:maven/org.apache.commons/commons-text@1.9', 'fixed_in': ['1.10.0'],
+              'severity_rating': 'CRITICAL'}
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='trigger-test-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / 'lw-token').write_text(LW_TOKEN + '\n')
+        (self.tmp / 'sim-token').write_text(LW_TOKEN + '\n')
+        self.sim = lightwell_sim.make_server(str(SIM_DIR / 'catalog.json'), str(self.tmp / 'sim-token'),
+                                             'https://lightwell.test', '127.0.0.1:0')
+        self.sim.RequestHandlerClass.log_message = lambda *args: None
+        threading.Thread(target=self.sim.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+        self.addCleanup(self.sim.server_close)
+        self.addCleanup(self.sim.shutdown)
+        self.ortelius = fake_ortelius.FakeOrtelius()
+        port = self.ortelius.start()
+        self.addCleanup(self.ortelius.stop)
+        self.opener = fake_ortelius.LocalOpener({'lightwell.test': self.sim.server_address[1], 'ortelius.test': port})
+        (self.tmp / 'ortelius-password').write_text(self.ortelius.password + '\n')
+        self.config = self.tmp / 'config'
+        self.config.mkdir()
+        for source in (EXAMPLE_DIR / 'mapping.json', EXAMPLE_DIR / 'lightwell-policy.json',
+                       ROOT / 'examples' / 'otel-example-quarkus.project.json'):
+            shutil.copy(source, self.config / source.name)
+        self.inventory()
+        self.runs = []
+
+    def inventory(self):
+        o = self.ortelius
+        o.add_release(RELEASE, '1.0.3', [OTEL_VULN], git_url=f'https://github.com/{REPO}', git_commit=SHA,
+                      docker_sha=DIGEST)
+        o.add_release('os-santiago/rest-villains', '1.4.2', [TEXT4SHELL])
+        o.add_release('os-santiago/legacy-app', '2.0.0', [OTEL_VULN])
+        o.add_endpoint('ai-sdlc-kind/otel-prod', 'production', [(RELEASE, '1.0.3')])
+        o.add_endpoint('ai-sdlc-kind/otel-dev', 'dev', [(RELEASE, '1.0.3')])
+        o.add_endpoint('ai-sdlc-kind/villains-prod', 'production', [('os-santiago/rest-villains', '1.4.2')])
+        o.add_endpoint('ai-sdlc-kind/legacy-prod', 'production', [('os-santiago/legacy-app', '2.0.0')])
+
+    def runner(self, code=0, created=None, last=''):
+        def run(argv):
+            self.runs.append(argv)
+            out = Path(argv[argv.index('--output-dir') + 1])
+            plan = {'issues': [{'title': 'fix(deps): upgrade io.opentelemetry:opentelemetry-api to 1.67.0',
+                                'armed': False, 'kind': 'dependencies'}],
+                    'skipped': [], 'warnings': ['unknown-manifest: no module manifest']}
+            if created is not None:
+                plan['created'] = created
+            (out / 'plan.json').write_text(json.dumps(plan))
+            return code, last
+        return run
+
+    def args(self, *extra, mode='plan'):
+        return ['run', '--feed-url', FEED, '--lightwell-token-file', str(self.tmp / 'lw-token'),
+                '--ortelius-url', ORTELIUS, '--ortelius-user', self.ortelius.username,
+                '--ortelius-password-file', str(self.tmp / 'ortelius-password'),
+                '--mapping', str(self.config / 'mapping.json'), '--mode', mode,
+                '--decision-log', str(self.tmp / 'decisions.json'), *extra]
+
+    def run_main(self, *extra, mode='plan', runner=None, github=None):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = trigger.main(self.args(*extra, mode=mode), ortelius_opener=self.opener,
+                                lightwell_opener=self.opener, github=github, runner=runner or self.runner())
+        log = json.loads((self.tmp / 'decisions.json').read_text()) if (self.tmp / 'decisions.json').exists() else None
+        return code, log, out.getvalue() + err.getvalue()
+
+
+class TriggerDecisions(Fixture):
+    def test_plan_joins_feed_inventory_and_mapping(self):
+        code, log, output = self.run_main()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(log['schema'], trigger.LOG_SCHEMA)
+        self.assertTrue(log['simulatedAdvisorySource'])
+        self.assertEqual(log['inventory']['environments'], ['production', 'staging'])
+        self.assertEqual((log['inventory']['endpoints'], log['inventory']['endpointsInScope']), (4, 3))
+        [advisory] = log['advisories']
+        self.assertEqual(advisory['id'], 'LW-2026-0001')
+        self.assertEqual(advisory['ids'], ['CVE-2026-118259', 'GHSA-ccrj-gw8r-854m'])
+        self.assertEqual(advisory['packages'], [{'name': 'io.opentelemetry:opentelemetry-api',
+                                                 'purl': 'pkg:maven/io.opentelemetry/opentelemetry-api',
+                                                 'affected': ['1.62.0'], 'fixed': ['1.67.0']}])
+        self.assertEqual([(e['release'], e['endpoint'], e['environment']) for e in advisory['exposures']],
+                         [('os-santiago/legacy-app', 'ai-sdlc-kind/legacy-prod', 'production'),
+                          (RELEASE, 'ai-sdlc-kind/otel-prod', 'production')])
+        self.assertEqual(advisory['exposures'][1]['matchedBy'], 'advisory id CVE-2026-118259')
+        self.assertEqual([(e['endpoint'], e['reason']) for e in advisory['ignored']],
+                         [('ai-sdlc-kind/otel-dev', 'environment dev is not in scope')])
+        refused, planned = advisory['decisions']
+        self.assertEqual(refused['decision'], 'refused')
+        self.assertIn('not in the reviewed mapping', refused['reason'])
+        self.assertEqual(planned['decision'], 'would-run-intake')
+        self.assertEqual(planned['repository'], REPO)
+        self.assertEqual(planned['releases'], [f'{RELEASE}@1.0.3'])
+        self.assertEqual(planned['endpoints'], ['ai-sdlc-kind/otel-prod (production)'])
+        self.assertEqual(planned['inventoryEvidence'][f'{RELEASE}@1.0.3']['docker_sha'], DIGEST)
+        self.assertIn('not checked here', planned['deduplication'])
+        command = planned['command']
+        self.assertEqual(command[command.index('--lightwell-url') + 1], ADVISORY)
+        self.assertIn('--dry-run', command)
+        self.assertNotIn('--create', command)
+        self.assertEqual(self.runs, [], 'plan mode never runs the intake')
+        self.assertEqual(log['summary']['decisions'], {'refused': 1, 'would-run-intake': 1})
+
+    def test_planned_command_is_accepted_by_the_intake_cli(self):
+        _, log, _ = self.run_main()
+        planned = log['advisories'][0]['decisions'][1]
+        self.assertEqual(Path(planned['command'][2]).name, 'vulnerability_intake.py')
+        target = trigger.load_mapping(self.config / 'mapping.json')['components'][RELEASE]
+        settings = {'lightwellTokenFile': '/t/lw', 'intakeLogin': 'ai-sdlc-intake', 'tokenFile': '/t/gh',
+                    'issuesTokenFile': '/t/issues'}
+        for mode in ('dry-run', 'create'):
+            with self.subTest(mode=mode):
+                command = trigger.intake_command(settings, ADVISORY, target, mode, '/t/out')
+                args = vulnerability_intake.parser().parse_args(command[3:])
+                self.assertEqual((args.command, args.repository, args.provider, args.lightwell_url, args.intake_login,
+                                  args.lightwell_token_file, args.token_file, args.output_dir),
+                                 ('run', REPO, ['lightwell'], ADVISORY, 'ai-sdlc-intake', '/t/lw', '/t/gh', '/t/out'))
+                self.assertEqual((args.dry_run, args.create), (mode == 'dry-run', mode == 'create'))
+                self.assertEqual(args.issues_token_file, '/t/issues' if mode == 'create' else None)
+                self.assertEqual(Path(args.project_manifest).name, 'otel-example-quarkus.project.json')
+                self.assertEqual(Path(args.policy).name, 'lightwell-policy.json')
+
+    def test_create_runs_the_intake_once_and_records_the_issue(self):
+        created = [{'number': 42, 'title': 'fix(deps): update 1 vulnerable maven packages in . (medium)',
+                    'findings': ['vf-0123456789abcdef']}]
+        code, log, output = self.run_main('--issues-token-file', str(self.tmp / 'issues'), '--intake-login',
+                                          'ai-sdlc-intake', mode='create', runner=self.runner(created=created))
+        self.assertEqual(code, 0, output)
+        [argv] = self.runs
+        self.assertIn('--create', argv)
+        self.assertEqual(argv[argv.index('--issues-token-file') + 1], str(self.tmp / 'issues'))
+        self.assertEqual(argv[argv.index('--lightwell-token-file') + 1], str(self.tmp / 'lw-token'))
+        decision = log['advisories'][0]['decisions'][1]
+        self.assertEqual(decision['decision'], 'intake-ran')
+        self.assertEqual(decision['intake']['created'], [{'number': 42, 'title': created[0]['title'],
+                                                          'url': f'https://github.com/{REPO}/issues/42'}])
+        self.assertEqual(decision['command'][decision['command'].index('--output-dir') + 1], '<output-dir>')
+
+    def test_dry_run_mode_passes_dry_run_to_the_intake(self):
+        code, log, _ = self.run_main(mode='dry-run')
+        self.assertEqual(code, 0)
+        [argv] = self.runs
+        self.assertIn('--dry-run', argv)
+        self.assertNotIn('--issues-token-file', argv)
+
+    def test_dry_run_through_the_real_intake(self):
+        """The handoff argv runs the real intake (in-process, offline: no repository index or issue listing),
+        which fetches the same advisory with the same token and plans the upgrade issue."""
+        def real_intake(argv):
+            self.runs.append(argv)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(fetch.urllib.request, 'build_opener', lambda *handlers: self.opener), \
+                    redirect_stdout(out), redirect_stderr(err):
+                try:
+                    code = vulnerability_intake.main(argv[3:] + ['--no-index', '--offline']) or 0
+                except SystemExit as stop:
+                    code = stop.code if isinstance(stop.code, int) else 1
+            return code, err.getvalue().strip().splitlines()[-1] if err.getvalue().strip() else ''
+        code, log, output = self.run_main(mode='dry-run', runner=real_intake)
+        self.assertEqual(code, 0, output)
+        decision = log['advisories'][0]['decisions'][1]
+        self.assertEqual(decision['decision'], 'intake-ran', decision)
+        [issue] = decision['intake']['issues']
+        self.assertEqual(issue['title'], 'fix(deps): update 1 vulnerable maven packages in . (medium)')
+        self.assertFalse(issue['armed'], 'without an index the root pom.xml is not located, so nothing is armed')
+        advisory_fetches = [r for r in self.opener.requests if r['url'] == ADVISORY]
+        self.assertEqual(len(advisory_fetches), 2, 'the trigger and the intake each read the advisory once')
+
+    def test_failed_intake_fails_the_run(self):
+        code, log, output = self.run_main(mode='dry-run', runner=self.runner(code=3, last='Cannot read JSON'))
+        self.assertEqual(code, 1)
+        decision = log['advisories'][0]['decisions'][1]
+        self.assertEqual(decision['decision'], 'intake-failed')
+        self.assertIn('exited 3', decision['reason'])
+
+    def test_create_refused_without_intake_login_or_issues_token(self):
+        for extra in ([], ['--intake-login', 'ai-sdlc-intake']):
+            with self.subTest(extra=extra):
+                code, log, output = self.run_main(*extra, mode='create')
+                self.assertEqual(code, 2)
+                self.assertIsNone(log)
+                self.assertEqual(self.runs, [])
+                self.assertEqual(self.opener.requests, [], 'a refused run makes no request')
+
+    def test_environment_scope_override(self):
+        code, log, _ = self.run_main('--environment', 'staging')
+        advisory = log['advisories'][0]
+        self.assertEqual(advisory['exposures'], [])
+        self.assertEqual(len(advisory['ignored']), 3)
+        [decision] = advisory['decisions']
+        self.assertEqual(decision['decision'], 'no-exposure')
+        self.assertEqual(self.runs, [])
+
+    def test_dev_only_deployment_is_not_remediated(self):
+        self.ortelius.endpoints.pop('ai-sdlc-kind/otel-prod')
+        self.ortelius.endpoints.pop('ai-sdlc-kind/legacy-prod')
+        _, log, _ = self.run_main(mode='dry-run')
+        self.assertEqual(log['advisories'][0]['decisions'][0]['decision'], 'no-exposure')
+        self.assertEqual(self.runs, [])
+
+    def test_remediated_release_is_not_exposed(self):
+        """After delivery the inventory holds 1.0.4 with opentelemetry-api 1.67.0: a different advisory on the
+        fixed version is no exposure, and nothing runs."""
+        other = dict(OTEL_VULN, cve_id='GHSA-xxxx-0000-test', aliases=['CVE-2026-999999'],
+                     full_purl='pkg:maven/io.opentelemetry/opentelemetry-api@1.67.0')
+        self.ortelius.add_release(RELEASE, '1.0.4', [other], git_url=f'https://github.com/{REPO}')
+        self.ortelius.endpoints = {'ai-sdlc-kind/otel-prod': {'environment': 'production', 'releases': [(RELEASE, '1.0.4')]}}
+        _, log, _ = self.run_main('--issues-token-file', 'x', '--intake-login', 'ai-sdlc-intake', mode='create')
+        self.assertEqual(log['advisories'][0]['decisions'][0]['decision'], 'no-exposure')
+        self.assertEqual(self.runs, [])
+
+    def test_inventory_repository_mismatch_is_refused(self):
+        self.ortelius.releases[(RELEASE, '1.0.3')]['record']['git_url'] = 'https://github.com/someone/else'
+        _, log, _ = self.run_main(mode='dry-run')
+        decisions = log['advisories'][0]['decisions']
+        self.assertEqual([d['decision'] for d in decisions], ['refused', 'refused'])
+        self.assertIn('the reviewed mapping says os-santiago/otel-example-quarkus', decisions[1]['reason'])
+        self.assertEqual(self.runs, [])
+
+    def test_match_by_package_version_without_advisory_id(self):
+        """Ortelius knows another advisory on the same package version: the CSAF known_affected version is
+        enough evidence that the affected version is deployed."""
+        other = dict(OTEL_VULN, cve_id='GHSA-rcgg-9c38-7xpx', aliases=['CVE-2026-45292'])
+        self.ortelius.releases[(RELEASE, '1.0.3')]['vulnerabilities'] = [other]
+        _, log, _ = self.run_main()
+        exposure = [e for e in log['advisories'][0]['exposures'] if e['release'] == RELEASE][0]
+        self.assertEqual(exposure['matchedBy'],
+                         'package pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0 (known_affected)')
+
+    def test_advisory_filter(self):
+        _, log, _ = self.run_main('--advisory', 'LW-2099-0001')
+        self.assertEqual((log['feed']['entries'], log['advisories']), (0, []))
+
+
+class Deduplication(Fixture):
+    def github(self, author):
+        """A GitHub reader whose intake issue carries the marker of the advisory's finding."""
+        tree = {'sha': SHA, 'tree': [{'path': 'pom.xml', 'type': 'blob'}, {'path': 'src', 'type': 'tree'}]}
+        index = fetch.build_index(REPO, SHA, tree)
+        with self.opener.open(_request(ADVISORY, LW_TOKEN), timeout=5) as response:
+            document = json.loads(response.read())
+        self.opener.requests.clear()
+        findings = triage.deterministic(REPO, SHA, parsers.parse_csaf_vex(document, index=index), index)['findings']
+        body = ''.join(f'<!-- ai-sdlc-finding: {f["fingerprint"]} -->' for f in findings)
+
+        class Reader:
+            def get_pages(self, path, max_pages=30):
+                self.path = path
+                return [{'number': 7, 'state': 'open', 'body': body, 'user': {'login': author}}]
+        patcher = mock.patch.object(fetch, 'repository_index', lambda client, repository, revision=None: index)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return Reader()
+
+    def test_already_filed_by_the_intake_account_is_skipped(self):
+        reader = self.github('ai-sdlc-intake')
+        code, log, output = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', 'x',
+                                          mode='create', github=reader)
+        self.assertEqual(code, 0, output)
+        decision = log['advisories'][0]['decisions'][1]
+        self.assertEqual(decision['decision'], 'skip')
+        self.assertIn('#7 (open)', decision['reason'])
+        self.assertIn('creator=ai-sdlc-intake', reader.path)
+        self.assertEqual(self.runs, [])
+
+    def test_marker_from_another_author_does_not_suppress(self):
+        reader = self.github('someone-else')
+        code, log, _ = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', 'x',
+                                     mode='create', github=reader)
+        decision = log['advisories'][0]['decisions'][1]
+        self.assertEqual(decision['decision'], 'intake-ran')
+        self.assertEqual(decision['deduplication'], 'checked: no intake issue carries these findings yet')
+        self.assertEqual(len(self.runs), 1)
+
+
+class Credentials(Fixture):
+    def test_secrets_never_reach_the_log_or_output(self):
+        code, log, output = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', 'x',
+                                          mode='create')
+        self.assertEqual(code, 0, output)
+        text = (self.tmp / 'decisions.json').read_text() + output
+        for secret in (self.ortelius.password, self.ortelius.cookie, LW_TOKEN):
+            self.assertNotIn(secret, text)
+        for argv in self.runs:
+            for secret in (self.ortelius.password, self.ortelius.cookie, LW_TOKEN):
+                self.assertNotIn(secret, ' '.join(argv))
+
+    def test_each_credential_goes_only_to_its_own_host(self):
+        self.run_main()
+        for request in self.opener.requests:
+            host = request['url'].split('/')[2]
+            headers = {k.lower(): v for k, v in request['headers'].items()}
+            body = (request['body'] or b'').decode()
+            if host == 'lightwell.test':
+                self.assertEqual(headers.get('authorization'), 'Bearer ' + LW_TOKEN)
+                self.assertNotIn('cookie', headers)
+            else:
+                self.assertEqual(host, 'ortelius.test')
+                self.assertNotIn('authorization', headers)
+                if request['url'].endswith('/auth/login'):
+                    self.assertIn(self.ortelius.password, body)
+                else:
+                    self.assertNotIn(self.ortelius.password, body)
+                    self.assertEqual(headers.get('cookie'), 'auth_token=' + self.ortelius.cookie)
+        logins = [r for r in self.opener.requests if r['url'].endswith('/auth/login')]
+        self.assertEqual(len(logins), 1)
+
+    def test_wrong_ortelius_password_fails_without_echo(self):
+        (self.tmp / 'ortelius-password').write_text('not-the-password\n')
+        code, log, output = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIsNone(log)
+        self.assertIn('Ortelius login on ortelius.test failed with HTTP 401', output)
+        self.assertNotIn('not-the-password', output)
+        self.assertFalse([r for r in self.opener.requests if r['url'].startswith('https://lightwell.test')],
+                         'no advisory is fetched before the inventory login succeeds')
+
+    def test_wrong_lightwell_token_fails(self):
+        (self.tmp / 'lw-token').write_text('wrong-token-0123456789abcdef\n')
+        code, log, output = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn('Advisory feed from lightwell.test failed with HTTP 401', output)
+        self.assertNotIn('wrong-token-0123456789abcdef', output)
+
+    def test_feed_entry_on_another_host_is_refused(self):
+        feed = {'feed': {'entry': [{'id': 'LW-2026-0001', 'content': {'src': 'https://evil.test/a.json'}}]}}
+
+        class Opener:
+            requests = []
+
+            def open(self, request, timeout=None):
+                self.requests.append(request.full_url)
+                return _Response(json.dumps(feed).encode())
+        opener = Opener()
+        with self.assertRaisesRegex(trigger.TriggerError, 'another host'):
+            trigger.feed_entries(FEED, LW_TOKEN, opener)
+        self.assertEqual(opener.requests, [FEED])
+
+    def test_ortelius_plain_http_only_in_cluster(self):
+        for url in ('http://ortelius.example.com', 'http://10.0.0.1:8080', 'https://user:pw@ortelius.test',
+                    'https://ortelius.test/api', 'ftp://ortelius.test'):
+            with self.subTest(url=url), self.assertRaises(ortelius_client.OrteliusError):
+                ortelius_client.Ortelius(url)
+        for url in ('http://ortelius.ortelius.svc.cluster.local:8080', 'http://ortelius.ortelius.svc:8080',
+                    'https://ortelius.apps.example.com'):
+            with self.subTest(url=url):
+                ortelius_client.Ortelius(url)
+
+
+class Mapping(unittest.TestCase):
+    def write(self, tmp, **changes):
+        shutil.copy(ROOT / 'examples' / 'otel-example-quarkus.project.json', tmp / 'otel-example-quarkus.project.json')
+        shutil.copy(EXAMPLE_DIR / 'lightwell-policy.json', tmp / 'lightwell-policy.json')
+        mapping = json.loads((EXAMPLE_DIR / 'mapping.json').read_text())
+        mapping['components'][0].update(changes.pop('component', {}))
+        mapping.update(changes)
+        (tmp / 'mapping.json').write_text(json.dumps(mapping))
+        return tmp / 'mapping.json'
+
+    def test_example_mapping_loads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mapping = trigger.load_mapping(self.write(Path(tmp)))
+        self.assertEqual(list(mapping['components']), [RELEASE])
+        self.assertEqual(mapping['environments'], ['production', 'staging'])
+
+    def test_refusals(self):
+        cases = {
+            'repository mismatch': {'component': {'repository': 'os-santiago/quarkus-super-heroes'}},
+            'module escapes': {'component': {'module': '../x'}},
+            'missing manifest': {'component': {'projectManifest': 'nope.json'}},
+            'bad release name': {'component': {'release': 'no-slash'}},
+            'bad environment': {'environments': ['Production']},
+            'empty components': {'components': []},
+            'wrong schema': {'schema': 'something/v1'},
+            'invalid policy': {'policy': 'otel-example-quarkus.project.json'},
+        }
+        for name, changes in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(trigger.TriggerError):
+                    trigger.load_mapping(self.write(Path(tmp), **changes))
+
+    def test_duplicate_release_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write(Path(tmp))
+            mapping = json.loads(path.read_text())
+            mapping['components'].append(dict(mapping['components'][0]))
+            path.write_text(json.dumps(mapping))
+            with self.assertRaisesRegex(trigger.TriggerError, 'twice'):
+                trigger.load_mapping(path)
+
+
+class Matching(unittest.TestCase):
+    ADVISORY = {'ids': ['CVE-2026-118259', 'GHSA-ccrj-gw8r-854m'],
+                'packages': [{'name': 'io.opentelemetry:opentelemetry-api',
+                              'purl': 'pkg:maven/io.opentelemetry/opentelemetry-api',
+                              'affected': ['1.62.0'], 'fixed': ['1.67.0']}]}
+
+    def endpoints(self, *vulnerabilities):
+        return [{'endpoint': 'c/ns', 'environment': 'production',
+                 'releases': [{'name': 'o/a', 'version': '1', 'vulnerabilities': list(vulnerabilities)}]}]
+
+    def test_purl_forms(self):
+        self.assertEqual(trigger.split_purl('pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0?type=jar'),
+                         ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.62.0'))
+        self.assertEqual(trigger.split_purl('pkg:maven/g/a'), ('pkg:maven/g/a', None))
+        self.assertEqual(trigger.split_purl('not a purl'), (None, None))
+        self.assertEqual(trigger.split_purl(None), (None, None))
+
+    def test_same_id_on_another_package_does_not_match(self):
+        vulnerability = dict(OTEL_VULN, full_purl='pkg:maven/io.opentelemetry/opentelemetry-sdk@1.62.0')
+        self.assertEqual(trigger.exposures(self.ADVISORY, self.endpoints(vulnerability)), [])
+
+    def test_fixed_version_of_the_package_does_not_match_by_purl(self):
+        vulnerability = dict(OTEL_VULN, cve_id='OTHER-1', aliases=[],
+                             full_purl='pkg:maven/io.opentelemetry/opentelemetry-api@1.67.0')
+        self.assertEqual(trigger.exposures(self.ADVISORY, self.endpoints(vulnerability)), [])
+
+    def test_alias_case_and_duplicates(self):
+        rows = trigger.exposures(self.ADVISORY, self.endpoints(OTEL_VULN, OTEL_VULN, dict(OTEL_VULN, aliases=None)))
+        self.assertEqual(len(rows), 1)
+
+
+class Example(unittest.TestCase):
+    def test_configmap_script_ships_every_local_module_the_trigger_imports(self):
+        import ast
+        import re
+        needed, pending = set(), ['remediation_trigger', 'vulnerability_intake']  # the intake runs as a subprocess
+        while pending:
+            name = pending.pop()
+            if name in needed:
+                continue
+            needed.add(name)
+            tree = ast.parse((ROOT / 'tools' / f'{name}.py').read_text())
+            for node in ast.walk(tree):
+                names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                         else [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+                pending += [n for n in names if (ROOT / 'tools' / f'{n}.py').is_file()]
+        script = (EXAMPLE_DIR / 'create-configmaps.sh').read_text()
+        shipped = set(re.findall(r'--from-file=tools/([a-z_]+)\.py', script))
+        self.assertEqual(shipped, needed)
+
+    def test_cronjob_starts_suspended_in_plan_mode(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest('PyYAML is not installed')
+        documents = [d for d in yaml.safe_load_all((EXAMPLE_DIR / 'cronjob.yaml').read_text()) if d]
+        self.assertEqual(sorted(d['kind'] for d in documents), ['CronJob', 'NetworkPolicy'])
+        [cronjob] = [d for d in documents if d['kind'] == 'CronJob']
+        self.assertIs(cronjob['spec']['suspend'], True)
+        self.assertEqual(cronjob['spec']['concurrencyPolicy'], 'Forbid')
+        pod = cronjob['spec']['jobTemplate']['spec']['template']['spec']
+        self.assertIs(pod['automountServiceAccountToken'], False)
+        [container] = pod['containers']
+        self.assertRegex(container['image'], r'@sha256:[0-9a-f]{64}$')
+        args = container['args']
+        self.assertEqual(args[args.index('--mode') + 1], 'plan')
+        self.assertNotIn('--create', args)
+        self.assertIs(container['securityContext']['readOnlyRootFilesystem'], True)
+        mounts = {m['name']: m['mountPath'] for m in container['volumeMounts']}
+        self.assertEqual(Path(args[args.index('--mapping') + 1]).parent, Path(mounts['config']))
+        self.assertEqual(Path(container['command'][4]).parent, Path(mounts['code']))
+        parsed = trigger.parser().parse_args(container['command'][5:] + args)
+        self.assertEqual(parsed.ortelius_url, 'http://ortelius.ortelius.svc.cluster.local:8080')
+        ortelius_client.validate_base_url(parsed.ortelius_url)
+
+
+class _Response(io.BytesIO):
+    status = 200
+
+    def __init__(self, body):
+        super().__init__(body)
+        self.headers = {'Content-Length': str(len(body))}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _request(url, token):
+    import urllib.request
+    return urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+
+
+if __name__ == '__main__':
+    unittest.main()

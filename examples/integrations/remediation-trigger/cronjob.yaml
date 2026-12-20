@@ -1,0 +1,163 @@
+# Inventory-driven remediation trigger (docs/operations/inventory-driven-remediation.md).
+# Polls the SIMULATED Lightwell feed, asks Ortelius where each advisory is deployed and hands exposed,
+# mapped components to the vulnerability intake. Created suspended and in --mode plan: review a
+# decision log (kubectl logs) before switching to dry-run, then create.
+# Prerequisites in the namespace (never committed; create them from files):
+#   kubectl -n NS create secret generic remediation-trigger-lightwell --from-file=token=LIGHTWELL_TOKEN_FILE
+#   kubectl -n NS create secret generic remediation-trigger-ortelius --from-file=password=ORTELIUS_PASSWORD_FILE
+#   kubectl -n NS create secret generic remediation-trigger-github --from-file=token=GITHUB_READ_TOKEN_FILE \
+#     --from-file=issues-token=GITHUB_ISSUES_TOKEN_FILE
+#   examples/integrations/remediation-trigger/create-configmaps.sh NS
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: remediation-trigger
+  labels:
+    app.kubernetes.io/name: remediation-trigger
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  schedule: "*/5 * * * *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1200
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: remediation-trigger
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            # kind/vanilla Kubernetes. On OpenShift remove runAsUser, runAsGroup and fsGroup:
+            # restricted-v2 assigns them from the namespace range.
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: trigger
+              # The vulnerability intake's pinned Python image (runtime/k8s/deploy/vulnerability-intake/cronjob.yaml).
+              image: docker.io/library/python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+              command: ["python3", "-B", "-s", "-E", "/opt/ai-sdlc/tools/remediation_trigger.py", "run"]
+              args:
+                - --feed-url
+                - https://lightwell-sim.apps.example.invalid/csaf/v2/vex/feed.json
+                - --lightwell-token-file
+                - /var/run/remediation-trigger/lightwell/token
+                - --ortelius-url
+                - http://ortelius.ortelius.svc.cluster.local:8080
+                - --ortelius-user
+                - remediation-trigger
+                - --ortelius-password-file
+                - /var/run/remediation-trigger/ortelius/password
+                - --mapping
+                - /etc/remediation-trigger/mapping.json
+                - --token-file
+                - /var/run/remediation-trigger/github/token
+                - --intake-login
+                - INTAKE_ACCOUNT
+                - --mode
+                - plan
+                # For --mode create also pass:
+                # - --issues-token-file
+                # - /var/run/remediation-trigger/github/issues-token
+              env:
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+                - name: TMPDIR
+                  value: /tmp
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: code
+                  mountPath: /opt/ai-sdlc/tools
+                  readOnly: true
+                - name: config
+                  mountPath: /etc/remediation-trigger
+                  readOnly: true
+                - name: lightwell
+                  mountPath: /var/run/remediation-trigger/lightwell
+                  readOnly: true
+                - name: ortelius
+                  mountPath: /var/run/remediation-trigger/ortelius
+                  readOnly: true
+                - name: github
+                  mountPath: /var/run/remediation-trigger/github
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: code
+              configMap:
+                name: remediation-trigger-code
+            - name: config
+              configMap:
+                name: remediation-trigger-config
+            - name: lightwell
+              secret:
+                secretName: remediation-trigger-lightwell
+                defaultMode: 0440
+            - name: ortelius
+              secret:
+                secretName: remediation-trigger-ortelius
+                defaultMode: 0440
+            - name: github
+              secret:
+                secretName: remediation-trigger-github
+                defaultMode: 0440
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi
+---
+# DNS, HTTPS (the feed Route and api.github.com) and the Ortelius API Service only. NetworkPolicy
+# cannot filter by host name; the code sends each credential only to its own host.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: remediation-trigger
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: remediation-trigger
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    - ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ortelius
+      ports:
+        - protocol: TCP
+          port: 8080

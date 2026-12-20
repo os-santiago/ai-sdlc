@@ -1,0 +1,125 @@
+"""inventory_publish.py: a delivered version and its CycloneDX SBOM to Ortelius (release + sync), fake API."""
+import io
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+import fake_ortelius
+import inventory_publish as publish
+
+COMMIT = 'ae00455c01a7a50d89ae8f1db99483abd27abe25'
+DIGEST = 'sha256:' + '0f' * 32
+SBOM = {'bomFormat': 'CycloneDX', 'specVersion': '1.5', 'version': 1,
+        'metadata': {'component': {'type': 'container', 'name': 'otel-example-quarkus'}},
+        'components': [
+            {'type': 'library', 'name': 'opentelemetry-api', 'version': '1.62.0',
+             'purl': 'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0'},
+            {'type': 'library', 'name': 'quarkus-core', 'version': '3.32.1',
+             'purl': 'pkg:maven/io.quarkus/quarkus-core@3.32.1'},
+            {'type': 'file', 'name': 'no-purl'}]}
+
+
+class Publish(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='inventory-publish-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.ortelius = fake_ortelius.FakeOrtelius()
+        self.opener = fake_ortelius.LocalOpener({'ortelius.test': self.ortelius.start()})
+        self.addCleanup(self.ortelius.stop)
+        (self.tmp / 'sbom.json').write_text(json.dumps(SBOM))
+        (self.tmp / 'password').write_text(self.ortelius.password + '\n')
+
+    def run_main(self, *extra, sbom=None):
+        if sbom is not None:
+            (self.tmp / 'sbom.json').write_text(sbom if isinstance(sbom, str) else json.dumps(sbom))
+        argv = ['--ortelius-url', 'https://ortelius.test', '--ortelius-user', self.ortelius.username,
+                '--ortelius-password-file', str(self.tmp / 'password'), '--sbom', str(self.tmp / 'sbom.json'),
+                '--name', 'os-santiago/otel-example-quarkus', '--version', '1.0.3', '--commit', COMMIT,
+                '--image-digest', DIGEST, '--repository', 'os-santiago/otel-example-quarkus',
+                '--endpoint', 'ai-sdlc-kind/otel-prod', '--synced-at', '2026-12-20T12:00:00Z', *extra]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = publish.main(argv, opener=self.opener)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_publishes_release_then_sync(self):
+        code, out, err = self.run_main()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([r['path'] for r in self.ortelius.requests],
+                         ['/api/v1/auth/login', '/api/v1/releases', '/api/v1/sync'])
+        [release] = self.ortelius.posted_releases
+        self.assertEqual({k: v for k, v in release.items() if k != 'sbom'}, {
+            'name': 'os-santiago/otel-example-quarkus', 'version': '1.0.3', 'gitcommit': COMMIT,
+            'org': 'os-santiago', 'projecttype': 'docker', 'dockersha': DIGEST,
+            'gitrepo': 'os-santiago/otel-example-quarkus', 'giturl': 'https://github.com/os-santiago/otel-example-quarkus'})
+        self.assertEqual(release['sbom'], {'content': SBOM})
+        [sync] = self.ortelius.posted_syncs
+        self.assertEqual(sync, {
+            'endpoint_name': 'ai-sdlc-kind/otel-prod',
+            'endpoint': {'name': 'ai-sdlc-kind/otel-prod', 'endpoint_type': 'cluster', 'environment': 'production',
+                         'org': 'os-santiago'},
+            'synced_at': '2026-12-20T12:00:00Z',
+            'releases': [{'release': {'name': 'os-santiago/otel-example-quarkus', 'version': '1.0.3'}}]})
+        for request in self.ortelius.requests[1:]:
+            self.assertEqual(request['headers'].get('Cookie'), 'auth_token=' + self.ortelius.cookie)
+        result = json.loads(out)
+        self.assertEqual(result['sbom']['components'], 3)
+        self.assertEqual(result['sbom']['purls'], 2)
+        self.assertEqual(result['syncResponse']['created'], 1)
+        self.assertNotIn(self.ortelius.password, out + err)
+        self.assertNotIn(self.ortelius.cookie, out + err)
+
+    def test_dry_run_sends_nothing(self):
+        code, out, _ = self.run_main('--dry-run')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.ortelius.requests, [])
+        self.assertTrue(json.loads(out)['dryRun'])
+
+    def test_skip_sync_publishes_only_the_release(self):
+        code, _, _ = self.run_main('--skip-sync')
+        self.assertEqual(code, 0)
+        self.assertEqual([r['path'] for r in self.ortelius.requests], ['/api/v1/auth/login', '/api/v1/releases'])
+
+    def test_invalid_inputs_make_no_request(self):
+        no_purls = dict(SBOM, components=[{'type': 'library', 'name': 'x'}])
+        cases = {
+            'not json': ([], '{'),
+            'spdx': ([], {'spdxVersion': 'SPDX-2.3'}),
+            'old spec': ([], dict(SBOM, specVersion='1.2')),
+            'no components': ([], dict(SBOM, components=[])),
+            'no purls': ([], no_purls),
+            'short commit': (['--commit', 'abc123'], None),
+            'bad digest': (['--image-digest', 'sha256:xyz'], None),
+            'name without org': (['--name', 'otel'], None),
+            'bad environment': (['--environment', 'Prod uction'], None),
+            'bad synced-at': (['--synced-at', 'yesterday'], None),
+            'plain http outside the cluster': (['--ortelius-url', 'http://ortelius.example.com'], None),
+        }
+        for name, (extra, sbom) in cases.items():
+            with self.subTest(name):
+                self.ortelius.requests.clear()
+                code, _, err = self.run_main(*extra, sbom=sbom if sbom is not None else SBOM)
+                self.assertEqual(code, 2, err)
+                self.assertEqual(self.ortelius.requests, [])
+
+    def test_wrong_password_fails_without_echo_or_writes(self):
+        (self.tmp / 'password').write_text('wrong-password\n')
+        code, out, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn('Ortelius login on ortelius.test failed with HTTP 401', err)
+        self.assertNotIn('wrong-password', out + err)
+        self.assertEqual(self.ortelius.posted_releases, [])
+
+    def test_ingest_failure_stops_before_sync(self):
+        self.ortelius.fail_paths['/api/v1/releases'] = 500
+        code, _, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn('release ingest on ortelius.test failed with HTTP 500', err)
+        self.assertEqual(self.ortelius.posted_syncs, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

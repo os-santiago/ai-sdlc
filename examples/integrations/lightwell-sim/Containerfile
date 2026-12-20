@@ -1,0 +1,12 @@
+# SIMULATED Lightwell advisory service (AI-SDLC demo). Not a Lightwell, Red Hat or IBM product.
+# Standard library only: the distroless Python base is the whole runtime. It runs as the
+# image's nonroot user (or any UID OpenShift assigns), writes nothing, and suits a read-only
+# root filesystem. Build: podman build -f Containerfile -t lightwell-sim examples/integrations/lightwell-sim
+FROM gcr.io/distroless/python3-debian12:nonroot@sha256:7d1042ce588ab97019fe95c24ffca7bc5a82ccdac572511d5e09bda4435c89c5
+COPY lightwell_sim.py /opt/lightwell-sim/lightwell_sim.py
+COPY catalog.json /etc/lightwell-sim/catalog.json
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/bin/python3", "-I", "-B", "/opt/lightwell-sim/lightwell_sim.py"]
+CMD ["--catalog", "/etc/lightwell-sim/catalog.json", "--token-file", "/var/run/lightwell-sim/token", "--listen", "0.0.0.0:8080"]

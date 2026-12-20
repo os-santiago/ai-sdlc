@@ -1,0 +1,393 @@
+# Inventory-driven remediation (simulated Lightwell feed, Ortelius, AI-SDLC intake)
+
+Status: **demo integration; the Lightwell side is simulated.** AI-SDLC has no
+access to the Lightwell (Red Hat/IBM) API or its export format. A small
+simulated advisory service stands in for it and serves standard artifacts only
+(CSAF 2.0 VEX, a ROLIE feed, OSV 1.6). Say so when you present the demo.
+
+The Ortelius client follows the Ortelius v12 source (`ortelius/ortelius` at
+`5df74bad`, 2026-12-16: `graphql/modules/*/type.go`, `model/api.go`,
+`restapi/router.go`). It is tested only against an in-process fake of that
+API. It has not run against a live Ortelius yet.
+
+The chain answers one question with standard artifacts: *a vendor published
+an advisory; is the affected version running in production, and who owns
+it?* Only the components that answer yes enter the
+[vulnerability intake](../architecture/vulnerability-intake.md), and from
+there the autonomous flow.
+
+```mermaid
+flowchart LR
+  LW["Lightwell advisory feed<br/>(SIMULATED)<br/>CSAF 2.0 VEX + ROLIE, OSV 1.6"]
+  OR["Ortelius<br/>releases + CycloneDX SBOMs,<br/>endpoints + environments,<br/>OSV matching"]
+  TR["remediation trigger<br/>(deterministic CronJob)"]
+  MAP[["reviewed mapping<br/>release → repository,<br/>module, project manifest"]]
+  IN["vulnerability intake<br/>(--provider lightwell)"]
+  GH["GitHub issue<br/>(de-duplicated)"]
+  FA["AI-SDLC factory<br/>PR → verify → review → merge"]
+  PR["production<br/>(delivery controller)"]
+
+  LW -- "1 poll feed (bearer token)" --> TR
+  TR -- "2 GraphQL: endpoints,<br/>releases, vulnerabilities" --> OR
+  MAP -. "3 owner" .-> TR
+  TR -- "4 exposed + mapped + fix exists" --> IN
+  IN -- "fetches the same CSAF document" --> LW
+  IN --> GH --> FA --> PR
+  PR -- "5 new SBOM: POST /releases,<br/>deployment: POST /sync" --> OR
+  OR -. "6 next run: no exposure<br/>(lifecycle: remediated)" .-> TR
+```
+
+Step 5 is built separately (epic "Delivery: SBOM per delivered image and
+inventory publication"). Until it lands, publish production's current SBOM
+with [`tools/inventory_publish.py`](#publish-what-production-runs).
+
+## Components
+
+| Path | Role |
+| --- | --- |
+| [`examples/integrations/lightwell-sim/`](../../examples/integrations/lightwell-sim/) | The SIMULATED Lightwell advisory service. One stdlib-only Python file, the advisory catalog, a Containerfile, and Kubernetes/OpenShift manifests (Deployment, Service, Route, NetworkPolicy, Namespace, kustomization). |
+| [`tools/remediation_trigger.py`](../../tools/remediation_trigger.py) | The trigger. It polls the feed, queries Ortelius, applies the reviewed mapping, decides, runs the intake, and writes a JSON decision log. Standard library and the intake's own modules only. |
+| [`tools/inventory_publish.py`](../../tools/inventory_publish.py) | Publishes a delivered version, its CycloneDX SBOM and its deployment to Ortelius. |
+| [`tools/ortelius_client.py`](../../tools/ortelius_client.py) | A bounded Ortelius v12 client: cookie login, `releases`, `sync`, GraphQL. |
+| [`examples/integrations/remediation-trigger/`](../../examples/integrations/remediation-trigger/) | The example mapping, the intake policy, the CronJob and NetworkPolicy, and a ConfigMap script. |
+
+## The demo advisory
+
+The catalog entry `LW-2026-0001` is simulated. It restates a **real** public
+advisory, which the catalog cites as `upstream`:
+
+| | |
+| --- | --- |
+| Upstream | [GHSA-ccrj-gw8r-854m](https://github.com/advisories/GHSA-ccrj-gw8r-854m), CVE-2026-118259. GitHub-reviewed 2026-10-28; also in [OSV](https://osv.dev/vulnerability/GHSA-ccrj-gw8r-854m). |
+| Summary | OpenTelemetry Java: quadratic CPU consumption in W3C `tracestate` parsing (denial of service), CWE-1333. |
+| Package | `pkg:maven/io.opentelemetry/opentelemetry-api`, affected `<= 1.66.0`, fixed in **1.67.0**. |
+| Severity | CVSS 3.1 `AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L` = 5.3, **medium**. |
+| Simulated statuses | `known_affected`: 1.62.0; `fixed`: 1.67.0. Remediation `vendor_fix` "Upgrade to 1.67.0." |
+
+Because the advisory is real and in OSV, Ortelius matches it natively on any
+SBOM that contains `opentelemetry-api` 1.62.0. Ortelius cannot ingest a
+custom advisory, so a Lightwell-only id would never show up there.
+
+The advisory is **medium**. The intake arms dependency upgrades only at or
+above `dependencyTrigger.minSeverity`, which defaults to `high`. The example
+policy
+[`remediation-trigger/lightwell-policy.json`](../../examples/integrations/remediation-trigger/lightwell-policy.json)
+lowers it to `medium`, and only for `lightwell/csaf-vex`.
+
+## Simulated Lightwell service
+
+| Route | Token | Content |
+| --- | --- | --- |
+| `GET /.well-known/csaf/provider-metadata.json` | no | CSAF 2.0 provider metadata (role `csaf_publisher`) pointing at the ROLIE feed |
+| `GET /csaf/v2/vex/feed.json` | yes | ROLIE feed: one entry per advisory, `content.src` = the CSAF document, plus a `hash` link |
+| `GET /csaf/v2/advisories/<id>.json` | yes | CSAF 2.0 VEX (`csaf_vex`) document; the file name follows CSAF 5.1 (`lw-2026-0001.json`); ids match case-insensitively |
+| `GET /csaf/v2/advisories/<id>.json.sha256` | yes | `<sha256>  <file name>` |
+| `GET /osv/v1/vulns/<id>` | yes | The same advisory as an OSV 1.6.0 record (aliases: the GHSA and CVE) |
+| `GET /healthz` | no | `ok` |
+
+- **Documents.** All of them are built once at startup from the catalog, so
+  identical input gives identical bytes.
+- **SIMULATED labels.** Every CSAF document says `SIMULATED` in its title,
+  publisher, distribution text and a `legal_disclaimer` note. The OSV record
+  says it in its summary and `database_specific.simulated`.
+- **Validation.** The tests validate the documents against the official
+  OASIS CSAF 2.0 and provider-metadata schemas (with the FIRST CVSS schemas),
+  and the OSV record against OSV 1.6.0.
+- **Token.** Bearer token from a mounted file, compared in constant time and
+  re-read when the file changes, so a rotated Secret applies without a
+  restart. Without a readable token file, the server refuses to start.
+- **Access log.** It records the request line and status only, never headers.
+- **Methods.** Other methods get 405. The server writes nothing and needs no
+  egress.
+
+**Catalog** (`ai-sdlc.lightwell-sim-catalog/v1`,
+[`catalog.json`](../../examples/integrations/lightwell-sim/catalog.json)):
+
+- It must declare `"simulated": true`.
+- Each advisory needs:
+  - an id `LW-YYYY-NNNN`
+  - the real `upstream` GHSA and CVE, with an https URL and publication date
+  - a CWE
+  - a CVSS 3.1 vector, score and matching rating
+  - one Maven base purl
+  - the `knownAffected` and `fixed` versions
+  - the OSV `affectedRange`
+  - a `vendor_fix` remediation
+- An invalid catalog stops the server.
+- Optional `products` (parent products with Maven purls) add CSAF
+  `default_component_of` relationships. The intake uses a parent product's
+  artifactId to locate `<module>/pom.xml`.
+
+**Deploy** (OpenShift; manual, nothing is installed by this change):
+
+```bash
+NS=lightwell-sim
+oc apply -f examples/integrations/lightwell-sim/deploy/namespace.yaml
+examples/integrations/lightwell-sim/deploy/create-token-secret.sh "$NS" ~/.config/ai-sdlc/lightwell-sim.token
+# Set LIGHTWELL_SIM_PUBLIC_URL in deploy/deployment.yaml to the Route origin, for example
+# https://lightwell-sim-lightwell-sim.apps.<cluster-domain>, then:
+oc apply -k examples/integrations/lightwell-sim
+oc -n "$NS" get route lightwell-sim -o jsonpath='{.spec.host}'
+```
+
+- **Token file.** The script fills a missing token file with a random token
+  (mode 0600) and never prints it. Pass the same file to the intake and the
+  trigger as `--lightwell-token-file`.
+- **Image.** The manifests run the code and the catalog from ConfigMaps on
+  the pinned `gcr.io/distroless/python3-debian12:nonroot` base, so no image
+  build or registry is needed. The [Containerfile](../../examples/integrations/lightwell-sim/Containerfile)
+  builds the same thing as a single image.
+- **Pod.** Restricted Pod Security: non-root (OpenShift assigns the UID),
+  read-only root filesystem, no capabilities, no service account token.
+- **TLS.** The Route terminates TLS at the edge and refuses plain HTTP.
+- **Network.** The NetworkPolicy admits only the OpenShift router and allows
+  no egress.
+
+**Local run:**
+
+```bash
+python3 examples/integrations/lightwell-sim/lightwell_sim.py --catalog examples/integrations/lightwell-sim/catalog.json \
+  --token-file TOKEN_FILE --public-url https://lightwell.test --listen 127.0.0.1:8080
+```
+
+## Publish what production runs
+
+Ortelius only knows what is published to it. Until the delivery controller
+publishes every delivered image, an operator publishes the current production
+version once. Generate the SBOM from the delivered image (CycloneDX 1.5, so
+that every component carries a purl), then publish it:
+
+```bash
+syft registry.example/ns/otel-example-quarkus@sha256:<digest> -o cyclonedx-json@1.5=sbom.cdx.json
+python3 tools/inventory_publish.py --ortelius-url https://ortelius.apps.example \
+  --ortelius-user publisher --ortelius-password-file ~/.config/ai-sdlc/ortelius.password \
+  --sbom sbom.cdx.json --name os-santiago/otel-example-quarkus --version 1.0.3 \
+  --commit <40-hex merge sha> --image-digest sha256:<digest> --repository os-santiago/otel-example-quarkus \
+  --endpoint ai-sdlc-kind/otel-prod --environment production [--dry-run]
+```
+
+- **Calls.** It sends `POST /api/v1/releases` (the release with the inline
+  SBOM; `org` is the part of `--name` before the slash; `projecttype: docker`,
+  `dockersha`, `giturl`), then `POST /api/v1/sync` (endpoint
+  `<cluster>/<namespace>`, `endpoint_type: cluster`, environment).
+- **Checks.** Inputs are checked before any request: CycloneDX 1.4–1.6, at
+  least one purl, a 40-hex commit, a `sha256:` digest. `--dry-run` sends
+  nothing.
+- **Exit codes.** It exits 1 when Ortelius reports an error. That includes a
+  sync answered with 207 and a per-release error.
+
+After a successful delivery, publish the new version and sync it to the same
+endpoint. Ortelius marks the old version's lifecycle record
+superseded/remediated (`dashboardMTTR`), and the trigger's next run finds no
+exposure.
+
+## Remediation trigger
+
+**Decision rules.** The trigger is a deterministic join; no model is involved.
+
+1. **Advisories.** It reads the ROLIE feed with the bearer token. Every entry
+   must point to an https:// document on the feed's own host, so the token
+   goes nowhere else. Each document is parsed by the intake's own
+   `parse_csaf_vex`. The advisory ids are its CVE and GHSA. Its packages are
+   the `known_affected` Maven purls and versions, with their fixed versions.
+2. **Exposure.** It logs in to Ortelius, then lists `syncedEndpoints`. It
+   reads each endpoint's `endpointDetails`: environment, releases, and the
+   vulnerabilities Ortelius matched on each release's SBOM. A release is
+   **exposed** in either case:
+   - one of its vulnerabilities carries an advisory id (`cve_id` or an alias)
+     on the advisory's package;
+   - its SBOM holds the advisory's package at a `known_affected` version.
+
+   A release on the fixed version does not match.
+3. **Scope.** Exposures in environments outside the mapping's `environments`
+   (default `production`, `staging`) are logged as `ignored`.
+4. **Ownership.** The release name must be listed in the reviewed mapping.
+   Otherwise the decision is `refused`: the repository is never guessed from a
+   name. If Ortelius records a git URL for the release that names another
+   repository, the decision is also `refused`.
+5. **Fix.** An advisory without a fixed version is skipped.
+6. **De-duplication.** With a GitHub read credential, the trigger computes the
+   advisory's findings the way the intake does: repository index,
+   `parse_csaf_vex`, deterministic triage. It skips the repository when the
+   intake account (`--intake-login`) already filed every one of them, open or
+   closed. The intake checks the markers again itself.
+7. **Handoff.** One intake run per advisory and mapped repository:
+
+   ```
+   vulnerability_intake.py run --repository R --provider lightwell --lightwell-url <advisory> \
+     --lightwell-token-file F --project-manifest P --policy POL --intake-login L --dry-run|--create
+   ```
+
+**Mapping** (`ai-sdlc.remediation-trigger-mapping/v1`,
+[example](../../examples/integrations/remediation-trigger/mapping.json)):
+
+- `environments`, and optionally `org` (the Ortelius org filter).
+- A default `policy`.
+- `components[]`, each with:
+  - `release`: the Ortelius name `<org>/<component>`
+  - `repository`
+  - `module`
+  - `projectManifest`
+  - optionally `policy`
+- Paths are relative to the mapping file.
+- Every project manifest must be an `ai-sdlc.project/v1` contract whose
+  `repository` equals the mapping's.
+- A duplicated release, an invalid path or an invalid policy refuses the whole
+  mapping.
+
+**Modes:**
+
+| Mode | Effect |
+| --- | --- |
+| `plan` (default) | Decide and log the intake command it would run; nothing runs. |
+| `dry-run` | Run the intake with `--dry-run`. It reads only and records the planned issues. |
+| `create` | Run the intake with `--create`. Requires `--intake-login` and `--issues-token-file`. |
+
+**Local run:**
+
+```bash
+python3 tools/remediation_trigger.py run \
+  --feed-url https://lightwell-sim.apps.example/csaf/v2/vex/feed.json \
+  --lightwell-token-file ~/.config/ai-sdlc/lightwell-sim.token \
+  --ortelius-url https://ortelius.apps.example --ortelius-user remediation-trigger \
+  --ortelius-password-file ~/.config/ai-sdlc/ortelius.password \
+  --mapping examples/integrations/remediation-trigger/mapping.json --gh --intake-login "$(gh api user -q .login)" \
+  --mode plan --decision-log /tmp/decisions.json
+```
+
+For a local run, copy `examples/otel-example-quarkus.project.json` next to
+the mapping, or point `projectManifest` at it.
+
+**Decision log** (`ai-sdlc.remediation-decision-log/v1`). The trigger writes
+it to stdout, or to `--decision-log`. It prints one line per decision on
+stderr. Below is an excerpt from the test fixture: four endpoints, one in
+`dev`, and one unmapped release.
+
+```json
+{
+ "mode": "plan", "simulatedAdvisorySource": true,
+ "inventory": {"source": "ortelius", "authenticated": true, "environments": ["production", "staging"],
+               "endpoints": 4, "endpointsInScope": 3},
+ "advisories": [{
+   "id": "LW-2026-0001", "ids": ["CVE-2026-118259", "GHSA-ccrj-gw8r-854m"], "severity": "medium",
+   "packages": [{"name": "io.opentelemetry:opentelemetry-api", "affected": ["1.62.0"], "fixed": ["1.67.0"]}],
+   "exposures": [
+    {"release": "os-santiago/legacy-app", "version": "2.0.0", "endpoint": "ai-sdlc-kind/legacy-prod",
+     "environment": "production", "matchedBy": "advisory id CVE-2026-118259"},
+    {"release": "os-santiago/otel-example-quarkus", "version": "1.0.3", "endpoint": "ai-sdlc-kind/otel-prod",
+     "environment": "production", "matchedBy": "advisory id CVE-2026-118259"}],
+   "ignored": [{"release": "os-santiago/otel-example-quarkus", "endpoint": "ai-sdlc-kind/otel-dev",
+                "reason": "environment dev is not in scope"}],
+   "decisions": [
+    {"decision": "refused", "reason": "release os-santiago/legacy-app is not in the reviewed mapping; the repository is never guessed from a release name"},
+    {"decision": "would-run-intake", "repository": "os-santiago/otel-example-quarkus",
+     "reason": "LW-2026-0001 (CVE-2026-118259, GHSA-ccrj-gw8r-854m, medium) is deployed in ai-sdlc-kind/otel-prod (production); fix: io.opentelemetry:opentelemetry-api 1.62.0 -> 1.67.0",
+     "inventoryEvidence": {"os-santiago/otel-example-quarkus@1.0.3": {"git_commit": "ae00455c…", "docker_sha": "sha256:abab…"}},
+     "command": ["python3", "-B", ".../vulnerability_intake.py", "run", "--repository", "os-santiago/otel-example-quarkus",
+                 "--provider", "lightwell", "--lightwell-url", "https://lightwell.test/csaf/v2/advisories/lw-2026-0001.json", "…"]}]}],
+ "summary": {"advisories": 1, "exposedAdvisories": 1, "decisions": {"refused": 1, "would-run-intake": 1}}
+}
+```
+
+Other decisions are:
+
+- `no-exposure`: nothing in scope carries the advisory. Ortelius's OSV data
+  can lag, so the next run re-evaluates.
+- `skip`: no fixed version, or already filed (`#N (state)`).
+- `intake-ran`: the intake exited 0. The log records its planned issues and,
+  in `create`, the created issue numbers.
+- `intake-failed` and `error`: the trigger exits 1.
+
+**CronJob** ([example](../../examples/integrations/remediation-trigger/cronjob.yaml)):
+
+- **Schedule.** Every 5 minutes, `concurrencyPolicy: Forbid`. It is created
+  **suspended** and in `--mode plan`.
+- **Image and pod.** The intake's pinned Python image, read-only root
+  filesystem, no service account token. The code comes from a ConfigMap of
+  the reviewed tools, created by
+  [`create-configmaps.sh`](../../examples/integrations/remediation-trigger/create-configmaps.sh),
+  which also creates the configuration ConfigMap (mapping, policy, project
+  manifests).
+- **Credentials.** They come from three Secrets, each created from a file
+  (commands in the manifest header).
+- **Network.** The NetworkPolicy allows only DNS, port 443 (the feed Route and
+  GitHub), and the Ortelius API Service in the `ortelius` namespace.
+
+Review a decision log (`kubectl logs`) before switching to `dry-run`, then to
+`create`.
+
+## Security
+
+- **Credentials.** All credentials are files:
+  - The Lightwell token goes only to the feed host. Redirects are refused.
+  - The Ortelius password goes only in the login body to the Ortelius origin.
+    The session cookie stays in memory.
+  - The GitHub tokens are passed to the intake by path.
+
+  None appears in the decision log, on stdout or stderr, or in an error
+  message. Errors name the host, path and HTTP status only. The tests assert
+  all of this over every recorded request and output.
+- **Ortelius URL.** It must be `https://`. Plain `http://` is accepted only
+  for in-cluster Service names (`*.svc`, `*.svc.cluster.local`).
+- **Ortelius gap.** Ortelius v12 accepts **unauthenticated writes** to
+  `/api/v1/releases` and `/api/v1/sync`. Expose those paths only inside the
+  cluster: a NetworkPolicy should admit only the publishers and the trigger,
+  and a Route should expose only the UI, GraphQL and `/api/v1/auth`. Raise
+  this as a real gap in any production discussion. Ortelius also has no API
+  keys; use a dedicated local user with the viewer role for the trigger.
+- **Bounds.** Feed, advisory and Ortelius responses are size- and
+  time-bounded: at most 200 feed entries and 200 endpoints. The intake run is
+  limited to 900 seconds.
+- **Untrusted text.** Provider and server text written to the decision log is
+  reduced to one bounded line of safe characters.
+
+## Known limits
+
+- **Arming.** The intake arms a Maven upgrade only when the CSAF document
+  names a parent product whose artifactId is a module directory holding a
+  `pom.xml`. The demo catalog has no parent product, and
+  `otel-example-quarkus` builds from the root `pom.xml`. The issue is
+  therefore filed **unarmed** (`dependency-update`) for a maintainer to arm.
+  The verification rules of the
+  [Lightwell runbook](vulnerability-intake-lightwell-demo.md) also apply. A
+  deliverable fix needs a pom that declares the dependency with a literal
+  `<version>`, or a qualifying property. A version managed by the Quarkus BOM
+  is a platform upgrade.
+- **Lookup.** Ortelius has no query by purl or CVE. The trigger reads every
+  endpoint's details on each run, which suits demo-scale inventories (bounded
+  to 200 endpoints).
+- **Advisory data.** Ortelius matches only OSV data. Until its `osvdev-job`
+  has loaded the Maven ecosystem, the decision is `no-exposure`.
+- **Not run here.** No live Ortelius, cluster or OpenShift Route was used.
+  `kustomize build` of the simulator was not run locally. The manifests are
+  checked by YAML tests.
+
+## Validation
+
+CI job `inventory-remediation / test`
+(`.github/workflows/inventory-remediation.yml`) runs:
+
+- `examples/integrations/lightwell-sim/test_lightwell_sim.py`:
+  - routes, auth, token rotation, 401/404/405/414
+  - CSAF 5.1 file names, the hash file
+  - the SIMULATED labels and the upstream facts
+  - the intake's own fetch and parser on the served document
+  - the official CSAF 2.0, provider-metadata and OSV 1.6 schemas, which CI
+    requires (`LIGHTWELL_SIM_REQUIRE_SCHEMAS=1`)
+  - a subset of the CSAF mandatory tests
+  - catalog refusals
+  - manifest security properties
+- `tools/test_remediation_trigger.py`:
+  - the real simulated service and a fake Ortelius
+  - plan, dry-run and create modes, including one dry run through the real
+    intake
+  - environment scope, unmapped and mismatched releases, remediated versions
+  - de-duplication by the intake account and not by others
+  - credential confinement per host
+  - mapping refusals
+  - the CronJob, and the ConfigMap script against the modules actually
+    imported
+- `tools/test_inventory_publish.py`:
+  - payloads and call order
+  - dry run, and no request on invalid input
+  - login failure, and ingest failure before sync
