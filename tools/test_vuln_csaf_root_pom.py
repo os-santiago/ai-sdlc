@@ -44,7 +44,8 @@ LIGHTWELL_POLICY = {'schema': issues.POLICY_SCHEMA, 'intakeLogin': 'intake-bot',
 
 
 def tree_index(paths, repository=OTEL_REPO):
-    return fetch.build_index(repository, SHA, {'tree': [{'type': 'blob', 'path': p} for p in paths]})
+    """The index of a complete tree: GitHub states completeness only with an explicit false."""
+    return fetch.build_index(repository, SHA, {'tree': [{'type': 'blob', 'path': p} for p in paths], 'truncated': False})
 
 
 ROOT_ONLY = ('pom.xml', 'src/main/java/App.java', 'src/test/java/AppTest.java', '.mvn/wrapper/maven-wrapper.properties')
@@ -461,7 +462,7 @@ class AuditRegressionTests(unittest.TestCase):
                       {'type': 'blob', 'path': 7}, {'type': 'commit', 'path': 'vendored-module'},
                       {'type': 'blob', 'path': 'linked', 'mode': '120000'}, 'not an entry'):
             with self.subTest(extra=extra):
-                tree = {'tree': [{'type': 'blob', 'path': p} for p in ROOT_ONLY] + [extra]}
+                tree = {'tree': [{'type': 'blob', 'path': p} for p in ROOT_ONLY] + [extra], 'truncated': False}
                 self.assert_unknown_one_warning_unarmed(fetch.build_index(OTEL_REPO, SHA, tree))
 
     def test_an_index_without_completeness_evidence_is_refused_for_root_inference(self):
@@ -469,7 +470,8 @@ class AuditRegressionTests(unittest.TestCase):
         for key in ('truncated', 'unindexed'):
             with self.subTest(missing=key):
                 self.assert_unknown_one_warning_unarmed({k: v for k, v in index.items() if k != key})
-        for bad in ({'truncated': None}, {'truncated': 0}, {'unindexed': None}, {'unindexed': False},
+        self.assert_unknown_one_warning_unarmed(dict(index, truncated=None))  # recorded as not certified
+        for bad in ({'truncated': 0}, {'truncated': 'false'}, {'unindexed': None}, {'unindexed': False},
                     {'unindexed': -1}, {'unindexed': '0'}):
             with self.subTest(bad=bad):
                 self.assert_unknown_one_warning_unarmed(dict(index, **bad), refused=True)
@@ -495,6 +497,79 @@ class AuditRegressionTests(unittest.TestCase):
                         dict(CONTRACT, repository=['os-santiago/otel-example-quarkus'])):
             with self.subTest(repository=project.get('repository', 'absent')):
                 self.assert_unknown_one_warning_unarmed(index, project)
+
+    def run_from_tree(self, tree, project=CONTRACT):
+        """The raw recursive tree response through repository_index, then the CLI parse stage."""
+        class Client:
+            def get_json(self, path):
+                assert path == f'/repos/{OTEL_REPO}/git/trees/{SHA}?recursive=1', path
+                return copy.deepcopy(tree)
+        index = fetch.repository_index(Client(), OTEL_REPO, SHA)
+        with tempfile.TemporaryDirectory() as tmp:
+            return index, self.parse_index(tmp, index, project)
+
+    def test_completeness_is_certified_only_by_a_literal_false(self):
+        entries = [{'type': 'blob', 'path': p} for p in ROOT_ONLY]
+        for label, extra in (('omitted', {}), ('null', {'truncated': None}), ('zero', {'truncated': 0}),
+                             ('string', {'truncated': 'false'}), ('empty string', {'truncated': ''}),
+                             ('empty list', {'truncated': []}), ('true', {'truncated': True}),
+                             ('one', {'truncated': 1})):
+            with self.subTest(truncated=label):
+                index, (code, observations, err) = self.run_from_tree(dict({'tree': entries}, **extra))
+                self.assertIs(index['truncated'], True if extra.get('truncated') is True else None)
+                self.assertEqual(code, 0, err)
+                self.assertEqual([o['package']['manifest'] for o in observations], [None])
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertIn('does not prove it is complete', err)
+                plan = platform_plan(triage.deterministic(OTEL_REPO, SHA, observations, index))
+                self.assertFalse(any(i['armed'] for i in plan['issues']))
+        index, (code, observations, err) = self.run_from_tree({'tree': entries, 'truncated': False})
+        self.assertIs(index['truncated'], False)
+        self.assertEqual(([o['package']['manifest'] for o in observations], err), (['pom.xml'], ''))
+        plan = platform_plan(triage.deterministic(OTEL_REPO, SHA, observations, index))
+        self.assertTrue(any(i['armed'] for i in plan['issues']), 'the complete tree still arms')
+
+    def test_vendor_directories_are_excluded_by_whole_path_component(self):
+        for directory in ('my_node_modules', 'node_modules_x', 'xnode_modules', 'Node_Modules', 'node_modules.bak'):
+            with self.subTest(directory=directory):
+                index = tree_index(ROOT_ONLY + (f'{directory}/package.json',))
+                self.assertIn(directory, index['modules'])
+                self.assert_unknown_one_warning_unarmed(index, project=None)
+        for vendored in ('node_modules/left-pad/package.json', 'src/main/webui/node_modules/x/package.json',
+                         'node_modules/package.json'):
+            with self.subTest(vendored=vendored):
+                index = tree_index(ROOT_ONLY + (vendored,))
+                self.assertEqual(index['modules'], [])
+                with tempfile.TemporaryDirectory() as tmp:
+                    code, observations, err = self.parse_index(tmp, index, None)
+                self.assertEqual((code, observations[0]['package']['manifest'], err), (0, 'pom.xml', ''))
+
+    def test_the_index_and_the_parser_derive_the_same_modules(self):
+        names = ('node_modules', 'my_node_modules', 'node_modules_x', 'xnode_modules', 'app', 'a b')
+        markers = ('package.json', 'pom.xml', 'go.mod', 'README.md')
+        paths = {'/'.join(parts) for depth in (1, 2, 3) for parts in itertools.product(names, repeat=depth - 1)
+                 for parts in [parts + (m,) for m in markers]} - {''}
+        paths = sorted(p for p in paths if fetch.schema.PATH.fullmatch(p))
+        self.assertEqual((parsers.MODULE_MARKERS, parsers.VENDOR_DIRECTORIES),
+                         (fetch.MODULE_MARKERS, fetch.VENDOR_DIRECTORIES))
+        self.assertEqual(fetch._modules(paths), sorted(parsers._module_dirs(set(paths))))
+        # Against the substring rule: only paths whose vendor-looking name is not a whole component change.
+        changed = set(fetch._modules(paths)) ^ set(fetch._legacy_modules(paths))
+        self.assertTrue(changed)
+        self.assertTrue(all('node_modules' in m and 'node_modules' not in m.split('/') for m in changed), changed)
+        self.assertTrue(all('node_modules' not in m.split('/') for m in fetch._modules(paths)))
+        self.assertIn('my_node_modules/app', fetch._modules(paths))
+
+    def test_serialized_module_lists_from_the_substring_rule_still_validate_and_are_rebuilt(self):
+        paths = sorted(ROOT_ONLY + ('my_node_modules/package.json', 'node_modules/x/package.json'))
+        legacy = {'schema': fetch.INDEX, 'repository': OTEL_REPO, 'revision': SHA, 'truncated': False, 'unindexed': 0,
+                  'modules': [], 'paths': paths}  # what the substring rule wrote before #1538
+        validated = fetch.validate_index(legacy)
+        self.assertEqual(validated['modules'], ['my_node_modules'])
+        self.assert_unknown_one_warning_unarmed(legacy, project=None)
+        for forged in (['my_node_modules', 'extra'], ['node_modules/x']):
+            with self.subTest(forged=forged), self.assertRaises(fetch.FetchError):
+                fetch.validate_index(dict(legacy, modules=forged))
 
     def test_paths_and_parents_reach_the_warning_only_as_counts(self):
         index = tree_index(ROOT_ONLY + tuple(f'mod{n}/pom.xml' for n in range(50)))

@@ -452,11 +452,14 @@ def _declares_single_root_module(project, repository):
 
 
 def _module_dirs(paths):
+    """vuln_fetch._modules: vendor directories are excluded by whole path component."""
     return {p.rsplit('/', 1)[0] for p in paths
-            if '/' in p and p.rsplit('/', 1)[1] in MODULE_MARKERS and 'node_modules/' not in p}
+            if '/' in p and p.rsplit('/', 1)[1] in MODULE_MARKERS
+            and not any(part in VENDOR_DIRECTORIES for part in p.split('/')[:-1])}
 
 
-# vuln_fetch.MODULE_MARKERS (not imported: the parsers depend on vuln_schema only).
+# vuln_fetch.MODULE_MARKERS and VENDOR_DIRECTORIES (not imported: the parsers depend on vuln_schema only).
+VENDOR_DIRECTORIES = ('node_modules',)
 MODULE_MARKERS = ('pom.xml', 'package.json', 'build.gradle', 'build.gradle.kts', 'go.mod', 'pyproject.toml',
                   'setup.py', 'Cargo.toml', 'Gemfile')
 
