@@ -1,0 +1,19 @@
+# Ingress only from the OpenShift router on the pod port; no egress at all (the server calls nothing).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lightwell-sim
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: lightwell-sim
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              network.openshift.io/policy-group: ingress
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress: []

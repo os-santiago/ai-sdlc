@@ -1,0 +1,246 @@
+"""A minimal, bounded client for the Ortelius v12 API (deployment and SBOM inventory).
+
+Ortelius (https://ortelius.io, CDF) records which component versions, with
+which SBOM, run on which endpoint in which environment, and matches them with
+OSV vulnerability data. AI-SDLC uses four of its calls:
+
+  POST /api/v1/auth/login           {"username", "password"} -> cookie auth_token (JWT)
+  GET  /api/v1/releases/exists      ?contentsha=<sha>: 200 exists, 404 absent
+  POST /api/v1/releases             a release with an inline CycloneDX SBOM
+  POST /api/v1/sync                 the releases deployed on an endpoint (with its environment)
+  POST /api/v1/graphql              syncedEndpoints, affectedReleases, release
+
+Login is best effort, NOT a security boundary: Ortelius v12 signs its JWT with
+a hard-coded key and serves GraphQL reads and release/sync writes to anonymous
+callers. Network isolation (NetworkPolicy, no Route) is the only control. The
+password is still read from a file, sent only in the login body to the
+configured origin and never logged; the cookie stays in memory. Redirects are
+refused, responses are size- and time-bounded, and errors name the host, path
+and HTTP status only. Plain http:// is accepted only for in-cluster Service
+names (*.svc, *.svc.cluster.local) and loopback (a kubectl port-forward).
+
+Standard library only. Field names follow ortelius/ortelius v12 (graphql/
+modules/*/type.go, model/api.go); see docs/operations/inventory-driven-remediation.md.
+"""
+import http.client
+import json
+from pathlib import Path
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_PASSWORD_BYTES = 1024
+SECONDS = 30
+USERNAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.@+-]{0,127}')
+COOKIE = re.compile(r'(?:^|[\s,;])auth_token=([A-Za-z0-9._~+/=-]{16,8192})')
+HOST = re.compile(r'[A-Za-z0-9.-]{1,253}')
+CLUSTER_HOST = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.svc(\.cluster\.local)?')
+LOOPBACK = ('127.0.0.1', 'localhost', '::1')
+CONTENT_SHA = re.compile(r'[0-9a-f]{40}|sha256:[0-9a-f]{64}')
+# affectedReleases returns nothing unless a severity is passed (verified on v12.0.556), so the
+# trigger asks once per level.
+SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW')
+
+SYNCED_ENDPOINTS = '''query SyncedEndpoints($limit: Int, $org: String) {
+  syncedEndpoints(limit: $limit, org: $org) {
+    endpoint_name endpoint_type environment status last_sync
+    releases { release_name release_version }
+  }
+}'''
+AFFECTED_RELEASES = '''query AffectedReleases($severity: Severity!, $limit: Int, $org: String) {
+  affectedReleases(severity: $severity, limit: $limit, org: $org) {
+    cve_id aliases package full_purl release_name release_version
+  }
+}'''
+RELEASE = '''query Release($name: String!, $version: String!) {
+  release(name: $name, version: $version) {
+    name version git_url git_repo git_commit docker_sha
+    vulnerabilities { cve_id aliases package affected_version full_purl fixed_in severity_rating }
+    synced_endpoints { endpoint_name environment }
+  }
+}'''
+
+
+class OrteliusError(RuntimeError):
+    """An Ortelius call failed or exceeded a bound. Messages never carry bodies, cookies or passwords."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def validate_base_url(url):
+    """The Ortelius origin: https://HOST[:PORT], or http:// for an in-cluster Service name or loopback."""
+    parts = urllib.parse.urlsplit(url if isinstance(url, str) else '')
+    try:
+        port = parts.port
+    except ValueError:
+        port = -1
+    if (parts.scheme not in ('https', 'http') or not parts.hostname or not HOST.fullmatch(parts.hostname)
+            or parts.username or parts.password or parts.query or parts.fragment
+            or parts.path not in ('', '/') or port == -1):
+        raise OrteliusError('The Ortelius URL must be an origin (scheme://host[:port]) without credentials or path')
+    if parts.scheme == 'http' and not (CLUSTER_HOST.fullmatch(parts.hostname) or parts.hostname in LOOPBACK):
+        raise OrteliusError('Plain http:// is accepted only for an in-cluster Service (*.svc or *.svc.cluster.local) '
+                            'or loopback (kubectl port-forward)')
+    return f'{parts.scheme}://{parts.netloc}'
+
+
+def read_password(path):
+    """The Ortelius password from a file. Its value is validated for shape only and never echoed."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        raise OrteliusError('The Ortelius password file is not readable') from None
+    if len(raw) > MAX_PASSWORD_BYTES:
+        raise OrteliusError('The Ortelius password file exceeds the size bound')
+    try:
+        password = raw.decode('utf-8').rstrip('\r\n')
+    except ValueError:
+        raise OrteliusError('The Ortelius password file is not UTF-8') from None
+    if not password or any(ord(c) < 32 for c in password):
+        raise OrteliusError('The Ortelius password file does not hold a single-line password')
+    return password
+
+
+def error_count(value):
+    """An Ortelius errors counter as a non-negative int, or None when it is not one (bool, float, string)."""
+    return value if type(value) is int and value >= 0 else None
+
+
+class Ortelius:
+    def __init__(self, base_url, opener=None, seconds=SECONDS, user_agent='ai-sdlc-inventory'):
+        self.base = validate_base_url(base_url)
+        self.host = urllib.parse.urlsplit(self.base).hostname
+        self._opener = opener or urllib.request.build_opener(_NoRedirect())
+        self._seconds = seconds
+        self._agent = user_agent
+        self._cookie = None
+
+    @property
+    def authenticated(self):
+        return self._cookie is not None
+
+    def _post(self, path, body, what, method='POST', absent_ok=False):
+        headers = {'Accept': 'application/json', 'User-Agent': self._agent}
+        data = None
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+            data = json.dumps(body).encode('utf-8')
+        if self._cookie:
+            headers['Cookie'] = 'auth_token=' + self._cookie
+        request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+        try:
+            with self._opener.open(request, timeout=self._seconds) as response:
+                status = response.status
+                length = (response.headers.get('Content-Length') if response.headers else None) or ''
+                cookies = response.headers.get_all('Set-Cookie') if response.headers else None
+                if length.isdigit() and int(length) > MAX_RESPONSE_BYTES:
+                    raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+        except OrteliusError:
+            raise
+        except urllib.error.HTTPError as error:
+            error.close()
+            if absent_ok and error.code == 404:
+                return None, []
+            raise OrteliusError(f'Ortelius {what} on {self.host} failed with HTTP {error.code}') from None
+        except (OSError, ValueError, http.client.HTTPException):
+            raise OrteliusError(f'Ortelius {what} on {self.host} could not be read') from None
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
+        if length.isdigit() and len(raw) < int(length):
+            raise OrteliusError(f'Ortelius {what} on {self.host} was truncated')
+        if status not in (200, 201, 207):  # 207: Ortelius sync with per-release errors
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned HTTP {status}')
+        try:
+            data = json.loads(raw.decode('utf-8')) if raw.strip() else {}
+        except (ValueError, RecursionError):
+            raise OrteliusError(f'Ortelius {what} on {self.host} did not return JSON') from None
+        return data, cookies or []
+
+    def login(self, username, password):
+        """Log in with a local user; keeps the auth_token cookie for later calls."""
+        if not isinstance(username, str) or not USERNAME.fullmatch(username):
+            raise OrteliusError('The Ortelius username is invalid')
+        _, cookies = self._post('/api/v1/auth/login', {'username': username, 'password': password}, 'login')
+        for header in cookies:
+            match = COOKIE.search(header)
+            if match:
+                self._cookie = match[1]
+                return
+        raise OrteliusError(f'Ortelius login on {self.host} returned no auth_token cookie')
+
+    def graphql(self, query, variables, what):
+        data, _ = self._post('/api/v1/graphql', {'query': query, 'variables': variables}, what)
+        if not isinstance(data, dict):
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned an unexpected shape')
+        errors = data.get('errors')
+        if errors:
+            first = errors[0].get('message') if isinstance(errors, list) and isinstance(errors[0], dict) else None
+            detail = re.sub(r'[^A-Za-z0-9 _.,:;()"\'/-]', ' ', first)[:200] if isinstance(first, str) else 'unknown'
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned a GraphQL error: {detail}')
+        if not isinstance(data.get('data'), dict):
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned no data')
+        return data['data']
+
+    def _field(self, data, field, what):
+        """data[field] of a GraphQL answer. A missing field is an error (an incomplete answer), unlike an
+        empty list or an explicit null (a Go nil slice), which both mean "none"."""
+        if field not in data:
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned no {field} field')
+        return data[field]
+
+    def _rows(self, data, field, what):
+        rows = self._field(data, field, what)
+        if rows is None:
+            return []
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned {field} in an unexpected shape')
+        return rows
+
+    def synced_endpoints(self, org='', limit=1000):
+        data = self.graphql(SYNCED_ENDPOINTS, {'limit': limit, 'org': org or ''}, 'syncedEndpoints')
+        return self._rows(data, 'syncedEndpoints', 'syncedEndpoints')
+
+    def affected_releases(self, severity, org='', limit=1000):
+        what = f'affectedReleases({severity})'
+        data = self.graphql(AFFECTED_RELEASES, {'severity': severity, 'limit': limit, 'org': org or ''}, what)
+        return self._rows(data, 'affectedReleases', what)
+
+    def release_exists(self, content_sha):
+        """Whether a release with this content SHA (git commit, or image digest for projecttype docker)
+        exists: GET /api/v1/releases/exists answers 200 or 404."""
+        if not isinstance(content_sha, str) or not CONTENT_SHA.fullmatch(content_sha):
+            raise OrteliusError('The content SHA must be a 40-hex commit or a sha256: digest')
+        data, _ = self._post('/api/v1/releases/exists?contentsha=' + urllib.parse.quote(content_sha, safe=':'),
+                             None, 'release lookup', method='GET', absent_ok=True)
+        return data is not None
+
+    def release(self, name, version):
+        """The release record, or None when Ortelius answers release: null (not found)."""
+        row = self._field(self.graphql(RELEASE, {'name': name, 'version': version}, 'release'), 'release', 'release')
+        if row is not None and not isinstance(row, dict):
+            raise OrteliusError(f'Ortelius release on {self.host} returned release in an unexpected shape')
+        return row
+
+    def post_release(self, payload):
+        """Ingest a release with its SBOM. Only an answer that states success (success: true and no
+        counted errors) is accepted: anything else raises, so no sync can follow a failed ingest."""
+        data, _ = self._post('/api/v1/releases', payload, 'release ingest')
+        if not isinstance(data, dict) or data.get('success') is not True:
+            raise OrteliusError(f'Ortelius release ingest on {self.host} did not report success')
+        if 'errors' in data and error_count(data['errors']) != 0:
+            raise OrteliusError(f'Ortelius release ingest on {self.host} reported errors')
+        return data
+
+    def post_sync(self, payload):
+        """Sync an endpoint's releases. An errors counter that is not an int (a bool, float or string) is an
+        unreadable answer and raises; a positive int is a per-release failure the caller reports."""
+        data, _ = self._post('/api/v1/sync', payload, 'sync')
+        if isinstance(data, dict) and 'errors' in data and error_count(data['errors']) is None:
+            raise OrteliusError(f'Ortelius sync on {self.host} returned an errors counter that is not a count')
+        return data
