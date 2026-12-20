@@ -2,7 +2,8 @@
 
 - **Status**: Accepted (design). Nothing in this record is implemented yet;
   the [migration plan](#migration-plan) lists the work, tracked in the
-  epic named under [Tracking](#tracking).
+  epic named under [Tracking](#tracking). The TPA facts below come from a
+  spike on Trustify 0.4.21 ([what the TPA spike found](#what-the-tpa-spike-found)).
 - **Date**: 2026-12-20
 - **Deciders**: Sergio Canales (maintainer), "Option A", 2026-12-20. The
   two-level impact requirement was added the same day.
@@ -106,8 +107,12 @@ Principles of the design:
 2. **The core decides; adapters report.** Every decision is a deterministic
    join in AI-SDLC: exposure, scope, ownership, severity and the redeploy
    plan. No model is involved. An adapter answer can add an exposure, never
-   remove one, except where the core
-   [applies a VEX statement itself](#risks-and-mitigations).
+   remove one. There are two exceptions, both deterministic and both logged
+   with their evidence. The core may drop a match ruled out by a VEX
+   statement in the advisory snapshot (exact product and version). It may
+   also drop a match whose purl qualifiers, checked against the stored SBOM,
+   are incompatible with the advisory's (see
+   [Risks and mitigations](#risks-and-mitigations)).
 3. **Fail closed on incomplete knowledge.** "No exposure" and "no
    instances" are answers only when every consulted source answered
    completely and covers the scope asked about.
@@ -133,7 +138,7 @@ flowchart LR
 
 | Link | Source of truth | Port |
 | --- | --- | --- |
-| advisory → package | the advisory document, parsed by the core (`vuln_parsers.parse_csaf_vex`, an OSV parser) | Advisory source |
+| advisory → package | the advisory document, parsed by the core's advisory normalizer (see [Port 2](#port-2-advisory-source)) | Advisory source |
 | package → release | the correlation adapter (TPA), cross-checked by the core's reference matcher on the stored SBOM | Exposure inventory |
 | release → component | verified provenance (a SLSA attestation from Konflux, or the AI-SDLC delivery release record); the image revision label only as unverified evidence | Exposure inventory (component resolver) |
 | component → instances | instance sources (Kubernetes observer first) | Instance source |
@@ -244,9 +249,10 @@ instance source port.
 commit, release version, image digest, matched purl, and `matchedBy`
 (`advisory-id`, `package-version`, `package-range`). Also how the component
 was resolved: `provenance-verified`, `release-record` or `label-unverified`.
-Plus `asOf`, the correlation adapter with its pinned product version,
-`complete: true`, and any `suppressed` matches with the VEX statement that
-suppressed them.
+Plus `asOf` and the correlation adapter with its pinned product version.
+Also `complete`, and when it is `false`, the `gaps`: the releases, packages or
+capabilities left unchecked. Finally, any `suppressed` matches, with the VEX
+statement or qualifier check that removed them.
 
 **Level 2 answer: affected instances.** Per environment, the instances:
 cluster, namespace, workload kind and name, container, running digest,
@@ -270,9 +276,15 @@ environment, through its own authority (P1).
 
 ### Error semantics
 
-Every operation returns a result or exactly one typed error. Errors carry
-only host, path, status and a bounded reason; never credentials or response
-bodies.
+Every operation returns a result or exactly one typed error.
+
+A query that read part of its scope returns a **partial result**: `complete`
+is `false`, the matches found are included, and `gaps` names the uncovered
+scope. The `incomplete` error is only for a query that produced no usable
+result.
+
+Errors carry only host, path, status and a bounded reason; never
+credentials or response bodies.
 
 | Error | Meaning | Caller behaviour | Trigger exit |
 | --- | --- | --- | --- |
@@ -280,7 +292,7 @@ bodies.
 | `refused` | A precondition failed: a replacement of an identical SBOM, a deployment without an accepted SBOM, a fixed release that is itself exposed | Nothing was written | 3 |
 | `unavailable` | Network, timeout, 5xx or rate limit | Retried with bounded backoff (outbox); never treated as "none" | 1 |
 | `contract-violation` | The product answered outside its recorded behaviour (shape, status, missing field, another identity) | Fail closed; a signal to review the adapter pin | 1 |
-| `incomplete` | Some data in scope could not be read completely | No negative decision for that scope | 1 |
+| `incomplete` | Nothing in scope could be read completely enough to give a usable result (a partial result is returned with `complete: false` instead) | No negative decision for that scope | 1 |
 
 ### Idempotency
 
@@ -289,6 +301,11 @@ bodies.
   an identical re-post wipes the SBOM. A different SBOM for the same digest is
   `refused` unless replacement is requested explicitly. A replacement is then
   read back and verified, as `inventory_publish.py --replace-sbom` does today.
+  On TPA, the key maps to `GET /api/v2/sbom/sha256:<hex>`. A byte-identical
+  re-upload returns the same server id, but ignores the labels sent with it,
+  so labels are always set with `PATCH`. TPA has no replace operation. The
+  adapter composes one: upload the new SBOM, move the labels to it, delete
+  the old SBOM, then read back.
 - `record_promotion` is keyed by event id. A repeat returns
   `already-recorded`.
 - Queries have no effects. Two queries over the same snapshot give the same
@@ -298,22 +315,32 @@ bodies.
 
 1. A deployment is never recorded in a product before that product accepted
    the release's SBOM (carried over from `inventory_publish.py`).
-2. `affected_components` returns `incomplete`, not an empty list, when the
-   correlation adapter returns a partial answer. The same holds when a
-   release in scope has no SBOM in the adapter, or when the adapter lacks a
-   capability the advisory needs and the core cannot compensate (see
-   [capabilities](#adapter-capabilities)).
-3. Exposures that are found are still reported and handed off when another
-   part of the scope is incomplete: an incomplete answer can add work, never
-   hide it. The run still exits 1, and no `no-exposure` decision is written
-   for that advisory.
+2. `affected_components` returns a partial result (`complete: false`, with
+   `gaps`), never a bare empty list, in three cases:
+   - the correlation adapter answered only in part;
+   - a release in scope has no SBOM in the adapter;
+   - the adapter lacks a capability the advisory needs and the core cannot
+     compensate (see [capabilities](#adapter-capabilities)).
+
+   So does an advisory that names a package the core's normalizer cannot
+   read. The trigger exits 1 for a partial result, and no `no-exposure`
+   decision is written for that advisory.
+3. The matches a partial result carries are still reported and handed off
+   to the intake, in the same decision log entry that records the gaps. An
+   incomplete answer can add work, never hide it.
 4. `affected_instances` reports "no instances in environment E" only when
    the instance sources cover every cluster and namespace mapped to E and
    are within their freshness bound. Otherwise E is reported with its gaps.
 5. `plan_redeploy` refuses when the fixed release has no accepted SBOM, has
    no resolved component, or is itself exposed to the same advisory.
-6. A product's labels or mirrors of AI-SDLC data are written fail-open and
-   never read back for a decision.
+6. Product labels come in two kinds:
+   - **Release-identity labels** that AI-SDLC writes at publication (image
+     digest, component, version) may be read to locate an SBOM. The SBOM
+     found is then verified against its content SHA-256 and its subject
+     digest.
+   - **Labels that mirror deployment facts** (environment, cluster) are
+     written fail-open and never read for a decision. Exposure per
+     environment always comes from the instance sources.
 
 ### Adapter capabilities
 
@@ -321,13 +348,19 @@ Each correlation adapter declares capabilities, and its contract tests
 prove them. The core compensates for a missing capability or reports
 `incomplete`. It never assumes a capability.
 
-| Capability | TPA 2.2 | Ortelius v12.0.556 | Core compensation when false |
+The TPA column was observed on Trustify 0.4.21 (see
+[what the TPA spike found](#what-the-tpa-spike-found)).
+
+| Capability | TPA 2.2 (Trustify 0.4.21) | Ortelius v12.0.556 | Core compensation when false |
 | --- | --- | --- | --- |
 | `advisory-ingest` (custom CSAF) | yes | no (OSV only) | the reference matcher checks stored SBOMs against the advisory's exact versions |
-| `query-by-package` | yes | no | a bounded enumeration (today's behaviour) |
-| `vex-not-affected-suppression` | **no** (known issue) | no | the core applies VEX statements itself |
-| `purl-qualifier-match` | **no** (known issue) | not recorded | the core re-checks each match against the SBOM's full purl |
-| `digest-identified-advisories` | **no** (known issue) | not recorded | the core matches image advisories by digest |
+| `query-by-package` | yes (`sbom/by-package`, exact stored purl, qualifiers included) | no | a bounded enumeration (today's behaviour) |
+| `vex-not-affected-suppression` | **no** (known issue, confirmed) | no | the core applies VEX statements itself |
+| `vex-product-scope` | **no**: product-scoped statements are flattened to the component purl | no | the core scopes VEX statements by product itself |
+| `purl-qualifier-match` | **no** (known issue, confirmed for `analyze` and `purl`) | not recorded | the core re-checks each match against the SBOM's full purl |
+| `digest-identified-advisories` | exact digest statuses only; ranges over digests over-match (known issue) | not recorded | the core never relies on digest ranges and matches image advisories by exact digest |
+| `fixed-status-in-analyze` | **no**: `analyze` omits `fixed` and `not_affected` purls | not recorded | per-purl statuses are read with `GET /api/v2/purl/{purl}` |
+| `sbom-replace` | **no** | yes (guarded, #1546) | upload the new SBOM, move its labels, delete the old one |
 | `cvss-v4` | **no** (known issue) | not recorded | severity always comes from the core's own parse of the advisory |
 
 ## Port 2: Advisory source
@@ -335,14 +368,33 @@ prove them. The core compensates for a missing capability or reports
 | Operation | Input | Output |
 | --- | --- | --- |
 | `list` | cursor (the last `updated` seen), bounds | entries: id, document URL, hash link, `updated` |
-| `fetch` | an entry | an immutable **snapshot**: raw bytes, SHA-256, format (`csaf-2.0`, `osv-1.6`), and the parsed advisory (ids, packages with every product status including `known_not_affected`, fixed versions, CVSS v3.1 and v4 vectors, rating) |
+| `fetch` | an entry | an immutable **snapshot**: raw bytes, SHA-256, format (`csaf-2.0`, `osv-1.6`), and the normalized advisory (below) |
+
+**The advisory normalizer** is new core code. Today's
+`vuln_parsers.parse_csaf_vex` is not enough for this port, for two reasons.
+It resolves Maven purls only (`_csaf_package`), and it emits observations
+for affected products only, dropping `known_not_affected` statements. The
+normalizer must:
+
+- read every purl type (Maven, npm, PyPI, RPM, OCI and others), keeping
+  qualifiers;
+- keep every product status (`known_affected`, `fixed`, `first_fixed`,
+  `known_not_affected` with its justification, `under_investigation`) with
+  its product scope, meaning the `default_component_of` relationships;
+- keep fixed versions, the CVSS v3.1 and v4 vectors, and the rating.
+
+A package the normalizer cannot read is listed in the advisory's
+`unsupported` set. Any exposure answer for that advisory is then partial
+(`complete: false`), never silently narrower. The intake keeps using its own
+parser for the issues it files.
 
 Rules carried over from today's trigger:
 
 - The snapshot is read once and handed to the intake by file. The intake
   never fetches the URL again.
-- Each document must sit on the feed's own host, with no redirects; the hash
-  is verified when published.
+- Every feed and document URL must be `https://`. Each document must sit on
+  the feed's own host, with no redirects; the hash is verified when
+  published.
 - A document that fails parsing is an `error` decision for that advisory
   alone, as today.
 
@@ -366,14 +418,24 @@ what runs, with the time it saw it.
 | Operation | Input | Output |
 | --- | --- | --- |
 | `coverage` | none | the clusters and namespaces the source can see, its kind (`observed`, `declared` or `pushed`), its freshness bound, its pinned product version |
+| `images` | optionally clusters or namespaces | every distinct running image digest in the covered namespaces, with its workload count; plus `complete` per covered namespace |
 | `instances` | a set of image digests (index and platform digests), optionally clusters or namespaces | for each: cluster, namespace, workload kind and name, container, running digest, ready and desired replicas, the source's environment hint, `observedAt`; plus `complete` per covered namespace |
 | `desired` (optional; `declared` sources) | the same | the desired digest per workload and environment, and the executor that reconciles it (an Argo CD Application, for example) |
 
-**Merging.** The core merges instances by (cluster, namespace, workload,
-container, digest):
+**Uninventoried images.** On every run the core compares `images` with the
+published releases. A running digest that maps to no release with an
+accepted SBOM is reported as `uninventoried`. Its environment's exposure
+answer is then partial: AI-SDLC cannot say that image is unaffected.
+
+**Merging.** The core merges records by **workload identity**: cluster,
+namespace, workload kind and name, container. Each record keeps its digests
+separately: the observed running digest, or digests during a rollout, and
+the desired digest. A workload that runs the exposed digest A while GitOps
+wants the fixed digest B is one workload, `converging`, and keeps its
+executor:
 
 - An `observed` source decides what runs now.
-- A `declared` source (GitOps) contributes the desired state and the
+- A `declared` source (GitOps) contributes the desired digest and the
   executor.
 - A `pushed` source (AI-SDLC promotion records, Ortelius sync records)
   contributes history and owners. Where no observer covers its namespace, it
@@ -387,8 +449,7 @@ environment is reported as `unmapped`, never ignored silently.
 
 **Digests.** Pods report the platform manifest digest (`imageID`). An SBOM
 subject or provenance may name the index digest. The resolver records both
-for every published release. An instance whose digest maps to no release is
-reported as `uninventoried`.
+for every published release, so either one resolves to the release.
 
 Adapters, in priority order:
 
@@ -441,8 +502,12 @@ An adapter does not:
 
 1. **Pin.** Each adapter declares one supported product version range and
    the source revision its behaviour was read from. Example: Ortelius
-   v12.0.556, source `5df74bad`. TPA's pin is set by the spike (TPA 2.2.x
-   and its Trustify release).
+   v12.0.556, source `5df74bad`. TPA starts at Trustify 0.4.21, the
+   maintenance line aligned with TPA 2.2. The adapter gates on
+   `GET /.well-known/trustify` `version` against an allowlist, fails closed
+   on an unknown minor version, and validates the responses it uses against
+   that version's `/openapi.json`. Whether 0.4.21 is the exact build inside
+   the TPA 2.2 product images is not verified yet.
 2. **Recorded behaviours.** Each adapter has a behaviour table in its
    operations document: the behaviour, how it was observed, and its
    consequence. That includes the known issues the core compensates for.
@@ -480,9 +545,12 @@ This record replaces the framing "AI-SDLC owns the deployment inventory".
 - **Correlation truth comes from the correlation engine** (TPA), checked by
   the core's reference matcher.
 - **Mirrors are optional and fail-open.** Examples: TPA SBOM labels naming an
-  environment, Ortelius sync records. Whether TPA labels can mirror
-  deployment facts usefully is a spike question. The decision path never
-  reads them.
+  environment (`labels.env=production`, queryable as
+  `q=labels:env=production`, useful to people working in the TPA console),
+  and Ortelius sync records. The decision path never reads them. The
+  release-identity labels AI-SDLC writes (digest, component, version) are
+  different: they locate an SBOM, and the SBOM is then verified (fail-closed
+  rule 6).
 
 ## How Konflux and Mobster fit
 
@@ -492,8 +560,11 @@ This record replaces the framing "AI-SDLC owns the deployment inventory".
   pipeline. AI-SDLC does not upload it again. When it promotes such an
   image, the component resolver verifies the provenance attestation (#455:
   digest, source, builder, Conforma policy). `publish_release` then finds
-  the SBOM `already-present`. How TPA identifies an SBOM by image digest,
-  given the digest known issue, is a spike question.
+  the SBOM `already-present`. The adapter locates it by its content
+  SHA-256 (`GET /api/v2/sbom/sha256:<hex>`) or by the `digest` label, never
+  through a digest version range. Mobster's labelling on upload is to be
+  checked in #1562. A Konflux SBOM without the label gets it through
+  `PATCH`.
 - **AI-SDLC-built images.** The `oci-image-append` task already attaches a
   CycloneDX 1.5 SBOM as an OCI referrer of the pushed digest (#1534, #1543).
   The upload to TPA goes through `publish_release` with the TPA adapter. It
@@ -517,10 +588,63 @@ flipping it. The child issues are listed under [Tracking](#tracking).
 | 1 | Define the three ports. Move `ortelius_client` behind an Ortelius correlation adapter and an Ortelius instance source. The trigger and the publisher call the ports. | None. Decision logs are byte-identical on the existing fixtures. | Every existing test passes unchanged; the port conformance suite passes against the Ortelius fake |
 | 2 | Instance source port: Kubernetes observer, AI-SDLC promotion records, the environment map, coverage | Opt-in (`--instance-sources`); with Ortelius only, step 1's output | Shadow mode logs observed-versus-Ortelius differences without changing decisions |
 | 3 | Component resolver: AI-SDLC release records, then SLSA attestations | Level 1 answers name the repository and commit with their resolution grade | A tampered or mismatched attestation yields `label-unverified`, never `provenance-verified` |
-| 4 | TPA correlation adapter, pinned, with the core compensations | Opt-in (`--correlation tpa`) | Conformance suite and known-issue canaries pass against the pinned TPA |
+| 4 | Advisory normalizer (every purl type, every VEX status with product scope). TPA correlation adapter, pinned, with the core compensations. | Opt-in (`--correlation tpa`) | Conformance suite and the 13 recorded behaviours (including the known-issue canaries) pass against the pinned Trustify |
 | 5 | SBOM publication from the AI-SDLC Tekton CI through the port; Konflux interop documented | Opt-in | A delivered image's SBOM is `created` once and `already-present` on retry |
 | 6 | Redeploy planner, the impact report in the flow console and decision log, Argo CD declared source | Report only; nothing executes | Plans are deterministic and list every gap |
 | 7 | Defaults: TPA correlation and the Kubernetes observer. Ortelius optional. | Default switch, documented in the upgrade notes | The demo v3 run recorded |
+
+## What the TPA spike found
+
+A spike installed upstream Trustify 0.4.21 (server image
+`ghcr.io/guacsec/trustd:0.4.21`, the 0.4.x maintenance line aligned with TPA
+2.2) in one namespace of a disposable OpenShift cluster, with
+authentication disabled. It loaded the demo's normalized production SBOM,
+the OSV record of GHSA-ccrj-gw8r-854m, the simulated Lightwell CSAF and
+crafted CSAF variants. Its findings, in short:
+
+- **Matching works** by SBOM (`GET /api/v2/sbom/{id}/advisory`), by purl list
+  (`POST /api/v2/vulnerability/analyze`) and by purl
+  (`GET /api/v2/purl/{purl}`). It works only on normalized purls.
+- **Exposure is two steps**, since 0.4.21 has no single "advisory to exposed
+  SBOMs" call:
+  1. advisory or CVE to affected purls;
+  2. `GET /api/v2/sbom/by-package?purl=…` for the SBOMs that hold each one.
+
+  Step 2 may add a label filter (`&q=labels:…`), but the core does not
+  filter by environment there. It joins the complete SBOM set with observed
+  instances (fail-closed rule 6).
+- **Uploads:**
+  - server ids are server-generated;
+  - a byte-identical re-upload returns the same id but ignores its labels;
+  - `GET /api/v2/sbom/sha256:<hex>` is the idempotency key;
+  - labels are set with `PATCH` (merge) or `PUT` (replace);
+  - there is no replace operation;
+  - `DELETE` answers 200, then 404.
+- **API surface:** `/api/v2` only (`/api/v1` answers 404). OpenAPI 3.1 is at
+  `/openapi.json`, and the version at `/.well-known/trustify`.
+- **Known issues:** confirmed as listed under
+  [Risks and mitigations](#risks-and-mitigations). The spike also found
+  that product-scoped VEX is flattened, that `analyze` omits `fixed` purls,
+  and that `GET /api/v2/purl` returns duplicate status rows.
+
+The spike defined **13 contract-test behaviours** for the TPA adapter:
+
+1. the version gate;
+2. upload and the content-hash lookup;
+3. label semantics;
+4. the positive match;
+5. the negative match, which also guards normalization;
+6. identifier mapping;
+7. VEX non-suppression;
+8. product-scope flattening;
+9. digest handling;
+10. qualifiers;
+11. replace and delete;
+12. duplicate status rows;
+13. the payload limit.
+
+They are recorded in #1566 and become the TPA fake's behaviours and the live
+contract job's canaries in #1559.
 
 ## Risks and mitigations
 
@@ -529,10 +653,12 @@ TPA 2.2 known issues, from the
 
 | Known issue | Effect on this design | Mitigation |
 | --- | --- | --- |
-| CSAF VEX ingestion does not suppress vulnerabilities for `known_not_affected` product statuses (upstream discussion: [trustify#2636](https://github.com/guacsec/trustify/issues/2636)) | False positives: TPA reports a match that the vendor's VEX statement rules out | The core applies VEX from the advisory snapshot it already parses (`parse_csaf_vex` keeps `known_not_affected`). It suppresses a match only when the same snapshot's statement names the exact product and version. Every suppression is logged with the statement. Any doubt keeps the exposure. |
-| Package correlation ignores purl qualifiers | False positives across distribution, architecture or classifier variants with the same name | The core re-checks each TPA match against the full purl in the stored SBOM, and drops only matches the qualifiers rule out (logged). The SBOM normalization step adds the product CPE to `metadata.component`, the documented workaround. |
-| Advisory matching fails for container images identified by `sha256` digest | Image-level advisories, for example a base image named by digest, do not match | Exposure is computed on the packages inside the SBOM. Image identity is joined in the core by digest, not through TPA version ranges. Image-level advisories go through the reference matcher. |
-| No CVSS v4 (also: with several advisories, the first CVSS score is used rather than the highest) | Missing or understated severity | Severity always comes from the core's own parse of the advisory snapshot, never from TPA. Supporting v4 vectors in the parser is part of child (b). |
+| Known issue | Observed on Trustify 0.4.21 | Effect on this design | Mitigation |
+| --- | --- | --- | --- |
+| CSAF VEX ingestion does not suppress vulnerabilities for `known_not_affected` product statuses (upstream discussion: [trustify#2636](https://github.com/guacsec/trustify/issues/2636)) | Confirmed at component and product level. `GET /api/v2/purl/{purl}` shows `not_affected` next to `affected`; the SBOM advisory view and `analyze` still report `affected`. Product-scoped statements are also flattened to the component purl, so they over-match across products. | False positives, including across products | **VEX policy lives in AI-SDLC.** The core applies VEX from the advisory snapshot, through the new normalizer, which keeps `known_not_affected` and the product scope. It suppresses a match only when the snapshot's statement names the exact product and version. Every suppression is logged with the statement. Any doubt keeps the exposure. |
+| Package correlation ignores purl qualifiers | Confirmed for `analyze` and `purl`. `sbom/by-package` needs the exact stored purl, qualifiers included. The production SBOM had no qualified purls. | False positives across classifier, architecture, distribution or registry variants | The core re-checks each match against the full purl in the stored SBOM, and drops only matches the qualifiers rule out (logged). Reverse queries send purls exactly as stored. SBOM normalization adds the product CPE to `metadata.component`, the documented workaround. |
+| Advisory matching fails for container images identified by `sha256` digest | Exact `pkg:oci` digest statuses match only that digest. A range over digests (`vers:generic/<sha256:…`) matched every digest, because digests are compared as ordered versions. | False positives from any range or "fixed in" semantics over digests | Exposure is computed on the packages inside the SBOM. Image identity is joined in the core by exact digest. The digest is carried as a `digest` label. Only exact statuses are used for `pkg:oci`, never ranges. |
+| No CVSS v4 (also: with several advisories, the first CVSS score is used rather than the highest) | Not exercised | Missing or understated severity | Severity always comes from the core's own parse of the advisory snapshot, never from TPA. The normalizer reads v4 vectors. |
 
 Other risks:
 
@@ -545,6 +671,13 @@ Other risks:
   negative answer without full coverage.
 - **Index versus platform digests.** The resolver records both. An
   uninventoried running digest is reported, never ignored.
+- **Un-normalized SBOMs do not match.** syft's guessed Maven groupId
+  (`pkg:maven/io.opentelemetry.api/...`) got zero matches. Normalization
+  (`tools/sbom_quarkus_coordinates.py` today) stays mandatory before upload.
+  The contract tests keep a negative case that guards it.
+- **SBOM size.** The Trustify server rejects payloads above 2 MiB by
+  default. Larger SBOMs need the server limit raised. Until then the adapter
+  reports `invalid-input`, never a silent skip.
 - **Credential spread.** Each adapter adds one credential: the TPA OIDC
   client, kubeconfigs, the RHACS token. Each is file-mounted, host-confined,
   read-only where the product allows it (Kubernetes `get`/`list`/`watch`,
@@ -553,8 +686,13 @@ Other risks:
 - **Scale.** Instance listing is bounded per cluster, and the TPA queries
   use `query-by-package` rather than enumeration. Bounds and truncation are
   reported as `incomplete`, never as completeness.
-- **The TPA SBOM label mirror is unverified.** The spike decides it. Nothing
-  depends on it.
+- **Identifier mapping.** TPA keys vulnerabilities by CVE. A GHSA id is an
+  advisory identifier, and `/api/v2/vulnerability/GHSA-…` answers 404. The
+  adapter maps between GHSA and CVE from the advisory snapshot's aliases.
+- **Authentication was not exercised.** The spike ran with authentication
+  disabled. The OIDC client-credentials flow and its scopes
+  (`create:document`, `read:document`, `update:document`,
+  `delete:document`) are verified in #1559 before any shared install.
 - **Ortelius remains insecure by design** (anonymous writes). As an optional
   adapter it stays behind network isolation, and its records are `pushed`
   evidence only.
