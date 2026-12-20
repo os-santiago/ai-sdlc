@@ -200,7 +200,9 @@ func serveServer(store *modelmailbox.Store, id modelmailbox.Identity, wait time.
 	}
 	if o.modelCalls != 0 {
 		marker := executor.CallBudget{Version: executor.CallBudgetVersion, PodUID: id.PodUID, Calls: o.modelCalls}
-		if err := server.LimitCalls(o.modelCalls, func() error { return executor.PublishCallBudget(o.control, marker) }); err != nil {
+		if err := server.LimitCalls(o.modelCalls, func(ctx context.Context) error {
+			return executor.PublishCallBudget(ctx, o.control, marker)
+		}); err != nil {
 			return nil, err
 		}
 	}

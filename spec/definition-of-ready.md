@@ -82,6 +82,22 @@ These rules map 1:1 onto intake validators — e.g. the intake reusable
 workflow (`ai-sdlc-intake.yml`) SHOULD evaluate R1–R6 and apply
 `scc:not-ready` on failure.
 
+The AC section runs to the next heading of the same or a higher level:
+a deeper `###` sub-heading inside it — `Out of scope`, `Notes` — is read
+as part of the section, and the bullets under it count as criteria
+(#1347). An issue written before that reading may therefore re-extract
+differently, and in-flight work can see a readiness change on its next
+fresh extraction.
+
+Unlike the tolerated headings, the canonical section's extent does not skip
+fenced code: inside a fence, a line that starts with `#` and a space at the
+section's level or higher (a shell comment such as `# install` under
+`## Acceptance criteria`) ends the section there, and bullet-shaped lines
+count as criteria — wherever the block sits in the section, so listing the
+criteria first does not keep its lines out. Move the block under a later
+heading of the same or a higher level, or keep `#`-headed and
+bullet-shaped lines out of it.
+
 R4's floor and the atomicity ceiling now have a schema home
 (`ai-sdlc.schema.json`): `triggers.min_body_length` (default 120, matching
 R4) and `triggers.acceptance_criteria.{min,max}` (`min` default 1, matching

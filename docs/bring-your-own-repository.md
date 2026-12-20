@@ -278,9 +278,38 @@ To find the pulls, search the required workflow's last log for `Pulling docker
 image`, `Pulling from` or `docker.io/`. `init-manifest`'s review notes warn
 when a verified module's tests pull container images (Testcontainers, or a
 framework's container services such as Quarkus Dev Services) and the required
-check's workflow names no image-name override and runs no registry login
-step. The warning is advice only: onboarding still proposes the manifest,
+check's job names no image-name override that covers them and runs no
+registry login step. A `*_DEVSERVICES_IMAGE_NAME` variable counts only for
+its own service (the datasource, Kafka or MongoDB), and for a job that calls a
+local reusable workflow the called jobs that run the tests are checked, each
+with its own environment. The warning is advice only: onboarding still proposes the manifest,
 and the merge controller's infrastructure retry still applies.
+
+The scan reads the workflow as the runner receives it, with the standard
+library only. It decodes YAML scalars first (plain, quoted, literal `|` and
+folded `>`, with their escapes, comments and line folding), then reads each
+`run:` value as shell words. A login counts by an allowlist that fails
+closed: a `docker/login-action` step, or a `docker login` command (after
+`sudo` or `env` with known options) that is a simple top-level command,
+in a step's own `run:` value (bash or sh only, also through `defaults.run.shell`
+of the job or the workflow; not in a step with `if:` or `continue-on-error:`), before any `&&`, `||`,
+`&`, group, reserved word or substitution, where every earlier command is
+an external program (not a dynamic name such as `$cmd`; redirections are
+read first, so `>/dev/null exit 0` is `exit`) or one of the builtins `cd`, `echo`, `printf` (not
+`-v`), `export`, `:`, `true`, `test`, `[`, `pwd`, `umask` or `set` with
+only `-e`, `-u`, `-x`, `-o pipefail` or `--` (any other builtin, such as
+`command exit`, `builtin`, `trap` or `unset`, ends the credit), or in the
+script's last list when it joins such commands by `&&` only (a failed item
+there fails the step). Anything else does not
+count, even where Bash would log in: text after a shell comment or inside an
+argument (`echo "docker login"`), `if docker login`, `{ docker login; }`,
+`! docker login`, `bash -c "docker login"`, `timeout 5 docker login`, a login
+inside `$( )`, or after `true || set -n`. A malformed script counts nothing. It decodes a strict subset
+of YAML. A node it cannot decode with certainty, such as a flow mapping
+(`{run: ...}`), an alias, a custom tag, an explicit block indentation
+indicator or an unclosed quote, proves nothing, so the warning stays (fail
+closed). Write the login as an ordinary `run:` or `uses:` step if such a
+warning is wrong.
 
 ## 4. Check it locally before installing
 

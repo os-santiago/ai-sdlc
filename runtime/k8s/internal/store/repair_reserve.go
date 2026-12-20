@@ -23,8 +23,9 @@ const (
 	// one CI tool run and the final answer.
 	RepairReserveMinCalls = 6
 	// repairReserveDivisor sets the reserve's share of a larger budget: a
-	// quarter (16 of the 64-call cap, so the first attempt gets 48 calls and
-	// keeps the profile's 64 SCC steps; 12 of 48, 8 of 32).
+	// quarter (16 of the 64-call cap — model calls, not steps; SCC counts
+	// every tool as a step — so the first attempt gets 48 calls; 12 of 48,
+	// 8 of 32).
 	repairReserveDivisor = 4
 )
 

@@ -128,6 +128,12 @@ It finds a shortfall when:
   exceeds its free space. Paths on one filesystem share its free space.
 - **Unreadable memory:** without a readable `/proc/meminfo` (a non-Linux
   host), the memory is reported as `not observed`.
+- **Unreadable disk:** for a new cluster, a storage path that cannot be
+  read — for example a rootful container storage root
+  (`/var/lib/containers/storage`) seen by a non-root user — is reported as
+  `diskUnreadable` and counts as a shortfall, like missing free space. Only
+  a path that does not exist yet falls back to the nearest existing
+  ancestor.
 
 A CPU estimate above the host's CPUs is always only a warning. Too few CPUs
 slow the work down but kill nothing.
