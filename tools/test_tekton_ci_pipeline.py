@@ -3246,6 +3246,17 @@ class ImageSBOMTests(unittest.TestCase):
             self.assertIn('sbom: the document is not valid JSON', run.stderr)
             self.assertFalse(Path(directory, 'refused.json').exists())
 
+    def test_encoded_separators_and_surrogate_pairs_count_as_maven_packages(self):
+        for purl in ('pkg:maven/g/a@1#sub%23path', 'pkg:maven/g/a@1?type=a%3Db',
+                     'pkg:maven/g/a@1?type=\\ud83d\\ude00', 'pkg:maven/g/a@1#\\ud83d\\ude00'):
+            parsed = json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST, maven=0))
+            parsed['components'].insert(0, {'type': 'library', 'name': 'a', 'version': '1', 'purl': 'PURL'})
+            document = (json.dumps(parsed, indent=2) + '\n').replace('"PURL"', '"%s"' % purl)
+            with tempfile.TemporaryDirectory() as directory:
+                result, _ = self.sbom(directory, document)
+                self.assertEqual(result.returncode, 0, (purl, result.stderr))
+                self.assertIn('(1 Maven)', result.stdout, purl)
+
     def test_a_qualified_maven_purl_counts_as_a_maven_package(self):
         parsed = json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST, maven=0))
         parsed['components'].insert(0, {'type': 'library', 'name': 'core', 'version': '1.0',
@@ -3313,8 +3324,20 @@ class ImageSBOMTests(unittest.TestCase):
                             'version': 'pkg:maven/g/a@\n', 'all parts': 'pkg:maven/ / @ ',
                             'qualifier value': 'pkg:maven/io.quarkus/core@1.0?type=',
                             'subpath': 'pkg:maven/io.quarkus/core@1.0#..', 'empty subpath': 'pkg:maven/io.quarkus/core@1.0#',
-                            'extra namespace segment': 'pkg:maven/io/quarkus/core@1.0'}.items():
+                            'extra namespace segment': 'pkg:maven/io/quarkus/core@1.0',
+                            'raw # in the subpath': 'pkg:maven/g/a@1#sub#path',
+                            'raw = in a qualifier value': 'pkg:maven/g/a@1?type==',
+                            'raw = inside a qualifier value': 'pkg:maven/g/a@1?type=a=b',
+                            'raw @ in the version': 'pkg:maven/g/a@1@2',
+                            'raw ? in the subpath': 'pkg:maven/g/a@1#sub?x',
+                            'raw & in the subpath': 'pkg:maven/g/a@1#sub&x'}.items():
             cases['maven purl %s only' % field] = dict(document=with_purls(purl))
+        # Lone surrogates: valid JSON escapes that no UTF-8 can carry.
+        for field, purl in {'high surrogate in the version': 'pkg:maven/g/a@\\ud800',
+                            'low surrogate in the version': 'pkg:maven/g/a@1\\udc00',
+                            'high surrogate in a qualifier value': 'pkg:maven/g/a@1?type=\\ud83d',
+                            'low surrogate in the subpath': 'pkg:maven/g/a@1#\\ude00'}.items():
+            cases['maven purl %s' % field] = dict(document=with_purls('PURL').replace('"PURL"', '"%s"' % purl))
         messages = {'no digest': 'no pushed image digest', 'malformed digest': 'no pushed image digest',
                     'layout of another image': 'OCI layout does not hold', 'commit time': 'commit-time must be',
                     'spec version': 'not CycloneDX 1.5', 'format': 'not CycloneDX 1.5', 'another image': 'does not describe',

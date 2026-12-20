@@ -368,7 +368,8 @@ spec:
         and so is one without a Maven package (a purl
         pkg:maven/<groupId>/<artifactId>@<version>, each part non-empty, with
         optional key=value qualifiers and a subpath; every part, raw and
-        percent-decoded, free of whitespace and control characters). A component is rewritten only when all of
+        percent-decoded, free of whitespace, control characters and lone
+        surrogates, with no raw # ? @ & = inside a part). A component is rewritten only when all of
         these hold; anything that does not match exactly is left as syft wrote it:
 
         - syft's java-archive-cataloger found it at exactly one
@@ -424,6 +425,7 @@ spec:
         BOUNDARY = re.compile(r'-[0-9]')
         QUALIFIER_KEY = re.compile(r'[A-Za-z0-9._-]+')
         PERCENT = re.compile(r'%(?![0-9A-Fa-f]{2})')
+        RAW_SEPARATORS = '#?@&='
 
 
         class Refused(Exception):
@@ -510,14 +512,17 @@ spec:
 
         def _clean(text):
             """No whitespace or control character: C0, DEL, C1 (category Cc), any
-            character str.isspace() accepts, or a Unicode separator (Zs, Zl, Zp)."""
-            return not any(c.isspace() or unicodedata.category(c) in ('Cc', 'Zs', 'Zl', 'Zp') for c in text)
+            character str.isspace() accepts, or a Unicode separator (Zs, Zl, Zp);
+            and no lone surrogate (category Cs: the text must encode as UTF-8)."""
+            return not any(c.isspace() or unicodedata.category(c) in ('Cc', 'Cs', 'Zs', 'Zl', 'Zp') for c in text)
 
 
         def _segment(raw):
-            """A purl segment decoded, or None: every % starts a two-digit escape,
-            the escapes decode to UTF-8, and the result is non-empty and clean."""
-            if not raw or PERCENT.search(raw):
+            """A purl segment decoded, or None: no raw separator (# ? @ & =; they
+            must be percent-encoded inside a segment), every % starts a two-digit
+            escape, the escapes decode to UTF-8, and the result is non-empty and
+            clean."""
+            if not raw or any(c in RAW_SEPARATORS for c in raw) or PERCENT.search(raw):
                 return None
             try:
                 value = urllib.parse.unquote(raw, encoding='utf-8', errors='strict')
@@ -545,7 +550,7 @@ spec:
             if not at or _segment(version) is None or '/' in version:
                 return False
             parts = path.split('/')
-            return len(parts) == 2 and all('@' not in part and _segment(part) is not None for part in parts)
+            return len(parts) == 2 and all(_segment(part) is not None for part in parts)
 
 
         def correct(component):

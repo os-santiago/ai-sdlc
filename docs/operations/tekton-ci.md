@@ -316,7 +316,9 @@ read the SBOM yet; a later slice verifies it at the release stage.
    package, meaning a purl `pkg:maven/<groupId>/<artifactId>@<version>` with
    optional `key=value` qualifiers and a subpath, every part non-empty and,
    raw and percent-decoded, free of whitespace and control characters (C0,
-   DEL, C1, Unicode spaces and separators), at most 16 MiB)
+   DEL, C1, Unicode spaces and separators) and of lone surrogates, with no
+   raw `#`, `?`, `@`, `&` or `=` inside a part (percent-encode them), at
+   most 16 MiB)
    and corrects
    the guessed Maven coordinates ([Maven coordinates](#maven-coordinates)).
    syft writes a random `serialNumber` and the scan time; the step replaces
