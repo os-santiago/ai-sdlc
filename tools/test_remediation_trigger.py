@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
@@ -361,7 +362,7 @@ class Credentials(Fixture):
         self.assertIsNone(log)
         self.assertIn('Ortelius login on ortelius.test failed with HTTP 401', output)
         self.assertNotIn('not-the-password', output)
-        self.assertFalse([r for r in self.opener.requests if r['url'].startswith('https://lightwell.test')],
+        self.assertFalse([r for r in self.opener.requests if urllib.parse.urlsplit(r['url']).hostname == 'lightwell.test'],
                          'no advisory is fetched before the inventory login succeeds')
 
     def test_wrong_lightwell_token_fails(self):
