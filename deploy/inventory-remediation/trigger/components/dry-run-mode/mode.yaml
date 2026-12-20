@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: remediation-trigger-mode
+  labels:
+    app.kubernetes.io/name: remediation-trigger
+data:
+  mode: dry-run

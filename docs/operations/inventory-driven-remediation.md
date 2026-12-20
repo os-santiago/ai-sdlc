@@ -558,6 +558,46 @@ Other decisions are:
 Review a decision log (`kubectl logs`) before switching to `dry-run`, then to
 `create`.
 
+**Overlays and components** ([`deploy/inventory-remediation/trigger/`](../../deploy/inventory-remediation/trigger/)).
+The example is also a Kustomize base, so no install edits it by hand:
+
+| Path | Effect |
+| --- | --- |
+| `base` | The example, with the per-install values (`feed-url`, `intake-login`, `ortelius-url`, `mode`, `ortelius-user`) read from the `remediation-trigger-params` ConfigMap and expanded into the arguments (`$(FEED_URL)`). No Ortelius login: it is not a security boundary, and the demo install has no dedicated user. |
+| `kubernetes` | kind and vanilla Kubernetes: the base as is (fixed non-root identity 65532, DNS on 53/5353). |
+| `openshift` | No `runAsUser`, `runAsGroup` or `fsGroup` (restricted-v2 assigns them), and DNS egress to the `dns-default` pods in `openshift-dns` on 5353. |
+| `components/ortelius-login` | Adds `--ortelius-user`/`--ortelius-password-file` and mounts Secret `remediation-trigger-ortelius`. |
+| `components/dry-run-mode` | `--mode dry-run`. |
+| `components/create-mode` | `--mode create`, plus `--issues-token-file` and the `ai-sdlc-publication-client` mount. Plan and dry-run never mount it. |
+
+Every patch that removes or replaces an indexed argument, volume or egress
+rule tests the whole entry first (JSON patch `test`), so a change of the
+example breaks the build instead of patching the wrong entry. Each mode
+component also creates the `remediation-trigger-mode` ConfigMap, so
+combining `dry-run-mode` and `create-mode` (in either order) fails the build
+instead of mixing their effects. Render one with a small overlay of your
+own, for example:
+
+```yaml
+# kustomization.yaml next to a checkout of this repository
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ai-sdlc-runtime
+resources:
+  - ai-sdlc/deploy/inventory-remediation/trigger/openshift
+components:
+  - ai-sdlc/deploy/inventory-remediation/trigger/components/dry-run-mode
+configMapGenerator:
+  - name: remediation-trigger-params
+    behavior: merge
+    literals:
+      - feed-url=https://lightwell-sim-lightwell-sim.apps.<cluster-domain>/csaf/v2/vex/feed.json
+      - intake-login=<the actorLogin of ai-sdlc-github-client>
+```
+
+The code and configuration ConfigMaps and the Lightwell token Secret are still
+created as described above.
+
 ## Security
 
 - **Credentials.** All credentials are files:
