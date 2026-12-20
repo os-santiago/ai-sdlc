@@ -92,6 +92,15 @@ class CIFailureRepairCLITests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'CI-failure repair requires'):
             install.main(['plan', '--profile', 'verification', '--repository', 'os-santiago/homedir', '--ci-failure-repair'])
 
+    def test_flag_enables_the_shared_derivation(self):
+        # A derived CI-failure round needs the repair-external-review grant on
+        # the release manager identity and the pull-request write on the
+        # publication client, so the flag forwards to external_review at both
+        # call sites (docs/operations/ci-failure-repair.md).
+        source = (install.ROOT / 'tools/install.py').read_text()
+        shared = "external_review=bool(args.external_review_repair or getattr(args, 'ci_failure_repair', None))"
+        self.assertEqual(source.count(shared), 2)
+
 
 class CIFailureRepairChartTests(unittest.TestCase):
     def test_chart_renders_the_policy_only_when_set(self):
@@ -118,6 +127,30 @@ class CIFailureRepairChartTests(unittest.TestCase):
         data, changed = merge_config(ciFailureRepairJSON=policy)
         self.assertEqual(data['ci-failure-repair.json'], policy)
         self.assertNotEqual(changed, checksum)
+
+    def test_chart_enables_the_shared_derivation_for_ci_rounds(self):
+        # ciFailureRepairJSON alone turns on AI_SDLC_EXTERNAL_REVIEW and the
+        # repair-external-review relay route, so a recorded round can derive
+        # without the external review feature enabled (issue #964).
+        import os
+        import yaml
+        import test_publication_install
+        if not os.environ.get('AI_SDLC_TEST_HELM') and __import__('shutil').which('helm') is None:
+            self.skipTest('helm required')
+        renderer = test_publication_install.PublicationInstallTests()
+
+        def config(**merge):
+            result = renderer.render(True, merge=dict({'enabled': True, 'configJSON': '{}'}, **merge))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            docs = [d for d in yaml.safe_load_all(result.stdout) if d]
+            return next(d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'].endswith('-config'))['data']
+        data = config()
+        self.assertNotIn('AI_SDLC_EXTERNAL_REVIEW', data)
+        self.assertNotIn('repair-external-review', json.loads(data['AI_SDLC_RELAY_ROUTES']))
+        policy = json.dumps(install.ci_failure_repair_policy(), sort_keys=True)
+        data = config(ciFailureRepairJSON=policy)
+        self.assertEqual(data['AI_SDLC_EXTERNAL_REVIEW'], 'true')
+        self.assertIn('repair-external-review', json.loads(data['AI_SDLC_RELAY_ROUTES']))
 
     def test_chart_value_is_declared_and_empty_by_default(self):
         root = install.ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime'
