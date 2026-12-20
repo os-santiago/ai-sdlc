@@ -1,0 +1,186 @@
+{
+  "comment": "Maven update markers (issue #1570). tools/maven_update.py parse_marker (the intake and the maven-update task) and the runtime's parser must agree on every case: want is the canonical plan a body names, or null when it names none.",
+  "cases": [
+    {
+      "label": "platform via property in an issue body",
+      "body": "Upgrade it.\n\n<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"platform\",\"coordinates\":\"io.quarkus.platform:quarkus-bom\",\"property\":\"quarkus.platform.version\",\"from\":\"3.32.1\",\"to\":\"3.33.5\"}]} -->\n<!-- ai-sdlc-finding: x -->\n",
+      "want": {
+        "pipeline": "ai-sdlc-maven-update",
+        "module": ".",
+        "edits": [
+          {
+            "kind": "platform",
+            "coordinates": "io.quarkus.platform:quarkus-bom",
+            "property": "quarkus.platform.version",
+            "from": "3.32.1",
+            "to": "3.33.5"
+          }
+        ]
+      }
+    },
+    {
+      "label": "direct dependency in a module",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->",
+      "want": {
+        "pipeline": "ai-sdlc-maven-update",
+        "module": "rest-villains",
+        "edits": [
+          {
+            "kind": "dependency",
+            "coordinates": "org.apache.commons:commons-text",
+            "from": "1.9",
+            "to": "1.10.0"
+          }
+        ]
+      }
+    },
+    {
+      "label": "advised BOM import",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"bom-import\",\"coordinates\":\"io.opentelemetry:opentelemetry-bom\",\"to\":\"1.67.0\",\"before\":\"io.quarkus.platform:quarkus-bom\"}]} -->\r\n",
+      "want": {
+        "pipeline": "ai-sdlc-maven-update",
+        "module": ".",
+        "edits": [
+          {
+            "kind": "bom-import",
+            "coordinates": "io.opentelemetry:opentelemetry-bom",
+            "to": "1.67.0",
+            "before": "io.quarkus.platform:quarkus-bom"
+          }
+        ]
+      }
+    },
+    {
+      "label": "version property",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"a/b\",\"edits\":[{\"kind\":\"property\",\"property\":\"jackson.version\",\"from\":\"2.17.0\",\"to\":\"2.17.1\"}]} -->\n",
+      "want": {
+        "pipeline": "ai-sdlc-maven-update",
+        "module": "a/b",
+        "edits": [
+          {
+            "kind": "property",
+            "property": "jackson.version",
+            "from": "2.17.0",
+            "to": "2.17.1"
+          }
+        ]
+      }
+    },
+    {
+      "label": "platform literal",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"platform\",\"coordinates\":\"io.quarkus.platform:quarkus-bom\",\"from\":\"3.32.1\",\"to\":\"3.33.5\"}]} -->",
+      "want": {
+        "pipeline": "ai-sdlc-maven-update",
+        "module": ".",
+        "edits": [
+          {
+            "kind": "platform",
+            "coordinates": "io.quarkus.platform:quarkus-bom",
+            "from": "3.32.1",
+            "to": "3.33.5"
+          }
+        ]
+      }
+    },
+    {
+      "label": "no marker",
+      "body": "<!-- ai-sdlc-finding: x -->",
+      "want": null
+    },
+    {
+      "label": "two markers",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->\n<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "not on its own line",
+      "body": "text <!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "two on one line",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} --><!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "non-canonical spacing",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\": \"ai-sdlc-maven-update\", \"module\": \"rest-villains\", \"edits\": [{\"kind\": \"dependency\", \"coordinates\": \"org.apache.commons:commons-text\", \"from\": \"1.9\", \"to\": \"1.10.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "non-canonical key order",
+      "body": "<!-- ai-sdlc-maven-update: {\"module\":\"rest-villains\",\"pipeline\":\"ai-sdlc-maven-update\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "duplicate key",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[]} -->",
+      "want": null
+    },
+    {
+      "label": "other pipeline",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-npm-lock-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "parent module segment",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"../x\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "absolute module",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"/x\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "no edits",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[]} -->",
+      "want": null
+    },
+    {
+      "label": "unknown kind",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"parent\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "extra edit key",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\",\"scope\":\"test\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "missing from",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "snapshot target",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0-SNAPSHOT\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "interpolated coordinates",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"${g}:a\",\"from\":\"1.9\",\"to\":\"1.10.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "reserved property",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"a/b\",\"edits\":[{\"kind\":\"property\",\"property\":\"project.version\",\"from\":\"2.17.0\",\"to\":\"2.17.1\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "no change",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.9\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "same target twice",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"rest-villains\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.10.0\"},{\"kind\":\"dependency\",\"coordinates\":\"org.apache.commons:commons-text\",\"from\":\"1.9\",\"to\":\"1.11.0\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "bom-import before itself",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"bom-import\",\"coordinates\":\"io.opentelemetry:opentelemetry-bom\",\"to\":\"1.67.0\",\"before\":\"io.opentelemetry:opentelemetry-bom\"}]} -->",
+      "want": null
+    }
+  ]
+}

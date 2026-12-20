@@ -547,6 +547,28 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(len(issues.MARKER.findall(body)), 1)
         self.assertNotIn('ai-sdlc-lock-update', body)
 
+    def test_armed_upgrade_carries_the_deterministic_maven_update_marker(self):
+        import maven_update
+        [issue] = plan(policy=ENABLED)['issues']
+        expected = {'pipeline': 'ai-sdlc-maven-update', 'module': 'rest-villains', 'edits': [
+            {'kind': 'dependency', 'coordinates': 'org.apache.commons:commons-text', 'from': '1.9', 'to': '1.10.0'}]}
+        self.assertEqual(issue['mavenUpdate'], expected)
+        self.assertEqual(maven_update.parse_marker(issue['body']), expected)
+        self.assertIn(issues.MAVEN_UPDATE_NOTE, issue['body'])
+
+    def test_unarmed_grouped_maven_issues_plan_no_deterministic_edit(self):
+        [issue] = plan()['issues']
+        self.assertNotIn('ai-sdlc-maven-update', issue['body'])
+        self.assertNotIn('mavenUpdate', issue)
+
+    def test_an_edit_outside_the_marker_grammar_files_the_prose_handoff_only(self):
+        self.assertEqual(issues.maven_update_plan('a/../pom.xml', [
+            {'kind': 'dependency', 'coordinates': 'a:b', 'from': '1', 'to': '2'}]), ([], None))
+        self.assertEqual(issues.maven_update_plan('pom.xml', [
+            {'kind': 'dependency', 'coordinates': 'a:b', 'from': '1', 'to': '2-SNAPSHOT'}]), ([], None))
+        self.assertEqual(issues.maven_update_plan('build.gradle', [
+            {'kind': 'dependency', 'coordinates': 'a:b', 'from': '1', 'to': '2'}]), ([], None))
+
     def test_unknown_advisories_get_a_version_regression_test(self):
         document = sample()
         document['vulnerabilities'][0]['cve'] = 'CVE-2099-0001'
