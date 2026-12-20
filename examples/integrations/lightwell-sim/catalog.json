@@ -1,0 +1,54 @@
+{
+  "schema": "ai-sdlc.lightwell-sim-catalog/v1",
+  "simulated": true,
+  "comment": "SIMULATED Lightwell advisory catalog for the AI-SDLC demo. Each entry restates a REAL public upstream advisory (cited under upstream); the Lightwell id, product statuses and remediation text are illustrative. Not published by Lightwell, Red Hat or IBM.",
+  "advisories": [
+    {
+      "id": "LW-2026-0001",
+      "title": "OpenTelemetry Java API: quadratic CPU consumption in W3C tracestate parsing",
+      "summary": "io.opentelemetry:opentelemetry-api before 1.67.0 can spend quadratic CPU time parsing crafted W3C tracestate headers (denial of service). Fixed in 1.67.0.",
+      "details": "The W3C trace-context propagator in OpenTelemetry Java (W3CTraceContextPropagator.extract) split tracestate headers with a regular expression whose backtracking takes quadratic time on long runs of spaces or tabs without a following comma. An unauthenticated client whose headers reach the propagator can cause excessive CPU use and block the calling thread, which may affect other connections when extraction runs on a shared event-loop thread. Version 1.67.0 replaces the regular expression with literal comma scanning and explicit whitespace trimming. Upstream workaround when an upgrade is not possible: reject or strip oversized tracestate headers before extraction.",
+      "initialReleaseDate": "2026-12-20T00:00:00Z",
+      "currentReleaseDate": "2026-12-20T00:00:00Z",
+      "revision": "1",
+      "upstream": {
+        "ghsa": "GHSA-ccrj-gw8r-854m",
+        "cve": "CVE-2026-118259",
+        "url": "https://github.com/advisories/GHSA-ccrj-gw8r-854m",
+        "published": "2026-10-28T21:07:40Z",
+        "references": [
+          "https://osv.dev/vulnerability/GHSA-ccrj-gw8r-854m",
+          "https://github.com/open-telemetry/opentelemetry-java/security/advisories/GHSA-ccrj-gw8r-854m",
+          "https://github.com/open-telemetry/opentelemetry-java/pull/8914",
+          "https://github.com/open-telemetry/opentelemetry-java/releases/tag/v1.67.0"
+        ]
+      },
+      "cwe": {
+        "id": "CWE-1333",
+        "name": "Inefficient Regular Expression Complexity"
+      },
+      "cvss": {
+        "version": "3.1",
+        "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L",
+        "baseScore": 5.3,
+        "baseSeverity": "MEDIUM"
+      },
+      "package": {
+        "purl": "pkg:maven/io.opentelemetry/opentelemetry-api",
+        "vendor": "OpenTelemetry",
+        "name": "OpenTelemetry Java API"
+      },
+      "knownAffected": ["1.62.0"],
+      "fixed": ["1.67.0"],
+      "affectedRange": {
+        "introduced": "0",
+        "fixed": "1.67.0"
+      },
+      "remediation": {
+        "category": "vendor_fix",
+        "details": "Upgrade to 1.67.0.",
+        "url": "https://github.com/open-telemetry/opentelemetry-java/releases/tag/v1.67.0"
+      }
+    }
+  ]
+}

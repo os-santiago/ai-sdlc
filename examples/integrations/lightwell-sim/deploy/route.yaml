@@ -1,0 +1,17 @@
+# HTTPS is terminated at the OpenShift router (edge); plain HTTP on the Route is refused, so the
+# bearer token never crosses the network unencrypted outside the cluster.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: lightwell-sim
+  labels:
+    app.kubernetes.io/name: lightwell-sim
+spec:
+  to:
+    kind: Service
+    name: lightwell-sim
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: None

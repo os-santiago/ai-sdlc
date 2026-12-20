@@ -94,6 +94,10 @@ Start here:
 - [Lightwell intake demo](operations/vulnerability-intake-lightwell-demo.md):
   the simulated Lightwell provider (CSAF 2.0 VEX) filing an armed dependency
   upgrade for the factory to deliver.
+- [Inventory-driven remediation](operations/inventory-driven-remediation.md):
+  a simulated Lightwell advisory feed (CSAF 2.0, ROLIE, OSV), Ortelius as the
+  deployment and SBOM inventory, and a deterministic trigger that hands only
+  deployed, owned components to the intake.
 - [CRA alignment matrix](compliance/cra-alignment.md): EU CRA requirements
   mapped to real repository controls with honest implementation status, plus
   the incident-reporting runbook shape.
