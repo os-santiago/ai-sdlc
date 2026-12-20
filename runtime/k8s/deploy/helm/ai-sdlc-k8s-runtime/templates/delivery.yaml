@@ -307,6 +307,10 @@ metadata:
     {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
+  # The wildcard version keeps status.typeChecking empty (the API server
+  # type-checks no wildcard rule). Narrowing it to tekton.dev/v1 waits on
+  # evidence that the installed Tekton converts v1beta1 requests so the
+  # default matchPolicy Equivalent still matches them (#1429 follow-up).
   matchConstraints:
     resourceRules:
       - apiGroups: [tekton.dev]
@@ -386,10 +390,14 @@ metadata:
     {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
+  # Deployments are served only as apps/v1, so the default matchPolicy
+  # Equivalent keeps the match identical; a wildcard version would keep
+  # status.typeChecking empty (the API server type-checks no wildcard rule,
+  # #1429).
   matchConstraints:
     resourceRules:
       - apiGroups: [apps]
-        apiVersions: ["*"]
+        apiVersions: ["v1"]
         operations: [UPDATE]
         resources: [deployments]
   matchConditions:
