@@ -291,9 +291,11 @@ folded `>`, with their escapes, comments and line folding), then reads each
 `run:` value as shell words. A login counts by an allowlist that fails
 closed: a `docker/login-action` step, or a `docker login` command (after
 `sudo` or `env` with known options) that is a simple top-level command,
-in a step's own `run:` value (bash or sh only), before any `&&`, `||`,
+in a step's own `run:` value (bash or sh only, also through `defaults.run.shell`
+of the job or the workflow; not in a step with `if:` or `continue-on-error:`), before any `&&`, `||`,
 `&`, group, reserved word or substitution, where every earlier command is
-an external program or one of the builtins `cd`, `echo`, `printf` (not
+an external program (not a dynamic name such as `$cmd`; redirections are
+read first, so `>/dev/null exit 0` is `exit`) or one of the builtins `cd`, `echo`, `printf` (not
 `-v`), `export`, `:`, `true`, `test`, `[`, `pwd`, `umask` or `set` with
 only `-e`, `-u`, `-x`, `-o pipefail` or `--` (any other builtin, such as
 `command exit`, `builtin`, `trap` or `unset`, ends the credit), or in the

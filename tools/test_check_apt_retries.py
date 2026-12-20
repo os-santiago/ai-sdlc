@@ -558,15 +558,19 @@ class ShellDifferentialRules(unittest.TestCase):
 BASH = shutil.which('bash')
 # The apt-get stub reads the apt config files at the moment it runs.
 # The apt-get stub reads the config as apt does at the moment it runs: the
-# parts directory, then apt.conf; the last Acquire::Retries (any case) wins
+# parts directory (names apt loads, in C order), then /etc/apt/apt.conf; the last Acquire::Retries (any case) wins
 # and must start with a positive digit.
 APT_STUB = ('#!/bin/sh\n'
-            'v=$(cat apt.conf.d/* apt.conf 2>/dev/null | grep -oiE \'Acquire::Retries[[:space:]]+"?[^";[:space:]]*\''
-            ' | tail -n 1)\n'
+            'export LC_ALL=C\n'
+            'files=$(for f in "$APT_ROOT"/apt.conf.d/*; do n=${f##*/}\n'
+            '  case "$n" in *[!A-Za-z0-9_.-]*) continue;; *.conf) ;; *.*) continue;; esac\n'
+            '  [ -f "$f" ] && printf \'%s\\n\' "$f"; done)\n'
+            'v=$(for f in $files "$APT_ROOT/apt.conf"; do [ -f "$f" ] && cat "$f" && echo; done 2>/dev/null'
+            ' | grep -oiE \'Acquire::Retries[[:space:]]+"?[^";[:space:]]*\' | tail -n 1)\n'
             'if printf \'%s\' "$v" | grep -Eq \'[[:space:]]"?[1-9]\'; then\n'
             '  echo covered >> "$STUB_LOG"\nelse\n  echo bare >> "$STUB_LOG"\nfi\n')
-WRITES = ("printf 'Acquire::Retries \"5\";\\n' > apt.conf.d/80retries",
-          "printf 'Acquire::Retries \"5\";\\n' | tee apt.conf > /dev/null")
+WRITES = ("printf 'Acquire::Retries \"5\";\\n' > /etc/apt/apt.conf.d/80retries",
+          "printf 'Acquire::Retries \"5\";\\n' | tee /etc/apt/apt.conf > /dev/null")
 
 
 def guarded_forms(action):
@@ -613,27 +617,28 @@ ALLOWLIST_FALSE_FINDINGS = {
 def bash_covered(*scripts, files=None):
     """The reference: Bash runs each script (`-eo pipefail`) in turn, as
     the steps of a job or the RUN lines of a stage, in one empty directory
-    with an apt-get stub that checks the config files at the moment it runs;
-    a failing script stops the rest. None when apt-get never ran. files: a
-    dict that receives the directory's apt.conf bytes at the end."""
+    with an apt-get stub that reads the config files as apt loads them at
+    the moment it runs; a failing script stops the rest. /etc/apt in the
+    scripts names a copy inside the directory (never the host's). None when
+    apt-get never ran. files: a dict that receives the main file's bytes."""
     with tempfile.TemporaryDirectory() as directory:
-        stubs = Path(directory, 'bin')
+        stubs, root = Path(directory, 'bin'), Path(directory, 'etc', 'apt')
         stubs.mkdir()
-        Path(directory, 'apt.conf.d').mkdir()
+        (root / 'apt.conf.d').mkdir(parents=True)
         (stubs / 'apt-get').write_text(APT_STUB)
         (stubs / 'apt-get').chmod(0o755)
         log = Path(directory, 'apt.log')
         for number, script in enumerate(scripts):
-            Path(directory, 'step%d.sh' % number).write_text(script + '\n')
+            Path(directory, 'step%d.sh' % number).write_text(script.replace('/etc/apt', str(root)) + '\n')
             done = subprocess.run([BASH, '--noprofile', '--norc', '-eo', 'pipefail', 'step%d.sh' % number],
                                   cwd=directory, env={'PATH': '%s:/usr/bin:/bin' % stubs, 'STUB_LOG': str(log),
-                                                      'HOME': directory},
+                                                      'HOME': directory, 'APT_ROOT': str(root)},
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                   timeout=20)
             if done.returncode:
                 break
-        if files is not None and Path(directory, 'apt.conf').exists():
-            files['apt.conf'] = Path(directory, 'apt.conf').read_bytes()
+        if files is not None and (root / 'apt.conf').exists():
+            files['apt.conf'] = (root / 'apt.conf').read_bytes()
         if not log.exists():
             return None
         return set(log.read_text().split()) == {'covered'}
@@ -651,43 +656,78 @@ def image_covered(*scripts):
     return findings({'Containerfile': BASE + ''.join('RUN %s\n' % script for script in scripts)}) == []
 
 
-# Round 10 (#1516 audit), independent axes. Each write fills apt.conf; the
+# Round 10 (#1516 audit), independent axes. Each write fills /etc/apt/apt.conf; the
 # reference decides whether apt then runs configured.
 WRITE_AXIS = {
-    'printf': "printf 'Acquire::Retries \"5\";\\n' > apt.conf",
-    'printf-lower-case': "printf 'acquire::retries \"3\";\\n' > apt.conf",
-    'printf-two-settings': "printf 'Acquire::Retries \"5\"; Acquire::http::Timeout \"60\";\\n' > apt.conf",
-    'echo': "echo 'Acquire::Retries \"5\";' > apt.conf",
-    'tee': "printf 'Acquire::Retries \"5\";\\n' | tee apt.conf > /dev/null",
+    'printf': "printf 'Acquire::Retries \"5\";\\n' > /etc/apt/apt.conf",
+    'printf-lower-case': "printf 'acquire::retries \"3\";\\n' > /etc/apt/apt.conf",
+    'printf-two-settings': "printf 'Acquire::Retries \"5\"; Acquire::http::Timeout \"60\";\\n' > /etc/apt/apt.conf",
+    'echo': "echo 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    'tee': "printf 'Acquire::Retries \"5\";\\n' | tee /etc/apt/apt.conf > /dev/null",
     # options and formats: no credit, whatever they emit
-    'printf-v': "printf -v cfg 'Acquire::Retries \"5\";' > apt.conf",
-    'printf-dashdash': "printf -- 'Acquire::Retries \"5\";' > apt.conf",
-    'printf-format-drops': "printf '%.0s' 'Acquire::Retries \"5\";' > apt.conf",
-    'printf-format-zero': "printf 'Acquire::Retries \"%s\";' 0 > apt.conf",
-    'printf-format-five': "printf 'Acquire::Retries \"%s\";' 5 > apt.conf",
-    'printf-percent': "printf 'Acquire::Retries \"5\";%%' > apt.conf",
-    'printf-escape-c': "printf 'Acquire::Retries \"5\";\\c' > apt.conf",
-    'printf-zero': "printf 'Acquire::Retries \"0\";' > apt.conf",
-    'printf-later-zero': "printf 'Acquire::Retries \"5\";\\nAcquire::Retries \"0\";\\n' > apt.conf",
-    'echo-n': "echo -n 'Acquire::Retries \"5\";' > apt.conf",
-    'echo-e': "echo -e 'Acquire::Retries \"5\";' > apt.conf",
-    'echo-backslash': "echo 'Acquire::Retries \"5\";\\c' > apt.conf",
-    'echo-scope': "echo 'Acquire { Retries \"0\"; };' > apt.conf",
+    'printf-v': "printf -v cfg 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    'printf-dashdash': "printf -- 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    'printf-format-drops': "printf '%.0s' 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    'printf-format-zero': "printf 'Acquire::Retries \"%s\";' 0 > /etc/apt/apt.conf",
+    'printf-format-five': "printf 'Acquire::Retries \"%s\";' 5 > /etc/apt/apt.conf",
+    'printf-percent': "printf 'Acquire::Retries \"5\";%%' > /etc/apt/apt.conf",
+    'printf-escape-c': "printf 'Acquire::Retries \"5\";\\c' > /etc/apt/apt.conf",
+    'printf-zero': "printf 'Acquire::Retries \"0\";' > /etc/apt/apt.conf",
+    'printf-later-zero': "printf 'Acquire::Retries \"5\";\\nAcquire::Retries \"0\";\\n' > /etc/apt/apt.conf",
+    'echo-n': "echo -n 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    'echo-e': "echo -e 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    'echo-backslash': "echo 'Acquire::Retries \"5\";\\c' > /etc/apt/apt.conf",
+    'echo-scope': "echo 'Acquire { Retries \"0\"; };' > /etc/apt/apt.conf",
     # wrappers around printf: no credit
-    'command-printf': "command printf 'Acquire::Retries \"5\";' > apt.conf",
-    'builtin-printf': "builtin printf 'Acquire::Retries \"5\";' > apt.conf",
-    'env-printf': "env printf 'Acquire::Retries \"5\";' > apt.conf",
+    'command-printf': "command printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    'builtin-printf': "builtin printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    'env-printf': "env printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
 }
 WRITE_AXIS_CREDITED = {'printf', 'printf-lower-case', 'printf-two-settings', 'echo', 'tee'}
 # Text between a write and the apt use that may change the file, and
 # controls that leave it alone.
 DISTURB_AXIS = {
-    'echo-redirect': 'echo > apt.conf', 'truncate-redirect': ': > apt.conf', 'rm': 'rm -f apt.conf',
-    'mv': 'mv apt.conf moved', 'cp': 'cp /dev/null apt.conf', 'sed-i': 'sed -i d apt.conf',
-    'truncate': 'truncate -s 0 apt.conf', 'tee': 'tee apt.conf < /dev/null',
-    'mention-only': 'cat apt.conf > /dev/null', 'unrelated': 'echo hi',
+    'echo-redirect': 'echo > /etc/apt/apt.conf', 'truncate-redirect': ': > /etc/apt/apt.conf', 'rm': 'rm -f /etc/apt/apt.conf',
+    'mv': 'mv /etc/apt/apt.conf moved', 'cp': 'cp /dev/null /etc/apt/apt.conf', 'sed-i': 'sed -i d /etc/apt/apt.conf',
+    'truncate': 'truncate -s 0 /etc/apt/apt.conf', 'tee': 'tee /etc/apt/apt.conf < /dev/null',
+    'mention-only': 'cat /etc/apt/apt.conf > /dev/null', 'unrelated': 'echo hi',
 }
 DISTURB_AXIS_INTACT = {'mention-only', 'unrelated'}  # the file stays configured
+
+
+def _set(value, path):
+    return "printf 'Acquire::Retries \"%s\";\\n' > %s" % (value, path)
+
+
+MAIN = '/etc/apt/apt.conf'
+PART = '/etc/apt/apt.conf.d/'
+# Round 11 (#1516 audit): two writes in load order, as (first, second);
+# apt loads the parts in C order, then the main file; the last value wins.
+LOAD_ORDER_AXIS = {
+    'main-zero-then-part': (_set(0, MAIN), _set(3, PART + '80retry')),
+    'part-then-main-zero': (_set(3, PART + '80retry'), _set(0, MAIN)),
+    'later-part-zero-first': (_set(0, PART + '90zero'), _set(3, PART + '80retry')),
+    'later-part-zero-after': (_set(3, PART + '80retry'), _set(0, PART + '90zero')),
+    'earlier-part-zero-first': (_set(0, PART + '10zero'), _set(3, PART + '80retry')),
+    'later-part-zero-then-main': (_set(0, PART + '90zero'), _set(3, MAIN)),
+    'ignored-part-zero-first': (_set(0, PART + '90zero.bak'), _set(3, PART + '80retry')),
+}
+LOAD_ORDER_CREDITED = {'earlier-part-zero-first', 'later-part-zero-then-main', 'ignored-part-zero-first'}
+# Target names: only names apt loads, as absolute paths, earn credit.
+TARGET_AXIS = {
+    'part-no-extension': PART + '80retry', 'part-conf': PART + '80retry.conf', 'main': MAIN,
+    'part-bak': PART + '80retry.bak', 'part-space': "'%s80 retry'" % PART, 'relative-main': './apt.conf',
+    'relative-part': 'apt.conf.d/80retry', 'dotdot': '/etc/apt/../apt/apt.conf.d/80retry',
+}
+TARGET_CREDITED = {'part-no-extension', 'part-conf', 'main'}
+# The apt command's own redirections, and what runs beside it.
+OWN_REDIRECT_AXIS = {
+    'stdout-to-part': 'apt-get update > %s80retries' % PART,
+    'stderr-to-main': 'apt-get update 2> %s' % MAIN,
+    'group-redirect': '{ apt-get update; } > %s80retries' % PART,
+    'pipe-beside': 'apt-get update | tee %s80retries > /dev/null' % PART,
+    'unrelated-redirect': 'apt-get update > /dev/null',
+}
 
 
 def _write_command(write):
@@ -725,15 +765,15 @@ class BashOracleRules(unittest.TestCase):
         self.assertEqual({item[0] for item in wrong}, ALLOWLIST_FALSE_FINDINGS)
 
     def test_overwritten_redirect_writes_nothing(self):
-        # The last stdout redirection wins: apt.conf stays empty.
-        for script in ("printf 'Acquire::Retries \"5\";\\n' > apt.conf > /dev/null\napt-get update",
-                       "printf 'Acquire::Retries \"5\";\\n' > apt.conf >&2\napt-get update"):
+        # The last stdout redirection wins: /etc/apt/apt.conf stays empty.
+        for script in ("printf 'Acquire::Retries \"5\";\\n' > /etc/apt/apt.conf > /dev/null\napt-get update",
+                       "printf 'Acquire::Retries \"5\";\\n' > /etc/apt/apt.conf >&2\napt-get update"):
             self.assertFalse(bash_covered(script), script)
             self.assertFalse(lint_covered(script), script)
         # Another descriptor's redirect leaves standard output in apt.conf,
         # but a write earns credit only with exactly one redirect (#1516
         # round 9): the lint fails closed.
-        script = "printf 'Acquire::Retries \"5\";\\n' > apt.conf 2> /dev/null\napt-get update"
+        script = "printf 'Acquire::Retries \"5\";\\n' > /etc/apt/apt.conf 2> /dev/null\napt-get update"
         self.assertTrue(bash_covered(script))
         self.assertFalse(lint_covered(script))
 
@@ -743,21 +783,21 @@ class BashOracleRules(unittest.TestCase):
                      "set -n; printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf; apt-get update",
                      "echo $(true) apt-get update"):
             self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s\n' % case})), 1, case)
-            self.assertFalse(lint_covered(case.replace('/etc/apt/', '')), case)
+            self.assertFalse(lint_covered(case), case)
 
     def test_audit_round_9_cases(self):
         # Final results (#1516 round 9): apt runs unconfigured or not at
         # all, so the step never counts as covered.
-        write = "printf 'Acquire::Retries \"5\";' > apt.conf"
+        write = "printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf"
         sequence = write + '; apt-get update'
         for case in ('false && { %s; }; true' % sequence, 'false && (%s); true' % sequence,
                      'exit 0; %s' % sequence, 'echo "$(false && %s)"' % write + '; apt-get update',
                      'echo "$(false && %s)"' % sequence,
-                     "printf 'Acquire::Retries \"5\";' > /dev/null | tee apt.conf; apt-get update",
-                     write + '; > apt.conf; apt-get update'):
+                     "printf 'Acquire::Retries \"5\";' > /dev/null | tee /etc/apt/apt.conf; apt-get update",
+                     write + '; > /etc/apt/apt.conf; apt-get update'):
             self.assertFalse(bash_covered(case), case)
             self.assertFalse(lint_covered(case), case)
-            self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s\n' % case.replace('apt.conf', '/etc/apt/apt.conf')})), 1, case)
+            self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s\n' % case})), 1, case)
         # set -n that never runs or takes nothing: Bash configures apt.
         # Behind `||` or in a subshell the prefix stops (a false finding,
         # failing closed); `set --` sets arguments only and is credited.
@@ -785,7 +825,7 @@ class BashOracleRules(unittest.TestCase):
         for write in ("printf -v cfg 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
                       "printf '%.0s' 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
                       "printf 'Acquire::Retries \"%s\";' 0 > /etc/apt/apt.conf"):
-            self.assertFalse(bash_covered(write.replace('/etc/apt/', '') + '; apt-get update'), write)
+            self.assertFalse(bash_covered(write + '; apt-get update'), write)
             self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s; apt-get update\n' % write})), 1, write)
             self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s\n' % write + INSTALL})), 1, write)
         # A write in a step's name: runs nothing.
@@ -793,10 +833,10 @@ class BashOracleRules(unittest.TestCase):
                         + STEP_INSTALL)
         self.assertEqual(len(findings({'.github/workflows/ci.yml': step})), 1)
         # Write, overwrite, use: in three steps and in three RUN lines.
-        write = "printf 'Acquire::Retries \"5\";' > apt.conf"
-        self.assertFalse(bash_covered(write, 'echo > apt.conf', 'apt-get update'))
-        self.assertFalse(lint_covered(write, 'echo > apt.conf', 'apt-get update'))
-        self.assertFalse(image_covered(write, 'echo > apt.conf', 'apt-get update'))
+        write = "printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf"
+        self.assertFalse(bash_covered(write, 'echo > /etc/apt/apt.conf', 'apt-get update'))
+        self.assertFalse(lint_covered(write, 'echo > /etc/apt/apt.conf', 'apt-get update'))
+        self.assertFalse(image_covered(write, 'echo > /etc/apt/apt.conf', 'apt-get update'))
 
     def test_state_axis_across_steps_and_run_lines(self):
         # Round 10: a write, then text that may disturb it, then apt: in one
@@ -832,7 +872,96 @@ class BashOracleRules(unittest.TestCase):
             found = findings({'.github/workflows/ci.yml': workflow(JOB + step + STEP_INSTALL)})
             self.assertEqual(found == [], name in ('run', 'run-bash'), name)
         self.assertFalse(bash_covered('echo hi', 'apt-get update'))
-        self.assertFalse(bash_covered('bash -n -c %s' % shlex.quote(write.replace('/etc/apt/', '')), 'apt-get update'))
+        self.assertFalse(bash_covered('bash -n -c %s' % shlex.quote(write), 'apt-get update'))
+
+    def test_load_order_axis(self):
+        # Round 11: in one script, in two steps and in two RUN lines, then a
+        # bare apt-get; credited exactly where the reference finds apt
+        # configured by the files it loads last, and never falsely.
+        for name, (first, second) in LOAD_ORDER_AXIS.items():
+            expected = bash_covered(first, second, 'apt-get update')
+            self.assertEqual(expected, name in LOAD_ORDER_CREDITED, name)
+            self.assertEqual(bash_covered('%s\n%s\napt-get update' % (first, second)), expected, name)
+            credited = name in LOAD_ORDER_CREDITED
+            self.assertEqual(lint_covered('%s\n%s\napt-get update' % (first, second)), credited, name)
+            self.assertEqual(lint_covered(first, second, 'apt-get update'), credited, name)
+            self.assertEqual(image_covered(first, second, 'apt-get update'), credited, name)
+
+    def test_audit_round_11_load_order(self):
+        # The auditor's case: apt.conf "0", then 80retry "3": apt reads 0.
+        script = (_set(0, MAIN), _set(3, PART + '80retry'), 'apt-get update')
+        self.assertFalse(bash_covered(*script))
+        self.assertFalse(lint_covered(*script))
+        self.assertFalse(image_covered(*script))
+        self.assertFalse(lint_covered('\n'.join(script)))
+
+    def test_target_axis(self):
+        for name, path in TARGET_AXIS.items():
+            write = _set(5, path)
+            expected = bash_covered(write, 'apt-get update')
+            credited = name in TARGET_CREDITED
+            if credited:
+                self.assertTrue(expected, name)
+            self.assertEqual(lint_covered(write + '\napt-get update'), credited, name)
+            self.assertEqual(image_covered(write, 'apt-get update'), credited, name)
+        self.assertFalse(bash_covered(_set(5, PART + '80retry.bak'), 'apt-get update'))
+
+    def test_own_redirect_axis(self):
+        # Round 11: the apt command's own redirections (and a group's, or a
+        # pipeline beside it) run before apt reads its config.
+        write = _set(5, PART + '80retries')
+        for name, use in OWN_REDIRECT_AXIS.items():
+            expected = bash_covered(write + '\n' + use)
+            credited = name == 'unrelated-redirect'
+            if credited:
+                self.assertTrue(expected, name)
+            if name in ('stdout-to-part', 'group-redirect'):
+                self.assertFalse(expected, name)
+            self.assertEqual(lint_covered(write + '\n' + use), credited, name)
+            self.assertEqual(lint_covered(write, use), credited, name)
+            self.assertEqual(image_covered(write, use), credited, name)
+
+    def test_skippable_steps_and_shell_defaults_axis(self):
+        # Round 11: a config step with `if:` or continue-on-error earns no
+        # credit; nor does any step when a shell default of the job or the
+        # workflow (block or flow) is not bash or sh.
+        config = "      run: printf 'Acquire::Retries \"5\";' | sudo tee /etc/apt/apt.conf.d/80retries\n"
+        for key in ('if: false', 'continue-on-error: true', "if: github.event_name == 'push'"):
+            step = workflow(JOB + '    - %s\n%s' % (key, config) + STEP_INSTALL)
+            self.assertEqual(len(findings({'.github/workflows/ci.yml': step})), 1, key)
+        jobs_text = JOB + STEP_CONFIG + STEP_INSTALL
+        for shell, covered in (('bash -n {0}', False), ('bash', True), ('sh', True), ('python', False)):
+            job_block = jobs_text.replace('  steps:\n', '  defaults:\n    run:\n      shell: %s\n  steps:\n' % shell)
+            job_flow = jobs_text.replace('  steps:\n', '  defaults: {run: {shell: "%s"}}\n  steps:\n' % shell)
+            texts = {'job-block': workflow(job_block), 'job-flow': workflow(job_flow),
+                     'workflow-block': workflow(jobs_text).replace(
+                         'jobs:\n', 'defaults:\n  run:\n    shell: %s\njobs:\n' % shell),
+                     'workflow-flow': workflow(jobs_text).replace(
+                         'jobs:\n', 'defaults: {run: {shell: "%s"}}\njobs:\n' % shell)}
+            for name, text in texts.items():
+                self.assertEqual(findings({'.github/workflows/ci.yml': text}) == [], covered, (shell, name))
+
+    def test_leading_redirects_and_dynamic_names(self):
+        # Round 11: the prefix stops at a builtin behind a redirection or a
+        # dynamic command name; the write after it may never run.
+        write = _set(5, PART + '80retries')
+        for prefix in ('>/dev/null exit 0', '2>&1 exit 0', 'e=exit; $e 0', 'e=exit; ${e} 0'):
+            script = '%s; %s' % (prefix, write)
+            self.assertFalse(bash_covered(script, 'apt-get update'), prefix)
+            self.assertFalse(lint_covered(script, 'apt-get update'), prefix)
+            self.assertFalse(image_covered(script, 'apt-get update'), prefix)
+        # Positive control: a redirection on a safe command.
+        script = '>/dev/null true; ' + write
+        self.assertTrue(bash_covered(script, 'apt-get update'))
+        self.assertTrue(lint_covered(script, 'apt-get update'))
+
+    def test_known_gap_removal_without_naming_the_path(self):
+        # KNOWN GAP (#1516 round 11, accepted as a follow-up): a removal
+        # that never names apt.conf or /etc/apt (a glob or a cd-relative
+        # path) does not end the credit, so this stage passes although apt
+        # runs unconfigured. This asserts the current, wrong result; it is
+        # never run by the reference (it would touch the host's /etc).
+        self.assertTrue(image_covered(_set(5, PART + '80retries'), 'cd /etc && rm -rf apt', 'apt-get update'))
 
     def test_positive_controls_run_the_write(self):
         for write in WRITES:
@@ -841,9 +970,9 @@ class BashOracleRules(unittest.TestCase):
 
     def test_audit_round_7_cases(self):
         # Each case followed by a bare apt-get: the write never happens.
-        for case in ("true || printf 'Acquire::Retries \"5\";' > apt.conf",
-                     "bash -nc 'echo Acquire::Retries 5 > apt.conf'",
-                     "echo 'echo Acquire::Retries 5 > apt.conf'"):
+        for case in ("true || printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+                     "bash -nc 'echo Acquire::Retries 5 > /etc/apt/apt.conf'",
+                     "echo 'echo Acquire::Retries 5 > /etc/apt/apt.conf'"):
             script = case + '\napt-get update'
             self.assertFalse(bash_covered(script), case)
             self.assertFalse(lint_covered(script), case)

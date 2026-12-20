@@ -532,7 +532,8 @@ def _workflow_jobs(root, *, require_job_syntax=False):
                     # that run on the called jobs' runners (fail closed).
                     job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(block.raw) or set(), {}
             else:
-                job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(environment, block.raw), {}
+                job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(
+                    environment, block.raw, posix=ci_text.posix_shells(text.splitlines())), {}
             jobs.append(job)
     return jobs
 
@@ -643,7 +644,7 @@ def _called_pull_overrides(text, called, remaining):
             # call may run the tests.
             overrides, tests = _anonymous_pulls(block.raw) or set(), 1
         else:
-            overrides = _anonymous_pulls(environment, block.raw)
+            overrides = _anonymous_pulls(environment, block.raw, posix=ci_text.posix_shells(text.splitlines()))
         judged.append((tests > 0, overrides))
         aliases.append((job, overrides))
     # The contexts a called job reports (its name or id, each matrix
@@ -1231,7 +1232,7 @@ _SERVICE_IDENTITY = {'Quarkus Dev Services': 'datasource', 'a MySQL service': 'd
 _LOGIN_ACTION = re.compile(r'docker/login-action(?:@|$)')
 
 
-def _anonymous_pulls(*groups):
+def _anonymous_pulls(*groups, posix=True):
     """How the line groups (a job's raw block, and the raw env block that
     reaches it) cover container image pulls: None when a registry login or a
     *_HUB_IMAGE_NAME_PREFIX covers every pull; otherwise the set of the
@@ -1246,24 +1247,34 @@ def _anonymous_pulls(*groups):
     "login"`, `name: docker login` and a `run:` key under `env:` or `with:`
     log nothing in; or a step's own `uses: docker/login-action`. A node outside the decoder's strict subset
     proves nothing, so it never silences the warning (fail closed). A
-    `shell:` other than bash or sh in the groups (a step's, or the job's
-    defaults) leaves every `run:` value without credit: it may not run the
-    script as written (`bash -n {0}`)."""
+    `shell:` other than bash or sh (a step's, or `defaults.run.shell` of the
+    job or, through posix, of the workflow; ci_text.posix_shells) leaves
+    every `run:` value without credit: it may not run the script as written
+    (`bash -n {0}`). A step with `if:` or `continue-on-error:` may be
+    skipped or fail on: its login counts for nothing (#1516 round 11)."""
     texts, login = [], False
-    decoded = [ci_text.decode_yaml(lines) for lines in groups]
-    posix = all(node.key != 'shell' or node.value in ('bash', 'sh') for nodes in decoded for node in nodes)
-    for nodes in decoded:
-        for node in nodes:
-            if node.value is None:
-                continue
-            key = node.key or ''
-            texts.append('%s: %s' % (key, ci_text.strip_shell_comments(node.value)))
+    posix = posix and ci_text.posix_shells([line for lines in groups for line in lines])
+    for lines in groups:
+        steps = []  # per step, its own (key, value) nodes
+        for node in ci_text.decode_yaml(lines):
+            if node.path == ('steps', '-'):
+                if node.raw and node.raw[0].lstrip().startswith('-') or not steps:
+                    steps.append([])
+                steps[-1].append(node)
+            if node.value is not None:
+                texts.append('%s: %s' % (node.key or '', ci_text.strip_shell_comments(node.value)))
+        for step in steps:
             # Only a step's own `run:` or `uses:` runs (a job block's steps
             # sit at ('steps', '-')); the same key under `env:` or `with:`
             # is data.
-            step = node.path == ('steps', '-')
-            login = (login or step and key == 'uses' and bool(_LOGIN_ACTION.match(node.value.strip()))
-                     or step and posix and key == 'run' and ci_text.runs(node.value, ('docker', 'login')))
+            keys = {node.key for node in step}
+            if keys & {'if', 'continue-on-error'}:
+                continue
+            for node in step:
+                if node.value is None:
+                    continue
+                login = (login or node.key == 'uses' and bool(_LOGIN_ACTION.match(node.value.strip()))
+                         or posix and node.key == 'run' and ci_text.runs(node.value, ('docker', 'login')))
     text = '\n'.join(texts)
     if login or _HUB_IMAGE_NAME_PREFIX.search(text):
         return None

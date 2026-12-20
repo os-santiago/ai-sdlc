@@ -36,12 +36,23 @@ piped into `tee [-a] PATH`, as a simple top-level command before any `&&`,
 `||`, group, reserved word, substitution or builtin outside a small safe set
 (it then persists), or earlier in the same `&&` chain as the apt use, or in
 the script's last `&&` list; in a workflow, only in a step's own `run:`
-value and only when the file names no `shell:` but bash or sh. Credit
-persists per path across steps and RUN instructions until any later text
-mentions the path, its file name, apt.conf or /etc/apt (disturbs). Anything
-else (a here-document, a shell's -c script, a write in a group or after
-`||`) configures nothing, nor does an apt command's own -o option in any
-spelling.
+value, in a step without `if:` or `continue-on-error:`, and only when the
+file names no `shell:` (a step's, or defaults.run.shell, block or flow)
+but bash or sh. The target must be a file apt loads (target):
+/etc/apt/apt.conf or /etc/apt/apt.conf.d/NAME with a name apt reads, as an
+absolute path. apt loads the parts in lexical order, then the main file, and
+the last value wins, so a parts file earns nothing when anything run before
+it in the stage or job mentions the main file or a later part (shadowed).
+Credit persists per path across steps and RUN instructions until any later
+text, the apt command's own redirections included, mentions the path, its
+file name, apt.conf or /etc/apt (disturbs). Anything else (a here-document,
+a shell's -c script, a write in a group or after `||`) configures nothing,
+nor does an apt command's own -o option in any spelling.
+
+Known gap (#1516, accepted as a follow-up): a removal that never names
+apt.conf or /etc/apt, such as `cd /etc && rm -rf apt` or a glob, does not
+end the credit; test_known_gap_removal_without_naming_the_path pins the
+current result. Files the base image already holds are not modelled.
 
 Standard library only; no network access. Exit status 1 lists every finding.
 """
@@ -220,11 +231,63 @@ def disturbs(text, path):
     return path in text or (name and name in text) or bool(APT_CONF.search(text)) or '/etc/apt' in text
 
 
+MAIN_FILE = '/etc/apt/apt.conf'
+PARTS = '/etc/apt/apt.conf.d/'
+# A mention of apt's configuration: one shell word naming apt.conf or /etc/apt.
+_MENTION = re.compile(r'[^\s;&|()<>]*(?:apt\.conf|/etc/apt)[^\s;&|()<>]*')
+
+
+def _part_name(name):
+    """Whether apt loads a file of this name from its parts directory: only
+    [A-Za-z0-9_.-], and no extension or `.conf`."""
+    return bool(re.fullmatch(r'[A-Za-z0-9_.-]+', name)) and ('.' not in name or name.endswith('.conf'))
+
+
+def target(path):
+    """Whether a write to path reaches a file apt loads, read strictly
+    (#1516 round 11): /etc/apt/apt.conf, or /etc/apt/apt.conf.d/NAME with a
+    name apt loads (_part_name: `80retry.bak` is ignored). A relative path
+    (`./apt.conf`) depends on the directory: it earns nothing."""
+    return path == MAIN_FILE or path.startswith(PARTS) and _part_name(path[len(PARTS):])
+
+
+def masked(script):
+    """script with each write of positive retries (writes, wherever it
+    goes, run or not) blanked: such a write can only leave a positive value,
+    so it never overrides one (see shadowed)."""
+    for write in writes(script):
+        script = script[:write.offset] + ' ' * (write.end - write.offset) + script[write.end:]
+    return script
+
+
+def shadowed(history, path):
+    """Whether text run before a write to path (history, masked) may leave a
+    configuration apt loads after path, so its value wins (#1516 round 11).
+    apt loads the parts directory in lexical order, then /etc/apt/apt.conf;
+    the last value wins. A write to the main file is never shadowed. For a
+    parts file, every earlier mention must name a parts file apt ignores or
+    loads first (by name, bytewise); a mention of the main file, a later
+    part, the directory itself, a relative or dynamic name, or any other
+    word naming apt.conf or /etc/apt shadows it (fail closed). The base
+    image's own files are not modelled."""
+    if path == MAIN_FILE:
+        return False
+    name = path[len(PARTS):]
+    for word in _MENTION.findall(history):
+        word = re.sub(r'[\'"\\]', '', word)
+        other = word[len(PARTS):] if word.startswith(PARTS) else None
+        if other is None or not other or re.search(r'[/$`*?\[{]', other):
+            return True
+        if _part_name(other) and other.encode() > name.encode():
+            return True
+    return False
+
+
 def config_writes(body):
     """The writes (see writes) that persist for the rest of the stage or job:
     one in the unconditional prefix, or one in an `&&` chain that is the
     script's last list (a successful run ran all of it), with no later text
-    that disturbs its path. Returns their paths."""
+    that disturbs its path, to a path apt loads (target)."""
     found = writes(body)
     if not found:
         return []
@@ -235,8 +298,8 @@ def config_writes(body):
         # The script's last list, which every successful run runs whole.
         return final and write.list == last
 
-    return [write.path for write in found
-            if (write.prefix or whole_chain(write)) and not disturbs(body[write.end:], write.path)]
+    return [write for write in found if target(write.path)
+            and (write.prefix or whole_chain(write)) and not disturbs(body[write.end:], write.path)]
 
 
 def _zero(sign, digits):
@@ -352,27 +415,41 @@ def positive(value):
     return bool(match) and not _zero(match.group(1), match.group(2))
 
 
-def first_uncovered(script, credited):
+def first_uncovered(script, credited, history=''):
     """Offset in script of the first apt use that runs without retries, or
     None. A use is covered by the last `-o Acquire::Retries` option of its
     own command (the command line overrides the config files) or, without
     one, by a persistent configuration: a path in credited (written by an
-    earlier instruction, step or line) that no text of script before the
-    command disturbs, or a write (writes) that ran before the command.
+    earlier instruction, step or line) that no text of script up to the end
+    of the command's pipeline disturbs (the command's own redirections run
+    before it; in a group, up to the end of its list), or a write (writes) to a path apt loads (target) that ran
+    before the command, with nothing in between disturbing it and nothing
+    run before it (history, then the script) shadowing it.
     --with-deps runs apt inside the Playwright driver, which no -o reaches.
     A command whose words cannot be read is covered only by a persistent
     configuration it does not mention (fail closed)."""
-    found = writes(script)
+    found = [write for write in writes(script) if target(write.path)]
+    blank = masked(script)
     lists = ci_text.shell_lists(script)[0]
-    place = {command.offset: (number, position) for number, item in enumerate(lists)
-             for position, pipeline in enumerate(item.pipelines) for command in pipeline}
+    place, ends = {}, {}
+    for number, item in enumerate(lists):
+        whole = max(command.offset + len(command.text) for pipeline in item.pipelines for command in pipeline)
+        for position, pipeline in enumerate(item.pipelines):
+            # What runs before or beside the command: its pipeline, or, in
+            # a group or compound command (whose redirections follow it),
+            # the rest of its list.
+            end = whole if item.segments[position] is None else pipeline[-1].offset + len(pipeline[-1].text)
+            for command in pipeline:
+                place[command.offset], ends[command.offset] = (number, position), end
     for offset, kind, rest, text in apt_uses(script):
         where = place.get(offset)
+        end = ends.get(offset, len(script))
         # A write covers a later apt use when it ran before it on every
         # path: in the unconditional prefix, or earlier in the same `&&`
         # chain; and no text in between names its path.
-        persistent = any(not disturbs(script[:offset], path) for path in credited) or any(
-            write.offset < offset and not disturbs(script[write.end:offset], write.path)
+        persistent = any(not disturbs(script[:end], path) for path in credited) or any(
+            write.offset < offset and not disturbs(script[write.end:end], write.path)
+            and not shadowed(history + blank[:write.offset], write.path)
             and (write.prefix or write.segment is not None and where is not None and where[0] == write.list
                  and where[1] > write.position and lists[where[0]].segments[where[1]] == write.segment)
             for write in found)
@@ -408,21 +485,25 @@ def logical_lines(text):
 
 def check_image_file(path, root):
     relative = path.relative_to(root).as_posix()
-    findings, credited = [], set()
+    findings, credited, history = [], set(), ''
     for number, line in logical_lines(path.read_text()):
         if STAGE.match(line.strip()):
-            credited = set()
+            credited, history = set(), ''
         # A RUN instruction's shell text starts after its flags.
         run = RUN.match(line)
         script = line[run.end():] if run else line
-        if APT_USE.search(script) and first_uncovered(script, credited) is not None:
+        if APT_USE.search(script) and first_uncovered(script, credited, history) is not None:
             findings.append((relative, number,
                              'apt runs without %s configured earlier in the stage' % RETRY))
         # Any instruction that disturbs a credited path (COPY, RUN, ...)
-        # ends its credit; only a RUN instruction's writes earn it.
+        # ends its credit; only a RUN instruction's writes earn it, when
+        # nothing earlier in the stage shadows them.
         credited = {path for path in credited if not disturbs(line, path)}
         if run:
-            credited.update(config_writes(script))
+            blank = masked(script)
+            credited.update(write.path for write in config_writes(script)
+                            if not shadowed(history + blank[:write.offset], write.path))
+        history += (masked(script) if run else line) + '\n'
     return findings
 
 
@@ -436,16 +517,19 @@ def check_workflow(path, root):
     relative = path.relative_to(root).as_posix()
     lines = path.read_text().splitlines()
     findings = []
-    # A `shell:` anywhere (a step, or defaults for a job or the workflow)
-    # other than bash or sh: no `run:` value of the file earns credit
-    # (another shell may not read printf the same way; a custom one may
-    # not run the script).
-    posix = all(re.fullmatch(r'\s*(?:-\s+)?shell:\s*["\']?(?:bash|sh)["\']?\s*', line)
-                for line in lines if re.match(r'\s*(?:-\s+)?["\']?shell["\']?\s*:', line))
+    # A `shell:` anywhere (a step, or defaults.run.shell of a job or the
+    # workflow, block or flow style) other than bash or sh: no `run:` value
+    # of the file earns credit (ci_text.posix_shells).
+    posix = ci_text.posix_shells(lines)
     for name, first, last in jobs(lines) or composite_steps(lines):
-        credited = set()  # paths written earlier in the job, still intact
+        credited, history = set(), ''  # paths written earlier in the job, still intact
         for start, body in steps(lines, first, last):
-            for node in ci_text.decode_yaml(body.splitlines()):
+            nodes = ci_text.decode_yaml(body.splitlines())
+            # A step with `if:` may be skipped, one with continue-on-error
+            # may fail on: its writes earn no credit (#1516 round 11).
+            certain = posix and not any(node.path == ('-',) and node.key in ('if', 'continue-on-error')
+                                        for node in nodes)
+            for node in nodes:
                 where = None
                 text = '\n'.join(node.raw) if node.value is None else node.value
                 if node.value is None:
@@ -453,7 +537,7 @@ def check_workflow(path, root):
                     if APT_USE.search(text) and not (persistent and not re.search(RETRY_NAME, text)):
                         where = node.line
                 elif APT_USE.search(node.value):
-                    offset = first_uncovered(node.value, credited)
+                    offset = first_uncovered(node.value, credited, history)
                     if offset is not None:
                         where = min(node.value_line + node.value[:offset].count('\n'), node.end)
                 if where is not None:
@@ -464,8 +548,12 @@ def check_workflow(path, root):
                 # Only a step's own `run:` value runs (#1516 round 10): a
                 # write in `name:`, `env:` or `with:` earns nothing.
                 credited = {path for path in credited if not disturbs(text, path)}
-                if node.value is not None and node.key == 'run' and node.path == ('-',) and posix:
-                    credited.update(config_writes(node.value))
+                own_run = node.value is not None and node.key == 'run' and node.path == ('-',)
+                if own_run and certain:
+                    blank = masked(node.value)
+                    credited.update(write.path for write in config_writes(node.value)
+                                    if not shadowed(history + blank[:write.offset], write.path))
+                history += (masked(node.value) if own_run else text) + '\n'
     return findings
 
 

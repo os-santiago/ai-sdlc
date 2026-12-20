@@ -1836,6 +1836,35 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         for name, step in placements.items():
             self.assertEqual(bool(self.step_warning(step)), name not in ('run', 'run-bash'), name)
 
+    def test_audit_round_11_logins(self):
+        # A leading redirection or a dynamic name before the login: the
+        # warning stays.
+        for script in ('>/dev/null exit 0', 'e=exit; $e 0', 'e=exit; ${e} 0'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
+
+    def test_skippable_steps_and_shell_defaults_axis(self):
+        # Round 11: a login step with `if:` or continue-on-error may not log
+        # in; shell defaults of the job or the workflow, in block or flow
+        # style, other than bash or sh leave every run: without credit.
+        login = '      - run: docker login -u u -p p\n'
+        for key in ('if: false', 'continue-on-error: true'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - %s\n        run: docker login -u u -p p\n' % key), key)
+        for shell, warns in (('bash -n {0}', True), ('bash', False), ('sh', False), ('pwsh', True)):
+            job_block = self.CI.replace('    steps:\n', '    defaults:\n      run:\n        shell: %s\n'
+                                        '    steps:\n%s' % (shell, login))
+            job_flow = self.CI.replace('    steps:\n', '    defaults: {run: {shell: "%s"}}\n    steps:\n%s'
+                                       % (shell, login))
+            workflow_block = self.CI.replace('jobs:\n', 'defaults:\n  run:\n    shell: %s\njobs:\n' % shell) \
+                .replace('    steps:\n', '    steps:\n' + login)
+            workflow_flow = self.CI.replace('jobs:\n', 'defaults: {run: {shell: "%s"}}\njobs:\n' % shell) \
+                .replace('    steps:\n', '    steps:\n' + login)
+            for name, text in (('job-block', job_block), ('job-flow', job_flow),
+                               ('workflow-block', workflow_block), ('workflow-flow', workflow_flow)):
+                notes = self.propose(self.base(text))[1]
+                self.assertEqual(bool(self.warning(notes)), warns, (shell, name))
+
     def test_run_and_uses_count_only_as_step_keys(self):
         # A `run:` or `uses:` nested under env: or with: is data (#1516
         # audit round 5); each control on its own.
@@ -2951,6 +2980,13 @@ RUN_CONTENTS = (
     ['unset PATH; docker login -u u -p p'],
     ['cd /; X=1; export Y=2; set -euo pipefail; docker login -u u -p p'],
     ['mkdir -p d; true && docker login -u u -p p'],
+    # Round 11 (#1516 audit): leading redirections and dynamic command
+    # names before the login.
+    ['>/dev/null exit 0; docker login -u u -p p'],
+    ['2>/dev/null builtin exit 0; docker login -u u -p p'],
+    ['e=exit; $e 0; docker login -u u -p p'],
+    ['e=exit; ${e} 0; docker login -u u -p p'],
+    ['>/dev/null true; docker login -u u -p p'],
 ) + tuple(form.split('\n') for form in GUARDED_FORMS('docker login -u u -p p').values())
 
 

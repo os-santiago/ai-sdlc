@@ -811,15 +811,50 @@ def unconditional_prefix(text):
     return prefix
 
 
+# A redirection word: the operator alone (its target is the next word) or
+# with its target attached (`>/dev/null`, `2>&1`).
+_REDIRECTION = re.compile(r'(?:\d+|&)?(?:>>|>\||>&|<&|<>|<<<|<<-?|>|<)(.*)', re.S)
+
+
+def without_redirections(words):
+    """shlex words with every redirection (operator and target) removed."""
+    kept, index = [], 0
+    while index < len(words):
+        redirect = _REDIRECTION.fullmatch(words[index])
+        if redirect:
+            index += 1 if redirect[1] else 2
+            continue
+        kept.append(words[index])
+        index += 1
+    return kept
+
+
+_SHELL_KEY = re.compile(r'(?<![\w-])["\']?shell["\']?[ \t]*:[ \t]*([^,}\n]*)')
+
+
+def posix_shells(lines):
+    """Whether every `shell:` key in the workflow lines (a step's, or
+    `defaults.run.shell` of a job or the workflow, in block or flow style)
+    names bash or sh, so a `run:` value runs as the script it is written
+    (#1516 round 11). Any other value, a dynamic one or one this scan
+    cannot read, gives False (fail closed: `bash -n {0}` reads the script
+    without running it)."""
+    return all(value.strip().strip('"\'').strip() in ('bash', 'sh')
+               for line in lines for value in _SHELL_KEY.findall(line))
+
+
 def _barrier(words):
     """Whether a command may keep a later one from running, by an allowlist
     (#1516 round 10): after variable assignments, an external command (any
     name that is not a bash builtin or reserved word) or a safe builtin
     (_SAFE_BUILTINS: printf without -v, set with only -e, -u, -x,
     -o pipefail or `--`) is not; everything else is, as is a command whose
-    words cannot be read."""
+    words cannot be read. Redirections are set aside first, wherever they
+    stand (`>/dev/null exit 0` runs exit), and a dynamic command name (`$e`,
+    `${x}`, a substitution) is a barrier (#1516 round 11)."""
     if words is None:
         return True
+    words = without_redirections(words)
     index = 0
     while index < len(words) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', words[index], re.S):
         index += 1
@@ -827,6 +862,8 @@ def _barrier(words):
     if not rest:
         return False  # assignments only
     name = rest[0]
+    if re.search(r'[$`]', name):
+        return True
     if name not in _BUILTINS:
         return False
     if name not in _SAFE_BUILTINS:
