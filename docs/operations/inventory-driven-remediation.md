@@ -234,9 +234,10 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
 - **Responses.** Every Ortelius answer the client decodes passes the same
   checks first. Those are an accepted status (or the lookup's 404), the
   size bound, and a length equal to the declared `Content-Length`. A
-  `Content-Length` that is present must be ASCII decimal digits after
-  trimming spaces and tabs, with a single value; empty, blank, signed or
-  hexadecimal values are refused. The lookup also refuses a missing
+  `Content-Length` that is present must be exactly one header (repeated
+  headers are refused even when identical) holding ASCII decimal digits after
+  trimming spaces and tabs; leading zeros are allowed, while empty, blank,
+  signed or hexadecimal values are refused. The lookup also refuses a missing
   `Content-Length`: Ortelius v12 sends both lookup answers through Fiber's
   `c.JSON` on fasthttp, which writes a sized, unchunked body
   (`restapi/modules/releases/handlers.go` `CheckReleaseExists`), so an

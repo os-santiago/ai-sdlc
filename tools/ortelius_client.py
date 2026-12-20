@@ -75,7 +75,7 @@ RELEASE_SBOM = '''query ReleaseSbom($name: String!, $version: String!) {
   }
 }'''
 SBOM_SHA = re.compile(r'[0-9a-f]{64}')
-DECIMAL = re.compile(r'[0-9]{1,15}')  # ASCII only: str.isdigit() also accepts other Unicode digits
+DECIMAL = re.compile(r'[0-9]+')  # ASCII only: str.isdigit() also accepts other Unicode digits
 
 
 ABSENT = object()  # _post's 404 sentinel (absent_ok): no JSON body decodes to it
@@ -232,10 +232,14 @@ class Ortelius:
         cookies = (response_headers.get_all('Set-Cookie') if response_headers else None) or []
         length = None
         if lengths:
-            values = {value.strip(' \t') for value in lengths}
-            if len(values) != 1 or not DECIMAL.fullmatch(next(iter(values))):
+            # Exactly one header occurrence: repeated ones, even identical, are not a single declared length.
+            value = lengths[0].strip(' \t') if len(lengths) == 1 else ''
+            if not DECIMAL.fullmatch(value):
                 raise OrteliusError(f'Ortelius {what} on {self.host} declared an invalid Content-Length')
-            length = int(next(iter(values)))
+            significant = value.lstrip('0') or '0'
+            if len(significant) > 15:  # far above any bound; checked before int() of an unbounded string
+                raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
+            length = int(significant)
         elif require_length:
             raise OrteliusError(f'Ortelius {what} on {self.host} declared no Content-Length')
         if length is not None and length > limit:

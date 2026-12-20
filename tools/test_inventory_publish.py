@@ -218,6 +218,12 @@ class Publish(unittest.TestCase):
                     if path == '/api/v1/releases':
                         self.assertEqual(self.ortelius.posted_syncs, [])
 
+    def test_content_length_with_leading_zeros_is_accepted(self):
+        self.ortelius.reply_paths['/api/v1/releases/exists'] = (404, b'{"exists":false}', '0000000000000016')
+        code, _, err = self.run_main('--skip-sync')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.ortelius.posted_releases), 1)
+
     def test_successful_ingest_then_sync_trace(self):
         for body in ({'success': True, 'message': 'ok'}, {'success': True, 'errors': 0}):
             with self.subTest(body=body):
@@ -535,6 +541,10 @@ EXISTS_ANSWERS_REFUSED = [
     (404, b'{"exists":false}', ''), (404, b'{"exists":false}', '   '), (404, b'{"exists":false}', '+16'),
     (404, b'{"exists":false}', '1\u00b2'), (404, b'{"exists":false}', '0x10'), (404, b'{"exists":false}', False),
     (200, b'{"exists":true}', ''), (200, b'{"exists":true}', False),
+    # audit round 4: repeated Content-Length headers, identical or conflicting
+    (404, b'{"exists":false}', [16, 16]), (404, b'{"exists":false}', [16, 32]),
+    (200, b'{"exists":true}', [15, 15]), (200, b'{"exists":true}', [15, 16]),
+    (404, b'{"exists":false}', '1' + '0' * 15),
 ]
 # GraphQL answers refused at the decoding layer (the release SBOM read decides whether to re-post).
 _RELEASE = ('"name":"os-santiago/otel-example-quarkus","version":"1.0.3","docker_sha":"%s","git_commit":"%s"'

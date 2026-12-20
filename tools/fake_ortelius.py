@@ -133,8 +133,11 @@ class FakeOrtelius:
                 # declared_length: a Content-Length value other than the body's length (HTTP/1.0 closes)
                 self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
-                if declared_length is not False:  # False: no Content-Length header at all
-                    self.send_header('Content-Length', str(len(raw) if declared_length is None else declared_length))
+                # False: no Content-Length header; a list: one header per item (repeated headers)
+                declared = [len(raw)] if declared_length is None else [] if declared_length is False else (
+                    declared_length if isinstance(declared_length, list) else [declared_length])
+                for value in declared:
+                    self.send_header('Content-Length', str(value))
                 self.end_headers()
                 self.wfile.write(raw)
 
