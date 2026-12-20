@@ -22,6 +22,17 @@
 # nothing else (no DNS: the caller passes the registry Service's cluster IP).
 # The push credential is the ai-sdlc-registry-push Secret the production
 # Ansible role creates in ai-sdlc-ci; nothing else in the namespace mounts it.
+#
+# The push step also pulls the image it pushed, by digest, into an OCI layout.
+# The sbom step (pinned syft, no credential, no network use) inventories that
+# layout as a CycloneDX 1.5 JSON document whose serial number and timestamp
+# are derived from the image digest and the commit time, so the same image
+# always yields the same bytes. The attach step (pinned oras) pushes it next
+# to the image as an OCI referrer (artifact type application/vnd.cyclonedx+json,
+# subject: the image) and reads it back. Only push and attach mount the push
+# credential, and attach reads nothing but the validated SBOM. The results
+# carry the referrer, the SBOM's SHA-256 and its component count, never the
+# document (docs/operations/tekton-ci.md#delivery-sbom).
 apiVersion: tekton.dev/v1
 kind: Task
 metadata:
@@ -31,7 +42,7 @@ metadata:
     app.kubernetes.io/part-of: ai-sdlc
     ai-sdlc.io/ci-egress: registry
 spec:
-  description: Append a Quarkus fast-jar layer to the pinned runtime base and push it to the delivery registry by digest.
+  description: Append a Quarkus fast-jar layer to the pinned runtime base, push it to the delivery registry by digest and attach its CycloneDX SBOM.
   params:
     - name: repository
       type: string
@@ -54,6 +65,9 @@ spec:
     - name: build-summary
       type: string
       description: The maven-build-test summary; the task refuses to package a build whose Maven exit code is not 0.
+    - name: commit-time
+      type: string
+      description: The committer time of revision in seconds since the epoch (source-checkout's commit-time), the SBOM timestamp.
   workspaces:
     - name: source
       readOnly: true
@@ -61,6 +75,12 @@ spec:
   results:
     - name: image
       description: The pushed image, registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>@sha256:<digest>.
+    - name: sbom
+      description: The image's CycloneDX SBOM referrer, registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>@sha256:<artifact manifest digest>.
+    - name: sbom-sha256
+      description: sha256:<hex> of the SBOM document (the referrer's only layer).
+    - name: sbom-components
+      description: The number of components the SBOM lists (decimal).
   volumes:
     - name: home
       emptyDir:
@@ -106,6 +126,8 @@ spec:
         value: $(params.base-image)
       - name: REGISTRY_ADDRESS
         value: $(params.registry-address)
+      - name: COMMIT_TIME
+        value: $(params.commit-time)
   steps:
     # GNU tar (the pinned Maven image of the catalog, already on the CI
     # nodes) sets owner, group, mode and mtime; BusyBox tar cannot.
@@ -146,6 +168,8 @@ spec:
           || { echo 'base-image must be a delivery registry image pinned by digest' >&2; exit 2; }
         matches "$REGISTRY_ADDRESS" '((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]):[1-9][0-9]{0,4}' \
           || { echo 'registry-address must be IPv4:port' >&2; exit 2; }
+        # Seconds since the epoch, up to the year 2286.
+        matches "$COMMIT_TIME" '0|[1-9][0-9]{0,9}' || { echo 'commit-time must be seconds since the epoch' >&2; exit 2; }
         # The build task always succeeds so that its summary is published; the
         # Maven verdict travels in the summary.
         case "$BUILD_SUMMARY" in
@@ -247,3 +271,151 @@ spec:
           || { echo 'the pushed image lacks the revision label' >&2; exit 1; }
         printf '%s' "$host/$MODULE@$digest" > "$RESULT"
         echo "Pushed $host/$MODULE@$digest ($MODULE:$REVISION)"
+        # The SBOM describes exactly these bytes: the image by digest, as an
+        # OCI layout for the credential-free sbom step.
+        printf '%s' "$digest" > /work/image.digest
+        crane --insecure pull --format=oci "$REGISTRY_ADDRESS/$MODULE@$digest" /work/oci
+    # syft reads the layout the push step pulled. It runs with no credential
+    # (the pod has no DNS and reaches only the registry anyway), every
+    # network lookup it offers turned off, and the file catalogers off: the
+    # document lists packages (Maven jars with their resolved versions, the
+    # base's RPMs and its operating system), not every file.
+    - name: sbom
+      image: ghcr.io/anchore/syft:v1.58.0-debug-nonroot@sha256:1c848a7e28bc7764f54c4cabbe56e5dec9d3195299c7ff39cf0d048e75995519
+      computeResources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi
+      env:
+        - name: TMPDIR
+          value: /work/tmp
+        - name: SYFT_CACHE_DIR
+          value: /home/ci/syft-cache
+        - name: SYFT_CHECK_FOR_APP_UPDATE
+          value: "false"
+        - name: SYFT_JAVA_USE_NETWORK
+          value: "false"
+        - name: SYFT_GOLANG_SEARCH_REMOTE_LICENSES
+          value: "false"
+        - name: SYFT_JAVASCRIPT_SEARCH_REMOTE_LICENSES
+          value: "false"
+        - name: SYFT_PYTHON_SEARCH_REMOTE_LICENSES
+          value: "false"
+        - name: SYFT_FILE_METADATA_SELECTION
+          value: none
+        - name: SYFT_FORMAT_PRETTY
+          value: "true"
+        - name: SHA256_RESULT
+          value: $(results.sbom-sha256.path)
+        - name: COMPONENTS_RESULT
+          value: $(results.sbom-components.path)
+      script: |
+        #!/busybox/sh
+        set -eu
+        host=registry.ai-sdlc-delivery.svc.cluster.local:5000
+        digest="$(cat /work/image.digest)"
+        printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'no pushed image digest' >&2; exit 1; }
+        grep -Fq "\"$digest\"" /work/oci/index.json || { echo "the OCI layout does not hold $digest" >&2; exit 1; }
+        printf '%s' "$COMMIT_TIME" | grep -Eqx '0|[1-9][0-9]{0,9}' || { echo 'commit-time must be seconds since the epoch' >&2; exit 2; }
+        mkdir -p "$TMPDIR"
+        /syft scan oci-dir:/work/oci --source-name "$host/$MODULE" --source-version "$digest" --quiet \
+          --output cyclonedx-json@1.5=/work/sbom.raw.json
+        # The only volatile fields: a random serial number and the scan time.
+        # Pretty-printed JSON puts each top-level key on its own line at two
+        # spaces and each metadata key at four (a JSON string holds no raw
+        # newline), so these anchored lines are exactly those fields.
+        serial="$(printf '%s' "$host/$MODULE@$digest" | sha256sum \
+          | sed -E 's/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*/\1-\2-8\3-8\4-\5/')"
+        created="$(date -u -d "@$COMMIT_TIME" +%Y-%m-%dT%H:%M:%SZ)"
+        [ "$(grep -Ec '^  "serialNumber": "urn:uuid:[0-9a-f-]{36}",$' /work/sbom.raw.json)" = 1 ] \
+          && [ "$(grep -Ec '^    "timestamp": "[^"]*",$' /work/sbom.raw.json)" = 1 ] \
+          || { echo 'syft wrote an SBOM of unexpected shape (serialNumber, metadata.timestamp)' >&2; exit 1; }
+        sed -E -e "s/^  \"serialNumber\": \"urn:uuid:[0-9a-f-]{36}\",\$/  \"serialNumber\": \"urn:uuid:$serial\",/" \
+          -e "s/^    \"timestamp\": \"[^\"]*\",\$/    \"timestamp\": \"$created\",/" /work/sbom.raw.json > /work/sbom.cdx.json
+        rm -rf /work/sbom.raw.json "$TMPDIR"
+        # What the next consumer relies on: CycloneDX 1.5 about this image,
+        # at least one Maven package, a bounded size.
+        size="$(wc -c < /work/sbom.cdx.json)"
+        [ "$size" -le 16777216 ] || { echo "the SBOM is $size bytes, over 16 MiB" >&2; exit 1; }
+        grep -Fqx '  "bomFormat": "CycloneDX",' /work/sbom.cdx.json \
+          && grep -Fqx '  "specVersion": "1.5",' /work/sbom.cdx.json \
+          || { echo 'the SBOM is not CycloneDX 1.5' >&2; exit 1; }
+        subject="$(awk '/^    "component": \{$/ { inside = 1; next }
+          inside && /^    },?$/ { inside = 0 }
+          inside && /^      "(name|version)": / { sub(/^ +/, ""); sub(/,$/, ""); printf "%s;", $0 }' /work/sbom.cdx.json)"
+        [ "$subject" = "\"name\": \"$host/$MODULE\";\"version\": \"$digest\";" ] \
+          || { echo "the SBOM does not describe $host/$MODULE@$digest" >&2; exit 1; }
+        components="$(awk '/^  "components": \[$/ { inside = 1; next }
+          inside && /^  \],?$/ { inside = 0 }
+          inside && /^    \{$/ { n++ }
+          END { print n + 0 }' /work/sbom.cdx.json)"
+        maven="$(grep -c '^      "purl": "pkg:maven/' /work/sbom.cdx.json || true)"
+        [ "$maven" -ge 1 ] || { echo 'the SBOM lists no Maven package; the fast-jar was not inventoried' >&2; exit 1; }
+        sha="sha256:$(sha256sum /work/sbom.cdx.json | cut -d' ' -f1)"
+        printf '%s' "$created" > /work/sbom.created
+        printf '%s' "$sha" > "$SHA256_RESULT"
+        printf '%s' "$components" > "$COMPONENTS_RESULT"
+        echo "SBOM of $host/$MODULE@$digest: $components components ($maven Maven), $size bytes, $sha"
+    # oras pushes the SBOM as an OCI 1.1 referrer of the image (the referrers
+    # API, or the referrers tag scheme where the registry lacks it) and reads
+    # it back. The creation annotation is the commit time, so the referrer's
+    # digest is reproducible too.
+    - name: attach
+      image: ghcr.io/oras-project/oras:v1.5.0@sha256:c5ae490bc6a3a095a6400107134433414bce6bf7f95610eaff1b82d8c935d4d4
+      computeResources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+        limits:
+          cpu: "1"
+          memory: 256Mi
+      volumeMounts:
+        - name: registry-auth
+          mountPath: /registry-auth
+          readOnly: true
+      env:
+        - name: DOCKER_CONFIG
+          value: /registry-auth
+        - name: SHA256_RESULT
+          value: $(results.sbom-sha256.path)
+        - name: RESULT
+          value: $(results.sbom.path)
+      script: |
+        #!/bin/sh
+        set -eu
+        host=registry.ai-sdlc-delivery.svc.cluster.local:5000
+        # The registry speaks plain HTTP inside the cluster.
+        registry() { oras "$@" --plain-http --registry-config "$DOCKER_CONFIG/config.json"; }
+        cd /work
+        digest="$(cat image.digest)"
+        printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'no pushed image digest' >&2; exit 1; }
+        sha="$(cat "$SHA256_RESULT")"
+        [ "sha256:$(sha256sum sbom.cdx.json | cut -d' ' -f1)" = "$sha" ] || { echo 'the SBOM changed after the sbom step' >&2; exit 1; }
+        created="$(cat sbom.created)"
+        image="$REGISTRY_ADDRESS/$MODULE@$digest"
+        type=application/vnd.cyclonedx+json
+        referrer="$(registry attach --no-tty --artifact-type "$type" --annotation "org.opencontainers.image.created=$created" \
+          --format go-template --template '{{.digest}}' "$image" "sbom.cdx.json:$type")"
+        printf '%s' "$referrer" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'oras reported no referrer digest' >&2; exit 1; }
+        # Read back: the image lists the referrer, which carries exactly this
+        # document and names the image as its subject.
+        registry discover --artifact-type "$type" --format go-template --template '{{range .referrers}}{{.digest}}{{"\n"}}{{end}}' "$image" \
+          | grep -Fqx "$referrer" || { echo "the registry does not list $referrer as a referrer of the image" >&2; exit 1; }
+        manifest="$(registry manifest fetch "$REGISTRY_ADDRESS/$MODULE@$referrer")"
+        case "$manifest" in
+          *"\"artifactType\":\"$type\""*) ;;
+          *) echo 'the referrer is not a CycloneDX artifact' >&2; exit 1;;
+        esac
+        case "$manifest" in
+          *"\"layers\":[{\"mediaType\":\"$type\",\"digest\":\"$sha\","*) ;;
+          *) echo 'the referrer does not carry this SBOM' >&2; exit 1;;
+        esac
+        case "$manifest" in
+          *"\"subject\":{\"mediaType\":\""*"\",\"digest\":\"$digest\","*) ;;
+          *) echo 'the referrer does not name the image as its subject' >&2; exit 1;;
+        esac
+        printf '%s' "$host/$MODULE@$referrer" > "$RESULT"
+        echo "Attached the SBOM to $host/$MODULE@$digest as $host/$MODULE@$referrer"

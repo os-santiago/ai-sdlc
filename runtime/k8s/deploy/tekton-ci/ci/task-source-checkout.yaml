@@ -26,6 +26,8 @@ spec:
   results:
     - name: commit
       description: The verified checked-out commit SHA.
+    - name: commit-time
+      description: The commit's committer time in seconds since the epoch (the delivery SBOM's timestamp).
   volumes:
     - name: home
       emptyDir:
@@ -64,6 +66,8 @@ spec:
           value: $(workspaces.output.path)/source
         - name: RESULT
           value: $(results.commit.path)
+        - name: TIME_RESULT
+          value: $(results.commit-time.path)
         - name: HOME
           value: /home/ci
         - name: GIT_CONFIG_NOSYSTEM
@@ -90,4 +94,7 @@ spec:
         actual="$(git rev-parse HEAD)"
         [ "$actual" = "$REVISION" ] || { echo "checked out $actual, expected $REVISION" >&2; exit 1; }
         printf '%s' "$actual" > "$RESULT"
+        time="$(git show -s --format=%ct HEAD)"
+        matches "$time" '0|[1-9][0-9]{0,9}' || { echo "unreadable commit time: $time" >&2; exit 1; }
+        printf '%s' "$time" > "$TIME_RESULT"
         echo "Checked out $REPOSITORY at $actual"

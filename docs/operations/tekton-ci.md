@@ -250,7 +250,9 @@ production Ansible role. Only cluster administrators and the
 [delivery controller](delivery-controller.md)'s service account may create
 these runs (admission; the chart further limits the controller to its
 repository, modules and base image); the push credential (`ai-sdlc-registry-push`, a Docker config
-Secret written by that role) is mounted read-only into the push step alone.
+Secret written by that role) is mounted read-only into the push and attach
+steps alone. After the push, the task inventories the image and attaches a
+CycloneDX SBOM to it ([Delivery SBOM](#delivery-sbom)).
 Manual run:
 
 ```bash
@@ -276,10 +278,97 @@ Measured 2026-12-02 on the quarkus cluster: rest-villains and rest-heroes at
 fork main each built and pushed in about 65 s, from the existing verify cache,
 with no missing dependency.
 
+#### Delivery SBOM
+
+Every image `oci-image-append` pushes gets a CycloneDX 1.5 JSON SBOM of
+exactly that digest, stored next to it in the delivery registry as an OCI 1.1
+referrer. It is the first slice of the delivery inventory epic (#1533: SBOM per
+delivered image and inventory publication). The delivery controller does not
+read the SBOM yet; a later slice verifies it at the release stage.
+
+1. **push** (crane, push credential): after the digest, tag and label checks,
+   `crane pull --format=oci <registry>/<module>@<digest> /work/oci` copies the
+   pushed image, by digest, into an OCI layout on the task's `work` emptyDir.
+2. **sbom** (pinned `ghcr.io/anchore/syft:<version>-debug-nonroot`, no
+   credential, no volume beyond the task's `home` and `work`): `syft scan
+   oci-dir:/work/oci` with the image as the document's subject
+   (`metadata.component`: `name` is `<registry>/<module>`, `version` the image
+   digest). Every network lookup syft offers is off (`SYFT_JAVA_USE_NETWORK`,
+   the Go, JavaScript and Python remote license searches, the update check),
+   and the pod has no DNS anyway. The file catalogers are off
+   (`SYFT_FILE_METADATA_SELECTION=none`), so the document lists packages, not
+   files: the fast-jar's Maven jars with their resolved versions
+   (`pkg:maven/...`, from each jar's `pom.properties`), the base's RPMs
+   (`pkg:rpm/...`, the JDK included) and its operating system. syft writes a
+   random `serialNumber` and the scan time; the step replaces them with a UUID
+   derived from `<registry>/<module>@<digest>` and the commit's committer time
+   (the new `commit-time` result of `source-checkout`), so the same image
+   always yields the same bytes. It then checks the document: CycloneDX 1.5,
+   the expected subject, at least one Maven package, at most 16 MiB. Any other
+   output fails the task.
+3. **attach** (pinned `ghcr.io/oras-project/oras:<version>`, push
+   credential): checks the SBOM's SHA-256 against the `sbom-sha256` result,
+   runs `oras attach --artifact-type application/vnd.cyclonedx+json` with the
+   commit time as `org.opencontainers.image.created` (so the referrer's own
+   digest is reproducible), then reads it back: `oras discover` must list it
+   and its manifest must name the image as `subject` and carry the document as
+   its only layer. oras uses the registry's referrers API, or the referrers tag
+   scheme (`sha256-<hex>`) where the registry lacks it. A failed attach fails
+   the task, so the image run never reports an image without its SBOM.
+
+New results, on the task and the `ai-sdlc-maven-image` pipeline (each well
+below the 4 KiB Tekton result bound; the document itself is never a result):
+
+| Result | Value |
+|---|---|
+| `sbom` | `<registry>/<module>@sha256:<referrer manifest digest>` |
+| `sbom-sha256` | `sha256:<hex>` of the document (the referrer's layer) |
+| `sbom-components` | the number of top-level components (decimal) |
+
+`tools/tekton_ci_run.py` reports them as `sbom` (`reference`, `sha256`,
+`components`) for image runs. To read an SBOM from inside the cluster (zot
+allows anonymous reads):
+
+```bash
+oras discover --plain-http --artifact-type application/vnd.cyclonedx+json \
+  10.96.200.50:5000/rest-villains@sha256:<image digest>
+oras pull --plain-http -o . 10.96.200.50:5000/rest-villains@sha256:<referrer digest>
+```
+
+Measured locally on 2026-12-20 with the pinned syft over the public
+`quay.io/quarkus-super-heroes/rest-villains:java21-latest-amd64` image (a
+Quarkus 3.36 fast-jar on the UBI 10 OpenJDK 21 runtime; the layout was 185 MB):
+381 components (253 `pkg:maven`, 127 `pkg:rpm`, 1 operating system), 1.5 MB,
+about 4 s and 52 MB of memory; two runs gave identical bytes and the document
+passes `cyclonedx validate --input-version v1_5`. Without the file catalogers
+off, the same image gives 6216 components (5835 of them files) and 3.9 MB.
+
+Limits of this slice:
+
+- syft reads `pom.properties`: a shaded or relocated jar without it gets a
+  heuristic purl or none, and the Quarkus-generated jars are not packages.
+  The document has no Maven scopes or dependency edges.
+- The OpenShift integrated registry (`--delivery-registry internal`) may lack
+  the referrers API; oras then uses the tag scheme. Attaching there has not
+  been run on a live cluster yet.
+- zot runs with `gc: true`. A referrer whose subject is a tagged image is kept;
+  deleting the image's tag lets garbage collection remove both.
+- The SBOM's OS findings describe the pinned base (`delivery.baseImage`),
+  which an application change cannot fix.
+
+Rollout: `commit-time` is a new required parameter of `oci-image-append`, fed
+by the new `source-checkout` result. Reinstall the catalog
+(`./install.sh local ... --tekton-ci`); the delivery controller needs no
+change because it creates runs of the pipeline, whose parameters did not
+change, and it ignores results it does not know. PipelineRuns that started
+before the reinstall finish with the old shape and attach no SBOM.
+
 **`source-checkout`** accepts `repository` (`owner/name`) and `revision`. The
 revision must be a full lowercase 40-character SHA; branch names and short
 SHAs are refused before any network access. It fetches exactly that commit
-with depth 1, checks it out detached, verifies `HEAD` and publishes `commit`.
+with depth 1, checks it out detached, verifies `HEAD` and publishes `commit`
+and `commit-time` (the committer time in seconds since the epoch, the delivery
+SBOM's timestamp).
 A pull-request head is fetchable by SHA even from a fork. Public repositories
 only: no credential is mounted.
 

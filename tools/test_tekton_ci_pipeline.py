@@ -316,17 +316,23 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(set(volume) - {'name'}, {'emptyDir'}, name)
                 self.assertIn('sizeLimit', volume['emptyDir'])
 
-    def test_only_the_push_step_mounts_the_registry_credential(self):
+    def test_only_the_push_and_attach_steps_mount_the_registry_credential(self):
         # The one Secret in the catalog: the delivery registry push
-        # credential, as a Docker config file, read-only, in the push step
-        # alone; the layer step reads the candidate-written workspace.
+        # credential, as a Docker config file, read-only, in the push and
+        # attach steps alone; the layer step reads the candidate-written
+        # workspace and the sbom step runs syft over the pulled image.
         task = by_kind('Task')['oci-image-append']['spec']
         secret = next(v for v in task['volumes'] if v['name'] == 'registry-auth')
         self.assertEqual(secret, {'name': 'registry-auth', 'secret': {
             'secretName': 'ai-sdlc-registry-push', 'defaultMode': 0o440,
             'items': [{'key': '.dockerconfigjson', 'path': 'config.json'}]}})
         mounts = {s['name']: [m for m in s.get('volumeMounts', []) if m['name'] == 'registry-auth'] for s in task['steps']}
-        self.assertEqual(mounts, {'layer': [], 'push': [{'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}]})
+        auth = [{'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}]
+        self.assertEqual(mounts, {'layer': [], 'push': auth, 'sbom': [], 'attach': auth})
+        self.assertEqual([s['name'] for s in task['steps']], ['layer', 'push', 'sbom', 'attach'])
+        sbom = step('oci-image-append', 'sbom')
+        self.assertNotIn('DOCKER_CONFIG', json.dumps(sbom))
+        self.assertNotIn('registry-auth', json.dumps(sbom))
         self.assertNotIn('registry-auth', json.dumps(task['stepTemplate']))
         self.assertEqual({w['name']: w.get('readOnly') for w in task['workspaces']}, {'source': True})
         for name, other in by_kind('Task').items():
@@ -375,7 +381,7 @@ class ManifestTests(unittest.TestCase):
             image = pipeline['metadata']['name'] == 'ai-sdlc-maven-image'
             self.assertEqual({r['name'] for r in spec['results']}, {'summary', 'claim'} if overlay else {'claim'} if cache else
                              {'commit', 'summary'} | ({'tree', 'candidate-sha256'} if candidate else set())
-                             | ({'image'} if image else set()))
+                             | ({'image', 'sbom', 'sbom-sha256', 'sbom-components'} if image else set()))
             # Only the image pipeline reaches the push task, and only after
             # the sandboxed build.
             uses_push = [t['name'] for t in spec['tasks'] if t['taskRef']['name'] == 'oci-image-append']
@@ -2680,7 +2686,7 @@ class ImageTaskTests(unittest.TestCase):
         work.mkdir(exist_ok=True)
         env = {'HOME': directory, 'SOURCE': directory + '/source', 'REPOSITORY': 'os-santiago/quarkus-super-heroes',
                'REVISION': SHA, 'MODULE': 'rest-villains', 'MODULE_PATH': 'rest-villains', 'BASE_IMAGE': self.BASE,
-               'REGISTRY_ADDRESS': '10.96.200.50:5000', 'BUILD_SUMMARY': self.OK_SUMMARY}
+               'REGISTRY_ADDRESS': '10.96.200.50:5000', 'BUILD_SUMMARY': self.OK_SUMMARY, 'COMMIT_TIME': '1734660000'}
         env.update(change)
         text = step('oci-image-append', 'layer')['script'].replace('/work/', str(work) + '/')
         return execute(text, env)
@@ -2695,7 +2701,9 @@ class ImageTaskTests(unittest.TestCase):
                  dict(BASE_IMAGE=runner.DELIVERY_REGISTRY + '/base:latest'),
                  dict(BASE_IMAGE=self.BASE + '\nx'), dict(REGISTRY_ADDRESS='registry:5000'),
                  dict(REGISTRY_ADDRESS='10.96.200.256:5000'), dict(REGISTRY_ADDRESS='10.96.200.50'),
-                 dict(REGISTRY_ADDRESS='10.96.200.50:5000\n')]
+                 dict(REGISTRY_ADDRESS='10.96.200.50:5000\n'), dict(COMMIT_TIME=''), dict(COMMIT_TIME='-1'),
+                 dict(COMMIT_TIME='01734660000'), dict(COMMIT_TIME='1734660000\n'), dict(COMMIT_TIME='2024-12-20T02:00:00Z'),
+                 dict(COMMIT_TIME='17346600001'), dict(COMMIT_TIME='$(date)')]
         with tempfile.TemporaryDirectory() as directory:
             self.app(directory)
             for case in cases:
@@ -2856,11 +2864,12 @@ class ImageTaskTests(unittest.TestCase):
         log = Path(directory, 'crane.log')
         Path(directory, 'crane').write_text(
             '#!/bin/sh\necho "$*" >> "%s"\nfor a in "$@"; do case "$a" in mutate) echo "%s"; exit 0;; digest) echo "%s"; exit 0;;'
-            ' config) printf \'%%s\' \'%s\'; exit 0;; esac; done\nexit 3\n'
+            ' config) printf \'%%s\' \'%s\'; exit 0;; pull) exit 0;; esac; done\nexit 3\n'
             % (log, mutate_out or '10.96.200.50:5000/rest-villains@' + digest, served or digest,
                config if config is not None else '{"config":{"Labels":{"org.opencontainers.image.revision":"%s"}}}' % SHA))
         Path(directory, 'crane').chmod(0o755)
-        text = step('oci-image-append', 'push')['script'].replace('#!/busybox/sh', '#!/bin/sh', 1)
+        Path(directory, 'work').mkdir(exist_ok=True)
+        text = step('oci-image-append', 'push')['script'].replace('#!/busybox/sh', '#!/bin/sh', 1).replace('/work/', directory + '/work/')
         env = {'HOME': directory, 'REPOSITORY': 'os-santiago/quarkus-super-heroes', 'REVISION': SHA, 'MODULE': 'rest-villains',
                'BASE_IMAGE': self.BASE, 'REGISTRY_ADDRESS': '10.96.200.50:5000', 'RESULT': directory + '/result',
                'DOCKER_CONFIG': directory}
@@ -2874,20 +2883,257 @@ class ImageTaskTests(unittest.TestCase):
             self.assertEqual(Path(directory, 'result').read_text(),
                              runner.DELIVERY_REGISTRY + '/rest-villains@sha256:' + 'c' * 64)
             self.assertEqual(calls[0], '--insecure mutate 10.96.200.50:5000/superheroes-jvm-base@sha256:' + 'b' * 64
-                             + ' --append /work/layer.tar --label org.opencontainers.image.revision=' + SHA
+                             + ' --append ' + directory + '/work/layer.tar --label org.opencontainers.image.revision=' + SHA
                              + ' --label org.opencontainers.image.source=https://github.com/os-santiago/quarkus-super-heroes'
                              + ' --tag 10.96.200.50:5000/rest-villains:' + SHA)
             self.assertEqual(calls[1:], ['--insecure digest 10.96.200.50:5000/rest-villains:' + SHA,
-                                         '--insecure config 10.96.200.50:5000/rest-villains@sha256:' + 'c' * 64])
+                                         '--insecure config 10.96.200.50:5000/rest-villains@sha256:' + 'c' * 64,
+                                         '--insecure pull --format=oci 10.96.200.50:5000/rest-villains@sha256:' + 'c' * 64
+                                         + ' ' + directory + '/work/oci'])
+            # The sbom step reads the digest it pulled.
+            self.assertEqual(Path(directory, 'work/image.digest').read_text(), 'sha256:' + 'c' * 64)
 
     def test_push_refuses_a_missing_digest_a_moved_tag_and_a_missing_label(self):
         for case in (dict(mutate_out='pushed'), dict(mutate_out='x@sha256:short'), dict(mutate_out='x@sha256:short', served='sha256:short'), dict(served='sha256:' + 'd' * 64),
                      dict(config='{"config":{"Labels":{}}}'),
                      dict(config='{"config":{"Labels":{"org.opencontainers.image.revision":"%s"}}}' % ('0' * 40))):
             with tempfile.TemporaryDirectory() as directory:
-                result, _ = self.push(directory, **case)
+                result, calls = self.push(directory, **case)
                 self.assertEqual(result.returncode, 1, (case, result.stderr))
                 self.assertFalse(Path(directory, 'result').exists(), case)
+                # Nothing is pulled or handed to the sbom step.
+                self.assertFalse([c for c in calls if ' pull ' in c], case)
+                self.assertFalse(Path(directory, 'work/image.digest').exists(), case)
+
+
+def cyclonedx(name, version, maven=2, rpm=1, serial='0f8fad5b-d9cb-469f-a165-70867728950e',
+              timestamp='2026-12-20T04:10:18Z', spec='1.5', fmt='CycloneDX'):
+    """A document shaped like syft's pretty-printed cyclonedx-json output."""
+    components = [{'bom-ref': 'pkg:maven/io.quarkus/quarkus-core@3.%d.0?package-id=%d' % (n, n), 'type': 'library',
+                   'name': 'quarkus-core', 'version': '3.%d.0' % n, 'purl': 'pkg:maven/io.quarkus/quarkus-core@3.%d.0' % n,
+                   'properties': [{'name': 'syft:location:0:path',
+                                   'value': '/deployments/lib/main/io.quarkus.quarkus-core-3.%d.0.jar' % n}]}
+                  for n in range(maven)]
+    components += [{'bom-ref': 'pkg:rpm/redhat/openssl@3.%d' % n, 'type': 'library', 'name': 'openssl', 'version': '3.%d' % n,
+                    'purl': 'pkg:rpm/redhat/openssl@3.%d?arch=x86_64' % n} for n in range(rpm)]
+    components.append({'bom-ref': 'os:rhel@10.2', 'type': 'operating-system', 'name': 'rhel', 'version': '10.2'})
+    document = {'$schema': 'http://cyclonedx.org/schema/bom-%s.schema.json' % spec, 'bomFormat': fmt, 'specVersion': spec,
+                'serialNumber': 'urn:uuid:' + serial, 'version': 1,
+                'metadata': {'timestamp': timestamp,
+                             'tools': {'components': [{'type': 'application', 'author': 'anchore', 'name': 'syft', 'version': '1.58.0'}]},
+                             'component': {'bom-ref': 'af58b16047fa45e3', 'type': 'container', 'name': name, 'version': version},
+                             'properties': [{'name': 'syft:image:labels:architecture', 'value': 'x86_64'}]},
+                'components': components,
+                'dependencies': [{'ref': c['bom-ref']} for c in components]}
+    return json.dumps(document, indent=2) + '\n'
+
+
+class ImageSBOMTests(unittest.TestCase):
+    """The oci-image-append sbom and attach steps, run locally against stub syft and oras."""
+    IMAGE_DIGEST = 'sha256:' + 'c' * 64
+    NAME = runner.DELIVERY_REGISTRY + '/rest-villains'
+    REFERRER = 'sha256:' + 'e' * 64
+
+    def sbom(self, directory, document=None, digest=None, layout=None, **change):
+        """Run the sbom step; the stub syft writes document (default: a valid one) where --output names."""
+        work = Path(directory, 'work')
+        (work / 'oci').mkdir(parents=True, exist_ok=True)
+        (work / 'image.digest').write_text(self.IMAGE_DIGEST if digest is None else digest)
+        (work / 'oci/index.json').write_text(layout if layout is not None else json.dumps(
+            {'schemaVersion': 2, 'manifests': [{'mediaType': 'application/vnd.docker.distribution.manifest.v2+json',
+                                                'digest': self.IMAGE_DIGEST, 'size': 1795}]}, indent=3))
+        Path(directory, 'fixture.json').write_text(document if document is not None else cyclonedx(self.NAME, self.IMAGE_DIGEST))
+        log = Path(directory, 'syft.log')
+        Path(directory, 'syft').write_text(
+            '#!/bin/sh\necho "$*" >> "%s"\nfor a in "$@"; do case "$a" in cyclonedx-json@1.5=*) cp "%s" "${a#*=}";; esac; done\n'
+            % (log, Path(directory, 'fixture.json')))
+        Path(directory, 'syft').chmod(0o755)
+        task = step('oci-image-append', 'sbom')
+        text = (task['script'].replace('#!/busybox/sh', '#!/bin/sh', 1).replace('/work/', str(work) + '/')
+                .replace('/syft scan', directory + '/syft scan'))
+        env = {e['name']: e['value'] for e in task['env'] if not e['value'].startswith('$(')}
+        env.update(HOME=directory, TMPDIR=str(work / 'tmp'), MODULE='rest-villains', COMMIT_TIME='1734660000',
+                   SHA256_RESULT=directory + '/sha256', COMPONENTS_RESULT=directory + '/components')
+        env.update(change)
+        result = execute(text, env)
+        return result, (log.read_text().splitlines() if log.exists() else [])
+
+    def test_sbom_inventories_the_pulled_image_offline_and_normalizes_its_volatile_fields(self):
+        outputs = []
+        for serial, timestamp in (('0f8fad5b-d9cb-469f-a165-70867728950e', '2026-12-20T04:10:18Z'),
+                                  ('7c9e6679-7425-40de-944b-e07fc1f90ae7', '2026-12-21T00:00:01Z')):
+            with tempfile.TemporaryDirectory() as directory:
+                result, calls = self.sbom(directory, cyclonedx(self.NAME, self.IMAGE_DIGEST, serial=serial, timestamp=timestamp))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, ['scan oci-dir:%s/work/oci --source-name %s --source-version %s --quiet '
+                                         '--output cyclonedx-json@1.5=%s/work/sbom.raw.json'
+                                         % (directory, self.NAME, self.IMAGE_DIGEST, directory)])
+                document = Path(directory, 'work/sbom.cdx.json').read_bytes()
+                parsed = json.loads(document)
+                self.assertEqual(parsed['metadata']['timestamp'], '2024-12-20T02:00:00Z', 'the commit time')
+                self.assertRegex(parsed['serialNumber'], '^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$')
+                expected = hashlib.sha256((self.NAME + '@' + self.IMAGE_DIGEST).encode()).hexdigest()
+                self.assertEqual(parsed['serialNumber'].replace('-', '')[9:17], expected[:8])
+                # Only the two volatile fields changed.
+                raw = json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST))
+                raw['serialNumber'], raw['metadata']['timestamp'] = parsed['serialNumber'], parsed['metadata']['timestamp']
+                self.assertEqual(parsed, raw)
+                self.assertEqual(Path(directory, 'sha256').read_text(), 'sha256:' + hashlib.sha256(document).hexdigest())
+                self.assertEqual(Path(directory, 'components').read_text(), '4')
+                self.assertEqual(Path(directory, 'work/sbom.created').read_text(), '2024-12-20T02:00:00Z')
+                self.assertFalse(Path(directory, 'work/sbom.raw.json').exists())
+                self.assertIn('4 components (2 Maven)', result.stdout)
+                outputs.append(document)
+        self.assertEqual(outputs[0], outputs[1], 'the same image and commit time give the same bytes')
+
+    def test_sbom_step_holds_no_credential_and_turns_every_lookup_off(self):
+        task = by_kind('Task')['oci-image-append']['spec']
+        sbom = step('oci-image-append', 'sbom')
+        self.assertRegex(sbom['image'], r'^ghcr\.io/anchore/syft:v[0-9.]+-debug-nonroot@sha256:[0-9a-f]{64}$')
+        self.assertTrue(tekton.PINNED_IMAGE.fullmatch(sbom['image']))
+        env = {e['name']: e['value'] for e in sbom['env']}
+        for name in ('SYFT_CHECK_FOR_APP_UPDATE', 'SYFT_JAVA_USE_NETWORK', 'SYFT_GOLANG_SEARCH_REMOTE_LICENSES',
+                     'SYFT_JAVASCRIPT_SEARCH_REMOTE_LICENSES', 'SYFT_PYTHON_SEARCH_REMOTE_LICENSES'):
+            self.assertEqual(env[name], 'false', name)
+        self.assertNotIn('SYFT_JAVA_MAVEN_URL', env)
+        self.assertEqual(env['SYFT_FILE_METADATA_SELECTION'], 'none')
+        self.assertTrue(env['TMPDIR'].startswith('/work/') and env['SYFT_CACHE_DIR'].startswith('/home/ci/'),
+                        'the root filesystem is read-only')
+        self.assertNotIn('volumeMounts', sbom)
+        self.assertNotIn('securityContext', sbom, 'the restricted step template applies')
+        self.assertEqual(task['stepTemplate']['securityContext']['runAsNonRoot'], True)
+        self.assertEqual(task['stepTemplate']['securityContext']['readOnlyRootFilesystem'], True)
+        attach = step('oci-image-append', 'attach')
+        self.assertRegex(attach['image'], r'^ghcr\.io/oras-project/oras:v[0-9.]+@sha256:[0-9a-f]{64}$')
+
+    def test_sbom_refuses_an_unexpected_document_and_publishes_nothing(self):
+        other = 'sha256:' + 'd' * 64
+        big = cyclonedx(self.NAME, self.IMAGE_DIGEST).replace('"value": "x86_64"', '"value": "' + 'x' * (16 << 20) + '"')
+        cases = {
+            'no digest': dict(digest=''), 'malformed digest': dict(digest='sha256:short'),
+            'layout of another image': dict(layout='{"manifests":[{"digest":"%s"}]}' % other),
+            'commit time': dict(COMMIT_TIME='x'),
+            'spec version': dict(document=cyclonedx(self.NAME, self.IMAGE_DIGEST, spec='1.6')),
+            'format': dict(document=cyclonedx(self.NAME, self.IMAGE_DIGEST, fmt='SPDX')),
+            'another image': dict(document=cyclonedx(self.NAME, other)),
+            'another name': dict(document=cyclonedx(runner.DELIVERY_REGISTRY + '/rest-heroes', self.IMAGE_DIGEST)),
+            'no maven package': dict(document=cyclonedx(self.NAME, self.IMAGE_DIGEST, maven=0)),
+            'no serial number': dict(document=cyclonedx(self.NAME, self.IMAGE_DIGEST).replace('  "serialNumber"', '  "serial"')),
+            'compact output': dict(document=json.dumps(json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST)))),
+            'empty output': dict(document=''),
+            'oversized': dict(document=big),
+        }
+        shape = 'unexpected shape'
+        messages = {'no digest': 'no pushed image digest', 'malformed digest': 'no pushed image digest',
+                    'layout of another image': 'OCI layout does not hold', 'commit time': 'commit-time must be',
+                    'spec version': 'not CycloneDX 1.5', 'format': 'not CycloneDX 1.5', 'another image': 'does not describe',
+                    'another name': 'does not describe', 'no maven package': 'no Maven package', 'no serial number': shape,
+                    'compact output': shape, 'empty output': shape, 'oversized': 'over 16 MiB'}
+        self.assertEqual(set(messages), set(cases))
+        for label, case in cases.items():
+            with tempfile.TemporaryDirectory() as directory:
+                result, _ = self.sbom(directory, **case)
+                self.assertNotEqual(result.returncode, 0, (label, result.stderr))
+                self.assertIn(messages[label], result.stderr, label)
+                self.assertFalse(Path(directory, 'sha256').exists(), label)
+                self.assertFalse(Path(directory, 'components').exists(), label)
+                self.assertFalse(Path(directory, 'work/sbom.created').exists(), label)
+
+    def attach(self, directory, attached=None, listed=None, manifest=None, tamper=False):
+        """Run the attach step with a stub oras that logs its arguments."""
+        work = Path(directory, 'work')
+        work.mkdir(exist_ok=True)
+        document = cyclonedx(self.NAME, self.IMAGE_DIGEST).encode()
+        (work / 'sbom.cdx.json').write_bytes(document + (b' ' if tamper else b''))
+        (work / 'image.digest').write_text(self.IMAGE_DIGEST)
+        (work / 'sbom.created').write_text('2024-12-20T02:00:00Z')
+        sha = 'sha256:' + hashlib.sha256(document).hexdigest()
+        Path(directory, 'sha256').write_text(sha)
+        kind = 'application/vnd.cyclonedx+json'
+        if manifest is None:
+            manifest = ('{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","artifactType":"%s",'
+                        '"config":{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2,"data":"e30="},'
+                        '"layers":[{"mediaType":"%s","digest":"%s","size":%d,"annotations":{"org.opencontainers.image.title":"sbom.cdx.json"}}],'
+                        '"subject":{"mediaType":"application/vnd.docker.distribution.manifest.v2+json","digest":"%s","size":1795},'
+                        '"annotations":{"org.opencontainers.image.created":"2024-12-20T02:00:00Z"}}'
+                        % (kind, kind, sha, len(document), self.IMAGE_DIGEST))
+        for name, value in (('attached', self.REFERRER if attached is None else attached),
+                            ('listed', ('sha256:' + '1' * 64 + '\n' + self.REFERRER + '\n') if listed is None else listed),
+                            ('manifest', manifest)):
+            Path(directory, name).write_text(value)
+        log = Path(directory, 'oras.log')
+        Path(directory, 'oras').write_text(
+            '#!/bin/sh\necho "$*" >> "%(log)s"\ncase "$1" in attach) cat "%(d)s/attached";; discover) cat "%(d)s/listed";;'
+            ' manifest) cat "%(d)s/manifest";; *) exit 3;; esac\n' % {'log': log, 'd': directory})
+        Path(directory, 'oras').chmod(0o755)
+        task = step('oci-image-append', 'attach')
+        text = task['script'].replace('cd /work', 'cd ' + str(work))
+        env = {'HOME': directory, 'MODULE': 'rest-villains', 'REGISTRY_ADDRESS': '10.96.200.50:5000', 'DOCKER_CONFIG': '/registry-auth',
+               'SHA256_RESULT': directory + '/sha256', 'RESULT': directory + '/result'}
+        result = execute(text, env, directory + ':')
+        return result, (log.read_text().splitlines() if log.exists() else [])
+
+    def test_attach_pushes_the_sbom_as_a_referrer_of_the_image_and_reads_it_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls = self.attach(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(directory, 'result').read_text(), self.NAME + '@' + self.REFERRER)
+            image = '10.96.200.50:5000/rest-villains@' + self.IMAGE_DIGEST
+            client = ' --plain-http --registry-config /registry-auth/config.json'
+            self.assertEqual(calls, [
+                'attach --no-tty --artifact-type application/vnd.cyclonedx+json --annotation '
+                'org.opencontainers.image.created=2024-12-20T02:00:00Z --format go-template --template {{.digest}} '
+                + image + ' sbom.cdx.json:application/vnd.cyclonedx+json' + client,
+                'discover --artifact-type application/vnd.cyclonedx+json --format go-template --template '
+                '{{range .referrers}}{{.digest}}{{"\\n"}}{{end}} ' + image + client,
+                'manifest fetch 10.96.200.50:5000/rest-villains@' + self.REFERRER + client])
+
+    def test_attach_refuses_a_changed_sbom_or_a_referrer_it_cannot_read_back(self):
+        sha = 'sha256:' + hashlib.sha256(cyclonedx(self.NAME, self.IMAGE_DIGEST).encode()).hexdigest()
+        cases = {
+            'changed after the sbom step': dict(tamper=True),
+            'no referrer digest': dict(attached='Uploaded sbom.cdx.json'),
+            'not listed': dict(listed='sha256:' + '1' * 64 + '\n'),
+            'listed as a prefix only': dict(listed=self.REFERRER + '0\n'),
+            'another artifact type': dict(manifest='{"artifactType":"application/spdx+json","layers":[{"mediaType":'
+                                                   '"application/vnd.cyclonedx+json","digest":"%s",' % sha),
+            'another document': dict(manifest='{"artifactType":"application/vnd.cyclonedx+json","layers":[{"mediaType":'
+                                              '"application/vnd.cyclonedx+json","digest":"sha256:%s","size":1}],"subject":'
+                                              '{"mediaType":"x","digest":"%s","size":1}}' % ('0' * 64, self.IMAGE_DIGEST)),
+            'another subject': dict(manifest='{"artifactType":"application/vnd.cyclonedx+json","layers":[{"mediaType":'
+                                             '"application/vnd.cyclonedx+json","digest":"%s","size":1}],"subject":'
+                                             '{"mediaType":"x","digest":"sha256:%s","size":1}}' % (sha, 'd' * 64)),
+        }
+        messages = {'changed after the sbom step': 'SBOM changed', 'no referrer digest': 'no referrer digest',
+                    'not listed': 'does not list', 'listed as a prefix only': 'does not list',
+                    'another artifact type': 'not a CycloneDX artifact', 'another document': 'does not carry this SBOM',
+                    'another subject': 'does not name the image'}
+        self.assertEqual(set(messages), set(cases))
+        for label, case in cases.items():
+            with tempfile.TemporaryDirectory() as directory:
+                result, calls = self.attach(directory, **case)
+                self.assertEqual(result.returncode, 1, (label, result.stderr))
+                self.assertIn(messages[label], result.stderr, label)
+                self.assertFalse(Path(directory, 'result').exists(), label)
+                if label == 'changed after the sbom step':
+                    self.assertEqual(calls, [], 'nothing is pushed')
+
+    def test_checkout_publishes_the_commit_time(self):
+        text = step('source-checkout', 'clone')['script']
+        for shown, code in (('1734660000', 0), ('', 1), ('17346x', 1), ('1734660000\n1', 1)):
+            with tempfile.TemporaryDirectory() as directory:
+                Path(directory, 'shown').write_text(shown)
+                Path(directory, 'git').write_text(
+                    '#!/bin/sh\ncase "$*" in *rev-parse*) echo %s;; *"show -s --format=%%ct HEAD"*) cat "%s/shown";; '
+                    '*init*) mkdir -p "$3";; esac\nexit 0\n' % (SHA, directory))
+                Path(directory, 'git').chmod(0o755)
+                result = execute(text, {'DESTINATION': directory + '/src', 'RESULT': directory + '/commit',
+                                        'TIME_RESULT': directory + '/time', 'HOME': directory, 'REPOSITORY': 'os-santiago/x',
+                                        'REVISION': SHA}, directory + ':')
+                self.assertEqual(result.returncode, code, (shown, result.stderr))
+                self.assertEqual(Path(directory, 'time').exists(), code == 0, shown)
+                if code == 0:
+                    self.assertEqual(Path(directory, 'time').read_text(), shown)
 
 
 class RunToolTests(unittest.TestCase):
@@ -2978,6 +3224,20 @@ class RunToolTests(unittest.TestCase):
                                        {'name': 'summary', 'value': json.dumps(observed['summary'])}]}}
         self.assertTrue(runner.passed(runner.summarize(done), SHA))
         self.assertNotIn('image', runner.summarize(dict(done, metadata={'name': 'x'})), 'other pipelines report no image')
+        # The SBOM facts: reported only when all three are well formed.
+        self.assertIsNone(runner.summarize(done)['sbom'], 'a run without the SBOM results')
+        sbom = [{'name': 'sbom', 'value': runner.DELIVERY_REGISTRY + '/rest-villains@sha256:' + 'e' * 64},
+                {'name': 'sbom-sha256', 'value': 'sha256:' + '9' * 64}, {'name': 'sbom-components', 'value': '381'}]
+        with_sbom = copy.deepcopy(done)
+        with_sbom['status']['results'] += sbom
+        self.assertEqual(runner.summarize(with_sbom)['sbom'], {
+            'reference': runner.DELIVERY_REGISTRY + '/rest-villains@sha256:' + 'e' * 64, 'sha256': 'sha256:' + '9' * 64,
+            'components': 381})
+        for index, bad in ((0, 'x@sha256:short'), (0, 'a b@sha256:' + 'e' * 64), (1, '9' * 64), (2, '-1'), (2, '01'), (2, '3\n')):
+            broken = copy.deepcopy(with_sbom)
+            broken['status']['results'][3 + index] = dict(sbom[index], value=bad)
+            self.assertIsNone(runner.summarize(broken)['sbom'], bad)
+        self.assertTrue(runner.passed(runner.summarize(with_sbom), SHA))
         cli = ['maven-image', '--project', str(PROJECT), '--module', 'rest-villains', '--base-image', base,
                '--registry-address', '10.96.200.50:5000']
         with patch.object(runner, 'base_head', return_value=SHA) as head, patch.object(runner, 'connect', side_effect=ValueError('connect')):

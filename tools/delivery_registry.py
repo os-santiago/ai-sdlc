@@ -55,7 +55,8 @@ CI_RUNNER = 'ai-sdlc-ci-runner'
 PUSHER = 'ai-sdlc-delivery-pusher'
 PUSHER_TOKEN_SECRET = 'ai-sdlc-delivery-pusher-token'
 REGISTRY_TOKEN_DIR = '/registry-token'
-# crane's docker config (holding the token) lives in memory, push step only.
+# crane's and oras's docker config (holding the token) lives in memory, push
+# and attach steps only.
 REGISTRY_CONFIG_DIR = '/registry-config'
 CONTROLLER_NAMESPACE = 'ai-sdlc-runtime'
 CONTROLLER = 'ai-sdlc-delivery-controller'
@@ -241,13 +242,51 @@ _LAYER_ADDRESS = ('matches "$REGISTRY_ADDRESS" \'((25[0-5]|2[0-4][0-9]|1[0-9][0-
 _PUSH_HOST = 'host=registry.ai-sdlc-delivery.svc.cluster.local:5000'
 _PUSH_BASE = 'base="$REGISTRY_ADDRESS/${BASE_IMAGE#"$host"/}"'
 _PUSH_TARGET = 'target="$REGISTRY_ADDRESS/$MODULE:$REVISION"'
-_PUSH_CONFIG = '"$REGISTRY_ADDRESS/$MODULE@$digest"'
+# The pushed image by digest: read back (crane config) and pulled for the SBOM.
+_PUSH_IMAGE = '"$REGISTRY_ADDRESS/$MODULE@$digest"'
+# The sbom step names the SBOM's subject after the registry.
+_SBOM_HOST = _PUSH_HOST
+# The attach step (oras): the image, the referrer, and the plain-HTTP client
+# of the zot registry.
+_ATTACH_HOST = _PUSH_HOST
+_ATTACH_IMAGE = 'image="$REGISTRY_ADDRESS/$MODULE@$digest"'
+_ATTACH_REFERRER = '"$REGISTRY_ADDRESS/$MODULE@$referrer"'
+_ATTACH_CLIENT = ('# The registry speaks plain HTTP inside the cluster.\n'
+                  'registry() { oras "$@" --plain-http --registry-config "$DOCKER_CONFIG/config.json"; }\n')
+# The steps the reviewed Task holds, in order: only push and attach mount the
+# push credential.
+PUSH_TASK_STEPS = ('layer', 'push', 'sbom', 'attach')
+CREDENTIAL_STEPS = ('push', 'attach')
 
 
 def _replace_once(text, old, new):
-    if text.count(old) != 1:
+    return _replace_count(text, old, new, 1)
+
+
+def _replace_count(text, old, new, count):
+    if text.count(old) != count:
         raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     return text.replace(old, new)
+
+
+def _attach_client(selection):
+    """The attach step's oras invocation for the selection: verified TLS
+    (internal: against the service CA in SSL_CERT_FILE), or, explicitly
+    insecure, crane --insecure's behavior: HTTPS without certificate
+    verification, and plain HTTP only when the registry answers HTTPS with
+    HTTP."""
+    config = '--registry-config "$DOCKER_CONFIG/config.json"'
+    if selection['tls'] != 'insecure':
+        return ('# The registry is reached over verified TLS.\n'
+                'registry() { oras "$@" ' + config + '; }\n')
+    return ('# The operator chose an insecure registry: HTTPS without certificate\n'
+            '# verification, or plain HTTP when it answers HTTPS with HTTP (as\n'
+            '# crane --insecure does).\n'
+            'registry() {\n'
+            '  oras "$@" --insecure ' + config + ' 2> /work/oras.err && return\n'
+            "  grep -Fq 'server gave HTTP response to HTTPS client' /work/oras.err || { cat /work/oras.err >&2; return 1; }\n"
+            '  oras "$@" --plain-http ' + config + '\n'
+            '}\n')
 
 
 def tekton_params(selection, registry_address=None):
@@ -266,17 +305,19 @@ def push_task(items, selection):
     zot returns items unchanged (the committed bytes). internal and external
     return a copy whose oci-image-append Task:
     - accepts base images and pushes only under the selected registry, by
-      name (registry-address must equal the registry host);
-    - internal: the push step alone mounts the token of the dedicated
-      ai-sdlc-delivery-pusher ServiceAccount (key token of the chart's
-      ai-sdlc-delivery-pusher-token Secret, by name; Tekton's credential
-      initialization stays disabled and the runner holds no registry
-      grant), logs crane in with it on standard input into a docker config
-      on a memory-backed emptyDir that only the push step mounts (the
-      token never lands on node disk), and verifies TLS against the
-      namespace's openshift-service-ca.crt ConfigMap;
+      name (registry-address must equal the registry host), and names the
+      SBOM and its referrer after it;
+    - internal: only the push and attach steps mount the token of the
+      dedicated ai-sdlc-delivery-pusher ServiceAccount (key token of the
+      chart's ai-sdlc-delivery-pusher-token Secret, by name; Tekton's
+      credential initialization stays disabled and the runner holds no
+      registry grant), log crane and oras in with it on standard input into
+      a docker config on a memory-backed emptyDir that only those two steps
+      mount (the token never lands on node disk), and verify TLS against
+      the namespace's openshift-service-ca.crt ConfigMap;
     - external: mounts the operator's push Secret by name (never read here)
       and verifies TLS unless the selection is explicitly insecure.
+    The sbom step never holds a credential in any mode.
     """
     if selection['mode'] == 'zot':
         return items
@@ -287,7 +328,7 @@ def push_task(items, selection):
     spec = tasks[0]['spec']
     steps = {s.get('name'): s for s in spec.get('steps', [])}
     volumes = [v for v in spec.get('volumes', []) if v.get('name') == 'registry-auth']
-    if set(steps) != {'layer', 'push'} or len(volumes) != 1 or volumes[0].get('secret', {}).get('secretName') != ZOT_PUSH_SECRET:
+    if tuple(s.get('name') for s in spec.get('steps', [])) != PUSH_TASK_STEPS or len(volumes) != 1 or volumes[0].get('secret', {}).get('secretName') != ZOT_PUSH_SECRET:
         raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     registry, host = selection['registry'], selection['host']
     layer = steps['layer']['script']
@@ -302,15 +343,33 @@ def push_task(items, selection):
     script = _replace_once(script, _PUSH_HOST, 'host=' + registry)
     script = _replace_once(script, _PUSH_BASE, 'base="$BASE_IMAGE"')
     script = _replace_once(script, _PUSH_TARGET, 'target="$host/$MODULE:$REVISION"')
-    script = _replace_once(script, _PUSH_CONFIG, '"$host/$MODULE@$digest"')
+    script = _replace_count(script, _PUSH_IMAGE, '"$host/$MODULE@$digest"', 2)
+    # mutate, digest, config and pull: the same four calls in every mode.
+    if script.count('crane --insecure ') != 4:
+        raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     if selection['tls'] != 'insecure':
-        if script.count('crane --insecure ') != 3:
-            raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
         script = script.replace('crane --insecure ', 'crane ')
         script = script.replace('# registry speaks plain HTTP inside the cluster (--insecure).', '# registry is reached over verified TLS.')
     push['script'] = script
+    steps['sbom']['script'] = _replace_once(steps['sbom']['script'], _SBOM_HOST, 'host=' + registry)
+    attach = steps['attach']
+    script = _replace_once(attach['script'], _ATTACH_HOST, 'host=' + registry)
+    script = _replace_once(script, _ATTACH_IMAGE, 'image="$host/$MODULE@$digest"')
+    script = _replace_once(script, _ATTACH_REFERRER, '"$host/$MODULE@$referrer"')
+    script = _replace_once(script, _ATTACH_CLIENT, _attach_client(selection))
+    if script.count('--plain-http') != (1 if selection['tls'] == 'insecure' else 0):
+        raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
+    attach['script'] = script
+    # Only the credential steps mount the push Secret, each once.
+    for name, step in steps.items():
+        mounts = [m for m in step.get('volumeMounts', []) if m.get('name') == 'registry-auth']
+        if len(mounts) != (1 if name in CREDENTIAL_STEPS else 0):
+            raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
+    if any(m.get('name') == 'registry-auth' for m in spec.get('stepTemplate', {}).get('volumeMounts', [])):
+        raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     env = [e for e in push.get('env', []) if e.get('name') == 'DOCKER_CONFIG']
-    if len(env) != 1:
+    attach_env = [e for e in attach.get('env', []) if e.get('name') == 'DOCKER_CONFIG']
+    if len(env) != 1 or len(attach_env) != 1:
         raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     if selection['mode'] == 'internal':
         volumes[0]['secret']['secretName'] = PUSHER_TOKEN_SECRET
@@ -332,6 +391,20 @@ def push_task(items, selection):
                                        'mkdir -p "$DOCKER_CONFIG"\n'
                                        "crane auth login '" + host + "' --username " + PUSHER + ' --password-stdin \\\n'
                                        '  < ' + REGISTRY_TOKEN_DIR + '/token > /dev/null\n')
+        # The attach step logs oras in the same way, into the same in-memory
+        # docker config: the token never lands on node disk.
+        [attach_mount] = [m for m in attach['volumeMounts'] if m.get('name') == 'registry-auth']
+        attach_mount['mountPath'] = REGISTRY_TOKEN_DIR
+        attach['volumeMounts'].append({'name': 'registry-ca', 'mountPath': REGISTRY_CA_DIR, 'readOnly': True})
+        attach['volumeMounts'].append({'name': 'registry-config', 'mountPath': REGISTRY_CONFIG_DIR})
+        attach_env[0]['value'] = REGISTRY_CONFIG_DIR
+        attach['env'].append({'name': 'SSL_CERT_FILE', 'value': REGISTRY_CA_DIR + '/ca.crt'})
+        attach['script'] = _replace_once(attach['script'], 'host=' + registry + '\n', 'host=' + registry + '\n'
+                                         '# The pusher token goes to oras on standard input, never as an argument.\n'
+                                         'mkdir -p "$DOCKER_CONFIG"\n'
+                                         "oras login '" + host + "' --username " + PUSHER + ' --password-stdin \\\n'
+                                         '  --registry-config "$DOCKER_CONFIG/config.json" < ' + REGISTRY_TOKEN_DIR
+                                         + '/token > /dev/null\n')
     else:
         volumes[0]['secret']['secretName'] = selection['push']['secret']
     return items
