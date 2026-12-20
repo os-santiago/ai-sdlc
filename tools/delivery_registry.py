@@ -332,6 +332,11 @@ _PUSH_CALLS = (
     '|| {{ echo \'the pushed image lacks the revision label\' >&2; exit 1; }}',
     'crane {tls}pull --format=oci "$host/$MODULE@$digest" /work/oci',
 )
+# The attach step's offline read of the pushed descriptor from the pulled
+# OCI layout (no registry, so outside the registry client).
+_LAYOUT_CALL = ('layout="$(oras manifest fetch --oci-layout --format go-template --template '
+                '\'{{.mediaType}} {{.digest}} {{.size}} {{.content.mediaType}} {{.content.config.mediaType}}\' '
+                '"oci@$digest")" || { echo "could not read $digest from the pulled OCI layout" >&2; exit 1; }')
 _ATTACH_CALLS = (
     'referrer="$(registry attach --no-tty --artifact-type "$type" --annotation "org.opencontainers.image.created=$created" '
     '--format go-template --template \'{{{{.digest}}}}\' "$image" "sbom.cdx.json:$type")"',
@@ -396,7 +401,7 @@ def _reviewed_calls(selection):
                     + REGISTRY_TOKEN_DIR + '/token > /dev/null')
         login = ["oras login '" + selection['host'] + "' --username " + PUSHER + ' --password-stdin --registry-config '
                  '"$DOCKER_CONFIG/config.json" < ' + REGISTRY_TOKEN_DIR + '/token > /dev/null']
-    return {'layer': [], 'push': push, 'sbom': [], 'attach': login + client + attach}
+    return {'layer': [], 'push': push, 'sbom': [], 'attach': login + [_LAYOUT_CALL] + client + attach}
 
 
 def _check_clients(spec, selection):

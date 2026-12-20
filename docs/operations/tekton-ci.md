@@ -317,9 +317,14 @@ read the SBOM yet; a later slice verifies it at the release stage.
    manifest the pinned oras writes: artifact type
    `application/vnd.cyclonedx+json`, the empty config, the document as its
    one and only layer (media type, digest and size), the pushed image's own
-   descriptor as `subject` (media type, size and digest exactly as the OCI
-   layout the push step pulled records them) and the commit time as its
-   creation. Anything else, an extra layer included, fails the step. oras
+   descriptor as `subject` and the commit time as its creation. That
+   descriptor is read before anything is pushed, by oras's own parser
+   (`oras manifest fetch --oci-layout`, offline), from the OCI layout the
+   push step pulled and syft inventoried: oras verifies each listed manifest
+   against its blob, the media type must be the manifest's own, and
+   `index.json` must be, through the end of the file, exactly the
+   single-entry index crane writes (no extra, duplicate or reformatted
+   entry). Structured data is never read with line counters. Anything else, an extra layer included, fails the step. oras
    uses the registry's referrers API, or the referrers tag scheme
    (`sha256-<hex>`) where the registry lacks it. A failed attach fails the
    task, so the image run never reports an image without its SBOM.

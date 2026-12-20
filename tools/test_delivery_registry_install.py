@@ -60,11 +60,20 @@ def referrer_manifest(sha, size, subject, created='2024-12-20T02:00:00Z',
             '"config":{"mediaType":"application/vnd.oci.empty.v1+json",'
             '"digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2,"data":"e30="},'
             '"layers":[{"mediaType":"%s","digest":"%s","size":%d,"annotations":{"org.opencontainers.image.title":'
-            '"sbom.cdx.json"}}],"subject":{"mediaType":"%s","digest":"%s","size":1795},'
-            '"annotations":{"org.opencontainers.image.created":"%s"}}' % (kind, kind, sha, size, subject_type, subject, created))
+            '"sbom.cdx.json"}}],"subject":{"mediaType":"%s","digest":"%s","size":%d},'
+            '"annotations":{"org.opencontainers.image.created":"%s"}}' % (kind, kind, sha, size, subject_type, subject, len(IMAGE_MANIFEST), created))
 
 
-def oci_index(digest, size=1795, media_type='application/vnd.oci.image.manifest.v1+json'):
+# The pushed image manifest and its digest (the attach step reads its
+# descriptor from the pulled layout, verified against this blob).
+IMAGE_MANIFEST = json.dumps({'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.manifest.v1+json',
+                             'config': {'mediaType': 'application/vnd.oci.image.config.v1+json', 'size': 1469,
+                                        'digest': 'sha256:' + 'a' * 64}, 'layers': []}, separators=(',', ':')).encode()
+IMAGE_DIGEST = 'sha256:' + hashlib.sha256(IMAGE_MANIFEST).hexdigest()
+STUB_LAYOUT = Path(__file__).resolve().parent / 'oci_layout_stub.py'
+
+
+def oci_index(digest, size=len(IMAGE_MANIFEST), media_type='application/vnd.oci.image.manifest.v1+json'):
     """The OCI layout index crane pull --format=oci writes for the pushed
     image (observed with the pinned crane against the pinned zot)."""
     return ('{\n   "schemaVersion": 2,\n   "mediaType": "application/vnd.oci.image.index.v1+json",\n   "manifests": [\n'
@@ -324,7 +333,7 @@ class PushTaskTests(unittest.TestCase):
         which then behaves as a registry."""
         spec = self.task(registry.push_task(catalog_items(), selection))['spec']
         script = next(s for s in spec['steps'] if s['name'] == 'attach')['script']
-        image = 'sha256:' + 'c' * 64
+        image = IMAGE_DIGEST
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory, 'work')
             work.mkdir()
@@ -332,7 +341,8 @@ class PushTaskTests(unittest.TestCase):
             work.joinpath('sbom.cdx.json').write_bytes(document)
             work.joinpath('image.digest').write_text(image)
             work.joinpath('sbom.created').write_text('2024-12-20T02:00:00Z')
-            work.joinpath('oci').mkdir()
+            work.joinpath('oci/blobs/sha256').mkdir(parents=True)
+            work.joinpath('oci/blobs/sha256', image.split(':')[1]).write_bytes(IMAGE_MANIFEST)
             work.joinpath('oci/index.json').write_text(oci_index(image))
             sha = 'sha256:' + hashlib.sha256(document).hexdigest()
             Path(directory, 'sha256').write_text(sha)
@@ -345,12 +355,13 @@ class PushTaskTests(unittest.TestCase):
                 Path(directory, 'status%d' % n).write_text(str(status))
             log = Path(directory, 'oras.log')
             Path(directory, 'oras').write_text(
-                '#!/bin/sh\nprintf \'%%s\\n\' "$*" >> "%(log)s"\nn=$(wc -l < "%(log)s")\n'
+                '#!/bin/sh\ncase "$*" in *--oci-layout*) exec python3 "%(stub)s" "$@";; esac\n'
+                'printf \'%%s\\n\' "$*" >> "%(log)s"\nn=$(wc -l < "%(log)s")\n'
                 'if [ -f "%(d)s/error$((n - 1))" ]; then printf %%s "$(cat "%(d)s/error$((n - 1))")" >&2; '
                 'exit "$(cat "%(d)s/status$((n - 1))")"; fi\n'
                 'case "$1" in attach) echo %(ref)s;; discover) echo %(ref)s;; manifest) printf %%s "$(cat "%(d)s/manifest")";;'
                 ' *) exit 3;; esac\n'
-                % {'log': log, 'd': directory, 'ref': referrer})
+                % {'log': log, 'd': directory, 'ref': referrer, 'stub': STUB_LAYOUT})
             Path(directory, 'oras').chmod(0o755)
             env = {'HOME': directory, 'MODULE': 'rest-villains', 'REGISTRY_ADDRESS': selection['host'],
                    'DOCKER_CONFIG': '/registry-auth', 'SHA256_RESULT': directory + '/sha256', 'RESULT': directory + '/result',
@@ -364,8 +375,8 @@ class PushTaskTests(unittest.TestCase):
 
     def test_insecure_attach_selects_plain_http_only_on_a_probed_transport_mismatch(self):
         selection = external(insecure=True)
-        reference = EXTERNAL + '/rest-villains@sha256:' + 'c' * 64
-        url = 'https://registry.example.net:8443/v2/delivery/rest-villains/manifests/sha256:' + 'c' * 64
+        reference = EXTERNAL + '/rest-villains@' + IMAGE_DIGEST
+        url = 'https://registry.example.net:8443/v2/delivery/rest-villains/manifests/' + IMAGE_DIGEST
         # What the pinned oras prints when the endpoint answers HTTPS with
         # HTTP (observed with oras v1.5.0 against a plain-HTTP server).
         mismatch = 'Error: failed to find "%s": Head "%s": http: server gave HTTP response to HTTPS client' % (reference, url)

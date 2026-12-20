@@ -397,6 +397,44 @@ spec:
         printf '%s' "$created" | grep -Eqx '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z' \
           || { echo 'no SBOM creation time' >&2; exit 1; }
         image="$REGISTRY_ADDRESS/$MODULE@$digest"
+        # The pushed image's descriptor, read offline by oras's own parser from
+        # the layout the push step pulled and syft inventoried (oras verifies
+        # every listed manifest against its blob): its media type must be the
+        # manifest's own, and index.json must be exactly the one-entry index
+        # crane writes for it, through the end of the file.
+        layout="$(oras manifest fetch --oci-layout --format go-template \
+          --template '{{.mediaType}} {{.digest}} {{.size}} {{.content.mediaType}} {{.content.config.mediaType}}' "oci@$digest")" \
+          || { echo "could not read $digest from the pulled OCI layout" >&2; exit 1; }
+        # Five space-free words, checked below (no globbing while split).
+        set -f
+        # shellcheck disable=SC2086
+        set -- $layout
+        set +f
+        [ "$#" = 5 ] && [ "$2" = "$digest" ] && [ "$4" = "$1" ] \
+          && case "$1" in application/vnd.oci.image.manifest.v1+json | application/vnd.docker.distribution.manifest.v2+json) ;; *) false;; esac \
+          && case "$3" in '' | 0* | *[!0-9]*) false;; esac \
+          && case "$5" in '' | *[!a-z0-9.+/-]*) false;; esac \
+          || { echo "the pulled OCI layout does not describe $digest as an image manifest" >&2; exit 1; }
+        entry="      {
+                 \"mediaType\": \"$1\",
+                 \"size\": $3,
+                 \"digest\": \"$2\""
+        index="{
+           \"schemaVersion\": 2,
+           \"mediaType\": \"application/vnd.oci.image.index.v1+json\",
+           \"manifests\": ["
+        listed="$(cat oci/index.json)"
+        [ "$listed" = "$index
+        $entry,
+                 \"artifactType\": \"$5\"
+              }
+           ]
+        }" ] || [ "$listed" = "$index
+        $entry
+              }
+           ]
+        }" ] || { echo 'the pulled OCI layout is not the single-image index the push step wrote' >&2; exit 1; }
+        pushed="$1\",\"digest\":\"$2\",\"size\":$3}"
         # The registry speaks plain HTTP inside the cluster.
         registry() { oras "$@" --plain-http --registry-config "$DOCKER_CONFIG/config.json"; }
         type=application/vnd.cyclonedx+json
@@ -422,24 +460,12 @@ spec:
         head="$head\"layers\":[{\"mediaType\":\"$type\",\"digest\":\"$sha\",\"size\":$size,"
         head="$head\"annotations\":{\"org.opencontainers.image.title\":\"sbom.cdx.json\"}}],\"subject\":{\"mediaType\":\""
         tail=",\"annotations\":{\"org.opencontainers.image.created\":\"$created\"}}"
-        # Between them exactly the pushed image's descriptor, as the layout the
-        # push step pulled (and syft inventoried) records it: crane writes one
-        # manifest entry, pretty-printed, media type, size and digest each once.
-        descriptor="$(awk -v digest="$digest" '
-          /^   "manifests": \[$/ { inside = 1; next }
-          inside && /^   \],?$/ { inside = 0 }
-          inside && /^      \{$/ { n++ }
-          inside && /^         "mediaType": "application\/vnd\.(oci\.image\.manifest\.v1|docker\.distribution\.manifest\.v2)\+json",?$/ {
-            m = $0; sub(/^ *"mediaType": "/, "", m); sub(/",?$/, "", m); mc++ }
-          inside && /^         "size": [1-9][0-9]*,?$/ { z = $0; sub(/^ *"size": /, "", z); sub(/,$/, "", z); zc++ }
-          inside && /^         "digest": "[^"]*",?$/ { d = $0; sub(/^ *"digest": "/, "", d); sub(/",?$/, "", d); dc++ }
-          END { if (n == 1 && mc == 1 && zc == 1 && dc == 1 && d == digest)
-                  printf "%s\",\"digest\":\"%s\",\"size\":%s}", m, d, z }' oci/index.json 2> /dev/null)" || descriptor=
+        # Between them exactly the pushed image's descriptor read above.
         subject=
         case "$manifest" in
           "$head"*"$tail") subject="${manifest#"$head"}"; subject="${subject%"$tail"}";;
         esac
-        [ -n "$descriptor" ] && [ "$subject" = "$descriptor" ] \
+        [ "$subject" = "$pushed" ] \
           || { echo "the referrer $referrer is not exactly the CycloneDX referrer of this SBOM and image" >&2; exit 1; }
         printf '%s' "$host/$MODULE@$referrer" > "$RESULT"
         echo "Attached the SBOM to $host/$MODULE@$digest as $host/$MODULE@$referrer"
