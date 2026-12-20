@@ -130,10 +130,11 @@ class FakeOrtelius:
                 self.wfile.write(raw)
 
             def _raw(self, status, raw, declared_length=None):
-                # declared_length: a Content-Length other than the body's (a truncated answer; HTTP/1.0 closes)
+                # declared_length: a Content-Length value other than the body's length (HTTP/1.0 closes)
                 self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(raw) if declared_length is None else declared_length))
+                if declared_length is not False:  # False: no Content-Length header at all
+                    self.send_header('Content-Length', str(len(raw) if declared_length is None else declared_length))
                 self.end_headers()
                 self.wfile.write(raw)
 

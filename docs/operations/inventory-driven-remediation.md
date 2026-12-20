@@ -233,7 +233,14 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
      creates a second, SBOM-less copy of the release.
 - **Responses.** Every Ortelius answer the client decodes passes the same
   checks first. Those are an accepted status (or the lookup's 404), the
-  size bound, and a length equal to the declared `Content-Length`. The body
+  size bound, and a length equal to the declared `Content-Length`. A
+  `Content-Length` that is present must be ASCII decimal digits after
+  trimming spaces and tabs, with a single value; empty, blank, signed or
+  hexadecimal values are refused. The lookup also refuses a missing
+  `Content-Length`: Ortelius v12 sends both lookup answers through Fiber's
+  `c.JSON` on fasthttp, which writes a sized, unchunked body
+  (`restapi/modules/releases/handlers.go` `CheckReleaseExists`), so an
+  answer without one did not come from it. The body
   must also be strict JSON: no duplicate object key (the last one would win
   silently), no `NaN`/`Infinity` or number overflowing to infinity, and no
   trailing data. The stored SBOM content read for `--replace-sbom` is decoded
@@ -661,7 +668,7 @@ CI job `inventory-remediation / test`
     release without an SBOM; any read error fails closed before the POST,
     with the complete request trace asserted (exists answers other than 200
     `{"exists": true}` / 404 `{"exists": false}` as the sole field, truncated
-    bodies, duplicate keys, trailing data, NaN, malformed identity fields,
+    bodies, an empty, blank, non-decimal or missing lookup `Content-Length`, duplicate keys, trailing data, NaN, malformed identity fields,
     another name or version, stored content `{}` or not CycloneDX); a
     read-back naming another release, digest or commit exits 1; a stored SBOM above the general
     8 MiB response bound is read; a concurrent replacement that wipes the SBOM

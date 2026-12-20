@@ -531,6 +531,10 @@ EXISTS_ANSWERS_REFUSED = [
     (404, b'{"exists":true,"exists":false}'),
     (404, b'{"exists":false,"error":"unknown"}'),
     (404, b'{"exists":false} {}'), (404, b'{"exists":false,"n":Infinity}'),
+    # audit round 3: a Content-Length header present but empty, blank or not ASCII digits, or missing
+    (404, b'{"exists":false}', ''), (404, b'{"exists":false}', '   '), (404, b'{"exists":false}', '+16'),
+    (404, b'{"exists":false}', '1\u00b2'), (404, b'{"exists":false}', '0x10'), (404, b'{"exists":false}', False),
+    (200, b'{"exists":true}', ''), (200, b'{"exists":true}', False),
 ]
 # GraphQL answers refused at the decoding layer (the release SBOM read decides whether to re-post).
 _RELEASE = ('"name":"os-santiago/otel-example-quarkus","version":"1.0.3","docker_sha":"%s","git_commit":"%s"'

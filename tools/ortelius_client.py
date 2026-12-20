@@ -75,6 +75,7 @@ RELEASE_SBOM = '''query ReleaseSbom($name: String!, $version: String!) {
   }
 }'''
 SBOM_SHA = re.compile(r'[0-9a-f]{64}')
+DECIMAL = re.compile(r'[0-9]{1,15}')  # ASCII only: str.isdigit() also accepts other Unicode digits
 
 
 ABSENT = object()  # _post's 404 sentinel (absent_ok): no JSON body decodes to it
@@ -180,7 +181,8 @@ class Ortelius:
     def authenticated(self):
         return self._cookie is not None
 
-    def _post(self, path, body, what, method='POST', absent_ok=False, limit=MAX_RESPONSE_BYTES, statuses=(200, 201)):
+    def _post(self, path, body, what, method='POST', absent_ok=False, limit=MAX_RESPONSE_BYTES, statuses=(200, 201),
+              require_length=False):
         """(decoded JSON body, Set-Cookie headers) of a call answered with one of statuses. With absent_ok, a 404
         returns (ABSENT, its decoded body), never a value a 2xx body can produce.
 
@@ -208,7 +210,7 @@ class Ortelius:
             elif status not in statuses:
                 verb = 'failed with' if isinstance(response, urllib.error.HTTPError) else 'returned'
                 raise OrteliusError(f'Ortelius {what} on {self.host} {verb} HTTP {status}')
-            raw, cookies = self._read(response, what, limit)
+            raw, cookies = self._read(response, what, limit, require_length)
         finally:
             response.close()
         if not raw.strip():
@@ -221,14 +223,22 @@ class Ortelius:
             raise OrteliusError(f'Ortelius {what} on {self.host} did not return strict JSON') from None
         return (ABSENT, data) if status == 404 else (data, cookies)
 
-    def _read(self, response, what, limit):
-        """(body bytes, Set-Cookie headers) of a response, within the size bound and not truncated."""
+    def _read(self, response, what, limit, require_length=False):
+        """(body bytes, Set-Cookie headers) of a response, within the size bound and not truncated. A
+        Content-Length header that is present must be ASCII decimal digits (HTTP whitespace trimmed), and only
+        one value; with require_length, a missing header is refused too."""
         response_headers = response.headers
-        length = (response_headers.get('Content-Length') if response_headers else None) or ''
+        lengths = (response_headers.get_all('Content-Length') if response_headers else None) or []
         cookies = (response_headers.get_all('Set-Cookie') if response_headers else None) or []
-        if length.strip() and not length.strip().isdigit():
-            raise OrteliusError(f'Ortelius {what} on {self.host} declared an invalid Content-Length')
-        if length.strip() and int(length) > limit:
+        length = None
+        if lengths:
+            values = {value.strip(' \t') for value in lengths}
+            if len(values) != 1 or not DECIMAL.fullmatch(next(iter(values))):
+                raise OrteliusError(f'Ortelius {what} on {self.host} declared an invalid Content-Length')
+            length = int(next(iter(values)))
+        elif require_length:
+            raise OrteliusError(f'Ortelius {what} on {self.host} declared no Content-Length')
+        if length is not None and length > limit:
             raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
         try:
             raw = response.read(limit + 1)
@@ -238,7 +248,7 @@ class Ortelius:
             raw = b''
         if len(raw) > limit:
             raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
-        if length.strip() and len(raw) != int(length):
+        if length is not None and len(raw) != length:
             raise OrteliusError(f'Ortelius {what} on {self.host} was truncated')
         return raw, cookies
 
@@ -299,7 +309,10 @@ class Ortelius:
         if not isinstance(content_sha, str) or not CONTENT_SHA.fullmatch(content_sha):
             raise OrteliusError('The content SHA must be a 40-hex commit or a sha256: digest')
         data, body = self._post('/api/v1/releases/exists?contentsha=' + urllib.parse.quote(content_sha, safe=':'),
-                                None, 'release lookup', method='GET', absent_ok=True, statuses=(200,))
+                                None, 'release lookup', method='GET', absent_ok=True, statuses=(200,),
+                                # Ortelius v12 answers both with c.JSON (fasthttp, never chunked), which always
+                                # sends Content-Length: a missing one is not its answer.
+                                require_length=True)
         # The whole body must be {"exists": <bool>}: an extra field (an error object, for example) or a
         # duplicate key means the answer is not the one Ortelius documents, and absence authorizes a POST.
         if data is ABSENT:
