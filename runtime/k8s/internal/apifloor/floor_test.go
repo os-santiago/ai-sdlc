@@ -69,6 +69,25 @@ func TestCheckRefusesTypedSelectorsOfNewerFields(t *testing.T) {
 		"Object.spec{notAField: 1}":                                                        "Object.spec{notAField}",
 		"Object.spec.containers{notAField: 'x'}":                                           "Object.spec.containers{notAField}",
 		"OldObject{spec: OldObject.spec{volumes: [OldObject.spec.volumes{notAField: 1}]}}": "OldObject.spec.volumes{notAField}",
+		// The three-argument map is (element, predicate, transform): its
+		// predicate and transform read the element (#1518 audit).
+		"object.spec.containers.map(c, c.nope, c.name)":              "c.nope",
+		"object.spec.containers.map(c, true, c).all(d, d.notAField)": "d.notAField",
+		// cel.bind results and map transforms resolve like groupings,
+		// conditionals included (#1518 audit).
+		"cel.bind(s, object.spec, true ? s : s).schedulingGroup":                   "cel.bind:s ?: s.schedulingGroup",
+		"object.spec.containers.map(c, c.name == 'x' ? c : c).all(d, d.notAField)": "d.notAField",
+		"cel.bind(s, object.spec, (s.hostNetwork ? s : s).schedulingGroup)":        "(s ?: s).schedulingGroup",
+		// A construction has the constructed type; an optional field
+		// initializer ?field names field (#1518 audit).
+		"cel.bind(s, Object.spec{}, s.schedulingGroup)":       "s.schedulingGroup",
+		"Object.spec{hostname: 'x'}.schedulingGroup":          "Object.spec{}.schedulingGroup",
+		"Object.spec{?schedulingGroup: optional.of(1)}":       "Object.spec{schedulingGroup}",
+		"Object.spec.containers{?notAField: optional.none()}": "Object.spec.containers{notAField}",
+		// Unwrapping an optional keeps its type (#1518 audit).
+		"object.spec.?containers.value()[0].notAField":     "object.spec.containers.value()[].notAField",
+		"object.spec.?containers.orValue([])[0].notAField": "object.spec.containers.orValue()[].notAField",
+		"object.spec.?os.value().notAField":                "object.spec.os.value().notAField",
 	} {
 		got := Check(expression, pod)
 		if !slices.ContainsFunc(got, func(p string) bool { return strings.HasPrefix(p, want+":") }) {
@@ -111,6 +130,13 @@ func TestCheckAdmitsFloorFieldsAndUntypedReads(t *testing.T) {
 		"JSONPatch{op: 'add', path: '/spec/x', value: object.spec.hostname} && Object{metadata: {'a': 'b'}, spec: {}}",
 		// map of unverifiable elements stays unverifiable.
 		"object.spec.containers.map(c, c.name).exists(n, n == 'x') && object.spec.containers.map(c, dyn(c)).exists(n, n.x)",
+		// The three-argument map binds only its element (#1518 audit).
+		"object.spec.containers.map(c, true, c.name) == ['a'] && object.spec.containers.map(c, c.name != '', c).exists(d, d.name == 'x')",
+		// Conditional bind results and map transforms of one type, optional
+		// unwrapping and optional initializers of floor fields stay typed.
+		"cel.bind(s, object.spec, true ? s : s).hostname == 'h' && object.spec.containers.map(c, c.name == 'x' ? c : c).all(d, d.name != '')",
+		"cel.bind(s, Object.spec{}, s.hostname == '') && Object.spec{?hostname: optional.of('h')} != Object.spec{}",
+		"object.spec.?containers.value()[0].name == 'x' && object.spec.?os.orValue(object.spec.os).name == 'linux' && object.spec.?os.hasValue()",
 	} {
 		if got := Check(expression, pod); len(got) != 0 {
 			t.Errorf("%s: %v", expression, got)

@@ -84,9 +84,11 @@ func Typed(typ, field string) bool {
 // [?i]), list indexes, groupings and conditionals whose arms share a type,
 // cel.bind variables and the comprehension macros (all, exists, exists_one,
 // filter, map), whose variables take the element type — the index variable
-// of a two-variable form (all(i, c, ...)) is an int and map keeps the
-// transform's type when it resolves to one. A selector after dyn(...), a map
-// key or a function result is not checked, as the API server's type checker
+// of a two-variable form (all(i, c, ...)) is an int, the three-argument map
+// is (element, predicate, transform), and map keeps the transform's type when
+// it resolves to one — as do a cel.bind result, an object construction and
+// an optional's value() or orValue(). A selector after dyn(...), a map key or
+// another function result is not checked, as the API server's type checker
 // does not resolve it either.
 func Check(expression string, roots map[string]string) []string {
 	c := checker{tokens: tokenize(expression), roots: roots}
@@ -180,7 +182,8 @@ func (c *checker) chain(i, to int, scope map[string]string) (int, string, string
 
 // bind checks the cel.bind(name, init, result) starting at i: init's chains
 // are checked, and result's with name bound to init's type. The call's type
-// is the type result resolves to, so a chain may follow it.
+// is the type result resolves to as a group (a chain or a conditional), so a
+// chain may follow it.
 func (c *checker) bind(i, to int, scope map[string]string) (int, string, string, bool) {
 	open := i + 3
 	end := c.closing(open)
@@ -201,15 +204,15 @@ func (c *checker) bind(i, to int, scope map[string]string) (int, string, string,
 		inner[k] = v
 	}
 	inner[name] = typ
-	next, rtyp, rpath, ok := c.chain(parts[2][0], parts[2][1], inner)
-	if !ok || next != parts[2][1] {
+	rtyp, rpath, ok := c.group(parts[2][0], parts[2][1], inner)
+	if !ok {
 		c.scan(parts[2][0], parts[2][1], inner)
 		return end + 1, "", "", true
 	}
 	if rtyp == "" {
 		return end + 1, "", "", true
 	}
-	next, rtyp, rpath = c.follow(end+1, to, rtyp, "cel.bind:"+rpath, scope)
+	next, rtyp, rpath := c.follow(end+1, to, rtyp, "cel.bind:"+rpath, scope)
 	return next, rtyp, rpath, true
 }
 
@@ -335,10 +338,12 @@ func (c *checker) follow(i, to int, typ, path string, scope map[string]string) (
 			return end + 1, "", path
 		case c.at(i, '{') && typ != "":
 			// Object construction Type{field: value} on a typed chain: its
-			// fields are verified; values are scanned.
+			// fields are verified; values are scanned. The construction has
+			// the constructed type (a list type's element), so a chain may
+			// follow it.
 			end := c.closing(i)
 			c.construction(i+1, end, typ, path, scope)
-			return end + 1, "", path
+			typ, path, i = strings.TrimPrefix(typ, "[]"), path+"{}", end+1
 		case c.at(i, '.'):
 			j := i + 1
 			optional := c.at(j, '?')
@@ -375,20 +380,28 @@ func (c *checker) follow(i, to int, typ, path string, scope map[string]string) (
 
 // call checks the .name(args) selector starting at the identifier nameAt: a
 // comprehension macro on a list binds its variables and may keep a type
-// (filter keeps the elements, map keeps the transform's); any other call
-// result is unverifiable and ends the chain.
+// (filter keeps the elements, map keeps the transform's, resolved as a
+// group); value() and orValue() unwrap an optional selection and keep its
+// type; any other call result is unverifiable and ends the chain.
 func (c *checker) call(nameAt, to int, typ, path string, scope map[string]string) (int, string, string) {
 	name, open := c.tokens[nameAt].value, nameAt+1
 	end := c.closing(open)
+	if typ != "" && (name == "value" && end == open+1 || name == "orValue") {
+		// Unwrapping an optional (.?field, [?index]) keeps its type: the
+		// checker follows an optional selection as the field it selects.
+		c.scan(open+1, end, scope)
+		return c.follow(end+1, to, typ, path+"."+name+"()", scope)
+	}
 	if strings.HasPrefix(typ, "[]") && isMacro(name) && c.at(open+1, 'i') && c.at(open+2, ',') {
 		inner := make(map[string]string, len(scope)+2)
 		for k, v := range scope {
 			inner[k] = v
 		}
 		args := open + 3
-		if c.at(open+3, 'i') && c.at(open+4, ',') {
-			// The two-variable form binds index or key (an int on a list)
-			// and element.
+		if parts := c.args(open+1, end); len(parts) == 3 && name != "map" && parts[1][0]+1 == parts[1][1] && c.at(parts[1][0], 'i') {
+			// The two-variable form of all, exists and exists_one binds
+			// index or key (an int on a list) and element. map's three
+			// arguments are element, predicate and transform.
 			inner[c.tokens[open+1].value] = "int"
 			inner[c.tokens[open+3].value] = typ[2:]
 			args = open + 5
@@ -405,7 +418,7 @@ func (c *checker) call(nameAt, to int, typ, path string, scope map[string]string
 			typ = "[]"
 			if parts := c.args(args, end); len(parts) > 0 {
 				last := parts[len(parts)-1]
-				if next, etyp, _, ok := c.chain(last[0], last[1], inner); ok && next == last[1] && etyp != "" {
+				if etyp, _, ok := c.group(last[0], last[1], inner); ok && etyp != "" {
 					typ += etyp
 				}
 			}
@@ -419,10 +432,14 @@ func (c *checker) call(nameAt, to int, typ, path string, scope map[string]string
 
 // construction checks the fields of a Type{field: value} construction of a
 // typed chain at tokens [from, to): each top-level name must be a field of
-// the type (the element type for a list construction); values are scanned.
+// the type (the element type for a list construction), the optional form
+// ?field included; values are scanned.
 func (c *checker) construction(from, to int, typ, path string, scope map[string]string) {
 	typ = strings.TrimPrefix(typ, "[]")
 	for _, part := range c.args(from, to) {
+		if c.at(part[0], '?') && part[0] < part[1] {
+			part[0]++ // an optional initializer ?field: value sets field
+		}
 		if part[0]+1 < part[1] && c.tokens[part[0]].kind == 'i' && c.at(part[0]+1, ':') {
 			field := c.tokens[part[0]].value
 			if next, known := c.field(typ, field); next == Untyped {

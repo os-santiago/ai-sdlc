@@ -15,11 +15,11 @@
 # Each entry is one ValidatingAdmissionPolicy (spec) and the
 # matchResources of its Deny binding.
 #
-# Every matchConstraints narrows apiVersions to v1: the installed Tekton
-# must serve PipelineRuns as tekton.dev/v1 (the installer preflight
-# requires it) and the core-group kinds serve only v1, so the default
-# matchPolicy Equivalent keeps each match identical while a wildcard
-# version would leave status.typeChecking empty (#1429).
+# Every core-group matchConstraints narrows apiVersions to v1: the core
+# group serves only v1, so the default matchPolicy Equivalent keeps each
+# match identical while a wildcard version would leave status.typeChecking
+# empty (#1429). The tekton.dev rules keep the wildcard version until the
+# installed Tekton's v1beta1 conversion is confirmed (#1429 follow-up).
 ai-sdlc-verifier-dependency-cache-runs:
   # The verifier's cache runs: exactly the shape podtransport builds. The
   # catalog policy ai-sdlc-ci-pipelineruns applies every generic rule
@@ -35,7 +35,7 @@ ai-sdlc-verifier-dependency-cache-runs:
     matchConstraints:
       resourceRules:
         - apiGroups: [tekton.dev]
-          apiVersions: ["v1"]
+          apiVersions: ["*"]
           operations: [CREATE]
           resources: [pipelineruns]
     matchConditions:
@@ -214,7 +214,7 @@ ai-sdlc-ci-cache-sealer-runs:
     matchConstraints:
       resourceRules:
         - apiGroups: [tekton.dev]
-          apiVersions: ["v1"]
+          apiVersions: ["*"]
           operations: [DELETE]
           resources: [pipelineruns]
     matchConditions:
