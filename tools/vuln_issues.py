@@ -94,8 +94,14 @@ DEFAULT_POLICY = {
     # allowedSources here too, under the other dependencyTrigger gates and the project contract. Its own
     # minSeverity (default high, as dependencyTrigger) replaces dependencyTrigger.minSeverity for overrides
     # only, so an operator can arm a medium advisory from an allowed source without lowering the global gate.
+    # dependents ({groupId: ['group:artifact' pattern, ...]}, default vuln_platform.DEFAULT_OVERRIDE_DEPENDENTS)
+    # names the artifacts built against a family's internals, such as io.quarkus:quarkus-opentelemetry*
+    # for io.opentelemetry. When a BOM import of the module manages one, the override is filed unarmed
+    # unless compatible holds a reviewed entry for that platform release and family version:
+    # {platform: 'group:artifact', platformVersion, bom: 'group:artifact', version, evidence}.
     'advisedOverride': {'enabled': False, 'allowedSources': [], 'minSeverity': 'high',
-                        'boms': dict(platform_bom.DEFAULT_OVERRIDE_BOMS)},
+                        'boms': dict(platform_bom.DEFAULT_OVERRIDE_BOMS),
+                        'dependents': copy.deepcopy(platform_bom.DEFAULT_OVERRIDE_DEPENDENTS), 'compatible': []},
     'labels': {'base': ['security', 'vulnerability-intake'], 'triage': 'needs-triage',
                'dependency': 'dependency-update'},
     # The npm lockfile-update task accepts at most 16 packages per run.
@@ -204,6 +210,15 @@ def _validate_policy(policy):
                        and all(MARKER_COORDINATE.fullmatch(part) for part in c.split(':', 1))
                        for g, c in override['boms'].items())):
         raise PolicyError('Policy advisedOverride values are out of range')
+    if (not isinstance(override['dependents'], dict) or len(override['dependents']) > 64
+            or not all(isinstance(g, str) and platform_bom.COORDINATE.fullmatch(g) and isinstance(p, list)
+                       and len(p) <= 32 and all(platform_bom.dependent_pattern(v) for v in p)
+                       for g, p in override['dependents'].items())):
+        raise PolicyError('Policy advisedOverride.dependents values are out of range')
+    if (not isinstance(override['compatible'], list) or len(override['compatible']) > 64
+            or not all(compatibility_entry(e) for e in override['compatible'])):
+        raise PolicyError('Policy advisedOverride.compatible entries must be {platform, platformVersion, bom, '
+                          'version, evidence} with literal coordinates and release versions')
     if override['enabled'] and not upgrade['enabled']:
         raise PolicyError('Policy advisedOverride needs platformUpgrade (the same module and BOM analysis)')
     if (policy['minSeverity'] not in schema.SEVERITIES or trigger['minSeverity'] not in schema.SEVERITIES
@@ -982,7 +997,7 @@ def override_handoff(manifest, override, platform):
     ]
 
 
-def render_advised_override(manifest, override, platform, members, policy, armed):
+def render_advised_override(manifest, override, platform, members, policy, armed, refusal=None):
     """One advised dependency override in one module (vuln_platform.advised_overrides, issue #1531).
 
     Like the other armed issues it carries no provider prose: coordinates, versions, identifiers and
@@ -1021,6 +1036,10 @@ def render_advised_override(manifest, override, platform, members, policy, armed
         '',
         *override_handoff(manifest, override, platform),
         '',
+        *(['## Compatibility', '',
+           f'The intake filed this issue unarmed: {refusal.removeprefix("override not armed: ")}. Record a '
+           'reviewed compatibility entry for these releases, or move the platform BOM to a release that manages '
+           'the fixed version, before arming it.', ''] if refusal else []),
         '## Context',
         '',
         f'- Module: {_code(module)}',
@@ -1056,6 +1075,45 @@ def render_advised_override(manifest, override, platform, members, policy, armed
             'findings': [f['fingerprint'] for f in members], 'severity': severity, 'kind': 'advised-override'}
 
 
+COMPATIBILITY_KEYS = frozenset(('platform', 'platformVersion', 'bom', 'version', 'evidence'))
+EVIDENCE = re.compile(r'[^\x00-\x1f\x7f]{1,300}')
+
+
+def compatibility_entry(entry):
+    """Whether entry is a valid advisedOverride.compatible record: exactly COMPATIBILITY_KEYS, literal
+    group:artifact coordinates, release versions, and a one-line evidence reference."""
+    return (isinstance(entry, dict) and set(entry) == COMPATIBILITY_KEYS
+            and all(isinstance(entry[k], str) for k in COMPATIBILITY_KEYS)
+            and all(platform_bom.PACKAGE.fullmatch(entry[k]) for k in ('platform', 'bom'))
+            and all(release_version(entry[k]) for k in ('platformVersion', 'version'))
+            and bool(EVIDENCE.fullmatch(entry['evidence'])) and bool(entry['evidence'].strip()))
+
+
+def override_compatibility(override, policy):
+    """None when the override may be armed as far as the platform's dependents go, else why not.
+
+    override['dependents'] (vuln_platform.override_dependents_of) lists each BOM import of the module
+    whose installed release manages an artifact built against the family (advisedOverride.dependents).
+    Each needs an advisedOverride.compatible entry naming exactly that platform release, the family
+    BOM and the version to import; nothing else (Maven precedence, the family BOM's own checks) is
+    evidence that the platform's extensions still work against the moved family."""
+    group = override['bom'].split(':', 1)[0]
+    known = {(e['platform'], e['platformVersion'], e['bom'], e['version'])
+             for e in policy['advisedOverride']['compatible']}
+    for dependent in override.get('dependents') or []:
+        if dependent['platform'] is None:
+            return (f'override not armed: {dependent["reason"]}, so whether a platform BOM manages an artifact '
+                    f'built against {group} cannot be checked')
+        if (dependent['platform'], dependent['platformVersion'], override['bom'], override['version']) in known:
+            continue
+        artifacts = dependent['artifacts']
+        more = f' (and {len(artifacts) - 1} more)' if len(artifacts) > 1 else ''
+        return (f'override not armed: {dependent["platform"].split(":", 1)[1]} {dependent["platformVersion"]} '
+                f'manages {artifacts[0]}{more}, which depends on {group} internals; no compatibility evidence '
+                f'for {override["bom"].split(":", 1)[1]} {override["version"]} (advisedOverride.compatible)')
+    return None
+
+
 def override_gates(members, policy):
     """The advisedOverride gates on top of the dependencyTrigger ones (platform_gates): enabled, the
     highest covered severity at advisedOverride.minSeverity (instead of dependencyTrigger's), and every
@@ -1072,9 +1130,10 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides, platf
     (issues, covered fingerprints, summary, warnings). An override is planned per manifest and family
     BOM that vuln_platform.advised_overrides read, covering its pending findings, at the version
     vuln_platform.select_override derives from exactly those findings (reason None);
-    it is armed only under override_gates and the project contract, otherwise filed unarmed with a
-    warning. While an open advised-override issue reserves the manifest and BOM, none is planned and
-    the findings keep the per-package path with a reason. platform_covered is {manifest: [finding, ...]}
+    it is armed only under override_compatibility, override_gates and the project contract, otherwise
+    filed unarmed with a warning (a compatibility refusal is also the summary entry's refusal and a
+    section of the issue body). While an open advised-override issue reserves the manifest and BOM,
+    none is planned and the findings keep the per-package path with a reason. platform_covered is {manifest: [finding, ...]}
     covered by this plan's platform-upgrade issues: the override is imported ahead of the platform BOM,
     so it would select the version of every package it manages, and it is not planned when it manages
     a package one of those issues covers (that issue's fix would no longer be the platform BOM's)."""
@@ -1093,7 +1152,7 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides, platf
             override = platform_bom.select_override(family, members)
             names = ', '.join(sorted({f['component']['name'] for f in members}))
             entry = {'manifest': manifest, 'bom': coordinates, 'version': override['version'], 'armed': False,
-                     'covers': [], 'reason': override['reason']}
+                     'covers': [], 'reason': override['reason'], 'refusal': None}
             summary.append(entry)
             number = open_overrides.get((manifest, coordinates))
             if override['reason'] is None and number is not None:
@@ -1111,8 +1170,15 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides, platf
                 continue
             index, _ = platform_bom.assign(members[0], context)
             bom = context['boms'][index]
-            armed = override_gates(members, policy)
-            if armed and not manifest_deliverable(project, manifest):
+            # Filed but never armed when a platform BOM manages an artifact built against the family and
+            # no reviewed entry says the two releases work together: Maven precedence alone moves the
+            # family under the platform's extensions (a NoSuchMethodError at start, not a build error).
+            refusal = override_compatibility(override, policy)
+            armed = refusal is None and override_gates(members, policy)
+            if refusal is not None:
+                entry['refusal'] = refusal
+                warnings.append(f'{manifest}: advised override for {names} {refusal}')
+            elif armed and not manifest_deliverable(project, manifest):
                 armed = False
                 warnings.append(f'{manifest}: advised override not armed, ' + (
                     'no project contract was given (--project-manifest)' if project is None else
@@ -1121,7 +1187,7 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides, platf
             elif not armed:
                 warnings.append(f'{manifest}: advised override for {names} not armed, a source is not in '
                                 'advisedOverride.allowedSources or the dependencyTrigger gates do not hold')
-            issue = render_advised_override(manifest, override, bom, members, policy, armed)
+            issue = render_advised_override(manifest, override, bom, members, policy, armed, refusal)
             if len(issue['body']) > MAX_BODY:
                 entry['reason'] = 'body-size'
                 warnings.append(f'{manifest}: advised override not planned, its body would exceed {MAX_BODY} '
