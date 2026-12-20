@@ -344,29 +344,40 @@ def apt_uses(script, depth=0):
 
 def last_retries(words):
     """The value of the last `-o Acquire::Retries=<n>` option among an apt
-    command's words (apt keeps the last value, #1433), '' for the name
-    without a value, or None when no option names it. Only an option word
-    counts: `-o` or `--option` followed by the setting word, or the setting
-    attached (`-oAcquire::Retries=3`, `--option=...`), also at the end of
-    grouped short options (`-qo Acquire::Retries=0`). An option whose name
-    only matches after trimming blanks may be the setting: it counts as an
-    unreadable value."""
-    value, index = None, 0
+    command's words (apt keeps the last value, #1433), '' when the command
+    cannot be read with certainty, or None when no option names it.
+
+    An option word counts in these spellings only: `-o SETTING`,
+    `-oSETTING`, `-o=SETTING`, `--option SETTING` and `--option=SETTING`
+    (apt matches long option names case-insensitively, so `--Option` and
+    `--OPTION` too, #1516 round 16), also at the end of grouped short
+    options (`-qo Acquire::Retries=0`). Setting names compare
+    case-insensitively. Fail closed: a word that mentions `retries` (any
+    case) in any other place, such as an abbreviated or unknown option, or
+    a config file option (`-c`, `--config-file`) that may set it, gives ''
+    (not provably positive); so does a setting whose name matches only
+    after trimming blanks."""
+    value, index, unread = None, 0, False
     while index < len(words):
         word = words[index]
         index += 1
-        if word in ('-o', '--option'):
+        lower = word.lower()
+        setting = None
+        if lower in ('-o', '--option'):
             if index == len(words):
                 break
             setting = words[index]
             index += 1
-        elif word.startswith('--option='):
+        elif lower.startswith('--option='):
             setting = word[len('--option='):]
+        elif lower in ('-c', '--config-file') or lower.startswith('--config-file='):
+            unread = True
+            index += lower in ('-c', '--config-file')
+            continue
         elif word.startswith('-') and not word.startswith('--') and len(word) > 1:
             # Grouped short options (`-qo Acquire::Retries=0`): apt reads
             # them left to right, and an option that takes a value (-o, -c,
             # -t) takes the rest of the word or else the next word.
-            setting = None
             for position, letter in enumerate(word[1:], 1):
                 if letter in 'oct':
                     attached = word[position + 1:]
@@ -375,17 +386,23 @@ def last_retries(words):
                         index += 1
                     if letter == 'o':
                         setting = attached.removeprefix('=')
+                    elif letter == 'c':
+                        unread = True
                     break
             if setting is None:
+                if 'retries' in lower:
+                    unread = True
                 continue
         else:
+            if 'retries' in lower:
+                unread = True  # a mention this scan does not read
             continue
         name, equals, rest = setting.partition('=')
         if name.lower() == RETRY.lower():
             value = rest if equals else ''
         elif name.strip().lower() == RETRY.lower():
             value = ''
-    return value
+    return '' if unread else value
 
 
 def positive(value):
@@ -431,7 +448,10 @@ def first_uncovered(script, credited, history=''):
         # A write covers a later apt use when it ran before it on every
         # path: in the unconditional prefix, or earlier in the same `&&`
         # chain; and no text in between names its path.
-        persistent = any(not disturbs(script[:end], path) for path in credited) or any(
+        # APT_CONFIG names one more config file apt reads after its own:
+        # any mention in the stage, job or workflow ends all file credit.
+        overridden = 'APT_CONFIG' in history or 'APT_CONFIG' in script
+        persistent = not overridden and any(not disturbs(script[:end], path) for path in credited) or not overridden and any(
             write.offset < offset and not disturbs(script[write.end:end], write.path)
             and not shadowed(history + blank[:write.offset], write.path)
             and (write.prefix or write.segment is not None and where is not None and where[0] == write.list
@@ -506,7 +526,9 @@ def check_workflow(path, root):
     # of the file earns credit (ci_text.posix_shells).
     posix = ci_text.posix_shells(lines)
     for name, first, last in jobs(lines) or composite_steps(lines):
-        credited, history = set(), ''  # paths written earlier in the job, still intact
+        # paths written earlier in the job, still intact; the history starts
+        # with the file's APT_CONFIG mention, if any (a workflow env:).
+        credited, history = set(), 'APT_CONFIG\n' if any('APT_CONFIG' in line for line in lines) else ''
         for start, body in steps(lines, first, last):
             nodes = ci_text.decode_yaml(body.splitlines())
             # A step with `if:` may be skipped, one with continue-on-error

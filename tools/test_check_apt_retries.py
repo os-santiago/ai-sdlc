@@ -651,25 +651,48 @@ try:
         if os.path.isfile(path):
             with open(path, encoding='utf-8', errors='replace') as f:
                 parse(f.read(), values)
-    # The command line's -o options override the files.
+    # $APT_CONFIG names one more file, read after the main one.
+    if os.environ.get('APT_CONFIG') and os.path.isfile(os.environ['APT_CONFIG']):
+        with open(os.environ['APT_CONFIG'], encoding='utf-8', errors='replace') as f:
+            parse(f.read(), values)
+    # The command line, in order: -o settings and -c files override the
+    # files read so far. Long names match case-insensitively; -o takes the
+    # rest of its word (an `=` dropped) or the next word, also at the end of
+    # grouped short options.
     args, i = sys.argv[1:], 0
     while i < len(args):
-        arg = args[i]
-        setting = None
-        if arg in ('-o', '--option') and i + 1 < len(args):
-            setting, i = args[i + 1], i + 1
-        elif arg.startswith('--option='):
+        arg, lower = args[i], args[i].lower()
+        setting = config = None
+        if lower in ('--option', '--config-file') and i + 1 < len(args):
+            i += 1
+            setting, config = (args[i], None) if lower == '--option' else (None, args[i])
+        elif lower.startswith('--option='):
             setting = arg[len('--option='):]
-        elif arg.startswith('-o') and len(arg) > 2:
-            setting = arg[2:]
+        elif lower.startswith('--config-file='):
+            config = arg[len('--config-file='):]
+        elif arg.startswith('-') and not arg.startswith('--'):
+            for position, letter in enumerate(arg[1:], 1):
+                if letter in 'oct':
+                    attached = arg[position + 1:]
+                    if not attached and i + 1 < len(args):
+                        i += 1
+                        attached = args[i]
+                    if letter == 'o':
+                        setting = attached[1:] if attached.startswith('=') else attached
+                    elif letter == 'c':
+                        config = attached
+                    break
         if setting is not None and '=' in setting:
             name, value = setting.split('=', 1)
             values.append((name.lower(), value))
+        if config is not None:
+            with open(config, encoding='utf-8', errors='replace') as f:
+                parse(f.read(), values)
         i += 1
     retries = [v for k, v in values if k == 'acquire::retries']
     state = 'covered' if retries and positive(retries[-1]) else 'bare'
-except ValueError:
-    state = 'bare'  # apt stops on the syntax error: never configured
+except (ValueError, OSError):
+    state = 'bare'  # apt stops on the syntax error or a missing file: never configured
 with open(os.environ['STUB_LOG'], 'a') as log:
     log.write(state + '\n')
 '''
@@ -876,6 +899,20 @@ VALUE_AXIS = ('5', '10', '2147483647', ' 5', '\u00a05', '4294967296', '214748364
               '+3', '0', '-5', '5 ', '\u00a0')
 VALUE_CREDITED = {'5', '10', '2147483647'}
 APT_CONFIG = shutil.which('apt-config')
+# Round 16 (#1516 audit): a positive -o, then another setting of the same
+# name in each long spelling (apt matches long option names
+# case-insensitively), attached or separate, and the short spellings.
+OPTION_MATRIX = tuple(
+    ('-o Acquire::Retries=5 ' + (('%s=Acquire::Retries=%s' if attached else '%s Acquire::Retries=%s')
+                                 % (name, value)), value)
+    for name in ('--option', '--Option', '--OPTION') for attached in (True, False)
+    for value in ('0', '5', '4294967296', '2147483647')
+) + (('-o Acquire::Retries=5 -o=Acquire::Retries=0', '0'), ('-o Acquire::Retries=5 -oAcquire::Retries=0', '0'),
+     ('-o Acquire::Retries=5 -qo Acquire::Retries=0', '0'), ('-o Acquire::Retries=5 -o acquire::retries=0', '0'),
+     ('-o=Acquire::Retries=5', '5'))
+# Retries mentions this scan does not read: refused, whatever apt does.
+OPTION_UNREAD = ('-o Acquire::Retries=5 --opt=Acquire::Retries=0', '-o Acquire::Retries=5 -c /dev/null',
+                 '-o Acquire::Retries=5 --config-file=/dev/null', 'install retries-tool -o Acquire::Retries=5')
 
 
 def _write_command(write):
@@ -1130,6 +1167,52 @@ class BashOracleRules(unittest.TestCase):
             option = "apt-get -o 'Acquire::Retries=%s' update" % value
             self.assertEqual(lint_covered(option), credited, repr(value))
             self.assertEqual(image_covered(option), credited, repr(value))
+
+    def test_option_matrix(self):
+        # Round 16: the last setting wins, in every spelling apt reads; the
+        # lint credits exactly the positive plain values, in a workflow and
+        # an image, and the reference agrees.
+        for sequence, value in OPTION_MATRIX:
+            use = 'apt-get %s update' % sequence
+            credited = value in ('5', '2147483647')
+            self.assertEqual(lint_covered(use), credited, sequence)
+            self.assertEqual(image_covered(use), credited, sequence)
+            self.assertEqual(bash_covered(use), credited, sequence)
+        for sequence in OPTION_UNREAD:
+            use = 'apt-get %s update' % sequence
+            self.assertFalse(lint_covered(use), sequence)
+            self.assertFalse(image_covered(use), sequence)
+
+    def test_audit_round_16_cases(self):
+        for sequence in ('-o Acquire::Retries=5 --Option=Acquire::Retries=0',
+                         '-o Acquire::Retries=5 --Option=Acquire::Retries=4294967296',
+                         '-o Acquire::Retries=5 --OPTION Acquire::Retries=0',
+                         '-o Acquire::Retries=5 -o=Acquire::Retries=0'):
+            use = 'apt-get %s update' % sequence
+            self.assertFalse(bash_covered(use), sequence)
+            self.assertFalse(lint_covered(use), sequence)
+            self.assertFalse(image_covered(use), sequence)
+        # APT_CONFIG names another config file: no file credit after it.
+        write = _set(5, PART + '80retries')
+        self.assertFalse(lint_covered(write, 'export APT_CONFIG=/tmp/zero; apt-get update'))
+        self.assertFalse(image_covered(write, 'APT_CONFIG=/tmp/zero apt-get update'))
+
+    @unittest.skipIf(APT_CONFIG is None, 'apt-config is not installed')
+    def test_option_matrix_against_real_apt_config(self):
+        # Real option sequences, read by apt-config itself: the reference
+        # stub agrees, and the lint credits none that apt reads as no
+        # retries.
+        for sequence, _ in OPTION_MATRIX + tuple((sequence, None) for sequence in OPTION_UNREAD):
+            done = subprocess.run([APT_CONFIG] + sequence.split() + ['shell', 'N', 'Acquire::Retries/i'],
+                                  capture_output=True, text=True, env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'},
+                                  timeout=20)
+            read = re.fullmatch(r"N='(-?\d+)'\s*", done.stdout) if done.returncode == 0 else None
+            apt_positive = bool(read) and int(read[1]) > 0
+            use = 'apt-get %s update' % sequence
+            if 'retries-tool' not in sequence and '--opt=' not in sequence:
+                self.assertEqual(bool(bash_covered(use)), apt_positive, sequence)
+            if lint_covered(use):
+                self.assertTrue(apt_positive, sequence)
 
     def test_audit_round_15_cases(self):
         # 4294967296 wraps to 0 in apt's C int; a no-break space before 5 is
