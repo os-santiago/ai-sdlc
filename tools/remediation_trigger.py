@@ -446,8 +446,9 @@ def exposures(advisory, releases):
 # ---------------------------------------------------------------- de-duplication
 
 def already_filed(github, repository, document, policy_path, intake_login, project_path):
-    """Issue references when the intake account already filed every finding this advisory yields for
-    the repository (computed with the intake's own index, parser, triage and markers), else None.
+    """(issue references, None) when the intake account already filed every finding this advisory yields for
+    the repository (computed with the intake's own index, parser, triage and markers), else (None, the
+    de-duplication note for the decision log).
     The mapped project contract is the one handed to the intake (--project-manifest), validated as the
     intake validates it: it decides whether a CSAF finding maps to the root pom.xml (#1538), so the
     markers here are the markers the intake files."""
@@ -463,13 +464,39 @@ def already_filed(github, repository, document, policy_path, intake_login, proje
     listed = issues.list_intake_issues(github, repository, policy)
     known = issues.existing_fingerprints(listed, policy['intakeLogin'])
     # An open issue the intake filed unarmed does not count as filed when an enabled policy path may
-    # arm its finding now: the intake then re-plans it in place (vuln_issues.plan, issue #1542).
-    replannable = issues.replannable_fingerprints(listed, policy)
-    if not findings or not all(f['fingerprint'] in known and not (f['fingerprint'] in replannable
-                                                                  and issues.may_arm(f, policy))
-                               for f in findings):
-        return None
-    return sorted({f'#{known[f["fingerprint"]]["number"]} ({known[f["fingerprint"]]["state"]})' for f in findings})
+    # arm its finding now: the intake then re-plans it in place (vuln_issues.plan, issue #1542) or, when
+    # the issue also holds findings this advisory does not, splits the armed ones into a new issue (#1547).
+    # Both use the intake's own coverage rule (vuln_issues.replan_scope).
+    candidates = issues.replan_candidates(listed, policy)
+    fingerprints = {f['fingerprint'] for f in findings}
+    new, filed, actionable = [], {}, {}
+    for f in findings:
+        entry = known.get(f['fingerprint'])
+        if entry is None:
+            new.append(f)
+        elif entry['number'] in candidates and issues.may_arm(f, policy):
+            actionable.setdefault(entry['number'], set()).add(f['fingerprint'])
+        else:
+            filed[entry['number']] = entry['state']
+    if findings and not new and not actionable:
+        return sorted(f'#{number} ({state})' for number, state in filed.items()), None
+    parts = []
+    if new or not findings:
+        parts.append('no intake issue carries these findings yet' if len(new) == len(findings)
+                     else f'{len(new)} of {len(findings)} finding(s) are not filed yet')
+    for number, held in sorted(actionable.items()):
+        issue = candidates[number]
+        total = len(issues.issue_markers(issue))
+        if issues.replan_scope(issue, fingerprints) == 'replan':
+            parts.append(f'#{number} (open, unarmed) carries {len(held)} of these findings and the policy may arm '
+                         'them now; the intake may re-plan it in place')
+        else:
+            parts.append(f'#{number} (open, unarmed) carries {len(held)} of these findings and also findings this '
+                         f'advisory does not hold ({total - len(issues.issue_markers(issue) & fingerprints)} of '
+                         f'{total}); the policy may arm them now, so the intake may split them into a new armed '
+                         f'issue and keep the others on #{number}')
+    parts += [f'#{number} ({state}) already carries the others' for number, state in sorted(filed.items())]
+    return None, 'checked: ' + '; '.join(parts)
 
 
 # ---------------------------------------------------------------- intake handoff
@@ -516,6 +543,7 @@ def plan_summary(output_dir, repository):
         return None
     created = plan.get('created') if isinstance(plan.get('created'), list) else []
     updated = plan.get('updated') if isinstance(plan.get('updated'), list) else []
+    split = plan.get('split') if isinstance(plan.get('split'), list) else []
     return {
         'issues': [{'title': clean(i.get('title'), 200), 'armed': bool(i.get('armed')), 'kind': clean(i.get('kind'), 40)}
                    for i in plan.get('issues') or [] if isinstance(i, dict)],
@@ -533,6 +561,19 @@ def plan_summary(output_dir, repository):
                      **({'reason': clean(u['reason'], 200)} if isinstance(u.get('reason'), str) else {}),
                      'url': f'https://github.com/{repository}/issues/{u["number"]}'}
                     for u in updated if isinstance(u, dict) and type(u.get('number')) is int],
+        # Planned splits (vuln_issues.plan splits, #1547): the new armed issue's title per old issue.
+        'splits': [{'number': d['number'], 'title': clean((d.get('issue') or {}).get('title'), 200), 'armed': True}
+                   for d in plan.get('splits') or [] if isinstance(d, dict) and type(d.get('number')) is int
+                   and isinstance(d.get('issue'), dict)],
+        # Split unarmed issues (vuln_issues.split, #1547): the old issue keeps the findings the report does not
+        # hold; the armed subset is filed as a new issue.
+        'split': [{'number': d['number'], 'split': d.get('split') is True,
+                   **({'reason': clean(d['reason'], 200)} if isinstance(d.get('reason'), str) else {}),
+                   **({'created': d['created']['number'],
+                       'createdUrl': f'https://github.com/{repository}/issues/{d["created"]["number"]}'}
+                      if isinstance(d.get('created'), dict) and type(d['created'].get('number')) is int else {}),
+                   'url': f'https://github.com/{repository}/issues/{d["number"]}'}
+                  for d in split if isinstance(d, dict) and type(d.get('number')) is int],
     }
 
 
@@ -686,8 +727,8 @@ def decide(settings, advisory, raw, document, group, github, runner):
                 'inventoryEvidence': group['evidence']}
     if github is not None:
         try:
-            filed = already_filed(github, target['repository'], document, target['policy'], settings.get('intakeLogin'),
-                                  target['projectManifest'])
+            filed, note = already_filed(github, target['repository'], document, target['policy'],
+                                        settings.get('intakeLogin'), target['projectManifest'])
         except (fetch.FetchError, parsers.ReportError, triage.TriageError, issues.PolicyError, schema.SchemaError,
                 OSError, ValueError, RecursionError) as error:
             decision.update(decision='error', reason=f'the de-duplication check failed: {clean(error)}')
@@ -695,7 +736,7 @@ def decide(settings, advisory, raw, document, group, github, runner):
         if filed:
             decision.update(decision='skip', reason=f'the intake account already filed this advisory: {", ".join(filed)}')
             return decision
-        decision['deduplication'] = 'checked: no intake issue carries these findings yet'
+        decision['deduplication'] = note
     else:
         decision['deduplication'] = 'not checked here (no GitHub credential); the intake de-duplicates itself'
     fixed = ', '.join(f'{p["name"]} {"/".join(p["affected"])} -> {"/".join(p["fixed"])}' for p in advisory['packages'] if p['fixed'])

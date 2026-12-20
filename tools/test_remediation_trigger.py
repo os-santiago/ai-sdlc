@@ -626,7 +626,7 @@ class TriggerDecisions(Fixture):
 
 
 class Deduplication(Fixture):
-    def github(self, author, labels=(), state='open', complete=False):
+    def github(self, author, labels=(), state='open', complete=False, extra=''):
         """A GitHub reader whose intake issue carries the marker of the advisory's finding. complete: a
         complete repository index with the root pom.xml, and the shipped contract, as the trigger computes
         the markers (the finding maps to pom.xml, #1538)."""
@@ -639,7 +639,7 @@ class Deduplication(Fixture):
         findings = triage.deterministic(REPO, index['revision'], parsers.parse_csaf_vex(document, index=index,
                                                                                        project=project),
                                         index)['findings']
-        body = ''.join(f'<!-- ai-sdlc-finding: {f["fingerprint"]} -->' for f in findings)
+        body = ''.join(f'<!-- ai-sdlc-finding: {f["fingerprint"]} -->\n' for f in findings) + extra
 
         class Reader:
             def get_pages(self, path, max_pages=30):
@@ -672,7 +672,50 @@ class Deduplication(Fixture):
         self.assertEqual(code, 0, output)
         decision = log['advisories'][0]['decisions'][1]
         self.assertEqual(decision['decision'], 'intake-ran', decision)
+        self.assertEqual(decision['deduplication'], 'checked: #7 (open, unarmed) carries 1 of these findings and the '
+                                                    'policy may arm them now; the intake may re-plan it in place')
         self.assertEqual(len(self.runs), 1)
+
+    def test_unarmed_issue_with_other_findings_runs_the_intake_to_split_it(self):
+        """#1547: the open, unarmed intake issue also carries a finding this advisory does not hold (the Dependabot
+        intake grouped two findings). The preflight applies the intake's coverage rule and says so: the intake
+        may split the armed finding into a new issue, never that no intake issue carries it."""
+        other = '<!-- ai-sdlc-finding: ' + 'a' * 64 + ' -->\n'  # a second fingerprint, as in a grouped issue
+        reader = self.github('ai-sdlc-intake', labels=('security', 'vulnerability-intake', 'dependency-update'),
+                             complete=True, extra=other)
+        code, log, output = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', self.issues_token,
+                                          mode='create', github=reader)
+        self.assertEqual(code, 0, output)
+        decision = log['advisories'][0]['decisions'][1]
+        self.assertEqual(decision['decision'], 'intake-ran', decision)
+        self.assertEqual(decision['deduplication'],
+                         'checked: #7 (open, unarmed) carries 1 of these findings and also findings this advisory '
+                         'does not hold (1 of 2); the policy may arm them now, so the intake may split them into a '
+                         'new armed issue and keep the others on #7')
+        self.assertEqual(len(self.runs), 1)
+
+    def test_decision_log_records_the_split_issues(self):
+        out = self.tmp / 'split-out'
+        out.mkdir()
+        (out / 'plan.json').write_text(json.dumps({
+            'issues': [], 'skipped': [], 'created': [], 'updates': [], 'updated': [],
+            'warnings': ['#8: not split, a label was changed by another account'],
+            'splits': [{'number': 7, 'title': 'fix(deps): update 1 vulnerable maven packages in . (medium)',
+                        'body': 'not logged', 'issue': {'title': 'fix(deps): import opentelemetry-bom 1.67.0',
+                                                        'body': 'not logged either'}}],
+            'split': [{'number': 7, 'split': True, 'reason': None, 'created': {'number': 12}},
+                      {'number': 8, 'split': False, 'reason': 'a label was changed by another account',
+                       'created': None}]}))
+        summary = trigger.plan_summary(out, REPO)
+        self.assertEqual(summary['splits'], [{'number': 7, 'title': 'fix(deps): import opentelemetry-bom 1.67.0',
+                                              'armed': True}])
+        self.assertEqual(summary['split'], [
+            {'number': 7, 'split': True, 'created': 12, 'createdUrl': f'https://github.com/{REPO}/issues/12',
+             'url': f'https://github.com/{REPO}/issues/7'},
+            {'number': 8, 'split': False, 'reason': 'a label was changed by another account',
+             'url': f'https://github.com/{REPO}/issues/8'}])
+        self.assertEqual(summary['warnings'], ['#8: not split, a label was changed by another account'])
+        self.assertNotIn('not logged', json.dumps(summary))
 
     def test_decision_log_records_the_replanned_issues(self):
         out = self.tmp / 'plan-out'
