@@ -557,6 +557,33 @@ with `helm list` only. Helm still reads its release-storage Secrets internally
 for `list` and `uninstall`; nothing from them is printed. The installer that up
 runs handles its own Secrets as before.
 
+### Upgrading with published pull requests
+
+An upgrade that changes the worker or model mailbox image, the review or
+execution profile, the verification recipe, the authority or the intake
+configuration strands every published ai-sdlc pull request that still waits
+for its merge: the merge controller can no longer merge it, closes it with a
+comment after 30 minutes, and the issue is delivered again as a new
+generation (a new model run; see
+[stranded publications](merge-controller.md#stranded-publications)). With
+`install.merge` on, `up` over an existing installation therefore lists the
+open pull requests of `install.repository` on publication branches
+(`ai-sdlc/issue-N-…`) with the operator's `gh` credential, read-only, before
+any change, and refuses while any is open:
+
+```text
+Published ai-sdlc pull requests are still waiting for their merge in OWNER/REPO: #7 (issue #5). ...
+or rerun with --accept-stranding to proceed (...). Nothing was changed
+```
+
+Merge or close them first, or acknowledge with `--accept-stranding`; `up` then
+proceeds and reports them in `strandedPublications` and as a warning. A rerun
+that changes neither images nor configuration strands nothing, but `up` cannot
+tell that in advance, so it asks for the acknowledgement too. If the list
+cannot be read, `up` warns and proceeds (the installer itself needs the same
+`gh` credential for merge). No Secret and no cluster object is read for this
+check.
+
 ### Operator upgrades (InstallPlan approval)
 
 In #1394, OLM upgraded OpenShift Pipelines from 1.24.4 to 1.25.0 on its own.
@@ -1884,7 +1911,8 @@ and `pods/exec`) and act as an identity no guard matches.
   `ai-sdlc-executors/execution-controller`, `ai-sdlc-reviewers/review-controller`,
   `ai-sdlc-verifiers/ai-sdlc-ci-cache-sealer`,
   `ai-sdlc-verifiers/ai-sdlc-ci-overlay-sealer`,
-  `ai-sdlc-verifiers/verification-controller`, and
+  `ai-sdlc-verifiers/verification-controller`,
+  `ai-sdlc-verifiers/execution-format` (with `verification.format`), and
   `ai-sdlc-delivery-controller` in production), and the vulnerability
   intake's `ai-sdlc-vuln-intake/vulnerability-intake-scheduler`, which
   `install.vulnerabilityIntake` applies outside the chart. Production's
