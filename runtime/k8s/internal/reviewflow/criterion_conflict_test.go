@@ -11,15 +11,18 @@ import (
 
 type fakeRejecter struct {
 	feedback, conflict int
+	findings           []reviewresult.Finding
 	err                error
 }
 
-func (f *fakeRejecter) RejectReviewWithFeedback(context.Context, store.ReviewClaim, reviewresult.Result) error {
+func (f *fakeRejecter) RejectReviewWithFindings(_ context.Context, _ store.ReviewClaim, _ reviewresult.Result, findings []reviewresult.Finding) error {
 	f.feedback++
+	f.findings = findings
 	return f.err
 }
-func (f *fakeRejecter) RejectReviewCriterionConflict(context.Context, store.ReviewClaim, reviewresult.Result) error {
+func (f *fakeRejecter) RejectReviewCriterionConflictWithFindings(_ context.Context, _ store.ReviewClaim, _ reviewresult.Result, findings []reviewresult.Finding) error {
 	f.conflict++
+	f.findings = findings
 	return f.err
 }
 
@@ -41,14 +44,14 @@ func TestRejectionNamesTheCriterionConflictVerdict(t *testing.T) {
 	} {
 		f := &fakeRejecter{}
 		var stopped ControllerError
-		if err := reject(context.Background(), f, store.ReviewClaim{}, c.result); !errors.As(err, &stopped) || stopped.Stage != c.stage || f.feedback != c.feedback || f.conflict != c.conflict {
+		if err := reject(context.Background(), f, store.ReviewClaim{}, c.result, 3); !errors.As(err, &stopped) || stopped.Stage != c.stage || f.feedback != c.feedback || f.conflict != c.conflict {
 			t.Fatal(name, err, f)
 		}
 		if DiagnosticStage(stopped) != c.stage {
 			t.Fatal(name, "diagnostic", DiagnosticStage(stopped))
 		}
 		failing := &fakeRejecter{err: errors.New("commit")}
-		if err := reject(context.Background(), failing, store.ReviewClaim{}, c.result); !errors.As(err, &stopped) || stopped.Stage != "rejection-commit" {
+		if err := reject(context.Background(), failing, store.ReviewClaim{}, c.result, 3); !errors.As(err, &stopped) || stopped.Stage != "rejection-commit" {
 			t.Fatal(name, "commit failure", err)
 		}
 	}
@@ -79,5 +82,31 @@ func TestApprovalStopsOnlyOnTheStrictMarker(t *testing.T) {
 	}
 	if approvalConflicts(reviewresult.Result{Verdict: "request_changes", FinalMessage: "Why.\nCRITERION-CONFLICT\nVERDICT: request_changes"}) {
 		t.Fatal("a request for changes is no approval")
+	}
+}
+
+// A request for changes records its enumerated findings with the rejection
+// (issue #1504): the controller passes reviewresult.Findings over the
+// review's acceptance criteria to the store, for a plain request for
+// changes and a criterion conflict alike, and none for withheld text.
+func TestRejectionRecordsEnumeratedFindings(t *testing.T) {
+	plain := reviewresult.Result{Verdict: "request_changes", FinalMessage: "FINDING criterion=2 category=missing-test severity=blocking\nFINDING criterion=7 category=regression severity=major\nThe second criterion has no test.\nVERDICT: request_changes"}
+	f := &fakeRejecter{}
+	if err := reject(context.Background(), f, store.ReviewClaim{}, plain, 3); err == nil || f.feedback != 1 {
+		t.Fatal(err, f)
+	}
+	want := []reviewresult.Finding{{Criterion: 2, Category: "missing-test", Severity: "blocking"}, {Criterion: 0, Category: "regression", Severity: "major"}}
+	if len(f.findings) != len(want) || f.findings[0] != want[0] || f.findings[1] != want[1] {
+		t.Fatalf("findings %+v", f.findings)
+	}
+	conflict := reviewresult.Result{Verdict: "request_changes", FinalMessage: "FINDING criterion=1 category=criterion-unmet severity=blocking\nCriterion 1 contradicts criterion 2.\nCRITERION-CONFLICT\nVERDICT: request_changes"}
+	f = &fakeRejecter{}
+	if err := reject(context.Background(), f, store.ReviewClaim{}, conflict, 2); err == nil || f.conflict != 1 || len(f.findings) != 1 || f.findings[0].Criterion != 1 {
+		t.Fatal(err, f)
+	}
+	withheld := reviewresult.Result{Verdict: "request_changes", FinalMessage: reviewresult.WithheldFeedback, FinalSHA256: "a"}
+	f = &fakeRejecter{}
+	if err := reject(context.Background(), f, store.ReviewClaim{}, withheld, 2); err == nil || f.feedback != 1 || f.findings != nil {
+		t.Fatal(err, f)
 	}
 }

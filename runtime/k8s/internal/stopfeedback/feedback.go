@@ -1,6 +1,7 @@
 // Package stopfeedback turns a lane that stopped terminally at generation or
-// verification, or at review on a criterion conflict, into one bounded issue
-// comment that tells the issue author,
+// verification, or at review on a criterion conflict or a request for
+// changes no repair can follow, into one bounded issue comment that tells
+// the issue author,
 // in plain words, where the work stopped and what to do next (issue #1327).
 //
 // The comment is built only from fixed templates selected by a closed stop
@@ -32,6 +33,10 @@ const (
 	// review judged the acceptance criteria contradictory or unsatisfiable
 	// under the project's verification (store.ReviewCriterionConflict).
 	CriterionConflict = store.ReviewCriterionConflict
+	// ReviewChangesRequested is the review stop of issue #1504: the
+	// independent review requested changes and no review repair can follow
+	// (the repair was already spent, or its window closed).
+	ReviewChangesRequested = store.ReviewChangesRequestedStop
 	// AlreadySatisfiedUnconfirmed is the verification-refused stop of issue
 	// #1371: a "no-failing-test" refusal whose stop record names new-test
 	// evidence and a review that did not confirm it (disagreed, uncertain or
@@ -91,6 +96,9 @@ var templates = map[string]template{
 	CriterionConflict: {store.StopStageReview,
 		"The independent review found that the acceptance criteria cannot all be met as written: two of them contradict each other, or one asks for something the project's verification cannot show, such as a test level it never runs or one that cannot observe the behavior. No repair was attempted, because no change could satisfy them.",
 		"Reconcile the acceptance criteria: remove or reword the conflicting ones so that each can be shown by a test the project's verification runs. Ask for a behavior and its observable result rather than a specific test level, unless that level matters."},
+	ReviewChangesRequested: {store.StopStageReview,
+		"The independent review found the proposed change incomplete or incorrect against the acceptance criteria, and no repair is left: the one repair attempt was already used, or its time ran out.",
+		"Make the acceptance criteria cover the edge cases and error paths the change must handle, each as an input and the expected result a test can check, and keep the request within what one change can demonstrate. The installation's operator can see in the flow console which criteria the review found unmet and what kind of problems it found."},
 }
 
 // Stage returns the stage a stop belongs to, or "" for an unknown stop.
@@ -115,7 +123,9 @@ func Stage(stop string) string { return templates[stop].stage }
 // verification-stopped: uncertain, expired, and rejected, which only a
 // queued verification whose authority proof no longer holds records
 // (verificationflow's RejectQueuedVerification), never failing tests. A
-// review stopped on a criterion conflict is criterion-conflict; no other
+// review stopped on a criterion conflict is criterion-conflict, and one
+// stopped on a request for changes (which StopFeedbackCandidates returns
+// only once no repair can follow it) is review-changes-requested; no other
 // review stop is named.
 func Classify(c store.StopCandidate) string {
 	switch c.Stage {
@@ -147,8 +157,11 @@ func Classify(c store.StopCandidate) string {
 			return VerificationStopped
 		}
 	case store.StopStageReview:
-		if c.ReviewReason == store.ReviewCriterionConflict {
+		switch c.ReviewReason {
+		case store.ReviewCriterionConflict:
 			return CriterionConflict
+		case "request-changes":
+			return ReviewChangesRequested
 		}
 	}
 	return ""
