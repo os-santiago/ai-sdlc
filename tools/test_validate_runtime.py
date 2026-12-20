@@ -175,6 +175,28 @@ class ValidationDriverTests(unittest.TestCase):
                                      part == 'storage')
         self.assertEqual(covered, REQUIRED_TESTS)
 
+    @patch('execution_shards.TABLE')
+    def test_missing_required_package_fails_every_part(self, table):
+        # A renamed or removed package carrying database proofs must fail the
+        # plan instead of silently dropping its obligations from every slot.
+        self.write_go_mod()
+        names = sorted(name for pkg, name in REQUIRED_TESTS if pkg == 'internal/execution')
+        table.read_text.return_value = table_json(names)
+        required = sorted({pkg for pkg, _ in REQUIRED_TESTS if pkg != 'internal/execution'})
+        self.assertIn('components/migrator/cmd', required)
+        for package in required:
+            listed = ''.join(line + '\n' for line in PACKAGES.splitlines()
+                             if line != 'example/runtime/k8s/' + package)
+            for part in ('all',) + PARTS:
+                output = Path(tempfile.mkdtemp(dir=self.path, prefix=part))
+                run = Run('docker', self.path, output, self.path / 'cache', 60, {}, part)
+                results = [subprocess.CompletedProcess([], 0, data)
+                           for data in (listed, '\n'.join(names))]
+                with self.subTest(package=package, part=part), \
+                        patch.object(run, 'call', side_effect=results):
+                    with self.assertRaisesRegex(ValidationError, 'Required test package missing'):
+                        run.test_plan('runner')
+
     def test_invalid_part(self):
         for shard in (0, EXECUTION_SHARDS + 1):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:

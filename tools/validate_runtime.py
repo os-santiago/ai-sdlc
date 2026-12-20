@@ -276,6 +276,18 @@ class Run:
                         if re.fullmatch(module + r'(/[\w.-]+)*', token)]
             execution = [package for package in packages if package.endswith('/internal/execution')]
             try:
+                prefix = module_prefix(packages)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+            # Fail closed: a renamed or removed package carrying required proofs
+            # would otherwise drop its obligations from every slot's proof set.
+            listed_packages = {package.removeprefix(prefix) for package in packages}
+            missing = sorted({package for package, _ in REQUIRED_TESTS
+                              if package != 'internal/execution'} - listed_packages)
+            if missing:
+                raise ValidationError('Required test package missing from go list: '
+                                      + ', '.join(missing))
+            try:
                 groups = package_groups(packages)
             except ValueError as exc:
                 raise ValidationError(str(exc)) from exc
@@ -290,7 +302,6 @@ class Run:
         table = load_table()
         if not table['packages']:
             raise ValidationError('Package timings missing; refresh execution-test-timings.json')
-        prefix = module_prefix(packages)
         preloads = slot_preloads(groups, prefix, table['packages'])
         shards = partition(tests, len(preloads), table['tests'], preloads)
         plan = []

@@ -8,6 +8,7 @@ python3 tools/execution_shards.py --refresh runtime-test-timings-*/runtime-tests
 """
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import statistics
@@ -116,6 +117,17 @@ def run_regex(names):
     return '^(' + '|'.join(map(re.escape, names)) + ')$'
 
 
+def duration(event):
+    """Elapsed seconds of a terminal go test event; anything other than a
+    finite nonnegative number stops the refresh so the prior table survives."""
+    elapsed = event.get('Elapsed')
+    if (isinstance(elapsed, bool) or not isinstance(elapsed, (int, float))
+            or not math.isfinite(elapsed) or elapsed < 0):
+        raise ValueError('Invalid duration for %s %s' % (
+            event.get('Package', ''), event.get('Test', '') or '(package)'))
+    return elapsed
+
+
 def refresh(paths):
     """Rebuild the timing table from runtime-test-timings-* artifacts: per-test
     seconds for internal/execution plus a total per other module package."""
@@ -130,16 +142,14 @@ def refresh(paths):
     tests, packages = {}, {}
     for event in events:
         package, name = event.get('Package', ''), event.get('Test', '')
-        elapsed = event.get('Elapsed')
+        if event.get('Action') not in ('pass', 'fail'):
+            continue
         if package.endswith('/internal/execution'):
-            if (event.get('Action') in ('pass', 'fail')
-                    and '/' not in name and NAME.fullmatch(name)):
-                tests[name] = elapsed
-        elif (not name and event.get('Action') in ('pass', 'fail') and prefix
-                and package.startswith(prefix)
-                and isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool)):
+            if '/' not in name and NAME.fullmatch(name):
+                tests[name] = duration(event)
+        elif not name and prefix and package.startswith(prefix):
             relative = package[len(prefix):]
-            packages[relative] = max(packages.get(relative, 0.0), elapsed)
+            packages[relative] = max(packages.get(relative, 0.0), duration(event))
     if not tests:
         raise ValueError('No execution timings found')
     if not packages:

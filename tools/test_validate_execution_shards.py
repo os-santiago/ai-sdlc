@@ -104,6 +104,40 @@ class ExecutionShardsTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'execution timings'):
                     shards.refresh([path])
 
+    def test_refresh_rejects_invalid_durations_and_keeps_table(self):
+        good = [dict(Package='m/internal/execution', Action='pass', Test='TestA', Elapsed=1),
+                dict(Package='m/internal/store', Action='pass', Elapsed=1)]
+        invalid = [
+            dict(Package='m/internal/execution', Action='pass', Test='TestA'),
+            dict(Package='m/internal/execution', Action='pass', Test='TestA', Elapsed=None),
+            dict(Package='m/internal/execution', Action='pass', Test='TestA', Elapsed='1'),
+            dict(Package='m/internal/execution', Action='pass', Test='TestA', Elapsed=True),
+            dict(Package='m/internal/execution', Action='pass', Test='TestA', Elapsed=-1),
+            dict(Package='m/internal/execution', Action='fail', Test='TestA', Elapsed=float('nan')),
+            dict(Package='m/internal/execution', Action='pass', Test='TestA', Elapsed=float('inf')),
+            dict(Package='m/internal/store', Action='pass'),
+            dict(Package='m/internal/store', Action='fail', Elapsed=-0.5),
+            dict(Package='m/internal/store', Action='pass', Elapsed=float('nan')),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'events'
+            table = path.with_suffix('.json')
+            prior = '{"packages": {"internal/store": 3}, "tests": {"TestA": 2}}\n'
+            with patch.object(shards, 'TABLE', table):
+                for event in invalid:
+                    table.write_text(prior)
+                    path.write_text('\n'.join(map(json.dumps, good + [event])))
+                    with self.subTest(event=event):
+                        with self.assertRaisesRegex(ValueError, 'Invalid duration'):
+                            shards.refresh([path])
+                        self.assertEqual(table.read_text(), prior)
+                path.write_text('\n'.join(map(json.dumps, good)))
+                shards.refresh([path])
+                written = json.loads(table.read_text())
+                self.assertEqual(written, {'packages': {'internal/store': 1},
+                                           'tests': {'TestA': 1}})
+                shards.partition(['TestA'], 2, written['tests'], [0.0, 0.0])
+
     def test_workflow_matrices(self):
         workflows = Path(__file__).resolve().parents[1] / '.github/workflows'
         indices = range(1, shards.EXECUTION_SHARDS + 1)
