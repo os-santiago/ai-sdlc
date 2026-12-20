@@ -48,9 +48,8 @@ import shlex
 Node = namedtuple('Node', 'line end value_line key value raw path', defaults=((),))
 # pipeline: commands joined by `|` share it; any other operator or a
 # newline starts the next one.
-# after_or: the pipeline follows `||`, so it runs only when the one before
-# fails.
-Command = namedtuple('Command', 'offset text words pipeline after_or', defaults=(False,))
+# live: the command runs on every path through the script (_mark_live).
+Command = namedtuple('Command', 'offset text words pipeline live', defaults=(False,))
 Script = namedtuple('Script', 'commands bodies text')
 
 _DOUBLE_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t', 'n': '\n', 'v': '\v', 'f': '\f',
@@ -62,7 +61,8 @@ _MAPPING_VALUE = re.compile(r':(?=[ \t]|$)')
 _COMMENT = re.compile(r'(?:^|(?<=[ \t]))#')
 # A here-document operator and its delimiter word (quotes and escapes allowed).
 # Reserved words and grouping that may start a command without being it.
-_RESERVED = re.compile(r'[ \t]*(?:if|then|elif|else|do|while|until|!|\{)(?=[ \t]|$)')
+_RESERVED = re.compile(r'[ \t]*(if|then|elif|else|fi|do|done|while|until|for|select|case|esac|function|!|\{|\})'
+                       r'(?=[ \t]|$)')
 _HEREDOC = re.compile(r'<<(-?)[ \t]*((?:[^\s;&|()<>\'"\\]|\\.|\'[^\']*\'|"[^"]*")+)')
 
 
@@ -473,28 +473,36 @@ def _plain(lines, index, text, column):
 
 def shell_script(text):
     """Script(commands, bodies, text) of a POSIX shell script; see the module
-    docstring. One linear scan, then shlex for each command's words."""
-    commands, bodies, kept = [], [], []
+    docstring. One linear scan into commands, operators and reserved words,
+    then shlex for each command's words and _mark_live for which commands
+    run on every path."""
+    commands, bodies, kept, tokens = [], [], [], []
     piece, piece_start = [], None
     quote, boundary, pending = None, True, []
     index, length = 0, len(text)
     pipeline = 0
-    after_or = set()  # the pipelines that follow `||`
+    invalid = False  # a syntax error: Bash runs none of the script
 
     def flush():
-        nonlocal piece_start
+        nonlocal piece_start, invalid
         command = ''.join(piece)
+        last = None
         while True:
             keyword = _RESERVED.match(command)
             if not keyword:
                 break
+            last = keyword[1]
+            tokens.append(('word', last))
             command = command[keyword.end():]
+        if last in ('fi', 'done', 'esac', '}') and command.strip() and not re.match(r'\s*\d*[<>]', command):
+            invalid = True  # `done docker login`: a word after a closing keyword
         if command.strip():
             try:
                 words = shlex.split(command, comments=False, posix=True)
             except ValueError:
                 words = None  # an unclosed quote
-            commands.append(Command(piece_start, command, words, pipeline, pipeline in after_or))
+            tokens.append(('command', len(commands)))
+            commands.append(Command(piece_start, command, words, pipeline))
         piece.clear()
         piece_start = None
 
@@ -539,6 +547,7 @@ def shell_script(text):
             continue
         if char == '\n':
             flush()
+            tokens.append(('operator', '\n'))
             kept.append(char)
             index += 1
             boundary = True
@@ -562,15 +571,19 @@ def shell_script(text):
             continue
         if (char in ';|()`' or char == '&' and text[index - 1:index] not in ('<', '>')
                 and text[index + 1:index + 2] != '>'):
-            flush()
-            if char == '|' and text[index + 1:index + 2] != '|' and text[index - 1:index] != '|':
-                pass  # a pipe: the next command joins this pipeline
+            two = text[index:index + 2]
+            if char == '(' and ''.join(piece).endswith('$'):
+                operator = '$('
+            elif two in ('&&', '||', ';;', '|&'):
+                operator = two
             else:
+                operator = char
+            flush()
+            if operator not in ('|', '|&'):
                 pipeline += 1
-                if char == '|' and text[index - 1:index] == '|':
-                    after_or.add(pipeline)
-            kept.append(char)
-            index += 1
+            tokens.append(('operator', operator))
+            kept.append(text[index:index + len(operator) - (operator == '$(')])
+            index += len(operator) - (operator == '$(')
             boundary = True
             continue
         if text.startswith('<<', index) and not text.startswith('<<<', index):
@@ -587,7 +600,87 @@ def shell_script(text):
         boundary = char.isspace() or char in '<>'
         index += 1
     flush()
+    live = [False] * len(commands) if invalid else _mark_live(tokens, len(commands))
+    commands = [command._replace(live=live[number]) for number, command in enumerate(commands)]
     return Script(commands, bodies, ''.join(kept))
+
+
+def _mark_live(tokens, count):
+    """Which commands run on every path through the script (#1516): the
+    items of a list (separated by `;`, `&` or a newline) and of an `a && b`
+    chain, the condition of if/while/until, and a `{ }`, `( )`, `$( )` or
+    backtick group that itself runs on every path. Never: anything after
+    `||` in its and-or list (also when the `||` ends a line), a then, elif
+    or else body, a loop body, a `for` loop, a case statement, or a
+    function body. When unsure, a command is not live."""
+    live = [False] * count
+    # Each context: [kind, live, the or-state of the enclosing list].
+    stack = [['top', True, False]]
+    after_or = False      # the current and-or list has passed `||`
+    continuation = False  # the last operator continues onto the next line
+    function = False      # the next group is a function body
+    position = 0
+    while position < len(tokens):
+        kind, value = tokens[position]
+        position += 1
+        context = stack[-1]
+        here = context[1] and not after_or
+        if kind == 'command':
+            live[value] = here and context[0] not in ('for', 'case')
+            continuation = False
+            if position < len(tokens) and tokens[position] == ('operator', '(') \
+                    and tokens[position + 1:position + 2] == [('operator', ')')]:
+                function = True  # `name() ...` defines, it does not run
+                position += 2
+            continue
+        if kind == 'word':
+            continuation = False
+            if value in ('if', 'while', 'until'):
+                stack.append([value, here and not function, after_or])
+                after_or = function = False
+            elif value in ('for', 'case', 'select'):
+                stack.append([value, False, after_or])
+                after_or = function = False
+            elif value in ('then', 'do', 'elif', 'else'):
+                context[1] = False
+                after_or = False
+            elif value in ('fi', 'done', 'esac'):
+                if len(stack) > 1:
+                    after_or = stack.pop()[2]
+            elif value == '{':
+                stack.append(['{', here and not function, after_or])
+                after_or = function = False
+            elif value == '}':
+                if len(stack) > 1 and context[0] == '{':
+                    after_or = stack.pop()[2]
+            elif value == 'function':
+                function = True
+            continue
+        # An operator.
+        if value in ('(', '$(', '`') and context[0] == 'case':
+            continue  # a case pattern's parenthesis: the statement is not live anyway
+        if value == ')' and context[0] == 'case':
+            continue
+        if value == '`' and context[0] == '`':
+            after_or = stack.pop()[2]
+        elif value in ('(', '$(', '`'):
+            stack.append([value, here and not function, after_or])
+            after_or = function = False
+        elif value == ')':
+            if len(stack) > 1 and context[0] in ('(', '$('):
+                after_or = stack.pop()[2]
+        elif value == '||':
+            after_or, continuation = True, True
+        elif value in ('&&', '|', '|&'):
+            continuation = True
+        elif value == '\n':
+            if not continuation:
+                after_or = False
+        else:  # ;  ;;  &
+            after_or = continuation = False
+    if len(stack) > 1:
+        return [False] * count  # an unclosed group or compound: a syntax error
+    return live
 
 
 def strip_shell_comments(text):
@@ -686,29 +779,46 @@ def _shell_script_argument(words):
     return words[index]
 
 
-def runs(text, words, depth=0):
-    """Whether the shell script text runs the command whose leading words
-    are words, the first matched by its base name: `docker login` matches
-    `sudo /usr/bin/docker login -u u` and `echo $P | docker login ...`,
-    never `echo docker login` nor `printf '%s' docker login`, where the
-    words are arguments, nor `command -v docker login`. The script a shell
-    runs with -c (`bash -c "docker login"`) is read too, unless the shell
-    only reads it (`bash -nc`); a fallback after `||`, a here-document
-    body, a command with an
-    unclosed quote and a wrapper option this scan does not know are not."""
-    for command in shell_script(text).commands:
-        if command.after_or:
-            continue  # a fallback (`a || docker login`) may never run
-        found = command_words(command.words or [])
-        if not found:
+def executed_script(words):
+    """The script a command really runs as shell text: the -c argument of a
+    shell in command position (after known wrappers), unless the shell only
+    reads it (-n, `-o noexec`) or has an option this scan does not know.
+    Plain arguments (echo or printf text) are never scripts."""
+    found = command_words(words or [])
+    if not found or found[0].rsplit('/', 1)[-1] not in _SHELLS:
+        return None
+    return _shell_script_argument(found)
+
+
+def live_commands(text, depth=0):
+    """The commands that run on every path through the script text, with
+    those of each live command's executed -c script (executed_script), as
+    (Command, Script it belongs to) pairs."""
+    script = shell_script(text)
+    for command in script.commands:
+        if not command.live:
             continue
-        name = found[0].rsplit('/', 1)[-1]
-        if name == words[0] and found[1:len(words)] == list(words[1:]):
+        yield command, script
+        inner = executed_script(command.words)
+        if inner is not None and depth < 4:
+            yield from live_commands(inner, depth + 1)
+
+
+def runs(text, words):
+    """Whether the shell script text runs, on every path (Command.live), the
+    command whose leading words are words, the first matched by its base
+    name: `docker login` matches `sudo /usr/bin/docker login -u u` and
+    `echo $P | docker login ...`, never `echo docker login`, `printf '%s'
+    docker login` or `command -v docker login`, where the words are not
+    the command; nor a login after `||`, in a then/else body, a loop body or
+    a case arm. The script a shell runs with -c is read the same way unless
+    the shell only reads it (`bash -nc`). A here-document body, a command
+    with an unclosed quote and a wrapper option this scan does not know
+    never count."""
+    for command, _ in live_commands(text):
+        found = command_words(command.words or [])
+        if found and found[0].rsplit('/', 1)[-1] == words[0] and found[1:len(words)] == list(words[1:]):
             return True
-        if name in _SHELLS and depth < 4:
-            script = _shell_script_argument(found)
-            if script is not None and runs(script, words, depth + 1):
-                return True
     return False
 
 

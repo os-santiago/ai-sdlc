@@ -294,7 +294,10 @@ inside an argument such as `echo "docker login"`. The login must be the
 command itself, after reserved words such as `if` or `{` and known wrappers
 such as `sudo` or `timeout`; a lookup (`command -v`, `type`), a shell that
 only reads its script (`bash -n`), a wrapper option the scan does not know
-and a fallback after `||` do not count. It decodes a strict subset
+do not count. A login counts only on a path every run takes: list items, an
+`a && b` chain, an `if` or `while` condition, and groups on such a path;
+never after `||`, in a `then` or `else` body, a loop body, a `case` arm or a
+function. It decodes a strict subset
 of YAML. A node it cannot decode with certainty, such as a flow mapping
 (`{run: ...}`), an alias, a custom tag, an explicit block indentation
 indicator or an unclosed quote, proves nothing, so the warning stays (fail

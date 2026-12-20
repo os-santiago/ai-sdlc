@@ -29,8 +29,10 @@ quote, that mentions apt is covered only by a persistent configuration it
 does not mention, and an option value with an expansion is not positive
 unless its literal start already is. A persistent configuration is only a
 real file write (config_writes): a redirect or tee into an apt.conf path of
-text that sets a positive Acquire::Retries; naming such a path, or an apt
-command's own -o option in any spelling, configures nothing.
+text that sets a positive Acquire::Retries, on a path every run takes (not
+after `||`, in a then/else or loop body, a case arm or a function, nor in
+echo text or a `bash -n` script); naming such a path, or an apt command's
+own -o option in any spelling, configures nothing.
 
 Standard library only; no network access. Exit status 1 lists every finding.
 """
@@ -68,7 +70,7 @@ RUN = re.compile(r'(?i)^\s*RUN(?:\s+--\S+)*\s+')
 STAGE = re.compile(r'(?i)FROM(?:\s+--\S+)*\s+\S+(?:\s+AS\s+\S+)?\s*$')
 
 
-def config_writes(body, depth=0):
+def config_writes(body):
     """Offsets of the pipelines in the shell text body that write a positive
     ``Acquire::Retries`` into an apt config file, which persists for the
     rest of the stage or job.
@@ -82,29 +84,25 @@ def config_writes(body, depth=0):
     /etc/apt/apt.conf.d``), echoing the setting, a commented-out line, and
     an apt command's own ``-o Acquire::Retries`` option in any spelling
     (it covers only that invocation, see last_retries) write nothing
-    (#1516). A command with an unclosed quote proves no write. A script run
-    by a shell (``sh -c "printf ... > /etc/apt/apt.conf.d/r"``) is read too.
+    (#1516). Only a write on every path counts (ci_text.live_commands): not
+    after ``||``, in a then/else or loop body, a case arm or a function. A
+    command with an unclosed quote proves no write. The script a shell runs
+    with -c (``sh -c "printf ... > /etc/apt/apt.conf.d/r"``) is read the
+    same way; echo or printf text, or a ``bash -n`` script, is not.
     """
     if not APT_CONF.search(body):
         return []
-    parsed = ci_text.shell_script(body)
-    pipelines, bodies = {}, {}
-    for command in parsed.commands:
-        pipelines.setdefault(command.pipeline, []).append(command)
-    for _, text, pipeline in parsed.bodies:
-        bodies.setdefault(pipeline, []).append(text)
+    pipelines = {}
+    for command, script in ci_text.live_commands(body):
+        pipelines.setdefault((id(script), command.pipeline), (script, []))[1].append(command)
     found = []
-    for pipeline, commands in pipelines.items():
-        writes, data = False, list(bodies.get(pipeline, []))
+    for (_, pipeline), (script, commands) in pipelines.items():
+        writes = False
+        data = [text for _, text, number in script.bodies if number == pipeline]
         for command in commands:
             words = command.words
             if words is None or _apt_command(words):
                 continue
-            if depth < 4:
-                for word in words:
-                    if SCRIPT_WORD.search(word) and APT_CONF.search(word) and config_writes(word, depth + 1):
-                        found.append(command.offset)
-                        break
             run = ci_text.command_words(words) or []
             tee = bool(run) and run[0].rsplit('/', 1)[-1] == 'tee'
             if (any(APT_CONF.search(target) for target in ci_text.redirect_targets(command.text))

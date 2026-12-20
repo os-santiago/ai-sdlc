@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -550,6 +551,96 @@ class ShellDifferentialRules(unittest.TestCase):
         joined = (STEP_CONFIG + '    - run: >\n        sudo apt-get install -y curl\n'
                                 '        -o Acquire::Retries=0\n')
         self.assertEqual(len(findings({'.github/workflows/ci.yml': workflow(JOB + joined)})), 1)
+
+
+BASH = shutil.which('bash')
+# The apt-get stub reads the apt config files at the moment it runs.
+APT_STUB = ('#!/bin/sh\n'
+            'if cat apt.conf apt.conf.d/* 2>/dev/null | grep -Eq \'Acquire::Retries[[:space:]]+"?[1-9]\'; then\n'
+            '  echo covered >> "$STUB_LOG"\nelse\n  echo bare >> "$STUB_LOG"\nfi\n')
+WRITES = ("printf 'Acquire::Retries \"5\";\\n' > apt.conf.d/80retries",
+          "printf 'Acquire::Retries \"5\";\\n' | tee apt.conf > /dev/null")
+
+
+def guarded_forms(action):
+    """The same guarded action in simple, multi-line and grouped forms
+    (#1516 audit round 7)."""
+    quoted = shlex.quote(action)
+    return {
+        'simple': action, 'after-or': 'true || %s' % action, 'or-newline': 'true ||\n%s' % action,
+        'subshell': '( %s )' % action, 'subshell-lines': '(\n  %s\n)' % action, 'brace': '{ %s; }' % action,
+        'brace-lines': '{\n  %s\n}' % action, 'or-subshell': 'true || ( %s )' % action,
+        'or-brace': 'true || { :; %s; }' % action, 'if-condition': 'if %s; then true; fi' % action,
+        'then-branch': 'if false; then %s; fi' % action, 'then-lines': 'if false; then\n  %s\nfi' % action,
+        'else-branch': 'if true; then true; else %s; fi' % action, 'loop-body': 'while false; do %s; done' % action,
+        'and-chain': 'true && %s' % action, 'function': 'f() { %s; }' % action,
+        'bash-c': 'bash -c %s' % quoted, 'bash-nc': 'bash -nc %s' % quoted, 'echo': 'echo %s' % quoted,
+    }
+
+
+def bash_covered(script):
+    """The reference: Bash runs the step (`-eo pipefail`) in an empty
+    directory with an apt-get stub that checks the config files at the
+    moment it runs. None when apt-get never ran."""
+    with tempfile.TemporaryDirectory() as directory:
+        stubs = Path(directory, 'bin')
+        stubs.mkdir()
+        Path(directory, 'apt.conf.d').mkdir()
+        (stubs / 'apt-get').write_text(APT_STUB)
+        (stubs / 'apt-get').chmod(0o755)
+        Path(directory, 'step.sh').write_text(script + '\n')
+        log = Path(directory, 'apt.log')
+        subprocess.run([BASH, '--noprofile', '--norc', '-eo', 'pipefail', 'step.sh'], cwd=directory,
+                       env={'PATH': '%s:/usr/bin:/bin' % stubs, 'STUB_LOG': str(log), 'HOME': directory},
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        if not log.exists():
+            return None
+        return set(log.read_text().split()) == {'covered'}
+
+
+def lint_covered(script):
+    step = workflow(JOB + '    - run: |\n' + ''.join('        %s\n' % line for line in script.split('\n')))
+    return findings({'.github/workflows/ci.yml': step}) == []
+
+
+@unittest.skipIf(BASH is None, 'bash is not installed')
+class BashOracleRules(unittest.TestCase):
+    """Guarded config writes, each followed by a bare `apt-get update`, run
+    by Bash with an apt-get stub that reads the config files (#1516 audit
+    round 7): the lint must never pass a step whose apt-get ran without a
+    retry configuration, and here it reads every form as Bash does."""
+
+    def test_guarded_writes(self):
+        wrong, compared = [], 0
+        for write in WRITES:
+            for name, form in guarded_forms(write).items():
+                script = form + '\napt-get update'
+                expected = bash_covered(script)
+                if expected is None:
+                    continue
+                compared += 1
+                actual = lint_covered(script)
+                if actual != expected:
+                    wrong.append((name, write, 'false pass' if actual else 'false finding'))
+        self.assertGreaterEqual(compared, 30)
+        self.assertEqual([item for item in wrong if item[2] == 'false pass'], [])
+        self.assertEqual(wrong, [])
+
+    def test_positive_controls_run_the_write(self):
+        for write in WRITES:
+            self.assertTrue(bash_covered(write + '\napt-get update'), write)
+            self.assertTrue(lint_covered(write + '\napt-get update'), write)
+
+    def test_audit_round_7_cases(self):
+        # Each case followed by a bare apt-get: the write never happens.
+        for case in ("true || printf 'Acquire::Retries \"5\";' > apt.conf",
+                     "bash -nc 'echo Acquire::Retries 5 > apt.conf'",
+                     "echo 'echo Acquire::Retries 5 > apt.conf'"):
+            script = case + '\napt-get update'
+            self.assertFalse(bash_covered(script), case)
+            self.assertFalse(lint_covered(script), case)
+            image = BASE + 'RUN %s\nRUN apt-get update\n' % case
+            self.assertEqual(len(findings({'Containerfile': image})), 1, case)
 
 
 class Main(unittest.TestCase):

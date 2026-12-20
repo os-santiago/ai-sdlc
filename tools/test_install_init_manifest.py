@@ -1770,8 +1770,20 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         # ... while reserved words and grouping still run it.
         self.assertFalse(self.step_warning('      - run: if docker login -u u -p p; then true; fi\n'))
         self.assertFalse(self.step_warning('      - run: "{ docker login -u u -p p; }"\n'))
-        self.assertFalse(self.step_warning('      - run: |\n          while true; do\n            docker login -u u -p p\n'
-                                           '            break\n          done\n'))
+        # A loop body never counts, even one that runs: the warning stays.
+        self.assertIn('build (ci.yml)', self.step_warning(
+            '      - run: |\n          while true; do\n            docker login -u u -p p\n'
+            '            break\n          done\n'))
+
+    def test_audit_round_7_logins_off_every_path(self):
+        # Docker is never called: the warning stays, as `run: |` blocks.
+        for script in ('true || ( docker login -u u -p p )', 'true ||\n          docker login -u u -p p',
+                       'true || { :; docker login -u u -p p; }', 'if false; then docker login -u u -p p; fi'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
+        # Positive controls on every path: the login counts.
+        for script in ('( docker login -u u -p p )', 'true && docker login -u u -p p',
+                       '{\n            docker login -u u -p p\n          }'):
+            self.assertFalse(self.step_warning('      - run: |\n          %s\n' % script), script)
 
     def test_run_and_uses_count_only_as_step_keys(self):
         # A `run:` or `uses:` nested under env: or with: is data (#1516
@@ -2800,6 +2812,34 @@ jobs:
 
 # ------------------------------------------- run scalars, as the runner reads them (#1516) ---
 
+def GUARDED_FORMS(action):
+    """The same guarded action in simple, multi-line and grouped forms
+    (#1516 audit round 7), by name: the reference run decides which ones
+    execute it."""
+    quoted = shlex.quote(action)
+    return {
+        'simple': action,
+        'after-or': 'true || %s' % action,
+        'or-newline': 'true ||\n%s' % action,
+        'subshell': '( %s )' % action,
+        'subshell-lines': '(\n  %s\n)' % action,
+        'brace': '{ %s; }' % action,
+        'brace-lines': '{\n  %s\n}' % action,
+        'or-subshell': 'true || ( %s )' % action,
+        'or-brace': 'true || { :; %s; }' % action,
+        'if-condition': 'if %s; then true; fi' % action,
+        'then-branch': 'if false; then %s; fi' % action,
+        'then-lines': 'if false; then\n  %s\nfi' % action,
+        'else-branch': 'if true; then true; else %s; fi' % action,
+        'loop-body': 'while false; do %s; done' % action,
+        'and-chain': 'true && %s' % action,
+        'function': 'f() { %s; }' % action,
+        'bash-c': 'bash -c %s' % quoted,
+        'bash-nc': 'bash -nc %s' % quoted,
+        'echo': 'echo %s' % quoted,
+    }
+
+
 # Shell content of a `run:` step, one list item per line ('' = blank line).
 RUN_CONTENTS = (
     ['echo # docker login'],
@@ -2831,7 +2871,7 @@ RUN_CONTENTS = (
     ['timeout 5 docker login -u u -p p'],
     ['while false; do echo hi; done', 'docker login -u u -p p'],
     ["'if' docker login"],
-)
+) + tuple(form.split('\n') for form in GUARDED_FORMS('docker login -u u -p p').values())
 
 
 def _double(text):
