@@ -63,6 +63,75 @@ branch and re-label the issue (the
 [re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later));
 the new generation's publication replaces the parked one.
 
+## Stranded publications
+
+Selection also requires the publication's generation, passed review and
+verification to have been recorded under the release manager's current
+configuration: the authority, the intake configuration, the execution
+profile, the review profile, the review configuration (which includes the
+worker and model mailbox images) and the verification recipe. An upgrade that
+changes any of them, including an image-only `openshift up`, leaves every
+published, unmerged pull request **stranded**: the merge loop never selects
+it again (issue #1508).
+
+Each merge poll compares the published, unmerged publications of running work
+items (the issue's current generation, a passed and cleaned-up review, no
+merge and no terminal merge stop) with the current selection, and records
+every stranded one in `merge_strandings` with the first unmet part as its
+reason, in this order: `authority`, `intake`, `execution-profile`,
+`review-profile`, `review-configuration`, `recipe`. A newly stranded
+publication, or one stranded for a new reason, is reported once, not on every
+poll (at most 16 per poll, oldest first; the rest on the next polls):
+
+```text
+merge reconciliation: merge-stranded pull_request=7 reason=review-configuration
+```
+
+It is counted in `ai_sdlc_merge_stranded_total{reason}`, and the flow console
+shows it as a blocked merge with diagnostic `merge-stranded`. A record that
+never reached a supersession is removed when its publication is selectable
+again (a rollback) or leaves the merge loop's reach (merged, withdrawn, or a
+newer generation of the issue).
+
+A stranded publication no longer keeps its repository busy for the intake
+(see [repository lanes](repository-lanes.md#when-a-lane-is-terminal)). After
+`store.StrandingSettle` (30 minutes, time to roll back an accidental upgrade)
+the release manager supersedes its pull request: it reads the pull request,
+which must come from the publication branch of the same repository, still
+have the head the journal proved (the published commit, or the last external
+review round's pushed result) and target `main`, then posts one fixed comment
+naming the reason and closes it. A pull request whose head someone moved is
+not the proven work and is left open. The comment is
+rendered only from the reason and the issue number. The record goes through
+`intent` before the first write and the write fence checks that the
+publication is still stranded. A pull request merged outside is recorded
+`merged` and gets nothing; one a person already closed is recorded
+`superseded` without a comment; a close the forge answers as merged is
+recorded `merged`, and one that does not say it was not merged is
+`uncertain`. A failure before the first write returns the record to
+`stranded` and it is tried again after `store.SupersessionRetry` (10
+minutes), so it never holds up the other stranded publications; a failure
+after it is recorded `uncertain` and never sent again. A frozen authority records and reports, but never writes. The
+release manager logs `merge reconciliation: stranding-superseded` (or
+`stranding-merged-outside`, `stranding-supersession-not-sent`,
+`stranding-supersession-uncertain`), and the flow console shows a
+stopped-safely merge with diagnostic `merge-superseded` (or
+`merge-supersession-uncertain`).
+
+Once its pull request is superseded, the intake records the unchanged issue
+again as a new generation under the current configuration, once (the record
+carries the publication's intake generation, and only that generation, while
+it is the issue's current one, is delivered again), and
+planning withdraws the old work item. The new generation publishes on its own
+branch, so it never collides with the closed pull request. An issue whose work
+merged is not delivered again. To keep a stranded pull request instead, merge
+it by hand before the settle period ends, or roll back the upgrade.
+
+`openshift up` refuses before any change while published ai-sdlc pull
+requests are still open (it lists them with the operator's `gh` credential,
+read-only), unless `--accept-stranding` acknowledges that they will be
+stranded; see [OpenShift](openshift.md#upgrading-with-published-pull-requests).
+
 ## Waiting for the gate
 
 A publication whose gate is not ready holds no lease and queues no request; the

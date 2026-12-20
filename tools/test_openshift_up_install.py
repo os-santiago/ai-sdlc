@@ -535,6 +535,19 @@ class Base(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in ('kubeconfig', 'upstream.json', 'model-token.txt', 'manifest.json'):
             (self.dir / name).write_text('placeholder\n')
+        # The stranding guard's GitHub read (#1508) is an external tool:
+        # stubbed, with no open publication by default.
+        self.open_pulls, self.pull_lookups = [], []
+
+        def lookup(token, repository):
+            self.pull_lookups.append(repository)
+            if isinstance(self.open_pulls, Exception):
+                raise self.open_pulls
+            return list(self.open_pulls)
+        for name, value in (('from_gh', lambda: 'x' * 40), ('open_publication_pulls', lookup)):
+            stub = patch.object(up.github_client, name, value)
+            stub.start()
+            self.addCleanup(stub.stop)
 
     def write(self, **changes):
         config = json.loads(EXAMPLE.read_text())
@@ -1337,6 +1350,74 @@ def templates_set(fake, message=TEMPLATES_REFUSED):
     fake.add({'kind': 'TektonInstallerSet', 'metadata': {'name': 'addon-custom-pipelinestemplate-x7k2p'},
               'status': {'conditions': [{'type': 'Ready', 'status': 'False', 'message': message}]}},
              resource=up.TEKTON_INSTALLER_SET)
+
+
+class StrandingGuardTests(Base):
+    """#1508: up refuses, before any change, while published ai-sdlc pull
+    requests still wait for their merge, unless --accept-stranding."""
+
+    def installed(self, **install):
+        fake, installer = FakeCluster(), Installer()
+        fake.add({'kind': 'Config', 'metadata': {'name': 'cluster'}, 'spec': {'storage': {'pvc': {}}}},
+                 resource='configs.imageregistry.operator.openshift.io')
+        path = str(self.write(install=install) if install else self.write())
+        self.assertEqual(self.main(['up', '--config', path], fake, installer)[0], 0)
+        # The first up installs: there is nothing to strand yet, so it never reads GitHub.
+        self.assertEqual(self.pull_lookups, [])
+        return fake, installer, path
+
+    def test_open_publications_refuse_the_upgrade_before_any_change(self):
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}, {'pullRequest': 9, 'issue': 8}]
+        mutations, calls = list(fake.mutations), list(installer.calls)
+        with self.assertRaises(ValueError) as refused:
+            self.main(['up', '--config', path], fake, installer)
+        message = str(refused.exception)
+        for text in ('#7 (issue #5)', '#9 (issue #8)', '--accept-stranding', 'Nothing was changed', 'stranded-publications'):
+            self.assertIn(text, message)
+        # Refused before anything ran (before the operator credential
+        # bootstrap and the installer's validation too): no cluster write,
+        # no installer call; GitHub was read once.
+        self.assertEqual(fake.mutations, mutations)
+        self.assertEqual(installer.calls[len(calls):], [])
+        self.assertEqual(self.pull_lookups, ['OWNER/REPO'])
+
+    def test_accepted_stranding_proceeds_and_reports_the_publications(self):
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}]
+        code, out = self.main(['up', '--accept-stranding', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertEqual(installer.calls[-1][0], 'local')
+        report = json.loads(out)
+        self.assertEqual(report['strandedPublications']['open'], [{'pullRequest': 7, 'issue': 5}])
+        self.assertTrue(any('#7 (issue #5)' in w for w in report['warnings']))
+        self.assertIn('WARNING: accepted stranding', self.stderr)
+
+    def test_no_open_publication_or_an_unreadable_list_does_not_refuse(self):
+        fake, installer, path = self.installed()
+        code, out = self.main(['up', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['strandedPublications'], {'checked': True, 'open': []})
+        self.open_pulls = ValueError('GitHub CLI credential unavailable; authenticate gh first')
+        code, out = self.main(['up', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertFalse(report['strandedPublications']['checked'])
+        self.assertTrue(any('cannot list the open ai-sdlc pull requests' in w for w in report['warnings']))
+
+    def test_merge_off_or_a_fresh_install_never_reads_github(self):
+        def lookup(repository):
+            raise AssertionError('read GitHub')
+        config = up.validate(json.loads(self.write().read_text()))
+        self.assertIsNone(up.stranding_check(config, installed=False, lookup=lookup))
+        config['install']['merge'] = False
+        self.assertIsNone(up.stranding_check(config, installed=True, lookup=lookup))
+
+    def test_accept_stranding_applies_to_up_only(self):
+        path = str(self.write())
+        for argv in (['down', '--yes'], ['status'], ['up', '--plan']):
+            with self.subTest(argv[0]), self.assertRaisesRegex(ValueError, '--accept-stranding applies to up only'):
+                self.main(argv + ['--accept-stranding', '--config', path])
 
 
 class OperatorApprovalTests(Base):
@@ -3331,6 +3412,14 @@ class ProductionBootstrapTests(Base):
             'catalog': 'runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json',
             'modules': [{'name': 'otel-example-quarkus', 'path': '.', 'port': 8080, 'smoke': '/api/users', 'page': ''}]}
 
+    def test_schema_refuses_a_module_name_with_a_trailing_newline(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        name_schema = schema['properties']['production']['properties']['modules']['items']['properties']['name']
+        validator = jsonschema.Draft202012Validator(name_schema)
+        self.assertTrue(validator.is_valid('otel-example'))
+        self.assertFalse(validator.is_valid('otel-example\n'))
+
     def test_another_repository_selects_the_roles_modules(self):
         """production.repository, catalog and modules select another
         repository's database-free modules for the role (#otel-example-quarkus)."""
@@ -5172,7 +5261,9 @@ class InstallerClusterRoleTests(unittest.TestCase):
                                 'container': 'rest-villains', 'port': 8084, 'smoke': ['/q/health/ready']}]}
         manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': section,
                                'verification': {'dependencies': {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml'],
-                                                                 'overlayPath': '/deps-overlay'}},
+                                                                 'overlayPath': '/deps-overlay'},
+                                                'format': {'command': ['mvn', '-B', '-o', 'spotless:apply'],
+                                                           'timeoutSeconds': 180, 'paths': ['src/main/java/**']}},
                                'tekton': {'modules': {'rest-villains': {'services': ['postgres'], 'browser': True},
                                                       'rest-heroes': {'services': ['none']}}}}, separators=(',', ':'))
         policy = {'repository': 'example/service', 'projectSHA256': hashlib.sha256(manifest.encode()).hexdigest(),

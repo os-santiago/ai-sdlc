@@ -30,6 +30,10 @@ type CandidateRecord struct {
 	// empty when none was read. It is evaluation data only and grants
 	// nothing.
 	Trace string
+	// Format is the format step's evidence (candidateformat.Evidence,
+	// issue #1512) for a manifest with a formatter, empty otherwise. The
+	// capture returns it with the record; it is not stored yet.
+	Format string
 }
 
 // ExternalReviewDeclaration is what an external review repair child

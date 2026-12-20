@@ -70,6 +70,7 @@ Start from [`examples/ai-sdlc-sample.project.json`](../../examples/ai-sdlc-sampl
 | `verification.dependencies` | Optional read-only dependency cache: `cachePath` (absolute; not under `/workspaces`, `/tmp`, `/runner`, `/etc`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `/var/tmp` or a system binary or library directory) and 1–32 `keyGlobs` naming the dependency-defining files (for Maven `**/pom.xml`, `.mvn/**`, `mvnw`), and an optional `overlayPath` for a candidate's sealed dependency overlay. Key files are harness files, except that a `pom.xml` change limited to dependency version updates is accepted (it must also be within `publication.allow`, for example `rest-villains/pom.xml`, or publication refuses it first); see [dependency version updates](dependency-cache.md#dependency-version-updates). With it, a command that runs Maven with a reactor selection (`-pl`/`--projects`) is refused, and so is a command whose program the check cannot read (a shell expansion such as `$MVN`, a command substitution, `env -S`, `xargs`): the cache is filled per module, so run `mvn -f <module>/pom.xml` per module. Omitted when absent, so existing digests do not change. See [the dependency cache](dependency-cache.md) and [`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json) |
 | `verification.services` | Optional backing services (databases, brokers) that the tests reach on `localhost`, in place of Quarkus Dev Services or Testcontainers. See [backing services](#optional-backing-services-for-the-tests) |
 | `verification.analysis` | Optional static analysis: up to 4 argv `commands` and one `timeoutSeconds` (10–300, at most 600 in total), for example `{"commands": [["go", "vet", "./..."]], "timeoutSeconds": 120}`. They run offline in `verification.image`, on the baseline and on the candidate. A command that passes on the baseline and fails on the candidate refuses it (`refused-candidate-analysis`). See the [candidate baseline](../architecture/candidate-quality-baseline.md#static-analysis) |
+| `verification.format` | Optional deterministic formatter: an argv `command`, one `timeoutSeconds` (10–300) and optional `paths` (up to 16 globs, each within a `publication.allow` pattern), for example `{"command": ["mvn", "-B", "-o", "-Dmaven.repo.local=/tmp/m2", "-Dmaven.repo.local.tail=/deps", "spotless:apply"], "timeoutSeconds": 180}`. After generation and before capture, the execution controller runs it on the exported candidate in one offline pod in `ai-sdlc-verifiers`: `verification.image`, `workingDir` and `env`, the sealed dependency cache (and an empty `overlayPath`), the verification CPU, memory and storage bounds, no network and the sandbox RuntimeClass. Its output is kept only when every file it changed is one the candidate already changed, matches `paths`, no harness glob and the publication rules, a second run changes nothing, and the formatted candidate fits the publication limits; otherwise the candidate is captured unformatted with the reason. See [the format step](#the-format-step). Omitted when absent, so existing digests do not change |
 | `publication` | The paths a candidate may change, and the file and size limits |
 | `publication.commitIdentity` | Optional `name` and `email` of the author, committer and `Signed-off-by` of every published commit. Defaults to `ai-sdlc[bot] <noreply@ai-sdlc.invalid>`; omitted when absent, so existing digests do not change. Images older than this field refuse a manifest that sets it, so reinstall the manifest without it before rolling back (see [rollback](publication-writer.md#rollback)). See [commit identity](publication-writer.md#commit-identity) |
 | `publication.outOfScopeModules` | Optional list (at most 64) of the repository's other module directories, which publication never takes, for example `["ui-super-heroes"]`. Admission's scope fit refuses an issue whose module declaration names only these modules (`scope-out-of-bounds`); an entry the `allow` list reaches, a test path (by directory, file name or `verification.testGlobs`), or one holding a Tekton module or npm directory, is ignored. It grants and denies no path. `init-manifest` writes it, keeping the longest leading part of the sorted list that fits the 16 KiB manifest bound and naming any modules left out in its review notes. Omitted when absent, so existing digests do not change; images older than this field refuse a manifest that sets it, so reinstall the manifest without it before rolling back. See [scope fit](admission-feedback.md#scope-fit-1338) |
@@ -938,3 +939,62 @@ reconfiguration.
 
 File an issue in the repository. No marker is needed: the installed manifest
 selects verification with the repository's own tests (`repository-tests/v1`).
+
+## The format step
+
+A formatting gate in `verification.command` (for example Spotless's
+`spotless:check`, bound to `verify`) refuses a candidate whose behaviour is
+correct but whose layout is not, and that refusal spends a verification
+repair. `verification.format` solves it with a tool instead of a model
+attempt (issue #1512):
+
+1. The generation ends and its workspace is exported, as before.
+2. When the bound manifest declares `verification.format`, the execution
+   controller runs the formatter on the exported tree in one pod in
+   `ai-sdlc-verifiers` (`format-<id>`): the runner imports the tree, runs the
+   formatter once and, when it changed tracked files, once more on a fresh
+   copy of its output, and writes one bounded result line with the changed
+   files. Build output the formatter writes is never read.
+3. Capture keeps the formatted tree only when all of these hold: the
+   formatter exited 0 within its timeout; the second run changed nothing
+   (idempotent); no tracked file was removed; every changed file is one the
+   candidate itself added or changed, matches `paths` (when set), matches no
+   harness glob and is allowed by `publication`; the formatted candidate is
+   not the base tree and fits `maxChangedFiles`, `maxFileBytes` and
+   `maxChangedBytes`. The candidate delta is then built from the formatted
+   tree, so verification, the independent review and publication all see
+   exactly that tree, and the published tree is the verified tree. The raw
+   export stays recorded by its digest.
+4. Otherwise the candidate is captured exactly as generated, never silently
+   rewritten, and verification decides it as before.
+
+The worker's capture line names the outcome, for example
+`candidate-captured format=applied formatFiles=2` or
+`format=refused/untouched-path`. Outcomes: `applied`, `unchanged`,
+`failed` (`formatter-exit`, `formatter-timeout`, `result-invalid`),
+`refused` (`not-idempotent`, `removed-file`, `truncated`, `unknown-path`,
+`untouched-path`, `outside-paths`, `harness`, `publication-scope`,
+`publication-limits`, `reverts-candidate`) and `skipped` (`installation`,
+`time`, `dependencies-unavailable`, `external-review`, `infrastructure`,
+`candidate-invalid`). A repair whose only difference from the refused
+candidate was formatting is refused as `repair-no-change`.
+
+The step never stops a run and calls no model. It needs both formatter
+timeouts, two minutes and its 25-second cleanup bound of the attempt's
+claim before capture; a generation that used its whole budget is captured
+unformatted (`skipped/time`). The pod and its ConfigMap are deleted before
+capture's margin starts; a deletion that fails is retried after the
+controller's later format runs. External review repairs are not
+reformatted.
+
+Installation: in verification mode, when the installed manifest declares a
+formatter, the chart binds the execution controller to the
+`execution-format` Role in `ai-sdlc-verifiers` (create, get and delete its
+pod and settings ConfigMap, exec into the transfer sidecar, read the pod's
+log, read the sealed cache claim, list network policies) and sets
+`AI_SDLC_CANDIDATE_FORMAT=pods` on the worker. `candidate.formatStep:
+false` opts out; the step is then `skipped/installation`. The pod counts
+against the verifier namespace quota; when a verification holds it, the
+create is refused and the candidate is captured unformatted
+(`skipped/infrastructure`).
+

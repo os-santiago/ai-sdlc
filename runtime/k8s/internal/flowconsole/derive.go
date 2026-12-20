@@ -89,6 +89,7 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 	d.verdicts("publication", j.Publications, group(j.PublicationEffects), nil, nil)
 	d.externalReview(j.ReviewRounds, j.ReviewReplies)
 	d.verdicts("merge", j.Merges, group(j.MergeEffects), nil, nil)
+	d.strandings(j.Strandings)
 	d.deliveries(j.Deliveries, j.DeliveryEffects, j.DeliveryClears)
 	// Admissions last: a rejection is labelled from the work events above.
 	d.admissions(j.Admissions, d.mergedIssues(j.Merges), d.workTransitions())
@@ -292,6 +293,50 @@ func (d *deriver) intakeHolds(rows []store.FlowIntakeHold, admissions []store.Fl
 		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10), "reason", name(h.Cause), "decision", decision)
 		d.emitWithID(flowevent.KindWaiting, "held", l, "intake", "held", kind, diagnostic, at, 0, 0, attributes,
 			h.Repository, strconv.Itoa(h.Issue), "held")
+	}
+}
+
+// Stranded publication diagnostics (issue #1508,
+// docs/operations/merge-controller.md#stranded-publications).
+const (
+	DiagnosticMergeStranded              = "merge-stranded"
+	DiagnosticMergeSuperseded            = "merge-superseded"
+	DiagnosticMergeSupersessionUncertain = "merge-supersession-uncertain"
+	DiagnosticMergeMergedOutside         = "merge-merged-outside"
+)
+
+// strandingEvent reports a stranded publication's blocked event: the
+// collector refreshes it in place when the recorded reason changes.
+func strandingEvent(e flowevent.Event) bool {
+	return e.Stage == "merge" && e.Step == "stranded"
+}
+
+// strandings emits each stranded publication on its lane: blocked at merge
+// (merge-stranded, with the closed reason) from its first observation, then
+// stopped safely once the release manager superseded its pull request
+// (merge-superseded) or could not tell whether it did
+// (merge-supersession-uncertain), or completed when the supersession found
+// its pull request merged outside (merge-merged-outside). The blocked event
+// keeps its ID when the reason changes; the collector refreshes it.
+func (d *deriver) strandings(rows []store.FlowStranding) {
+	for _, s := range rows {
+		if s.ObservedAt.Before(s.FirstObservedAt) {
+			continue
+		}
+		l := link{repository: s.Repository, issue: s.Issue, workItem: s.WorkItem, attempt: s.Attempt}
+		reason := attrs("reason", name(s.Reason))
+		d.emit(l, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, s.FirstObservedAt, 0, 0, reason, s.PublicationID)
+		if s.FinishedAt == nil {
+			continue
+		}
+		switch s.State {
+		case store.SupersessionSuperseded:
+			d.emit(l, "merge", "superseded", flowevent.KindStoppedSafely, DiagnosticMergeSuperseded, *s.FinishedAt, 0, 0, reason, s.PublicationID)
+		case store.SupersessionUncertain:
+			d.emit(l, "merge", "superseded", flowevent.KindStoppedSafely, DiagnosticMergeSupersessionUncertain, *s.FinishedAt, 0, 0, reason, s.PublicationID)
+		case store.SupersessionMerged:
+			d.emit(l, "merge", "merged-outside", flowevent.KindCompleted, DiagnosticMergeMergedOutside, *s.FinishedAt, 0, 0, reason, s.PublicationID)
+		}
 	}
 }
 

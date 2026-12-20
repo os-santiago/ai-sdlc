@@ -1118,13 +1118,13 @@ class PlaybookGuards(unittest.TestCase):
         # The name is an RFC 1035 label (it names the Service) without
         # consecutive hyphens (the maven-image --image name), and the system
         # label a Kubernetes label value.
-        for name in ('otel_example', 'otel.example', '1otel', 'a--b', '-otel', 'otel-', 'a' * 64):
+        for name in ('otel_example', 'otel.example', '1otel', 'a--b', '-otel', 'otel-', 'a' * 64, 'otel\n'):
             values = self.production()
             values['ai_sdlc_production_modules'] = [dict(module, name=name)]
             self.assertNotEqual(self.run_production(values), 0, name)
             self.assertIn('Invalid production module ' + name, self.output, name)
             self.assert_no_production_write()
-        for system in ('_app', 'app.', 'a' * 64):
+        for system in ('_app', 'app.', 'a' * 64, 'app\n'):
             self.assertNotEqual(self.run_production(self.production(ai_sdlc_production_system=system)), 0, system)
             self.assertIn('Invalid production inputs', self.output, system)
             self.assert_no_production_write()

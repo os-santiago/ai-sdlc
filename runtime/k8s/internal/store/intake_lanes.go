@@ -43,11 +43,13 @@ const LaneMaxIdle = 30 * time.Minute
 // still select keeps its repository busy after the lane's last activity.
 // While the merge gate waits (required checks, a required review, an
 // external review round) the merge loop writes nothing, so the lane looks
-// idle; the bound is long enough for such waits. Its cost: a pull request
-// the merge loop will never select again (an upgrade changed the recipe or
-// profile, or a person closed it), which the intake cannot tell apart, holds
-// the repository up to this long unless an operator withdraws or re-labels
-// the issue.
+// idle; the bound is long enough for such waits. A pull request an upgrade
+// stranded (the merge loop never selects it again because its review,
+// generation or verification was recorded under another configuration) is
+// recorded by the release manager (merge_strandings, issue #1508) and stops
+// holding the repository at once. The remaining cost: a pull request a
+// person closed, which the intake cannot tell apart, holds the repository up
+// to this long unless an operator withdraws or re-labels the issue.
 const LaneMergeWait = 4 * time.Hour
 
 // LaneDeliveryMax bounds how long a delivery run that is queued or working
@@ -132,8 +134,11 @@ var ErrLaneCheck = errors.New("repository lane check unavailable")
 //     withdrawn (the merge loop selects only the issue's current intake
 //     generation, so a recorded withdrawal ends it before planning blocks
 //     the work item), current authority, passed review with complete
-//     cleanup, no merge, no terminal merge stop, fewer than MergeAttempts)
-//     with activity within LaneMergeWait;
+//     cleanup, no merge, no terminal merge stop, fewer than MergeAttempts,
+//     and not stranded: the release manager, which evaluates the rest of
+//     the merge selection (the configuration digests the intake cannot
+//     read), has not recorded it in merge_strandings) with activity within
+//     LaneMergeWait;
 //   - settling: one of those work items had activity within LaneSettle (a
 //     lane that stopped).
 //
@@ -199,7 +204,8 @@ var laneBlockerQuery = `WITH lv AS MATERIALIZED (
   AND EXISTS(SELECT 1 FROM pub p JOIN rev r ON r.id=p.review_id
    WHERE p.work=l.uuid AND p.state='published' AND p.published_at IS NOT NULL AND p.authority_revision=$3 AND r.state='passed' AND r.cleanup_state='complete'
     AND NOT EXISTS(SELECT 1 FROM mrg m WHERE m.publication_id=p.id AND (m.state='merged' OR (m.state='failed' AND m.reason NOT IN (` + mergeOpenReasons + `))))
-    AND (SELECT count(*) FROM mrg m WHERE m.publication_id=p.id AND m.reason<>'` + MergeRequiredCheckInfraRetry + `')<` + strconv.Itoa(MergeAttempts) + `) AS awaiting_merge,
+    AND (SELECT count(*) FROM mrg m WHERE m.publication_id=p.id AND m.reason<>'` + MergeRequiredCheckInfraRetry + `')<` + strconv.Itoa(MergeAttempts) + `
+    AND NOT EXISTS(SELECT 1 FROM merge_strandings s WHERE s.publication_id=p.id)) AS awaiting_merge,
   GREATEST(l.updated_at,
    (SELECT max(x.updated_at) FROM ex x WHERE x.work=l.uuid),
    (SELECT max(GREATEST(v.created_at,v.claim_until)) FROM ver v WHERE v.work=l.uuid),
