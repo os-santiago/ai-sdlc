@@ -1,8 +1,12 @@
 """Test doubles for the inventory tools: an in-process fake Ortelius v12 API and a host-rewriting opener.
 
-FakeOrtelius serves the four calls AI-SDLC uses (auth/login, releases, sync,
-graphql: syncedEndpoints, endpointDetails, release) on 127.0.0.1 and records
-every request. LocalOpener lets code under test keep its real https:// URLs
+FakeOrtelius serves the calls AI-SDLC uses (auth/login, releases/exists,
+releases, sync, graphql: syncedEndpoints, affectedReleases, release) on
+127.0.0.1 and records every request. It models behaviours verified on Ortelius
+v12.0.556: affectedReleases needs a severity and reports each release name's
+latest version only; a sync whose release omits the content SHA creates a
+second, SBOM-less copy of the release; re-posting an existing release wipes
+its SBOM. LocalOpener lets code under test keep its real https:// URLs
 (and their validation) while the requests go to local plain-HTTP servers; it
 refuses redirects like the production openers. Standard library only.
 """
@@ -14,6 +18,10 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+def _version_key(version):
+    return [int(p) if p.isdigit() else 0 for p in re.split(r'[.-]', version)]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -57,6 +65,9 @@ class FakeOrtelius:
         self.posted_releases = []
         self.posted_syncs = []
         self.fail_paths = {}  # path -> HTTP status to return
+        self.content_shas = set()   # content SHAs of releases posted through /releases
+        self.duplicates = []        # (name, version) copies created by a sync without the content SHA
+        self.wiped = []             # (name, version) whose SBOM a re-post wiped
         self._server = None
 
     # ------------------------------------------------------------ data
@@ -87,6 +98,16 @@ class FakeOrtelius:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def do_GET(self):  # noqa: N802
+                fake.requests.append({'path': self.path, 'headers': dict(self.headers), 'body': None})
+                parts = urllib.parse.urlsplit(self.path)
+                if parts.path == '/api/v1/releases/exists':
+                    sha = urllib.parse.parse_qs(parts.query).get('contentsha', [''])[0]
+                    if sha in fake.content_shas:
+                        return self._reply(200, {'exists': True})
+                    return self._reply(404, {'exists': False})
+                return self._reply(404, {'error': 'not found'})
+
             def do_POST(self):  # noqa: N802
                 length = int(self.headers.get('Content-Length') or 0)
                 raw = self.rfile.read(length)
@@ -104,9 +125,18 @@ class FakeOrtelius:
                     return self._reply(401, {'error': 'Invalid credentials'})
                 if self.path == '/api/v1/releases':
                     fake.posted_releases.append(body)
+                    sha = body.get('dockersha') if body.get('projecttype') == 'docker' else body.get('gitcommit')
+                    if sha in fake.content_shas:
+                        fake.wiped.append((body.get('name'), body.get('version')))
+                    fake.content_shas.add(sha)
                     return self._reply(201, {'success': True, 'message': 'Release and SBOM processed successfully'})
                 if self.path == '/api/v1/sync':
                     fake.posted_syncs.append(body)
+                    for r in body.get('releases', []):
+                        release = r.get('release', {})
+                        sha = release.get('dockersha') if release.get('projecttype') == 'docker' else release.get('gitcommit')
+                        if sha not in fake.content_shas:
+                            fake.duplicates.append((release.get('name'), release.get('version')))
                     results = [{'name': r['release']['name'], 'version': r['release']['version'], 'status': 'created',
                                 'message': 'Release processed successfully'} for r in body.get('releases', [])]
                     return self._reply(201, {'success': True, 'message': 'synced', 'created': len(results),
@@ -134,17 +164,26 @@ class FakeOrtelius:
                      'releases': [{'release_name': n, 'release_version': v} for n, v in e['releases']]}
                     for name, e in sorted(self.endpoints.items())]
             return {'data': {'syncedEndpoints': rows}}
-        if re.search(r'\bendpointDetails\s*\(', query):
-            endpoint = self.endpoints.get(variables.get('name'))
-            if endpoint is None:
-                return {'data': {'endpointDetails': None}}
-            releases = [{'release_name': n, 'release_version': v, 'last_sync': '2026-12-20T00:00:00Z',
-                         'vulnerabilities': self.releases.get((n, v), {}).get('vulnerabilities', [])}
-                        for n, v in endpoint['releases']]
-            return {'data': {'endpointDetails': {'endpoint_name': variables['name'], 'endpoint_type': 'cluster',
-                                                 'environment': endpoint['environment'],
-                                                 'last_sync': '2026-12-20T00:00:00Z', 'releases': releases}}}
+        if re.search(r'\baffectedReleases\s*\(', query):
+            severity = (variables.get('severity') or '').lower()
+            if not severity:
+                return {'data': {'affectedReleases': []}}
+            latest = {}
+            for (name, version) in self.releases:
+                if name not in latest or _version_key(version) > _version_key(latest[name]):
+                    latest[name] = version
+            rows = [dict(v, release_name=name, release_version=version)
+                    for name, version in sorted(latest.items())
+                    for v in self.releases[(name, version)]['vulnerabilities']
+                    if (v.get('severity_rating') or '').lower() == severity]
+            return {'data': {'affectedReleases': rows}}
         if re.search(r'\brelease\s*\(', query):
-            found = self.releases.get((variables.get('name'), variables.get('version')))
-            return {'data': {'release': found['record'] if found else None}}
+            key = (variables.get('name'), variables.get('version'))
+            found = self.releases.get(key)
+            if not found:
+                return {'data': {'release': None}}
+            synced = [{'endpoint_name': name, 'environment': e['environment']}
+                      for name, e in sorted(self.endpoints.items()) if key in e['releases']]
+            return {'data': {'release': dict(found['record'], vulnerabilities=found['vulnerabilities'],
+                                             synced_endpoints=synced)}}
         return {'data': None, 'errors': [{'message': 'unknown query'}]}

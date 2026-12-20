@@ -4,17 +4,20 @@ Ortelius (https://ortelius.io, CDF) records which component versions, with
 which SBOM, run on which endpoint in which environment, and matches them with
 OSV vulnerability data. AI-SDLC uses four of its calls:
 
-  POST /api/v1/auth/login   {"username", "password"} -> cookie auth_token (JWT)
-  POST /api/v1/releases     a release with an inline CycloneDX SBOM
-  POST /api/v1/sync         the releases deployed on an endpoint (with its environment)
-  POST /api/v1/graphql      syncedEndpoints, endpointDetails, release
+  POST /api/v1/auth/login           {"username", "password"} -> cookie auth_token (JWT)
+  GET  /api/v1/releases/exists      ?contentsha=<sha>: 200 exists, 404 absent
+  POST /api/v1/releases             a release with an inline CycloneDX SBOM
+  POST /api/v1/sync                 the releases deployed on an endpoint (with its environment)
+  POST /api/v1/graphql              syncedEndpoints, affectedReleases, release
 
-Ortelius authenticates with a cookie only (no API keys). The password is read
-from a file, sent only in the login request body to the configured Ortelius
-origin, and never logged; the cookie stays in memory. Redirects are refused,
-responses are size- and time-bounded, and errors name the host, path and HTTP
-status only. Plain http:// is accepted only for in-cluster Service names
-(*.svc, *.svc.cluster.local), whose traffic a NetworkPolicy confines.
+Login is best effort, NOT a security boundary: Ortelius v12 signs its JWT with
+a hard-coded key and serves GraphQL reads and release/sync writes to anonymous
+callers. Network isolation (NetworkPolicy, no Route) is the only control. The
+password is still read from a file, sent only in the login body to the
+configured origin and never logged; the cookie stays in memory. Redirects are
+refused, responses are size- and time-bounded, and errors name the host, path
+and HTTP status only. Plain http:// is accepted only for in-cluster Service
+names (*.svc, *.svc.cluster.local) and loopback (a kubectl port-forward).
 
 Standard library only. Field names follow ortelius/ortelius v12 (graphql/
 modules/*/type.go, model/api.go); see docs/operations/inventory-driven-remediation.md.
@@ -34,6 +37,11 @@ USERNAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.@+-]{0,127}')
 COOKIE = re.compile(r'(?:^|[\s,;])auth_token=([A-Za-z0-9._~+/=-]{16,8192})')
 HOST = re.compile(r'[A-Za-z0-9.-]{1,253}')
 CLUSTER_HOST = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.svc(\.cluster\.local)?')
+LOOPBACK = ('127.0.0.1', 'localhost', '::1')
+CONTENT_SHA = re.compile(r'[0-9a-f]{40}|sha256:[0-9a-f]{64}')
+# affectedReleases returns nothing unless a severity is passed (verified on v12.0.556), so the
+# trigger asks once per level.
+SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW')
 
 SYNCED_ENDPOINTS = '''query SyncedEndpoints($limit: Int, $org: String) {
   syncedEndpoints(limit: $limit, org: $org) {
@@ -41,17 +49,17 @@ SYNCED_ENDPOINTS = '''query SyncedEndpoints($limit: Int, $org: String) {
     releases { release_name release_version }
   }
 }'''
-ENDPOINT_DETAILS = '''query EndpointDetails($name: String!) {
-  endpointDetails(name: $name) {
-    endpoint_name endpoint_type environment last_sync
-    releases {
-      release_name release_version last_sync
-      vulnerabilities { cve_id aliases package affected_version full_purl fixed_in severity_rating }
-    }
+AFFECTED_RELEASES = '''query AffectedReleases($severity: Severity!, $limit: Int, $org: String) {
+  affectedReleases(severity: $severity, limit: $limit, org: $org) {
+    cve_id aliases package full_purl release_name release_version
   }
 }'''
 RELEASE = '''query Release($name: String!, $version: String!) {
-  release(name: $name, version: $version) { name version git_url git_repo git_commit docker_sha }
+  release(name: $name, version: $version) {
+    name version git_url git_repo git_commit docker_sha
+    vulnerabilities { cve_id aliases package affected_version full_purl fixed_in severity_rating }
+    synced_endpoints { endpoint_name environment }
+  }
 }'''
 
 
@@ -65,7 +73,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def validate_base_url(url):
-    """The Ortelius origin: https://HOST[:PORT], or http:// for an in-cluster Service name only."""
+    """The Ortelius origin: https://HOST[:PORT], or http:// for an in-cluster Service name or loopback."""
     parts = urllib.parse.urlsplit(url if isinstance(url, str) else '')
     try:
         port = parts.port
@@ -75,8 +83,9 @@ def validate_base_url(url):
             or parts.username or parts.password or parts.query or parts.fragment
             or parts.path not in ('', '/') or port == -1):
         raise OrteliusError('The Ortelius URL must be an origin (scheme://host[:port]) without credentials or path')
-    if parts.scheme == 'http' and not CLUSTER_HOST.fullmatch(parts.hostname):
-        raise OrteliusError('Plain http:// is accepted only for an in-cluster Service (*.svc or *.svc.cluster.local)')
+    if parts.scheme == 'http' and not (CLUSTER_HOST.fullmatch(parts.hostname) or parts.hostname in LOOPBACK):
+        raise OrteliusError('Plain http:// is accepted only for an in-cluster Service (*.svc or *.svc.cluster.local) '
+                            'or loopback (kubectl port-forward)')
     return f'{parts.scheme}://{parts.netloc}'
 
 
@@ -110,12 +119,15 @@ class Ortelius:
     def authenticated(self):
         return self._cookie is not None
 
-    def _post(self, path, body, what):
-        headers = {'Accept': 'application/json', 'Content-Type': 'application/json', 'User-Agent': self._agent}
+    def _post(self, path, body, what, method='POST', absent_ok=False):
+        headers = {'Accept': 'application/json', 'User-Agent': self._agent}
+        data = None
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+            data = json.dumps(body).encode('utf-8')
         if self._cookie:
             headers['Cookie'] = 'auth_token=' + self._cookie
-        request = urllib.request.Request(self.base + path, data=json.dumps(body).encode('utf-8'),
-                                         headers=headers, method='POST')
+        request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
         try:
             with self._opener.open(request, timeout=self._seconds) as response:
                 status = response.status
@@ -128,6 +140,8 @@ class Ortelius:
             raise
         except urllib.error.HTTPError as error:
             error.close()
+            if absent_ok and error.code == 404:
+                return None, []
             raise OrteliusError(f'Ortelius {what} on {self.host} failed with HTTP {error.code}') from None
         except (OSError, ValueError, http.client.HTTPException):
             raise OrteliusError(f'Ortelius {what} on {self.host} could not be read') from None
@@ -172,9 +186,19 @@ class Ortelius:
         rows = self.graphql(SYNCED_ENDPOINTS, {'limit': limit, 'org': org or ''}, 'syncedEndpoints').get('syncedEndpoints')
         return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
-    def endpoint_details(self, name):
-        row = self.graphql(ENDPOINT_DETAILS, {'name': name}, 'endpointDetails').get('endpointDetails')
-        return row if isinstance(row, dict) else None
+    def affected_releases(self, severity, org='', limit=1000):
+        rows = self.graphql(AFFECTED_RELEASES, {'severity': severity, 'limit': limit, 'org': org or ''},
+                            f'affectedReleases({severity})').get('affectedReleases')
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def release_exists(self, content_sha):
+        """Whether a release with this content SHA (git commit, or image digest for projecttype docker)
+        exists: GET /api/v1/releases/exists answers 200 or 404."""
+        if not isinstance(content_sha, str) or not CONTENT_SHA.fullmatch(content_sha):
+            raise OrteliusError('The content SHA must be a 40-hex commit or a sha256: digest')
+        data, _ = self._post('/api/v1/releases/exists?contentsha=' + urllib.parse.quote(content_sha, safe=':'),
+                             None, 'release lookup', method='GET', absent_ok=True)
+        return data is not None
 
     def release(self, name, version):
         row = self.graphql(RELEASE, {'name': name, 'version': version}, 'release').get('release')

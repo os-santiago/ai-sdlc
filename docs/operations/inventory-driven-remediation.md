@@ -7,8 +7,10 @@ simulated advisory service stands in for it and serves standard artifacts only
 
 The Ortelius client follows the Ortelius v12 source (`ortelius/ortelius` at
 `5df74bad`, 2026-12-16: `graphql/modules/*/type.go`, `model/api.go`,
-`restapi/router.go`). It is tested only against an in-process fake of that
-API. It has not run against a live Ortelius yet.
+`restapi/router.go`). It also follows the behaviour observed on a demo install
+of v12.0.556, which is listed [below](#ortelius-behaviours-this-integration-relies-on).
+The tools themselves are tested against an in-process fake that models those
+behaviours. They have not run against that install yet.
 
 The chain answers one question with standard artifacts: *a vendor published
 an advisory; is the affected version running in production, and who owns
@@ -48,7 +50,7 @@ with [`tools/inventory_publish.py`](#publish-what-production-runs).
 | [`examples/integrations/lightwell-sim/`](../../examples/integrations/lightwell-sim/) | The SIMULATED Lightwell advisory service. One stdlib-only Python file, the advisory catalog, a Containerfile, and Kubernetes/OpenShift manifests (Deployment, Service, Route, NetworkPolicy, Namespace, kustomization). |
 | [`tools/remediation_trigger.py`](../../tools/remediation_trigger.py) | The trigger. It polls the feed, queries Ortelius, applies the reviewed mapping, decides, runs the intake, and writes a JSON decision log. Standard library and the intake's own modules only. |
 | [`tools/inventory_publish.py`](../../tools/inventory_publish.py) | Publishes a delivered version, its CycloneDX SBOM and its deployment to Ortelius. |
-| [`tools/ortelius_client.py`](../../tools/ortelius_client.py) | A bounded Ortelius v12 client: cookie login, `releases`, `sync`, GraphQL. |
+| [`tools/ortelius_client.py`](../../tools/ortelius_client.py) | A bounded Ortelius v12 client: best-effort cookie login, `releases/exists`, `releases`, `sync`, GraphQL. |
 | [`examples/integrations/remediation-trigger/`](../../examples/integrations/remediation-trigger/) | The example mapping, the intake policy, the CronJob and NetworkPolicy, and a ConfigMap script. |
 
 ## The demo advisory
@@ -157,19 +159,31 @@ publishes every delivered image, an operator publishes the current production
 version once. Generate the SBOM from the delivered image (CycloneDX 1.5, so
 that every component carries a purl), then publish it:
 
+The Ortelius API has no Route (see [Security](#security)). From a workstation,
+reach it through `kubectl -n ortelius port-forward svc/ortelius 3000:8080`.
+The client accepts plain `http://` only for loopback and in-cluster Service
+names.
+
 ```bash
 syft registry.example/ns/otel-example-quarkus@sha256:<digest> -o cyclonedx-json@1.5=sbom.cdx.json
-python3 tools/inventory_publish.py --ortelius-url https://ortelius.apps.example \
+python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
   --ortelius-user publisher --ortelius-password-file ~/.config/ai-sdlc/ortelius.password \
   --sbom sbom.cdx.json --name os-santiago/otel-example-quarkus --version 1.0.3 \
   --commit <40-hex merge sha> --image-digest sha256:<digest> --repository os-santiago/otel-example-quarkus \
   --endpoint ai-sdlc-kind/otel-prod --environment production [--dry-run]
 ```
 
-- **Calls.** It sends `POST /api/v1/releases` (the release with the inline
-  SBOM; `org` is the part of `--name` before the slash; `projecttype: docker`,
-  `dockersha`, `giturl`), then `POST /api/v1/sync` (endpoint
-  `<cluster>/<namespace>`, `endpoint_type: cluster`, environment).
+- **Calls.**
+  1. `GET /api/v1/releases/exists?contentsha=<image digest>`. A 200 means the
+     release is already published, so the POST is skipped: re-posting an
+     identical release wipes its SBOM and CVE links.
+  2. `POST /api/v1/releases` only on a 404. It carries the release with the
+     inline SBOM; `org` is the part of `--name` before the slash;
+     `projecttype: docker`, `gitcommit`, `dockersha`, `giturl`.
+  3. `POST /api/v1/sync`: endpoint `<cluster>/<namespace>`,
+     `endpoint_type: cluster`, environment. The release entry repeats
+     `projecttype`, `gitcommit` and `dockersha`. Without them Ortelius silently
+     creates a second, SBOM-less copy of the release.
 - **Checks.** Inputs are checked before any request: CycloneDX 1.4–1.6, at
   least one purl, a 40-hex commit, a `sha256:` digest. `--dry-run` sends
   nothing.
@@ -190,10 +204,16 @@ exposure.
    goes nowhere else. Each document is parsed by the intake's own
    `parse_csaf_vex`. The advisory ids are its CVE and GHSA. Its packages are
    the `known_affected` Maven purls and versions, with their fixed versions.
-2. **Exposure.** It logs in to Ortelius, then lists `syncedEndpoints`. It
-   reads each endpoint's `endpointDetails`: environment, releases, and the
-   vulnerabilities Ortelius matched on each release's SBOM. A release is
-   **exposed** in either case:
+2. **Exposure.** It logs in to Ortelius, which is best effort (see
+   [Security](#security)). It then enumerates releases from two sources:
+   - `syncedEndpoints`;
+   - `affectedReleases` once per severity (`CRITICAL`, `HIGH`, `MEDIUM`,
+     `LOW`), because it returns nothing without one.
+
+   It reads each release with
+   `release(name, version) { vulnerabilities { … } synced_endpoints { endpoint_name environment } git_url docker_sha … }`.
+   A matching release synced to no endpoint is logged as `ignored` (not
+   deployed). A release is **exposed** in either case:
    - one of its vulnerabilities carries an advisory id (`cve_id` or an alias)
      on the advisory's package;
    - its SBOM holds the advisory's package at a `known_affected` version.
@@ -205,7 +225,12 @@ exposure.
    Otherwise the decision is `refused`: the repository is never guessed from a
    name. If Ortelius records a git URL for the release that names another
    repository, the decision is also `refused`.
-5. **Fix.** An advisory without a fixed version is skipped.
+5. **Severity and fix.** An advisory below the trigger's floor is skipped.
+   The floor is the mapping's `minSeverity` or `--min-severity`, default
+   `medium`. An advisory without a fixed version is skipped too. The intake
+   then applies its own policy. Its `dependencyTrigger.minSeverity` defaults
+   to `high`, so the demo policy sets it to `medium` for `lightwell/csaf-vex`:
+   the real advisory is medium.
 6. **De-duplication.** With a GitHub read credential, the trigger computes the
    advisory's findings the way the intake does: repository index,
    `parse_csaf_vex`, deterministic triage. It skips the repository when the
@@ -221,7 +246,8 @@ exposure.
 **Mapping** (`ai-sdlc.remediation-trigger-mapping/v1`,
 [example](../../examples/integrations/remediation-trigger/mapping.json)):
 
-- `environments`, and optionally `org` (the Ortelius org filter).
+- `environments`, `minSeverity` (the trigger's floor, default `medium`), and
+  optionally `org` (the Ortelius org filter).
 - A default `policy`.
 - `components[]`, each with:
   - `release`: the Ortelius name `<org>/<component>`
@@ -249,7 +275,7 @@ exposure.
 python3 tools/remediation_trigger.py run \
   --feed-url https://lightwell-sim.apps.example/csaf/v2/vex/feed.json \
   --lightwell-token-file ~/.config/ai-sdlc/lightwell-sim.token \
-  --ortelius-url https://ortelius.apps.example --ortelius-user remediation-trigger \
+  --ortelius-url http://127.0.0.1:3000 --ortelius-user remediation-trigger \
   --ortelius-password-file ~/.config/ai-sdlc/ortelius.password \
   --mapping examples/integrations/remediation-trigger/mapping.json --gh --intake-login "$(gh api user -q .login)" \
   --mode plan --decision-log /tmp/decisions.json
@@ -311,7 +337,7 @@ Other decisions are:
 - **Credentials.** They come from three Secrets, each created from a file
   (commands in the manifest header).
 - **Network.** The NetworkPolicy allows only DNS, port 443 (the feed Route and
-  GitHub), and the Ortelius API Service in the `ortelius` namespace.
+  GitHub), and the Ortelius API Service (`http://ortelius.ortelius.svc:8080`) in the `ortelius` namespace.
 
 Review a decision log (`kubectl logs`) before switching to `dry-run`, then to
 `create`.
@@ -328,18 +354,37 @@ Review a decision log (`kubectl logs`) before switching to `dry-run`, then to
   message. Errors name the host, path and HTTP status only. The tests assert
   all of this over every recorded request and output.
 - **Ortelius URL.** It must be `https://`. Plain `http://` is accepted only
-  for in-cluster Service names (`*.svc`, `*.svc.cluster.local`).
-- **Ortelius gap.** Ortelius v12 accepts **unauthenticated writes** to
-  `/api/v1/releases` and `/api/v1/sync`. Expose those paths only inside the
-  cluster: a NetworkPolicy should admit only the publishers and the trigger,
-  and a Route should expose only the UI, GraphQL and `/api/v1/auth`. Raise
-  this as a real gap in any production discussion. Ortelius also has no API
-  keys; use a dedicated local user with the viewer role for the trigger.
+  for in-cluster Service names (`*.svc`, `*.svc.cluster.local`) and for
+  loopback (a port-forward).
+- **Ortelius login is not a security boundary.** Ortelius v12 signs its JWT
+  with a key hard-coded in the upstream source, with no override. Anonymous
+  callers can read GraphQL across all orgs and can write releases, SBOMs,
+  syncs and metadata. **Network isolation is the only control:**
+  - Give the API no Route.
+  - Use a NetworkPolicy that admits the API port only from the publisher and
+    trigger namespaces. The demo install admits `ai-sdlc-runtime`,
+    `ai-sdlc-ci` and `ai-sdlc-vuln-intake`; run the trigger CronJob in one of
+    them.
+
+  The tools still log in with a dedicated local user, as a best effort for
+  attribution. Raise this as a real gap in any production discussion.
 - **Bounds.** Feed, advisory and Ortelius responses are size- and
-  time-bounded: at most 200 feed entries and 200 endpoints. The intake run is
+  time-bounded: at most 200 feed entries and 500 releases. The intake run is
   limited to 900 seconds.
 - **Untrusted text.** Provider and server text written to the decision log is
   reduced to one bounded line of safe characters.
+
+## Ortelius behaviours this integration relies on
+
+Observed on a demo install of v12.0.556:
+
+| Behaviour | Consequence here |
+| --- | --- |
+| `affectedReleases` returns nothing unless `severity:` is passed | The trigger queries every severity. |
+| `POST /sync` whose release lacks `gitcommit`/`dockersha` creates a second, SBOM-less release with the same name and version | `inventory_publish.py` repeats `projecttype`, `gitcommit` and `dockersha` in the sync. |
+| Posting an identical release again deletes its SBOM and CVE links | `inventory_publish.py` calls `GET /releases/exists?contentsha=` first and posts only on a 404. |
+| A release posted after the OSV load matches CVEs only when `LAZY_CVE_EDGES=true` is set on the **API** (the chart sets it only on the loader) and the `metadata/lazy_cve_edges` marker is ready | An install concern: without it every exposure query is empty and the trigger reports `no-exposure`. |
+| JWT key hard-coded upstream; anonymous GraphQL reads and writes | Login is best effort; network isolation is the control. |
 
 ## Known limits
 
@@ -354,8 +399,11 @@ Review a decision log (`kubectl logs`) before switching to `dry-run`, then to
   `<version>`, or a qualifying property. A version managed by the Quarkus BOM
   is a platform upgrade.
 - **Lookup.** Ortelius has no query by purl or CVE. The trigger reads every
-  endpoint's details on each run, which suits demo-scale inventories (bounded
-  to 200 endpoints).
+  deployed or affected release on each run, which suits demo-scale
+  inventories (bounded to 500 releases). `affectedReleases` reports only each
+  release name's latest version. Deployed versions come from
+  `syncedEndpoints`, so an older version still running in production is not
+  missed.
 - **Advisory data.** Ortelius matches only OSV data. Until its `osvdev-job`
   has loaded the Maven ecosystem, the decision is `no-exposure`.
 - **Not run here.** No live Ortelius, cluster or OpenShift Route was used.
@@ -388,6 +436,9 @@ CI job `inventory-remediation / test`
   - the CronJob, and the ConfigMap script against the modules actually
     imported
 - `tools/test_inventory_publish.py`:
-  - payloads and call order
+  - payloads and call order, the existence check before the POST, and the
+    content SHA fields in the sync
+  - a re-publication that skips the POST, so the SBOM is not wiped and no
+    duplicate is created
   - dry run, and no request on invalid input
   - login failure, and ingest failure before sync

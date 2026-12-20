@@ -7,17 +7,24 @@ an environment today, until the delivery controller publishes every delivered
 image's SBOM itself (epic "Delivery: SBOM per delivered image and inventory
 publication"). Two Ortelius v12 calls:
 
+  GET  /api/v1/releases/exists?contentsha=<image digest>   200: already published, skip the POST
   POST /api/v1/releases  {name, version, gitcommit, org, projecttype: docker, dockersha, sbom: {content}}
-  POST /api/v1/sync      {endpoint_name, endpoint: {name, endpoint_type, environment, org}, releases: [...]}
+  POST /api/v1/sync      {endpoint_name, endpoint: {name, endpoint_type, environment, org},
+                          releases: [{release: {name, version, projecttype, gitcommit, dockersha}}]}
+
+Two Ortelius v12 behaviours shape this: re-posting an existing release deletes
+its SBOM and CVE links (hence the existence check), and a sync whose release
+lacks the content SHA fields creates a second, SBOM-less copy of the release.
 
 The SBOM must be CycloneDX JSON (1.4 to 1.6) whose components carry purls,
 because Ortelius links releases to OSV vulnerabilities by purl only. Inputs
 are checked before any request: an invalid SBOM, version, commit or digest
 makes no call. --dry-run prints the payload summary and calls nothing.
 
-Ortelius accepts these writes without a login (a gap noted in the docs);
---ortelius-user and --ortelius-password-file log in first so the writes are
-attributed. The password is never logged. Standard library only.
+Ortelius accepts these writes without a login, and its login is not a
+security boundary (hard-coded JWT key upstream): keep its API off any Route
+and behind a NetworkPolicy. --ortelius-user/--ortelius-password-file log in
+as a best effort. The password is never logged. Standard library only.
 """
 import argparse
 import datetime
@@ -101,7 +108,10 @@ def payloads(args, sbom, synced_at):
             'endpoint': {'name': endpoint, 'endpoint_type': args.endpoint_type,
                          'environment': _check(ENVIRONMENT, args.environment, '--environment'), 'org': org},
             'synced_at': synced_at,
-            'releases': [{'release': {'name': name, 'version': release['version']}}]}
+            # The release must carry the same content SHA fields as the ingest: without them Ortelius
+            # silently creates a second, SBOM-less release with the same name and version.
+            'releases': [{'release': {'name': name, 'version': release['version'], 'projecttype': 'docker',
+                                      'gitcommit': release['gitcommit'], 'dockersha': release['dockersha']}}]}
     return release, sync
 
 
@@ -151,7 +161,12 @@ def main(argv=None, opener=None, now=None):
         try:
             if password is not None:
                 client.login(args.ortelius_user, password)
-            result['releaseResponse'] = _summary(client.post_release(release))
+            # Re-posting an existing release makes Ortelius v12 delete its SBOM and CVE links, so post
+            # only when no release has this content SHA (the image digest, for projecttype docker).
+            if client.release_exists(release['dockersha']):
+                result['releaseResponse'] = {'skipped': 'a release with this image digest already exists'}
+            else:
+                result['releaseResponse'] = _summary(client.post_release(release))
             if sync:
                 result['syncResponse'] = _summary(client.post_sync(sync))
         except ortelius_client.OrteliusError as error:

@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 
 import fake_ortelius
@@ -49,7 +50,8 @@ class Publish(unittest.TestCase):
         code, out, err = self.run_main()
         self.assertEqual(code, 0, err)
         self.assertEqual([r['path'] for r in self.ortelius.requests],
-                         ['/api/v1/auth/login', '/api/v1/releases', '/api/v1/sync'])
+                         ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}', '/api/v1/releases',
+                          '/api/v1/sync'])
         [release] = self.ortelius.posted_releases
         self.assertEqual({k: v for k, v in release.items() if k != 'sbom'}, {
             'name': 'os-santiago/otel-example-quarkus', 'version': '1.0.3', 'gitcommit': COMMIT,
@@ -62,7 +64,9 @@ class Publish(unittest.TestCase):
             'endpoint': {'name': 'ai-sdlc-kind/otel-prod', 'endpoint_type': 'cluster', 'environment': 'production',
                          'org': 'os-santiago'},
             'synced_at': '2026-12-20T12:00:00Z',
-            'releases': [{'release': {'name': 'os-santiago/otel-example-quarkus', 'version': '1.0.3'}}]})
+            'releases': [{'release': {'name': 'os-santiago/otel-example-quarkus', 'version': '1.0.3',
+                                      'projecttype': 'docker', 'gitcommit': COMMIT, 'dockersha': DIGEST}}]})
+        self.assertEqual((self.ortelius.duplicates, self.ortelius.wiped), ([], []))
         for request in self.ortelius.requests[1:]:
             self.assertEqual(request['headers'].get('Cookie'), 'auth_token=' + self.ortelius.cookie)
         result = json.loads(out)
@@ -81,7 +85,8 @@ class Publish(unittest.TestCase):
     def test_skip_sync_publishes_only_the_release(self):
         code, _, _ = self.run_main('--skip-sync')
         self.assertEqual(code, 0)
-        self.assertEqual([r['path'] for r in self.ortelius.requests], ['/api/v1/auth/login', '/api/v1/releases'])
+        self.assertEqual([r['path'] for r in self.ortelius.requests],
+                         ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}', '/api/v1/releases'])
 
     def test_invalid_inputs_make_no_request(self):
         no_purls = dict(SBOM, components=[{'type': 'library', 'name': 'x'}])
@@ -112,6 +117,28 @@ class Publish(unittest.TestCase):
         self.assertIn('Ortelius login on ortelius.test failed with HTTP 401', err)
         self.assertNotIn('wrong-password', out + err)
         self.assertEqual(self.ortelius.posted_releases, [])
+
+    def test_republishing_skips_the_post_and_keeps_the_sbom(self):
+        """Ortelius wipes a release's SBOM and CVE links when the identical release is posted again: the second
+        run finds it by content SHA (200) and only syncs."""
+        self.assertEqual(self.run_main()[0], 0)
+        self.ortelius.requests.clear()
+        code, out, err = self.run_main('--endpoint', 'ai-sdlc-kind/otel-staging', '--environment', 'staging')
+        self.assertEqual(code, 0, err)
+        self.assertEqual([r['path'] for r in self.ortelius.requests],
+                         ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}', '/api/v1/sync'])
+        self.assertEqual(len(self.ortelius.posted_releases), 1)
+        self.assertEqual(self.ortelius.wiped, [])
+        self.assertEqual(json.loads(out)['releaseResponse'], {'skipped': 'a release with this image digest already exists'})
+        self.assertEqual(self.ortelius.duplicates, [])
+
+    def test_exists_lookup_failure_stops_before_any_write(self):
+        with unittest.mock.patch.object(publish.ortelius_client.Ortelius, 'release_exists',
+                                        side_effect=publish.ortelius_client.OrteliusError('lookup failed with HTTP 500')):
+            code, _, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn('lookup failed', err)
+        self.assertEqual((self.ortelius.posted_releases, self.ortelius.posted_syncs), ([], []))
 
     def test_ingest_failure_stops_before_sync(self):
         self.ortelius.fail_paths['/api/v1/releases'] = 500

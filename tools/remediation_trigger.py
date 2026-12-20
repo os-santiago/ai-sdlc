@@ -8,9 +8,12 @@ Deterministic join of three structured sources; no model is involved:
      parsed with the intake's own code (vuln_fetch.download_report,
      vuln_parsers.parse_csaf_vex), so the trigger and the intake read each
      document identically.
-  2. Exposure: Ortelius (deployment and SBOM inventory). For every synced
-     endpoint, the releases it runs and the vulnerabilities Ortelius matched
-     on their SBOMs (OSV data). A release is exposed when one of its
+  2. Exposure: Ortelius (deployment and SBOM inventory). Releases are
+     enumerated from syncedEndpoints and affectedReleases (once per severity:
+     it returns nothing without one), then each is read with release(name,
+     version) for the vulnerabilities Ortelius matched on its SBOM (OSV data)
+     and the endpoints and environments it is synced to. A release is
+     exposed when one of its
      vulnerabilities carries the advisory's CVE/GHSA id, or when its SBOM
      holds the advisory's package at a known_affected version.
   3. Ownership: a reviewed mapping file (ai-sdlc.remediation-trigger-mapping/v1)
@@ -22,7 +25,8 @@ Deterministic join of three structured sources; no model is involved:
 The trigger runs the existing intake (tools/vulnerability_intake.py run
 --provider lightwell --lightwell-url <advisory>) only for exposed releases
 deployed in the configured environments (default production and staging),
-only when the advisory states a fixed version, and skips repositories where
+only at or above the trigger's severity floor (mapping minSeverity or
+--min-severity, default medium), only when the advisory states a fixed version, and skips repositories where
 the intake account already filed every finding of the advisory (the intake's
 de-duplication markers; the intake checks them again itself).
 
@@ -60,13 +64,17 @@ LOG_SCHEMA = 'ai-sdlc.remediation-decision-log/v1'
 PROJECT_SCHEMA = 'ai-sdlc.project/v1'
 MODES = ('plan', 'dry-run', 'create')
 DEFAULT_ENVIRONMENTS = ('production', 'staging')
+# The trigger's own severity floor (mapping minSeverity, --min-severity). Separate from the intake
+# policy: the intake still applies its minSeverity and dependencyTrigger.minSeverity (default high).
+TRIGGER_SEVERITIES = ('low', 'medium', 'high', 'critical')
+DEFAULT_MIN_SEVERITY = 'medium'
 RELEASE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}')
 ENVIRONMENT = re.compile(r'[a-z0-9][a-z0-9_.-]{0,31}')
 MODULE = re.compile(r'\.|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}(?:/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}){0,7}')
 ADVISORY_FILTER = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 PURL = re.compile(r'(pkg:[a-z]+/[^@?#\s]{1,400})(?:@([^?#\s]{1,64}))?(?:[?#].*)?')
 MAX_FEED_ENTRIES = 200
-MAX_ENDPOINTS = 200
+MAX_RELEASES = 500
 MAX_FEED_BYTES = 4 * 1024 * 1024
 INTAKE_SECONDS = 900
 GIT_REPOSITORY = re.compile(r'(?:https://github\.com/|git@github\.com:)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?')
@@ -99,6 +107,9 @@ def load_mapping(path):
     org = document.get('org', '')
     if not isinstance(org, str) or (org and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}', org)):
         raise TriggerError('mapping org is invalid')
+    min_severity = document.get('minSeverity', DEFAULT_MIN_SEVERITY)
+    if min_severity not in TRIGGER_SEVERITIES:
+        raise TriggerError(f'mapping minSeverity must be one of {", ".join(TRIGGER_SEVERITIES)}')
     base = path.resolve().parent
     default_policy = document.get('policy')
     components = document.get('components')
@@ -140,7 +151,7 @@ def load_mapping(path):
                 raise TriggerError(f'policy for {release} is not a valid intake policy') from None
         mapped[release] = {'release': release, 'repository': repository, 'module': module,
                            'projectManifest': str(project_path), 'policy': str(policy_path) if policy_path else None}
-    return {'environments': sorted(set(environments)), 'org': org, 'components': mapped}
+    return {'environments': sorted(set(environments)), 'org': org, 'minSeverity': min_severity, 'components': mapped}
 
 
 def _mapped_file(base, value, what):
@@ -236,52 +247,62 @@ def split_purl(value):
 
 
 def inventory(client, org=''):
-    """Every synced endpoint with its environment and releases, each with the vulnerabilities Ortelius
-    matched on the release's SBOM."""
-    endpoints = client.synced_endpoints(org)
-    if len(endpoints) > MAX_ENDPOINTS:
-        raise TriggerError('Ortelius returned more endpoints than the trigger bound')
+    """Every release Ortelius knows as deployed or affected, each with the vulnerabilities it matched on
+    the release's SBOM and the endpoints (with environments) it is synced to.
+
+    Releases are enumerated from syncedEndpoints and from affectedReleases at every severity
+    (affectedReleases returns nothing without a severity). Each one is then read with
+    release(name, version) { vulnerabilities, synced_endpoints }, the query verified on v12."""
+    pairs = set()
+    for row in client.synced_endpoints(org):
+        for release in row.get('releases') or []:
+            if isinstance(release, dict) and isinstance(release.get('release_name'), str):
+                pairs.add((release['release_name'], str(release.get('release_version') or '')))
+    for severity in ortelius_client.SEVERITIES:
+        for row in client.affected_releases(severity, org):
+            if isinstance(row.get('release_name'), str):
+                pairs.add((row['release_name'], str(row.get('release_version') or '')))
+    pairs = {(n, v) for n, v in pairs if 0 < len(n) <= 256 and 0 < len(v) <= 128}
+    if len(pairs) > MAX_RELEASES:
+        raise TriggerError('Ortelius returned more releases than the trigger bound')
     out = []
-    for row in sorted(endpoints, key=lambda r: str(r.get('endpoint_name'))):
-        name = row.get('endpoint_name')
-        if not isinstance(name, str) or not name or len(name) > 256:
+    for name, version in sorted(pairs):
+        record = client.release(name, version)
+        if record is None:
             continue
-        details = client.endpoint_details(name) or {}
-        environment = details.get('environment') if isinstance(details.get('environment'), str) else row.get('environment')
-        releases = []
-        for release in details.get('releases') or []:
-            if not isinstance(release, dict) or not isinstance(release.get('release_name'), str):
-                continue
-            releases.append({'name': release['release_name'], 'version': str(release.get('release_version') or ''),
-                             'vulnerabilities': [v for v in release.get('vulnerabilities') or [] if isinstance(v, dict)]})
-        out.append({'endpoint': name, 'environment': (environment or '').strip().lower(), 'releases': releases})
+        endpoints = sorted({(e['endpoint_name'], (e.get('environment') or '').strip().lower())
+                            for e in record.get('synced_endpoints') or []
+                            if isinstance(e, dict) and isinstance(e.get('endpoint_name'), str)})
+        out.append({'name': name, 'version': version, 'record': record, 'endpoints': endpoints,
+                    'vulnerabilities': [v for v in record.get('vulnerabilities') or [] if isinstance(v, dict)]})
     return out
 
 
-def exposures(advisory, endpoints):
-    """(release, version, endpoint, environment, purl, matchedBy) rows where the advisory applies."""
+def exposures(advisory, releases):
+    """(release, version, endpoint, environment, purl, matchedBy) rows where the advisory applies. A matching
+    release synced to no endpoint yields one row with endpoint None: it is not deployed."""
     ids = set(advisory['ids'])
     found = {}
-    for endpoint in endpoints:
-        for release in endpoint['releases']:
-            for vulnerability in release['vulnerabilities']:
-                base, version = split_purl(vulnerability.get('full_purl'))
-                aliases = vulnerability.get('aliases') if isinstance(vulnerability.get('aliases'), list) else []
-                known = {vulnerability.get('cve_id')} | {a for a in aliases if isinstance(a, str)}
-                for package in advisory['packages']:
-                    if base is not None and base != package['purl']:
-                        continue
-                    by_id = sorted(ids & known)
-                    if by_id:
-                        matched = f'advisory id {by_id[0]}'
-                    elif base == package['purl'] and version in package['affected']:
-                        matched = f'package {package["purl"]}@{version} (known_affected)'
-                    else:
-                        continue
-                    key = (release['name'], release['version'], endpoint['endpoint'])
+    for release in releases:
+        for vulnerability in release['vulnerabilities']:
+            base, version = split_purl(vulnerability.get('full_purl'))
+            aliases = vulnerability.get('aliases') if isinstance(vulnerability.get('aliases'), list) else []
+            known = {vulnerability.get('cve_id')} | {a for a in aliases if isinstance(a, str)}
+            for package in advisory['packages']:
+                if base is not None and base != package['purl']:
+                    continue
+                by_id = sorted(ids & known)
+                if by_id:
+                    matched = f'advisory id {by_id[0]}'
+                elif base == package['purl'] and version in package['affected']:
+                    matched = f'package {package["purl"]}@{version} (known_affected)'
+                else:
+                    continue
+                for endpoint, environment in release['endpoints'] or [(None, '')]:
+                    key = (release['name'], release['version'], endpoint or '')
                     found.setdefault(key, {
-                        'release': release['name'], 'version': release['version'], 'endpoint': endpoint['endpoint'],
-                        'environment': endpoint['environment'],
+                        'release': release['name'], 'version': release['version'], 'endpoint': endpoint,
+                        'environment': environment,
                         'purl': f'{base}@{version}' if base and version else (base or package['purl']),
                         'matchedBy': matched})
     return [found[key] for key in sorted(found)]
@@ -380,10 +401,14 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
         wanted = settings['advisory'].lower()
         entries = [e for e in entries if (e['id'] or '').lower() == wanted]
     log['feed']['entries'] = len(entries)
-    endpoints = inventory(ortelius, mapping['org'])
+    releases = inventory(ortelius, mapping['org'])
+    records = {(r['name'], r['version']): r['record'] for r in releases}
+    endpoints = {e for r in releases for e in r['endpoints']}
+    log['inventory']['releases'] = len(releases)
     log['inventory']['endpoints'] = len(endpoints)
-    log['inventory']['endpointsInScope'] = sum(1 for e in endpoints if e['environment'] in environments)
-    release_checks = {}
+    log['inventory']['endpointsInScope'] = sum(1 for _, environment in endpoints if environment in environments)
+    minimum = settings.get('minSeverity') or mapping['minSeverity']
+    log['minSeverity'] = minimum
     for entry in entries:
         try:
             document, advisory = read_advisory(entry['url'], token, lightwell_opener)
@@ -394,10 +419,11 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
             continue
         record = dict(advisory, exposures=[], ignored=[], decisions=[])
         log['advisories'].append(record)
-        found = exposures(advisory, endpoints)
-        record['exposures'] = [e for e in found if e['environment'] in environments]
-        record['ignored'] = [dict(e, reason=f'environment {e["environment"] or "unset"} is not in scope')
-                             for e in found if e['environment'] not in environments]
+        found = exposures(advisory, releases)
+        record['exposures'] = [e for e in found if e['endpoint'] and e['environment'] in environments]
+        record['ignored'] = [dict(e, reason='not synced to any endpoint' if not e['endpoint'] else
+                                  f'environment {e["environment"] or "unset"} is not in scope')
+                             for e in found if not (e['endpoint'] and e['environment'] in environments)]
         if not advisory['packages']:
             record['decisions'].append({'decision': 'skip', 'reason': 'the advisory states no known_affected Maven package'})
             continue
@@ -405,6 +431,10 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
             record['decisions'].append({'decision': 'no-exposure', 'reason': (
                 f'no release synced to {"/".join(environments)} in Ortelius carries {", ".join(advisory["ids"]) or "the advisory"} '
                 'or a known_affected package version (OSV data in Ortelius may lag; re-evaluated on the next run)')})
+            continue
+        if not schema.severity_at_least(advisory['severity'], minimum):
+            record['decisions'].append({'decision': 'skip', 'reason': (
+                f'severity {advisory["severity"]} is below the trigger minimum {minimum}')})
             continue
         if not any(p['fixed'] for p in advisory['packages']):
             record['decisions'].append({'decision': 'skip', 'reason': 'the advisory states no fixed version'})
@@ -418,10 +448,8 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
                     f'release {exposure["release"]} is not in the reviewed mapping; the repository is never '
                     'guessed from a release name'), 'releases': [label]})
                 continue
-            key = (exposure['release'], exposure['version'])
-            if key not in release_checks:
-                release_checks[key] = check_release(ortelius, exposure['release'], exposure['version'], target)
-            problem, evidence = release_checks[key]
+            problem, evidence = check_release(records[(exposure['release'], exposure['version'])],
+                                              exposure['release'], exposure['version'], target)
             if problem:
                 record['decisions'].append({'decision': 'refused', 'reason': problem, 'releases': [label]})
                 continue
@@ -442,12 +470,8 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
     return log
 
 
-def check_release(ortelius, name, version, target):
-    """(refusal reason or None, evidence) for an inventory release against its mapping entry."""
-    try:
-        release = ortelius.release(name, version) or {}
-    except ortelius_client.OrteliusError as error:
-        return f'the inventory release record could not be read: {clean(error)}', {}
+def check_release(release, name, version, target):
+    """(refusal reason or None, evidence) for an inventory release record against its mapping entry."""
     evidence = {k: clean(release.get(k), 120) for k in ('git_commit', 'docker_sha', 'git_url') if release.get(k)}
     recorded = release.get('git_url') or release.get('git_repo')
     if isinstance(recorded, str) and recorded:
@@ -509,6 +533,8 @@ def parser():
     run.add_argument('--mapping', required=True, help='reviewed ai-sdlc.remediation-trigger-mapping/v1 file')
     run.add_argument('--mode', choices=MODES, default='plan')
     run.add_argument('--environment', action='append', help='override the mapping environments (repeatable)')
+    run.add_argument('--min-severity', choices=TRIGGER_SEVERITIES,
+                     help='skip advisories below this severity (overrides the mapping minSeverity; default medium)')
     run.add_argument('--advisory', help='only this feed entry id (for example LW-2026-0001)')
     run.add_argument('--token-file', help='GitHub read credential (de-duplication check and intake reads)')
     run.add_argument('--gh', action='store_true', help='local runs only: use the GitHub CLI login for reads')
@@ -536,7 +562,7 @@ def main(argv=None, ortelius_opener=None, lightwell_opener=None, github=None, ru
         print('remediation-trigger: --environment must be a lower-case name', file=sys.stderr)
         return 2
     settings = {'mode': args.mode, 'feedUrl': args.feed_url, 'lightwellTokenFile': args.lightwell_token_file,
-                'advisory': args.advisory, 'environments': sorted(set(args.environment)) if args.environment else None,
+                'advisory': args.advisory, 'minSeverity': args.min_severity, 'environments': sorted(set(args.environment)) if args.environment else None,
                 'tokenFile': args.token_file, 'gh': args.gh, 'issuesTokenFile': args.issues_token_file,
                 'intakeLogin': args.intake_login}
     try:

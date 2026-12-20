@@ -277,6 +277,35 @@ class TriggerDecisions(Fixture):
         self.assertEqual(exposure['matchedBy'],
                          'package pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0 (known_affected)')
 
+    def test_severity_floor_is_configurable(self):
+        """The real advisory is medium: the default floor (medium) acts on it, --min-severity high skips it."""
+        _, log, _ = self.run_main('--min-severity', 'high')
+        self.assertEqual(log['minSeverity'], 'high')
+        self.assertEqual([d['decision'] for d in log['advisories'][0]['decisions']], ['skip'])
+        self.assertIn('severity medium is below the trigger minimum high', log['advisories'][0]['decisions'][0]['reason'])
+        mapping = json.loads((self.config / 'mapping.json').read_text())
+        mapping['minSeverity'] = 'critical'
+        (self.config / 'mapping.json').write_text(json.dumps(mapping))
+        _, log, _ = self.run_main()
+        self.assertEqual(log['advisories'][0]['decisions'][0]['decision'], 'skip')
+        _, log, _ = self.run_main('--min-severity', 'medium')
+        self.assertEqual(log['advisories'][0]['decisions'][-1]['decision'], 'would-run-intake')
+
+    def test_inventory_queries_affected_releases_at_every_severity(self):
+        self.run_main()
+        severities = [r['body']['variables']['severity'] for r in self.ortelius.requests
+                      if r['path'] == '/api/v1/graphql' and 'affectedReleases' in r['body']['query']]
+        self.assertEqual(severities, ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'])
+
+    def test_affected_release_synced_nowhere_is_not_deployed(self):
+        """A release found only through affectedReleases (no synced endpoint) is logged, not remediated."""
+        self.ortelius.endpoints.pop('ai-sdlc-kind/legacy-prod')
+        _, log, _ = self.run_main()
+        advisory = log['advisories'][0]
+        ignored = [e for e in advisory['ignored'] if e['release'] == 'os-santiago/legacy-app']
+        self.assertEqual([(e['endpoint'], e['reason']) for e in ignored], [(None, 'not synced to any endpoint')])
+        self.assertEqual([d['decision'] for d in advisory['decisions']], ['would-run-intake'])
+
     def test_advisory_filter(self):
         _, log, _ = self.run_main('--advisory', 'LW-2099-0001')
         self.assertEqual((log['feed']['entries'], log['advisories']), (0, []))
@@ -392,6 +421,7 @@ class Credentials(Fixture):
             with self.subTest(url=url), self.assertRaises(ortelius_client.OrteliusError):
                 ortelius_client.Ortelius(url)
         for url in ('http://ortelius.ortelius.svc.cluster.local:8080', 'http://ortelius.ortelius.svc:8080',
+                    'http://127.0.0.1:3000', 'http://localhost:3000',
                     'https://ortelius.apps.example.com'):
             with self.subTest(url=url):
                 ortelius_client.Ortelius(url)
@@ -446,8 +476,12 @@ class Matching(unittest.TestCase):
                               'affected': ['1.62.0'], 'fixed': ['1.67.0']}]}
 
     def endpoints(self, *vulnerabilities):
-        return [{'endpoint': 'c/ns', 'environment': 'production',
-                 'releases': [{'name': 'o/a', 'version': '1', 'vulnerabilities': list(vulnerabilities)}]}]
+        return [{'name': 'o/a', 'version': '1', 'record': {}, 'endpoints': [('c/ns', 'production')],
+                 'vulnerabilities': list(vulnerabilities)}]
+
+    def test_matching_release_without_endpoint_is_not_deployed(self):
+        [row] = trigger.exposures(self.ADVISORY, [dict(self.endpoints(OTEL_VULN)[0], endpoints=[])])
+        self.assertIsNone(row['endpoint'])
 
     def test_purl_forms(self):
         self.assertEqual(trigger.split_purl('pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0?type=jar'),
@@ -511,7 +545,7 @@ class Example(unittest.TestCase):
         self.assertEqual(Path(args[args.index('--mapping') + 1]).parent, Path(mounts['config']))
         self.assertEqual(Path(container['command'][4]).parent, Path(mounts['code']))
         parsed = trigger.parser().parse_args(container['command'][5:] + args)
-        self.assertEqual(parsed.ortelius_url, 'http://ortelius.ortelius.svc.cluster.local:8080')
+        self.assertEqual(parsed.ortelius_url, 'http://ortelius.ortelius.svc:8080')
         ortelius_client.validate_base_url(parsed.ortelius_url)
 
 

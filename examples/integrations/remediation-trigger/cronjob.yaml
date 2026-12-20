@@ -2,6 +2,8 @@
 # Polls the SIMULATED Lightwell feed, asks Ortelius where each advisory is deployed and hands exposed,
 # mapped components to the vulnerability intake. Created suspended and in --mode plan: review a
 # decision log (kubectl logs) before switching to dry-run, then create.
+# Run it in a namespace the Ortelius API NetworkPolicy admits (the demo install allows ai-sdlc-runtime,
+# ai-sdlc-ci and ai-sdlc-vuln-intake): Ortelius login is not a security boundary, so network isolation is.
 # Prerequisites in the namespace (never committed; create them from files):
 #   kubectl -n NS create secret generic remediation-trigger-lightwell --from-file=token=LIGHTWELL_TOKEN_FILE
 #   kubectl -n NS create secret generic remediation-trigger-ortelius --from-file=password=ORTELIUS_PASSWORD_FILE
@@ -55,7 +57,7 @@ spec:
                 - --lightwell-token-file
                 - /var/run/remediation-trigger/lightwell/token
                 - --ortelius-url
-                - http://ortelius.ortelius.svc.cluster.local:8080
+                - http://ortelius.ortelius.svc:8080
                 - --ortelius-user
                 - remediation-trigger
                 - --ortelius-password-file
