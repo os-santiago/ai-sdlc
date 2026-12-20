@@ -1347,15 +1347,6 @@ def may_arm(finding, policy):
     return platform_gates([finding], policy) or override_gates([finding], policy)
 
 
-def _reservations(issue):
-    """The (manifest, group:artifact) keys a planned platform-upgrade or advised-override issue reserves."""
-    keys = {(m, b) for m, b in PLATFORM_MARKER.findall(issue['body'])}
-    override = parse_advised_override(issue['body'])
-    if override is not None:
-        keys.add((override['manifest'], f'{override["groupId"]}:{override["artifactId"]}'))
-    return keys
-
-
 def merged_labels(current, rendered, policy):
     """The labels of an updated issue: the rendered ones plus every current label, without the intake's
     unarmed labels (labels.dependency, labels.triage) that the armed rendering replaces. current is the
@@ -1383,35 +1374,62 @@ def plan(document, existing_issues, policy, project=None, platform=None):
     - the policy and the contract now arm exactly those findings as one issue.
     The update is the rendering a new armed issue gets. update applies it
     only after verifying the issue's label history and that the issue did not
-    change since the listing. An update that would reserve the same manifest
-    and BOM as a new issue of this plan is dropped with a warning. Updates
-    count towards maxIssuesPerRun after the new issues."""
+    change since the listing. The updates and the new issues are then
+    planned together: an update is kept only when the joint plan holds it as
+    exactly one armed issue and leaves the new issues as they are, so the
+    joint BOM precedence rules hold across them (fail closed, with a
+    warning). Updates count towards maxIssuesPerRun after the new issues."""
     result = _plan(document, existing_issues, policy, project, platform)
     result['updates'] = []
     candidates = replan_candidates(existing_issues, policy)
     if not candidates:
         return result
-    reserved = set().union(*(_reservations(i) for i in result['issues'])) if result['issues'] else set()
     by_fingerprint = {f['fingerprint']: f for f in document['findings']}
-    updates = []
+    unbounded = dict(policy, maxIssuesPerRun=10 ** 6)  # comparisons only; the run limit applies below
+    accepted = {}
     for number, existing in sorted(candidates.items()):
         markers = issue_markers(existing)
         if not markers <= set(by_fingerprint):
             continue  # a marker the report no longer holds: an update would drop that finding
         members = [f for f in document['findings'] if f['fingerprint'] in markers]
-        subset = dict(document, findings=members)
         others = [i for i in existing_issues if not (isinstance(i, dict) and i.get('number') == number)]
-        # Two slots: the re-plan must be exactly one issue; the run limit applies to the updates below.
-        sub = _plan(subset, others, dict(policy, maxIssuesPerRun=2), project, platform)
-        if len(sub['issues']) != 1 or not sub['issues'][0]['armed'] or set(sub['issues'][0]['findings']) != markers:
-            continue
-        issue = sub['issues'][0]
-        if _reservations(issue) & reserved:
-            result['warnings'].append(f'#{number}: not re-planned, a new issue of this plan reserves the same '
-                                      'manifest and BOM')
-            continue
-        reserved |= _reservations(issue)
-        updates.append(dict(issue, number=number, snapshot=snapshot(existing)))
+        # A first, per-issue filter: alone, the re-plan must be exactly one armed issue of its findings.
+        sub = _plan(dict(document, findings=members), others, dict(policy, maxIssuesPerRun=2), project, platform)
+        if len(sub['issues']) == 1 and sub['issues'][0]['armed'] and set(sub['issues'][0]['findings']) == markers:
+            accepted[number] = (existing, markers)
+    updates = []
+    if accepted:
+        # Joint check: the accepted re-plans and the new issues are planned together, so the joint
+        # precedence rules apply across them (an earlier BOM import upgraded by one issue may manage
+        # the package another issue's later BOM would fix; vuln_issues._platform_targets). Each update
+        # must be exactly one armed issue of the joint plan, and the rest of the joint plan must be the
+        # plan without re-plans; a re-plan that fails is refused (fail closed) and the check repeats.
+        baseline = _canonical(_plan(document, existing_issues, unbounded, project, platform)['issues'])
+        while accepted:
+            joint = _plan(document, [i for i in existing_issues if not (isinstance(i, dict) and i.get('number') in accepted)],
+                          unbounded, project, platform)
+            matched = {}
+            for number, (_, markers) in accepted.items():
+                found = [i for i in joint['issues'] if i['armed'] and set(i['findings']) == markers]
+                if len(found) == 1:
+                    matched[number] = found[0]
+            failing = sorted(set(accepted) - set(matched))
+            if failing:
+                for number in failing:
+                    result['warnings'].append(f'#{number}: not re-planned, planned together with the other issues '
+                                              'of this run its findings are not one armed issue')
+                    del accepted[number]
+                continue
+            used = {id(i) for i in matched.values()}
+            if _canonical([i for i in joint['issues'] if id(i) not in used]) != baseline:
+                for number in sorted(accepted):
+                    result['warnings'].append(f'#{number}: not re-planned, together with the other re-plans it would '
+                                              'change the plan of the new issues')
+                accepted = {}
+                break
+            updates = [dict(matched[number], number=number, snapshot=snapshot(existing))
+                       for number, (existing, _) in sorted(accepted.items())]
+            break
     budget = max(policy['maxIssuesPerRun'] - len(result['issues']), 0)
     result['deferred'] += [{'title': u['title'], 'findings': u['findings'], 'update': u['number']}
                            for u in updates[budget:]]
@@ -1424,6 +1442,11 @@ def plan(document, existing_issues, policy, project=None, platform=None):
             item['reason'] = (f'already filed as #{replanned[fp]} (open, unarmed); planned as an armed update, '
                               'applied only after its label history is verified')
     return result
+
+
+def _canonical(planned):
+    """A planned issue list as a comparable value (order-independent)."""
+    return sorted((i['title'], i['body'], tuple(i['findings']), i['armed'], tuple(i['labels'])) for i in planned)
 
 
 def _plan(document, existing_issues, policy, project=None, platform=None):
@@ -1577,6 +1600,16 @@ def _update_refusal(current, item, policy, number):
     return None
 
 
+def _history_refusal(client, path, current, policy):
+    """Read the issue's label history (bounded) and check it against current (label_history_refusal);
+    a history that cannot be read refuses."""
+    try:
+        events = client.get_pages(f'{path}/events?per_page=100', max_pages=MAX_EVENT_PAGES)
+    except (RuntimeError, OSError, ValueError) as error:  # vuln_fetch.FetchError is a RuntimeError
+        return f'its label history is not readable ({error.__class__.__name__})'
+    return label_history_refusal(events, current, policy)
+
+
 def update(client, repository, issue_plan, policy):
     """Apply the planned re-plans (plan updates). Each issue is updated only when:
     - read again, it is still replannable and still exactly the listed title and body (plan snapshot),
@@ -1585,10 +1618,12 @@ def update(client, repository, issue_plan, policy):
     - its label history (issue events, bounded) is trusted evidence that the intake filed it unarmed
       and it was never armed (label_history_refusal). A history that cannot be read, exceeds its bound,
       is inconsistent or is ambiguous refuses;
-    - read once more after the history, immediately before the PATCH, all of the above still hold
-      against that last read (an edit during the history pagination refuses).
-    GitHub has no conditional write, so an edit between that last read and the PATCH can still be
-    overwritten; the window is one request.
+    - read once more after the history, the issue still passes those checks, and its label history,
+      read again after that last issue read, still verifies against it (an edit or a label added and
+      removed while the first history was read refuses).
+    GitHub has no conditional write, so a change after the last history read is not seen: an edit or a
+    label change between that read and the PATCH can still be overwritten or missed. The window is
+    the one PATCH request after the last history read (the last issue read precedes that history read).
     One PATCH sets title, body and labels together; the labels are the rendered ones merged with the
     issue's labels as last read. Returns [{number, title, findings, updated, reason}]: updated False,
     with the reason, for an issue left alone."""
@@ -1601,17 +1636,12 @@ def update(client, repository, issue_plan, policy):
         current = client.get_json(path)
         reason = _update_refusal(current, item, policy, number)
         if reason is None:
-            try:
-                events = client.get_pages(f'{path}/events?per_page=100', max_pages=MAX_EVENT_PAGES)
-            except (RuntimeError, OSError, ValueError) as error:  # vuln_fetch.FetchError is a RuntimeError
-                events, reason = None, f'its label history is not readable ({error.__class__.__name__})'
-            if reason is None:
-                reason = label_history_refusal(events, current, policy)
-            if reason is None:
-                current = client.get_json(path)
-                reason = _update_refusal(current, item, policy, number) or label_history_refusal(events, current, policy)
-                if reason is not None:
-                    reason = 'changed while its history was read: ' + reason
+            reason = _history_refusal(client, path, current, policy)
+        if reason is None:
+            current = client.get_json(path)
+            reason = _update_refusal(current, item, policy, number) or _history_refusal(client, path, current, policy)
+            if reason is not None:
+                reason = 'changed while its history was read: ' + reason
         if reason is None:
             names = label_names(current)
             if names is None:  # unreachable after the checks above; never merge an unverified list

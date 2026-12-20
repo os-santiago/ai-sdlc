@@ -488,11 +488,17 @@ Observed on a demo install of v12.0.556:
   ([single-module repositories](vulnerability-intake-lightwell-demo.md#single-module-repositories-root-pomxml)).
   It arms the advised override only under the example policy and contract
   above, with the `known_affected` version that the BOM really manages. An
-  issue filed unarmed before that (for example by an older catalog or policy)
-  is re-planned in place on the next `create` run. That requires the issue to
-  stay open, unarmed and authored by the intake account, unedited since the
-  listing, and with a label history that only the intake account wrote and
-  that never held the trigger label. A closed issue stays closed.
+  issue filed unarmed before that is re-planned in place on the next `create`
+  run only when the report still holds the same findings, with the same
+  fingerprints as the issue's markers. A policy change (for example enabling
+  `advisedOverride`) keeps the fingerprints, so it can allow a re-plan. A
+  catalog change of the `known_affected` version (for example 1.62.0 to
+  1.57.0) changes the finding's installed version and so its fingerprint: the
+  old issue is left untouched and a new issue may be filed for the new
+  fingerprint. A re-plan also requires the issue to stay open,
+  unarmed and authored by the intake account, unedited since the listing, and
+  with a label history that only the intake account wrote and that never held
+  the trigger label. A closed issue stays closed.
 - **Lookup.** Ortelius has no query by purl or CVE. The trigger reads every
   deployed or affected release on each run, which suits demo-scale
   inventories (bounded to 500 releases). `affectedReleases` reports only each

@@ -1065,6 +1065,50 @@ class ReviewThreadTests(unittest.TestCase):
         quarkus = next(i for i in platform_issues(result) if 'quarkus-bom' in i['title'])
         self.assertIn(guava, quarkus['findings'])
 
+    def test_replans_are_planned_together_with_the_joint_bom_precedence(self):
+        """Two unarmed issues re-planned in one run: #1 (vertx-core) becomes the a-bom 1.1 upgrade and #2
+        the quarkus-bom upgrade planned while #1 was still filed. Planned together, a-bom 1.1 (imported
+        first) manages Guava at 33.5.0-jre, so quarkus-bom's fix would not reach the module: #2 is refused
+        and #1 kept. When a-bom 1.1 does not manage Guava, both are re-planned."""
+        import copy
+        # minSeverity medium arms the a-bom upgrade (vertx-core is a medium finding).
+        policy = issues.load_policy(dict(POLICY, dependencyTrigger=dict(POLICY['dependencyTrigger'], minSeverity='medium')))
+        unarmed = ['security', 'vulnerability-intake', policy['labels']['dependency']]
+
+        def filed(number, findings):
+            markers = ''.join(f'<!-- ai-sdlc-finding: {fp} -->\n' for fp in findings)
+            return {'number': number, 'state': 'open', 'user': {'login': 'intake-bot'}, 'title': f'filed #{number}',
+                    'body': markers, 'labels': [{'name': n} for n in unarmed]}
+
+        for later, refused in (('33.5.0-jre', True), (None, False)):
+            with self.subTest(later=later):
+                doc = document()
+                files, manifest = with_earlier_import(recorded_files(), later)
+                vertx = by_name(doc, 'io.vertx:vertx-core')['fingerprint']
+                guava = by_name(doc, GUAVA)['fingerprint']
+
+                def plan(existing):
+                    return issues.plan(copy.deepcopy(doc), existing, policy, CONTRACT,
+                                       context(doc, manifest, memory_repository(files)))
+                first = filed(1, [vertx])
+                # Planned alone (#1 still filed, a-bom untouched), quarkus-bom covers Guava.
+                quarkus = next(i for i in platform_issues(plan([first])) if 'quarkus-bom' in i['title'])
+                self.assertIn(guava, quarkus['findings'])
+                second = filed(2, quarkus['findings'])
+                result = plan([first, second])
+                updates = {u['number']: u for u in result['updates']}
+                self.assertIn('upgrade a-bom', updates[1]['title'])
+                self.assertEqual(updates[1]['findings'], [vertx])
+                if refused:
+                    self.assertNotIn(2, updates)
+                    self.assertTrue(any(w.startswith('#2: not re-planned') for w in result['warnings']),
+                                    result['warnings'])
+                    self.assertFalse(any(guava in i['findings'] for i in result['issues']))
+                else:
+                    self.assertIn('upgrade quarkus-bom', updates[2]['title'])
+                    self.assertEqual(set(updates[2]['findings']), set(quarkus['findings']))
+                    self.assertFalse(any(w.startswith('#') and 'not re-planned' in w for w in result['warnings']))
+
     def test_an_oversized_platform_issue_falls_back_instead_of_aborting(self):
         from unittest import mock
         doc = document()
