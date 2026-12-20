@@ -207,7 +207,8 @@ def _validate_policy(policy):
     if override['enabled'] and not upgrade['enabled']:
         raise PolicyError('Policy advisedOverride needs platformUpgrade (the same module and BOM analysis)')
     if (policy['minSeverity'] not in schema.SEVERITIES or trigger['minSeverity'] not in schema.SEVERITIES
-            or not set(trigger['fixTypes']) <= set(schema.FIX_TYPES)
+            or not isinstance(trigger['fixTypes'], list) or not set(trigger['fixTypes']) <= set(schema.FIX_TYPES)
+            or not isinstance(trigger['dispositions'], list)
             or not set(trigger['dispositions']) <= set(schema.DISPOSITIONS)
             or type(trigger['minConfidence']) not in (int, float) or not 0 <= trigger['minConfidence'] <= 1
             or type(trigger['requirePathExists']) is not bool
@@ -219,6 +220,8 @@ def _validate_policy(policy):
                                                        and re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?',
                                                                         policy['intakeLogin'])))):
         raise PolicyError('Policy values are out of range')
+    if not isinstance(policy['labels']['base'], list):
+        raise PolicyError('Policy labels are invalid')
     labels = [policy['triggerLabel'], policy['labels']['triage'], policy['labels']['dependency'],
               *policy['labels']['base']]
     if not all(isinstance(label, str) and LABEL.fullmatch(label) for label in labels):
@@ -1502,14 +1505,21 @@ MAX_EVENT_PAGES = 5
 
 def label_history_refusal(events, issue, policy):
     """Why an issue's history is not trusted evidence that the intake filed it unarmed and it was never
-    armed, or None. Every labeled and unlabeled event must be the intake account's, the trigger label
-    must never have been added, and every event must have the shape the check reads; anything else
-    refuses."""
+    armed, or None. The labeled and unlabeled events are replayed in order:
+    - each must be the intake account's, with a non-empty label name;
+    - the trigger label must never have been added;
+    - a label is added only while absent and removed only while present (an unlabeled event without
+      an earlier labeled one is inconsistent);
+    - the labels the replay leaves in effect must be exactly the issue's labels, so every current
+      label, the qualifying unarmed label included, was applied by the intake account and not removed
+      since, and no label is present without its labeled event.
+    Every event must have the shape the check reads; anything else refuses."""
     login = policy['intakeLogin'].lower()
     if not _trusted(issue, policy['intakeLogin']):
         return 'not created by the intake account'
     if not isinstance(events, list):
         return 'the issue history is not a list'
+    in_effect = set()
     for event in events:
         if not isinstance(event, dict) or not isinstance(event.get('event'), str):
             return 'the issue history holds an unreadable event'
@@ -1517,25 +1527,55 @@ def label_history_refusal(events, issue, policy):
             continue
         actor, label = event.get('actor'), event.get('label')
         if (not isinstance(actor, dict) or not isinstance(actor.get('login'), str)
-                or not isinstance(label, dict) or not isinstance(label.get('name'), str)):
+                or not isinstance(label, dict) or not isinstance(label.get('name'), str) or not label['name']):
             return 'the issue history holds an unreadable label event'
+        name = label['name']
         if actor['login'].lower() != login:
             return 'a label was changed by another account'
-        if event['event'] == 'labeled' and label['name'] == policy['triggerLabel']:
-            return 'the trigger label was added before'
+        if event['event'] == 'labeled':
+            if name == policy['triggerLabel']:
+                return 'the trigger label was added before'
+            if name in in_effect:
+                return 'the label history is inconsistent (a label added twice)'
+            in_effect.add(name)
+        else:
+            if name not in in_effect:
+                return 'the label history is inconsistent (a label removed without being added)'
+            in_effect.discard(name)
+    current = label_names(issue)
+    if len(set(current)) != len(current) or set(current) != in_effect:
+        return 'the label history does not account for the current labels'
+    unarmed = {policy['labels']['dependency'], policy['labels']['triage']}
+    if not in_effect & unarmed:
+        return 'no unarmed label applied by the intake account is in effect'
+    return None
+
+
+def _update_refusal(current, item, policy, number):
+    """Why the issue as read now no longer qualifies for its planned update, or None."""
+    if not (replannable(current, policy) and current.get('number') == number):
+        return 'the issue is no longer open, unarmed and the intake account\'s'
+    if snapshot(current) != item.get('snapshot'):
+        return 'the title or body changed since the listing'
+    if issue_markers(current) != set(item['findings']):
+        return 'its markers are not the planned findings'
     return None
 
 
 def update(client, repository, issue_plan, policy):
-    """Apply the planned re-plans (plan updates). Each issue is read again and updated only when:
-    - it is still replannable and still exactly the listed title and body (plan snapshot), so a
-      maintainer's edit since the listing is never overwritten;
-    - its markers are still exactly the planned findings;
+    """Apply the planned re-plans (plan updates). Each issue is updated only when:
+    - read again, it is still replannable and still exactly the listed title and body (plan snapshot),
+      so a maintainer's edit since the listing is never overwritten, and its markers are still exactly
+      the planned findings;
     - its label history (issue events, bounded) is trusted evidence that the intake filed it unarmed
-      and it was never armed (label_history_refusal). A history that cannot be read, exceeds its
-      bound or is ambiguous refuses.
+      and it was never armed (label_history_refusal). A history that cannot be read, exceeds its bound,
+      is inconsistent or is ambiguous refuses;
+    - read once more after the history, immediately before the PATCH, all of the above still hold
+      against that last read (an edit during the history pagination refuses).
+    GitHub has no conditional write, so an edit between that last read and the PATCH can still be
+    overwritten; the window is one request.
     One PATCH sets title, body and labels together; the labels are the rendered ones merged with the
-    issue's labels as read now. Returns [{number, title, findings, updated, reason}]: updated False,
+    issue's labels as last read. Returns [{number, title, findings, updated, reason}]: updated False,
     with the reason, for an issue left alone."""
     done = []
     for item in issue_plan.get('updates') or []:
@@ -1544,20 +1584,19 @@ def update(client, repository, issue_plan, policy):
             raise RuntimeError('Issue update failed')
         path = f'/repos/{repository}/issues/{number}'
         current = client.get_json(path)
-        reason = None
-        if not (replannable(current, policy) and current.get('number') == number):
-            reason = 'the issue is no longer open, unarmed and the intake account\'s'
-        elif snapshot(current) != item.get('snapshot'):
-            reason = 'the title or body changed since the listing'
-        elif issue_markers(current) != set(item['findings']):
-            reason = 'its markers are not the planned findings'
-        else:
+        reason = _update_refusal(current, item, policy, number)
+        if reason is None:
             try:
                 events = client.get_pages(f'{path}/events?per_page=100', max_pages=MAX_EVENT_PAGES)
             except (RuntimeError, OSError, ValueError) as error:  # vuln_fetch.FetchError is a RuntimeError
                 events, reason = None, f'its label history is not readable ({error.__class__.__name__})'
             if reason is None:
                 reason = label_history_refusal(events, current, policy)
+            if reason is None:
+                current = client.get_json(path)
+                reason = _update_refusal(current, item, policy, number) or label_history_refusal(events, current, policy)
+                if reason is not None:
+                    reason = 'changed while its history was read: ' + reason
         if reason is None:
             labels = merged_labels(label_names(current), item['labels'], policy)
             status, value = client.patch_json(path, {'title': item['title'], 'body': item['body'], 'labels': labels})

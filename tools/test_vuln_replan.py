@@ -138,14 +138,16 @@ class Replan(RecordedRepository, unittest.TestCase):
     def test_wrongly_typed_policy_values_are_policy_errors(self):
         for change in ({'maxIssuesPerRun': {}}, {'maxIssuesPerRun': []}, {'triggerLabel': {}}, {'triggerLabel': 7},
                        {'intakeLogin': {}}, {'minSeverity': {}}, {'trigger': {'fixTypes': 7}},
-                       {'labels': {'base': 7}}, {'dependencyTrigger': {'ecosystems': 'maven'}}):
+                       {'labels': {'base': 7}}, {'labels': {'base': 'team'}}, {'trigger': {'fixTypes': {}}},
+                       {'trigger': {'dispositions': {}}}, {'trigger': {'fixTypes': 'code-change'}},
+                       {'dependencyTrigger': {'ecosystems': 'maven'}}):
             with self.subTest(change=change), self.assertRaises(issues.PolicyError):
                 issues.load_policy(dict({'schema': issues.POLICY_SCHEMA}, **change))
 
 
 class FakeGitHub:
-    def __init__(self, current, history=None):
-        self.current, self.history, self.calls = current, history, []
+    def __init__(self, current, history=None, during=None):
+        self.current, self.history, self.during, self.calls = current, history, during, []
 
     def get_json(self, path):
         self.calls.append(('GET', path))
@@ -155,6 +157,8 @@ class FakeGitHub:
         self.calls.append(('PAGES', path, max_pages))
         if isinstance(self.history, Exception):
             raise self.history
+        if self.during is not None:  # an edit made while the history is paginated
+            self.current = self.during(copy.deepcopy(self.current))
         return copy.deepcopy(self.history)
 
     def patch_json(self, path, body):
@@ -175,18 +179,22 @@ class Update(RecordedRepository, unittest.TestCase):
         self.plan = run(ENABLED, [self.listed])[0]
         self.filed = events(self.unarmed['labels'] + ['team-payments'])
 
-    def apply(self, current, history=None):
-        client = FakeGitHub(current, self.filed if history is None else history)
+    def apply(self, current, history=None, during=None):
+        client = FakeGitHub(current, self.filed if history is None else history, during)
         [done] = issues.update(client, 'os-santiago/otel-example-quarkus', self.plan, self.policy)
         return done, client
 
     def test_one_patch_sets_title_body_and_the_fresh_labels(self):
-        # Since the listing a person removed team-payments and added added-later: the fresh labels count.
+        # Since the listing the intake account removed team-payments and added added-later (the history
+        # records both): the labels as last read count, never the listed ones.
         fresh = dict(self.listed, labels=[{'name': n} for n in self.unarmed['labels'] + ['added-later']])
-        done, client = self.apply(fresh)
+        history = self.filed + [{'event': 'unlabeled', 'actor': {'login': LOGIN}, 'label': {'name': 'team-payments'}},
+                                {'event': 'labeled', 'actor': {'login': LOGIN}, 'label': {'name': 'added-later'}}]
+        done, client = self.apply(fresh, history)
         self.assertTrue(done['updated'], done)
-        [get, pages, patch] = client.calls
+        [get, pages, again, patch] = client.calls
         self.assertEqual(get, ('GET', f'/repos/os-santiago/otel-example-quarkus/issues/{NUMBER}'))
+        self.assertEqual(again, get)
         self.assertEqual(pages, ('PAGES', f'/repos/os-santiago/otel-example-quarkus/issues/{NUMBER}/events?per_page=100',
                                  issues.MAX_EVENT_PAGES))
         self.assertEqual(set(patch[2]), {'title', 'body', 'labels'})
@@ -232,6 +240,44 @@ class Update(RecordedRepository, unittest.TestCase):
                 self.assertFalse(done['updated'])
                 self.assertTrue(done['reason'])
                 self.assertNotIn('PATCH', [c[0] for c in client.calls])
+
+    def test_label_evidence_must_account_for_every_current_label(self):
+        dependency = self.policy['labels']['dependency']
+        unlabel = lambda name, actor=LOGIN: {'event': 'unlabeled', 'actor': {'login': actor}, 'label': {'name': name}}
+        cases = {
+            'no events': ([], 'does not account for the current labels'),
+            'only other events': ([{'event': 'closed'}], 'does not account for the current labels'),
+            'a current label without its labeled event': (
+                events([n for n in self.unarmed['labels'] if n != dependency] + ['team-payments']),
+                'does not account for the current labels'),
+            'the unarmed label removed since': (self.filed + [unlabel(dependency)],
+                                                'does not account for the current labels'),
+            'an unlabeled event without a labeled one': ([unlabel('security')] + self.filed, 'removed without being added'),
+            'a label added twice': (self.filed + events(['security']), 'added twice'),
+            'an empty label name': (self.filed + events(['']), 'unreadable label event'),
+        }
+        for name, (history, reason) in cases.items():
+            with self.subTest(name):
+                done, client = self.apply(self.listed, history)
+                self.assertFalse(done['updated'])
+                self.assertIn(reason, done['reason'])
+                self.assertNotIn('PATCH', [c[0] for c in client.calls])
+
+    def test_an_edit_during_the_history_read_is_never_overwritten(self):
+        edits = {
+            'retitled': lambda issue: dict(issue, title='Investigate first'),
+            'maintainer notes': lambda issue: dict(issue, body=issue['body'] + '\nNote: blocked on the vendor.\n'),
+            'closed': lambda issue: dict(issue, state='closed'),
+            'armed': lambda issue: dict(issue, labels=issue['labels'] + [{'name': self.trigger}]),
+            'a label added by a person': lambda issue: dict(issue, labels=issue['labels'] + [{'name': 'wontfix'}]),
+            'marker removed': lambda issue: dict(issue, body='edited'),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                done, client = self.apply(self.listed, during=edit)
+                self.assertFalse(done['updated'])
+                self.assertTrue(done['reason'].startswith('changed while its history was read: '), done['reason'])
+                self.assertEqual([c[0] for c in client.calls], ['GET', 'PAGES', 'GET'])
 
     def test_a_history_that_cannot_be_read_is_refused(self):
         for error in (RuntimeError('GitHub listing exceeded the page bound'), OSError('reset'), ValueError('json')):
@@ -281,7 +327,7 @@ class Update(RecordedRepository, unittest.TestCase):
         self.assertEqual(plan['created'], [])
         self.assertEqual([(u['number'], u['updated']) for u in plan['updated']], [(NUMBER, True)])
         self.assertEqual(summary['updates'], [f'#{NUMBER} {plan["updates"][0]["title"]}'])
-        self.assertEqual([c[0] for c in client.calls], ['GET', 'PAGES', 'PATCH'])
+        self.assertEqual([c[0] for c in client.calls], ['GET', 'PAGES', 'GET', 'PATCH'])
 
 
 if __name__ == '__main__':
