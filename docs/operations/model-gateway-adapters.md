@@ -1020,7 +1020,9 @@ A call attempted again after a transient upstream failure carries
 `"retried": N` (the retries spent, 1 to 5), `"retriedReason"` and
 `"retryWaitSeconds"`, on success and on failure (see
 [Transient upstream failures](#transient-upstream-failures)); all are absent
-otherwise. When the first attempt was answered with an HTTP error, the event
+otherwise. A wait that overran and left too little budget for its retry is
+still spent, so it is counted in `"retryWaitSeconds"`, which can then appear
+without `"retried"`. When the first attempt was answered with an HTTP error, the event
 also carries its status as `"retriedStatus"` (for example 429 or 503).
 
 A failed call whose last attempt the upstream answered with an HTTP error

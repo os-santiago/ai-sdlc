@@ -158,8 +158,8 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
         event["toolsWithheld"] = withheld
     if retried_reason in TRANSIENT_CLASSES and type(retries) is int and 1 <= retries <= TRANSIENT_RETRIES:
         event["retried"], event["retriedReason"] = retries, retried_reason
-        if type(retry_wait) in (int, float) and 0 <= retry_wait <= 3600:
-            event["retryWaitSeconds"] = round(retry_wait, 1)
+    if type(retry_wait) in (int, float) and 0 < retry_wait <= 3600:
+        event["retryWaitSeconds"] = round(retry_wait, 1)
         if type(retried_status) is int and 100 <= retried_status <= 599:
             event["retriedStatus"] = retried_status
     if outcome == "failed" and type(upstream_status) is int and 100 <= upstream_status <= 599:
@@ -289,12 +289,16 @@ class GatewayHandler(Handler):
                     retry = self.retry_seconds(error, started, seconds, len(failures))
                     if retry is None:
                         raise
+                    # A wait is spent (and recorded) even when the budget
+                    # left after it no longer admits the retry.
+                    budget, pause = retry
+                    waited += pause
+                    if budget is None:
+                        raise
                     # The same logical call: one broker request, one response
                     # and one event; a failed attempt's partial answer is
                     # discarded.
                     failures.append(error)
-                    budget, pause = retry
-                    waited += pause
         except Exception as error:
             log_call("failed", started, seconds, reason=failure_class(error),
                      degenerate_retries=_retries(failures, error, "degenerate_retries"), withheld=withheld,
@@ -319,22 +323,24 @@ class GatewayHandler(Handler):
     @staticmethod
     def _retried(failures, waited):
         """The transient retry fields of one call's event: how many retries,
-        the seconds waited between attempts, and the first failed attempt's
-        class and upstream status."""
+        the seconds waited between attempts (also a last wait whose retry the
+        remaining budget then refused), and the first failed attempt's class
+        and upstream status."""
         if not failures:
-            return {}
+            return {"retry_wait": waited} if waited > 0 else {}
         return {"retries": len(failures), "retry_wait": waited, "retried_reason": failure_class(failures[0]),
                 "retried_status": getattr(failures[0], "upstream_status", None)}
 
     def retry_seconds(self, error, started, seconds, retry=0):
         """``(budget, wait)`` for retry number ``retry`` (0 for the first) of
         a transient failure, after waiting ``wait`` seconds (``retry_pause``);
-        the budget ends at the call's original deadline. ``None`` when it is
-        not retried: ``TRANSIENT_RETRIES`` already spent, a failure that is not
+        the budget ends at the call's original deadline, and is ``None`` when
+        less than ``TRANSIENT_RETRY_MIN_SECONDS`` is left after the wait (the
+        wait was still spent). ``None`` without waiting when it is not
+        retried: ``TRANSIENT_RETRIES`` already spent, a failure that is not
         transient, an adapter that does not keep to the seconds it is given
         (the agent CLI runs on its own timeout), a Retry-After longer than a
-        short wait, or less than ``TRANSIENT_RETRY_MIN_SECONDS`` left after
-        the wait."""
+        short wait, or too little budget for the wait and the minimum."""
         if retry >= TRANSIENT_RETRIES or not transient(error) or not getattr(self.server.adapter, "honors_deadline", False):
             return None
         deadline = started + seconds
@@ -343,7 +349,7 @@ class GatewayHandler(Handler):
             return None
         time.sleep(pause)
         remaining = deadline - time.monotonic()
-        return (remaining, pause) if remaining >= TRANSIENT_RETRY_MIN_SECONDS else None
+        return (remaining if remaining >= TRANSIENT_RETRY_MIN_SECONDS else None), pause
 
     def call_seconds(self, profile):
         """The benchmarked timeout admits the model; each real call may run up

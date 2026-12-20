@@ -1114,6 +1114,24 @@ class TransientRetryTests(unittest.TestCase):
             # 250 s: the attempt limit, not the budget, ends the call.
             self.assertEqual(self.waits(), [2, 5, 10] if budget == 60 else list(model_gateway.TRANSIENT_BACKOFF_SECONDS))
 
+    def test_a_wait_whose_retry_the_budget_then_refuses_is_still_recorded(self):
+        """The sleep overran: the 2 s wait took 2.5 s and left less than the
+        minimum, so the retry is refused, but the wait is in the event."""
+        self.sleep.side_effect = lambda seconds: self.now.__setitem__(0, self.now[0] + seconds + 0.5)
+        minimum = model_gateway.TRANSIENT_RETRY_MIN_SECONDS + model_gateway.TRANSIENT_BACKOFF_SECONDS[0]
+        self.script((250 - minimum, backend_failure()), (0, None))
+        status, _, event = self.post()
+        self.assertEqual((status, len(self.attempts), event["reason"]), (502, 1, "backend"))
+        self.assertNotIn("retried", event)
+        self.assertEqual(event["retryWaitSeconds"], model_gateway.TRANSIENT_BACKOFF_SECONDS[0])
+        # After real retries, the refused last wait is added to theirs.
+        self.attempts.clear()
+        self.sleep.reset_mock()
+        self.script((250 - minimum - 5.5, backend_failure()), (0, backend_failure()), (0, None))
+        status, _, event = self.post()
+        self.assertEqual((status, len(self.attempts), event["retried"]), (502, 2, 1))
+        self.assertEqual(event["retryWaitSeconds"], 2 + 5)
+
     def test_a_gateway_error_honours_its_retry_after(self):
         self.advance_on_sleep()
         error = backend_failure(503)
