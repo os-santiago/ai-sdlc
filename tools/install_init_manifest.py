@@ -104,6 +104,9 @@ SKIP_DIRS = {'.git', 'node_modules', 'target', 'build', 'dist', 'out', '.venv', 
 MAX_READ = 256 * 1024
 # How deep a reusable workflow's own local calls are followed (bounds cycles).
 MAX_CALL_DEPTH = 3
+# How many called jobs one run analyses in all: each (file, remaining depth)
+# is analysed once, and past this bound a call is treated as uncovered.
+MAX_CALLED_JOBS = 256
 # package-lock.json is read whole to check every package's resolved/integrity.
 MAX_LOCKFILE = 32 * 1024 * 1024
 MAX_ENTRIES = 20000
@@ -491,7 +494,7 @@ def _workflow_jobs(root, *, require_job_syntax=False):
     # their own budget and a per-file cache keep those reads from ever
     # hiding a workflow from discovery, so they cannot change the required
     # check (#1516).
-    called_cache, called_budget = {}, [MAX_WORKFLOW_BYTES]
+    called = _CalledWorkflows(root)
     for workflow in sorted(workflows)[:MAX_WORKFLOWS]:
         text = _read_workflow(workflow)[:budget]
         budget -= len(text)
@@ -519,10 +522,9 @@ def _workflow_jobs(root, *, require_job_syntax=False):
                 # the pulls happen inside the called workflow. A local
                 # `uses: ./path` is read inside the checkout; a call
                 # elsewhere cannot be read here, so the block alone decides.
-                called = _called_workflow(root, uses, called_cache, called_budget)
-                if called is not None:
-                    job['pullOverrides'], job['calledPullOverrides'], _ = _called_pull_overrides(
-                        called, root, called_cache, called_budget)
+                result = called.pull_overrides(uses)
+                if result is not None:
+                    job['pullOverrides'], job['calledPullOverrides'], _ = result
                 else:
                     job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(block), {}
             else:
@@ -539,32 +541,75 @@ def _read_workflow(path):
     return _read(path).removeprefix('\ufeff')
 
 
-def _called_workflow(root, uses, cache, budget):
-    """The text of the local reusable workflow a job-level `uses: ./path`
-    names, or None (a call outside the checkout, an unreadable file, one
-    larger than MAX_READ or the remaining budget: a cut text would hide the
-    jobs after the cut). Each file is read once (cache, keyed by its real
-    path) and charged to budget, a one-item list separate from discovery's."""
-    if not uses.startswith('./'):
-        return None
-    target = os.path.realpath(root / uses[2:].split('@', 1)[0])
-    if not target.startswith(os.path.realpath(root) + os.sep):
-        return None
-    if target not in cache:
+class _CalledWorkflowBudget(Exception):
+    """The run analysed MAX_CALLED_JOBS called jobs: the call is uncovered."""
+
+
+class _CalledWorkflows:
+    """The local reusable workflows a run's `uses` jobs call, read for advice
+    only (the anonymous-pull note). Each file is read once (keyed by its real
+    path) and charged to its own byte budget, separate from discovery's, so
+    these reads never hide a workflow from discovery nor change the required
+    check (#1516). Each analysis is memoized per (real path, remaining depth),
+    and the called jobs analysed in all are bounded by MAX_CALLED_JOBS: a
+    call the bound cuts short is treated as uncovered (fail closed)."""
+
+    def __init__(self, root):
+        self.root = root
+        self.texts, self.results = {}, {}
+        self.budget = MAX_WORKFLOW_BYTES
+        self.jobs = 0
+
+    def read(self, uses):
+        """(real path, text) of the local reusable workflow a job-level
+        `uses: ./path` names, or None (a call outside the checkout, an
+        unreadable file, one larger than MAX_READ or the remaining budget: a
+        cut text would hide the jobs after the cut)."""
+        if not uses or not uses.startswith('./'):
+            return None
+        target = os.path.realpath(self.root / uses[2:].split('@', 1)[0])
+        if not target.startswith(os.path.realpath(self.root) + os.sep):
+            return None
+        if target not in self.texts:
+            try:
+                whole = os.stat(target).st_size <= MAX_READ
+            except OSError:
+                whole = False
+            text = _read_workflow(Path(target)) if whole and self.budget > 0 else None
+            if text is not None:
+                if len(text) > self.budget:
+                    text = None
+                self.budget -= min(len(text or ''), self.budget)
+            self.texts[target] = text
+        text = self.texts[target]
+        return None if text is None else (target, text)
+
+    def pull_overrides(self, uses):
+        """_called_pull_overrides of the workflow a caller's `uses` names, or
+        None when it cannot be read. Past MAX_CALLED_JOBS the call is
+        uncovered (fail closed): no override and no per-job keys, so every
+        check it reports keeps the warning."""
+        called = self.read(uses)
+        if called is None:
+            return None
         try:
-            whole = os.stat(target).st_size <= MAX_READ
-        except OSError:
-            whole = False
-        text = _read_workflow(Path(target)) if whole and budget[0] > 0 else None
-        if text is not None:
-            if len(text) > budget[0]:
-                text = None
-            budget[0] -= min(len(text or ''), budget[0])
-        cache[target] = text
-    return cache[target]
+            return self.analyse(*called, MAX_CALL_DEPTH)
+        except _CalledWorkflowBudget:
+            return set(), {}, True
+
+    def analyse(self, target, text, remaining):
+        key = (target, remaining)
+        if key not in self.results:
+            self.results[key] = _called_pull_overrides(text, self, remaining)
+        return self.results[key]
+
+    def count_job(self):
+        self.jobs += 1
+        if self.jobs > MAX_CALLED_JOBS:
+            raise _CalledWorkflowBudget()
 
 
-def _called_pull_overrides(text, root, cache, budget, depth=0):
+def _called_pull_overrides(text, called, remaining):
     """(pullOverrides (see _anonymous_pulls) of a call to the reusable
     workflow text, each called job's own pullOverrides keyed by the contexts
     it reports then its name and id, whether any called job runs tests).
@@ -572,20 +617,21 @@ def _called_pull_overrides(text, root, cache, budget, depth=0):
     and its own block, so each is judged separately; for the call as a whole
     the jobs that run tests decide (every job when none visibly does), and
     it is covered only as far as all of them are. A called job that itself
-    calls a local workflow is judged inside it (up to MAX_CALL_DEPTH levels,
-    same cache and budget); one that cannot be read stays uncovered, and so
-    does a call whose job section the scan cannot read completely."""
+    calls a local workflow is judged inside it (while remaining levels of
+    MAX_CALL_DEPTH are left, through the same _CalledWorkflows); one that
+    cannot be read stays uncovered, and so does a call whose job section the
+    scan cannot read completely."""
     lines = text.splitlines()
     environment = _child(lines, 'env')
     judged, aliases = [], []
     blocks, complete = _job_blocks(text)
     for job_id, block in blocks:
+        called.count_job()
         job = _job(job_id, block)
         tests = max((_test_score(job, ecosystem) for ecosystem in set(_BUILD_TOOLS) | set(_TEST_STEP)), default=0)
-        nested = (_called_workflow(root, job['uses'], cache, budget)
-                  if job['uses'] and depth < MAX_CALL_DEPTH else None)
+        nested = called.read(job['uses']) if job['uses'] and remaining > 0 else None
         if nested is not None:
-            overrides, _, nested_tests = _called_pull_overrides(nested, root, cache, budget, depth + 1)
+            overrides, _, nested_tests = called.analyse(*nested, remaining - 1)
             tests = tests or nested_tests
         else:
             overrides = _anonymous_pulls(block if job['uses'] else environment + block)
@@ -734,15 +780,19 @@ def _uncomment(value):
 
 
 def _uncomment_shell(value):
-    """value without a trailing comment, stripped, where a `#` inside single
-    or double quotes, or after a backslash, is text: `echo " # note"; docker
-    login` and `echo \\ #; docker login` keep their login. One linear scan."""
-    quote, index, boundary = None, 0, True
+    """value without its shell comments, stripped. A `#` starts a comment
+    only at the start of a word (after a blank, a newline or an operator
+    character), outside single or double quotes and not after a backslash:
+    `echo " # note"; docker login` and `echo \\ #; docker login` keep their
+    login, while `echo hi;# docker login` does not. A comment runs to the end
+    of its line. One linear scan."""
+    out, quote, index, boundary = [], None, 0, True
     while index < len(value):
         char = value[index]
         if char == '\\' and quote != "'":
             # An escaped character is text: it never quotes, closes or
             # comments, and an escaped blank does not start a new word.
+            out.append(value[index:index + 2])
             index, boundary = index + 2, False
             continue
         if quote:
@@ -751,36 +801,123 @@ def _uncomment_shell(value):
         elif char in ('"', "'"):
             quote = char
         elif char == '#' and boundary:
-            return value[:index].strip()
-        boundary = quote is None and char.isspace()
+            end = value.find('\n', index)
+            if end < 0:
+                break
+            index = end
+            continue
+        out.append(char)
+        boundary = quote is None and (char.isspace() or char in ';&|()<>')
         index += 1
-    return value.strip()
+    return ''.join(out).strip()
 
 
-_BLOCK_SCALAR = re.compile(r':\s+[|>][-+0-9]*\s*(?:#.*)?$')
+_BLOCK_SCALAR = re.compile(r':\s+([|>])[-+0-9]*\s*(?:#.*)?$')
 _YAML_VALUE = re.compile(r'(\s*(?:-\s+)?(?:[^\s"\'#][^:]*?:(?:\s+|$))?)(.*)')
+_NODE_START = re.compile(r'\s*(?:-\s+)?')
+
+
+def _quoted_scalar(text):
+    """(decoded value, rest of text) of the YAML quoted scalar text starts
+    with, or None when it does not close in text. Single quotes double a
+    quote; double quotes take YAML escapes (one this scan does not know is
+    kept as written). A caller joins a multi-line scalar's lines with a
+    blank first, as YAML folds them."""
+    quote, index = text[0], 1
+    while index < len(text):
+        char = text[index]
+        if quote == '"' and char == '\\':
+            index += 2
+            continue
+        if char == quote:
+            if quote == "'" and text[index + 1:index + 2] == "'":
+                index += 2
+                continue
+            body, rest = text[1:index], text[index + 1:]
+            if quote == "'":
+                return body.replace("''", "'"), rest
+            return _DOUBLE_ESCAPE.sub(lambda m: _double_escape(m[1]), body), rest
+        index += 1
+    return None
+
+
+def _double_escape(code):
+    if len(code) > 1 and code[0] in 'xuU':
+        value = int(code[1:], 16)
+        return chr(value) if value <= 0x10FFFF else '\\' + code
+    return _DOUBLE_ESCAPES.get(code, '\\' + code)
 
 
 def _runner_text(lines):
-    """The workflow lines without the comments neither YAML nor the shell
-    passes on. A block scalar's content (`run: |`) is shell text: a quoted
-    or escaped `#` stays (_uncomment_shell). Elsewhere YAML decides first: a
-    plain scalar ends at ` #` whatever quotes or backslashes it contains,
-    while in a quoted scalar the `#` is text."""
-    block_indent = None
-    for line in lines:
-        indent = len(line) - len(line.lstrip(' '))
-        if block_indent is not None:
-            if not line.strip() or indent > block_indent:
-                yield _uncomment_shell(line)
-                continue
-            block_indent = None
-        if _BLOCK_SCALAR.search(line):
-            block_indent = indent
-            yield _uncomment(line)
-            continue
+    """The workflow lines as the runner receives them, without the comments
+    neither YAML nor the shell passes on. YAML decides first: a plain scalar
+    ends at ` #` (whatever quotes or backslashes precede it) and folds its
+    continuation lines; a quoted scalar is decoded (its quotes, escapes and
+    line folding); a block scalar keeps its lines (`|`) or folds them (`>`).
+    Then the shell reads the decoded value (_uncomment_shell): an unquoted
+    `#` that starts a word still comments out the rest of its line, so
+    `run: "echo # docker login"` logs nothing in, while
+    `run: echo '#' && docker login` does. A quoted scalar that never closes
+    is dropped, so it covers nothing (fail closed)."""
+    lines = list(lines)
+    index = 0
+
+    def deeper(column):
+        # The lines that continue the node at column: blank or more indented.
+        nonlocal index
+        taken = []
+        while index < len(lines) and (not lines[index].strip()
+                                      or len(lines[index]) - len(lines[index].lstrip(' ')) > column):
+            taken.append(lines[index])
+            index += 1
+        return taken
+
+    while index < len(lines):
+        line = lines[index]
+        index += 1
         prefix, value = _YAML_VALUE.fullmatch(line).groups()
-        yield prefix + _uncomment_shell(value) if value[:1] in ('"', "'") else _uncomment(line)
+        keyed = prefix.rstrip().endswith(':')
+        column = _NODE_START.match(line).end() if keyed else len(line) - len(line.lstrip(' '))
+        block = _BLOCK_SCALAR.search(line)
+        if block:
+            yield _uncomment(line)
+            body = deeper(column)
+            if block[1] == '>':
+                # Folding joins the lines with blanks; a more-indented line
+                # would keep its break, but joining it too can only extend a
+                # comment, which covers less (fail closed).
+                yield _uncomment_shell(' '.join(item.strip() for item in body))
+            else:
+                yield _uncomment_shell('\n'.join(body))
+            continue
+        if value[:1] in ('"', "'"):
+            decoded = _quoted_scalar(value)
+            if decoded is None:
+                body = deeper(column)
+                decoded = _quoted_scalar(' '.join([value] + [item.strip() for item in body]))
+                if decoded is None:
+                    yield prefix
+                    continue
+            if decoded[1].strip() and not decoded[1].strip().startswith('#'):
+                # A quoted key (`"FOO": bar`), not a quoted value.
+                yield prefix + _uncomment_shell(value)
+                continue
+            yield prefix + _uncomment_shell(decoded[0])
+            continue
+        plain = _uncomment(value)
+        parts = [plain]
+        if plain and plain == value.strip():
+            # A plain scalar continues on more-indented lines until a
+            # comment ends it (a `key:` line there is not a continuation).
+            while (index < len(lines) and lines[index].strip()
+                   and len(lines[index]) - len(lines[index].lstrip(' ')) > column
+                   and not re.search(r':(?:\s|$)', lines[index])):
+                item = lines[index].strip()
+                index += 1
+                parts.append(_uncomment(item))
+                if parts[-1] != item:
+                    break
+        yield prefix + _uncomment_shell(' '.join(parts))
 
 
 def _escaped(value):

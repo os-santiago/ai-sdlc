@@ -208,6 +208,32 @@ class ContainerfileRules(unittest.TestCase):
         last_zero = BASE + 'RUN apt-get -o Acquire::Retries=2 -o Acquire::Retries=0 install -y curl\n'
         self.assertEqual(len(findings({'Containerfile': last_zero})), 1)
 
+    def test_quoted_separators_do_not_end_the_command(self):
+        # A `;`, `&&`, `||`, `|` or `#` inside quotes is part of an argument:
+        # the last Acquire::Retries after it still wins (#1516 audit).
+        for other in ('Dpkg::Options::="abc;def"', "'a && b'", '"a || b"', "'a|b'", '"a #b"',
+                      "a\\;b"):
+            zero_last = BASE + ('RUN apt-get -o Acquire::Retries=5 -o %s -o Acquire::Retries=0 update\n'
+                                % other)
+            self.assertEqual(len(findings({'Containerfile': zero_last})), 1, other)
+            five_last = BASE + ('RUN apt-get -o Acquire::Retries=0 -o %s -o Acquire::Retries=5 update\n'
+                                % other)
+            self.assertEqual(findings({'Containerfile': five_last}), [], other)
+
+    def test_unquoted_separators_end_the_command(self):
+        # An option after a real command boundary belongs to another command.
+        for separator in (';', ' && ', ' || ', ' | ', ' # '):
+            line = BASE + 'RUN apt-get -o Acquire::Retries=0 update%secho -o Acquire::Retries=5\n' % separator
+            self.assertEqual(len(findings({'Containerfile': line})), 1, separator)
+        step = workflow(JOB + '    - run: |\n        sudo apt-get -o Acquire::Retries=0 update\n'
+                              '        echo -o Acquire::Retries=5\n')
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': step})), 1)
+        # A YAML quote left in the raw workflow text must not carry the
+        # command past its line into a later key's text.
+        step = workflow(JOB + '    - run: "sudo apt-get -o Acquire::Retries=0 update"\n'
+                              '      env:\n        X: "-o Acquire::Retries=5"\n')
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': step})), 1)
+
     def test_an_inline_zero_overrides_the_config_files(self):
         found = findings({'Containerfile': BASE + CONFIG + 'RUN apt-get -o acquire::retries=0 install -y curl\n'})
         self.assertEqual(len(found), 1)

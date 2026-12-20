@@ -33,7 +33,6 @@ RETRY = 'Acquire::Retries'
 RETRY_NAME = '(?i:' + re.escape(RETRY) + r')(?![\w:])'  # not Acquire::Retries::Delay (#1433)
 APT_USE = re.compile(r'\bapt-get\b|\bapt\s+(?:install|update|upgrade|dist-upgrade|build-dep)\b'
                      r'|(?:^|\s)--with-deps\b')
-COMMAND_END = re.compile(r'&&|\|\||[;|\n]')
 INLINE_OPTION = re.compile(r'-(?:o|option)[=\s]*["\']?\s*' + RETRY_NAME)
 APT_CONF = re.compile(r'apt\.conf')  # apt.conf and apt.conf.d
 # The value right after Acquire::Retries: apt reads it with strtol(value, 0),
@@ -129,6 +128,36 @@ def shell_word(text, start):
     return ''.join(out)
 
 
+def command_end(text, start):
+    """Where the shell command running at ``start`` ends: the first `;`,
+    `&&`, `||`, `|`, newline or comment (a `#` starting a word) outside
+    quotes, or the end of ``text``. Quoted and backslash-escaped characters
+    are argument text, so `-o Dpkg::Options::="a;b"` does not end the command
+    before a later `-o Acquire::Retries=0` (#1516). One linear scan."""
+    index, quote, boundary = start, None, start == 0 or text[start - 1].isspace()
+    while index < len(text):
+        char = text[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+        elif quote == '"':
+            if char == '\\':
+                index += 1
+            elif char == '"':
+                quote = None
+        elif char == '\\':
+            index += 2
+            boundary = False
+            continue
+        elif char in ('"', "'"):
+            quote = char
+        elif char in ';|\n' or text.startswith('&&', index) or char == '#' and boundary:
+            return index
+        boundary = quote is None and (char.isspace() or char in '&()<>')
+        index += 1
+    return len(text)
+
+
 def inline_no_retries(segment, option):
     """Whether the ``-o Acquire::Retries=<n>`` option matched by ``option``
     passes apt no retries. The option's shell word is evaluated as the shell
@@ -156,11 +185,21 @@ def covered(body, configured, match):
     persistent = configured or bool(config_writes(body[:match.start()]))
     if match.group().lstrip().startswith('--'):
         return persistent  # --with-deps runs apt inside the driver; -o cannot reach it
-    end = COMMAND_END.search(body, match.end())
-    # A trailing shell comment is not part of the command.
-    segment = re.split(r'\s#', body[match.start():end.start() if end else len(body)], maxsplit=1)[0]
-    # The command line overrides the config files, and apt keeps the last -o
-    # value for an option (#1433).
+    end = command_end(body, match.end())
+    ends = {end}
+    line_end = body.find('\n', match.end())
+    if 0 <= line_end < end:
+        # A quote open past the line may be a YAML quote in raw workflow
+        # text rather than the shell's: the command must be covered read
+        # either way (fail closed).
+        ends.add(line_end)
+    return all(_segment_covered(body[match.start():end], persistent) for end in ends)
+
+
+def _segment_covered(segment, persistent):
+    """Whether one apt command's text runs with retries: the command line
+    overrides the config files, and apt keeps the last -o value for an
+    option (#1433)."""
     options = list(INLINE_OPTION.finditer(segment))
     if options:
         return not inline_no_retries(segment, options[-1])

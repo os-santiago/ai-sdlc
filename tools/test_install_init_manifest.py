@@ -1709,10 +1709,26 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             step = '      - run: |\n          %s\n' % line
             _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
             self.assertFalse(self.warning(notes), line)
-        # A quoted YAML scalar keeps its `#` too.
-        step = '      - run: "echo # authenticate; docker login -u u -p p"\n'
-        _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
-        self.assertFalse(self.warning(notes))
+        # A quoted YAML scalar is decoded first, then the shell reads it: an
+        # unquoted `#` starting a word still comments out the login.
+        for step in ('      - run: "echo # authenticate; docker login -u u -p p"\n',
+                     "      - run: 'echo # docker login'\n",
+                     '      - run: "echo # docker login"\n',
+                     '      - run: "echo \\x23 x; docker login"\n',
+                     '      - run: "echo\n          # docker login"\n',
+                     '      - run: >\n          echo hi # note\n          docker login -u u -p p\n',
+                     '      - run: echo hi;# note\n'
+                     '          docker login -u u -p p\n'):
+            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
+            self.assertIn('build (ci.yml)', self.warning(notes), step)
+        # A `#` the shell quotes is text: the login after it runs.
+        for step in ("      - run: echo '#' && docker login -u u -p p\n",
+                     '      - run: "echo \'#\' && docker login -u u -p p"\n',
+                     "      - run: 'echo \"#\" && docker login -u u -p p'\n",
+                     "      - run: 'echo ''#'' && docker login -u u -p p'\n",
+                     '      - run: >\n          echo hi\n          && docker login -u u -p p\n'):
+            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
+            self.assertFalse(self.warning(notes), step)
         # An unescaped blank before `#` starts a comment, even after an
         # escape; and in a plain YAML scalar ` #` always does, quotes and
         # backslashes notwithstanding: the login never reaches the shell.
@@ -1766,6 +1782,75 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         files['.github/workflows/outer.yml'] = ('name: outer\non: [workflow_call]\njobs:\n'
                                                 '  again:\n    uses: ./.github/workflows/outer.yml\n')
         self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+
+    def _wide_chain(self, width, login=True):
+        """build calls a.yml; a, b and c each hold width jobs calling the
+        next file; d holds width test jobs (each with a login when login)."""
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/a.yml\n')
+        for name, nxt in (('a', 'b'), ('b', 'c'), ('c', 'd')):
+            files['.github/workflows/%s.yml' % name] = (
+                'name: %s\non: [workflow_call]\njobs:\n' % name
+                + ''.join('  j%d:\n    uses: ./.github/workflows/%s.yml\n' % (i, nxt) for i in range(width)))
+        step = '      - uses: docker/login-action@v3\n' if login else ''
+        files['.github/workflows/d.yml'] = (
+            'name: d\non: [workflow_call]\njobs:\n'
+            + ''.join('  t%d:\n    runs-on: ubuntu-latest\n    steps:\n%s      - run: ./mvnw -B verify\n'
+                      % (i, step) for i in range(width)))
+        return files
+
+    def _count_analyses(self, files):
+        """propose_manifest's notes and how often each called workflow's job
+        section was scanned, keyed by its `name:` line (#1516 audit)."""
+        counts, real = {}, init._job_blocks
+
+        def counting(text):
+            first = text.split('\n', 1)[0]
+            counts[first] = counts.get(first, 0) + 1
+            return real(text)
+
+        with patch.object(init, '_job_blocks', counting):
+            _, notes = self.propose(files)
+        return notes, counts
+
+    def test_shared_called_workflows_are_analysed_once_per_depth(self):
+        # Eight jobs per level each calling the next file used to analyse d
+        # 8^3 times; the result is memoized per (file, remaining depth).
+        notes, counts = self._count_analyses(self._wide_chain(8))
+        self.assertFalse(self.warning(notes))
+        for name in 'abcd':
+            self.assertEqual(counts.get('name: %s' % name), 1, (name, counts))
+        notes, _ = self._count_analyses(self._wide_chain(8, login=False))
+        self.assertIn('build (ci.yml)', self.warning(notes))
+        # One file reached at two depths is analysed once at each: a calls b
+        # and c, and c calls b again.
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/a.yml\n')
+        test = '  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: docker/login-action@v3\n' \
+               '      - run: ./mvnw -B verify\n'
+        files['.github/workflows/a.yml'] = ('name: a\non: [workflow_call]\njobs:\n'
+                                            '  x:\n    uses: ./.github/workflows/b.yml\n'
+                                            '  y:\n    uses: ./.github/workflows/c.yml\n')
+        files['.github/workflows/c.yml'] = ('name: c\non: [workflow_call]\njobs:\n'
+                                            + ''.join('  z%d:\n    uses: ./.github/workflows/b.yml\n' % i
+                                                      for i in range(4)))
+        files['.github/workflows/b.yml'] = 'name: b\non: [workflow_call]\njobs:\n' + test
+        notes, counts = self._count_analyses(files)
+        self.assertFalse(self.warning(notes))
+        self.assertEqual(counts.get('name: b'), 2, counts)
+        self.assertEqual(counts.get('name: c'), 1, counts)
+
+    def test_called_workflow_analysis_is_bounded_and_fails_closed(self):
+        # Past the per-run bound on called jobs analysed, the call is not
+        # covered, even though every called test job logs in.
+        files = self._wide_chain(8)
+        with patch.object(init, 'MAX_CALLED_JOBS', 10):
+            notes, _ = self._count_analyses(files)
+        self.assertIn('build (ci.yml)', self.warning(notes))
+        # Within the bound the same tree is covered.
+        with patch.object(init, 'MAX_CALLED_JOBS', 33):
+            notes, _ = self._count_analyses(files)
+        self.assertFalse(self.warning(notes))
 
     def test_a_check_naming_a_called_job_is_judged_on_that_job(self):
         # "<caller> / <called job>" is reported by the called job's runner
