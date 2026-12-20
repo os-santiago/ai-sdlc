@@ -5,7 +5,9 @@ The production delivery demo (epic #938) carries a merged change of
 baseline it delivers into: a delivery registry, the runtime base image, and
 rest-villains and rest-heroes with their PostgreSQL databases in
 `ai-sdlc-production`, bootstrapped from fork main. The image build is the
-`ai-sdlc-maven-image` Tekton pipeline ([tekton-ci.md](tekton-ci.md)).
+`ai-sdlc-maven-image` Tekton pipeline ([tekton-ci.md](tekton-ci.md)). Another
+Quarkus JVM repository, including a single-module one whose `pom.xml` is at
+the root, selects its own modules: see [another repository](#another-repository).
 
 ## Run it
 
@@ -89,7 +91,7 @@ need no override.
 | `registry-htpasswd` Secret | `ai-sdlc-delivery` | bcrypt of the generated password |
 | `ai-sdlc-registry-push` Secret | `ai-sdlc-ci` | Docker config for `10.96.200.50:5000`, mounted only into the push step of `oci-image-append` |
 | `/etc/containerd/certs.d/registry.ai-sdlc-delivery.svc.cluster.local:5000/hosts.toml` | production node | nodes cannot resolve cluster DNS; containerd 2.3 reads `certs.d` by default and pulls the name from `http://10.96.200.50:5000` |
-| `superheroes-jvm-base` | registry | `src/main/docker/Dockerfile.jvm` of both modules without its COPY lines (and EXPOSE), from the pinned `ubi10/openjdk-25-runtime:1.24`, built once with podman and pushed through a loopback `kubectl port-forward` |
+| `superheroes-jvm-base` | registry | `src/main/docker/Dockerfile.jvm` of both modules without its COPY lines (and EXPOSE), from the pinned `ubi10/openjdk-25-runtime:1.24`, built once with podman and pushed through a loopback `kubectl port-forward`. Nothing in it is specific to the repository: `run-java.sh` starts `/deployments/quarkus-run.jar`, so any Quarkus fast-jar built for Java 25 or older runs on it |
 | `rest-villains`, `rest-heroes` + `villains-db`, `heroes-db` (each with a `<db>-data` claim) | `ai-sdlc-production` | restricted Pod Security, `nodeSelector` on the control plane (the workers are tainted for CI), images by digest, NodePorts 30084 and 30083 |
 
 The push credential is generated once into
@@ -195,10 +197,72 @@ takes the port from the manifest's `delivery.modules[].nodePort`, which must
 equal the module's `node_port` here (see
 [production link](delivery-controller.md#production-link)).
 
+## Another repository
+
+The role deploys any Quarkus JVM repository whose modules build a fast-jar
+(`target/quarkus-app`, the default packaging) offline in the
+`ai-sdlc-maven-image` pipeline. Three variables select it, and the base image,
+registry and everything else stay as above:
+
+- `ai_sdlc_production_repository`: `owner/name`;
+- `ai_sdlc_production_project`: its reviewed Tekton CI catalog
+  (`runtime/k8s/deploy/tekton-ci/projects/<name>.json`), which lists each
+  module directory as a `supported` module;
+- `ai_sdlc_production_modules`: one entry per module, with `name` (a DNS
+  label: the image repository, Deployment, Service and Route name), `port`,
+  `node_port` (kind) and `smoke` (the API path the role and the liveness probe
+  check), plus these optional keys:
+  - `path`: the module directory, a key of the catalog's modules, when it
+    differs from the name. A single-module repository with `pom.xml` at the
+    root uses `"."`: the image pipeline builds the root and pushes the image
+    under `name`;
+  - `database_service`, `database`, `database_user` and `datasource` (all or
+    none): without them the module gets no PostgreSQL, claim, Secret,
+    `wait-for-database` init container or datasource environment;
+  - `page`: a path whose answer must contain `<html` (default `/`); empty
+    skips that check for an application without a page.
+
+The project manifest delivers the same module: `delivery.modules[].name`
+is the role's `name`, and `delivery.modules[].path` its `path`, another
+`tekton.modules` key (`"."` for a root module), validated fail-closed: a
+relative directory without dot segments, declared in `tekton.modules`,
+different from the name and used by one module only. The delivery
+controller builds that directory and releases the image under the name, and
+the chart's admission policy admits each module's image run only from its own
+directory. Without `path` nothing changes.
+
+For example, `os-santiago/otel-example-quarkus` (one root module, H2 in
+memory, no page) with its catalog
+`runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json` and the
+manifest [`examples/otel-example-quarkus.project.json`](../../examples/otel-example-quarkus.project.json):
+
+```bash
+cd deploy/ansible/local-evaluation
+ansible-playbook production.yml -e @- <<'JSON'
+{"ai_sdlc_cluster": "ai-sdlc-quarkus",
+ "ai_sdlc_production_repository": "os-santiago/otel-example-quarkus",
+ "ai_sdlc_production_project": "runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json",
+ "ai_sdlc_production_modules": [{"name": "otel-example-quarkus", "path": ".", "port": 8080,
+   "node_port": 30080, "smoke": "/api/users", "page": ""}]}
+JSON
+```
+
+Before the first run, fill the repository's Maven cache through the caches
+role or `tools/tekton_ci_run.py maven-dependencies --project <catalog>
+--module .` ([tekton-ci.md](tekton-ci.md)): the image build is offline. The
+application's `%prod` configuration must start without external services
+other than the module's own PostgreSQL. On OpenShift, `./install.sh
+openshift up` takes the same selection as `production.repository`,
+`production.catalog` and `production.modules`
+([openshift.md](openshift.md#production-routes)).
+
 ## Limits
 
 - Plain HTTP between the node and the registry, inside the host's kind
   network: demo grade.
+- Quarkus JVM fast-jars only (no native image, uber-jar or other framework),
+  and PostgreSQL as the only database the role provisions. The base image is
+  the JDK 25 runtime.
 - Besides cluster administrators, only the delivery controller's service
   account may run `ai-sdlc-maven-image`, and the registry admits only the CI
   push task, the controller's pods (which hold no push credential) and the

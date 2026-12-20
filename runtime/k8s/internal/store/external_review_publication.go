@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 )
 
 // externalReviewBinding is the part of a signed publication command that
@@ -104,6 +105,22 @@ func (db *DB) ReadExternalRepublishTarget(ctx context.Context, roundID, candidat
 type externalChain struct {
 	pushed     []string
 	head, tree string
+	published  string
+}
+
+// lineage is the head's recorded parent chain, nearest first, back to the
+// published commit (mergegate.Expected.Lineage): empty when no round was
+// pushed (the head is the published commit, on the base), else the previous
+// pushed results and the published commit.
+func (c externalChain) lineage() string {
+	if len(c.pushed) == 0 {
+		return ""
+	}
+	parents := []string{}
+	for i := len(c.pushed) - 2; i >= 0; i-- {
+		parents = append(parents, c.pushed[i])
+	}
+	return mergegate.LineageOf(append(parents, c.published))
 }
 
 // externalReviewChain walks a publication's rounds from its published head:
@@ -123,7 +140,7 @@ func externalReviewChain(ctx context.Context, q Querier, publicationID, publishe
 		return externalChain{}, ErrExternalReview
 	}
 	defer rows.Close()
-	chain := externalChain{head: publishedHead, tree: publishedTree}
+	chain := externalChain{head: publishedHead, tree: publishedTree, published: publishedHead}
 	open := false
 	n := 0
 	for rows.Next() {
@@ -166,19 +183,35 @@ func externalReviewChain(ctx context.Context, q Querier, publicationID, publishe
 // chain leads back to the published head, or the published head and tree
 // when no round was pushed. No other head is ever returned.
 func (db *DB) ExternalReviewMergeHead(ctx context.Context, publicationID, publishedHead, publishedTree string) (string, string, error) {
+	t, e := db.ExternalReviewMergeTarget(ctx, publicationID, publishedHead, publishedTree)
+	return t.Head, t.Tree, e
+}
+
+// ExternalReviewMergeTarget is the head a publication's merge must expect,
+// its Git tree, and the head's recorded parent chain (mergegate.Expected.Lineage).
+type ExternalReviewMergeTarget struct {
+	Head, Tree, Lineage string
+}
+
+// ExternalReviewMergeTarget returns ExternalReviewMergeHead's head and tree
+// with the recorded lineage behind that head, read in one walk: empty for the
+// published head (its parent is the base), else the earlier pushed results,
+// nearest first, and the published head. The merge gate accepts the head only
+// with exactly that parentage (mergegate.Client.Collect).
+func (db *DB) ExternalReviewMergeTarget(ctx context.Context, publicationID, publishedHead, publishedTree string) (ExternalReviewMergeTarget, error) {
 	if !publicationIDPattern.MatchString(publicationID) || !modelSHA.MatchString(publishedHead) || !modelSHA.MatchString(publishedTree) {
-		return "", "", ErrExternalReview
+		return ExternalReviewMergeTarget{}, ErrExternalReview
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
-		return "", "", ErrExternalReview
+		return ExternalReviewMergeTarget{}, ErrExternalReview
 	}
 	chain, e := externalReviewChain(ctx, db.Pool, publicationID, publishedHead, publishedTree)
 	if e != nil {
-		return "", "", e
+		return ExternalReviewMergeTarget{}, e
 	}
-	return chain.head, chain.tree, nil
+	return ExternalReviewMergeTarget{Head: chain.head, Tree: chain.tree, Lineage: chain.lineage()}, nil
 }
 
 // FinishRepublication records a republish's proof and, in the same

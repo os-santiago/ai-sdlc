@@ -4,8 +4,11 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -15,11 +18,54 @@ import (
 
 // Expected must come from a checked terminal publication record, not an issue
 // field or unauthenticated caller. This collector alone does not verify it.
+//
+// Lineage is the head's recorded parent chain when the head is the result of
+// recorded external review (or CI-failure repair) rounds
+// (store.ExternalReviewMergeTarget): comma-separated commit SHAs, nearest
+// first, from the head's immediate parent (the previous round's result, or the
+// published commit for round 1) back to the published commit, whose only
+// parent is BaseSHA. It is empty for the published commit itself, whose only
+// parent is BaseSHA, and omitted from JSON then, so the expectation, gate and
+// merge command of a publication without rounds stay byte-identical.
 type Expected struct {
 	Repository                        string
 	PullRequest                       int
 	HeadSHA, BaseSHA, TreeSHA, Branch string
+	Lineage                           string `json:",omitempty"`
 }
+
+// MaxLineageDepth bounds Expected.Lineage. It equals
+// externalreview.MaxRoundsLimit: the third round's result has the second
+// round's result, the first round's result and the published commit behind
+// it.
+const MaxLineageDepth = 3
+
+// Parents returns the recorded lineage, nearest first, or nil when the head is
+// the published commit. ok is false for a malformed lineage: more than
+// MaxLineageDepth commits, or an invalid or repeated SHA, or one naming the
+// head or the base.
+func (e Expected) Parents() (parents []string, ok bool) {
+	if e.Lineage == "" {
+		return nil, true
+	}
+	parents = strings.Split(e.Lineage, ",")
+	if len(parents) > MaxLineageDepth {
+		return nil, false
+	}
+	seen := map[string]bool{e.HeadSHA: true, e.BaseSHA: true}
+	for _, sha := range parents {
+		if !workspacebundle.ValidSourceSHA(sha) || seen[sha] {
+			return nil, false
+		}
+		seen[sha] = true
+	}
+	return parents, true
+}
+
+// LineageOf encodes a recorded parent chain, nearest first, as
+// Expected.Lineage.
+func LineageOf(parents []string) string { return strings.Join(parents, ",") }
+
 type RequiredCheck struct {
 	Context string
 	AppID   int64
@@ -186,52 +232,146 @@ func (p pull) closed(e Expected, repository string) error {
 	return ErrClosed
 }
 
+// Denial reasons: the closed set of bounded, non-secret codes naming the
+// check that made Collect refuse an observation (DenialReason). They never
+// carry a response body, URL, credential or forge text.
+const (
+	DenialInputInvalid           = "input-invalid"
+	DenialPullRequestUnavailable = "pull-request-unavailable"
+	DenialPullRequestMismatch    = "pull-request-mismatch"
+	DenialHeadCommitUnavailable  = "head-commit-unavailable"
+	DenialHeadCommitMismatch     = "head-commit-mismatch"
+	DenialHeadTreeMismatch       = "head-tree-mismatch"
+	DenialHeadParentMismatch     = "head-parent-mismatch"
+	DenialLineageUnavailable     = "lineage-unavailable"
+	DenialLineageMismatch        = "lineage-mismatch"
+	DenialProtectionUnavailable  = "protection-unavailable"
+	DenialChecksUnavailable      = "checks-unavailable"
+	DenialReviewsUnavailable     = "reviews-unavailable"
+	DenialChecksChanged          = "checks-changed"
+	DenialReviewsChanged         = "reviews-changed"
+	DenialProtectionChanged      = "protection-changed"
+	DenialPullRequestChanged     = "pull-request-changed"
+	DenialDeadline               = "deadline"
+)
+
+// Denials lists every reason a DenialError may carry.
+var Denials = []string{DenialInputInvalid, DenialPullRequestUnavailable, DenialPullRequestMismatch, DenialHeadCommitUnavailable, DenialHeadCommitMismatch, DenialHeadTreeMismatch, DenialHeadParentMismatch, DenialLineageUnavailable, DenialLineageMismatch, DenialProtectionUnavailable, DenialChecksUnavailable, DenialReviewsUnavailable, DenialChecksChanged, DenialReviewsChanged, DenialProtectionChanged, DenialPullRequestChanged, DenialDeadline}
+
+// DenialError is a refused observation: errors.Is(err, ErrGate) holds, and
+// Reason names the check that refused it, one of Denials.
+type DenialError struct{ Reason string }
+
+func (e DenialError) Error() string { return ErrGate.Error() + ": " + e.Reason }
+func (e DenialError) Unwrap() error { return ErrGate }
+
+// DenialReason names the check that refused an observation: a reason of
+// Denials, "" for an error that is not a gate denial, and "unknown" for a
+// denial outside the closed set.
+func DenialReason(err error) string {
+	var denial DenialError
+	if !errors.As(err, &denial) {
+		return ""
+	}
+	if !slices.Contains(Denials, denial.Reason) {
+		return "unknown"
+	}
+	return denial.Reason
+}
+
+type commitObservation struct {
+	SHA     string
+	Tree    struct{ SHA string }
+	Parents []struct{ SHA string }
+}
+
+// lineage verifies the recorded lineage on the forge, commit by commit: each
+// recorded commit has exactly one parent, the next recorded commit, and the
+// last one (the published commit) has the base as its only parent.
+func (c *Client) lineage(ctx context.Context, e Expected, parents []string) string {
+	for i, sha := range parents {
+		next := e.BaseSHA
+		if i+1 < len(parents) {
+			next = parents[i+1]
+		}
+		var commit commitObservation
+		if c.read(ctx, c.repoPath("/git/commits/"+sha), nil, &commit) != nil {
+			return DenialLineageUnavailable
+		}
+		if commit.SHA != sha || len(commit.Parents) != 1 || commit.Parents[0].SHA != next {
+			return DenialLineageMismatch
+		}
+	}
+	return ""
+}
+
+// Collect observes the expected pull request. The head must have exactly one
+// parent, the one its recorded lineage proves: the base for the published
+// commit, the nearest commit of Expected.Lineage for a round result, whose
+// recorded chain is then verified back to the published commit on the base
+// (lineage). The pull request's base must still be BaseSHA. Every refusal is a DenialError naming the check.
 func (c *Client) Collect(ctx context.Context, e Expected, p Policy) (Observation, error) {
-	deny := func() (Observation, error) { return Observation{}, ErrGate }
+	deny := func(reason string) (Observation, error) { return Observation{}, DenialError{Reason: reason} }
 	if c == nil || c.http == nil || !project.Supported(c.repository) || p.Repository != c.repository || e.Repository != c.repository || e.PullRequest < 1 || e.PullRequest > 2147483647 || !workspacebundle.ValidSourceSHA(e.HeadSHA) || !workspacebundle.ValidSourceSHA(e.BaseSHA) || !workspacebundle.ValidSourceSHA(e.TreeSHA) || !branch.MatchString(e.Branch) || !p.valid() {
-		return deny()
+		return deny(DenialInputInvalid)
+	}
+	parents, ok := e.Parents()
+	if !ok {
+		return deny(DenialInputInvalid)
+	}
+	parent := e.BaseSHA
+	if len(parents) > 0 {
+		parent = parents[0]
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	var first pull
 	if c.read(ctx, c.repoPath("/pulls/"+number(e.PullRequest)), nil, &first) != nil {
-		return deny()
+		return deny(DenialPullRequestUnavailable)
 	}
 	if closed := first.closed(e, c.repository); closed != nil {
 		return Observation{}, closed
 	}
 	if !first.matches(e, c.repository) {
-		return deny()
+		return deny(DenialPullRequestMismatch)
 	}
 	reasons := map[string]bool{}
 	if first.Mergeable == nil || !*first.Mergeable || first.MergeableState != "clean" {
 		reasons[ReasonNativeMergeNotReady] = true
 	}
-	var commit struct {
-		SHA     string
-		Tree    struct{ SHA string }
-		Parents []struct{ SHA string }
+	var commit commitObservation
+	switch {
+	case c.read(ctx, c.repoPath("/git/commits/"+e.HeadSHA), nil, &commit) != nil:
+		return deny(DenialHeadCommitUnavailable)
+	case commit.SHA != e.HeadSHA:
+		return deny(DenialHeadCommitMismatch)
+	case commit.Tree.SHA != e.TreeSHA:
+		return deny(DenialHeadTreeMismatch)
+	case len(commit.Parents) != 1 || commit.Parents[0].SHA != parent:
+		return deny(DenialHeadParentMismatch)
 	}
-	if c.read(ctx, c.repoPath("/git/commits/"+e.HeadSHA), nil, &commit) != nil || commit.SHA != e.HeadSHA || commit.Tree.SHA != e.TreeSHA || len(commit.Parents) != 1 || commit.Parents[0].SHA != e.BaseSHA {
-		return deny()
+	if len(parents) > 0 {
+		if reason := c.lineage(ctx, e, parents); reason != "" {
+			return deny(reason)
+		}
 	}
 	policyDigest, required, safe, err := c.nativePolicy(ctx, p)
 	if err != nil {
-		return deny()
+		return deny(DenialProtectionUnavailable)
 	}
 	if !safe {
 		reasons[ReasonNativeProtectionInsufficient] = true
 	}
 	checks, digest, err := c.checks(ctx, e.HeadSHA, required)
 	if err != nil {
-		return deny()
+		return deny(DenialChecksUnavailable)
 	}
 	if !checks.Ready {
 		reasons[ReasonChecksNotPassed] = true
 	}
 	reviews, reviewDigest, err := c.reviews(ctx, e)
 	if err != nil {
-		return deny()
+		return deny(DenialReviewsUnavailable)
 	}
 	if reviews.ChangesRequested {
 		reasons[ReasonChangesRequested] = true
@@ -243,27 +383,39 @@ func (c *Client) Collect(ctx context.Context, e Expected, p Policy) (Observation
 	// while other evidence was being collected. Native protection remains the
 	// final atomic guard; this observation is never a merge capability.
 	latestChecks, latestChecksDigest, err := c.checks(ctx, e.HeadSHA, required)
-	if err != nil || latestChecks != checks || latestChecksDigest != digest {
-		return deny()
+	if err != nil {
+		return deny(DenialChecksUnavailable)
+	}
+	if latestChecks != checks || latestChecksDigest != digest {
+		return deny(DenialChecksChanged)
 	}
 	latestReviews, latestReviewsDigest, err := c.reviews(ctx, e)
-	if err != nil || latestReviews != reviews || latestReviewsDigest != reviewDigest {
-		return deny()
+	if err != nil {
+		return deny(DenialReviewsUnavailable)
+	}
+	if latestReviews != reviews || latestReviewsDigest != reviewDigest {
+		return deny(DenialReviewsChanged)
 	}
 	// Re-observe mutable identities and protection after the bounded collection.
 	latestDigest, _, latestSafe, err := c.nativePolicy(ctx, p)
-	if err != nil || latestDigest != policyDigest || latestSafe != safe {
-		return deny()
+	if err != nil {
+		return deny(DenialProtectionUnavailable)
+	}
+	if latestDigest != policyDigest || latestSafe != safe {
+		return deny(DenialProtectionChanged)
 	}
 	var latest pull
-	if c.read(ctx, c.repoPath("/pulls/"+number(e.PullRequest)), nil, &latest) != nil || !latest.matches(e, c.repository) {
-		return deny()
+	if c.read(ctx, c.repoPath("/pulls/"+number(e.PullRequest)), nil, &latest) != nil {
+		return deny(DenialPullRequestUnavailable)
+	}
+	if !latest.matches(e, c.repository) {
+		return deny(DenialPullRequestChanged)
 	}
 	if latest.Mergeable == nil || !*latest.Mergeable || latest.MergeableState != "clean" {
 		reasons[ReasonNativeMergeNotReady] = true
 	}
 	if ctx.Err() != nil {
-		return deny()
+		return deny(DenialDeadline)
 	}
 	list := []string{}
 	for reason := range reasons {

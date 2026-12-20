@@ -400,6 +400,7 @@ func TestFlowConsoleRoleIsReadOnlyAndColumnScoped(t *testing.T) {
 		`SELECT acceptance_criteria FROM work_items LIMIT 1`,
 		`SELECT correlation_id FROM plans LIMIT 1`,
 		`SELECT reasons FROM admissions LIMIT 1`,
+		`SELECT issue_revision FROM admissions LIMIT 1`,
 		`SELECT delta FROM execution_candidates LIMIT 1`,
 		`SELECT request_sha256 FROM model_calls LIMIT 1`,
 		`SELECT observation FROM review_model_calls LIMIT 1`,
@@ -435,6 +436,10 @@ func TestFlowConsoleRoleIsReadOnlyAndColumnScoped(t *testing.T) {
 	var grants int
 	if err := f.admin.Pool.QueryRow(`SELECT rolcanlogin, (SELECT count(*) FROM information_schema.column_privileges WHERE grantee=$1) FROM pg_roles WHERE rolname=$1`, store.FlowConsoleRole).Scan(&login, &grants); err != nil || login || grants != 0 {
 		t.Fatal("disabled observer kept login or privileges", login, grants, err)
+	}
+	var execute bool
+	if err := f.admin.Pool.QueryRow(`SELECT has_function_privilege($1,'public.flow_console_held_decision(text,integer)','EXECUTE')`, store.FlowConsoleRole).Scan(&execute); err != nil || execute {
+		t.Fatal("disabled observer kept the held decision helper", execute, err)
 	}
 	if _, err := store.ReadFlowJournal(ctx, f.console, f.now.Add(-time.Hour), 10); err == nil {
 		t.Fatal("disabled observer still reads the journal")

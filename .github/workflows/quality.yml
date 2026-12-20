@@ -104,10 +104,11 @@ jobs:
   contract-tests:
     runs-on: ubuntu-latest
     # internal/execution holds most of the suite (real expiry and recovery
-    # waits); its tests are split into deterministic shards, each with its
-    # own disposable database. Storage runs store and podtransport.
-    # Shard 0 runs the remaining packages, the build,
-    # vet and the portable contract validation.
+    # waits); its tests are split into deterministic slices sized by the
+    # committed timing table, each with its own disposable database. Every
+    # shard runs an execution slice, so the slack in the package shards (0:
+    # all remaining packages plus the build, vet and portable contract
+    # validation; storage: store and podtransport) absorbs execution load.
     timeout-minutes: 55
     strategy:
       fail-fast: false
@@ -147,15 +148,16 @@ jobs:
             # Measure the checkretry scanner once per run so a slowdown on the 8 MiB inputs is visible (#1398).
             go test -run '^$' -bench '^BenchmarkScan(NoMatch|Match)$' -benchtime=1x ./internal/checkretry
           fi
+          go list ./... > "$RUNNER_TEMP/go-packages.txt"
+          go test -list '.*' ./internal/execution > "$RUNNER_TEMP/execution-tests.txt"
+          pattern="$(python3 ../../tools/execution_shards.py --shard "$SHARD" \
+            --go-list "$RUNNER_TEMP/go-packages.txt" < "$RUNNER_TEMP/execution-tests.txt")"
           if [ "$SHARD" = 0 ] || [ "$SHARD" = storage ]; then
             part="${SHARD/0/base}"
-            listed="$(go list ./... | python3 ../../tools/execution_shards.py --packages "$part")"
-            mapfile -t packages <<< "$listed"
+            mapfile -t packages < <(python3 ../../tools/execution_shards.py --packages "$part" < "$RUNNER_TEMP/go-packages.txt")
             go test -json -count=1 -p 1 -timeout=40m "${packages[@]}" | tee "$RUNNER_TEMP/runtime-tests.jsonl"
-          else
-            pattern="$(go test -list '.*' ./internal/execution | python3 ../../tools/execution_shards.py --shard "$SHARD")"
-            go test -json -count=1 -timeout=40m -run "$pattern" ./internal/execution | tee "$RUNNER_TEMP/runtime-tests.jsonl"
           fi
+          go test -json -count=1 -timeout=40m -run "$pattern" ./internal/execution | tee -a "$RUNNER_TEMP/runtime-tests.jsonl"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

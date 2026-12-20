@@ -17,6 +17,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/engine"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"golang.org/x/sys/unix"
 )
 
 const InputDirectory = "/var/run/ai-sdlc/assignment"
@@ -270,11 +271,13 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	if os.WriteFile(prompt, []byte(launchPrompt(a, policy, p)), 0600) != nil {
 		return 1
 	}
-	// SCC reads the configuration verified above from an owner-only copy
-	// (issue #1327): the projected ConfigMap file is world-readable. The
-	// copy is written now and rewritten before every run (runGeneration),
-	// so a continuation never reads a copy the generation changed.
-	sccConfig := &configCopy{path: SCCConfigFile(stateDirectory), want: config}
+	// SCC reads the configuration verified above from a sealed anonymous
+	// file it inherits on a fixed descriptor (issue #1330): the projected
+	// ConfigMap file is world-readable, and any writable-directory copy a
+	// same-UID process could swap between verification and read. The
+	// descriptor is prepared now and re-sealed before every run
+	// (runGeneration), so a continuation never reads a changed copy.
+	sccConfig := &configCopy{want: config}
 	if sccConfig.refresh() != nil {
 		return 1
 	}
@@ -420,9 +423,9 @@ type sccRun struct {
 type ends struct {
 	stop  Stop
 	calls CallBudget
-	// config is SCC's owner-only configuration copy, rewritten before every
-	// run (issue #1327). It travels with the markers because every run of
-	// the generation, continuations included, receives them.
+	// config is SCC's verified configuration, sealed and re-sealed before
+	// every run (issue #1330). It travels with the markers because every
+	// run of the generation, continuations included, receives them.
 	config *configCopy
 }
 
@@ -430,8 +433,9 @@ type ends struct {
 // controller after a failed model call (#1054), or ended by the mailbox at
 // its call allocation (#957): each watch kills SCC's process group.
 func runGeneration(runCtx context.Context, p Profile, stop ends, env, args []string, tail *stderrTail) sccRun {
-	// The copy lives in the generation's writable state directory: a run
-	// starts only after it is rewritten with the verified bytes.
+	// A run starts only after the verified bytes are sealed into a fresh
+	// anonymous file, whose descriptor the child inherits: there is no
+	// configuration path a same-UID process could swap or rewrite.
 	if err := stop.config.refresh(); err != nil {
 		return sccRun{label: "config", err: err}
 	}
@@ -439,7 +443,7 @@ func runGeneration(runCtx context.Context, p Profile, stop ends, env, args []str
 	defer stopSCC()
 	stopped := watchStop(sccCtx, p, stop.stop, stopSCC)
 	spent := watchCallBudget(sccCtx, p, stop.calls, stopSCC)
-	label, err := runObserved(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, tail)
+	label, err := runObserved(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, []*os.File{stop.config.file}, tail)
 	byStop, byCallBudget := collectEnds(p, stop, stopped, spent)
 	return sccRun{label: label, byStop: byStop, byCallBudget: byCallBudget, err: err}
 }
@@ -645,62 +649,78 @@ func generationProfile(a Assignment, p Profile, now time.Time) (Profile, bool) {
 	return p, true
 }
 
-// SCCConfigFile is the owner-only copy of SCC's configuration in the state
-// directory, which SC_CONFIG_PATH names (issue #1327). The projected
-// ConfigMap file (InputDirectory/scc-config.json) is mode 0444 owned by root
-// with the pod's fsGroup: SCC warns about any group or other permission bit
-// on its configuration, and the kubelet adds group read for the fsGroup to
-// every projected file whatever its defaultMode, while a projected file
-// without group read (no fsGroup) would be unreadable to a non-root user. The
-// launcher therefore verifies the projected bytes (SCCToolConfiguration) and
-// writes them, as the container's own user whatever its UID, to this file.
-func SCCConfigFile(stateDirectory string) string { return stateDirectory + "/run/scc-config.json" }
+// sccConfigEnvPath names, inside SCC, the descriptor carrying the verified
+// configuration: the child's descriptor 3 is ExtraFiles' first entry. The
+// file is an anonymous, sealed memfd — it never had a filesystem path, so
+// SC_CONFIG_PATH is a /proc/self/fd link. SCC's loader opens and stats it
+// like any path (the link resolves to a deleted name outside the workspace,
+// which keeps the configuration at global scope) (issue #1330).
+const sccConfigEnvPath = "/proc/self/fd/3"
 
-// writePrivateConfig creates path with mode 0400 and writes config. It
-// refuses an existing file or symbolic link (O_EXCL), so the copy is always
-// the one the launcher verified.
-func writePrivateConfig(path string, config []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0400)
-	if err != nil {
-		return err
-	}
-	if _, err = f.Write(config); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
-}
-
-// configCopy is SCC's owner-only configuration copy: its path, the verified
-// bytes it must hold, and whether a rewrite failed.
+// configCopy is SCC's verified configuration: the bytes it must hold, an
+// open descriptor of a sealed anonymous file holding exactly them, and
+// whether preparing that file failed.
 type configCopy struct {
-	path    string
 	want    []byte
+	file    *os.File
 	refused bool
 }
 
-var errConfigCopy = errors.New("SCC configuration copy unavailable")
+var errConfigCopy = errors.New("SCC configuration descriptor unavailable")
 
-// refresh replaces the copy with the verified bytes: whatever is at the path
-// (a changed file, another mode, a symbolic link) is removed, never followed,
-// and a new 0400 file is created exclusively. Any failure, or a missing copy
-// description, marks the copy refused and fails closed.
+// sealedConfig returns an open descriptor of an anonymous file (memfd)
+// holding config, mode 0400, sealed against every change: F_SEAL_WRITE,
+// F_SEAL_SHRINK and F_SEAL_GROW fix its contents and size, F_SEAL_SEAL fixes
+// the seals. Unlike an unlinked regular file — whose inode a same-UID
+// process can still chmod and rewrite through /proc/<pid>/fd — a sealed
+// memfd's contents and size cannot be altered by any process, whatever
+// descriptor or link it finds. Seals do not cover metadata: a same-UID
+// process could still chmod the inode, which can deny a run but never
+// substitute the configuration (issue #1330). memfd sealing is a new
+// runtime dependency (kernel 3.17+; supported by gVisor); when it is
+// absent the refresh fails closed and no run starts.
+func sealedConfig(config []byte) (*os.File, error) {
+	fd, err := unix.MemfdCreate("scc-config", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), "scc-config")
+	if _, err = f.Write(config); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err = f.Chmod(0400); err != nil {
+		f.Close()
+		return nil, err
+	}
+	seals := unix.F_SEAL_SEAL | unix.F_SEAL_SHRINK | unix.F_SEAL_GROW | unix.F_SEAL_WRITE
+	if _, err = unix.FcntlInt(f.Fd(), unix.F_ADD_SEALS, seals); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// refresh replaces the copy with a freshly sealed file holding the verified
+// bytes. Any failure, or a missing copy description, marks the copy refused
+// and fails closed.
 func (c *configCopy) refresh() error {
 	if c == nil {
 		return errConfigCopy
 	}
-	if c.path == "" || len(c.want) == 0 {
+	if len(c.want) == 0 {
 		c.refused = true
 		return errConfigCopy
 	}
-	if err := os.Remove(c.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	f, err := sealedConfig(c.want)
+	if err != nil {
 		c.refused = true
 		return errConfigCopy
 	}
-	if writePrivateConfig(c.path, c.want) != nil {
-		c.refused = true
-		return errConfigCopy
+	if c.file != nil {
+		_ = c.file.Close()
 	}
+	c.file = f
 	return nil
 }
 
@@ -715,7 +735,7 @@ func launchEnvironment(p Profile, toolchain *Toolchain, stateDirectory string) [
 	}
 	env := []string{
 		"PATH=" + toolchain.SearchPath(), "HOME=" + stateDirectory + "/home", "TMPDIR=" + temporary, "LC_ALL=C.UTF-8", "NO_COLOR=1", "CI=1",
-		"SC_CONFIG_PATH=" + SCCConfigFile(stateDirectory), "SC_BASE_URL=http://127.0.0.1:8091/v1", "SC_MODEL=" + p.Model,
+		"SC_CONFIG_PATH=" + sccConfigEnvPath, "SC_BASE_URL=http://127.0.0.1:8091/v1", "SC_MODEL=" + p.Model,
 		"NODE_OPTIONS=--max-old-space-size=256", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
 		noBytecodeName + "=" + noBytecodeValue,
 	}

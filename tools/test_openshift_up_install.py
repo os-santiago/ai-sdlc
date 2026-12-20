@@ -535,6 +535,19 @@ class Base(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in ('kubeconfig', 'upstream.json', 'model-token.txt', 'manifest.json'):
             (self.dir / name).write_text('placeholder\n')
+        # The stranding guard's GitHub read (#1508) is an external tool:
+        # stubbed, with no open publication by default.
+        self.open_pulls, self.pull_lookups = [], []
+
+        def lookup(token, repository):
+            self.pull_lookups.append(repository)
+            if isinstance(self.open_pulls, Exception):
+                raise self.open_pulls
+            return list(self.open_pulls)
+        for name, value in (('from_gh', lambda: 'x' * 40), ('open_publication_pulls', lookup)):
+            stub = patch.object(up.github_client, name, value)
+            stub.start()
+            self.addCleanup(stub.stop)
 
     def write(self, **changes):
         config = json.loads(EXAMPLE.read_text())
@@ -1339,6 +1352,74 @@ def templates_set(fake, message=TEMPLATES_REFUSED):
              resource=up.TEKTON_INSTALLER_SET)
 
 
+class StrandingGuardTests(Base):
+    """#1508: up refuses, before any change, while published ai-sdlc pull
+    requests still wait for their merge, unless --accept-stranding."""
+
+    def installed(self, **install):
+        fake, installer = FakeCluster(), Installer()
+        fake.add({'kind': 'Config', 'metadata': {'name': 'cluster'}, 'spec': {'storage': {'pvc': {}}}},
+                 resource='configs.imageregistry.operator.openshift.io')
+        path = str(self.write(install=install) if install else self.write())
+        self.assertEqual(self.main(['up', '--config', path], fake, installer)[0], 0)
+        # The first up installs: there is nothing to strand yet, so it never reads GitHub.
+        self.assertEqual(self.pull_lookups, [])
+        return fake, installer, path
+
+    def test_open_publications_refuse_the_upgrade_before_any_change(self):
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}, {'pullRequest': 9, 'issue': 8}]
+        mutations, calls = list(fake.mutations), list(installer.calls)
+        with self.assertRaises(ValueError) as refused:
+            self.main(['up', '--config', path], fake, installer)
+        message = str(refused.exception)
+        for text in ('#7 (issue #5)', '#9 (issue #8)', '--accept-stranding', 'Nothing was changed', 'stranded-publications'):
+            self.assertIn(text, message)
+        # Refused before anything ran (before the operator credential
+        # bootstrap and the installer's validation too): no cluster write,
+        # no installer call; GitHub was read once.
+        self.assertEqual(fake.mutations, mutations)
+        self.assertEqual(installer.calls[len(calls):], [])
+        self.assertEqual(self.pull_lookups, ['OWNER/REPO'])
+
+    def test_accepted_stranding_proceeds_and_reports_the_publications(self):
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}]
+        code, out = self.main(['up', '--accept-stranding', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertEqual(installer.calls[-1][0], 'local')
+        report = json.loads(out)
+        self.assertEqual(report['strandedPublications']['open'], [{'pullRequest': 7, 'issue': 5}])
+        self.assertTrue(any('#7 (issue #5)' in w for w in report['warnings']))
+        self.assertIn('WARNING: accepted stranding', self.stderr)
+
+    def test_no_open_publication_or_an_unreadable_list_does_not_refuse(self):
+        fake, installer, path = self.installed()
+        code, out = self.main(['up', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['strandedPublications'], {'checked': True, 'open': []})
+        self.open_pulls = ValueError('GitHub CLI credential unavailable; authenticate gh first')
+        code, out = self.main(['up', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertFalse(report['strandedPublications']['checked'])
+        self.assertTrue(any('cannot list the open ai-sdlc pull requests' in w for w in report['warnings']))
+
+    def test_merge_off_or_a_fresh_install_never_reads_github(self):
+        def lookup(repository):
+            raise AssertionError('read GitHub')
+        config = up.validate(json.loads(self.write().read_text()))
+        self.assertIsNone(up.stranding_check(config, installed=False, lookup=lookup))
+        config['install']['merge'] = False
+        self.assertIsNone(up.stranding_check(config, installed=True, lookup=lookup))
+
+    def test_accept_stranding_applies_to_up_only(self):
+        path = str(self.write())
+        for argv in (['down', '--yes'], ['status'], ['up', '--plan']):
+            with self.subTest(argv[0]), self.assertRaisesRegex(ValueError, '--accept-stranding applies to up only'):
+                self.main(argv + ['--accept-stranding', '--config', path])
+
+
 class OperatorApprovalTests(Base):
     """#1394: owned Subscriptions are Automatic unless Manual is opted in;
     with Manual, up approves exactly the first InstallPlan of the expected
@@ -1498,12 +1579,22 @@ class OperatorApprovalTests(Base):
         def new_csvs(fake_):  # the plan now carries another CSV
             fake_.objects[key]['spec']['clusterServiceVersionNames'] = [up.PIPELINES_PACKAGE + '.v2']
 
-        for race in (regenerate, approve_elsewhere, new_csvs):
+        for race in (regenerate, new_csvs):
             with self.subTest(race=race.__name__):
                 fake.objects[key] = copy.deepcopy(plan)
                 fake.races = [race]
                 self.assertIsNone(up.initial_install_plan(cluster, item, *owner))
                 self.assertEqual(fake.races, [])
+        # The patch landed although kubectl reported a failure (its answer was
+        # lost), or another actor approved the same plan first — the re-read
+        # cannot tell them apart, so the approval is recorded as this run's
+        # rather than looking external (#1397).
+        fake.objects[key] = copy.deepcopy(plan)
+        fake.races = [approve_elsewhere]
+        self.assertEqual(up.initial_install_plan(cluster, item, *owner),
+                         {'name': 'p', 'namespace': 'openshift-operators',
+                          'csv': up.PIPELINES_PACKAGE + '.v1', 'action': 'approved'})
+        self.assertEqual(fake.races, [])
         # Nothing changed, and the same generic 422 (or any other refusal): an error.
         for race, message in (('rejected', 'the server rejected our request'), ('forbidden', 'Forbidden')):
             with self.subTest(race=race):
@@ -1705,6 +1796,30 @@ class OperatorApprovalTests(Base):
         self.assertEqual(report['installPlan']['name'], 'install-00001')
         self.assertTrue(fake.find(up.INSTALL_PLAN, 'install-00001', 'openshift-operators')['spec']['approved'])
 
+    def test_the_pending_plan_hint_names_this_runs_switch(self):
+        # This run switches Manual→Automatic, so a still-pending
+        # Manual-generated plan was not left by an interrupted earlier run —
+        # the timeout hint says so (#1397). The expected CSV is unresolved
+        # (no startingCSV, no currentCSV yet), so up cannot approve the plan
+        # in the switching run either.
+        fake = FakeCluster()
+        item = owned_subscription(up.PIPELINES_PACKAGE, 'openshift-operators', 'Manual', installed=False)
+        item['status'] = {'state': 'UpgradePending',
+                          'installPlanRef': {'name': 'p', 'namespace': 'openshift-operators'}}
+        fake.add(item)
+        fake.objects[(up.INSTALL_PLAN, 'openshift-operators', 'p')] = {
+            'kind': 'InstallPlan', 'metadata': {'name': 'p', 'namespace': 'openshift-operators'},
+            'spec': {'approved': False, 'clusterServiceVersionNames': [up.PIPELINES_PACKAGE + '.v1']}}
+        fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+        operators = {'pipelines': {'install': True, 'installPlanApproval': 'Automatic'}, 'sandbox': {'mode': 'existing'}}
+        with self.assertRaises(ValueError) as raised:
+            self.main(['up', '--config', str(self.write(operators=operators,
+                                                        install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        message = str(raised.exception)
+        self.assertIn('this run switched this Subscription from Manual after the plan was generated', message)
+        self.assertNotIn('earlier switch', message)
+        self.assertFalse(fake.find(up.INSTALL_PLAN, 'p', 'openshift-operators')['spec']['approved'])
+
     def test_a_preinstalled_sandbox_csv_must_succeed(self):
         fake = FakeCluster()
         installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
@@ -1776,7 +1891,10 @@ class OperatorApprovalTests(Base):
         self.assertEqual([m for m in fake.mutations if m[0] in ('create', 'patch') and m[1] == up.SUBSCRIPTION],
                          [('patch', up.SUBSCRIPTION, up.PIPELINES_PACKAGE)])
 
-    def test_a_preinstalled_sandbox_csv_is_refused_only_when_every_csv_failed(self):
+    def test_a_preinstalled_sandbox_csv_is_refused_when_failed_and_none_succeeded(self):
+        # A Succeeded CSV of the package clears a sibling's Failed (#1397: the
+        # preflight and the wait refuse a Failed CSV only while none has
+        # succeeded, so the refusal happens before any change).
         fake = FakeCluster()
         installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
         fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v1')]['status']['phase'] = 'Failed'
@@ -1786,6 +1904,23 @@ class OperatorApprovalTests(Base):
         code, out = self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['sandbox']['csv'], 'ClusterServiceVersion ' + up.OSC_PACKAGE + '.v2 phase Succeeded')
+        # Failed + Installing: the wait would refuse the mix, so the read-only
+        # preflight refuses it first — before the Pipelines Subscription.
+        fake = FakeCluster()
+        installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
+        fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v1')]['status']['phase'] = 'Failed'
+        fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v2')] = {
+            'kind': 'ClusterServiceVersion', 'metadata': {'name': up.OSC_PACKAGE + '.v2', 'namespace': up.OSC_NAMESPACE},
+            'status': {'phase': 'Installing'}}
+        with self.assertRaisesRegex(ValueError, 'preinstalled ClusterServiceVersion openshift-sandboxed-containers-operator/'
+                                                'sandboxed-containers-operator.v1 failed to install.*Nothing was changed'):
+            self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(fake.mutations, [], 'refused before the Pipelines Subscription or any other change')
+        # The wait applies the same rule when the mix shows up while up waits.
+        with self.assertRaisesRegex(ValueError, 'preinstalled ClusterServiceVersion '
+                                                'openshift-sandboxed-containers-operator/'
+                                                'sandboxed-containers-operator.v1 failed to install'):
+            up.wait_preinstalled_csv(self.cluster(fake), up.OSC_PACKAGE, up.OSC_NAMESPACE, 900)
 
     def blocked_tekton(self, fake, params=PARAMS_1_17, version='v0.68.2'):
         fake.add(tekton_config('False', params=params, message='Components not in ready state: TektonAddon: reconcile '
@@ -3326,6 +3461,115 @@ class ProductionBootstrapTests(Base):
             config['install'] = {k: v for k, v in config['install'].items() if v is not None}
             with self.subTest(change), self.assertRaisesRegex(ValueError, 'production.bootstrap requires install.tektonCI'):
                 up.validate(config)
+
+    OTEL = {'repository': 'os-santiago/otel-example-quarkus',
+            'catalog': 'runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json',
+            'modules': [{'name': 'otel-example-quarkus', 'path': '.', 'port': 8080, 'smoke': '/api/users', 'page': ''}]}
+
+    def test_schema_refuses_a_module_name_with_a_trailing_newline(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        name_schema = schema['properties']['production']['properties']['modules']['items']['properties']['name']
+        validator = jsonschema.Draft202012Validator(name_schema)
+        self.assertTrue(validator.is_valid('otel-example'))
+        self.assertFalse(validator.is_valid('otel-example\n'))
+
+    def test_another_repository_selects_the_roles_modules(self):
+        """production.repository, catalog and modules select another
+        repository's database-free modules for the role (#otel-example-quarkus)."""
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        base = json.loads(EXAMPLE.read_text())
+        production = dict(self.BOOTSTRAP, linkModule='otel-example-quarkus', **copy.deepcopy(self.OTEL))
+        jsonschema.validate(dict(base, production=production), schema)
+        up.validate(dict(base, production=production))
+        config = up.load(self.write(production=production))
+        values = up.production_role_vars(config)
+        self.assertEqual((values['ai_sdlc_production_repository'], values['ai_sdlc_production_project']),
+                         (self.OTEL['repository'], self.OTEL['catalog']))
+        self.assertEqual(values['ai_sdlc_production_modules'],
+                         [{'name': 'otel-example-quarkus', 'port': 8080, 'smoke': '/api/users', 'path': '.', 'page': ''}])
+        argv = up.production_bootstrap_argv(config)
+        self.assertEqual(json.loads(argv[-1])['ai_sdlc_production_modules'], values['ai_sdlc_production_modules'])
+        self.assertEqual(up.production_modules(config), ('otel-example-quarkus',))
+        # The Route of the selected module is predictable; a default module is not deployed.
+        self.assertEqual(up.predicted_production_link(config)['url'],
+                         'https://otel-example-quarkus-ai-sdlc-production.apps.example.net/')
+        other = up.load(self.write(production=dict(production, linkModule='rest-villains')))
+        self.assertIsNone(up.predicted_production_link(other))
+        self.assertEqual(up.production_modules(up.load(self.write(production=self.BOOTSTRAP))),
+                         up.installer_identity.PRODUCTION_MODULES)
+        # Without the block, the role's defaults: nothing is passed.
+        self.assertNotIn('ai_sdlc_production_modules', up.production_role_vars(up.load(self.write(production=self.BOOTSTRAP))))
+        # nodeport exposure names each module's NodePort.
+        nodeport = dict({'exposure': 'nodeport'}, **copy.deepcopy(self.OTEL))
+        nodeport['modules'][0]['nodePort'] = 30080
+        up.validate(dict(base, production=nodeport))
+        jsonschema.validate(dict(base, production=nodeport), schema)
+        self.assertEqual(up.production_role_vars(up.load(self.write(production=nodeport)))['ai_sdlc_production_modules'][0]['node_port'],
+                         30080)
+
+    def test_another_repository_is_refused_outside_the_review(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        base = json.loads(EXAMPLE.read_text())
+        module = self.OTEL['modules'][0]
+
+        def change(**fields):
+            production = dict(self.BOOTSTRAP, **copy.deepcopy(self.OTEL))
+            for key, value in fields.items():
+                if key.startswith('module_'):
+                    if value is None:
+                        production['modules'][0].pop(key[7:], None)
+                    else:
+                        production['modules'][0][key[7:]] = value
+                elif value is None:
+                    production.pop(key)
+                else:
+                    production[key] = value
+            return production
+        cases = {
+            'modules alone': (change(repository=None, catalog=None), 'set together'),
+            'no modules': (change(modules=None), 'set together'),
+            'catalog outside the projects': (change(catalog='examples/otel-example-quarkus.project.json'), 'production.catalog is invalid'),
+            'absent catalog': (change(catalog='runtime/k8s/deploy/tekton-ci/projects/absent.json'), 'not a valid Tekton CI catalog'),
+            'catalog of another repository': (change(catalog='runtime/k8s/deploy/tekton-ci/projects/quarkus-super-heroes.json'),
+                                              'not production.repository'),
+            'undeclared directory': (change(module_path='src'), 'not a supported module'),
+            'traversal': (change(module_path='../x'), 'relative directory without dot segments'),
+            'dot segment': (change(module_path='./x'), 'relative directory without dot segments'),
+            'database': (change(module_database_service='otel-db'), 'unknown fields: database_service'),
+            'node port with route': (change(module_nodePort=30080), 'nodeport only'),
+            'bad smoke': (change(module_smoke='api/users'), 'smoke is invalid'),
+            'bad page': (change(module_page='index'), 'page is invalid'),
+            'no port': (change(module_port=None), 'requires: port'),
+            'twice': (change(modules=[dict(module), dict(module)]), 'repeats'),
+            'empty': (change(modules=[]), '1 to 8 modules'),
+            'underscore name': (change(module_name='otel_example'), 'name is invalid'),
+            'dotted name': (change(module_name='otel.example'), 'name is invalid'),
+            'digit-first name': (change(module_name='1otel'), 'name is invalid'),
+            'double hyphen name': (change(module_name='a--b'), 'name is invalid'),
+            'leading hyphen name': (change(module_name='-otel'), 'name is invalid'),
+            'trailing hyphen name': (change(module_name='otel-'), 'name is invalid'),
+            'long name': (change(module_name='o' * 64), 'must be a non-empty string'),
+            'long route host label': (change(module_name='o' * 45), 'Route host label over 63'),
+            'no system label': (change(repository='os-santiago/_otel'), 'system label'),
+            'long system label': (change(repository='os-santiago/' + 'o' * 64), 'system label'),
+        }
+        for name, (production, message) in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                up.validate(dict(base, production=production))
+        # Unsupported catalog modules are refused: the role would refuse them later.
+        unverified = dict(self.BOOTSTRAP, repository='os-santiago/quarkus-super-heroes',
+                          catalog='runtime/k8s/deploy/tekton-ci/projects/quarkus-super-heroes.json',
+                          modules=[{'name': 'rest-narration', 'port': 8095, 'smoke': '/api/narration/hello'}])
+        with self.assertRaisesRegex(ValueError, 'not a supported module'):
+            up.validate(dict(base, production=unverified))
+        for name in ('modules alone', 'no modules', 'catalog outside the projects', 'database', 'bad smoke', 'bad page', 'empty',
+                     'underscore name', 'dotted name', 'digit-first name', 'double hyphen name', 'leading hyphen name',
+                     'trailing hyphen name', 'long name'):
+            with self.subTest('schema ' + name), self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(dict(base, production=cases[name][0]), schema)
 
     def test_the_variant_lives_outside_the_state_directory(self):
         # Default: beside the configuration file.
@@ -5071,7 +5315,9 @@ class InstallerClusterRoleTests(unittest.TestCase):
                                 'container': 'rest-villains', 'port': 8084, 'smoke': ['/q/health/ready']}]}
         manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': section,
                                'verification': {'dependencies': {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml'],
-                                                                 'overlayPath': '/deps-overlay'}},
+                                                                 'overlayPath': '/deps-overlay'},
+                                                'format': {'command': ['mvn', '-B', '-o', 'spotless:apply'],
+                                                           'timeoutSeconds': 180, 'paths': ['src/main/java/**']}},
                                'tekton': {'modules': {'rest-villains': {'services': ['postgres'], 'browser': True},
                                                       'rest-heroes': {'services': ['none']}}}}, separators=(',', ':'))
         policy = {'repository': 'example/service', 'projectSHA256': hashlib.sha256(manifest.encode()).hexdigest(),

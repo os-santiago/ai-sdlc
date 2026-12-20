@@ -910,7 +910,11 @@ class QuickstartFlowTests(Fixture):
                     'strategy: {fail-fast: "${{ contains(github.event.pull_request.title, \'\\"\') }}", '
                     'matrix: {v: [17, 21]}}',
                     'strategy: {"matr\\u0069x": {v: [17, 21]}}',
-                    'strategy: {? matrix: {v: [17, 21]}}')
+                    'strategy: {? matrix: {v: [17, 21]}}',
+                    'strategy:\n      {"matrix": {v: [17, 21]}}',
+                    'strategy:\n      matrix:\n        {v: [17, 21]}',
+                    '? "name"\n    : Unit',
+                    'strategy:\n      ? "matrix"\n      : {v: [17, 21]}')
             argv = ['--yes', '--plan-only', '--cluster', 'qs-eval', '--repository', 'example/service',
                     '--profile', 'delivery', '--generate-manifest']
             inputs = (['--release', 'latest', '--model-upstream', str(self.upstream)],
@@ -925,8 +929,10 @@ class QuickstartFlowTests(Fixture):
                     patch.object(init, 'checkout', return_value=contextlib.nullcontext(root)), \
                     patch.object(quickstart, 'seam', side_effect=lambda name: original(name) if name == 'manifest'
                                  else unexpected), contextlib.redirect_stderr(io.StringIO()):
-                for job in jobs:
-                    (workflows / 'test.yml').write_text('on: [pull_request]\njobs:\n  build:\n    ' + job + '\n')
+                bodies = ['\n    ' + job for job in jobs]
+                flow = '{name: Unit, runs-on: ubuntu-latest}'
+                for job in bodies + [' ' + flow, '\n    ' + flow]:
+                    (workflows / 'test.yml').write_text('on: [pull_request]\njobs:\n  build:' + job + '\n')
                     for options in inputs:
                         with self.subTest(options=options, job=job):
                             with self.assertRaisesRegex(ValueError, 'init-manifest --check <context>'):

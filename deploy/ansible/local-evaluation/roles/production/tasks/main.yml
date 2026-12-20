@@ -30,7 +30,7 @@
                             '--ignore-not-found', '-o', 'jsonpath={.spec.template.spec.volumes[?(@.name=="data")]}'] }}
   changed_when: false
   register: ai_sdlc_production_data_volumes
-  loop: "{{ ai_sdlc_production_modules }}"
+  loop: "{{ ai_sdlc_production_modules | selectattr('database_service', 'defined') | list }}"
   loop_control:
     label: "{{ item.database_service }}"
 
@@ -49,7 +49,7 @@
 
 - name: Check every database for retained storage without its Secret before bootstrap
   ansible.builtin.include_tasks: database-guard.yml
-  loop: "{{ ai_sdlc_production_modules }}"
+  loop: "{{ ai_sdlc_production_modules | selectattr('database_service', 'defined') | list }}"
   loop_control:
     loop_var: ai_sdlc_production_module
     label: "{{ ai_sdlc_production_module.name }}"

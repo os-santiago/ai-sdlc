@@ -1,0 +1,16 @@
+# The delivery controller's image PipelineRuns
+# (docs/operations/delivery-controller.md), rendered into
+# templates/delivery.yaml's ai-sdlc-delivery-controller-pipelineruns policy
+# and evaluated with CEL in internal/tektontasks/delivery_image_cel_test.go.
+# __IMAGE_PATHS__ maps each manifest delivery module (its name, the image
+# repository) to the module directory it is built from: its
+# delivery.modules[].path, or its name (project.DeliveryModule.Source).
+# Exactly one module and one path parameter, checked here rather than left
+# to Tekton's parameter validation.
+- expression: >-
+    variables.pipeline != 'ai-sdlc-maven-image' ||
+    (variables.params.filter(m, m.name == 'module').size() == 1 &&
+     variables.params.filter(p, p.name == 'path').size() == 1 &&
+     variables.params.exists(m, m.name == 'module' && m.value in __IMAGE_PATHS__ &&
+       variables.params.exists(p, p.name == 'path' && p.value == __IMAGE_PATHS__[m.value])))
+  message: the delivery controller builds a manifest delivery module's image from that module's own directory

@@ -1,3 +1,4 @@
+import http.client
 import json
 import subprocess
 from types import SimpleNamespace
@@ -99,3 +100,57 @@ class GitHubClientTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+class OpenPublicationPullsTests(unittest.TestCase):
+    """#1508: the read-only list of open ai-sdlc pull requests the upgrade
+    guard reads."""
+
+    @staticmethod
+    def pull(number, ref, repo=REPO):
+        return {'number': number, 'title': 'secret title', 'body': 'secret body',
+                'head': {'ref': ref, 'repo': {'full_name': repo}}}
+
+    def test_only_publication_branches_of_the_repository_are_listed(self):
+        branch = 'ai-sdlc/issue-5-' + 'a' * 32
+        pulls = [self.pull(7, branch), self.pull(8, 'feature/x'), self.pull(9, branch, 'someone/fork'),
+                 self.pull(10, 'ai-sdlc/issue-12-' + 'b' * 32), self.pull(11, 'ai-sdlc/issue-5-' + 'A' * 32),
+                 {'number': 12, 'head': None}, 'not-an-object']
+        paths = []
+        with patch.object(client, '_get', side_effect=lambda token, path, shape: paths.append(path) or pulls):
+            found = client.open_publication_pulls(TOKEN, REPO)
+        self.assertEqual(found, [{'pullRequest': 7, 'issue': 5}, {'pullRequest': 10, 'issue': 12}])
+        self.assertEqual(paths, ['/repos/example/project/pulls?state=open&sort=created&direction=asc&per_page=100&page=1'])
+        self.assertNotIn('secret', json.dumps(found))
+
+    def test_a_truncated_response_is_the_sanitized_refusal(self):
+        class Truncated:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size):
+                raise http.client.IncompleteRead(b'[', 10)
+
+        class Opener:
+            def open(self, request, timeout):
+                return Truncated()
+        with patch.object(client.urllib.request, 'build_opener', return_value=Opener()):
+            with self.assertRaisesRegex(ValueError, '^GitHub client validation failed'):
+                client.open_publication_pulls(TOKEN, REPO)
+
+    def test_pages_are_bounded_and_scope_is_checked_before_requests(self):
+        full = [self.pull(n, 'feature/x') for n in range(100)]
+        with patch.object(client, '_get', return_value=full) as get:
+            with self.assertRaisesRegex(ValueError, 'More open pull requests'):
+                client.open_publication_pulls(TOKEN, REPO)
+        self.assertEqual(get.call_count, client.MAX_PULL_PAGES)
+        with patch.object(client, '_get') as get:
+            for repo in ('../project', 'example/project?x=1'):
+                with self.assertRaises(ValueError):
+                    client.open_publication_pulls(TOKEN, repo)
+            get.assert_not_called()

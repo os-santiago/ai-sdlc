@@ -259,6 +259,21 @@ dependencyCache renders "true" when project.manifestJSON declares a
 verification.dependencies object, else nothing. The verification controller
 then may read (only read) the sealed dependency cache claims.
 */}}
+{{/*
+The format step (issue #1512): "true" in verification mode when the installed
+project manifest declares verification.format and candidate.formatStep is not
+false. Only then does the execution controller get its Role in
+ai-sdlc-verifiers and the variable that enables format pods.
+*/}}
+{{- define "ai-sdlc-k8s-runtime.formatStep" -}}
+{{- if and (eq .Values.runtime.mode "verification") (ne (toString .Values.candidate.formatStep) "false") -}}
+{{- with .Values.project.manifestJSON -}}
+{{- $m := fromJson . -}}
+{{- if and (kindIs "map" (get $m "verification")) (kindIs "map" (get (get $m "verification") "format")) -}}true{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "ai-sdlc-k8s-runtime.dependencyCache" -}}
 {{- with .Values.project.manifestJSON -}}
 {{- $m := fromJson . -}}

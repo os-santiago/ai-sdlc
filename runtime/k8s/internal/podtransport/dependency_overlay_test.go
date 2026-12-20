@@ -59,6 +59,10 @@ func TestDependencyOverlayRunShape(t *testing.T) {
 			*n = "deps-overlay-" + strings.Repeat("c", 32) + "-0a1b2c"
 		},
 		"long suffix": func(_ *DependencyOverlayRequest, n *string) { *n += "0" },
+		"platform list grammar": func(r *DependencyOverlayRequest, _ *string) {
+			r.PlatformDependencies = "bom:g:a:1\ndep:g:b:jar:-:system:1"
+		},
+		"platform list without bom": func(r *DependencyOverlayRequest, _ *string) { r.PlatformDependencies = "dep:g:b:jar:-:compile:-" },
 	} {
 		r, n := overlayRequestFixture(), name
 		change(&r, &n)
@@ -70,6 +74,18 @@ func TestDependencyOverlayRunShape(t *testing.T) {
 	r.AccessMode = "ReadWriteMany"
 	if DependencyOverlayRun(r, name) == nil {
 		t.Fatal("shared storage refused")
+	}
+	// A platform move (issue #1499) adds its dependency list as a sixth
+	// parameter, and only then.
+	r = overlayRequestFixture()
+	r.PlatformDependencies = "bom:io.quarkus.platform:quarkus-bom:3.33.5\ndep:io.quarkus:quarkus-arc:jar:-:compile:-"
+	run := DependencyOverlayRun(r, name)
+	if run == nil {
+		t.Fatal("platform dependency list refused")
+	}
+	params := run["spec"].(map[string]any)["params"].([]any)
+	if len(params) != 6 || params[5].(map[string]any)["name"] != "platform-dependencies" || params[5].(map[string]any)["value"] != r.PlatformDependencies {
+		t.Fatalf("platform parameter: %v", params[5:])
 	}
 }
 

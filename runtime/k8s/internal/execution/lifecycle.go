@@ -44,6 +44,11 @@ type Lifecycle struct {
 	stopped   bool
 	model     *lifecycleModel
 	captured  bool
+	// formatter runs a manifest's formatter before capture (format.go),
+	// nil when the installation does not enable format pods; format is
+	// the attempt capture decides, nil without one.
+	formatter formatter
+	format    *formatAttempt
 }
 
 // EffectInput contains only immutable copies and previously acknowledged UIDs.

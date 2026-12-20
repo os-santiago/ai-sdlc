@@ -325,6 +325,16 @@ func TestFactoryClassifiesEveryCategory(t *testing.T) {
 			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", C, "").
 				stage(1, "merge", S, "revoked", "reason", "revoked")
 		}, OutcomeFailed, "merge-stopped", "revoked", "merge", "", nil, false},
+		{"stranded pull request superseded", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", C, "").
+				add(time.Minute, 1, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, "reason", "review-configuration").
+				add(time.Hour, 1, "merge", "superseded", S, DiagnosticMergeSuperseded, "reason", "review-configuration")
+		}, OutcomeFailed, "merge-stopped", DiagnosticMergeSuperseded, "merge", "", nil, false},
+		{"stranded supersession uncertain", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", C, "").
+				add(time.Minute, 1, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, "reason", "recipe").
+				add(time.Hour, 1, "merge", "superseded", S, DiagnosticMergeSupersessionUncertain, "reason", "recipe")
+		}, OutcomeFailed, "merge-stopped", DiagnosticMergeSupersessionUncertain, "merge", "", nil, false},
 		{"quarantined publication", func(b *fb) {
 			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", S, "uncertain", "reason", "uncertain").
 				add(0, 1, "publication", "pull-request", flowevent.KindQuarantined, "unresolved-effect", "reason", "uncertain")

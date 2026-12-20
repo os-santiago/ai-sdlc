@@ -102,7 +102,22 @@ LOCK_SUFFIX = '.ai-sdlc-up.lock'
 # CLUSTER_EGRESS entries up added (and each node's last measured address).
 # It sits in the same file as the allowlist, so both change in one atomic
 # replace and can never disagree.
-STATE_PREFIX = '# ai-sdlc-up managed CLUSTER_EGRESS entries (do not edit): '
+STATE_STEM = '# ai-sdlc-up managed CLUSTER_EGRESS '
+STATE_PREFIX = STATE_STEM + 'entries (do not edit): '
+# A line that, once case-folded and stripped of everything but [0-9a-z], still
+# holds either distinctive phrase of the header is a candidate header. It is
+# refused unless it is exactly STATE_PREFIX + JSON, so a damaged header, or one
+# joined to another line, never reads as absent. Each phrase is long enough that
+# ordinary variables, paths and prose don't contain it; damaging both at once
+# leaves nothing recognizable, which matches main.
+_STATE_MARKER_WORDS = ('aisdlcupmanaged', 'clusteregressentriesdonotedit')
+
+
+def _is_state_marker(line):
+    folded = re.sub(r'[^0-9a-z]', '', line.casefold())
+    return any(word in folded for word in _STATE_MARKER_WORDS)
+
+
 UID_RANGE_ANNOTATION = 'openshift.io/sa.scc.uid-range'
 DRIFT = 'model-bridge-egress-drift'
 INCOMPLETE = 'model-bridge-egress-incomplete'
@@ -403,6 +418,78 @@ def read_state(text):
     return owners
 
 
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate field')
+    return result
+
+
+def managed_owners(text):
+    """Mutation requires a complete ownership map. Never salvage a partial one."""
+    lines = [line for line in text.splitlines() if _is_state_marker(line)]
+    if not lines:
+        return {}
+    try:
+        if len(lines) != 1 or not lines[0].startswith(STATE_PREFIX):
+            raise ValueError
+        doc = json.loads(lines[0][len(STATE_PREFIX):], object_pairs_hook=_unique_fields)
+        if not isinstance(doc, dict) or not isinstance(doc.get('owners'), dict):
+            raise ValueError
+        version = doc.get('version')
+        if type(version) is not int or version != 1:
+            raise ValueError
+        for uid, owner in doc['owners'].items():
+            if not uid.strip() or not isinstance(owner, dict) or not isinstance(owner.get('cluster'), str):
+                raise ValueError
+            entries, nodes = owner.get('entries'), owner.get('nodes', {})
+            if not isinstance(entries, list) or not isinstance(nodes, dict):
+                raise ValueError
+            for entry in entries:
+                if not isinstance(entry, str):
+                    raise ValueError
+                ipaddress.ip_network(entry)
+            if any(not _host_network(address) for address in nodes.values()):
+                raise ValueError
+        return doc['owners']
+    except (ValueError, RecursionError):
+        raise ValueError('The managed CLUSTER_EGRESS state is unreadable; repair it before retrying '
+                         '(only the header line may contain "ai-sdlc-up managed" or '
+                         '"CLUSTER_EGRESS entries (do not edit)")') from None
+
+
+def prune_owner(config, uid, *, plan):
+    """Retire only this UID, even in exact mode. Retry interrupted activation
+    before the caller discards the local record needed to identify the owner."""
+    bridge = settings(config)
+    real = os.path.realpath(bridge['envFile'])
+    marker = real + PENDING_SUFFIX
+    with contextlib.nullcontext() if plan else env_lock(real):
+        text, current = read_env(real)
+        owners = managed_owners(text)
+        mine = owners.pop(uid, None)
+        removed = set()
+        if mine is not None:
+            if mine['cluster'] != config['cluster']:
+                raise ValueError('Bridge owner name differs from the installer record; refusing')
+            protected = normalized(bridge['additionalCIDRs'])
+            for owner in owners.values():
+                protected.update(normalized(owner['entries']))
+            removed = normalized(mine['entries']).intersection(current or []) - protected
+        restart = mine is not None or os.path.exists(marker)
+        report = {'clusterUID': uid, 'removed': _sort_networks(removed), 'restart': restart}
+        if plan or not restart:
+            return report
+        if mine is not None:
+            rendered = render_env(text, [entry for entry in current or [] if entry not in removed], owners)
+            check_size(rendered, real)
+            _atomic_write(marker, b'', os.stat(real))
+            write_env(real, text, rendered)
+        Host().restart(bridge['service'])
+        os.unlink(marker)
+        return report
+
+
 def _sort_networks(networks):
     return sorted(set(networks), key=lambda n: (ipaddress.ip_network(n).version, ipaddress.ip_network(n)))
 
@@ -450,13 +537,12 @@ def plan_allowlist(current, owners, cluster_uid, cluster_name, desired, nodes, e
     Returns (networks, owners, summary)."""
     current = set(current or [])
     owners = {uid: dict(owner) for uid, owner in owners.items()}
-    previous = set(owners.get(cluster_uid, {}).get('entries', []))
+    previous = normalized(owners.get(cluster_uid, {}).get('entries', []))
     others = set()
     for uid, owner in owners.items():
         if uid != cluster_uid:
             # An entry removed by hand stays removed.
-            owner['entries'] = sorted(set(owner['entries']) & current)
-            others |= set(owner['entries'])
+            others |= normalized(owner['entries']) & current
     foreign = current - previous - others
     desired = set(desired)
     if exact:
@@ -466,7 +552,6 @@ def plan_allowlist(current, owners, cluster_uid, cluster_name, desired, nodes, e
         # later run never removes what up did not add.
         mine = desired - foreign
         final = desired | others | foreign
-    owners = {uid: owner for uid, owner in owners.items() if owner['entries']}
     owners[cluster_uid] = {'cluster': cluster_name, 'entries': _sort_networks(mine), 'nodes': dict(sorted(nodes.items()))}
     summary = {'mode': 'exact' if exact else 'merge'}
     if current - final:
@@ -935,7 +1020,7 @@ class Bridge:
             raise ValueError('modelBridge needs write access to ' + path + ' and its directory, and systemctl restart '
                              + self.bridge['service'] + ': run up as root, or remove modelBridge and update '
                              + VARIABLE + ' by hand (' + DOCS + ')')
-        read_env(real)
+        self.owners = managed_owners(read_env(real)[0])
         if shutil.which('systemctl') is None or not self.host.loaded(self.bridge['service']):
             raise ValueError('modelBridge.service ' + self.bridge['service'] + ' is not a loaded systemd unit on this host')
         if with_host and self.bridge['admitInstallerHost']:
@@ -950,7 +1035,7 @@ class Bridge:
         report = {}
         for node in skipped:
             if node in recorded:
-                nodes[node] = recorded[node]
+                nodes[node] = _host_network(recorded[node])
                 report[node] = {'kept': recorded[node], 'note': 'cordoned, tainted or NotReady: its last measured '
                                                                 'address is kept until it can be measured again'}
             else:
@@ -972,7 +1057,9 @@ class Bridge:
         marker = self.real + PENDING_SUFFIX
         with env_lock(self.real, self.host.clock, self.host.sleep):
             text, current = read_env(self.real)
-            owners = read_state(text)
+            owners = managed_owners(text)
+            if self.exact and owners.keys() - {cluster_uid}:
+                raise ValueError('Exact allowlist would remove other owners; use merge or prune explicitly')
             desired, nodes, skipped = self._entries(owners, cluster_uid, probe.skipped, with_host)
             removable = removable_entries(owners, cluster_uid, current, self.exact)
             before = drift(self.nodes.values(), current, desired, removable)

@@ -50,9 +50,13 @@ type RefreshRequest struct {
 	RunID      string
 	Repository string
 	Revision   string
-	Module     string
-	Services   []string
-	MavenArgs  []string
+	// Module names the delivery module (the run's target label).
+	Module string
+	// Path is the module directory the fill resolves: a tekton.modules key,
+	// "." for a root module. Empty: Module.
+	Path      string
+	Services  []string
+	MavenArgs []string
 	// Browser runs the -browser variant (the Playwright image's Maven).
 	Browser bool
 }
@@ -73,10 +77,18 @@ func (r RefreshRequest) pipeline() string {
 	return DependencyPipeline
 }
 
+// directory is the module directory the fill resolves.
+func (r RefreshRequest) directory() string {
+	if r.Path != "" {
+		return r.Path
+	}
+	return r.Module
+}
+
 func (r RefreshRequest) validate() error {
 	if !dnsLabel.MatchString(r.Name) || len(r.Name) > 40 || !strings.HasPrefix(r.RunID, "delivery-") || len(r.RunID) < len("delivery-")+40 ||
 		!repoPattern.MatchString(r.Repository) || !sha40.MatchString(r.Revision) || !dnsLabel.MatchString(r.Module) ||
-		!project.TektonServiceList(r.Services) || !project.TektonMavenArgs(r.MavenArgs) {
+		!project.TektonTargetPath(r.directory(), true) || !project.TektonServiceList(r.Services) || !project.TektonMavenArgs(r.MavenArgs) {
 		return ErrPipeline
 	}
 	return nil
@@ -121,7 +133,7 @@ func (r RefreshRequest) PipelineRun() (map[string]any, error) {
 		},
 		"spec": map[string]any{
 			"pipelineRef": map[string]any{"name": r.pipeline()},
-			"params": []any{param(paramRepository, r.Repository), param(paramRevision, r.Revision), param(paramModule, r.Module),
+			"params": []any{param(paramRepository, r.Repository), param(paramRevision, r.Revision), param(paramModule, r.directory()),
 				param(paramServices, strings.Join(r.Services, ",")), param(paramMavenArgs, args), param(paramMirror, ""),
 				param(paramResolution, resolutionNoTests)},
 			"timeouts":        map[string]any{"pipeline": pipelineTimeout},
@@ -156,7 +168,9 @@ func NeedsRefresh(enabled bool, globs, changed []string) bool {
 // variant, each waited for. It returns "" when the run continues, or the
 // terminal state.
 func (c *Controller) refresh(ctx context.Context, inst Installed, module project.DeliveryModule, run *store.DeliveryRun) (string, error) {
-	entry, ok := inst.Tekton[module.Name]
+	// The fill targets the module directory (a root module's "."), the
+	// tekton.modules key its entry is declared under.
+	entry, ok := inst.Tekton[module.Source()]
 	if !ok {
 		// Manifest validation requires a tekton.modules entry for every
 		// delivery module; without one nothing was sent.
@@ -191,7 +205,7 @@ func (c *Controller) refresh(ctx context.Context, inst Installed, module project
 			kind = store.EffectDependencyRefreshBrowser
 		}
 		request := RefreshRequest{Name: RefreshRunName(run.ID, browser), RunID: run.ID, Repository: run.Repository, Revision: run.SourceSHA,
-			Module: module.Name, Services: entry.Services, MavenArgs: entry.MavenArgs, Browser: browser}
+			Module: module.Name, Path: module.Source(), Services: entry.Services, MavenArgs: entry.MavenArgs, Browser: browser}
 		if state, err := c.refreshOnce(ctx, run, kind, request); state != "" {
 			return state, err
 		}

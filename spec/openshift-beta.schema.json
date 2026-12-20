@@ -766,7 +766,77 @@
               "description": "Where up writes the project manifest variant it installs, by path (resolved against the file; never inside the state directory, which down deletes); default <file stem>.project-manifest.openshift.json beside the file"
             }
           }
+        },
+        "repository": {
+          "type": "string",
+          "maxLength": 201,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$",
+          "description": "With catalog and modules: the source repository of the production modules (ai_sdlc_production_repository); default the role's quarkus-super-heroes"
+        },
+        "catalog": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^runtime/k8s/deploy/tekton-ci/projects/[a-z0-9][a-z0-9._-]{0,99}\\.json$",
+          "description": "With repository and modules: the committed Tekton CI catalog of that repository (ai_sdlc_production_project)"
+        },
+        "modules": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "description": "With repository and catalog: the modules the production role deploys (ai_sdlc_production_modules), without a database (docs/operations/production-delivery.md#another-repository)",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "port",
+              "smoke"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 63,
+                "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+                "not": {"pattern": "\\n"},
+                "description": "The image repository, Deployment and Service name (an RFC 1035 label without consecutive hyphens)"
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "The module directory, a supported module of the catalog: \".\" for a root module; default the name"
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "smoke": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/[A-Za-z0-9/_.-]*$",
+                "description": "The API path the role and the liveness probe check"
+              },
+              "page": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^(/[A-Za-z0-9/_.-]*)?$",
+                "description": "A path whose answer contains <html; default /; empty: no page check"
+              },
+              "nodePort": {
+                "type": "integer",
+                "minimum": 30000,
+                "maximum": 32767,
+                "description": "nodeport exposure only (required there)"
+              }
+            }
+          }
         }
+      },
+      "dependentRequired": {
+        "repository": ["catalog", "modules"],
+        "catalog": ["repository", "modules"],
+        "modules": ["repository", "catalog"]
       },
       "allOf": [
         {

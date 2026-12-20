@@ -52,6 +52,17 @@ class FetchError(RuntimeError):
     """A provider read failed or exceeded a bound. Messages never carry response bodies."""
 
 
+class NotFound(FetchError):
+    """The API answered HTTP 404: the path does not exist at that revision."""
+
+
+def _complete(raw, length, limit, what):
+    """A body shorter than a declared Content-Length is a truncated transfer, even when the bounded
+    read raised nothing (a body above the bound is refused by the caller's size check)."""
+    if length.isdigit() and len(raw) < min(int(length), limit + 1):
+        raise FetchError(f'{what} was truncated')
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -98,7 +109,7 @@ class GitHub:
         self._opener = opener or urllib.request.build_opener(_NoRedirect())
         self._agent = user_agent
 
-    def _request(self, method, path, body=None, accept='application/vnd.github+json'):
+    def _request(self, method, path, body=None, accept='application/vnd.github+json', max_bytes=MAX_PAGE_BYTES):
         if not path.startswith('/') or '//' in path or '..' in path:
             raise FetchError('Invalid API path')
         headers = {'Accept': accept, 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': self._agent}
@@ -111,16 +122,19 @@ class GitHub:
         req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
         try:
             with self._opener.open(req, timeout=30) as response:
-                raw = response.read(MAX_PAGE_BYTES + 1)
+                raw = response.read(max_bytes + 1)
                 link = response.headers.get('Link', '') if response.headers else ''
+                length = (response.headers.get('Content-Length') if response.headers else None) or ''
                 status = response.status
         except urllib.error.HTTPError as error:
             error.close()
-            raise FetchError(f'GitHub {method} {path.split("?")[0]} failed with HTTP {error.code}') from None
-        except (OSError, ValueError):
+            failure = NotFound if error.code == 404 else FetchError
+            raise failure(f'GitHub {method} {path.split("?")[0]} failed with HTTP {error.code}') from None
+        except (OSError, ValueError, http.client.HTTPException):  # IncompleteRead on a truncated response
             raise FetchError(f'GitHub {method} {path.split("?")[0]} failed') from None
-        if len(raw) > MAX_PAGE_BYTES:
+        if len(raw) > max_bytes:
             raise FetchError('GitHub response exceeded the size bound')
+        _complete(raw, length, max_bytes, 'The GitHub response')
         return status, raw, link
 
     def get_json(self, path, accept='application/vnd.github+json'):
@@ -150,6 +164,13 @@ class GitHub:
             items.extend(value)
             path = next_page(link)
         return items
+
+    def get_raw(self, path, max_bytes=MAX_PAGE_BYTES):
+        """A file's raw content (contents API with the raw media type), bounded."""
+        _, raw, _ = self._request('GET', path, accept='application/vnd.github.raw', max_bytes=max_bytes)
+        if len(raw) > max_bytes:
+            raise FetchError('GitHub file exceeded the size bound')
+        return raw
 
     def post_json(self, path, body):
         status, raw, _ = self._request('POST', path, body=body)
@@ -280,30 +301,33 @@ def fetch_file(path, repository, name=None):
         return envelope('file', repository, label, 'text', text)
 
 
-def download_report(url, token=None, opener=None, what='Report'):
+def download_report(url, token=None, opener=None, what='Report', max_bytes=None, accept='application/json',
+                    seconds=None):
     """One bounded GET of an operator-configured HTTPS URL. Redirects are refused, so the token is
     only ever sent to that URL. Errors name the host and status only: never the body, the query
-    or the token."""
+    or the token. max_bytes and seconds default to MAX_REPORT_BYTES and REPORT_SECONDS."""
+    max_bytes = MAX_REPORT_BYTES if max_bytes is None else max_bytes
+    seconds = REPORT_SECONDS if seconds is None else seconds
     parts = urllib.parse.urlsplit(url if isinstance(url, str) else '')
     if not REPORT_URL.fullmatch(url or '') or parts.username or parts.password or not parts.hostname:
         raise FetchError(f'{what} URL must be an https:// URL without credentials or fragment')
     if token is not None and not BEARER.fullmatch(token):
         raise FetchError('Invalid bearer token format')
     host = parts.hostname
-    headers = {'Accept': 'application/json', 'User-Agent': 'ai-sdlc-vulnerability-intake'}
+    headers = {'Accept': accept, 'User-Agent': 'ai-sdlc-vulnerability-intake'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
     request = urllib.request.Request(url, headers=headers, method='GET')
     opener = opener or urllib.request.build_opener(_NoRedirect())
     try:
-        with opener.open(request, timeout=REPORT_SECONDS) as response:
+        with opener.open(request, timeout=seconds) as response:
             status = response.status
             length = (response.headers.get('Content-Length') if response.headers else None) or ''
             if status != 200:
                 raise FetchError(f'{what} from {host} returned HTTP {status}')
-            if length.isdigit() and int(length) > MAX_REPORT_BYTES:
+            if length.isdigit() and int(length) > max_bytes:
                 raise FetchError(f'{what} from {host} exceeds the size bound')
-            raw = response.read(MAX_REPORT_BYTES + 1)
+            raw = response.read(max_bytes + 1)
     except FetchError:
         raise
     except urllib.error.HTTPError as error:
@@ -311,8 +335,9 @@ def download_report(url, token=None, opener=None, what='Report'):
         raise FetchError(f'{what} from {host} failed with HTTP {error.code}') from None
     except (OSError, ValueError, http.client.HTTPException):
         raise FetchError(f'{what} from {host} could not be read') from None
-    if len(raw) > MAX_REPORT_BYTES:
+    if len(raw) > max_bytes:
         raise FetchError(f'{what} from {host} exceeds the size bound')
+    _complete(raw, length, max_bytes, f'{what} from {host}')
     return raw
 
 
@@ -340,6 +365,17 @@ def fetch_lightwell(repository, report=None, url=None, token_file=None, opener=N
         raise FetchError('The Lightwell report is not a CSAF 2.0 VEX or security advisory document')
     return envelope('lightwell', repository, re.sub(r'[^A-Za-z0-9_.-]', '-', name)[:96] or 'lightwell-csaf-vex',
                     'csaf-vex', data)
+
+
+def read_repository_file(client, repository, revision, path, max_bytes):
+    """One file of the repository at a commit, for the platform upgrade's pom.xml (bounded)."""
+    validate_repository(repository)
+    if not isinstance(revision, str) or not schema.REVISION.fullmatch(revision):
+        raise FetchError('Reading a repository file needs the indexed commit')
+    if not isinstance(path, str) or not schema.PATH.fullmatch(path) or ' ' in path or any(
+            p in ('.', '..') for p in path.split('/')):
+        raise FetchError('Invalid repository file path')
+    return client.get_raw(f'/repos/{repository}/contents/{urllib.parse.quote(path)}?ref={revision}', max_bytes)
 
 
 def repository_index(client, repository, revision=None):

@@ -41,7 +41,10 @@ spec:
       description: Full commit SHA the build checked out, recorded as the image revision label and tag.
     - name: module
       type: string
-      description: Module directory, a single lowercase path segment; also the image repository name.
+      description: The image repository name, a single lowercase path segment.
+    - name: path
+      type: string
+      description: The module directory maven-build-test built, a relative directory without dot segments, or "." for a root module.
     - name: base-image
       type: string
       description: Runtime base, registry.ai-sdlc-delivery.svc.cluster.local:5000/<name>@sha256:<digest>.
@@ -54,7 +57,7 @@ spec:
   workspaces:
     - name: source
       readOnly: true
-      description: Contains the checkout under source/, with <module>/target/quarkus-app built.
+      description: Contains the checkout under source/, with <path>/target/quarkus-app built.
   results:
     - name: image
       description: The pushed image, registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>@sha256:<digest>.
@@ -97,6 +100,8 @@ spec:
         value: $(params.revision)
       - name: MODULE
         value: $(params.module)
+      - name: MODULE_PATH
+        value: $(params.path)
       - name: BASE_IMAGE
         value: $(params.base-image)
       - name: REGISTRY_ADDRESS
@@ -129,6 +134,14 @@ spec:
           || { echo 'repository must be owner/name' >&2; exit 2; }
         matches "$REVISION" '[0-9a-f]{40}' || { echo 'revision must be a full commit SHA' >&2; exit 2; }
         matches "$MODULE" '[a-z0-9]+([._-][a-z0-9]+)*' || { echo 'module must be one lowercase path segment' >&2; exit 2; }
+        # The directory maven-build-test validated the same way: "." (a root
+        # module) or a relative directory without dot segments.
+        case "$MODULE_PATH" in
+          .) ;;
+          *) matches "$MODULE_PATH" '[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*' \
+               || { echo 'path must be a relative directory' >&2; exit 2; }
+             case "/$MODULE_PATH/" in */./*|*/../*) echo 'path must be a relative directory' >&2; exit 2;; esac;;
+        esac
         matches "$BASE_IMAGE" "$registry/[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*@sha256:[0-9a-f]{64}" \
           || { echo 'base-image must be a delivery registry image pinned by digest' >&2; exit 2; }
         matches "$REGISTRY_ADDRESS" '((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]):[1-9][0-9]{0,4}' \
@@ -139,8 +152,40 @@ spec:
           *'"mavenExitCode":0,'*) ;;
           *) echo 'the build did not succeed (mavenExitCode is not 0); nothing is packaged' >&2; exit 1;;
         esac
-        app="$SOURCE/$MODULE/target/quarkus-app"
-        [ -d "$app" ] && [ ! -L "$app" ] || { echo "no target/quarkus-app in $MODULE" >&2; exit 1; }
+        # Invariant A: walked from the checkout root, every component of a
+        # relative path is a real directory, never a symbolic link, and its name
+        # has no control character (newlines included).
+        walk() {
+          local cur="$1" rest="$2" c
+          while [ -n "$rest" ] && [ "$rest" != . ]; do
+            c="${rest%%/*}"
+            case "$rest" in */*) rest="${rest#*/}";; *) rest=;; esac
+            case "$c" in ''|.|..|*[[:cntrl:]]*) return 1;; esac
+            cur="$cur/$c"
+            [ ! -L "$cur" ] && [ -d "$cur" ] || return 1
+          done
+        }
+        # Invariant B: the exact physical path. The sentinel keeps trailing
+        # newlines that command substitution would otherwise strip; a failed cd
+        # fails the check.
+        physical() {
+          physical_path="$(cd -- "$1" && pwd -P && echo x)" || return 1
+          physical_path="${physical_path%x}"
+          physical_path="${physical_path%?}"
+        }
+        physical "$SOURCE" && src="$physical_path" \
+          && case "$src" in *[[:cntrl:]]*) false;; esac \
+          || { echo 'the checkout is missing or has an unusual name' >&2; exit 1; }
+        dir="$src"
+        [ "$MODULE_PATH" = . ] || dir="$src/$MODULE_PATH"
+        walk "$src" "$MODULE_PATH" && physical "$dir" && [ "$physical_path" = "$dir" ] \
+          || { echo "the module directory $MODULE_PATH is missing, crosses a symbolic link or has a control character" >&2; exit 1; }
+        # The whole artifact directory too: neither target nor target/quarkus-app
+        # may be a symbolic link (for example to another module's build output).
+        app="$dir/target/quarkus-app"
+        walk "$dir" target/quarkus-app && physical "$app" && [ "$physical_path" = "$app" ] \
+          || { echo "no target/quarkus-app of its own in $MODULE_PATH (missing, through a symbolic link or a control character)" >&2; exit 1; }
+        [ -d "$app" ] && [ ! -L "$app" ] || { echo 'target/quarkus-app is missing or a symbolic link' >&2; exit 1; }
         for part in lib app quarkus; do
           [ -d "$app/$part" ] && [ ! -L "$app/$part" ] || { echo "target/quarkus-app/$part is missing" >&2; exit 1; }
         done
@@ -148,7 +193,7 @@ spec:
           || { echo 'target/quarkus-app/quarkus-run.jar is missing' >&2; exit 1; }
         # Only regular files and directories are packaged.
         other="$(find "$app/lib" "$app/app" "$app/quarkus" "$app"/*.jar ! -type f ! -type d -print -quit)"
-        [ -z "$other" ] || { echo "refusing a non-regular file: ${other#"$SOURCE"/}" >&2; exit 1; }
+        [ -z "$other" ] || { echo "refusing a non-regular file: ${other#"$src"/}" >&2; exit 1; }
         jars=()
         for jar in "$app"/*.jar; do
           name="${jar##*/}"

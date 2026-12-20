@@ -9,7 +9,14 @@ provider references. One hidden marker per finding,
     <!-- ai-sdlc-finding: <fingerprint> -->
 
 lets a re-run recognize every finding already filed (open or closed), so it
-never files it twice.
+never files it twice. A platform-upgrade issue also carries one marker for
+its manifest and BOM,
+
+    <!-- ai-sdlc-platform: <manifest> <group:artifact> -->
+
+so that while it is open no second platform upgrade is planned for them: a
+second one would ask to change the same installed BOM version, and the BOM's
+new findings keep the per-package path with a reason instead.
 
 Only report-stated facts and fixed templates reach an issue. Model free
 text never does: the issue is the next agent's task input.
@@ -19,7 +26,9 @@ human triage with a different label. Lockfile dependency updates are handed to
 the deterministic lockfile-update Tekton pipeline, not to generation. A
 manifest-only upgrade (a Maven pom.xml) of one parsed package with a known
 fixed version can be armed for generation when the policy's
-dependencyTrigger enables it; it is off by default.
+dependencyTrigger enables it; it is off by default. BOM-managed Maven
+findings of one module can instead be covered by one platform upgrade of the
+imported BOM (platformUpgrade, vuln_platform), armed under the same gates.
 """
 import copy
 import fnmatch
@@ -27,11 +36,17 @@ import json
 import posixpath
 import re
 
+import vuln_platform as platform_bom
 import vuln_schema as schema
 
 POLICY_SCHEMA = 'ai-sdlc.vulnerability-intake-policy/v1'
 PLAN_SCHEMA = 'ai-sdlc.vulnerability-issue-plan/v1'
 MARKER = re.compile(r'<!-- ai-sdlc-finding: ([0-9a-f]{64}) -->')
+# The manifest and BOM an open platform-upgrade issue reserves (render_platform_upgrade): the
+# manifest in the path character set (checked with clean_path when read) and the group:artifact
+# coordinates in vuln_platform's PACKAGE set.
+PLATFORM_MARKER = re.compile(
+    r'<!-- ai-sdlc-platform: ([A-Za-z0-9._@+/-]{1,1024}) ([A-Za-z0-9_.-]{1,100}:[A-Za-z0-9_.-]{1,100}) -->')
 LABEL = re.compile(r'[^,\n\r]{1,50}')
 MAX_BODY = 60_000
 
@@ -50,6 +65,12 @@ DEFAULT_POLICY = {
     # that exists in the indexed commit, from allowed provider/tool pairs (e.g. "lightwell/csaf-vex").
     # Disposition and confidence follow trigger.dispositions and trigger.minConfidence.
     'dependencyTrigger': {'enabled': False, 'minSeverity': 'high', 'ecosystems': ['maven'], 'allowedSources': []},
+    # Platform (BOM) upgrades of BOM-managed Maven findings (off by default; vuln_platform). One issue per
+    # module and BOM moves the BOM to the lowest release of its major line that fixes the most findings.
+    # It reads the module's pom.xml and the BOM from this Maven repository, and is armed only under the
+    # dependencyTrigger gates.
+    'platformUpgrade': {'enabled': False, 'repository': platform_bom.DEFAULT_REPOSITORY,
+                        'maxCandidates': platform_bom.DEFAULT_MAX_CANDIDATES},
     'labels': {'base': ['security', 'vulnerability-intake'], 'triage': 'needs-triage',
                'dependency': 'dependency-update'},
     # The npm lockfile-update task accepts at most 16 packages per run.
@@ -116,6 +137,8 @@ def load_policy(value=None):
         if unknown:
             raise PolicyError(f'Unknown policy keys {sorted(unknown)}')
         for key, item in value.items():
+            if isinstance(DEFAULT_POLICY[key], dict) and not isinstance(item, dict):
+                raise PolicyError(f'Policy {key} must be an object')
             if isinstance(item, dict):
                 extra = set(item) - set(DEFAULT_POLICY[key])
                 if extra:
@@ -130,6 +153,11 @@ def load_policy(value=None):
             or not isinstance(dependency['allowedSources'], list)
             or not all(isinstance(v, str) and SOURCE.fullmatch(v) for v in dependency['allowedSources'])):
         raise PolicyError('Policy dependencyTrigger values are out of range')
+    upgrade = policy['platformUpgrade']
+    if (type(upgrade['enabled']) is not bool or not isinstance(upgrade['repository'], str)
+            or not platform_bom.REPOSITORY_URL.fullmatch(upgrade['repository'])
+            or type(upgrade['maxCandidates']) is not int or not 1 <= upgrade['maxCandidates'] <= 200):
+        raise PolicyError('Policy platformUpgrade values are out of range')
     if (policy['minSeverity'] not in schema.SEVERITIES or trigger['minSeverity'] not in schema.SEVERITIES
             or not set(trigger['fixTypes']) <= set(schema.FIX_TYPES)
             or not set(trigger['dispositions']) <= set(schema.DISPOSITIONS)
@@ -396,14 +424,29 @@ PROVIDER_NAMES = {'github-code-scanning': 'GitHub code scanning alert', 'dependa
                   'sarif': 'SARIF result', 'file': 'Report finding', 'lightwell': 'Lightwell finding (simulated)'}
 
 
+# Alert pages that a link may point to, built only from the finding's validated repository and an
+# integer alert number; advisory links only from validated GHSA ids. No URL from any input (a
+# provider's html_url, a findings document's url) ever reaches an issue.
+ALERT_PAGES = {'dependabot': 'dependabot', 'github-code-scanning': 'code-scanning'}
+REFERENCE_TOKEN = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+REFERENCE_TOOL = re.compile(r'[A-Za-z0-9_. -]{1,64}')
+
+
 def _references(findings):
     out = []
     for finding in findings:
+        repository = finding['repository'] if schema.REPOSITORY.fullmatch(finding['repository']) else None
         for source in finding['sources']:
-            label = f'{PROVIDER_NAMES[source["provider"]]} {source["tool"]} {source["providerId"]}'
-            out.append(f'- [{schema.clean_text(label, 160)}]({source["url"]})' if source.get('url') else f'- {schema.clean_text(label, 160)}')
+            provider, tool, pid = source['provider'], source['tool'], source['providerId']
+            label = PROVIDER_NAMES[provider] + (f' {tool}' if REFERENCE_TOOL.fullmatch(tool) else '')
+            page = ALERT_PAGES.get(provider)
+            if page and repository and re.fullmatch(r'[1-9][0-9]{0,11}', pid):
+                out.append(f'- [{label} {pid}](https://github.com/{repository}/security/{page}/{pid})')
+            else:
+                out.append(f'- {label}' + (f' {pid}' if REFERENCE_TOKEN.fullmatch(pid) else ''))
         for ghsa in finding['identifiers']['ghsa']:
-            out.append(f'- [{ghsa}](https://github.com/advisories/{ghsa})')
+            if schema.GHSA.fullmatch(ghsa):
+                out.append(f'- [{ghsa}](https://github.com/advisories/{ghsa})')
     unique = list(dict.fromkeys(out))
     if len(unique) > 60:
         unique = unique[:60] + [f'- … and {len(unique) - 60} more references in the triage artifact']
@@ -582,6 +625,268 @@ def render_dependency_upgrade(finding, policy):
             'findings': [finding['fingerprint']], 'severity': finding['severity'], 'kind': 'dependency-upgrade'}
 
 
+def platform_gates(findings, policy):
+    """The dependencyTrigger gates for a platform upgrade covering findings: enabled for Maven,
+    every covered finding from an allowed source and triaged actionable with enough confidence,
+    and the highest covered severity at the gate's minimum. The project contract is checked by plan."""
+    rule, base = policy['dependencyTrigger'], policy['trigger']
+    return (rule['enabled'] and 'maven' in rule['ecosystems']
+            and schema.severity_at_least(schema.severity_max(f['severity'] for f in findings), rule['minSeverity'])
+            and all(f['disposition'] in base['dispositions'] and f['confidence'] >= base['minConfidence']
+                    and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in f['sources'])
+                    for f in findings))
+
+
+def _advisories(findings):
+    ids = []
+    for f in findings:
+        ids += f['identifiers']['ghsa'] or f['identifiers']['cve'] or [s['providerId'] for s in f['sources']]
+    return list(dict.fromkeys(ids))
+
+
+def platform_handoff(manifest, bom, target):
+    coordinates = f'{bom["groupId"]}:{bom["artifactId"]}'
+    if bom['property']:
+        readers = f'the `<version>` of the {_code(coordinates)} import'
+        if bom['plugins']:
+            readers += (' and of the build plugin ' + ', '.join(_code(p) for p in bom['plugins'])
+                        + ', which moves with the platform')
+        change = (f'set the value of the property {_code(bom["property"])} in `<properties>` from {bom["installed"]} '
+                  f'to {target} (it is read only as {readers})')
+    else:
+        change = (f'set the literal `<version>` of the {_code(coordinates)} import in `<dependencyManagement>` from '
+                  f'{bom["installed"]} to {target}')
+    return (f'This is a Maven platform upgrade in {_code(manifest)}: {change}. Change nothing else in '
+            f'{_code(manifest)}: add, remove or pin no dependency, add no `<dependencyManagement>` entry, and change no '
+            'other property, plugin or the parent. Verification accepts only version-only changes; anything else is '
+            'refused as a harness change. No other behavior change.')
+
+
+def render_platform_upgrade(manifest, bom, target, covered, not_fixed, policy, armed):
+    """One upgrade of one imported platform BOM in one module (vuln_platform.select).
+
+    Like the other armed issues it carries no provider prose: coordinates, versions, identifiers and
+    fixed templates only."""
+    module = platform_bom.module_dir(manifest)
+    severity = schema.severity_max(f['severity'] for f in covered)
+    advisories = _advisories(covered)
+    name = bom['artifactId']
+    count = f'fixes {len(advisories)} advisor{"y" if len(advisories) == 1 else "ies"}'
+    title = f'chore(deps): upgrade {name} from {bom["installed"]} to {target} in {module} ({count})'
+    if module == '.' or len(title) > 90:
+        title = f'chore(deps): upgrade {name} from {bom["installed"]} to {target} ({count})'
+    coordinates = f'{bom["groupId"]}:{bom["artifactId"]}'
+    where = (f'the property {_code(bom["property"])} in {_code(manifest)}' if bom['property']
+             else f'the literal import `<version>` in {_code(manifest)}')
+    table = [f'| Package | Severity | Installed | Fixed in | Managed by {bom["installed"]} | Managed by {target} | Advisories |',
+             '| --- | --- | --- | --- | --- | --- | --- |']
+    for f in covered:
+        c = f['component']
+        ids = f['identifiers']['ghsa'][:3] or f['identifiers']['cve'][:3]
+        more = len(f['identifiers']['ghsa'] or f['identifiers']['cve']) - len(ids)
+        table.append(f'| {_code(c["name"])} | {f["severity"]} | {c["versions"][0]} | {c["fixedVersion"]} | '
+                     f'{platform_bom.managed_at(bom, bom["installed"], c["name"])} | '
+                     f'{platform_bom.managed_at(bom, target, c["name"])} | '
+                     f'{", ".join(ids) or "-"}{f" and {more} more" if more > 0 else ""} |')
+    remaining = []
+    if not_fixed:
+        remaining = ['', f'Not fixed by this upgrade (they stay in separate issues):', '',
+                     *[f'- {_code(f["component"]["name"])} {f["component"]["versions"][0]} → ≥ '
+                       f'{f["component"]["fixedVersion"]}: {reason}.' for f, reason in not_fixed]]
+    sources = sorted({f'{s["provider"]}/{s["tool"]}' for f in covered for s in f['sources']})
+    tests = ('' if module == '.' else module + '/') + 'src/test/java/'
+    examples = ('for example `io.netty.util.Version.identify()` for Netty or the Jackson `PackageVersion.VERSION` '
+                'constants')
+    lines = [
+        f'Upgrade the platform BOM {_code(coordinates)} imported by {_code(manifest)} from {bom["installed"]} to '
+        f'{target}. It manages {len(covered)} vulnerable package(s) that the module does not declare with its own '
+        f'version (highest severity {severity}); {target} is the lowest {platform_bom.major(target)}.x release '
+        'whose managed versions fix the most of them. The fix is a version-only change of the manifest, not a '
+        'functional code change.',
+        '',
+        platform_handoff(manifest, bom, target),
+        '',
+        '## Context',
+        '',
+        f'- Module: {_code(module)}',
+        f'- Manifest: {_code(manifest)}',
+        f'- BOM: {_code(coordinates)}, version from {where}',
+        f'- Installed BOM version: {bom["installed"]}',
+        f'- Target BOM version: {target}',
+        f'- Severity: {severity}; reported by: {", ".join(sources)}. Advisory text is kept in the triage artifact.',
+        '',
+        *table,
+        *remaining,
+        '',
+        '## Acceptance criteria',
+        '',
+        f'- In {_code(manifest)}, {where.replace(f" in {_code(manifest)}", "")} is {target} '
+        + (f'(the {_code(coordinates)} import reads it)' if bom['property'] else f'for the {_code(coordinates)} import')
+        + f', and nothing else in {_code(manifest)} changes.',
+        f"- The {_code(module)} module's Maven build, including its existing tests, succeeds with the upgraded BOM.",
+        f'- If a regression test is added, it lives under {_code(tests)}, needs no network, and '
+        f'asserts that the version of a listed package on the test classpath is at least its fixed version ({examples}).',
+        f'- The change is limited to {_code(manifest)} and that optional regression test.',
+        '',
+        '## References',
+        '',
+        *_references(covered),
+        '',
+        f'<!-- ai-sdlc-platform: {manifest} {coordinates} -->',
+        *_markers(covered),
+    ]
+    labels = list(policy['labels']['base']) + [policy['triggerLabel'] if armed else policy['labels']['dependency']]
+    return {'title': _title(title), 'body': '\n'.join(lines) + '\n', 'labels': labels, 'armed': armed,
+            'findings': [f['fingerprint'] for f in covered], 'severity': severity, 'kind': 'platform-upgrade'}
+
+
+def _platform_targets(platform, groups):
+    """The target of each (manifest, BOM index) group, {key: (version, fixed fingerprints)}, and the
+    findings an earlier import shadows, {fingerprint: reason}.
+
+    Maven applies the first import that manages a package. assign() gives a finding to the first
+    import that manages it at the installed versions, but an earlier import planned for an upgrade
+    in the same run may manage it at its target: then that import, not the finding's own BOM,
+    selects the version, so the finding is not covered by its BOM. Removing a finding can change a
+    group's target, so this repeats until no new finding is shadowed (the set only grows)."""
+    shadowed = {}
+    while True:
+        targets = {key: platform_bom.select(platform['manifests'][key[0]]['boms'][key[1]],
+                                            [f for f in members if f['fingerprint'] not in shadowed])
+                   for key, members in groups.items()}
+        found = {}
+        for (manifest, index), members in groups.items():
+            fixed = targets[(manifest, index)][1]
+            for finding in members:
+                if finding['fingerprint'] not in fixed:
+                    continue
+                name = finding['component']['name']
+                for earlier in range(index):
+                    target = targets.get((manifest, earlier), (None,))[0]
+                    if target is None:
+                        continue  # not upgraded: at its installed version it does not manage the package
+                    bom = platform['manifests'][manifest]['boms'][earlier]
+                    managed = next((m for v, m in bom['candidates'] if v == target), {})
+                    if name in managed:
+                        found[finding['fingerprint']] = (
+                            f'{bom["artifactId"]} {target}, imported earlier in {manifest} and upgraded in the same '
+                            f'plan, manages {name} {platform_bom.managed_at(bom, target, name) or "at an unknown version"}'
+                            ', and Maven applies the first import that manages a package')
+                        break
+        if not found:
+            return targets, shadowed
+        shadowed.update(found)
+
+
+def plan_platform(candidates, platform, policy, project, open_upgrades=None):
+    """Platform upgrades for the findings that reach dependency issue planning.
+
+    Returns (issues, covered fingerprints, summary, warnings). Findings not covered keep the
+    per-package path; a reason is recorded for each one in the summary and, when the upgrade
+    does not fix it, in the warnings and the issue body. open_upgrades is
+    existing_platform_upgrades(): while an open platform-upgrade issue exists for a manifest
+    and BOM, that BOM is excluded from planning — a second open issue would ask to change the
+    same installed BOM version — and its findings keep the per-package path with a reason. A
+    manifest that is not a clean path is never planned either: the marker reader rejects it, so
+    its issue could not reserve the BOM."""
+    issues, covered, summary, warnings = [], set(), [], []
+    if not platform:
+        return issues, covered, summary, warnings
+    open_upgrades = open_upgrades or {}
+    groups, skipped, blocked = {}, {}, {}
+    for finding in candidates:
+        manifest = finding['component']['manifest']
+        context = platform['manifests'].get(manifest) if platform_bom.eligible(finding) else None
+        if context is None:
+            continue
+        if not clean_path(manifest):
+            # The platform marker of such an issue is rejected by existing_platform_upgrades (it
+            # stays strict), so an open issue could never reserve the BOM and every run would file
+            # another one: the finding keeps the per-package path instead.
+            skipped.setdefault(manifest, []).append({'finding': finding['id'], 'reason': (
+                'the manifest is not a clean repository path (project cleanPath), so an open '
+                'platform-upgrade issue for it could not reserve its BOM')})
+            continue
+        index, reason = platform_bom.assign(finding, context)
+        if index is None:
+            skipped.setdefault(manifest, []).append({'finding': finding['id'], 'reason': reason})
+            continue
+        bom = context['boms'][index]
+        number = open_upgrades.get((manifest, f'{bom["groupId"]}:{bom["artifactId"]}'))
+        if number is None:
+            groups.setdefault((manifest, index), []).append(finding)
+        else:
+            blocked.setdefault((manifest, index), []).append(finding)
+    targets, shadowed = _platform_targets(platform, groups)
+    for (manifest, index), members in sorted(groups.items()):
+        bom = platform['manifests'][manifest]['boms'][index]
+        target, fixed = targets[(manifest, index)]
+        newest = bom['candidates'][-1][0] if bom['candidates'] else None
+        not_fixed = []
+        for f in members:
+            if f['fingerprint'] in fixed:
+                continue
+            name, line = f['component']['name'], platform_bom.major(bom['installed'])
+            reach = [v for v, managed in bom['candidates'] if platform_bom.fixes(managed.get(name), f)]
+            if f['fingerprint'] in shadowed:
+                reason = shadowed[f['fingerprint']]
+            elif not reach:
+                reason = (f'no {line}.x release of {bom["artifactId"]} after {bom["installed"]} manages {name} at '
+                          f'{f["component"]["fixedVersion"]} or later'
+                          + (f' (the newest, {newest}, manages {platform_bom.managed_at(bom, newest, name)})'
+                             if newest else ''))
+            else:
+                reason = (f'{bom["artifactId"]} {target} manages {name} {platform_bom.managed_at(bom, target, name)}; '
+                          f'the releases that fix it ({reach[0]} first) fix fewer findings')
+            not_fixed.append((f, reason))
+        entry = {'manifest': manifest, 'bom': f'{bom["groupId"]}:{bom["artifactId"]}', 'from': bom['installed'],
+                 'to': target, 'property': bom['property'], 'armed': False, 'covers': [],
+                 'notFixed': [{'finding': f['id'], 'package': f['component']['name'], 'reason': r} for f, r in not_fixed]}
+        for f, reason in not_fixed:
+            warnings.append(f'{manifest}: {f["component"]["name"]} is not fixed by a platform upgrade, {reason}; '
+                            'it keeps the per-package path')
+        if target is None:
+            summary.append(entry)
+            continue
+        chosen = [f for f in members if f['fingerprint'] in fixed]
+        armed = platform_gates(chosen, policy)
+        if armed and not manifest_deliverable(project, manifest):
+            armed = False
+            warnings.append(f'{manifest}: platform upgrade not armed, ' + (
+                'no project contract was given (--project-manifest)' if project is None else
+                'the project contract protects the manifest (harnessGlobs) or does not publish it '
+                '(publication allow/deny)'))
+        issue = render_platform_upgrade(manifest, bom, target, chosen, not_fixed, policy, armed)
+        if len(issue['body']) > MAX_BODY:
+            # One issue cannot carry every covered marker: the findings keep the per-package path
+            # (markers are never truncated, so an issue never silently drops a finding).
+            warnings.append(f'{manifest}: platform upgrade to {target} not planned, its body would exceed '
+                            f'{MAX_BODY} characters; its findings keep the per-package path')
+            entry.update(to=None, notPlanned='body-size')
+            summary.append(entry)
+            continue
+        issues.append(issue)
+        covered |= fixed
+        entry.update(armed=armed, covers=[f['id'] for f in chosen])
+        summary.append(entry)
+    for (manifest, index), members in sorted(blocked.items()):
+        bom = platform['manifests'][manifest]['boms'][index]
+        coordinates = f'{bom["groupId"]}:{bom["artifactId"]}'
+        number = open_upgrades[(manifest, coordinates)]
+        reason = f'{coordinates} already has an open platform-upgrade issue #{number}'
+        summary.append({'manifest': manifest, 'bom': coordinates, 'from': bom['installed'], 'to': None,
+                        'property': bom['property'], 'armed': False, 'covers': [], 'notFixed': [],
+                        'notPlanned': 'open-issue', 'openIssue': number,
+                        'notCovered': [{'finding': f['id'], 'reason': reason} for f in members]})
+        warnings += [f'{manifest}: not covered by a platform upgrade, {reason}; it keeps the per-package path'
+                     for f in members]
+    for manifest, items in sorted(skipped.items()):
+        summary.append({'manifest': manifest, 'bom': None, 'notCovered': items})
+        warnings += [f'{manifest}: not covered by a platform upgrade, {item["reason"]}; it keeps the per-package path'
+                     for item in items]
+    return issues, covered, summary, warnings
+
+
 def render_unfixable(manifest, ecosystem, findings, policy):
     severity = schema.severity_max(f['severity'] for f in findings)
     directory = manifest.rsplit('/', 1)[0] if '/' in manifest else '.'
@@ -624,18 +929,49 @@ def existing_fingerprints(issues, login=None):
     return found
 
 
-def plan(document, existing_issues, policy, project=None):
+def existing_platform_upgrades(issues, login=None):
+    """(manifest, group:artifact) -> issue number of each open platform-upgrade issue.
+
+    An open platform-upgrade issue reserves its manifest and BOM: a second open issue for them
+    would ask to change the same installed BOM version, so plan excludes the BOM while the issue
+    is open. A closed one reserves nothing — its findings keep their own markers and a new upgrade
+    may be planned. With a login, only issues authored by that account count, exactly as with the
+    finding markers."""
+    found = {}
+    for issue in issues:
+        if not isinstance(issue, dict) or 'pull_request' in issue or type(issue.get('number')) is not int:
+            continue
+        if issue.get('state') != 'open':
+            continue
+        if login is not None and ((issue.get('user') or {}).get('login') or '').lower() != login.lower():
+            continue
+        for manifest, bom in PLATFORM_MARKER.findall(issue.get('body') or ''):
+            if clean_path(manifest) and platform_bom.PACKAGE.fullmatch(bom):
+                found.setdefault((manifest, bom), issue['number'])
+    return found
+
+
+def plan(document, existing_issues, policy, project=None, platform=None):
     """The issues to create, in priority order, and what was skipped and why.
 
     With the repository's AI-SDLC project contract, a dependency upgrade is
     armed only when the contract lets the factory change and publish the
-    manifest; otherwise it is filed unarmed with a warning."""
+    manifest; otherwise it is filed unarmed with a warning. With a platform
+    context (vuln_platform.prepare), BOM-managed Maven findings of a module
+    are covered by one platform upgrade per module and BOM instead."""
     schema.validate_document(document)
     if project is not None:
         validate_project(project)
     known = existing_fingerprints(existing_issues, policy['intakeLogin'])
     warnings = [] if policy['intakeLogin'] else [
         'intakeLogin is not set: de-duplication markers are trusted from any issue author']
+    warnings += (platform or {}).get('warnings', [])
+    pending = [f for f in document['findings'] if f['fingerprint'] not in known
+               and schema.severity_at_least(f['severity'], policy['minSeverity'])]
+    platform_issues, covered, platform_summary, platform_warnings = plan_platform(
+        [f for f in pending if f['category'] == 'dependency'], platform, policy, project,
+        existing_platform_upgrades(existing_issues, policy['intakeLogin']))
+    warnings += platform_warnings
     skipped, code, upgrades, deps = [], [], [], {}
     for finding in document['findings']:
         if finding['fingerprint'] in known:
@@ -643,6 +979,8 @@ def plan(document, existing_issues, policy, project=None):
                                                                 f' ({known[finding["fingerprint"]]["state"]})'})
         elif not schema.severity_at_least(finding['severity'], policy['minSeverity']):
             skipped.append({'finding': finding['id'], 'reason': f'severity {finding["severity"]} below policy minimum'})
+        elif finding['fingerprint'] in covered:
+            continue
         elif finding['category'] == 'code':
             code.append(finding)
         elif dependency_triggers(finding, policy) and not manifest_deliverable(project, finding['component']['manifest']):
@@ -659,7 +997,8 @@ def plan(document, existing_issues, policy, project=None):
             c = finding['component']
             deps.setdefault((c['ecosystem'], c['manifest'] or 'unknown-manifest', c['fixedVersion'] is not None),
                             []).append(finding)
-    issues = [render_code(f, policy) for f in code] + [render_dependency_upgrade(f, policy) for f in upgrades]
+    issues = ([render_code(f, policy) for f in code] + [render_dependency_upgrade(f, policy) for f in upgrades]
+              + platform_issues)
     for (ecosystem, manifest, fixable), members in sorted(deps.items()):
         members.sort(key=lambda f: (-schema.SEVERITY_RANK[f['severity']], f['component']['name']))
         if not fixable:
@@ -676,7 +1015,7 @@ def plan(document, existing_issues, policy, project=None):
             raise PolicyError('Rendered issue body exceeds the bound')
     return {'schema': PLAN_SCHEMA, 'repository': document['repository'], 'issues': issues,
             'deferred': [{'title': i['title'], 'findings': i['findings']} for i in deferred], 'skipped': skipped,
-            'warnings': warnings}
+            'warnings': warnings, 'platform': platform_summary}
 
 
 def list_intake_issues(client, repository, policy):

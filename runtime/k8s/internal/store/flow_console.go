@@ -89,13 +89,17 @@ var flowConsoleColumns = map[string][]string{
 	// bounded reason), since when, when it last renewed the hold and when
 	// it released it. The blocking issue is never granted.
 	"intake_lane_holds": {"repository", "issue_number", "reason", "cause", "held_since", "observed_at", "released_at"},
+	// Stranded publications (0084): which publication the merge loop no
+	// longer selects, the closed reason, its supersession state and times.
+	// The pull request, branch and comment ID are never granted.
+	"merge_strandings": {"publication_id", "repository", "issue_number", "reason", "state", "first_observed_at", "observed_at", "finished_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -108,7 +112,9 @@ func FlowConsoleGrants() []string {
 	for _, table := range tables {
 		grants = append(grants, `GRANT SELECT (`+strings.Join(flowConsoleColumns[table], ",")+`) ON `+table+` TO `+FlowConsoleRole)
 	}
-	return grants
+	// The held revision's admission decision (0085): one decision, never
+	// the revision, payload or digest it is matched by.
+	return append(grants, `GRANT EXECUTE ON FUNCTION `+flowConsoleHeldDecision+` TO `+FlowConsoleRole)
 }
 
 // AssertFlowConsole refuses any identity other than the dedicated, unelevated
@@ -157,6 +163,12 @@ type FlowIntakeHold struct {
 	// ReleasedAt is set once the hold ended (the issue was recorded, or a
 	// complete scan no longer held it).
 	ReleasedAt *time.Time
+	// HeldDecision is admission's decision of the held revision itself
+	// (migration 0085, issue #1384): the admission whose issue revision
+	// names the issue's newest admission-only intake revision. It is empty
+	// while that revision is undecided, and when the console cannot read it
+	// (roles provisioned before its grant; FlowJournal.Partial says so).
+	HeldDecision string
 }
 
 type FlowAdmission struct {
@@ -334,6 +346,22 @@ type FlowVerdict struct {
 	Decision  string
 }
 
+// FlowStranding is a publication the merge loop no longer selects because
+// an upgrade changed what its review, generation or verification were
+// recorded under (0084, issue #1508), and its supersession state.
+type FlowStranding struct {
+	PublicationID   string
+	WorkItem        string
+	Attempt         int
+	Repository      string
+	Issue           int
+	Reason          string
+	State           string
+	FirstObservedAt time.Time
+	ObservedAt      time.Time
+	FinishedAt      *time.Time
+}
+
 // FlowJournal is one consistent read of the timeline surface.
 type FlowJournal struct {
 	ObservedAt time.Time
@@ -371,6 +399,9 @@ type FlowJournal struct {
 	// DeliveryClears are the quarantine clears of the listed runs (0064),
 	// read only when the console holds their grant.
 	DeliveryClears []FlowDeliveryClear
+	// Strandings are the stranded publications (0084), read only when the
+	// console holds their grant.
+	Strandings []FlowStranding
 	// Partial says an optional journal (flowConsoleOptionalTables) was not
 	// readable with the console's current grants and was skipped.
 	Partial bool
@@ -452,10 +483,15 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	if readable["delivery_runs"] && readable["delivery_effects"] {
 		r.deliveries(&j, readable["delivery_quarantine_clears"])
 	}
+	heldDecision := false
 	if readable["intake_lane_holds"] {
-		r.intakeHolds(&j)
+		heldDecision = r.heldDecisionReadable()
+		r.intakeHolds(&j, heldDecision)
 	}
-	j.Partial = len(readable) < len(flowConsoleOptionalTables)
+	if readable["merge_strandings"] {
+		r.strandings(&j)
+	}
+	j.Partial = len(readable) < len(flowConsoleOptionalTables) || (readable["intake_lane_holds"] && !heldDecision)
 	if r.err != nil {
 		return FlowJournal{}, ErrFlowJournal
 	}
@@ -529,25 +565,74 @@ func (r *flowReader) intake(j *FlowJournal) {
 	})
 }
 
+// strandings reads the stranded publications observed or finished inside
+// the window, with the work item and attempt of their generation.
+func (r *flowReader) strandings(j *FlowJournal) {
+	r.query(`SELECT s.publication_id,e.work_item_uuid,e.attempt,s.repository,s.issue_number,s.reason,s.state,s.first_observed_at,s.observed_at,s.finished_at
+ FROM merge_strandings s JOIN publication_requests p ON p.id=s.publication_id JOIN execution_requests e ON e.id=p.candidate_id
+ WHERE s.observed_at>=$1 OR s.finished_at>=$1 ORDER BY s.first_observed_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowStranding
+		var finished sql.NullTime
+		if err := rows.Scan(&v.PublicationID, &v.WorkItem, &v.Attempt, &v.Repository, &v.Issue, &v.Reason, &v.State, &v.FirstObservedAt, &v.ObservedAt, &finished); err != nil {
+			return err
+		}
+		if finished.Valid {
+			v.FinishedAt = &finished.Time
+		}
+		j.Strandings = append(j.Strandings, v)
+		return nil
+	})
+}
+
 // intakeHolds reads the holds still active that a scan renewed inside the
 // window, and the holds released inside it. The window is on observed_at
 // (renewed by every scan that still holds the issue), not on held_since: a
 // held issue has no other row, so a hold that began long ago but still waits
 // stays visible. A released hold is read so the console closes its wait.
-func (r *flowReader) intakeHolds(j *FlowJournal) {
-	r.query(`SELECT repository,issue_number,reason,cause,held_since,observed_at,released_at FROM intake_lane_holds
+//
+// With decision, each hold also carries admission's decision of its held
+// revision, matched in the database by the exact revision and generation
+// (flowConsoleHeldDecision): never by timing, since admission may decide an
+// earlier revision after a newer one was recorded.
+func (r *flowReader) intakeHolds(j *FlowJournal, decision bool) {
+	held := `NULL::text`
+	if decision {
+		held = `public.flow_console_held_decision(repository,issue_number)`
+	}
+	r.query(`SELECT repository,issue_number,reason,cause,held_since,observed_at,released_at,`+held+` FROM intake_lane_holds
  WHERE (released_at IS NULL AND observed_at>=$1) OR released_at>=$1 ORDER BY held_since DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowIntakeHold
 		var released sql.NullTime
-		if err := rows.Scan(&v.Repository, &v.Issue, &v.Reason, &v.Cause, &v.HeldSince, &v.ObservedAt, &released); err != nil {
+		var decided sql.NullString
+		if err := rows.Scan(&v.Repository, &v.Issue, &v.Reason, &v.Cause, &v.HeldSince, &v.ObservedAt, &released, &decided); err != nil {
 			return err
 		}
 		if released.Valid {
 			v.ReleasedAt = &released.Time
 		}
+		v.HeldDecision = decided.String
 		j.IntakeHolds = append(j.IntakeHolds, v)
 		return nil
 	})
+}
+
+// flowConsoleHeldDecision is migration 0085's helper: the decision of one
+// issue's held (newest admission-only) revision, and nothing else.
+const flowConsoleHeldDecision = "public.flow_console_held_decision(text,integer)"
+
+// heldDecisionReadable reports whether the console may call the held
+// revision's decision helper: a schema before 0085 or roles provisioned
+// before its grant read the holds without it.
+func (r *flowReader) heldDecisionReadable() bool {
+	if r.err != nil {
+		return false
+	}
+	var ok bool
+	if err := r.tx.QueryRowContext(r.ctx, `SELECT COALESCE(has_function_privilege(to_regprocedure($1),'EXECUTE'),false)`, flowConsoleHeldDecision).Scan(&ok); err != nil {
+		r.err = err
+		return false
+	}
+	return ok
 }
 
 func (r *flowReader) admissions(j *FlowJournal) {

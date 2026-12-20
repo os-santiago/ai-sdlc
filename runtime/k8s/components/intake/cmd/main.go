@@ -48,6 +48,9 @@ func holdLines(result intake.ScanResult) []string {
 	for _, n := range result.Queued {
 		lines = append(lines, fmt.Sprintf("intake recorded held issue #%d for admission only; it is dispatched once the hold ends and admission accepted it", n))
 	}
+	for _, n := range result.Redelivered {
+		lines = append(lines, fmt.Sprintf("intake recorded issue #%d again as a new generation: the release manager superseded its stranded pull request", n))
+	}
 	for _, n := range result.Refused {
 		lines = append(lines, fmt.Sprintf("intake released issue #%d: admission refused it, so it does not wait for the lane", n))
 	}
