@@ -299,39 +299,50 @@ func (db *DB) StopFeedbackCandidates(ctx context.Context, repository string) ([]
 	return out, nil
 }
 
-// StopFeedbackFailureSummary returns the failure record
-// (verification_failures.summary, at most MaxVerificationFailureBytes) of
-// the newest refused verification of the stopped attempt a verification
-// stop row reports, or nil when the row is not a verification stop or that
-// verification recorded none (a refusal whose installation does not record
-// summaries, an uncertain or expired verification). The caller renders only
-// the record's bounded, validated summary (internal/stopfeedback); a failed
-// read never blocks the comment, which is then sent without it.
-func (db *DB) StopFeedbackFailureSummary(ctx context.Context, f StopFeedback) ([]byte, error) {
+// StopFeedbackOutcome is the enumerated outcome of the stopped attempt's
+// newest failed verification: its stop record's decide reason
+// (VerificationDecisions or VerificationInfrastructureDecisions, "" when it
+// has none) and the verifier's repair hand-off outcome
+// ("terminal-rejection", "not-authorized", ..., "" when it has none). It
+// carries only closed-set values, never a failure summary, test name,
+// message or path (issue #1552).
+type StopFeedbackOutcome struct {
+	Decision string
+	Repair   string
+}
+
+// ReadStopFeedbackOutcome returns the StopFeedbackOutcome of the newest
+// failed verification of the stopped attempt a verification stop row
+// reports, or the zero value when the row is not a verification stop or the
+// attempt has no failed verification. The caller renders only values it
+// recognizes; a failed read never blocks the comment, which is then sent
+// without them.
+func (db *DB) ReadStopFeedbackOutcome(ctx context.Context, f StopFeedback) (StopFeedbackOutcome, error) {
+	var out StopFeedbackOutcome
 	if !f.valid() {
-		return nil, ErrStopFeedback
+		return out, ErrStopFeedback
 	}
 	if f.Stage != StopStageVerification {
-		return nil, nil
+		return out, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
-		return nil, ErrStopFeedback
+		return out, ErrStopFeedback
 	}
-	var record []byte
-	err := db.Pool.QueryRowContext(ctx, `SELECT vf.summary FROM execution_requests r
+	err := db.Pool.QueryRowContext(ctx, `SELECT COALESCE(vs.decision,''), COALESCE(vh.outcome,'') FROM execution_requests r
  JOIN verification_requests v ON v.candidate_id=r.id
- JOIN verification_failures vf ON vf.verification_id=v.id
- WHERE r.repository=$1 AND r.work_item_uuid=$2 AND r.attempt=$3 AND v.state='failed' AND v.reason='comparison-failed'
- ORDER BY v.created_at DESC, v.id DESC LIMIT 1`, f.Repository, f.WorkItem, f.Attempt).Scan(&record)
+ LEFT JOIN verification_stops vs ON vs.verification_id=v.id
+ LEFT JOIN verification_repair_handoffs vh ON vh.verification_id=v.id
+ WHERE r.repository=$1 AND r.work_item_uuid=$2 AND r.attempt=$3 AND v.state='failed'
+ ORDER BY v.created_at DESC, v.id DESC LIMIT 1`, f.Repository, f.WorkItem, f.Attempt).Scan(&out.Decision, &out.Repair)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return StopFeedbackOutcome{}, nil
 	}
-	if err != nil || len(record) < 1 || len(record) > MaxVerificationFailureBytes {
-		return nil, ErrStopFeedback
+	if err != nil {
+		return StopFeedbackOutcome{}, ErrStopFeedback
 	}
-	return record, nil
+	return out, nil
 }
 
 // RecordStopFeedback journals a pending comment for a terminal stop. It

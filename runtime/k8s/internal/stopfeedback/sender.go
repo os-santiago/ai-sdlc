@@ -18,7 +18,7 @@ type Journal interface {
 	StopFeedbackLive(context.Context, store.StopFeedback) (bool, error)
 	ReleaseStopFeedback(context.Context, store.StopFeedback) error
 	FinishStopFeedback(context.Context, store.StopFeedback, string, int64) error
-	StopFeedbackFailureSummary(context.Context, store.StopFeedback) ([]byte, error)
+	ReadStopFeedbackOutcome(context.Context, store.StopFeedback) (store.StopFeedbackOutcome, error)
 }
 
 // Sender records terminal stops and posts at most one journaled comment per
@@ -76,13 +76,13 @@ func (s Sender) Step(ctx context.Context) (string, error) {
 	if err != nil || !ok {
 		return "idle", err
 	}
-	// The failure summary is optional: a failed read (for example a role
-	// provisioned before its grant) sends the comment without it.
-	record, err := s.Journal.StopFeedbackFailureSummary(ctx, row)
+	// The enumerated outcome is optional: a failed read sends the comment
+	// without it.
+	outcome, err := s.Journal.ReadStopFeedbackOutcome(ctx, row)
 	if err != nil {
-		record = nil
+		outcome = store.StopFeedbackOutcome{}
 	}
-	body, err := Render(row, record)
+	body, err := Render(row, outcome)
 	if err != nil {
 		// Never sent: the journal's stop no longer renders.
 		return "superseded", s.Journal.FinishStopFeedback(ctx, row, "superseded", 0)

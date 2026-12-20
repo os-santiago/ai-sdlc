@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 )
@@ -131,7 +130,7 @@ func TestStopFeedbackReportsTheSecondLaneAfterARelabel(t *testing.T) {
 	childVerification := f.verification(child, "comparison-failed", 10)
 	f.handoff(second, parentVerification, "forwarded")
 	f.handoff(second, childVerification, "terminal-rejection")
-	f.failure(childVerification, `{"summary":{"failingTests":["org.acme.GreetingResourceTest#testHelloEndpoint"],"compilerErrors":[],"failureMessages":[{"test":"org.acme.GreetingResourceTest#testHelloEndpoint","message":"Failed to start quarkus"}],"missingDependencies":false,"truncated":false}}`)
+	f.seed(fmt.Sprintf(`INSERT INTO verification_stops(verification_id,decision) VALUES('%s','candidate-failed'),('%s','regression')`, childVerification, parentVerification))
 
 	cs := issueCandidates(f.candidates(), 12)
 	if len(cs) != 1 || cs[0].WorkItem != second || cs[0].Attempt != 2 || cs[0].IntakeGeneration != 2 || cs[0].Stage != StopStageVerification {
@@ -150,14 +149,14 @@ func TestStopFeedbackReportsTheSecondLaneAfterARelabel(t *testing.T) {
 	if live, err := f.sender.StopFeedbackLive(ctx, next); err != nil || !live {
 		t.Fatal("second lane fence", live, err)
 	}
-	// Its comment reads the refused child's failure summary, not the
+	// Its comment reads the refused child's enumerated outcome, not the
 	// parent's, and the first lane (a generation stop) reads none.
-	record, err := f.sender.StopFeedbackFailureSummary(ctx, next)
-	if err != nil || len(record) == 0 || !strings.Contains(string(record), "Failed to start quarkus") {
-		t.Fatal("summary", string(record), err)
+	outcome, err := f.sender.ReadStopFeedbackOutcome(ctx, next)
+	if err != nil || outcome != (StopFeedbackOutcome{Decision: "candidate-failed", Repair: "terminal-rejection"}) {
+		t.Fatal("outcome", outcome, err)
 	}
-	if none, err := f.sender.StopFeedbackFailureSummary(ctx, row); err != nil || none != nil {
-		t.Fatal("generation stop summary", none, err)
+	if none, err := f.sender.ReadStopFeedbackOutcome(ctx, row); err != nil || none != (StopFeedbackOutcome{}) {
+		t.Fatal("generation stop outcome", none, err)
 	}
 	if f.stopState(12, first) != "sent" {
 		t.Fatal("first lane row changed", f.stopState(12, first))
@@ -165,9 +164,8 @@ func TestStopFeedbackReportsTheSecondLaneAfterARelabel(t *testing.T) {
 }
 
 // The release manager reads only the hand-off's verification and outcome
-// and a failed verification's summary (0088 and its grants), never a
-// hand-off payload, a record's digests, or the summary of a verification
-// that did not fail.
+// (0088 and its grant), never a hand-off payload, and never the failure
+// summary: verification_failures stays internal to repair.
 func TestStopFeedbackTerminalReadsAreNarrow(t *testing.T) {
 	f := newStopFixture(t)
 	ctx := context.Background()
@@ -175,32 +173,23 @@ func TestStopFeedbackTerminalReadsAreNarrow(t *testing.T) {
 	item := f.workItem(1, "running")
 	candidate := f.execution(item, 1, "candidate-captured", 0, 20)
 	verification := f.verification(candidate, "comparison-failed", 10)
-	f.failure(verification, `{"summary":{}}`)
-	var n int
-	if err := f.sender.Pool.QueryRow(`SELECT count(*) FROM verification_failures WHERE verification_id=$1`, verification).Scan(&n); err != nil || n != 1 {
-		t.Fatal("release manager cannot read a failed verification's summary", n, err)
-	}
-	for _, q := range []string{`SELECT payload_digest FROM verification_failures LIMIT 1`, `SELECT summary_digest FROM verification_failures LIMIT 1`,
+	f.failure(verification, `{"summary":{"failingTests":["alice@example.invalid"]}}`)
+	for _, q := range []string{`SELECT summary FROM verification_failures LIMIT 1`, `SELECT verification_id FROM verification_failures LIMIT 1`,
 		`SELECT payload FROM verification_repair_handoffs LIMIT 1`, `SELECT payload_digest FROM verification_repair_handoffs LIMIT 1`} {
 		if _, err := f.sender.Pool.Exec(q); err == nil {
 			t.Fatal("release manager read a column it is not granted:", q)
 		}
 	}
-	if _, err := f.recorder.Pool.Exec(`SELECT summary FROM verification_failures LIMIT 1`); err == nil {
-		t.Fatal("admission controller read failure summaries")
-	}
-	// A record whose verification is not a refused comparison is invisible.
-	f.seed(fmt.Sprintf(`UPDATE verification_requests SET reason='uncertain' WHERE id='%s'`, verification))
-	if err := f.sender.Pool.QueryRow(`SELECT count(*) FROM verification_failures WHERE verification_id=$1`, verification).Scan(&n); err != nil || n != 0 {
-		t.Fatal("release manager read the summary of a verification that was not refused", n, err)
+	if _, err := f.sender.Pool.Exec(`SELECT verification_id,outcome FROM verification_repair_handoffs LIMIT 1`); err != nil {
+		t.Fatal("release manager cannot read hand-off outcomes", err)
 	}
 	row := StopFeedback{Repository: f.repository, IssueNumber: 1, WorkItem: item, Attempt: 1, IntakeGeneration: 1, Stage: StopStageVerification,
 		Stop: "verification-refused", StoppedAt: time.Now()}
-	if record, err := f.sender.StopFeedbackFailureSummary(ctx, row); err != nil || record != nil {
-		t.Fatal("summary of an uncertain verification", string(record), err)
+	if outcome, err := f.sender.ReadStopFeedbackOutcome(ctx, row); err != nil || outcome != (StopFeedbackOutcome{}) {
+		t.Fatal("outcome without a stop record or hand-off", outcome, err)
 	}
 	row.WorkItem = "not-a-uuid"
-	if _, err := f.sender.StopFeedbackFailureSummary(ctx, row); err == nil {
+	if _, err := f.sender.ReadStopFeedbackOutcome(ctx, row); err == nil {
 		t.Fatal("invalid row accepted")
 	}
 }

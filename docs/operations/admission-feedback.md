@@ -397,10 +397,12 @@ name, plus the lane's **flow identity**: its work item, attempt, issue
 revision (intake generation) and stop time, all journal values. Each stop
 comment says it is the current stop for the issue and replaces any earlier
 stop comment there, so a reader can tell it from a stale comment of an
-earlier lane (issue #1552). A refused verification's comment also carries
-the refusal's [bounded failure summary](#verification-failure-summary). The
-comment **never contains issue text, model or generator output, SCC output or
-raw test reports**. The stop name itself is chosen by fixed rules from
+earlier lane (issue #1552). A verification stop's comment also names the
+verification's [enumerated outcome](#verification-outcome). The comment
+**never contains issue text, model or generator output, SCC output, test
+names, test or compiler messages, paths, or the verification failure
+summary**: the issue is public, and the failure summary stays internal to
+repair. The stop name itself is chosen by fixed rules from
 enumerated journal values, never by a model. Example:
 
 ```markdown
@@ -514,7 +516,10 @@ each work item:
   `no-test-report`, `exhausted`, `stale` or `expired`), or when the original
   attempt's request has expired (a verification repair is derived only
   before then). A refusal decided terminal by the first two rules counts
-  once its last activity is 5 minutes old (the generation settle window); one
+  once its last activity (the verification's creation or lease end, not the
+  hand-off time) is 5 minutes old (the generation settle window); the
+  terminal hand-off must already be recorded for the second rule to apply,
+  so the comment never precedes the decision. One
   that is terminal only because the original request expired waits 30
   minutes (`store.StopFeedbackVerificationSettle`, the lane check's maximum
   idle time), since a forwarded repair's derivation can wait for a signed
@@ -569,56 +574,37 @@ forge call; if it cannot read currency, the send is blocked and the row goes
 back to `pending` instead of being superseded. An intent older than 10
 minutes becomes `uncertain`.
 
-### Verification failure summary
+### Verification outcome
 
-A refused verification's comment (`verification-refused`, `module-mismatch`)
-also shows what verification reported, from the refusal's failure record
-(`verification_failures`, recorded only when the installation records
-[verification failure summaries](verification-failure-summary.md)): the
-failing test names with their bounded failure messages, the compiler error
-locations with their bounded messages, and whether a dependency was missing
-from the offline cache. The record is read for the stopped attempt's newest
-refused verification, so a lane whose repair child was refused shows the
-child's failure, not the parent's. Example, from the run that motivated
-issue #1552:
+A verification stop's comment names the stopped attempt's newest failed
+verification by two closed-set values only, each checked against its set
+before it is rendered:
 
-````markdown
+- the stop record's decide reason (`verification_stops.decision`, for
+  example `candidate-failed`, `regression` or `verification-timeout`);
+- the verifier's terminal repair hand-off outcome
+  (`verification_repair_handoffs.outcome`), with a fixed explanation:
+  `terminal-rejection` (the one repair attempt was also refused),
+  `not-authorized`, `no-test-report`, `exhausted`, `stale` or `expired`.
+
+A value outside its set, a forwarded hand-off, or a failed read leaves the
+outcome line out, and the comment is still sent. Example, from the run that
+motivated issue #1552:
+
+```markdown
 Stop: `verification-refused`. Independent verification refused the proposed change: ...
 
 Flow: work item `0b5e3c1a-2d4f-4a6b-9c8d-7e6f5a4b3c2d`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z. This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.
 
-What verification reported (a bounded summary of the candidate's test run, shown as untrusted data):
-
-```text
-failing test: org.acme.GreetingResourceTest#testHelloEndpoint
-  java.lang.RuntimeException: Failed to start quarkus
-  at org.acme.GreetingResourceTest.testHelloEndpoint(GreetingResourceTest.java:14)
-failing test: org.acme.TraceResourceTest#testTrace
+Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the one repair attempt was also refused).
 ```
-````
 
-The summary is untrusted repository data, so it is bounded and sanitized
-twice:
-
-- When it is recorded, the verifier keeps only names and paths of a strict
-  charset, cuts each message to a few lines of printable ASCII without
-  backslash or backtick, and drops any entry the secret scanner would
-  rewrite (`internal/failuresummary`).
-- When the comment is rendered, the release manager validates the whole
-  summary again (`failuresummary.Valid`: charsets, bounds and no
-  credential-shaped entry). It shows nothing when the summary fails. It
-  adds entries in order up to 1600 bytes (`stopfeedback.MaxSummary`) and
-  ends a cut summary with `(more entries were omitted)`. It renders the
-  summary only inside a fenced `text` block, which no entry can close
-  because every charset excludes the backtick. A mention or markup in a
-  message therefore renders as text and notifies no one.
-
-The footer then says that the comment contains no generated content apart
-from the bounded verification summary. A comment without a summary is sent
-as before: the refusal recorded none, the summary is empty (a missing-tests
-refusal), it does not validate, or it cannot be read. For example, the
-release manager role may have been provisioned before the grant below. A
-summary never blocks the comment.
+The [verification failure summary](verification-failure-summary.md) (failing
+test names, failure and compiler messages, paths) is never posted. It is
+candidate-controlled repository data, and only the verifier's exact manifest
+literals are filtered from it, so private fixture values could survive. The
+release manager has no grant on it. The operator sees what failed in the
+flow console and the verifier's logs.
 
 **Grants.** With the option enabled, role provisioning also grants the
 release manager `SELECT`, `INSERT` of the row's key, attempt, intake
@@ -629,13 +615,12 @@ migration 0075's read-only policy) to name a no-change generation, and
 `SELECT` of `created_at` on `work_items` to tell a lane planned after the
 stop, and `SELECT` of `verification_id`, `decision`, `review` and
 `evidence` on `verification_stops` (admitted by migration 0079's read-only
-policy) to tell an unconfirmed already-satisfied refusal, and (admitted by
-migration 0088's read-only policies) `SELECT` of `verification_id` and
-`outcome` on `verification_repair_handoffs` to tell a terminal repair
-hand-off, and of `verification_id` and `summary` on `verification_failures`
-(only for a verification that failed on its comparison) to show the
-failure summary. Never a hand-off payload or a record's digests. Every other
-stage table it reads is already granted for publication. It cannot
+policy) to tell an unconfirmed already-satisfied refusal and name the
+decision, and (admitted by migration 0088's read-only policy) `SELECT` of
+`verification_id` and `outcome` on `verification_repair_handoffs` to tell a
+terminal repair hand-off and name it. Never a hand-off payload, and nothing
+on `verification_failures`. Every other stage table it reads is already
+granted for publication. It cannot
 change a recorded row's issue, work item, attempt or stop. Disabling the
 option revokes the grants. A configuration upgrade refuses a journal with a
 send in `intent` that started within the last 10 minutes
@@ -660,15 +645,17 @@ Job runs first in an upgrade): against a schema without it, recording the
 new stop is refused and the feedback step fails, counted and logged, until
 the migration is applied.
 
-Migration 0088 adds only the release manager's two SELECT-only policies, on
-the verification repair hand-offs and the failure records. It adds no table,
-column, role, grant or row, so a configuration upgrade admits a source
-without it as a relaxation (`store.RelaxationMigrations`). Role provisioning
-grants the two column sets with the option. Apply the migration and
-re-provision the roles before or with the new release manager (the migrator
-Job runs first in an upgrade). Against a schema or role without them, the
-candidate scan fails, counted and logged, until both are applied. The
-summary read alone degrades to a comment without a summary.
+Migration 0088 adds only the release manager's SELECT-only policy on the
+verification repair hand-offs. It adds no table, column, role, grant or row,
+so a configuration upgrade admits a source without it as a relaxation
+(`store.RelaxationMigrations`). Role provisioning grants `verification_id`
+and `outcome` with the option. **Roles must be re-provisioned with the
+migration** (the chart's migrator Job applies the migration and reconciles
+roles before the new release manager starts): the candidate scan reads the
+hand-off table to decide terminality, so against a schema or a release
+manager role without the policy and grant the scan fails, counted and
+logged, and no stop comment is posted until both are applied. Only the
+outcome read at send time degrades, to a comment without the outcome line.
 
 The comment is posted by the same writer, with the same publication
 credential and the same single effect (create one comment), as admission

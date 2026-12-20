@@ -71,10 +71,9 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 		t.Fatal("fixture catalog changed")
 	}
 	if count < 88 {
-		// Reverse 0088: the release manager's stop feedback policies on the
-		// verification repair hand-offs and failure records.
+		// Reverse 0088: the release manager's stop feedback policy on the
+		// verification repair hand-offs.
 		if _, err = db.Pool.ExecContext(ctx, `DROP POLICY stop_feedback_reader ON public.verification_repair_handoffs;
-DROP POLICY stop_feedback_reader ON public.verification_failures;
 DELETE FROM public.schema_migrations WHERE filename='0088_stop_feedback_terminal_verification.sql';`); err != nil {
 			t.Fatal(err)
 		}

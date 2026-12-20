@@ -6,20 +6,16 @@
 //
 // The comment is built from a fixed template selected by a closed stop name,
 // the flow identity of the stopped lane (its work item, attempt, issue
-// revision and stop time, all journal values) and, for a refused
-// verification, the refusal's bounded failure summary (issue #1552):
-// failing test names with their bounded failure messages, compiler error
-// locations with their bounded messages and the missing-dependency flag
-// (internal/failuresummary). The summary is validated again here (charsets,
-// bounds, no credential-shaped entry), cut to MaxSummary bytes and rendered
-// only inside a fenced block as untrusted data; a summary that does not
-// validate is left out. The comment never contains issue text, model or
-// generator output, SCC output, raw test reports or any other content of the
-// attempt.
+// revision and stop time, all journal values) and, for a verification stop,
+// the verification's enumerated outcome (its decide reason and repair
+// hand-off outcome, closed sets checked here; issue #1552). It never
+// contains issue text, model or generator output, SCC output, test names,
+// test or compiler messages, paths, the failure summary or any other content
+// of the attempt: the issue is public, and the failure summary stays
+// internal to repair.
 package stopfeedback
 
 import (
-	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
@@ -28,7 +24,6 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -200,8 +195,8 @@ func alreadySatisfiedUnconfirmed(c store.StopCandidate) string {
 	return ""
 }
 
-// Body renders the comment for a stop without a flow identity or a failure
-// summary. The output is a pure function of the stop, from a closed set, so
+// Body renders the comment for a stop without a flow identity or an
+// outcome. The output is a pure function of the stop, from a closed set, so
 // the same stop always renders the same bytes.
 func Body(stop string) (string, error) { return render(stop, "", "") }
 
@@ -209,25 +204,19 @@ func Body(stop string) (string, error) { return render(stop, "", "") }
 // fixed template, the row's flow identity (work item, attempt, issue
 // revision and stop time), the statement that it replaces any earlier stop
 // comment on the issue (the write fence only lets a current stop through),
-// and, for a verification stop, the bounded failure summary of record (the
-// verification_failures record StopFeedbackFailureSummary read; nil when
-// there is none). A record that does not parse or validate, or a summary
-// that would not fit the comment, is left out: the comment is still sent.
-// The output is a pure function of its inputs.
-func Render(row store.StopFeedback, record []byte) (string, error) {
+// and, for a verification stop, the verification's enumerated outcome. An
+// outcome value outside its closed set is left out. The output is a pure
+// function of its inputs.
+func Render(row store.StopFeedback, outcome store.StopFeedbackOutcome) (string, error) {
 	identity, ok := flowIdentity(row)
 	if !ok {
 		return "", ErrFeedback
 	}
-	summary := ""
+	line := ""
 	if Stage(row.Stop) == store.StopStageVerification {
-		summary = SummaryBlock(record)
+		line = OutcomeLine(outcome)
 	}
-	body, err := render(row.Stop, identity, summary)
-	if err != nil && summary != "" {
-		return render(row.Stop, identity, "")
-	}
-	return body, err
+	return render(row.Stop, identity, line)
 }
 
 // flowIdentity names the stopped lane from journal values only.
@@ -260,83 +249,37 @@ func workItemPattern(s string) bool {
 	return true
 }
 
-// MaxSummary bounds the rendered failure summary block, fences included.
-const MaxSummary = 1600
-
-// summaryOmitted closes a summary block whose entries did not all fit.
-const summaryOmitted = "(more entries were omitted)"
-
-// SummaryBlock renders the bounded failure summary of a verification
-// failure record as a fenced block, or "" when the record is empty, does not
-// parse, or its summary is empty or fails failuresummary.Valid (charsets,
-// bounds, a credential-shaped entry). Entries are added in order while the
-// block stays within MaxSummary; a summary cut here or when it was recorded
-// ends with a fixed note. No entry can close the fence: every charset
-// excludes the backtick.
-func SummaryBlock(record []byte) string {
-	if len(record) == 0 || len(record) > store.MaxVerificationFailureBytes {
-		return ""
-	}
-	var r struct {
-		Summary *failuresummary.Summary `json:"summary"`
-	}
-	if json.Unmarshal(record, &r) != nil || r.Summary == nil || !failuresummary.Valid(*r.Summary) || failuresummary.IsEmpty(*r.Summary) {
-		return ""
-	}
-	sum := *r.Summary
-	messages := map[string]failuresummary.TestFailure{}
-	for _, m := range sum.FailureMessages {
-		messages[m.Test] = m
-	}
-	var entries []string
-	for _, name := range sum.FailingTests {
-		entry := "failing test: " + name
-		if m, ok := messages[name]; ok {
-			first := m.Message
-			if m.Type != "" {
-				first = m.Type + ": " + first
-			}
-			entry += "\n  " + strings.ReplaceAll(first, "\n", "\n  ")
-		}
-		entries = append(entries, entry)
-	}
-	for _, l := range sum.CompilerErrors {
-		entry := "compiler error: " + l.Path + ":" + strconv.Itoa(l.Line)
-		if l.Column > 0 {
-			entry += ":" + strconv.Itoa(l.Column)
-		}
-		if l.Message != "" {
-			entry += " " + l.Message
-		}
-		entries = append(entries, entry)
-	}
-	if sum.MissingDependencies {
-		entries = append(entries, "a dependency was missing from the offline cache")
-	}
-	const open, close = "```text\n", "```\n"
-	var b strings.Builder
-	b.WriteString(open)
-	cut := sum.Truncated
-	for _, e := range entries {
-		// Room for this entry, its newline, the note and the fence.
-		if b.Len()+len(e)+1+len(summaryOmitted)+1+len(close) > MaxSummary {
-			cut = true
-			break
-		}
-		b.WriteString(e + "\n")
-	}
-	if cut {
-		b.WriteString(summaryOmitted + "\n")
-	}
-	b.WriteString(close)
-	block := b.String()
-	if strings.Count(block, "`") != 6 || b.Len() == len(open)+len(close) {
-		return ""
-	}
-	return block
+// repairOutcomes explains each terminal verification repair hand-off
+// outcome (verification_repair_handoffs.outcome) in fixed words.
+var repairOutcomes = map[string]string{
+	"terminal-rejection": "the one repair attempt was also refused",
+	"not-authorized":     "verification repair is not enabled for this installation",
+	"no-test-report":     "the project's verification has no per-test report, so no repair could be attempted",
+	"exhausted":          "the repair budget was used up",
+	"stale":              "the authority changed before a repair could be derived",
+	"expired":            "the attempt's time ran out before a repair could start",
 }
 
-func render(stop, identity, summary string) (string, error) {
+// OutcomeLine renders a verification's enumerated outcome as one fixed
+// line, or "" when neither value is in its closed set: the decide reason
+// (store.VerificationDecisions or store.VerificationInfrastructureDecisions)
+// and the terminal repair hand-off outcome. A forwarded hand-off is not
+// terminal and is never named.
+func OutcomeLine(o store.StopFeedbackOutcome) string {
+	var parts []string
+	if slices.Contains(store.VerificationDecisions, o.Decision) || slices.Contains(store.VerificationInfrastructureDecisions, o.Decision) {
+		parts = append(parts, "verification decision `"+o.Decision+"`")
+	}
+	if why, ok := repairOutcomes[o.Repair]; ok {
+		parts = append(parts, "repair `"+o.Repair+"` ("+why+")")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Outcome: " + strings.Join(parts, "; ") + "."
+}
+
+func render(stop, identity, outcome string) (string, error) {
 	t, ok := templates[stop]
 	if !ok {
 		return "", ErrFeedback
@@ -348,18 +291,13 @@ func render(stop, identity, summary string) (string, error) {
 	if identity != "" {
 		b.WriteString(identity + " This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.\n\n")
 	}
-	if summary != "" {
-		b.WriteString("What verification reported (a bounded summary of the candidate's test run, shown as untrusted data):\n\n")
-		b.WriteString(summary + "\n")
+	if outcome != "" {
+		b.WriteString(outcome + "\n\n")
 	}
 	b.WriteString("What you can do: " + t.next + "\n\n")
 	b.WriteString("To try again, edit the issue if needed, then remove the trigger label, wait about 30 seconds and add it again (a maintainer the installation authorizes must apply it). ")
 	b.WriteString("The stops are described in " + DocsURL + ".\n\n")
-	if summary != "" {
-		b.WriteString("<sub>Posted once for this attempt by ai-sdlc stop feedback. Apart from the bounded verification summary, it contains no generated content.</sub>\n")
-	} else {
-		b.WriteString("<sub>Posted once for this attempt by ai-sdlc stop feedback. It contains no generated content.</sub>\n")
-	}
+	b.WriteString("<sub>Posted once for this attempt by ai-sdlc stop feedback. It contains no generated content.</sub>\n")
 	if b.Len() > admissionfeedback.MaxBody {
 		return "", ErrFeedback
 	}

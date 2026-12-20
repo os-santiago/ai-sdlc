@@ -10,23 +10,14 @@
 -- an issue whose second lane ended at terminal-rejection kept showing only
 -- the first lane's stale stop comment. The release manager now reads each
 -- hand-off's verification and outcome to recognize the terminal stop as
--- soon as it is decided.
+-- soon as it is decided, and names the outcome, a closed-set value, in the
+-- comment.
 --
--- The stop comment of a refused verification also carries the refusal's
--- bounded failure summary (failing test names with their bounded failure
--- messages, compiler error locations with their bounded messages and the
--- missing-dependency flag; internal/failuresummary: charset-restricted,
--- secret-scanned when recorded and again when rendered, fenced as
--- untrusted data), so the issue's author sees what failed rather than a
--- generic reason. The release manager reads the summary of a failed
--- verification only.
---
--- Both policies are SELECT-only and grant nothing by themselves: role
--- provisioning grants only the columns named in
--- store.stopFeedbackSenderPrivileges, and only when admission feedback is
--- enabled. No table, column, constraint or row changes.
+-- The policy is SELECT-only and grants nothing by itself: role provisioning
+-- grants only verification_id and outcome (store.stopFeedbackSenderPrivileges),
+-- and only when admission feedback is enabled, never the hand-off payload.
+-- The verification failure summary (verification_failures) stays internal:
+-- no policy here admits the release manager to it. No table, column,
+-- constraint or row changes.
 CREATE POLICY stop_feedback_reader ON verification_repair_handoffs FOR SELECT
     USING (current_user = 'aisdlc_release_manager');
-CREATE POLICY stop_feedback_reader ON verification_failures FOR SELECT
-    USING (current_user = 'aisdlc_release_manager' AND EXISTS (SELECT 1 FROM verification_requests r
-        WHERE r.id = verification_failures.verification_id AND r.state = 'failed' AND r.reason = 'comparison-failed'));

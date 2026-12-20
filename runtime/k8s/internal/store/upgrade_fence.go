@@ -119,11 +119,10 @@ var repairUpgradeTables = []string{"execution_repairs", "repair_model_budgets", 
 // 0058 admitted more values: every declaration the replaced check admitted
 // still satisfies it, and the bound (at most 10 IDs) is unchanged. A source
 // missing 0087 may also miss 0086 and 0085: the migrator applies them, in order.
-// 0088 adds the release manager's SELECT-only stop feedback policies on the
-// verification repair hand-offs and the failure records (issue #1552). Like
-// 0047's policies they admit nothing until role provisioning grants the
-// columns, and it adds no table, column, role, grant or row; no history
-// changes meaning.
+// 0088 adds the release manager's SELECT-only stop feedback policy on the
+// verification repair hand-offs (issue #1552). Like 0047's policies it
+// admits nothing until role provisioning grants the columns, and it adds no
+// table, column, role, grant or row; no history changes meaning.
 var RelaxationMigrations = []string{"0038_generic_publication_scope.sql", "0039_flow_console_reader.sql", "0040_merge_retry_before_send.sql", "0041_large_workspace_bounds.sql", "0047_flow_console_work_reader.sql", "0053_model_call_cap_48.sql", "0054_merge_required_check_failed.sql", "0057_review_budget_exhausted.sql", "0058_publication_scope_refusals.sql", "0059_capture_refusal_reasons.sql", "0060_model_call_cap_64.sql", "0061_publication_lookup_retry.sql", "0062_delivery_dependency_refresh.sql", "0063_delivery_production_soak.sql", "0067_already_satisfied_decision.sql", "0069_infrastructure_stop_decision.sql", "0070_tool_call_timeout.sql", "0071_publication_base_moved.sql", "0073_delivery_policy_frozen.sql", "0074_verification_kill_stop_decisions.sql", "0077_review_criterion_conflict.sql", "0080_required_check_infra_retry.sql", "0081_module_mismatch_decision.sql", "0085_flow_console_held_decision.sql", "0087_ci_failure_check_items.sql", "0088_stop_feedback_terminal_verification.sql"}
 
 // ToolJournalMigrations is NOT a relaxation: 0042 adds the tool_calls table,

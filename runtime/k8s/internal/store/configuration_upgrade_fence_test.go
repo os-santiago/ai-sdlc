@@ -396,7 +396,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 		t.Fatal("CI-failure check item relaxation misclassified")
 	}
 	// 0088 only adds the release manager's SELECT-only stop feedback
-	// policies (issue #1552): a relaxation, as 0047 was.
+	// policy (issue #1552): a relaxation, as 0047 was.
 	if !slices.Contains(RelaxationMigrations, "0088_stop_feedback_terminal_verification.sql") || catalog[len(catalog)-1].Filename != "0088_stop_feedback_terminal_verification.sql" {
 		t.Fatal("stop feedback terminal verification relaxation misclassified")
 	}
