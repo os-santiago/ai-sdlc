@@ -96,6 +96,12 @@ class Summary(unittest.TestCase):
         self.assertEqual(stops['other']['count'], 1)
         self.assertEqual(stops['already-satisfied']['count'], 1)
 
+    def test_a_flow_waiting_for_the_lane_is_in_progress_and_counted(self):
+        # Issue #1355: admitted while the intake holds the issue for another
+        # issue's lane; in progress, never a stop (FactoryFunnel.WaitingForLane).
+        f = funnel.summarize([{'state': 'waitingForLane'}, {'state': 'in-progress'}, {'state': 'delivered'}])
+        self.assertEqual((f['dispatched'], f['inProgress'], f['waitingForLane'], f['held'], f['stopped'], f['decided']), (3, 2, 1, 0, 0, 1))
+
     def test_a_held_flow_is_in_progress_and_counted_in_its_class(self):
         f = funnel.summarize([{'state': 'held', 'class': 'repository-not-ready', 'phase': 'early'}, {'state': 'delivered'}])
         self.assertEqual((f['dispatched'], f['inProgress'], f['held'], f['stopped'], f['decided'], f['earlyStops']), (2, 1, 1, 0, 1, 0))
@@ -147,6 +153,20 @@ class ReportRows(unittest.TestCase):
         fresh = dict(held, decidedAt='2026-12-02T01:00:00Z')
         self.assertEqual(eval_report.funnel_row('in-progress', 'battery', battery, fresh)['state'], 'held')
         self.assertEqual(funnel.class_of('admission-refused', 'intake', 'repository-not-ready'), ('repository-not-ready', 'early'))
+
+    def test_an_admitted_flow_waiting_for_the_lane_is_in_progress(self):
+        waiting = {'outcome': 'in-progress', 'funnel': {'waitingForLane': True, 'reached': 'admitted'}}
+        self.assertEqual(eval_report.funnel_row('in-progress', 'console', None, waiting),
+                         {'state': 'waitingForLane', 'class': None, 'phase': None, 'costMs': None, 'source': 'console'})
+        self.assertEqual(eval_report.funnel_row('in-progress', 'console', None, {'funnel': {'waitingForLane': False}})['state'],
+                         'in-progress')
+        # With a battery trial, only a hold observed in its last attempt
+        # counts (an older snapshot's hold describes an earlier run).
+        battery = {'lastStartedAt': '2026-12-02T00:00:00Z'}
+        stale = dict(waiting, decidedAt='2026-12-01T00:00:00Z')
+        self.assertEqual(eval_report.funnel_row('in-progress', 'battery', battery, stale)['state'], 'in-progress')
+        fresh = dict(waiting, decidedAt='2026-12-02T01:00:00Z')
+        self.assertEqual(eval_report.funnel_row('in-progress', 'battery', battery, fresh)['state'], 'waitingForLane')
 
     def test_an_admission_awaiting_the_author_is_a_decided_early_stop(self):
         # Issue #1356, the hb6dw quarkus-super-heroes#93 shape: the console
