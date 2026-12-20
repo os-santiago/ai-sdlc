@@ -324,7 +324,10 @@ approaches the mailbox's 128 KiB bound, which the mailbox keeps by compacting
 older tool results, and the gateway keeps its upstream body within the
 upstream's limit the same way (issue #1015, see
 [upstream request limits](model-gateway-adapters.md#upstream-request-limits)).
-The request size is not a budget: it never ends the generation by itself.
+The request size is not a budget: it never ends the generation by itself —
+except when the request is refused as `upstream-request-too-large` (HTTP 413)
+because it cannot be compacted under the upstream's limit, which ends the run
+as `model-provider-request-too-large` with [worker exit 27](#model-failure-exit-27).
 
 A captured step-budget candidate is logged as `candidate reconciliation:
 candidate-captured generationEnded=step-budget`, and the durable records are the

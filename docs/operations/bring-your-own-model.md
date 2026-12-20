@@ -210,7 +210,7 @@ network.
 | Limit | Value | Behaviour |
 |---|---|---|
 | Request from the generator or reviewer | 128 KiB | Larger requests are refused with 400 before any upstream call. The mailbox compacts older tool results to stay under it. |
-| Body sent upstream | 144 KiB, or `maxRequestBytes` when lower (32 KiB to 16 MiB; values above 144 KiB have no effect) | Older tool results are compacted to fit, and the newest stays verbatim. An upstream 413, or a 400 that names a size bound, is retried once at three quarters of the size. If it still does not fit, the gateway answers `upstream-request-too-large`. |
+| Body sent upstream | 144 KiB, or `maxRequestBytes` when lower (32 KiB to 16 MiB; values above 144 KiB have no effect) | Older tool results are compacted to fit, and the newest stays verbatim. An upstream 413, or a 400 that names a size bound, is retried once per attempt at three quarters of the size — twice at most, when the call's transient retry runs a second attempt. If it still does not fit, the gateway answers `upstream-request-too-large`. |
 | Answer | 256 KiB per completion | Larger answers fail as `oversized`. |
 | `seconds` | 30 to 570 (default 300) | The ceiling of one upstream call. The benchmark derives the timeout actually used. |
 | `callSeconds` | max(60, `seconds` + 20) to 600 (default 330) | The generator's window per call. |
