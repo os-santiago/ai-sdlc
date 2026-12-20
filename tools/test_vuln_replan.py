@@ -193,7 +193,7 @@ class Update(RecordedRepository, unittest.TestCase):
             (tmp / 'project.json').write_text(json.dumps(CONTRACT))
             (tmp / 'existing.json').write_text(json.dumps([as_issue(self.unarmed)]))
             (tmp / 'maven.config').write_text('-B\n')
-            (tmp / 'issues-token').write_text('ghp_FIXTUREissues0123456789abcdefABCD\n')  # a fixture, not a credential
+            (tmp / 'issues-token').write_text('ghp_' + 'FIXTUREissues' + '0123456789abcdefABCD\n')  # a fixture, not a credential
             err = io.StringIO()
             with mock.patch.object(cli.fetch, 'GitHub', lambda token: client), redirect_stderr(err), \
                     redirect_stdout(io.StringIO()):

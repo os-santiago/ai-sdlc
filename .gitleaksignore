@@ -59,3 +59,7 @@ fb0185a7dc66272136521e7a5368791c59d435ef:tools/test_openshift_console_route_prer
 # Comment naming an opt-in environment variable (AI_SDLC_..._FLOOR=1) in the
 # apifloor regeneration check (PR #1428); renamed so no detector matches.
 7e54da1a2261fc8fcc9324ec56658fdd972afb04:runtime/k8s/internal/apifloor/generate_test.go:generic-api-key:38
+# Token-shaped fixture in the installer-managed credential document tests
+# (PR #1544); current sources build it from parts so no detector matches.
+5801f551389fc0673bb57f9b68da284f14c9e69e:tools/test_vulnerability_intake.py:generic-api-key:801
+5801f551389fc0673bb57f9b68da284f14c9e69e:tools/test_vulnerability_intake.py:generic-api-key:842
