@@ -118,9 +118,6 @@ def writes(script):
     return found
 
 
-# A redirection word: the operator alone (its target is the next word) or
-# with its target attached.
-_REDIRECT_WORD = re.compile(r'(?:\d*>>?|\d*>\||&>>?)(.*)', re.S)
 # printf escapes whose bytes this scan knows; any other one fails closed.
 _PRINTF_ESCAPES = {'n': '\n', 't': '\t', '\\': '\\', '"': '"', "'": "'"}
 # One apt.conf statement this scan reads with certainty: `Name "value";`.
@@ -133,20 +130,14 @@ def emitted(command):
     no option and exactly one literal argument, its format, holding no `%`
     but `%%` and only the escapes \\n, \\t, \\\\, \\" and \\'; echo with no
     option (no argument starts with `-`) and no backslash (sh's echo reads
-    escapes, bash's does not). No `$` or backtick anywhere."""
+    escapes, bash's does not). No `$` or backtick anywhere. The command's
+    redirections (Command.redirections) are not its arguments."""
     words = command.words
     if not words or words[0] not in ('printf', 'echo') or re.search(r'[$`]', command.text):
         return None
-    arguments, index = [], 1
-    while index < len(words):
-        redirect = _REDIRECT_WORD.fullmatch(words[index])
-        if redirect:
-            index += 1 if redirect[1] else 2
-            continue
-        if words[index].startswith('-') or '<' in words[index]:
-            return None
-        arguments.append(words[index])
-        index += 1
+    arguments = words[1:]
+    if any(word.startswith('-') for word in arguments):
+        return None
     if words[0] == 'echo':
         return None if any('\\' in word for word in arguments) else ' '.join(arguments) + '\n'
     if len(arguments) != 1:
@@ -198,12 +189,13 @@ def _write_path(pipeline):
     text = emitted(pipeline[0])
     if text is None or not sets_retries(text):
         return None
-    redirects = ci_text.redirect_targets(pipeline[0].text)
+    redirects = pipeline[0].redirections
     if len(pipeline) == 1:
+        # Exactly one redirection: standard output into the file.
         if len(redirects) != 1:
             return None
-        descriptor, target = redirects[0]
-        if descriptor == '1' and target and APT_CONF.search(target):
+        descriptor, operator, target = redirects[0]
+        if descriptor == '1' and operator in ('>', '>>', '>|') and target and APT_CONF.search(target):
             return target
         return None
     if redirects:
@@ -212,11 +204,9 @@ def _write_path(pipeline):
     if not tee or tee[0].rsplit('/', 1)[-1] != 'tee':
         return None
     arguments = [word for word in tee[1:] if word not in ('-a', '--append')]
-    output = ci_text.redirect_targets(pipeline[1].text)
-    if output not in ([], [('1', '/dev/null')]):
+    # tee may only send its own standard output to /dev/null.
+    if pipeline[1].redirections not in ((), (('1', '>', '/dev/null'),)):
         return None
-    arguments = [word for word in arguments if not _REDIRECT_WORD.fullmatch(word) and word != '/dev/null'] \
-        if output else arguments
     if len(arguments) != 1 or arguments[0].startswith('-') or not APT_CONF.search(arguments[0]):
         return None
     return arguments[0]

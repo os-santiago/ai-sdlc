@@ -607,6 +607,16 @@ def guarded_forms(action):
         'exit-spaced-redirect': 'exit >/dev/null; %s' % action,
         'true-joined-redirect': 'true>/dev/null; %s' % action,
         'true-spaced-redirect': 'true >/dev/null; %s' % action,
+        # Round 13: chains of adjacent and spaced redirections, and a
+        # variable descriptor, before a builtin and before a safe command.
+        'exit-chain-adjacent': '2>&1>/dev/null exit; %s' % action,
+        'exit-chain-spaced': '2>&1 >/dev/null exit; %s' % action,
+        'exit-chain-null-first': '>/dev/null 2>&1 exit; %s' % action,
+        'exit-chain-file': '2>&1>x exit; %s' % action,
+        'exit-fd-variable': '{fd}>x exit; %s' % action,
+        'exit-fd-variable-null': '{fd}>/dev/null exit; %s' % action,
+        'true-chain-adjacent': '2>&1>/dev/null true; %s' % action,
+        'true-fd-variable': '{fd}>/dev/null true; %s' % action,
     }
 
 
@@ -686,6 +696,9 @@ WRITE_AXIS = {
     # wrappers around printf: no credit
     'command-printf': "command printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
     'builtin-printf': "builtin printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    # Round 13: a variable descriptor takes the file; standard output does not.
+    'printf-fd-variable': "printf 'Acquire::Retries \"5\";\\n' {fd}> /etc/apt/apt.conf",
+    'printf-fd-variable-joined': "printf 'Acquire::Retries \"5\";\\n' {fd}>/etc/apt/apt.conf",
     'env-printf': "env printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
 }
 WRITE_AXIS_CREDITED = {'printf', 'printf-lower-case', 'printf-two-settings', 'echo', 'tee'}
@@ -826,7 +839,8 @@ class BashOracleRules(unittest.TestCase):
             files = {}
             expected = bash_covered(write + '\napt-get update', files=files)
             text = lint.emitted(_write_command(write))
-            if text is not None and '|' not in write:
+            command = _write_command(write)
+            if text is not None and '|' not in write and command.redirections[0][0] == '1':
                 self.assertEqual(files.get('apt.conf', b'').decode(), text, name)
             self.assertEqual(lint_covered(write + '\napt-get update'), name in WRITE_AXIS_CREDITED, name)
             self.assertEqual(image_covered(write, 'apt-get update'), name in WRITE_AXIS_CREDITED, name)
@@ -972,6 +986,40 @@ class BashOracleRules(unittest.TestCase):
             self.assertTrue(bash_covered(script, 'apt-get update'), prefix)
             self.assertTrue(lint_covered(script, 'apt-get update'), prefix)
             self.assertTrue(image_covered(script, 'apt-get update'), prefix)
+
+    def test_audit_round_13_cases(self):
+        # Chained adjacent redirections and a variable descriptor before a
+        # builtin, then a credited write; apt in another step and RUN line.
+        write = _set(3, PART + '80retry')
+        for prefix in ('2>&1>/dev/null exit', '{fd}>/dev/null exit', '2>&1>x exit', '{fd}>x exit',
+                       '>/dev/null 2>&1 exit', '2>&1 >/dev/null exit'):
+            script = '%s; %s' % (prefix, write)
+            self.assertFalse(bash_covered(script, 'apt-get update'), prefix)
+            self.assertFalse(lint_covered(script, 'apt-get update'), prefix)
+            self.assertFalse(image_covered(script, 'apt-get update'), prefix)
+        for prefix in ('2>&1>/dev/null true', '{fd}>/dev/null true', '>/dev/null 2>&1 true'):
+            script = '%s; %s' % (prefix, write)
+            self.assertTrue(bash_covered(script, 'apt-get update'), prefix)
+            self.assertTrue(lint_covered(script, 'apt-get update'), prefix)
+            self.assertTrue(image_covered(script, 'apt-get update'), prefix)
+
+    def test_redirection_lexing_is_linear(self):
+        # Round 13: one pass over the characters. A long run of adjacent
+        # redirections scans in linear time (the round-12 splitter was
+        # quadratic: 1.57 s at 2000); the best of three runs each, so a busy
+        # runner does not decide the ratio.
+        def best(count):
+            text = 'true' + '>/dev/null' * count
+            times = []
+            for _ in range(3):
+                lint.ci_text.shell_script.cache_clear()
+                started = time.perf_counter()
+                lint.ci_text.shell_script(text)
+                times.append(time.perf_counter() - started)
+            return min(times)
+        small, large = best(2000), best(8000)
+        self.assertLess(small, 0.5)
+        self.assertLess(large / small, 8)  # linear is about 4, quadratic 16
 
     def test_audit_round_12_cases(self):
         # A builtin behind a joined redirection, before each credited write

@@ -26,8 +26,10 @@ shell_script(text) -> Script
     `(`, `)`, backticks and newlines, but not the `&` of a `2>&1` or `&>`
     redirection); a `#` that starts a word outside quotes comments out the
     rest of its line, and a backslash-newline joins two lines. Each
-    command's words come from shlex (posix): quotes removed, escapes and
-    concatenation applied. A command with an unclosed quote has words None.
+    command's words and redirections come from lex, one pass as the shell
+    reads them: quotes removed, escapes and concatenation applied, each
+    redirection set apart with its operand. A command with an unclosed
+    quote has words None.
     Here-document bodies are kept apart (Script.bodies, each with its
     offset): they are data unless a caller chooses to read them as a
     script. A leading reserved word or grouping (`if`, `then`, `!`, `{`,
@@ -35,8 +37,8 @@ shell_script(text) -> Script
     then` runs `docker login`; a quoted one (`'if'`) is a command name.
 """
 from collections import namedtuple
+import functools
 import re
-import shlex
 
 # line, end: indexes of the node's first and last line; value_line: the
 # line its value text starts on; key: the decoded mapping key or None;
@@ -46,9 +48,13 @@ import shlex
 # first: a mapping key's name, or '-' for a sequence entry (a step's own
 # keys have the path ('steps', '-') in a job block).
 Node = namedtuple('Node', 'line end value_line key value raw path', defaults=((),))
-# substitutions: the bodies of the command's $( ) and backtick
-# substitutions; heredoc: the command feeds a here-document.
-Command = namedtuple('Command', 'offset text words substitutions heredoc', defaults=((), False))
+# words: the command's words (lex: quotes removed, escapes applied), its
+# redirections set apart, or None when a quote never closes. substitutions:
+# the bodies of the command's $( ) and backtick substitutions; heredoc: the
+# command feeds a here-document. redirections: (descriptor, operator,
+# target) per redirection, in order (lex).
+Command = namedtuple('Command', 'offset text words substitutions heredoc redirections',
+                     defaults=((), False, ()))
 # tokens: ('command', index), ('word', reserved word) and ('operator', op)
 # in order; invalid: a syntax error the scan saw (Bash runs nothing).
 Script = namedtuple('Script', 'commands bodies text tokens invalid', defaults=((), False))
@@ -482,10 +488,11 @@ def _plain(lines, index, text, column):
 
 # ------------------------------------------------------------------ shell ---
 
+@functools.lru_cache(maxsize=64)
 def shell_script(text):
     """Script of a POSIX shell script; see the module docstring. One linear
-    scan into commands, operators and reserved words, then shlex for each
-    command's words."""
+    scan into commands, operators and reserved words, then lex for each
+    command's words. Cached: each consumer reads the same script."""
     commands, bodies, kept, tokens = [], [], [], []
     piece, piece_start = [], None
     quote, boundary, pending = None, True, []
@@ -508,12 +515,9 @@ def shell_script(text):
         if last in ('fi', 'done', 'esac', '}') and command.strip() and not re.match(r'\s*\d*[<>]', command):
             invalid = True  # `done docker login`: a word after a closing keyword
         if command.strip():
-            try:
-                words = shlex.split(_spaced_redirections(command), comments=False, posix=True)
-            except ValueError:
-                words = None  # an unclosed quote
+            words, redirections = lex(command)
             tokens.append(('command', len(commands)))
-            commands.append(Command(piece_start, command, words, tuple(substitutions), heredoc))
+            commands.append(Command(piece_start, command, words, tuple(substitutions), heredoc, redirections))
         piece.clear()
         substitutions.clear()
         heredoc = False
@@ -620,51 +624,105 @@ def shell_script(text):
     return Script(commands, bodies, ''.join(kept), tokens, invalid)
 
 
-_OPERATORS = ('<<<', '<<-', '>>', '>|', '>&', '<&', '<>', '<<', '>', '<')
+# Redirection operators, longest first.
+_OPERATORS = ('&>>', '<<<', '<<-', '&>', '>>', '>|', '>&', '<&', '<>', '<<', '>', '<')
+# A word that, written right before an operator, is its file descriptor.
+_DESCRIPTOR = re.compile(r'\d+|\{[A-Za-z_][A-Za-z0-9_]*\}')
+_DOUBLE_QUOTE_ESCAPES = '$`"\\\n'
 
 
-def _spaced_redirections(command):
-    """command with each unquoted redirection operator set apart as its own
-    word, with its file descriptor (`2>`) or `&` (`&>`) when one opens the
-    word (#1516 round 12): shlex alone keeps `exit>/dev/null` as one word,
-    which hides the command name. Quotes, escapes and substitutions are left
-    as they are."""
-    out, quote, index = [], None, 0
-    while index < len(command):
+def lex(command):
+    """(words, redirections) of one simple command's text, in one pass over
+    its characters as the shell reads them (#1516 round 13): blanks split
+    words; single quotes keep their text; double quotes keep theirs but
+    for a backslash before $ ` " \\ or a newline; an unquoted backslash
+    keeps the next character; $( ), backtick and ${ } text stays in its
+    word. An unquoted redirection operator (_OPERATORS) ends the word before
+    it, unless that word is its file descriptor (digits or a {name}, written
+    right before it), and the next word is its operand: each redirection is
+    one (descriptor, operator, target) unit, kept out of words, whatever is
+    adjacent (`2>&1>/dev/null exit` is two redirections and `exit`). The
+    descriptor is the one written, '&' for `&>`, or the operator's default
+    ('1' for output, '0' for input); target is None when the operator ends
+    the command. words is None when a quote never closes."""
+    words, redirections = [], []
+    current, started = [], False  # the word being read
+    operator = None  # (descriptor, operator) waiting for its operand
+    index, length = 0, len(command)
+
+    def finish():
+        nonlocal current, started, operator
+        if not started:
+            return
+        word = ''.join(current)
+        if operator is not None:
+            redirections.append(operator + (word,))
+            operator = None
+        else:
+            words.append(word)
+        current, started = [], False
+
+    while index < length:
         char = command[index]
-        if quote == "'":
-            quote = None if char == "'" else quote
+        if char in ' \t\n':
+            finish()
+            index += 1
+        elif char in '<>' or command.startswith('&>', index):
+            op = next(op for op in _OPERATORS if command.startswith(op, index))
+            descriptor = ''.join(current) if started and operator is None else None
+            if descriptor is not None and op[0] != '&' and _DESCRIPTOR.fullmatch(descriptor) \
+                    and command[index - len(descriptor):index] == descriptor:
+                current, started = [], False
+            else:
+                finish()
+                descriptor = None
+            if operator is not None:  # an operator right after another: no operand
+                redirections.append(operator + (None,))
+            default = '&' if op[0] == '&' else ('0' if op[0] == '<' else '1')
+            operator = (descriptor or default, op.lstrip('&') if op[0] == '&' else op)
+            index += len(op)
+        elif char == "'":
+            end = command.find("'", index + 1)
+            if end < 0:
+                return None, ()
+            current.append(command[index + 1:end])
+            started, index = True, end + 1
+        elif char == '"':
+            index += 1
+            while index < length and command[index] != '"':
+                if command[index] == '\\' and index + 1 < length:
+                    nxt = command[index + 1]
+                    current.append(nxt if nxt in _DOUBLE_QUOTE_ESCAPES else '\\' + nxt)
+                    index += 2
+                elif command.startswith('$(', index) or command[index] == '`':
+                    end = _substitution_end(command, index)
+                    if end is None:
+                        return None, ()
+                    current.append(command[index:end + 1])
+                    index = end + 1
+                else:
+                    current.append(command[index])
+                    index += 1
+            if index >= length:
+                return None, ()
+            started, index = True, index + 1
         elif char == '\\':
-            out.append(command[index:index + 2])
-            index += 2
-            continue
-        elif (command.startswith('$(', index) or char == '`') and quote in (None, '"'):
-            end = _substitution_end(command, index)
-            end = len(command) - 1 if end is None else end
-            out.append(command[index:end + 1])
-            index = end + 1
-            continue
-        elif quote == '"':
-            quote = None if char == '"' else quote
-        elif char in '"\'':
-            quote = char
-        elif char in '<>':
-            # The descriptor written right before, when it opens the word,
-            # or the `&` of `&>` (always part of the operator).
-            word = re.search(r'(?:^|(?<=\s))(\d+)$|(&)$' if char == '>' else r'(?:^|(?<=\s))(\d+)$()',
-                             ''.join(out))
-            prefix = ''
-            if word:
-                prefix = word[1] or word[2]
-                joined = ''.join(out)
-                out = [joined[:len(joined) - len(prefix)]]
-            operator = next(op for op in _OPERATORS if command.startswith(op, index))
-            out.append(' %s%s ' % (prefix, operator))
-            index += len(operator)
-            continue
-        out.append(char)
-        index += 1
-    return ''.join(out)
+            current.append(command[index + 1:index + 2])
+            started, index = True, index + 2
+        elif command.startswith('$(', index) or char == '`' or command.startswith('${', index):
+            end = _substitution_end(command, index) if char != '$' or command[index + 1] == '(' \
+                else command.find('}', index)
+            if end is None or end < 0:
+                return None, ()
+            current.append(command[index:end + 1])
+            started, index = True, end + 1
+        else:
+            current.append(char)
+            started, index = True, index + 1
+    finish()
+    if operator is not None:
+        redirections.append(operator + (None,))
+    return words, tuple(redirections)
 
 
 def _substitution_end(text, index):
@@ -762,6 +820,7 @@ def command_words(words):
     return found or None
 
 
+@functools.lru_cache(maxsize=64)
 def shell_lists(text):
     """(top-level lists, readable) of the shell script text. readable is
     False for a syntax error (an empty command between separators, a
@@ -836,12 +895,6 @@ def shell_lists(text):
     return lists, readable
 
 
-def _redirects(words):
-    """Whether shlex words hold a redirection operator (quoted ones too:
-    fail closed)."""
-    return any(re.match(r'\d*[<>]|&>', word) for word in words)
-
-
 def unconditional_prefix(text):
     """The top-level lists every successful run of the script text runs, in
     order: the leading simple lists (ShellList.simple), up to the first list
@@ -856,24 +909,6 @@ def unconditional_prefix(text):
             break
         prefix.append(item)
     return prefix
-
-
-# A redirection word: the operator alone (its target is the next word) or
-# with its target attached (`>/dev/null`, `2>&1`).
-_REDIRECTION = re.compile(r'(?:\d+|&)?(?:>>|>\||>&|<&|<>|<<<|<<-?|>|<)(.*)', re.S)
-
-
-def without_redirections(words):
-    """shlex words with every redirection (operator and target) removed."""
-    kept, index = [], 0
-    while index < len(words):
-        redirect = _REDIRECTION.fullmatch(words[index])
-        if redirect:
-            index += 1 if redirect[1] else 2
-            continue
-        kept.append(words[index])
-        index += 1
-    return kept
 
 
 _SHELL_KEY = re.compile(r'(?<![\w-])["\']?shell["\']?[ \t]*:[ \t]*([^,}\n]*)')
@@ -896,12 +931,12 @@ def _barrier(words):
     name that is not a bash builtin or reserved word) or a safe builtin
     (_SAFE_BUILTINS: printf without -v, set with only -e, -u, -x,
     -o pipefail or `--`) is not; everything else is, as is a command whose
-    words cannot be read. Redirections are set aside first, wherever they
-    stand (`>/dev/null exit 0` runs exit), and a dynamic command name (`$e`,
-    `${x}`, a substitution) is a barrier (#1516 round 11)."""
+    words cannot be read. The words hold no redirection (lex sets them apart
+    wherever they stand: `>/dev/null exit 0` runs exit), and a dynamic
+    command name (`$e`, `${x}`, a substitution) is a barrier (#1516 round
+    11)."""
     if words is None:
         return True
-    words = without_redirections(words)
     index = 0
     while index < len(words) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', words[index], re.S):
         index += 1
@@ -968,51 +1003,9 @@ def runs(text, words):
     final = final_chain(text)
     for item in unconditional_prefix(text) + ([final] if final else []):
         for command in (command for pipeline in item.pipelines for command in pipeline):
-            if _redirects(command.words):
+            if command.redirections:
                 continue
             found = command_words(command.words)
             if found and found[0].rsplit('/', 1)[-1] == words[0] and found[1:len(words)] == list(words[1:]):
                 return True
     return False
-
-
-def redirect_targets(text):
-    """(file descriptor, file name) for each output redirection `>`, `>>`
-    or `>|` of a command's text outside quotes, in order: the descriptor is
-    '1' for standard output (also `&>`, which takes stderr too) or the
-    digits written before the operator. A duplication such as `>&2` has the
-    file name None (standard output goes elsewhere). A file name that
-    cannot be read as one word is None too (fail closed: no write)."""
-    targets, quote, index = [], None, 0
-    while index < len(text):
-        char = text[index]
-        if quote == "'":
-            quote = None if char == "'" else quote
-        elif char == '\\':
-            index += 2
-            continue
-        elif quote == '"':
-            quote = None if char == '"' else quote
-        elif char in '"\'':
-            quote = char
-        elif char == '>':
-            digits = re.search(r'(?:^|(?<=[\s;&|(]))(\d*)&?$', text[:index])
-            descriptor = (digits[1] if digits and digits[1] else '1') if text[index - 1:index] != '&' else '1'
-            index += 1
-            while index < len(text) and text[index] in '>|':
-                index += 1
-            if text[index:index + 1] == '&':
-                targets.append((descriptor, None))
-                index += 1
-                continue
-            try:
-                lexer = shlex.shlex(text[index:], posix=True, punctuation_chars='<>')
-                lexer.whitespace_split = True
-                lexer.commenters = ''
-                target = lexer.get_token()
-            except ValueError:
-                target = None
-            targets.append((descriptor, target if target and target != lexer.eof else None))
-            continue
-        index += 1
-    return targets

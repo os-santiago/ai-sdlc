@@ -1851,6 +1851,16 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
                 '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
         self.assertFalse(self.step_warning('      - run: |\n          true>/dev/null; docker login -u u -p p\n'))
 
+    def test_audit_round_13_logins(self):
+        # Chained adjacent redirections and a variable descriptor before a
+        # builtin: the warning stays; before a safe command the login counts.
+        for script in ('2>&1>/dev/null exit', '{fd}>/dev/null exit', '2>&1 >/dev/null exit',
+                       '>/dev/null 2>&1 exit', '2>&1>x exit', '{fd}>x exit'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
+        for script in ('2>&1>/dev/null true', '{fd}>/dev/null true'):
+            self.assertFalse(self.step_warning('      - run: |\n          %s; docker login -u u -p p\n' % script))
+
     def test_skippable_steps_and_shell_defaults_axis(self):
         # Round 11: a login step with `if:` or continue-on-error may not log
         # in; shell defaults of the job or the workflow, in block or flow
@@ -2946,6 +2956,16 @@ def GUARDED_FORMS(action):
         'exit-spaced-redirect': 'exit >/dev/null; %s' % action,
         'true-joined-redirect': 'true>/dev/null; %s' % action,
         'true-spaced-redirect': 'true >/dev/null; %s' % action,
+        # Round 13: chains of adjacent and spaced redirections, and a
+        # variable descriptor, before a builtin and before a safe command.
+        'exit-chain-adjacent': '2>&1>/dev/null exit; %s' % action,
+        'exit-chain-spaced': '2>&1 >/dev/null exit; %s' % action,
+        'exit-chain-null-first': '>/dev/null 2>&1 exit; %s' % action,
+        'exit-chain-file': '2>&1>x exit; %s' % action,
+        'exit-fd-variable': '{fd}>x exit; %s' % action,
+        'exit-fd-variable-null': '{fd}>/dev/null exit; %s' % action,
+        'true-chain-adjacent': '2>&1>/dev/null true; %s' % action,
+        'true-fd-variable': '{fd}>/dev/null true; %s' % action,
     }
 
 
