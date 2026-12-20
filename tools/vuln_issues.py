@@ -47,6 +47,12 @@ MARKER = re.compile(r'<!-- ai-sdlc-finding: ([0-9a-f]{64}) -->')
 # coordinates in vuln_platform's PACKAGE set.
 PLATFORM_MARKER = re.compile(
     r'<!-- ai-sdlc-platform: ([A-Za-z0-9._@+/-]{1,1024}) ([A-Za-z0-9_.-]{1,100}:[A-Za-z0-9_.-]{1,100}) -->')
+# The manifest and family BOM an open advised-override issue reserves (render_advised_override). The
+# verifier reads the same marker (runtime/k8s/internal/project/pomoverride.go) to accept exactly that
+# pom.xml change, so its grammar is the verifier's.
+OVERRIDE_MARKER = re.compile(
+    r'<!-- ai-sdlc-advised-override: ([A-Za-z0-9._@+/-]{1,1024}) ([A-Za-z0-9_][A-Za-z0-9_.-]{0,99}:'
+    r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}):([0-9][0-9A-Za-z._+-]{0,63}) -->')
 LABEL = re.compile(r'[^,\n\r]{1,50}')
 MAX_BODY = 60_000
 
@@ -71,6 +77,12 @@ DEFAULT_POLICY = {
     # dependencyTrigger gates.
     'platformUpgrade': {'enabled': False, 'repository': platform_bom.DEFAULT_REPOSITORY,
                         'maxCandidates': platform_bom.DEFAULT_MAX_CANDIDATES},
+    # Advised dependency overrides (off by default; issue #1531). A BOM-managed Maven finding that no
+    # platform upgrade fixes gets one issue that imports the package family's official BOM (boms:
+    # {groupId: 'group:artifact'}) at the advised fixed version ahead of the platform BOM. It needs
+    # platformUpgrade (the same module and BOM analysis), and is armed only when every source is in
+    # allowedSources here too, under the dependencyTrigger gates and the project contract.
+    'advisedOverride': {'enabled': False, 'allowedSources': [], 'boms': dict(platform_bom.DEFAULT_OVERRIDE_BOMS)},
     'labels': {'base': ['security', 'vulnerability-intake'], 'triage': 'needs-triage',
                'dependency': 'dependency-update'},
     # The npm lockfile-update task accepts at most 16 packages per run.
@@ -158,6 +170,16 @@ def load_policy(value=None):
             or not platform_bom.REPOSITORY_URL.fullmatch(upgrade['repository'])
             or type(upgrade['maxCandidates']) is not int or not 1 <= upgrade['maxCandidates'] <= 200):
         raise PolicyError('Policy platformUpgrade values are out of range')
+    override = policy['advisedOverride']
+    if (type(override['enabled']) is not bool or not isinstance(override['allowedSources'], list)
+            or not all(isinstance(v, str) and SOURCE.fullmatch(v) for v in override['allowedSources'])
+            or not isinstance(override['boms'], dict) or len(override['boms']) > 64
+            or not all(isinstance(g, str) and isinstance(c, str) and platform_bom.COORDINATE.fullmatch(g)
+                       and platform_bom.PACKAGE.fullmatch(c) and c.split(':', 1)[0] == g
+                       for g, c in override['boms'].items())):
+        raise PolicyError('Policy advisedOverride values are out of range')
+    if override['enabled'] and not upgrade['enabled']:
+        raise PolicyError('Policy advisedOverride needs platformUpgrade (the same module and BOM analysis)')
     if (policy['minSeverity'] not in schema.SEVERITIES or trigger['minSeverity'] not in schema.SEVERITIES
             or not set(trigger['fixTypes']) <= set(schema.FIX_TYPES)
             or not set(trigger['dispositions']) <= set(schema.DISPOSITIONS)
@@ -778,10 +800,12 @@ def _platform_targets(platform, groups):
         shadowed.update(found)
 
 
-def plan_platform(candidates, platform, policy, project, open_upgrades=None):
+def plan_platform(candidates, platform, policy, project, open_upgrades=None, open_overrides=None):
     """Platform upgrades for the findings that reach dependency issue planning.
 
-    Returns (issues, covered fingerprints, summary, warnings). Findings not covered keep the
+    Returns (issues, covered fingerprints, summary, warnings, override summary). Advised overrides
+    (plan_overrides) are planned for the findings no candidate release fixes; open_overrides is
+    existing_advised_overrides(). Findings not covered keep the
     per-package path; a reason is recorded for each one in the summary and, when the upgrade
     does not fix it, in the warnings and the issue body. open_upgrades is
     existing_platform_upgrades(): while an open platform-upgrade issue exists for a manifest
@@ -791,7 +815,7 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None):
     its issue could not reserve the BOM."""
     issues, covered, summary, warnings = [], set(), [], []
     if not platform:
-        return issues, covered, summary, warnings
+        return issues, covered, summary, warnings, []
     open_upgrades = open_upgrades or {}
     groups, skipped, blocked = {}, {}, {}
     for finding in candidates:
@@ -818,6 +842,9 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None):
         else:
             blocked.setdefault((manifest, index), []).append(finding)
     targets, shadowed = _platform_targets(platform, groups)
+    # Findings no candidate release fixes (and not shadowed by an earlier import): an advised
+    # override may cover them (plan_overrides). The not-fixed warnings wait for that decision.
+    unreachable, not_fixed_notes = {}, []
     for (manifest, index), members in sorted(groups.items()):
         bom = platform['manifests'][manifest]['boms'][index]
         target, fixed = targets[(manifest, index)]
@@ -831,6 +858,7 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None):
             if f['fingerprint'] in shadowed:
                 reason = shadowed[f['fingerprint']]
             elif not reach:
+                unreachable.setdefault(manifest, []).append(f)
                 reason = (f'no {line}.x release of {bom["artifactId"]} after {bom["installed"]} manages {name} at '
                           f'{f["component"]["fixedVersion"]} or later'
                           + (f' (the newest, {newest}, manages {platform_bom.managed_at(bom, newest, name)})'
@@ -842,9 +870,7 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None):
         entry = {'manifest': manifest, 'bom': f'{bom["groupId"]}:{bom["artifactId"]}', 'from': bom['installed'],
                  'to': target, 'property': bom['property'], 'armed': False, 'covers': [],
                  'notFixed': [{'finding': f['id'], 'package': f['component']['name'], 'reason': r} for f, r in not_fixed]}
-        for f, reason in not_fixed:
-            warnings.append(f'{manifest}: {f["component"]["name"]} is not fixed by a platform upgrade, {reason}; '
-                            'it keeps the per-package path')
+        not_fixed_notes += [(manifest, f, reason) for f, reason in not_fixed]
         if target is None:
             summary.append(entry)
             continue
@@ -869,6 +895,15 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None):
         covered |= fixed
         entry.update(armed=armed, covers=[f['id'] for f in chosen])
         summary.append(entry)
+    override_issues, override_covered, override_summary, override_warnings = plan_overrides(
+        unreachable, platform, policy, project, open_overrides or {})
+    issues += override_issues
+    covered |= override_covered
+    warnings += override_warnings
+    for manifest, f, reason in not_fixed_notes:
+        path = ('an advised override issue covers it' if f['fingerprint'] in override_covered
+                else 'it keeps the per-package path')
+        warnings.append(f'{manifest}: {f["component"]["name"]} is not fixed by a platform upgrade, {reason}; {path}')
     for (manifest, index), members in sorted(blocked.items()):
         bom = platform['manifests'][manifest]['boms'][index]
         coordinates = f'{bom["groupId"]}:{bom["artifactId"]}'
@@ -884,7 +919,188 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None):
         summary.append({'manifest': manifest, 'bom': None, 'notCovered': items})
         warnings += [f'{manifest}: not covered by a platform upgrade, {item["reason"]}; it keeps the per-package path'
                      for item in items]
+    return issues, covered, summary, warnings, override_summary
+
+
+def override_handoff(manifest, override, platform):
+    """The exact instructions for an advised override: the one entry to add, and where."""
+    group, artifact = override['bom'].split(':', 1)
+    platform_coordinates = f'{platform["groupId"]}:{platform["artifactId"]}'
+    return [
+        f'This is a Maven advised dependency override in {_code(manifest)}. Add exactly this `<dependency>` as the '
+        f'first entry of `<dependencyManagement><dependencies>`, before the {_code(platform_coordinates)} import:',
+        '',
+        '```xml',
+        '<dependency>',
+        f'  <groupId>{group}</groupId>',
+        f'  <artifactId>{artifact}</artifactId>',
+        f'  <version>{override["version"]}</version>',
+        '  <type>pom</type>',
+        '  <scope>import</scope>',
+        '</dependency>',
+        '```',
+        '',
+        f'Maven applies the first BOM import that manages a package, so this import must come before '
+        f'{_code(platform_coordinates)}; importing the family BOM keeps every {_code(group)} artifact it manages on '
+        f'{override["version"]} together. Change nothing else in {_code(manifest)}: no property, plugin, parent, '
+        'dependency or other `<dependencyManagement>` entry, and no `<version>` for the vulnerable package itself. '
+        'Verification accepts exactly this entry because this issue names it; any other change of the manifest is '
+        'refused as a harness change. No other behavior change.',
+    ]
+
+
+def render_advised_override(manifest, override, platform, members, policy, armed):
+    """One advised dependency override in one module (vuln_platform.advised_overrides, issue #1531).
+
+    Like the other armed issues it carries no provider prose: coordinates, versions, identifiers and
+    fixed templates only. Its marker names the manifest and the family BOM at the advised version;
+    the verifier accepts exactly that pom.xml change for this issue."""
+    module = platform_bom.module_dir(manifest)
+    severity = schema.severity_max(f['severity'] for f in members)
+    advisories = _advisories(members)
+    group, artifact = override['bom'].split(':', 1)
+    version = override['version']
+    count = f'fixes {len(advisories)} advisor{"y" if len(advisories) == 1 else "ies"}'
+    title = f'fix(deps): import {artifact} {version} ahead of {platform["artifactId"]} ({count})'
+    if len(title) > 90:
+        title = f'fix(deps): import {artifact} {version} ({count})'
+    platform_coordinates = f'{platform["groupId"]}:{platform["artifactId"]}'
+    table = [f'| Package | Severity | Installed | Fixed in | Managed by {platform["artifactId"]} {platform["installed"]} | '
+             f'Managed by {artifact} {version} | Advisories |', '| --- | --- | --- | --- | --- | --- | --- |']
+    for f in members:
+        c = f['component']
+        ids = f['identifiers']['ghsa'][:3] or f['identifiers']['cve'][:3]
+        more = len(f['identifiers']['ghsa'] or f['identifiers']['cve']) - len(ids)
+        table.append(f'| {_code(c["name"])} | {f["severity"]} | {c["versions"][0]} | {c["fixedVersion"]} | '
+                     f'{platform_bom.managed_at(platform, platform["installed"], c["name"])} | '
+                     f'{override["managed"].get(c["name"])} | '
+                     f'{", ".join(ids) or "-"}{f" and {more} more" if more > 0 else ""} |')
+    sources = sorted({f'{s["provider"]}/{s["tool"]}' for f in members for s in f['sources']})
+    tests = ('' if module == '.' else module + '/') + 'src/test/java/'
+    first = members[0]['component']
+    lines = [
+        f'Import the official BOM {_code(override["bom"])} at {version} in {_code(manifest)}, ahead of the platform BOM '
+        f'{_code(platform_coordinates)}. The platform BOM manages {len(members)} vulnerable {_code(group)} package(s) '
+        f'that the module does not declare (highest severity {severity}), and no '
+        f'{platform_bom.major(platform["installed"])}.x release of it after {platform["installed"]} manages a fixed '
+        f'version. The advisories state the fixed version, and {_code(override["bom"])} {version} manages it. The fix '
+        'is an advised dependency override of the manifest plus a regression test, not a functional code change.',
+        '',
+        *override_handoff(manifest, override, platform),
+        '',
+        '## Context',
+        '',
+        f'- Module: {_code(module)}',
+        f'- Manifest: {_code(manifest)}',
+        f'- Platform BOM: {_code(platform_coordinates)} {platform["installed"]}',
+        f'- Override BOM: {_code(override["bom"])} {version}; it manages {override["packages"]} package(s), all in '
+        f'the {_code(group)} group',
+        f'- Severity: {severity}; reported by: {", ".join(sources)}. Advisory text is kept in the triage artifact.',
+        '',
+        *table,
+        '',
+        '## Acceptance criteria',
+        '',
+        f'- In {_code(manifest)}, `<dependencyManagement><dependencies>` gains exactly one entry, the '
+        f'{_code(override["bom"])} import at {version} with `<type>pom</type>` and `<scope>import</scope>`, placed '
+        f'before the {_code(platform_coordinates)} import, and nothing else in {_code(manifest)} changes.',
+        f'- A regression test under {_code(tests)} needs no network and asserts that the {_code(first["name"])} '
+        f'version on the test classpath (from its JAR manifest or Maven metadata) is {first["fixedVersion"]} or '
+        f'later; it fails with {first["versions"][0]} and passes with {first["fixedVersion"]} or later.',
+        f"- The {_code(module)} module's Maven build, including its existing tests and the new regression test, "
+        'succeeds with the override.',
+        f'- The change is limited to {_code(manifest)} and that regression test.',
+        '',
+        '## References',
+        '',
+        *_references(members),
+        '',
+        f'<!-- ai-sdlc-advised-override: {manifest} {override["bom"]}:{version} -->',
+        *_markers(members),
+    ]
+    labels = list(policy['labels']['base']) + [policy['triggerLabel'] if armed else policy['labels']['dependency']]
+    return {'title': _title(title), 'body': '\n'.join(lines) + '\n', 'labels': labels, 'armed': armed,
+            'findings': [f['fingerprint'] for f in members], 'severity': severity, 'kind': 'advised-override'}
+
+
+def override_gates(members, policy):
+    """The advisedOverride gates on top of the dependencyTrigger ones (platform_gates): enabled, and
+    every source of every covered finding in advisedOverride.allowedSources too."""
+    rule = policy['advisedOverride']
+    return (rule['enabled'] and platform_gates(members, policy)
+            and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for f in members for s in f['sources']))
+
+
+def plan_overrides(unreachable, platform, policy, project, open_overrides):
+    """Advised overrides for the findings no candidate release of their platform BOM fixes.
+
+    unreachable is {manifest: [finding, ...]} from plan_platform (pending findings only). Returns
+    (issues, covered fingerprints, summary, warnings). An override is planned per manifest and family
+    BOM that vuln_platform.advised_overrides accepted (reason None), covering its pending findings;
+    it is armed only under override_gates and the project contract, otherwise filed unarmed with a
+    warning. While an open advised-override issue reserves the manifest and BOM, none is planned and
+    the findings keep the per-package path with a reason."""
+    issues, covered, summary, warnings = [], set(), [], []
+    if not policy['advisedOverride']['enabled']:
+        return issues, covered, summary, warnings
+    for manifest, findings in sorted(unreachable.items()):
+        context = platform['manifests'][manifest]
+        pending = {f['fingerprint']: f for f in findings}
+        for coordinates, override in sorted((context.get('overrides') or {}).items()):
+            members = [pending[fp] for fp in override['findings'] if fp in pending]
+            if not members:
+                continue
+            names = ', '.join(sorted({f['component']['name'] for f in members}))
+            entry = {'manifest': manifest, 'bom': coordinates, 'version': override['version'], 'armed': False,
+                     'covers': [], 'reason': override['reason']}
+            summary.append(entry)
+            number = open_overrides.get((manifest, coordinates))
+            if override['reason'] is None and number is not None:
+                entry['reason'] = f'{coordinates} already has an open advised-override issue #{number}'
+            if entry['reason'] is not None:
+                warnings.append(f'{manifest}: no advised override for {names}, {entry["reason"]}; '
+                                'it keeps the per-package path')
+                continue
+            index, _ = platform_bom.assign(members[0], context)
+            bom = context['boms'][index]
+            armed = override_gates(members, policy)
+            if armed and not manifest_deliverable(project, manifest):
+                armed = False
+                warnings.append(f'{manifest}: advised override not armed, ' + (
+                    'no project contract was given (--project-manifest)' if project is None else
+                    'the project contract protects the manifest (harnessGlobs) or does not publish it '
+                    '(publication allow/deny)'))
+            elif not armed:
+                warnings.append(f'{manifest}: advised override for {names} not armed, a source is not in '
+                                'advisedOverride.allowedSources or the dependencyTrigger gates do not hold')
+            issue = render_advised_override(manifest, override, bom, members, policy, armed)
+            if len(issue['body']) > MAX_BODY:
+                entry['reason'] = 'body-size'
+                warnings.append(f'{manifest}: advised override not planned, its body would exceed {MAX_BODY} '
+                                'characters; its findings keep the per-package path')
+                continue
+            issues.append(issue)
+            covered |= {f['fingerprint'] for f in members}
+            entry.update(armed=armed, covers=[f['id'] for f in members])
     return issues, covered, summary, warnings
+
+
+def existing_advised_overrides(issues, login=None):
+    """(manifest, group:artifact) -> issue number of each open advised-override issue, exactly as
+    existing_platform_upgrades: an open one reserves its manifest and family BOM, a closed one
+    nothing, and with a login only that account's issues count."""
+    found = {}
+    for issue in issues:
+        if not isinstance(issue, dict) or 'pull_request' in issue or type(issue.get('number')) is not int:
+            continue
+        if issue.get('state') != 'open':
+            continue
+        if login is not None and ((issue.get('user') or {}).get('login') or '').lower() != login.lower():
+            continue
+        for manifest, bom, _version in OVERRIDE_MARKER.findall(issue.get('body') or ''):
+            if clean_path(manifest):
+                found.setdefault((manifest, bom), issue['number'])
+    return found
 
 
 def render_unfixable(manifest, ecosystem, findings, policy):
@@ -968,9 +1184,10 @@ def plan(document, existing_issues, policy, project=None, platform=None):
     warnings += (platform or {}).get('warnings', [])
     pending = [f for f in document['findings'] if f['fingerprint'] not in known
                and schema.severity_at_least(f['severity'], policy['minSeverity'])]
-    platform_issues, covered, platform_summary, platform_warnings = plan_platform(
+    platform_issues, covered, platform_summary, platform_warnings, override_summary = plan_platform(
         [f for f in pending if f['category'] == 'dependency'], platform, policy, project,
-        existing_platform_upgrades(existing_issues, policy['intakeLogin']))
+        existing_platform_upgrades(existing_issues, policy['intakeLogin']),
+        existing_advised_overrides(existing_issues, policy['intakeLogin']))
     warnings += platform_warnings
     skipped, code, upgrades, deps = [], [], [], {}
     for finding in document['findings']:
@@ -1015,7 +1232,7 @@ def plan(document, existing_issues, policy, project=None, platform=None):
             raise PolicyError('Rendered issue body exceeds the bound')
     return {'schema': PLAN_SCHEMA, 'repository': document['repository'], 'issues': issues,
             'deferred': [{'title': i['title'], 'findings': i['findings']} for i in deferred], 'skipped': skipped,
-            'warnings': warnings, 'platform': platform_summary}
+            'warnings': warnings, 'platform': platform_summary, 'overrides': override_summary}
 
 
 def list_intake_issues(client, repository, policy):

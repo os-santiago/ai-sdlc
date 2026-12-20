@@ -429,7 +429,7 @@ def analyze_pom(raw):
             for name in ('groupId', 'artifactId', 'version'):
                 _one(plugin, name, where)
 
-    imports, unusable = [], []
+    imports, unusable, imported = [], [], []
     for dependency in _children(managed, 'dependency') if managed is not None else []:
         if _leaf(dependency, 'scope', where) != 'import' or _leaf(dependency, 'type', where) != 'pom':
             continue
@@ -437,6 +437,9 @@ def analyze_pom(raw):
         artifact = resolve(_leaf(dependency, 'artifactId', where))
         text = _leaf(dependency, 'version', where)
         name = f'{group}:{artifact}' if group and artifact else 'with non-literal coordinates'
+        # Every import's coordinates, usable or not (None when not literal): an advised override may
+        # add a BOM only when no import already is, or could be, that BOM.
+        imported.append(f'{group}:{artifact}' if group and artifact else None)
         if unusable:
             # The first import that manages a package wins: what an unusable import manages is unknown,
             # so no later import can be assumed to control a package.
@@ -477,7 +480,7 @@ def analyze_pom(raw):
     for entry in imports:
         del entry['element']
     return {'imports': imports, 'declared': declared, 'unusable': unusable, 'refused': refused,
-            'exclusions': exclusions}
+            'exclusions': exclusions, 'imported': imported}
 
 
 def _property_readers(root, prop, bom, group, resolve):
@@ -781,12 +784,16 @@ def manifests_needed(findings):
     return sorted({f['component']['manifest'] for f in findings if eligible(f)})
 
 
-def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CANDIDATES):
+def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CANDIDATES, override_boms=None):
     """The platform context of each manifest with eligible findings:
     {manifest: {'declared': set, 'boms': [{groupId, artifactId, installed, property, plugins,
     installedManaged, candidates: [[version, managed], ...]}]}}, and warnings. A manifest whose
     pom, BOM or metadata cannot be read gets no context (its findings keep today's path); an
-    unusable import is skipped with a warning."""
+    unusable import is skipped with a warning.
+
+    With override_boms ({groupId: 'group:artifact'} of official family BOMs; advisedOverride in the
+    intake policy), each manifest's context also gets 'overrides' (advised_overrides): the family
+    BOM read at the advised version for the findings no candidate release fixes."""
     context, warnings = {}, []
     by_manifest = {}
     for finding in findings:
@@ -832,7 +839,91 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
                 warnings.append(f'{manifest}: platform upgrade skips {reason}')
         except PlatformError as error:
             warnings.append(f'{manifest}: platform upgrade not planned, {error}; its findings keep the per-package path')
+            continue
+        if override_boms:
+            context[manifest]['overrides'] = advised_overrides(members, pom, context[manifest], repository,
+                                                               override_boms)
     return {'manifests': context, 'warnings': warnings}
+
+
+# ---------------------------------------------------------------- advised dependency overrides
+
+# Official BOMs of package families (issue #1531): {groupId: 'group:artifact'}. An advised override
+# imports the family's BOM at the advised version ahead of the platform BOM, so the whole family
+# moves together (an explicit entry for one artifact would leave its siblings on the platform's
+# version). Only BOMs that manage nothing outside their own groupId qualify (advised_overrides).
+DEFAULT_OVERRIDE_BOMS = {'io.opentelemetry': 'io.opentelemetry:opentelemetry-bom'}
+MAX_OVERRIDES = 8
+
+
+def override_candidates(members, manifest_context, override_boms):
+    """{family BOM coordinates: [finding, ...]}: the findings whose first managing BOM import is
+    usable (assign) but no candidate release of it manages a fixed version, and whose groupId has
+    an official BOM in override_boms."""
+    families = {}
+    for finding in members:
+        index, _ = assign(finding, manifest_context)
+        if index is None:
+            continue
+        bom = manifest_context['boms'][index]
+        if any(fixes(managed.get(finding['component']['name']), finding) for _, managed in bom['candidates']):
+            continue
+        coordinates = override_boms.get(finding['component']['name'].split(':', 1)[0])
+        if coordinates is not None:
+            families.setdefault(coordinates, []).append(finding)
+    return families
+
+
+def advised_overrides(members, pom, manifest_context, repository, override_boms):
+    """{family BOM coordinates: override} for the findings of one manifest that only an advised
+    override can fix (override_candidates). An override is {'bom', 'version', 'findings',
+    'managed', 'packages', 'reason'}: the family BOM read at the highest advised fixed version of its
+    findings. reason is None when it can be planned, else why not (the findings keep the
+    per-package path):
+
+    - the manifest already imports a BOM with those coordinates, or an import whose coordinates are
+      not literal (it could be that BOM);
+    - the manifest declares a package of the family with its own version, a versionless management
+      entry or another key of it (the module, not the BOM, would select it);
+    - the BOM cannot be read, or is outside the model check_bom_model accepts (no parent, no nested
+      import, no relocation, inert profiles);
+    - it manages any package outside its own groupId (it would move more than the family);
+    - it does not manage every finding's package at a version that fixes it."""
+    families = override_candidates(members, manifest_context, override_boms)
+    overrides = {}
+    for count, (coordinates, family) in enumerate(sorted(families.items())):
+        group, artifact = coordinates.split(':', 1)
+        target = max((f['component']['fixedVersion'] for f in family), key=functools.cmp_to_key(_ordered))
+        names = sorted({f['component']['name'] for f in family})
+        entry = {'bom': coordinates, 'version': target, 'findings': [f['fingerprint'] for f in family],
+                 'managed': {}, 'packages': 0, 'reason': None}
+        overrides[coordinates] = entry
+        family_owned = sorted(p for p in set(pom['declared']) | set(pom['refused']) if p.split(':', 1)[0] == group)
+        if count >= MAX_OVERRIDES:
+            entry['reason'] = f'more than {MAX_OVERRIDES} advised overrides in one manifest'
+        elif coordinates in pom['imported']:
+            entry['reason'] = f'the manifest already imports {coordinates}; its version moves by a platform upgrade instead'
+        elif None in pom['imported']:
+            entry['reason'] = 'the manifest has a BOM import with non-literal coordinates, which could be the family BOM'
+        elif family_owned:
+            entry['reason'] = (f'the manifest declares {family_owned[0]} itself, so the family BOM would not select '
+                               'its version')
+        else:
+            try:
+                managed = repository.managed(group, artifact, target)
+            except PlatformError as error:
+                entry['reason'] = f'the family BOM cannot be read ({error})'
+                continue
+            outside = sorted(p for p in set(managed) | managed.variants if p.split(':', 1)[0] != group)
+            unfixed = [f['component']['name'] for f in family if not fixes(managed.get(f['component']['name']), f)]
+            if outside:
+                entry['reason'] = (f'{coordinates} {target} manages {outside[0]}, outside the {group} family, so it '
+                                   'would move more than the advised packages')
+            elif unfixed:
+                entry['reason'] = (f'{coordinates} {target} does not manage {unfixed[0]} at its fixed version or later')
+            else:
+                entry.update(managed={n: managed[n] for n in names}, packages=len(managed))
+    return overrides
 
 
 def assign(finding, manifest_context):

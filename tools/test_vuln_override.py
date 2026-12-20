@@ -1,0 +1,355 @@
+"""Advised dependency overrides of BOM-managed Maven findings that no platform upgrade fixes (issue #1531).
+
+Fixtures: the platform fixtures (tools/fixtures/vulnerability-intake/platform/, see test_vuln_platform)
+plus, in tools/fixtures/vulnerability-intake/override/maven/, the real io.opentelemetry:opentelemetry-bom
+1.67.0 POM from Maven Central, recorded unmodified (SHA-1 88331e615463ab578635503dab06016724cbef64, as
+published next to it). The tests read both from one temporary repository directory. No test touches the
+network.
+"""
+import copy
+import io
+import json
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+import vuln_issues as issues
+import vuln_platform as platform
+import vulnerability_intake as cli
+from test_vuln_platform import BOM, CONTRACT, FIXTURES, MAVEN, OTEL, POLICY, by_name, document, pom
+
+ROOT = Path(__file__).resolve().parents[1]
+OVERRIDE_MAVEN = FIXTURES.parent / 'override' / 'maven'
+OTEL_BOM = 'io.opentelemetry:opentelemetry-bom'
+ENABLED = dict(POLICY, advisedOverride={'enabled': True, 'allowedSources': ['dependabot/dependabot']})
+MARKER_LINE = '<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->'
+PLATFORM_IMPORT = '<dependency>\n                <groupId>io.quarkus.platform</groupId>'
+# The admission controller's reviewability rules (runtime/k8s/.../admission/reviewability.go).
+DELIVERY_OBLIGATION = re.compile(
+    r'(?i)(\b(obtain|pass(ing)?|require[sd]?)\b[^.;]{0,40}\bindependent (behavior )?(verification|review)\b'
+    r'|\bpassing required checks\b|\bsigned (build|provenance)\b|\bbuild/provenance\b'
+    r'|\bprovenance (verification|components?)\b'
+    r'|\b(promot(e|ion)|deploy(ed|ment)?)\b[^.;]{0,60}\b(to|into|through)\b[^.;]{0,40}\b(environment|production|cluster|components?)\b'
+    r'|\brecord the deployed\b)')
+BASELINE_COMPARISON = re.compile(r'(?i)(byte-for-byte|every other (line|file)|all other (lines|files)|otherwise unchanged)')
+OPERATIONAL = re.compile(r'(?i)\b(approvals?|expir(es|y|ation)|renew(al|s)?|budgets?|authority|deadline)\b')
+
+
+def high_document():
+    """The fork's findings with the OpenTelemetry finding at high severity (the recorded alert is
+    medium, below the dependencyTrigger minimum), as the simulated Lightwell advisory states it."""
+    doc = document()
+    by_name(doc, OTEL)['severity'] = 'high'
+    return doc
+
+
+class RecordedRepository:
+    """The platform and override fixtures merged into one temporary Maven repository directory."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        shutil.copytree(MAVEN, self._tmp.name, dirs_exist_ok=True)
+        shutil.copytree(OVERRIDE_MAVEN, self._tmp.name, dirs_exist_ok=True)
+        global RECORDED
+        RECORDED = self._tmp.name
+
+
+RECORDED = None
+
+
+def context(doc, policy, manifest=None, repository=None):
+    override = policy['advisedOverride']
+    return platform.prepare(doc['findings'], lambda path: pom() if manifest is None else manifest,
+                            repository or platform.MavenRepository(directory=RECORDED),
+                            override_boms=override['boms'] if override['enabled'] else None)
+
+
+def run_plan(policy=ENABLED, project=CONTRACT, doc=None, manifest=None, repository=None, existing=()):
+    doc = doc or high_document()
+    policy = issues.load_policy(policy)
+    return issues.plan(doc, list(existing), policy, project, context(doc, policy, manifest, repository)), doc
+
+
+def overrides(result):
+    return [i for i in result['issues'] if i['kind'] == 'advised-override']
+
+
+def holder(result, doc):
+    otel = by_name(doc, OTEL)
+    found = [i for i in result['issues'] if otel['fingerprint'] in i['findings']]
+    assert len(found) == 1, found
+    return found[0]
+
+
+def verifier_marker():
+    """The verifier's marker grammar, read from its source so the two cannot drift."""
+    source = (ROOT / 'runtime' / 'k8s' / 'internal' / 'project' / 'pomoverride.go').read_text()
+    return re.compile(re.search(r'advisedOverrideMarker = regexp\.MustCompile\(`([^`]+)`\)', source).group(1))
+
+
+def with_bom(directory, version, managed, extra='', metadata=False):
+    """A local Maven repository with the recorded Quarkus BOMs and opentelemetry-bom at version managing
+    {group:artifact: version} (version None: no opentelemetry-bom at all); metadata also lists it as the
+    BOM's only release."""
+    quarkus = Path(directory) / 'io' / 'quarkus'
+    if not quarkus.exists():
+        shutil.copytree(MAVEN / 'io' / 'quarkus', quarkus)
+    if version is None:
+        return platform.MavenRepository(directory=str(directory))
+    entries = ''.join(f'<dependency><groupId>{p.split(":")[0]}</groupId><artifactId>{p.split(":")[1]}</artifactId>'
+                      f'<version>{v}</version></dependency>' for p, v in managed.items())
+    target = Path(directory) / 'io' / 'opentelemetry' / 'opentelemetry-bom' / version
+    target.mkdir(parents=True)
+    (target / f'opentelemetry-bom-{version}.pom').write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<project xmlns="http://maven.apache.org/POM/4.0.0">'
+        f'<modelVersion>4.0.0</modelVersion>{extra}<groupId>io.opentelemetry</groupId>'
+        f'<artifactId>opentelemetry-bom</artifactId><version>{version}</version><packaging>pom</packaging>'
+        f'<dependencyManagement><dependencies>{entries}</dependencies></dependencyManagement></project>\n')
+    if metadata:
+        (target.parent / 'maven-metadata.xml').write_text(
+            f'<metadata><versioning><versions><version>{version}</version></versions></versioning></metadata>\n')
+    return platform.MavenRepository(directory=str(directory))
+
+
+class OtelOverrideTests(RecordedRepository, unittest.TestCase):
+    def test_one_armed_override_with_exact_instructions(self):
+        result, doc = run_plan()
+        planned = overrides(result)
+        self.assertEqual(len(planned), 1)
+        issue = planned[0]
+        self.assertIs(holder(result, doc), issue)
+        self.assertTrue(issue['armed'])
+        self.assertIn(issues.load_policy(ENABLED)['triggerLabel'], issue['labels'])
+        self.assertEqual(issue['title'], 'fix(deps): import opentelemetry-bom 1.67.0 ahead of quarkus-bom (fixes 2 advisories)')
+        self.assertLessEqual(len(issue['title']), 90)
+        body = issue['body']
+        self.assertIn('```xml\n<dependency>\n  <groupId>io.opentelemetry</groupId>\n  <artifactId>opentelemetry-bom</artifactId>\n'
+                      '  <version>1.67.0</version>\n  <type>pom</type>\n  <scope>import</scope>\n</dependency>\n```', body)
+        self.assertIn('as the first entry of `<dependencyManagement><dependencies>`, before the '
+                      '`io.quarkus.platform:quarkus-bom` import', body)
+        self.assertIn('| `io.opentelemetry:opentelemetry-api` | high | 1.57.0 | 1.67.0 | 1.57.0 | 1.67.0 |', body)
+        self.assertIn('it manages 23 package(s), all in the `io.opentelemetry` group', body)
+        self.assertEqual(body.count('<!-- ai-sdlc-advised-override:'), 1)
+        self.assertIn(MARKER_LINE + '\n', body)
+        self.assertIn(f'<!-- ai-sdlc-finding: {by_name(doc, OTEL)["fingerprint"]} -->', body)
+        # The marker is exactly what the verifier reads, on a line of its own.
+        line = next(l for l in body.splitlines() if 'ai-sdlc-advised-override' in l)
+        self.assertTrue(verifier_marker().fullmatch(line), line)
+        self.assertEqual(issues.OVERRIDE_MARKER.findall(body), [('pom.xml', OTEL_BOM, '1.67.0')])
+        # Admission: no delivery obligation, baseline comparison or operational note.
+        criteria = body.split('## Acceptance criteria\n\n', 1)[1].split('\n\n', 1)[0].splitlines()
+        self.assertEqual(len(criteria), 4)
+        for criterion in criteria:
+            self.assertFalse(DELIVERY_OBLIGATION.search(criterion) or BASELINE_COMPARISON.search(criterion), criterion)
+        self.assertEqual(OPERATIONAL.findall(body), [])
+        self.assertNotIn('OpenTelemetry API', body)  # no provider prose
+        # The platform upgrade is planned as before, next to the override.
+        self.assertEqual([i['kind'] for i in result['issues']], ['platform-upgrade', 'advised-override'])
+        self.assertEqual(result['overrides'], [{'manifest': 'pom.xml', 'bom': OTEL_BOM, 'version': '1.67.0', 'armed': True,
+                                                'covers': [by_name(doc, OTEL)['id']], 'reason': None}])
+        self.assertTrue(any(OTEL in w and 'an advised override issue covers it' in w for w in result['warnings']))
+        self.assertFalse(any(OTEL in w and 'keeps the per-package path' in w for w in result['warnings']))
+
+    def test_off_by_default_the_plan_is_unchanged(self):
+        """Differential: without the policy key, with it disabled, and with prepare given no override
+        BOMs, every plan is identical (overrides is empty)."""
+        doc = high_document()
+        plans = []
+        for policy in (POLICY, dict(POLICY, advisedOverride={'enabled': False}),
+                       dict(POLICY, advisedOverride={'enabled': False, 'allowedSources': ['dependabot/dependabot']})):
+            plans.append(run_plan(policy, doc=copy.deepcopy(doc))[0])
+        loaded = issues.load_policy(POLICY)
+        plans.append(issues.plan(copy.deepcopy(doc), [], loaded, CONTRACT,
+                                 platform.prepare(doc['findings'], lambda path: pom(), platform.MavenRepository(directory=RECORDED))))
+        for result in plans:
+            self.assertEqual(result, plans[0])
+            self.assertEqual(result['overrides'], [])
+            self.assertEqual(holder(result, doc)['kind'], 'dependency-update')
+        # Enabled, but a context prepared without override BOMs plans no override either.
+        enabled = issues.load_policy(ENABLED)
+        result = issues.plan(copy.deepcopy(doc), [], enabled, CONTRACT,
+                             platform.prepare(doc['findings'], lambda path: pom(), platform.MavenRepository(directory=RECORDED)))
+        self.assertEqual(overrides(result), [])
+        self.assertEqual({k: v for k, v in result.items() if k != 'warnings'},
+                         {k: v for k, v in plans[0].items() if k != 'warnings'})
+
+    def test_policy_validation(self):
+        self.assertEqual(issues.load_policy(None)['advisedOverride'],
+                         {'enabled': False, 'allowedSources': [], 'boms': {'io.opentelemetry': OTEL_BOM}})
+        for value in ({'enabled': 'yes'}, {'allowedSources': ['nope']}, {'allowedSources': 'lightwell/csaf-vex'},
+                      {'boms': []}, {'boms': {'io.opentelemetry': 'io.other:opentelemetry-bom'}},
+                      {'boms': {'io.opentelemetry': 'io.opentelemetry:bad bom'}}, {'boms': {'io/x': 'io/x:y'}},
+                      {'unknown': True}):
+            with self.assertRaises(issues.PolicyError, msg=value):
+                issues.load_policy(dict(POLICY, advisedOverride=value))
+        with self.assertRaises(issues.PolicyError):
+            issues.load_policy({'schema': issues.POLICY_SCHEMA, 'advisedOverride': {'enabled': True}})
+        custom = issues.load_policy(dict(ENABLED, advisedOverride={'enabled': True, 'boms': {}}))
+        self.assertEqual(custom['advisedOverride']['boms'], {})
+
+
+class GatingTests(RecordedRepository, unittest.TestCase):
+    def assertUnarmed(self, result, doc, warning):
+        issue = holder(result, doc)
+        self.assertEqual(issue['kind'], 'advised-override')
+        self.assertFalse(issue['armed'])
+        self.assertIn('dependency-update', issue['labels'])
+        self.assertNotIn(issues.load_policy(ENABLED)['triggerLabel'], issue['labels'])
+        self.assertTrue(any(warning in w for w in result['warnings']), result['warnings'])
+
+    def test_source_must_be_allowed_by_the_override_policy(self):
+        result, doc = run_plan(dict(ENABLED, advisedOverride={'enabled': True, 'allowedSources': ['lightwell/csaf-vex']}))
+        self.assertUnarmed(result, doc, 'not in advisedOverride.allowedSources')
+
+    def test_dependency_trigger_gates_apply(self):
+        result, doc = run_plan(dict(ENABLED, dependencyTrigger={'enabled': False}))
+        self.assertUnarmed(result, doc, 'not armed')
+        result, doc = run_plan(doc=document())  # medium, below dependencyTrigger.minSeverity
+        self.assertUnarmed(result, doc, 'not armed')
+
+    def test_the_project_contract_must_allow_the_manifest(self):
+        result, doc = run_plan(project=None)
+        self.assertUnarmed(result, doc, 'no project contract was given')
+        protected = copy.deepcopy(CONTRACT)
+        protected['verification']['harnessGlobs'].append('pom.xml')
+        result, doc = run_plan(project=protected)
+        self.assertUnarmed(result, doc, 'the project contract protects the manifest')
+
+    def test_without_an_official_bom_the_finding_keeps_the_per_package_path(self):
+        result, doc = run_plan(dict(ENABLED, advisedOverride={'enabled': True, 'allowedSources': ['dependabot/dependabot'],
+                                                              'boms': {}}))
+        self.assertEqual(holder(result, doc)['kind'], 'dependency-update')
+        self.assertEqual(result['overrides'], [])
+
+
+class RefusalTests(RecordedRepository, unittest.TestCase):
+    """Every refusal keeps the per-package path, with the reason in the summary and the warnings."""
+
+    def assertRefused(self, result, doc, reason):
+        self.assertEqual(overrides(result), [])
+        self.assertEqual(holder(result, doc)['kind'], 'dependency-update')
+        self.assertEqual(len(result['overrides']), 1, result['overrides'])
+        self.assertIn(reason, result['overrides'][0]['reason'])
+        self.assertTrue(any(f'no advised override for {OTEL}' in w and reason in w for w in result['warnings']),
+                        result['warnings'])
+
+    def test_the_manifest_already_imports_the_family_bom(self):
+        manifest = pom().replace(b'</dependencies>\n    </dependencyManagement>', (
+            b'<dependency><groupId>io.opentelemetry</groupId><artifactId>opentelemetry-bom</artifactId>'
+            b'<version>1.67.0</version><type>pom</type><scope>import</scope></dependency>'
+            b'</dependencies>\n    </dependencyManagement>'), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            result, doc = run_plan(manifest=manifest, repository=with_bom(tmp, '1.67.0', {OTEL: '1.67.0'}, metadata=True))
+        self.assertRefused(result, doc, f'the manifest already imports {OTEL_BOM}')
+
+    def test_the_manifest_declares_a_family_member(self):
+        manifest = pom().replace(b'<!-- Test Dependencies -->', (
+            b'<dependency><groupId>io.opentelemetry</groupId><artifactId>opentelemetry-context</artifactId>'
+            b'<version>1.57.0</version></dependency>'), 1)
+        result, doc = run_plan(manifest=manifest)
+        self.assertRefused(result, doc, 'declares io.opentelemetry:opentelemetry-context itself')
+
+    def test_an_unreadable_family_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, doc = run_plan(repository=with_bom(tmp, None, {}))
+        self.assertRefused(result, doc, 'the family BOM cannot be read')
+
+    def test_a_bom_managing_outside_its_family(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repository = with_bom(tmp, '1.67.0', {OTEL: '1.67.0', 'com.google.guava:guava': '33.0.0-jre'})
+            result, doc = run_plan(repository=repository)
+        self.assertRefused(result, doc, 'manages com.google.guava:guava, outside the io.opentelemetry family')
+
+    def test_a_bom_that_does_not_fix_the_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, doc = run_plan(repository=with_bom(tmp, '1.67.0', {OTEL: '1.66.0'}))
+        self.assertRefused(result, doc, f'does not manage {OTEL} at its fixed version or later')
+        with tempfile.TemporaryDirectory() as tmp:
+            result, doc = run_plan(repository=with_bom(tmp, '1.67.0', {'io.opentelemetry:opentelemetry-sdk': '1.67.0'}))
+        self.assertRefused(result, doc, f'does not manage {OTEL} at its fixed version or later')
+
+    def test_a_bom_outside_the_accepted_model(self):
+        for extra in ('<parent><groupId>io.opentelemetry</groupId><artifactId>p</artifactId><version>1</version></parent>',
+                      '<distributionManagement><relocation><groupId>x</groupId></relocation></distributionManagement>',
+                      '<profiles><profile><id>p</id><dependencyManagement/></profile></profiles>'):
+            with tempfile.TemporaryDirectory() as tmp:
+                result, doc = run_plan(repository=with_bom(tmp, '1.67.0', {OTEL: '1.67.0'}, extra))
+            self.assertRefused(result, doc, 'the family BOM cannot be read')
+        with tempfile.TemporaryDirectory() as tmp:
+            nested = with_bom(tmp, '1.67.0', {OTEL: '1.67.0'})
+            path = Path(tmp) / 'io/opentelemetry/opentelemetry-bom/1.67.0/opentelemetry-bom-1.67.0.pom'
+            path.write_text(path.read_text().replace(
+                '</dependencies>', '<dependency><groupId>io.opentelemetry</groupId><artifactId>opentelemetry-bom-alpha</artifactId>'
+                '<version>1.67.0-alpha</version><type>pom</type><scope>import</scope></dependency></dependencies>'))
+            result, doc = run_plan(repository=nested)
+        self.assertRefused(result, doc, 'imports another BOM')
+
+    def test_a_finding_the_platform_fixes_gets_no_override(self):
+        """A package whose platform BOM release fixes it is never overridden (the platform path wins)."""
+        result, doc = run_plan(dict(ENABLED, advisedOverride={'enabled': True, 'allowedSources': ['dependabot/dependabot'],
+                                                              'boms': {'io.netty': 'io.netty:netty-bom'}}))
+        netty = by_name(doc, 'io.netty:netty-handler')
+        self.assertEqual(holder(result, doc)['kind'], 'dependency-update')
+        self.assertIn(netty['fingerprint'], next(i for i in result['issues'] if i['kind'] == 'platform-upgrade')['findings'])
+        self.assertEqual(result['overrides'], [])
+
+
+class DedupTests(RecordedRepository, unittest.TestCase):
+    def existing(self, state='open', login='intake-bot', body=None):
+        result, _ = run_plan()
+        return [{'number': 9, 'state': state, 'user': {'login': login},
+                 'body': body if body is not None else overrides(result)[0]['body']}]
+
+    def test_a_filed_finding_is_not_filed_again(self):
+        result, doc = run_plan(existing=self.existing())
+        self.assertEqual(overrides(result), [])
+        self.assertFalse(any(by_name(doc, OTEL)['fingerprint'] in i['findings'] for i in result['issues']))
+
+    def test_an_open_override_reserves_the_manifest_and_bom(self):
+        # Another finding of the family while the override issue is open: no second override.
+        marker_only = [{'number': 9, 'state': 'open', 'user': {'login': 'intake-bot'}, 'body': MARKER_LINE}]
+        result, doc = run_plan(existing=marker_only)
+        self.assertEqual(overrides(result), [])
+        self.assertIn('already has an open advised-override issue #9', result['overrides'][0]['reason'])
+        self.assertEqual(issues.existing_advised_overrides(marker_only, 'intake-bot'), {('pom.xml', OTEL_BOM): 9})
+        for other in ([dict(marker_only[0], state='closed')], [dict(marker_only[0], user={'login': 'someone'})],
+                      [dict(marker_only[0], body=MARKER_LINE.replace('pom.xml', '../pom.xml'))],
+                      [dict(marker_only[0], pull_request={})]):
+            self.assertEqual(issues.existing_advised_overrides(other, 'intake-bot'), {})
+            result, _ = run_plan(existing=other)
+            self.assertEqual(len(overrides(result)), 1)
+
+
+class CliTests(RecordedRepository, unittest.TestCase):
+    def test_issues_dry_run_offline_against_recorded_fixtures(self):
+        doc = high_document()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'findings.json').write_text(json.dumps(doc))
+            (tmp / 'policy.json').write_text(json.dumps(ENABLED))
+            (tmp / 'project.json').write_text(json.dumps(CONTRACT))
+            (tmp / 'maven.config').write_text('-B\n')
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                code = cli.main(['issues', '--findings', str(tmp / 'findings.json'), '--policy', str(tmp / 'policy.json'),
+                                 '--offline', '--project-manifest', str(tmp / 'project.json'),
+                                 '--manifest-file', f'pom.xml={FIXTURES / "otel-pom.xml"}',
+                                 '--manifest-file', f'.mvn/maven.config={tmp / "maven.config"}',
+                                 '--maven-repository-dir', RECORDED,
+                                 '--output', str(tmp / 'plan.json'), '--summary', str(tmp / 'summary.json')])
+            self.assertEqual(code, 0, err.getvalue())
+            summary = json.loads((tmp / 'summary.json').read_text())
+            plan = json.loads((tmp / 'plan.json').read_text())
+        self.assertEqual(summary['armed'], 2)
+        self.assertEqual(summary['advisedOverrides'], [{'manifest': 'pom.xml', 'bom': OTEL_BOM, 'version': '1.67.0',
+                                                        'armed': True, 'reason': None, 'covers': 1}])
+        self.assertEqual(summary['platformUpgrades'][0]['bom'], BOM)
+        self.assertIn(MARKER_LINE, next(i for i in plan['issues'] if i['kind'] == 'advised-override')['body'])
+
+
+if __name__ == '__main__':
+    unittest.main()
