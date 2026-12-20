@@ -1742,6 +1742,12 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         manifest, notes = self.propose(files, check='build / test')
         self.assertEqual(manifest['merge']['required'], [{'context': 'build / test', 'appID': 15368}])
         self.assertIn('build (ci.yml)', self.warning(notes))
+        # A context no job reports names no job: neither a plain one (an
+        # unnamed caller has no name to match) nor another caller's.
+        for check in ('external', 'external / test'):
+            manifest, notes = self.propose(files, check=check)
+            self.assertEqual(manifest['merge']['required'], [{'context': check, 'appID': 15368}])
+            self.assertFalse(self.warning(notes))
 
     def test_an_override_in_another_job_does_not_silence_the_required_one(self):
         # Jobs run on separate runners: the required job's pulls stay

@@ -1390,7 +1390,11 @@ def _check_job(jobs, check):
     by_id = next((j for j in jobs if check == j['id']), None)
     if by_id is not None:
         return by_id
-    caller = check.split(' / ', 1)[0] if ' / ' in check else None
+    if ' / ' not in check:
+        # A plain context that no job reports names no reusable caller: an
+        # unnamed caller's name (None) must not match it.
+        return None
+    caller = check.split(' / ', 1)[0]
     return next((j for j in jobs if j['uses'] and caller in (j['id'], j['name'])), None)
 
 
