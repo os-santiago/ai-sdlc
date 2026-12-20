@@ -98,6 +98,11 @@ Start here:
   a simulated Lightwell advisory feed (CSAF 2.0, ROLIE, OSV), Ortelius as the
   deployment and SBOM inventory, and a deterministic trigger that hands only
   deployed, owned components to the intake.
+- [ADR-0007: Supply-chain exposure ports](architecture/supply-chain-exposure-ports.md):
+  Trusted Profile Analyzer as the SBOM and advisory correlation engine,
+  instance truth from observed sources, Ortelius as an optional adapter, and
+  the two-level impact analysis (affected components, then every instance
+  with a redeploy plan).
 - [CRA alignment matrix](compliance/cra-alignment.md): EU CRA requirements
   mapped to real repository controls with honest implementation status, plus
   the incident-reporting runbook shape.
