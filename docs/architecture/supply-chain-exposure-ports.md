@@ -342,7 +342,11 @@ correction) on a product without a replace operation:
 1. publish the new SBOM through steps 1–4 above, as a *candidate* binding;
 2. commit the candidate as the current binding, in one AI-SDLC transaction
    that keeps the old binding as `superseded`;
-3. remove the identity labels from the old SBOM;
+3. remove from the old SBOM only the identity labels that no other
+   committed or superseded binding needs. The binding of record lives in
+   AI-SDLC's journal, and labels are only a locator. Each binding verifies
+   the labels it needs, so a shared document keeps the labels of every
+   binding that still references it;
 4. delete the old SBOM only when no other committed or superseded binding in
    AI-SDLC references the same adapter document, and after a retention
    window during which the replacement can be rolled back.
@@ -457,15 +461,29 @@ marks refer to Red Hat's TPA 2.2 release notes.
 | `list` | cursor, bounds | entries: id, document URL, hash link, `updated`; `complete` (false when a bound truncated the listing) |
 | `fetch` | an entry | an immutable **snapshot**: raw bytes, SHA-256, format (`csaf-2.0`, `osv-1.6`), and the normalized advisory (below) |
 
-**Cursor.** Entries are ordered by (`updated`, id), a stable order. The
-cursor is the (`updated`, id) pair of the last entry that was **durably
-handled**, meaning its decision is recorded. Each listing resumes with an
-overlap: it starts at the cursor's `updated`, inclusive. Entries are
-de-duplicated by (id, document SHA-256), so a revised document under the
-same id is handled again. Two entries with equal `updated` times across a
-page or bound edge are therefore neither skipped nor looped on. A listing
-truncated by a bound is `complete: false`. The run is partial, and the cursor
-advances only through the entries actually handled.
+**Ingestion is separate from evaluation.**
+
+- **Ingestion** discovers and stores snapshots. Entries are ordered by
+  (`updated`, id). The cursor is the (`updated`, id) of the last entry whose
+  snapshot was **durably stored**. Each run re-scans the cursor's whole tie
+  group, meaning every entry with the cursor's `updated`, using keyset
+  pages by (`updated`, id). It skips entries already stored, by (id,
+  document SHA-256), and those skips do not count toward the run's bound.
+  That catches a late entry with the same `updated` and a lower id. It also
+  keeps making progress through a tie group larger than the bound, because
+  only new entries consume the bound. A tie group that exceeds a separate
+  hard read limit is reported as a gap (`tie-group-too-large`); the run is
+  never silently stuck on it. A listing truncated by a bound is
+  `complete: false`, and the cursor advances only through stored entries. A
+  revised document under the same id is a new snapshot.
+- **Evaluation** runs over every **active** snapshot on every run, as
+  today's trigger re-evaluates each advisory against a fresh inventory. A
+  snapshot stays active until a newer snapshot of the same id replaces it,
+  it is withdrawn, or a retention period ends. A partial evaluation is not
+  final: the snapshot is re-evaluated on the next run. An earlier
+  `no-exposure` is likewise re-evaluated when releases or instances change.
+  De-duplicating downloads therefore never stops an advisory from being
+  re-evaluated.
 
 **The advisory normalizer** is new core code. Today's
 `vuln_parsers.parse_csaf_vex` is not enough for this port, for two reasons.
@@ -764,7 +782,10 @@ crafted CSAF variants. Its findings, in short:
 
   Step 2 may add a label filter (`&q=labels:…`), but the core does not
   filter by environment there. It joins the complete SBOM set with observed
-  instances (fail-closed rule 6).
+  instances (fail-closed rule 6). Step 2 also needs the purls exactly as
+  stored, so the core expands each advisory purl to its stored variants
+  first (see the qualifier row under
+  [Risks and mitigations](#risks-and-mitigations)).
 - **Uploads:**
   - server ids are server-generated;
   - a byte-identical re-upload returns the same id but ignores its labels;
@@ -810,7 +831,7 @@ verified to be the product build.
 | Known issue (Red Hat, TPA 2.2) | Observed on upstream Trustify 0.4.21 | Effect on this design | Mitigation |
 | --- | --- | --- | --- |
 | CSAF VEX ingestion does not suppress vulnerabilities for `known_not_affected` product statuses (upstream discussion: [trustify#2636](https://github.com/guacsec/trustify/issues/2636)) | Confirmed at component and product level. `GET /api/v2/purl/{purl}` shows `not_affected` next to `affected`; the SBOM advisory view and `analyze` still report `affected`. Product-scoped statements are also flattened to the component purl, so they over-match across products. | False positives, including across products | **VEX policy lives in AI-SDLC.** The core applies VEX from the advisory snapshot, through the new normalizer, which keeps `known_not_affected` and the product scope. It suppresses a match only when the snapshot's statement names the exact product and version. Every suppression is logged with the statement. Any doubt keeps the exposure. |
-| Package correlation ignores purl qualifiers | Confirmed for `analyze` and `purl`. `sbom/by-package` needs the exact stored purl, qualifiers included. The production SBOM had no qualified purls. | False positives across classifier, architecture, distribution or registry variants | The core re-checks each match against the full purl in the stored SBOM, and drops only matches the qualifiers rule out (logged). Reverse queries send purls exactly as stored. SBOM normalization adds the product CPE to `metadata.component`, the documented workaround. |
+| Package correlation ignores purl qualifiers | Confirmed for `analyze` and `purl`. `sbom/by-package` needs the exact stored purl, qualifiers included. The production SBOM had no qualified purls. | False positives across classifier, architecture, distribution or registry variants | The core re-checks each match against the full purl in the stored SBOM, and drops only matches the qualifiers rule out (logged). Reverse queries send purls exactly as stored. Because the advisory may name a package without the qualifiers the SBOM stores (for example `?arch=x86_64`), the core keeps a **purl variant index**: base purl (type, namespace, name) to every exact purl stored in a bound SBOM. It is built at **bind** from the SBOM content AI-SDLC holds, or for a document uploaded elsewhere (Konflux), from its component list read once from the adapter. The core expands advisory purls through the index before the reverse query. A release in scope whose SBOM is not indexed makes the answer partial (`complete: false`), never negative. SBOM normalization adds the product CPE to `metadata.component`, the documented workaround. |
 | Advisory matching fails for container images identified by `sha256` digest: digests are taken as ordered versions | Exact `pkg:oci` digest statuses match only that digest. A range over digests (`vers:generic/<sha256:…`) matched every digest. | Both directions: false negatives (documented) and false positives from any range or "fixed in" semantics over digests (observed) | Exposure is computed on the packages inside the SBOM. Image identity is joined in the core by exact digest. The digest is carried as a `digest` label. Only exact statuses are used for `pkg:oci`, never ranges. |
 | No CVSS v4 (also: with several advisories, the first CVSS score is used rather than the highest) | Not exercised by the spike | Missing or understated severity | Severity always comes from the core's own parse of the advisory snapshot, never from TPA. The normalizer reads v4 vectors. |
 
