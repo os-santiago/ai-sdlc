@@ -366,7 +366,9 @@ spec:
         complete JSON object (truncated, trailing data, a stray character, a
         duplicate key, NaN, a number that is not finite such as 1e400) is refused,
         and so is one without a Maven package (a purl
-        pkg:maven/<groupId>/<artifactId>@<version>, each part non-empty). A component is rewritten only when all of
+        pkg:maven/<groupId>/<artifactId>@<version>, each part non-empty, with
+        optional key=value qualifiers and a subpath; every part, raw and
+        percent-decoded, free of whitespace and control characters). A component is rewritten only when all of
         these hold; anything that does not match exactly is left as syft wrote it:
 
         - syft's java-archive-cataloger found it at exactly one
@@ -407,6 +409,8 @@ spec:
         import math
         import re
         import sys
+        import unicodedata
+        import urllib.parse
 
         PROPERTY = 'ai-sdlc:maven:coordinates'
         FROM_NAME = 'quarkus-fast-jar-filename'
@@ -418,10 +422,8 @@ spec:
         GROUP = re.compile(r'[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*')
         PURL = re.compile(r'pkg:maven/([A-Za-z0-9._-]+)/(.+)')
         BOUNDARY = re.compile(r'-[0-9]')
-        # A Maven package URL: pkg:maven/<groupId>/<artifactId>@<version>, each part
-        # non-empty, with optional qualifiers (key=value&...) and subpath.
-        MAVEN_PURL = re.compile(r'pkg:maven/[^/@?#]+/[^/@?#]+@[^/@?#]+'
-                                r'(?:\?[A-Za-z0-9._-]+=[^&#=]+(?:&[A-Za-z0-9._-]+=[^&#=]+)*)?(?:#[^#]+)?')
+        QUALIFIER_KEY = re.compile(r'[A-Za-z0-9._-]+')
+        PERCENT = re.compile(r'%(?![0-9A-Fa-f]{2})')
 
 
         class Refused(Exception):
@@ -506,6 +508,46 @@ spec:
             return group
 
 
+        def _clean(text):
+            """No whitespace or control character: C0, DEL, C1 (category Cc), any
+            character str.isspace() accepts, or a Unicode separator (Zs, Zl, Zp)."""
+            return not any(c.isspace() or unicodedata.category(c) in ('Cc', 'Zs', 'Zl', 'Zp') for c in text)
+
+
+        def _segment(raw):
+            """A purl segment decoded, or None: every % starts a two-digit escape,
+            the escapes decode to UTF-8, and the result is non-empty and clean."""
+            if not raw or PERCENT.search(raw):
+                return None
+            try:
+                value = urllib.parse.unquote(raw, encoding='utf-8', errors='strict')
+            except UnicodeDecodeError:
+                return None
+            return value if value and _clean(value) else None
+
+
+        def maven_purl(purl):
+            """Whether purl is pkg:maven/<groupId>/<artifactId>@<version>, with
+            optional ?key=value&... qualifiers and #sub/path, every part non-empty
+            and free of whitespace and control characters, raw and decoded."""
+            if not isinstance(purl, str) or not _clean(purl) or not purl.startswith('pkg:maven/'):
+                return False
+            rest, _, subpath = purl[len('pkg:maven/'):].partition('#')
+            if '#' in purl and not all(_segment(s) not in (None, '.', '..') for s in subpath.split('/')):
+                return False
+            rest, mark, qualifiers = rest.partition('?')
+            if mark:
+                for pair in qualifiers.split('&'):
+                    key, equals, value = pair.partition('=')
+                    if not (equals and QUALIFIER_KEY.fullmatch(key) and _segment(value) is not None):
+                        return False
+            path, at, version = rest.rpartition('@')
+            if not at or _segment(version) is None or '/' in version:
+                return False
+            parts = path.split('/')
+            return len(parts) == 2 and all('@' not in part and _segment(part) is not None for part in parts)
+
+
         def correct(component):
             """The component with corrected coordinates, and FROM_NAME, INFERRED or
             None (not a candidate: returned unchanged)."""
@@ -563,7 +605,7 @@ spec:
                 if verdict:
                     counts[verdict] += 1
             maven = sum(1 for c in components
-                        if isinstance(c, dict) and isinstance(c.get('purl'), str) and MAVEN_PURL.fullmatch(c['purl']))
+                        if isinstance(c, dict) and maven_purl(c.get('purl')))
             if not maven:
                 raise Refused('the SBOM lists no Maven package; the fast-jar was not inventoried')
             try:

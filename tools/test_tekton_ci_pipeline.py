@@ -3249,7 +3249,7 @@ class ImageSBOMTests(unittest.TestCase):
     def test_a_qualified_maven_purl_counts_as_a_maven_package(self):
         parsed = json.loads(cyclonedx(self.NAME, self.IMAGE_DIGEST, maven=0))
         parsed['components'].insert(0, {'type': 'library', 'name': 'core', 'version': '1.0',
-                                        'purl': 'pkg:maven/io.quarkus/core@1.0?type=jar&classifier=linux-x86_64'})
+                                        'purl': 'pkg:maven/io.quarkus/core@1.0%2Bbuild?type=jar&classifier=linux-x86_64#sub/path'})
         parsed['metadata']['properties'].append({'name': 'ai-sdlc:test:ratio', 'value': 'x', 'score': 0.5})
         with tempfile.TemporaryDirectory() as directory:
             result, _ = self.sbom(directory, json.dumps(parsed, indent=2) + '\n')
@@ -3298,6 +3298,23 @@ class ImageSBOMTests(unittest.TestCase):
             'maven purl without a version': dict(document=with_purls('pkg:maven/io.quarkus/core@', 'pkg:maven/io.quarkus/core')),
             'maven purl with a malformed qualifier': dict(document=with_purls('pkg:maven/io.quarkus/core@1.0?type')),
         })
+        # Whitespace, control characters and bad escapes, raw or percent-encoded,
+        # in every part of the purl (C0, DEL, C1, Unicode spaces and separators).
+        bad = {'line feed': '\n', 'space': ' ', 'tab': '\t', 'DEL': '\x7f', 'C1 NEL': '\x85', 'no-break space': '\xa0',
+               'line separator': '\u2028', 'encoded line feed': '%0A', 'encoded space': '%20', 'encoded NEL': '%C2%85',
+               'truncated escape': '%2', 'invalid UTF-8 escape': '%FF'}
+        fields = {'namespace': 'pkg:maven/io.quarkus{}/core@1.0', 'name': 'pkg:maven/io.quarkus/core{}@1.0',
+                  'version': 'pkg:maven/io.quarkus/core@1.0{}', 'qualifier key': 'pkg:maven/io.quarkus/core@1.0?ty{}pe=jar',
+                  'qualifier value': 'pkg:maven/io.quarkus/core@1.0?type=jar{}', 'subpath': 'pkg:maven/io.quarkus/core@1.0#sub{}/path'}
+        for field, template in fields.items():
+            for kind, text in bad.items():
+                cases['maven purl %s with %s' % (field, kind)] = dict(document=with_purls(template.format(text)))
+        for field, purl in {'namespace': 'pkg:maven/ /core@1.0', 'name': 'pkg:maven/io.quarkus/ @1.0',
+                            'version': 'pkg:maven/g/a@\n', 'all parts': 'pkg:maven/ / @ ',
+                            'qualifier value': 'pkg:maven/io.quarkus/core@1.0?type=',
+                            'subpath': 'pkg:maven/io.quarkus/core@1.0#..', 'empty subpath': 'pkg:maven/io.quarkus/core@1.0#',
+                            'extra namespace segment': 'pkg:maven/io/quarkus/core@1.0'}.items():
+            cases['maven purl %s only' % field] = dict(document=with_purls(purl))
         messages = {'no digest': 'no pushed image digest', 'malformed digest': 'no pushed image digest',
                     'layout of another image': 'OCI layout does not hold', 'commit time': 'commit-time must be',
                     'spec version': 'not CycloneDX 1.5', 'format': 'not CycloneDX 1.5', 'another image': 'does not describe',

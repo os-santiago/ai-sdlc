@@ -314,7 +314,9 @@ read the SBOM yet; a later slice verifies it at the release stage.
    repeated key, `NaN`, a number that is not finite (`1e400`). It then checks
    the document (CycloneDX 1.5, the expected subject, at least one Maven
    package, meaning a purl `pkg:maven/<groupId>/<artifactId>@<version>` with
-   every part non-empty and optional `key=value` qualifiers, at most 16 MiB)
+   optional `key=value` qualifiers and a subpath, every part non-empty and,
+   raw and percent-decoded, free of whitespace and control characters (C0,
+   DEL, C1, Unicode spaces and separators), at most 16 MiB)
    and corrects
    the guessed Maven coordinates ([Maven coordinates](#maven-coordinates)).
    syft writes a random `serialNumber` and the scan time; the step replaces
