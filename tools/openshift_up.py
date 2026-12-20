@@ -481,8 +481,12 @@ def validate(config):
                              + ' applies to mode external only')
     intake = spec.get('vulnerabilityIntake')
     if 'vulnerabilityIntake' in spec:
-        _fields(intake, 'install.vulnerabilityIntake', ('login',))
+        _fields(intake, 'install.vulnerabilityIntake', ('login',), ('policy',))
         _string(intake['login'], 'install.vulnerabilityIntake.login', _LOGIN, 50)
+        if 'policy' in intake:
+            # A path to an ai-sdlc.vulnerability-intake-policy/v1 file, relative to this file; the
+            # installer validates its content offline before any change (installer_policy).
+            _string(intake['policy'], 'install.vulnerabilityIntake.policy')
 
     # Cross-field rules that would otherwise surface only after the
     # operators are installed.
@@ -1379,6 +1383,8 @@ def load(path, action='up'):
     for key in PATH_FIELDS:
         if key in config['install']:
             resolved['install'][key] = str(resolve(config['install'][key]))
+    if 'policy' in config['install'].get('vulnerabilityIntake', {}):
+        resolved['install']['vulnerabilityIntake']['policy'] = str(resolve(config['install']['vulnerabilityIntake']['policy']))
     if config['install'].get('images', 'auto') != 'auto':
         resolved['install']['images'] = str(resolve(config['install']['images']))
     if 'routeCAFile' in config.get('production', {}).get('bootstrap', {}):
@@ -1567,6 +1573,8 @@ def installer_args(config, command='local'):
                 argv.append('--delivery-registry-insecure')
     if 'vulnerabilityIntake' in spec:
         argv += ['--vulnerability-intake', '--vulnerability-intake-login', spec['vulnerabilityIntake']['login']]
+        if 'policy' in spec['vulnerabilityIntake']:
+            argv += ['--vulnerability-intake-policy', spec['vulnerabilityIntake']['policy']]
     argv += dependency_and_repair_args(spec)
     if 'productionUrl' in spec:
         argv += ['--production-url', spec['productionUrl']]

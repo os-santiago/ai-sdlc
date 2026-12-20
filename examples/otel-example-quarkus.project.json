@@ -23,8 +23,6 @@
       "src/test/**"
     ],
     "harnessGlobs": [
-      "pom.xml",
-      "**/pom.xml",
       ".mvn/**",
       "mvnw",
       "mvnw.cmd",
@@ -38,6 +36,7 @@
     "dependencies": {
       "cachePath": "/deps",
       "keyGlobs": [
+        "pom.xml",
         "**/pom.xml",
         ".mvn/**",
         "mvnw",
@@ -59,6 +58,7 @@
   },
   "publication": {
     "allow": [
+      "pom.xml",
       "src/main/java/**",
       "src/test/java/**"
     ],
@@ -104,6 +104,7 @@
         "name": "otel-example-quarkus",
         "path": ".",
         "paths": [
+          "pom.xml",
           "src/main/java/**",
           "src/test/java/**"
         ],

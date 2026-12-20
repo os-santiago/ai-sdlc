@@ -32,6 +32,7 @@ imported BOM (platformUpgrade, vuln_platform), armed under the same gates.
 """
 import copy
 import fnmatch
+import hashlib
 import json
 import posixpath
 import re
@@ -163,6 +164,8 @@ def load_policy(value=None):
         for key, item in value.items():
             if isinstance(DEFAULT_POLICY[key], dict) and not isinstance(item, dict):
                 raise PolicyError(f'Policy {key} must be an object')
+            if isinstance(item, dict) and not isinstance(DEFAULT_POLICY[key], dict):
+                raise PolicyError(f'Policy {key} must not be an object')
             if isinstance(item, dict):
                 extra = set(item) - set(DEFAULT_POLICY[key])
                 if extra:
@@ -170,6 +173,15 @@ def load_policy(value=None):
                 policy[key].update(item)
             else:
                 policy[key] = item
+    try:
+        return _validate_policy(policy)
+    except (TypeError, ValueError, AttributeError):
+        # A value of the wrong type (an object or list where a scalar belongs, and so on) is a policy
+        # error, never an uncaught exception.
+        raise PolicyError('Policy values have the wrong type') from None
+
+
+def _validate_policy(policy):
     trigger = policy['trigger']
     dependency = policy['dependencyTrigger']
     if (type(dependency['enabled']) is not bool or dependency['minSeverity'] not in schema.SEVERITIES
@@ -195,7 +207,8 @@ def load_policy(value=None):
     if override['enabled'] and not upgrade['enabled']:
         raise PolicyError('Policy advisedOverride needs platformUpgrade (the same module and BOM analysis)')
     if (policy['minSeverity'] not in schema.SEVERITIES or trigger['minSeverity'] not in schema.SEVERITIES
-            or not set(trigger['fixTypes']) <= set(schema.FIX_TYPES)
+            or not isinstance(trigger['fixTypes'], list) or not set(trigger['fixTypes']) <= set(schema.FIX_TYPES)
+            or not isinstance(trigger['dispositions'], list)
             or not set(trigger['dispositions']) <= set(schema.DISPOSITIONS)
             or type(trigger['minConfidence']) not in (int, float) or not 0 <= trigger['minConfidence'] <= 1
             or type(trigger['requirePathExists']) is not bool
@@ -207,6 +220,8 @@ def load_policy(value=None):
                                                        and re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?',
                                                                         policy['intakeLogin'])))):
         raise PolicyError('Policy values are out of range')
+    if not isinstance(policy['labels']['base'], list):
+        raise PolicyError('Policy labels are invalid')
     labels = [policy['triggerLabel'], policy['labels']['triage'], policy['labels']['dependency'],
               *policy['labels']['base']]
     if not all(isinstance(label, str) and LABEL.fullmatch(label) for label in labels):
@@ -1232,14 +1247,209 @@ def existing_platform_upgrades(issues, login=None):
     return found
 
 
+def label_names(issue):
+    """The label names of a GitHub issue object, or None when its labels cannot all be read.
+
+    Strict, because the re-plan replaces an issue's labels: every element must be a label object
+    with a non-empty string name. A missing or non-list labels field, or any other element (null,
+    an object without a name, a non-string or empty name, a plain string), makes the whole list
+    unreadable instead of being dropped, so no label whose identity was not verified is ever
+    discarded by an update."""
+    labels = issue.get('labels') if isinstance(issue, dict) else None
+    if not isinstance(labels, list):
+        return None
+    names = []
+    for label in labels:
+        if not isinstance(label, dict) or not isinstance(label.get('name'), str) or not label['name']:
+            return None
+        names.append(label['name'])
+    return names
+
+
+def _trusted(issue, login):
+    return (isinstance(issue, dict) and 'pull_request' not in issue and type(issue.get('number')) is int
+            and isinstance(issue.get('user'), dict)
+            and (issue['user'].get('login') or '').lower() == login.lower())
+
+
+def _text(issue, key):
+    value = issue.get(key) if isinstance(issue, dict) else None
+    return value if isinstance(value, str) else ''
+
+
+def issue_markers(issue):
+    """The finding markers of an issue body, as a set."""
+    return set(MARKER.findall(_text(issue, 'body')))
+
+
+def snapshot(issue):
+    """A digest of an issue's title and body as listed: an update applies only while the issue is
+    still exactly this text (update), so a maintainer's edit since the listing is never overwritten."""
+    raw = json.dumps([_text(issue, 'title'), _text(issue, 'body')], ensure_ascii=False).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def replannable(issue, policy):
+    """A first filter for re-planning (issue #1542): open, authored by the intake account (policy
+    intakeLogin; never without one), carrying the unarmed label the intake files with
+    (labels.dependency or labels.triage), without the trigger label, and with at least one finding
+    marker. Labels alone are not evidence: anyone who can edit labels can set them, so update also
+    verifies the issue's label history (label_history_refusal) before any change."""
+    login = policy['intakeLogin']
+    if not login or not _trusted(issue, login) or issue.get('state') != 'open':
+        return False
+    names = label_names(issue)
+    if names is None:
+        return False
+    labels = set(names)
+    unarmed = {policy['labels']['dependency'], policy['labels']['triage']}
+    return policy['triggerLabel'] not in labels and bool(labels & unarmed) and bool(issue_markers(issue))
+
+
+def marker_owners(existing_issues, policy):
+    """Fingerprint -> the numbers of every intake-account issue (open or closed) carrying its marker."""
+    login = policy['intakeLogin']
+    owners = {}
+    if login:
+        for issue in existing_issues:
+            if _trusted(issue, login):
+                for fp in issue_markers(issue):
+                    owners.setdefault(fp, set()).add(issue['number'])
+    return owners
+
+
+def replan_candidates(existing_issues, policy):
+    """Issue number -> issue of each replannable issue whose every marker only that issue carries."""
+    owners = marker_owners(existing_issues, policy)
+    return {issue['number']: issue for issue in existing_issues if replannable(issue, policy)
+            and all(owners.get(fp) == {issue['number']} for fp in issue_markers(issue))}
+
+
+def replannable_fingerprints(existing_issues, policy):
+    """Fingerprint -> issue number of each finding a re-plan may move from "already filed" to an
+    armed update (the remediation trigger's preflight; the intake decides)."""
+    return {fp: number for number, issue in replan_candidates(existing_issues, policy).items()
+            for fp in issue_markers(issue)}
+
+
+def may_arm(finding, policy):
+    """A cheap, conservative test of whether an enabled policy path could arm one finding: the code
+    trigger, the per-package upgrade, or the platform-upgrade and advised-override gates of the finding
+    alone. The project contract and the BOM analysis are left to plan, so True means "plan may arm it"
+    (the remediation trigger's de-duplication preflight runs the intake then) and False means no
+    path can."""
+    if finding['category'] == 'code':
+        return triggers(finding, policy)
+    if dependency_triggers(finding, policy):
+        return True
+    if not (policy['platformUpgrade']['enabled'] and platform_bom.eligible(finding)):
+        return False
+    return platform_gates([finding], policy) or override_gates([finding], policy)
+
+
+def merged_labels(current, rendered, policy):
+    """The labels of an updated issue: the rendered ones plus every current label, without the intake's
+    unarmed labels (labels.dependency, labels.triage) that the armed rendering replaces. current is the
+    issue as read just before the update, never the listing."""
+    dropped = {policy['labels']['dependency'], policy['labels']['triage']} - set(rendered)
+    return list(dict.fromkeys(list(rendered) + [n for n in current if n not in dropped]))
+
+
 def plan(document, existing_issues, policy, project=None, platform=None):
-    """The issues to create, in priority order, and what was skipped and why.
+    """The issues to create, the issues to update, in priority order, and what was skipped and why.
 
     With the repository's AI-SDLC project contract, a dependency upgrade is
     armed only when the contract lets the factory change and publish the
     manifest; otherwise it is filed unarmed with a warning. With a platform
     context (vuln_platform.prepare), BOM-managed Maven findings of a module
-    are covered by one platform upgrade per module and BOM instead."""
+    are covered by one platform upgrade per module and BOM instead.
+
+    Re-planning (issue #1542): an open issue the intake account filed unarmed
+    blocks re-filing its findings, as every filed issue does. The plan lists
+    it under updates, with the issue number and a snapshot of its listed
+    title and body, only when all of these hold:
+    - it passes replannable;
+    - no other intake issue carries any of its markers;
+    - the report holds a finding for every one of its markers;
+    - the policy and the contract now arm exactly those findings as one issue.
+    The update is the rendering a new armed issue gets. update applies it
+    only after verifying the issue's label history and that the issue did not
+    change since the listing. The updates and the new issues are then
+    planned together: an update is kept only when the joint plan holds it as
+    exactly one armed issue and leaves the new issues as they are, so the
+    joint BOM precedence rules hold across them (fail closed, with a
+    warning). Updates count towards maxIssuesPerRun after the new issues."""
+    result = _plan(document, existing_issues, policy, project, platform)
+    result['updates'] = []
+    candidates = replan_candidates(existing_issues, policy)
+    if not candidates:
+        return result
+    by_fingerprint = {f['fingerprint']: f for f in document['findings']}
+    unbounded = dict(policy, maxIssuesPerRun=10 ** 6)  # comparisons only; the run limit applies below
+    accepted = {}
+    for number, existing in sorted(candidates.items()):
+        markers = issue_markers(existing)
+        if not markers <= set(by_fingerprint):
+            continue  # a marker the report no longer holds: an update would drop that finding
+        members = [f for f in document['findings'] if f['fingerprint'] in markers]
+        others = [i for i in existing_issues if not (isinstance(i, dict) and i.get('number') == number)]
+        # A first, per-issue filter: alone, the re-plan must be exactly one armed issue of its findings.
+        sub = _plan(dict(document, findings=members), others, dict(policy, maxIssuesPerRun=2), project, platform)
+        if len(sub['issues']) == 1 and sub['issues'][0]['armed'] and set(sub['issues'][0]['findings']) == markers:
+            accepted[number] = (existing, markers)
+    updates = []
+    if accepted:
+        # Joint check: the accepted re-plans and the new issues are planned together, so the joint
+        # precedence rules apply across them (an earlier BOM import upgraded by one issue may manage
+        # the package another issue's later BOM would fix; vuln_issues._platform_targets). Each update
+        # must be exactly one armed issue of the joint plan, and the rest of the joint plan must be the
+        # plan without re-plans; a re-plan that fails is refused (fail closed) and the check repeats.
+        baseline = _canonical(_plan(document, existing_issues, unbounded, project, platform)['issues'])
+        while accepted:
+            joint = _plan(document, [i for i in existing_issues if not (isinstance(i, dict) and i.get('number') in accepted)],
+                          unbounded, project, platform)
+            matched = {}
+            for number, (_, markers) in accepted.items():
+                found = [i for i in joint['issues'] if i['armed'] and set(i['findings']) == markers]
+                if len(found) == 1:
+                    matched[number] = found[0]
+            failing = sorted(set(accepted) - set(matched))
+            if failing:
+                for number in failing:
+                    result['warnings'].append(f'#{number}: not re-planned, planned together with the other issues '
+                                              'of this run its findings are not one armed issue')
+                    del accepted[number]
+                continue
+            used = {id(i) for i in matched.values()}
+            if _canonical([i for i in joint['issues'] if id(i) not in used]) != baseline:
+                for number in sorted(accepted):
+                    result['warnings'].append(f'#{number}: not re-planned, together with the other re-plans it would '
+                                              'change the plan of the new issues')
+                accepted = {}
+                break
+            updates = [dict(matched[number], number=number, snapshot=snapshot(existing))
+                       for number, (existing, _) in sorted(accepted.items())]
+            break
+    budget = max(policy['maxIssuesPerRun'] - len(result['issues']), 0)
+    result['deferred'] += [{'title': u['title'], 'findings': u['findings'], 'update': u['number']}
+                           for u in updates[budget:]]
+    result['updates'] = updates[:budget]
+    replanned = {fp: u['number'] for u in result['updates'] for fp in u['findings']}
+    ids = {f['id']: f['fingerprint'] for f in document['findings']}
+    for item in result['skipped']:
+        fp = ids.get(item['finding'])
+        if fp in replanned:
+            item['reason'] = (f'already filed as #{replanned[fp]} (open, unarmed); planned as an armed update, '
+                              'applied only after its label history is verified')
+    return result
+
+
+def _canonical(planned):
+    """A planned issue list as a comparable value (order-independent)."""
+    return sorted((i['title'], i['body'], tuple(i['findings']), i['armed'], tuple(i['labels'])) for i in planned)
+
+
+def _plan(document, existing_issues, policy, project=None, platform=None):
     schema.validate_document(document)
     if project is not None:
         validate_project(project)
@@ -1322,3 +1532,134 @@ def create(client, repository, issue_plan):
             raise RuntimeError('Issue creation failed')
         created.append({'number': value['number'], 'title': issue['title'], 'findings': issue['findings']})
     return created
+
+
+MAX_EVENT_PAGES = 5
+
+
+def label_history_refusal(events, issue, policy):
+    """Why an issue's history is not trusted evidence that the intake filed it unarmed and it was never
+    armed, or None. The labeled and unlabeled events are replayed in order:
+    - each must be the intake account's, with a non-empty label name;
+    - the trigger label must never have been added;
+    - a label is added only while absent and removed only while present (an unlabeled event without
+      an earlier labeled one is inconsistent);
+    - the labels the replay leaves in effect must be exactly the issue's labels, so every current
+      label, the qualifying unarmed label included, was applied by the intake account and not removed
+      since, and no label is present without its labeled event.
+    Every event must have the shape the check reads; anything else refuses."""
+    login = policy['intakeLogin'].lower()
+    if not _trusted(issue, policy['intakeLogin']):
+        return 'not created by the intake account'
+    if not isinstance(events, list):
+        return 'the issue history is not a list'
+    in_effect = set()
+    for event in events:
+        if not isinstance(event, dict) or not isinstance(event.get('event'), str):
+            return 'the issue history holds an unreadable event'
+        if event['event'] not in ('labeled', 'unlabeled'):
+            continue
+        actor, label = event.get('actor'), event.get('label')
+        if (not isinstance(actor, dict) or not isinstance(actor.get('login'), str)
+                or not isinstance(label, dict) or not isinstance(label.get('name'), str) or not label['name']):
+            return 'the issue history holds an unreadable label event'
+        name = label['name']
+        if actor['login'].lower() != login:
+            return 'a label was changed by another account'
+        if event['event'] == 'labeled':
+            if name == policy['triggerLabel']:
+                return 'the trigger label was added before'
+            if name in in_effect:
+                return 'the label history is inconsistent (a label added twice)'
+            in_effect.add(name)
+        else:
+            if name not in in_effect:
+                return 'the label history is inconsistent (a label removed without being added)'
+            in_effect.discard(name)
+    current = label_names(issue)
+    if current is None:
+        return 'the issue labels are unreadable (an element without a non-empty string name)'
+    if len(set(current)) != len(current) or set(current) != in_effect:
+        return 'the label history does not account for the current labels'
+    unarmed = {policy['labels']['dependency'], policy['labels']['triage']}
+    if not in_effect & unarmed:
+        return 'no unarmed label applied by the intake account is in effect'
+    return None
+
+
+def _update_refusal(current, item, policy, number):
+    """Why the issue as read now no longer qualifies for its planned update, or None."""
+    if isinstance(current, dict) and label_names(current) is None:
+        return 'the issue labels are unreadable (an element without a non-empty string name)'
+    if not (replannable(current, policy) and current.get('number') == number):
+        return 'the issue is no longer open, unarmed and the intake account\'s'
+    if snapshot(current) != item.get('snapshot'):
+        return 'the title or body changed since the listing'
+    if issue_markers(current) != set(item['findings']):
+        return 'its markers are not the planned findings'
+    return None
+
+
+def _history_refusal(client, path, current, policy):
+    """Read the issue's label history (bounded) and check it against current (label_history_refusal).
+    Returns (reason, events); a history that cannot be read refuses."""
+    try:
+        events = client.get_pages(f'{path}/events?per_page=100', max_pages=MAX_EVENT_PAGES)
+    except (RuntimeError, OSError, ValueError) as error:  # vuln_fetch.FetchError is a RuntimeError
+        return f'its label history is not readable ({error.__class__.__name__})', None
+    return label_history_refusal(events, current, policy), events
+
+
+def update(client, repository, issue_plan, policy):
+    """Apply the planned re-plans (plan updates). Each issue is updated only when:
+    - read again, it is still replannable and still exactly the listed title and body (plan snapshot),
+      so a maintainer's edit since the listing is never overwritten, and its markers are still exactly
+      the planned findings;
+    - its label history (issue events, bounded) is trusted evidence that the intake filed it unarmed
+      and it was never armed (label_history_refusal). A history that cannot be read, exceeds its bound,
+      is inconsistent or is ambiguous refuses;
+    - read once more after the history, the issue still passes those checks, and its label history,
+      read again after that issue read, still verifies against it (an edit or a label added and
+      removed while the first history was read refuses);
+    - read a last time right before the PATCH, after the second history, the issue still passes the
+      checks and the second history still verifies against it (an edit, a closure or a label change
+      during the second pagination refuses).
+    GitHub has no conditional write, so two windows remain: an edit of the issue between the last
+    read and the PATCH (one request) can still be overwritten, and a label added and removed again
+    between the last history read and the PATCH (the last issue read and the PATCH) is not seen.
+    One PATCH sets title, body and labels together; the labels are the rendered ones merged with the
+    issue's labels as last read. Returns [{number, title, findings, updated, reason}]: updated False,
+    with the reason, for an issue left alone."""
+    done = []
+    for item in issue_plan.get('updates') or []:
+        number = item['number']
+        if type(number) is not int or number <= 0:
+            raise RuntimeError('Issue update failed')
+        path = f'/repos/{repository}/issues/{number}'
+        current = client.get_json(path)
+        reason = _update_refusal(current, item, policy, number)
+        if reason is None:
+            reason, _ = _history_refusal(client, path, current, policy)
+        if reason is None:
+            current = client.get_json(path)
+            reason = _update_refusal(current, item, policy, number)
+            if reason is None:
+                reason, events = _history_refusal(client, path, current, policy)
+            if reason is None:
+                # The second pagination takes up to MAX_EVENT_PAGES requests: read the issue once more
+                # right before the PATCH and check it, and the history just read, against that read.
+                current = client.get_json(path)
+                reason = _update_refusal(current, item, policy, number) or label_history_refusal(events, current, policy)
+            if reason is not None:
+                reason = 'changed while its history was read: ' + reason
+        if reason is None:
+            names = label_names(current)
+            if names is None:  # unreachable after the checks above; never merge an unverified list
+                raise RuntimeError('Issue update failed')
+            labels = merged_labels(names, item['labels'], policy)
+            status, value = client.patch_json(path, {'title': item['title'], 'body': item['body'], 'labels': labels})
+            if status != 200 or not isinstance(value, dict) or value.get('number') != number:
+                raise RuntimeError('Issue update failed')
+        done.append({'number': number, 'title': item['title'], 'findings': item['findings'],
+                     'updated': reason is None, 'reason': reason})
+    return done
