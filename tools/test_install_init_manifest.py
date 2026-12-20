@@ -1701,16 +1701,59 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         # A trailing comment never counts in the caller's own job either.
         _, notes = self.propose(self.base(self.CI + '# docker login\n'))
         self.assertIn('build (ci.yml)', self.warning(notes))
-        # A quoted or escaped `#` is text, not a comment: the login after it counts.
-        for line in ('      - run: echo " # authenticate"; docker login -u "$U" -p "$P"\n',
-                     "      - run: echo '#' && docker login -u \"$U\" -p \"$P\"\n",
-                     '      - run: echo \\ #; docker login -u "$U" -p "$P"\n'):
-            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + line)))
+        # In a block scalar the shell decides: a quoted or escaped `#` is
+        # text, so the login after it counts.
+        for line in ('echo " # authenticate"; docker login -u "$U" -p "$P"',
+                     "echo '#' && docker login -u \"$U\" -p \"$P\"",
+                     'echo \\ #; docker login -u "$U" -p "$P"'):
+            step = '      - run: |\n          %s\n' % line
+            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
             self.assertFalse(self.warning(notes), line)
-        # An unescaped blank before `#` starts a comment, even after an escape.
-        line = '      - run: echo \\  # docker login\n'
-        _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + line)))
-        self.assertIn('build (ci.yml)', self.warning(notes))
+        # A quoted YAML scalar keeps its `#` too.
+        step = '      - run: "echo # authenticate; docker login -u u -p p"\n'
+        _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
+        self.assertFalse(self.warning(notes))
+        # An unescaped blank before `#` starts a comment, even after an
+        # escape; and in a plain YAML scalar ` #` always does, quotes and
+        # backslashes notwithstanding: the login never reaches the shell.
+        for step in ('      - run: |\n          echo \\  # docker login\n',
+                     '      - run: echo \\ #; docker login -u u -p p\n',
+                     '      - run: echo " # authenticate"; docker login -u u -p p\n'):
+            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
+            self.assertIn('build (ci.yml)', self.warning(notes), step)
+
+    def test_a_called_workflow_read_whole_or_not_at_all(self):
+        # A called workflow larger than MAX_READ is not judged on a cut text:
+        # the jobs after the cut (here the uncovered test job) would vanish
+        # and a login before it would silence the warning.
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n'
+            '  setup:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: docker/login-action@v3\n'
+            '      - run: ./mvnw -B verify\n'
+            + '#' + ' ' * init.MAX_READ + '\n'
+            '  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./mvnw -B verify\n')
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+
+    def test_a_nested_local_call_is_judged_inside_its_workflow(self):
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/outer.yml\n')
+        files['.github/workflows/outer.yml'] = ('name: outer\non: [workflow_call]\njobs:\n'
+                                                '  inner:\n    uses: ./.github/workflows/inner.yml\n')
+        test_job = '  test:\n    runs-on: ubuntu-latest\n    steps:\n%s      - run: ./mvnw -B verify\n'
+        files['.github/workflows/inner.yml'] = ('name: inner\non: [workflow_call]\njobs:\n'
+                                                + test_job % '      - uses: docker/login-action@v3\n')
+        self.assertFalse(self.warning(self.propose(files)[1]))
+        files['.github/workflows/inner.yml'] = 'name: inner\non: [workflow_call]\njobs:\n' + test_job % ''
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+        # An unreadable nested call stays uncovered.
+        del files['.github/workflows/inner.yml']
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+        # A cycle ends at the depth bound and stays uncovered.
+        files['.github/workflows/outer.yml'] = ('name: outer\non: [workflow_call]\njobs:\n'
+                                                '  again:\n    uses: ./.github/workflows/outer.yml\n')
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
 
     def test_a_check_naming_a_called_job_is_judged_on_that_job(self):
         # "<caller> / <called job>" is reported by the called job's runner
@@ -1758,6 +1801,22 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             manifest, notes = self.propose(files, check=check)
             self.assertEqual(manifest['merge']['required'], [{'context': check, 'appID': 15368}])
             self.assertEqual(bool(self.warning(notes)), warns, check)
+
+    def test_a_known_called_context_beats_a_shorter_caller_prefix(self):
+        # Callers "Build / Linux" (uncovered) and "Build / Linux / arm64"
+        # (its unit job logs in): "Build / Linux / arm64 / unit" is the
+        # second's known context, not the first's unknown "arm64 / unit".
+        files = self.base('name: ci\non: [pull_request]\njobs:\n'
+                          '  linux:\n    name: Build / Linux\n    uses: ./.github/workflows/plain.yml\n'
+                          '  arm:\n    name: Build / Linux / arm64\n    uses: ./.github/workflows/login.yml\n')
+        job = '  unit:\n    runs-on: ubuntu-latest\n    steps:\n%s      - run: ./mvnw -B verify\n'
+        files['.github/workflows/plain.yml'] = 'name: plain\non: [workflow_call]\njobs:\n' + job % ''
+        files['.github/workflows/login.yml'] = ('name: login\non: [workflow_call]\njobs:\n'
+                                                + job % '      - uses: docker/login-action@v3\n')
+        self.assertFalse(self.warning(self.propose(files, check='Build / Linux / arm64 / unit')[1]))
+        self.assertIn('linux (ci.yml)', self.warning(self.propose(files, check='Build / Linux / unit')[1]))
+        # An unknown called job falls back to the longest caller prefix.
+        self.assertFalse(self.warning(self.propose(files, check='Build / Linux / arm64 / other')[1]))
 
     def test_devservices_overrides_match_service_identities_not_counts(self):
         # A variable for an unrelated service (Redis) does not cover Kafka,

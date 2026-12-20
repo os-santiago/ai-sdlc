@@ -102,6 +102,8 @@ MERGE_FLOOR = {'strictChecks': True, 'resolveThreads': True, 'humanApprovals': 0
 SKIP_DIRS = {'.git', 'node_modules', 'target', 'build', 'dist', 'out', '.venv', 'venv', '.tox', '.gradle',
              '.idea', '.mvn', '__pycache__', 'vendor', '.next', 'coverage'}
 MAX_READ = 256 * 1024
+# How deep a reusable workflow's own local calls are followed (bounds cycles).
+MAX_CALL_DEPTH = 3
 # package-lock.json is read whole to check every package's resolved/integrity.
 MAX_LOCKFILE = 32 * 1024 * 1024
 MAX_ENTRIES = 20000
@@ -512,7 +514,8 @@ def _workflow_jobs(root):
                 # elsewhere cannot be read here, so the block alone decides.
                 called = _called_workflow(root, uses, called_cache, called_budget)
                 if called is not None:
-                    job['pullOverrides'], job['calledPullOverrides'] = _called_pull_overrides(called)
+                    job['pullOverrides'], job['calledPullOverrides'], _ = _called_pull_overrides(
+                        called, root, called_cache, called_budget)
                 else:
                     job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(block), {}
             else:
@@ -523,8 +526,9 @@ def _workflow_jobs(root):
 
 def _called_workflow(root, uses, cache, budget):
     """The text of the local reusable workflow a job-level `uses: ./path`
-    names, or None (a call outside the checkout, an unreadable file, an
-    exhausted budget). Each file is read once (cache, keyed by its real
+    names, or None (a call outside the checkout, an unreadable file, one
+    larger than MAX_READ or the remaining budget: a cut text would hide the
+    jobs after the cut). Each file is read once (cache, keyed by its real
     path) and charged to budget, a one-item list separate from discovery's."""
     if not uses.startswith('./'):
         return None
@@ -532,27 +536,42 @@ def _called_workflow(root, uses, cache, budget):
     if not target.startswith(os.path.realpath(root) + os.sep):
         return None
     if target not in cache:
-        text = _read(Path(target))[:budget[0]] if budget[0] > 0 else None
+        try:
+            whole = os.stat(target).st_size <= MAX_READ
+        except OSError:
+            whole = False
+        text = _read(Path(target)) if whole and budget[0] > 0 else None
         if text is not None:
-            budget[0] -= len(text)
+            if len(text) > budget[0]:
+                text = None
+            budget[0] -= min(len(text or ''), budget[0])
         cache[target] = text
     return cache[target]
 
 
-def _called_pull_overrides(text):
+def _called_pull_overrides(text, root, cache, budget, depth=0):
     """(pullOverrides (see _anonymous_pulls) of a call to the reusable
-    workflow text, each called job's own pullOverrides keyed by its id and
-    its name). Every called job runs on its own runner with the called
-    workflow's env and its own block, so each is judged separately; for the
-    call as a whole the jobs that run tests decide (every job when none
-    visibly does), and it is covered only as far as all of them are."""
+    workflow text, each called job's own pullOverrides keyed by the contexts
+    it reports then its name and id, whether any called job runs tests).
+    Every called job runs on its own runner with the called workflow's env
+    and its own block, so each is judged separately; for the call as a whole
+    the jobs that run tests decide (every job when none visibly does), and
+    it is covered only as far as all of them are. A called job that itself
+    calls a local workflow is judged inside it (up to MAX_CALL_DEPTH levels,
+    same cache and budget); one that cannot be read stays uncovered."""
     lines = text.splitlines()
     environment = _child(lines, 'env')
     judged, aliases = [], []
     for job_id, block in _job_blocks(text):
         job = _job(job_id, block)
-        overrides = _anonymous_pulls(block if job['uses'] else environment + block)
         tests = max((_test_score(job, ecosystem) for ecosystem in set(_BUILD_TOOLS) | set(_TEST_STEP)), default=0)
+        nested = (_called_workflow(root, job['uses'], cache, budget)
+                  if job['uses'] and depth < MAX_CALL_DEPTH else None)
+        if nested is not None:
+            overrides, _, nested_tests = _called_pull_overrides(nested, root, cache, budget, depth + 1)
+            tests = tests or nested_tests
+        else:
+            overrides = _anonymous_pulls(block if job['uses'] else environment + block)
         judged.append((tests > 0, overrides))
         aliases.append((job, overrides))
     # The contexts a called job reports (its name or id, each matrix
@@ -566,13 +585,14 @@ def _called_pull_overrides(text):
         for key in (job['name'], job['id']):
             if key is not None:
                 by_called.setdefault(key, overrides)
-    relevant = [o for runs_tests, o in judged if runs_tests] or [o for _, o in judged]
+    runs_tests = any(t for t, _ in judged)
+    relevant = [o for t, o in judged if t] or [o for _, o in judged]
     uncovered = [o for o in relevant if o is not None]
     if not relevant:
-        return set(), by_called
+        return set(), by_called, runs_tests
     if not uncovered:
-        return None, by_called
-    return set.intersection(*uncovered), by_called
+        return None, by_called, runs_tests
+    return set.intersection(*uncovered), by_called, runs_tests
 
 
 def _significant(lines):
@@ -637,6 +657,32 @@ def _uncomment_shell(value):
         boundary = quote is None and char.isspace()
         index += 1
     return value.strip()
+
+
+_BLOCK_SCALAR = re.compile(r':\s+[|>][-+0-9]*\s*(?:#.*)?$')
+_YAML_VALUE = re.compile(r'(\s*(?:-\s+)?(?:[^\s"\'#][^:]*?:(?:\s+|$))?)(.*)')
+
+
+def _runner_text(lines):
+    """The workflow lines without the comments neither YAML nor the shell
+    passes on. A block scalar's content (`run: |`) is shell text: a quoted
+    or escaped `#` stays (_uncomment_shell). Elsewhere YAML decides first: a
+    plain scalar ends at ` #` whatever quotes or backslashes it contains,
+    while in a quoted scalar the `#` is text."""
+    block_indent = None
+    for line in lines:
+        indent = len(line) - len(line.lstrip(' '))
+        if block_indent is not None:
+            if not line.strip() or indent > block_indent:
+                yield _uncomment_shell(line)
+                continue
+            block_indent = None
+        if _BLOCK_SCALAR.search(line):
+            block_indent = indent
+            yield _uncomment(line)
+            continue
+        prefix, value = _YAML_VALUE.fullmatch(line).groups()
+        yield prefix + _uncomment_shell(value) if value[:1] in ('"', "'") else _uncomment(line)
 
 
 def _escaped(value):
@@ -1043,9 +1089,8 @@ def _anonymous_pulls(lines):
     *_HUB_IMAGE_NAME_PREFIX covers every pull; otherwise the set of the
     distinct per-service *_DEVSERVICES_IMAGE_NAME variables they define,
     possibly empty — each one covers only its own service's pulls."""
-    # Comments name nothing the runner sees: a `# docker login` covers no
-    # pull. A quoted `#` is text, not a comment, so the rest of its line stays.
-    text = '\n'.join(_uncomment_shell(line) for line in lines)
+    # Comments name nothing the runner sees: a `# docker login` covers no pull.
+    text = '\n'.join(_runner_text(lines))
     if _HUB_IMAGE_NAME_PREFIX.search(text) or _REGISTRY_LOGIN.search(text):
         return None
     return set(_DEVSERVICES_IMAGE_NAME.findall(text))
@@ -1439,17 +1484,21 @@ def _check_job(jobs, check):
         # A plain context that no job reports names no reusable caller: an
         # unnamed caller's name (None) must not match it.
         return None
-    # The caller's own context is its name (which may contain " / ")
-    # or, without one, its id: match that whole prefix first, then the id.
+    # The caller's own context is its name (which may contain " / ") or,
+    # without one, its id. A prefix whose remainder is a called context that
+    # caller knows wins, effective names before ids; otherwise the longest
+    # matching prefix keeps that caller's aggregate.
     callers = [j for j in jobs if j['uses']]
-    for keys in (lambda j: [j['name'] or j['id']], lambda j: [j['id']]):
+    keyings = ((lambda j: j['name'] or j['id']), (lambda j: j['id']))
+    for key_of in keyings:
         for job in callers:
-            for key in keys(job):
-                if check.startswith(key + ' / '):
-                    called = check[len(key) + 3:]
-                    if called in job.get('calledPullOverrides', {}):
-                        job = dict(job, pullOverrides=job['calledPullOverrides'][called])
-                    return job
+            key = key_of(job)
+            if check.startswith(key + ' / ') and check[len(key) + 3:] in job.get('calledPullOverrides', {}):
+                return dict(job, pullOverrides=job['calledPullOverrides'][check[len(key) + 3:]])
+    for key_of in keyings:
+        matching = [(len(key_of(j)), j) for j in callers if check.startswith(key_of(j) + ' / ')]
+        if matching:
+            return max(matching, key=lambda item: item[0])[1]
     return None
 
 

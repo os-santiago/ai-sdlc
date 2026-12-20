@@ -74,27 +74,81 @@ def config_writes(body):
 
 def no_retries(body, pos):
     """Whether the Acquire::Retries value at ``pos`` asks for no retries
-    (zero or negative, #1433). A value apt would not read as a number, or
-    one only partly visible (concatenated or formatted), is left to apt."""
+    (zero or negative, #1433). A value apt would not read as a number is
+    left to apt. A value that starts with a zero counts as zero even when a
+    format, an expansion or more text follows (`" 0%s"`): this scan cannot
+    prove it positive, so it does not call it a retry configuration."""
     value = VALUE.match(body, pos)
-    if not value:
-        return False
-    # The match must be the whole value. A digit or letter right after it
-    # is where strtol stops (`08` reads 0). An expansion or format (`0$N`,
-    # `" 0%s"`), or more text after a closing quote (`" 0"5` reaches apt as
-    # ` 05`), makes it a fragment whose full value this scan cannot know, so
-    # it is not called zero.
-    rest = body[value.end():]
-    if rest[:1] in ('%', '$', '`'):
-        return False
-    closed = rest.lstrip('"\'')
-    # A printf escape such as `\n` after the quote still ends the word.
-    if len(closed) < len(rest) and closed and not (closed[0].isspace() or closed[0] in ';&|<>)\\'):
-        return False
-    digits = value.group(2)
+    return bool(value) and _zero(value.group(1), value.group(2))
+
+
+def _zero(sign, digits):
+    """Whether strtol's reading of [sign]digits asks for no retries."""
     # Octal or decimal, digits read as base 10 are zero exactly when the value is.
     number = int(digits, 16) if digits[:2].lower() == '0x' else int(digits)
-    return value.group(1) == '-' or number == 0
+    return sign == '-' or number == 0
+
+
+STRTOL = re.compile(r'\s*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)')
+
+
+def shell_word(text, start):
+    """The literal shell word that starts at ``start`` (quotes removed,
+    escapes and concatenation applied), or None when it holds an expansion
+    (`$`, a backtick) whose value this scan cannot know."""
+    out, index, quote = [], start, None
+    while index < len(text):
+        char = text[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            else:
+                out.append(char)
+        elif quote == '"':
+            if char == '"':
+                quote = None
+            elif char == '\\' and text[index + 1:index + 2] in ('$', '`', '"', '\\'):
+                index += 1
+                out.append(text[index])
+            elif char in '$`':
+                return None
+            else:
+                out.append(char)
+        elif char.isspace() or char in ';&|<>()':
+            break
+        elif char in ('"', "'"):
+            quote = char
+        elif char == '\\':
+            index += 1
+            out.append(text[index:index + 1])
+        elif char in '$`':
+            return None
+        else:
+            out.append(char)
+        index += 1
+    return ''.join(out)
+
+
+def inline_no_retries(segment, option):
+    """Whether the ``-o Acquire::Retries=<n>`` option matched by ``option``
+    passes apt no retries. The option's shell word is evaluated as the shell
+    passes it (`" 0"5` and `" 0"\\5` reach apt as ` 05`, five retries; a
+    quoted `'0$N'` or a literal `0%` stays zero). A word with an expansion
+    cannot be read with certainty, so it is treated as no retries, and so
+    is an empty one."""
+    flag = re.match(r'-(?:o|option)(\s*)', segment[option.start():])
+    start = option.start() + flag.end() if flag.group(1) else option.start()
+    word = shell_word(segment, start)
+    if word is None:
+        return True
+    name = re.search(RETRY_NAME, word)
+    if not name:
+        return True  # the name sits in another word (`-o "$OPT"`): unknown
+    rest = word[name.end() + (word[name.end():name.end() + 1] == '='):]
+    if not rest.strip():
+        return True  # `Acquire::Retries= 0` passes an empty value; the 0 is another argument
+    value = STRTOL.match(rest)
+    return bool(value) and _zero(value.group(1), value.group(2))
 
 
 def covered(body, configured, match):
@@ -109,7 +163,7 @@ def covered(body, configured, match):
     # value for an option (#1433).
     options = list(INLINE_OPTION.finditer(segment))
     if options:
-        return not no_retries(segment, options[-1].end())
+        return not inline_no_retries(segment, options[-1])
     return persistent
 
 
