@@ -418,6 +418,46 @@ class CiFillTests(unittest.TestCase):
         villains = {p['name']: p['value'] for p in runs[1]['spec']['params']}
         self.assertEqual((villains['services'], villains['maven-args']), ('postgres', ['-Dtest=!*IT']))
 
+    def test_every_run_of_one_fill_carries_one_chain_identity(self):
+        """#1511: the readiness worker counts only the runs of one fill."""
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(4))
+        warm.warm(fake, KUBECTL, BROWSER_MANIFEST, SETTINGS, {'seconds': 600, 'required': False}, git=FakeGit(),
+                  sleep=fake.sleep, clock=fake.clock)
+        chains = {r['metadata']['annotations'][warm.CHAIN_ANNOTATION] for r in fake.created}
+        self.assertEqual(len(fake.created), 4)
+        self.assertEqual(len(chains), 1)
+        self.assertTrue(warm.CHAIN.fullmatch(chains.pop()))
+        # Another fill gets another identity.
+        other = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
+        run_warm(other)
+        self.assertNotEqual(other.created[0]['metadata']['annotations'][warm.CHAIN_ANNOTATION],
+                            fake.created[0]['metadata']['annotations'][warm.CHAIN_ANNOTATION])
+        with self.assertRaises(ValueError):
+            warm.ci_runs(MANIFEST, REVISION, chain='not-a-chain')
+
+    def test_a_rerun_continues_the_chain_of_the_runs_it_reuses_only_when_there_is_one(self):
+        first = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
+        run_warm(first)
+        done = first.created[0]
+        chain = done['metadata']['annotations'][warm.CHAIN_ANNOTATION]
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(1))
+        fake.items = {done['metadata']['name']: done}
+        fake.runs = {done['metadata']['name']: [('succeeded', 'Succeeded', False)]}
+        self.assertEqual(run_warm(fake)['ciCache']['reused'], [done['metadata']['name']])
+        self.assertEqual([r['metadata']['annotations'][warm.CHAIN_ANNOTATION] for r in fake.created], [chain])
+        # A reused run of no chain (an older installer) never lends its fill
+        # to the new runs: they get a new identity.
+        unchained = json.loads(json.dumps(done))
+        del unchained['metadata']['annotations'][warm.CHAIN_ANNOTATION]
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(1))
+        fake.items = {unchained['metadata']['name']: unchained}
+        fake.runs = {unchained['metadata']['name']: [('succeeded', 'Succeeded', False)]}
+        run_warm(fake)
+        new = fake.created[0]['metadata']['annotations'][warm.CHAIN_ANNOTATION]
+        self.assertTrue(warm.CHAIN.fullmatch(new))
+        self.assertNotEqual(new, chain)
+        self.assertEqual(warm.chain_for([('a', 'succeeded', 'a' * 16), ('b', 'pending', 'b' * 16)]) in ('a' * 16, 'b' * 16), False)
+
     def test_an_already_sealed_cache_still_fills_the_ci_cache(self):
         fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
         report = run_warm(fake)

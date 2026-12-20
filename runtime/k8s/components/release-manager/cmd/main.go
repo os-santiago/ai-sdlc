@@ -143,7 +143,7 @@ func main() {
 		gatePolicy := func(projectSHA256 string) (mergegate.Policy, error) {
 			return mergegate.LoadInstalledForRepository("/etc/ai-sdlc/merge/policy.json", value.Repository, projectSHA256)
 		}
-		return mergeflow.Runtime{DB: c.DB, Policy: policy, Review: review, Reconciler: mergeReconciler, Observer: observer,
+		return mergeflow.Runtime{DB: c.DB, Policy: policy, Review: review, Reconciler: mergeReconciler, Observer: observer, Superseder: writer,
 			Identity:   func() (authority.Identity, error) { _, key, e := c.Authority(); return key, e },
 			GatePolicy: gatePolicy,
 			Gates:      gates, Writer: writer,
@@ -435,6 +435,7 @@ func main() {
 			r.Stopped = func(w mergeflow.Wait) { stopped = &w }
 			state, e := r.PollOnce(ctx)
 			countDelivery(state)
+			strandingStep(ctx, c.DB, r)
 			sampleMergeQuarantine(ctx, c.DB, policy)
 			sampleMergeWait(rotation.Waits())
 			if e != nil {
@@ -860,4 +861,22 @@ func sampleMergeQuarantine(ctx context.Context, db *store.DB, policy func() (aut
 		return
 	}
 	metrics.Quarantined("merge", blocked)
+}
+
+// strandingStep records the publications an upgrade stranded (issue #1508):
+// one bounded line and metric per newly stranded publication, and one line
+// per supersession outcome. It never stops the merge loop.
+func strandingStep(ctx context.Context, db *store.DB, r mergeflow.Runtime) {
+	state, e := r.Strandings(ctx, db, r.Superseder, func(s store.MergeStranding) {
+		metrics.MergeStranded(s.Reason)
+		log.Print(mergeflow.StrandingLine(s))
+	})
+	if e != nil {
+		metrics.Stop("release-manager", "merge-stranding", metrics.Unclassified)
+		log.Print("merge stranding reconciliation stopped safely")
+		return
+	}
+	if state != mergeflow.StrandingIdle {
+		log.Print("merge reconciliation: " + state)
+	}
 }

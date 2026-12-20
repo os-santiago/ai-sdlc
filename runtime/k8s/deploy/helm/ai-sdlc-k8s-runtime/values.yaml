@@ -43,6 +43,14 @@ candidate:
   # Generator tools: bind the execution controller to a Role in ai-sdlc-ci
   # (created by ./install.sh local --tekton-ci) to run catalog pipelines.
   generatorTools: false
+  # Format step (issue #1512): when the installed project manifest declares
+  # verification.format (verification mode), the execution controller runs
+  # that formatter on each exported candidate, before capture, in one offline
+  # pod in ai-sdlc-verifiers (the verification image, the sealed dependency
+  # cache and the verification resource bounds), and gets a Role there for it.
+  # false opts out: the candidate is then captured unformatted and its
+  # evidence records the step as skipped (installation).
+  formatStep: true
 verifier:
   digest: ""
   # Mount the pre-existing Secret ai-sdlc-source-reader (key credential.json:

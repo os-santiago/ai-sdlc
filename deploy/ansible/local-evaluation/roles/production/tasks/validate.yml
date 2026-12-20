@@ -15,7 +15,7 @@
       - ai_sdlc_production_base_repository is match('^[a-z0-9]+([._-][a-z0-9]+)*$')
       - ai_sdlc_production_registry_user is match('^[a-z0-9][a-z0-9-]{0,31}$')
       - ai_sdlc_production_repository is match('^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$')
-      - ai_sdlc_production_system is string and ai_sdlc_production_system is match('^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$')
+      - ai_sdlc_production_system is string and ai_sdlc_production_system is match('^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?\Z')
       - ai_sdlc_production_revision == '' or ai_sdlc_production_revision is match('^[0-9a-f]{40}$')
       - ai_sdlc_production_modules | length > 0
       - ai_sdlc_production_modules | map(attribute='name') | unique | length == ai_sdlc_production_modules | length
@@ -62,7 +62,8 @@
     that:
       # name: an RFC 1035 label (it names the Service) and a maven-image
       # --image name (tools/tekton_ci_run.py IMAGE_NAME): no consecutive hyphens.
-      - item.name is string and item.name | length <= 63 and item.name is match('^[a-z][a-z0-9]*(-[a-z0-9]+)*$')
+      # \Z, not $: $ would also accept a trailing newline (openshift up uses fullmatch).
+      - item.name is string and item.name | length <= 63 and item.name is match('^[a-z][a-z0-9]*(-[a-z0-9]+)*\Z')
       # path (optional): the module directory, "." or a relative directory
       # without dot segments (the Tekton CI catalog's module key).
       - >-

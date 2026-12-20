@@ -334,8 +334,8 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      package already exists under any name, up creates none of the first three
      and only waits for that installation. A sandboxed containers CSV without
      any Subscription counts as preinstalled: up creates none of the three
-     and waits for a CSV in phase `Succeeded`. A preinstalled CSV whose only
-     phase is `Failed` (every CSV of the package there has failed) is refused
+     and waits for a CSV in phase `Succeeded`. A preinstalled CSV in phase
+     `Failed` while no CSV of the package there has succeeded is refused
      read-only, before the Pipelines step or any other change. The wait
      applies the same rule if that happens while up waits.
      Then up creates the KataConfig with
@@ -557,6 +557,33 @@ with `helm list` only. Helm still reads its release-storage Secrets internally
 for `list` and `uninstall`; nothing from them is printed. The installer that up
 runs handles its own Secrets as before.
 
+### Upgrading with published pull requests
+
+An upgrade that changes the worker or model mailbox image, the review or
+execution profile, the verification recipe, the authority or the intake
+configuration strands every published ai-sdlc pull request that still waits
+for its merge: the merge controller can no longer merge it, closes it with a
+comment after 30 minutes, and the issue is delivered again as a new
+generation (a new model run; see
+[stranded publications](merge-controller.md#stranded-publications)). With
+`install.merge` on, `up` over an existing installation therefore lists the
+open pull requests of `install.repository` on publication branches
+(`ai-sdlc/issue-N-…`) with the operator's `gh` credential, read-only, before
+any change, and refuses while any is open:
+
+```text
+Published ai-sdlc pull requests are still waiting for their merge in OWNER/REPO: #7 (issue #5). ...
+or rerun with --accept-stranding to proceed (...). Nothing was changed
+```
+
+Merge or close them first, or acknowledge with `--accept-stranding`; `up` then
+proceeds and reports them in `strandedPublications` and as a warning. A rerun
+that changes neither images nor configuration strands nothing, but `up` cannot
+tell that in advance, so it asks for the acknowledgement too. If the list
+cannot be read, `up` warns and proceeds (the installer itself needs the same
+`gh` credential for merge). No Secret and no cluster object is read for this
+check.
+
 ### Operator upgrades (InstallPlan approval)
 
 In #1394, OLM upgraded OpenShift Pipelines from 1.24.4 to 1.25.0 on its own.
@@ -618,9 +645,11 @@ With Manual:
     again on the next poll, within `timeouts.operatorSeconds`. The API server
     reports a failed test only as a generic 422 ("the server rejected our
     request due to an error in our request"), so after any refused approval
-    up re-reads the plan. If the plan is gone, already approved, or carries
-    another CSV list, up reads again on the next poll. Otherwise up stops
-    with the sanitized error.
+    up re-reads the plan. If the re-read finds the plan approved with the
+    expected CSV list — the patch landed and only its answer was lost — up
+    records the approval as its own. If the plan is gone or carries another
+    CSV list, up reads again on the next poll. Otherwise up stops with the
+    sanitized error.
 - **What up never approves.** Once a CSV is installed, a new InstallPlan is
   an upgrade. up never approves it, and never approves anything for a
   Subscription it did not create. `up` reports a waiting upgrade as
@@ -1884,7 +1913,8 @@ and `pods/exec`) and act as an identity no guard matches.
   `ai-sdlc-executors/execution-controller`, `ai-sdlc-reviewers/review-controller`,
   `ai-sdlc-verifiers/ai-sdlc-ci-cache-sealer`,
   `ai-sdlc-verifiers/ai-sdlc-ci-overlay-sealer`,
-  `ai-sdlc-verifiers/verification-controller`, and
+  `ai-sdlc-verifiers/verification-controller`,
+  `ai-sdlc-verifiers/execution-format` (with `verification.format`), and
   `ai-sdlc-delivery-controller` in production), and the vulnerability
   intake's `ai-sdlc-vuln-intake/vulnerability-intake-scheduler`, which
   `install.vulnerabilityIntake` applies outside the chart. Production's

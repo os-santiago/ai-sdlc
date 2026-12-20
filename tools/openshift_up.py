@@ -72,6 +72,7 @@ from contextlib import contextmanager
 import copy
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -90,6 +91,7 @@ import delivery_registry
 import dependency_cache_warm_install as dependency_cache_warm
 import dependency_proxy_install
 import functools
+import github_client
 import install
 import install_console
 import openshift_bridge_egress as bridge_egress
@@ -1627,7 +1629,7 @@ def prerequisite_objects(config, cluster_uid='CLUSTER_UID'):
 
 
 def subscription_options(spec):
-    """The installPlanApproval (Manual by default) and optional startingCSV
+    """The installPlanApproval (Automatic by default) and optional startingCSV
     of an owned Subscription."""
     options = {'installPlanApproval': spec.get('installPlanApproval', DEFAULT_INSTALL_PLAN_APPROVAL)}
     if 'startingCSV' in spec:
@@ -2681,7 +2683,9 @@ def initial_install_plan(cluster, current, cluster_uid, cluster_name, package, s
     (bounded by timeouts.operatorSeconds). The kube-apiserver reports a
     failed test operation only as a generic 422 ("the server rejected our
     request due to an error in our request"), so a refused patch is judged
-    by re-reading the plan (plan_changed), never by its message.
+    by re-reading the plan, never by its message. A re-read that finds the
+    plan approved with the expected CSV — the patch landed and only its
+    answer was lost — records the approval as this run's, not as external.
     switched: this run changed the owned Subscription from Manual to
     Automatic (converge_approval); OLM does not approve the Manual first
     plan generated before, so up approves it with the same guards.
@@ -2712,23 +2716,28 @@ def initial_install_plan(cluster, current, cluster_uid, cluster_name, package, s
                                             '-p', json.dumps(operations, sort_keys=True)], capture_output=True, check=False)
     if result.returncode != 0:
         error = (result.stderr or '').strip().splitlines()
-        if plan_changed(cluster, plan, expected):
-            return None
-        raise ValueError('Cannot approve InstallPlan ' + where + ' (kubectl exit %d): %s'
-                         % (result.returncode, sanitized(error[-1]) if error else 'no detail'))
+        fresh = cluster.get(INSTALL_PLAN, plan['name'], plan['namespace'])
+        spec = (fresh or {}).get('spec') or {}
+        csvs = list(spec.get('clusterServiceVersionNames') or [])
+        landed = fresh is not None and csvs == [expected] and spec.get('approved') is True
+        if not landed:
+            if fresh is None or csvs != [expected] or spec.get('approved') is not False:
+                # The plan changed under the patch (gone, approved, or
+                # carrying other CSVs): the refusal is judged a race, never
+                # by kubectl's message.
+                logging.getLogger(__name__).debug(
+                    'The approval patch of InstallPlan %s was refused (kubectl exit %d: %s) and the re-read '
+                    'plan changed; judged a race, nothing is raised',
+                    where, result.returncode, sanitized(error[-1]) if error else 'no detail')
+                return None
+            raise ValueError('Cannot approve InstallPlan ' + where + ' (kubectl exit %d): %s'
+                             % (result.returncode, sanitized(error[-1]) if error else 'no detail'))
+        # The patch landed although kubectl exited non-zero — its answer was
+        # lost (or another actor approved the same plan first). The approval
+        # is recorded below as this run's, not as an external one.
     print('Approved InstallPlan ' + where + ' of Subscription ' + subscription + ' (' + _names([expected]) + '); later '
           'upgrades wait for an operator to approve them', file=sys.stderr, flush=True)
     return {'name': plan['name'], 'namespace': plan['namespace'], 'csv': expected, 'action': 'approved'}
-
-
-def plan_changed(cluster, plan, expected):
-    """After a refused approval patch: whether the InstallPlan is gone, or
-    its approved value or CSV list is no longer what the patch tested
-    (approved false, exactly [expected])."""
-    fresh = cluster.get(INSTALL_PLAN, plan['name'], plan['namespace'])
-    spec = (fresh or {}).get('spec') or {}
-    return (fresh is None or spec.get('approved') is not False
-            or list(spec.get('clusterServiceVersionNames') or []) != [expected])
 
 
 def approved_upgrade(cluster, current):
@@ -2838,13 +2847,18 @@ def wait_csv(cluster, subscription, seconds, owner=None, report=None):
                     elif manual:
                         hint = ''
                     else:
-                        # Automatic, but the plan was generated as Manual:
-                        # another Manual Subscription of the namespace, or an
-                        # interrupted switch from Manual (L-C).
-                        hint = ('; the Subscription is Automatic but this plan was generated as Manual (another '
-                                'Subscription of namespace ' + sanitized(plan['namespace'], 253) + ' is Manual, or an '
-                                'earlier switch from Manual was interrupted). up approves it only in the run that '
-                                'switches this Subscription from Manual; review it and approve it ('
+                        # Automatic, but the plan was generated as Manual. When
+                        # this run switched the Subscription from Manual
+                        # (switched), the plan simply predates the switch;
+                        # otherwise another Manual Subscription of the
+                        # namespace, or an interrupted earlier switch (L-C).
+                        cause = ('this run switched this Subscription from Manual after the plan was generated'
+                                 if switched else
+                                 'another Subscription of namespace ' + sanitized(plan['namespace'], 253)
+                                 + ' is Manual, or an earlier switch from Manual was interrupted')
+                        hint = ('; the Subscription is Automatic but this plan was generated as Manual (' + cause
+                                + '). up approves it only in the run that switches this Subscription from Manual; '
+                                'review it and approve it ('
                                 + approve_command(plan['namespace'], plan['name']) + '), or rerun up with '
                                 'installPlanApproval Manual so up approves exactly the expected CSV')
                     return False, ('subscription state ' + sanitized(status.get('state') or 'unknown', 64) + ': InstallPlan '
@@ -2875,14 +2889,17 @@ def wait_csv(cluster, subscription, seconds, owner=None, report=None):
 
 def refuse_failed_preinstalled_csv(cluster, config, cluster_uid):
     """Read-only, before any change: with no Subscription of the sandboxed
-    containers package, a CSV of it whose only phase is Failed is refused
-    (ensure_sandbox would refuse it after the Pipelines step)."""
+    containers package, a CSV of it in phase Failed while none of the
+    package's CSVs has succeeded is refused (the same rule
+    wait_preinstalled_csv applies while up waits, and ensure_sandbox would
+    apply after the Pipelines step)."""
     if package_subscriptions(cluster, OSC_PACKAGE):
         return
     phases = sorted(((c.get('status') or {}).get('phase') or 'unknown', _meta(c).get('name', ''))
                     for c in package_csvs(cluster, OSC_PACKAGE, OSC_NAMESPACE))
-    if phases and all(phase == 'Failed' for phase, _ in phases):
-        raise ValueError('The preinstalled ClusterServiceVersion ' + OSC_NAMESPACE + '/' + sanitized(phases[0][1], 253)
+    failed = sorted(name for phase, name in phases if phase == 'Failed')
+    if failed and not any(phase == 'Succeeded' for phase, _ in phases):
+        raise ValueError('The preinstalled ClusterServiceVersion ' + OSC_NAMESPACE + '/' + sanitized(failed[0], 253)
                          + ' failed to install; fix the operator, then rerun up. Nothing was changed')
 
 
@@ -2896,8 +2913,10 @@ def wait_preinstalled_csv(cluster, package, namespace, seconds):
         if done:
             return True, 'ClusterServiceVersion ' + sanitized(done[0], 253) + ' phase Succeeded'
         failed = sorted(name for name, phase in phases.items() if phase == 'Failed')
-        if failed and len(failed) == len(phases):
-            # Only Failed CSVs (as refuse_failed_preinstalled_csv): refused.
+        if failed:
+            # A Failed CSV while none succeeded (as
+            # refuse_failed_preinstalled_csv): refused, also while another
+            # CSV of the package still installs.
             raise ValueError('The preinstalled ClusterServiceVersion ' + namespace + '/' + sanitized(failed[0], 253)
                              + ' failed to install; fix the operator, then rerun up')
         return False, '; '.join('ClusterServiceVersion %s phase %s' % (sanitized(n, 253), sanitized(p, 32))
@@ -3794,6 +3813,48 @@ def stale_bridge_owners(cluster, owners, live_uid):
     return stale
 
 
+STRANDING_GUIDE = 'docs/operations/merge-controller.md#stranded-publications'
+
+
+def stranding_check(config, installed, lookup=None):
+    """The published ai-sdlc pull requests still open in the repository,
+    read before up changes anything (#1508). An upgrade that changes the
+    worker or model mailbox image, the review or execution profile, the
+    verification recipe, the authority or the intake configuration strands
+    each of them: the merge controller can no longer merge it, records it
+    stranded and, after the settle period, closes it with a comment so the
+    intake delivers its issue again as a new generation. up refuses while
+    any is open unless --accept-stranding acknowledges that. None when the
+    check does not apply (merge off, or no installation of this cluster
+    yet). Read-only: the operator's gh credential lists open pull requests;
+    no Secret and no cluster object is read."""
+    if not installed or not config['install'].get('merge') or not config['install'].get('repository'):
+        return None
+    lookup = lookup or (lambda repository: github_client.open_publication_pulls(github_client.from_gh(), repository))
+    repository = config['install']['repository']
+    try:
+        pulls = lookup(repository)
+    except ValueError as error:
+        # The installer needs the same gh credential for merge, so it stops
+        # on its own if gh is unusable; an unreadable list only warns.
+        return {'checked': False, 'warning': 'cannot list the open ai-sdlc pull requests of ' + repository + ' (' + str(error)
+                + '); an upgrade that changes images or configuration strands those waiting for their merge ('
+                + STRANDING_GUIDE + ')'}
+    if not pulls:
+        return {'checked': True, 'open': []}
+    listed = ', '.join('#%d (issue #%d)' % (p['pullRequest'], p['issue']) for p in pulls)
+    if not config.get('acceptStranding'):
+        raise ValueError('Published ai-sdlc pull requests are still waiting for their merge in ' + repository + ': ' + listed
+                         + '. An upgrade that changes the worker or model mailbox image, the review or execution profile, '
+                         'the verification recipe, the authority or the intake configuration strands them: the merge '
+                         'controller can no longer merge them, closes each with a comment 30 minutes later and the '
+                         'issue is delivered again as a new generation (a new model run). Merge or close them first, '
+                         'or rerun with --accept-stranding to proceed (' + STRANDING_GUIDE + '). Nothing was changed')
+    return {'checked': True, 'open': pulls, 'accepted': True,
+            'warning': 'accepted stranding of the published pull requests waiting for their merge in ' + repository + ': '
+            + listed + ' (' + STRANDING_GUIDE + ')'}
+
+
 def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
@@ -3812,10 +3873,14 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         print('model-bridge-stale-owners: ' + json.dumps(stale), file=sys.stderr)
     if bridge and bridge_egress.settings(config)['allowlist'] == 'exact' and bridge.owners.keys() - {cluster_uid}:
         raise ValueError('Exact allowlist would remove other owners; use merge or prune explicitly')
-    if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster, cluster_uid):
+    recorded = check_recorded_identity(config, cluster_uid)
+    if recorded is None and foreign_installation(cluster, cluster_uid):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
+    # Refused before any change (#1508): an upgrade strands the published
+    # pull requests still waiting for their merge.
+    stranding = stranding_check(config, recorded is not None)
     planned = plan_admin_group(cluster, config, cluster_uid) if admin_group(config) else None
     # Planned (and refused) before any Subscription, so a refusal changes nothing.
     kata_plan = (plan_kata(cluster, config, cluster_uid)
@@ -3834,6 +3899,11 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
     if stale:
         report['model-bridge-stale-owners'] = stale
+    if stranding is not None:
+        report['strandedPublications'] = stranding
+        if stranding.get('warning'):
+            report.setdefault('warnings', []).append(stranding['warning'])
+            print('WARNING: ' + stranding['warning'], file=sys.stderr, flush=True)
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:
         report['openshiftPipelines'] = ensure_pipelines(cluster, config, cluster_uid, objects)
     report['sandbox'] = ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan)
@@ -4605,6 +4675,10 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser.add_argument('--yes', action='store_true', help='down, credentials revoke: delete without the confirmation prompt')
     parser.add_argument('--remove-operators', action='store_true',
                         help='down: also remove the operators, KataConfig and RuntimeClass that up created (never others)')
+    parser.add_argument('--accept-stranding', action='store_true',
+                        help='up: proceed although published pull requests still wait for their merge; an upgrade '
+                        'that changes images or configuration strands them, and each is closed and its issue '
+                        'delivered again (docs/operations/merge-controller.md#stranded-publications)')
     parser.add_argument('--refresh-model-credential', action='store_true',
                         help='up: replace the installed model endpoint token with install.modelCredentialFile '
                         '(rotation; docs/operations/bring-your-own-model.md#rotate-the-token)')
@@ -4633,6 +4707,8 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     # Before the credentials dispatch, so credentials never ignores it.
     if args.refresh_model_credential and args.action != 'up':
         raise ValueError('--refresh-model-credential applies to up only')
+    if args.accept_stranding and (args.action != 'up' or args.plan):
+        raise ValueError('--accept-stranding applies to up only')
     if args.action == 'credentials':
         return credentials(args, load(args.config, 'credentials'), binaries, runner, prompt, interactive, sleep, clock)
     if args.action != 'down' and (args.yes or args.remove_operators or args.forget_state):
@@ -4648,6 +4724,8 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         if not config['install'].get('modelCredentialFile'):
             raise ValueError('--refresh-model-credential needs install.modelCredentialFile: the file with the new token')
         config['refreshModelCredential'] = True
+    if args.accept_stranding:
+        config['acceptStranding'] = True
     if args.action == 'up' and args.plan:
         print(json.dumps(plan_up(config), indent=2))
         return 0
@@ -4668,6 +4746,13 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
             print(json.dumps(plan, indent=2))
         return 0
     binaries = binaries or cluster_tools(args.action == 'up')
+    # Refused before any change (#1508), so before the operator credential
+    # bootstrap too: a rerun of a recorded installation with published pull
+    # requests still open (the local installer record; no cluster read).
+    # Only the refusal matters here; up checks again (read-only) for its
+    # report once it knows the cluster.
+    if args.action == 'up':
+        stranding_check(config, ownership_record(config) is not None)
     config = activate_operator_credential(config, args, binaries, runner, sleep, clock)
     if not Path(config['kubeconfig']).is_file():
         raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'])
