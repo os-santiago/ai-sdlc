@@ -210,12 +210,12 @@ network.
 | Limit | Value | Behaviour |
 |---|---|---|
 | Request from the generator or reviewer | 128 KiB | Larger requests are refused with 400 before any upstream call. The mailbox compacts older tool results to stay under it. |
-| Body sent upstream | 144 KiB, or `maxRequestBytes` when lower (32 KiB to 16 MiB; values above 144 KiB have no effect) | Older tool results are compacted to fit, and the newest stays verbatim. An upstream 413, or a 400 that names a size bound, is retried once per attempt at three quarters of the size — twice at most, when the call's transient retry runs a second attempt. If it still does not fit, the gateway answers `upstream-request-too-large`. |
+| Body sent upstream | 144 KiB, or `maxRequestBytes` when lower (32 KiB to 16 MiB; values above 144 KiB have no effect) | Older tool results are compacted to fit, and the newest stays verbatim. An upstream 413, or a 400 that names a size bound, is retried once per attempt at three quarters of the size, so once in each attempt the call's transient retries run. If it still does not fit, the gateway answers `upstream-request-too-large`. |
 | Answer | 256 KiB per completion | Larger answers fail as `oversized`. |
 | `seconds` | 30 to 570 (default 300) | The ceiling of one upstream call. The benchmark derives the timeout actually used. |
 | `callSeconds` | max(60, `seconds` + 20) to 600 (default 330) | The generator's window per call. |
 | `reviewCallSeconds` | 60 to 180 (default 170) | The reviewer's window per call. |
-| Transient failures | One retry inside the same call | Applies to 429 (after a `Retry-After` of up to 30 s), 502, 503, 504, 529 and dropped connections. 401, 403 and 404 are never retried, and neither is a 400, except the size-bound 400 in the row above. |
+| Transient failures | Up to 5 retries inside the same call, while at least 30 s of its budget remain after the wait | Applies to 429, 502, 503, 504, 529 and connection failures (refused or reset, DNS, timeout). A `Retry-After` of up to 30 s is honoured (a longer one is not retried); otherwise the waits are about 2, 5, 10, 20 and 30 s with jitter (a 429's first wait is 2-5 s), so a bridge outage of about a minute is waited out. 401, 403 and 404 are never retried, and neither is a 400, except the size-bound 400 in the row above. |
 
 ## Verify
 
@@ -288,7 +288,7 @@ in a **call** (the gateway's `model-call` event, `reason` and
 | `tool-calls-unsupported` (probe) | The answer's first tool call was not `read_file`, none was proposed, or a 400 declined tool calling (vLLM without the flag answers `"auto" tool choice requires --enable-auto-tool-choice`) | Enable tool calling on the server (vLLM: `--enable-auto-tool-choice --tool-call-parser <parser for the model>`), or use a model that supports tool calling. |
 | `parameter-unsupported` (probe) | A 400 named `max_tokens`, on either probe request | Use a model that accepts `max_tokens`; models that require `max_completion_tokens` instead are not supported. |
 | 413 | A proxy limits request bodies below 144 KiB | Raise the proxy's limit, or declare it as `maxRequestBytes`. Calls then compact older tool results, and only a request that still does not fit fails as `upstream-request-too-large`. |
-| 429 | Rate limit or quota | Raise the quota or concurrency for the number of gateways. A `Retry-After` of up to 30 s is retried once. |
+| 429 | Rate limit or quota | Raise the quota or concurrency for the number of gateways. A `Retry-After` of up to 30 s is honoured before each retry. |
 | `timeout` (probe) or `deadline` (call) | The endpoint is unreachable, overloaded or too slow for the window | Check the address and firewalls. Raise `seconds` and `callSeconds` within their bounds, or use a faster model. |
 | `model-benchmark-failed: model too slow ...` | The derived timeout exceeds `seconds` | Use a faster model, or raise `seconds` (up to 570). |
 | `model-benchmark-failed: model did not propose a valid tool call` | Tool calling is off or unsupported | Enable tool calling on the server or choose another model. |

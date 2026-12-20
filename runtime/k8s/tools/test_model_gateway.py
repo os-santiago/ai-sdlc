@@ -933,7 +933,9 @@ def backend_failure(status=None):
 
 
 class TransientRetryTests(unittest.TestCase):
-    """One retry of a transient upstream failure inside the same call (issue #1006)."""
+    """Bounded, backed-off retries of a transient upstream failure inside the
+    same call (issues #1006, #1550). The clock and the sleep are injected:
+    nothing really waits."""
     call = GatewayTests.call
 
     def setUp(self):
@@ -947,6 +949,16 @@ class TransientRetryTests(unittest.TestCase):
         self.addCleanup(monotonic.stop)
         self.attempts = []
         self.real = self.adapter.complete
+        # The backoff's jitter factor is pinned at 1: each wait is its ladder step.
+        jitter = unittest.mock.patch.object(model_gateway.random, "uniform", return_value=1.0)
+        self.uniform = jitter.start()
+        self.addCleanup(jitter.stop)
+
+    def advance_on_sleep(self):
+        self.sleep.side_effect = lambda seconds: self.now.__setitem__(0, self.now[0] + seconds)
+
+    def waits(self):
+        return [call.args[0] for call in self.sleep.call_args_list]
 
     def script(self, *steps):
         """Each step is (cost in seconds, an exception or None for success)."""
@@ -992,7 +1004,9 @@ class TransientRetryTests(unittest.TestCase):
             self.assertEqual(answer["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "read_file")
             self.assertEqual((event["outcome"], event["retried"], event["retriedReason"], event["budgetSeconds"]), ("ok", 1, "backend", 250))
             self.assertNotIn("reason", event)
-            self.sleep.assert_called_once_with(model_gateway.TRANSIENT_RETRY_PAUSE_SECONDS)
+            # The first step of the backoff ladder, not an immediate retry.
+            self.sleep.assert_called_once_with(model_gateway.TRANSIENT_BACKOFF_SECONDS[0])
+            self.assertEqual(event["retryWaitSeconds"], model_gateway.TRANSIENT_BACKOFF_SECONDS[0])
             # The retry runs on what is left of the original 250 s, after the pause
             # (the pause is mocked, so no time passes for it here).
             (start, first), (_, second) = self.attempts
@@ -1005,11 +1019,11 @@ class TransientRetryTests(unittest.TestCase):
 
     def test_a_busy_upstream_then_success_waits_and_returns_the_success(self):
         # Without Retry-After: a random wait of 2-5 s, spent from the budget.
-        self.sleep.side_effect = lambda seconds: self.now.__setitem__(0, self.now[0] + seconds)
-        with unittest.mock.patch.object(model_gateway.random, "uniform", return_value=3.5) as uniform:
-            self.script((0, self.busy()), (10, None))
-            status, _, event = self.post()
-        uniform.assert_called_once_with(*model_gateway.BUSY_WAIT_SECONDS)
+        self.advance_on_sleep()
+        self.uniform.return_value = 3.5
+        self.script((0, self.busy()), (10, None))
+        status, _, event = self.post()
+        self.uniform.assert_called_once_with(*model_gateway.BUSY_WAIT_SECONDS)
         self.sleep.assert_called_once_with(3.5)
         self.assertEqual((status, event["outcome"], event["retried"], event["retriedReason"]), (200, "ok", 1, "backend"))
         (start, _), (retry_start, retry_seconds) = self.attempts
@@ -1023,12 +1037,15 @@ class TransientRetryTests(unittest.TestCase):
             self.sleep.assert_called_once_with(wait)
             self.assertEqual((status, event.get("retried")), (200, 1))
 
-    def test_a_busy_upstream_twice_fails_as_before_with_one_retry(self):
-        self.script((0, self.busy()), (0, self.busy()))
+    def test_a_busy_upstream_that_stays_busy_fails_after_its_bounded_retries(self):
+        retries = model_gateway.TRANSIENT_RETRIES
+        self.script(*[(0, self.busy())] * (retries + 1))
         status, _, event = self.post()
         self.assertEqual(status, 502)
-        self.assertEqual((event["outcome"], event["reason"], event["retried"], event["retriedReason"]), ("failed", "backend", 1, "backend"))
-        self.assertEqual(len(self.attempts), 2)
+        self.assertEqual((event["outcome"], event["reason"], event["retried"], event["retriedReason"]), ("failed", "backend", retries, "backend"))
+        self.assertEqual(len(self.attempts), retries + 1)
+        # A random busy wait first (the jitter is pinned at 1.0 here), then the ladder.
+        self.assertEqual(self.waits(), [1.0] + list(model_gateway.TRANSIENT_BACKOFF_SECONDS[1:]))
 
     def test_a_busy_upstream_is_not_retried_past_its_retry_after_or_the_budget(self):
         # Asked to wait longer than a short bounded wait: fail at once as before.
@@ -1043,12 +1060,89 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual((status, len(self.attempts)), (502, 1))
         self.sleep.assert_not_called()
 
-    def test_two_transient_failures_fail_as_before_with_one_retry(self):
-        self.script((65, backend_failure(502)), (20, backend_failure()))
+    def test_transient_failures_past_the_attempt_limit_fail_with_every_retry_recorded(self):
+        retries = model_gateway.TRANSIENT_RETRIES
+        self.script((5, backend_failure(502)), *[(1, backend_failure())] * retries)
         status, _, event = self.post()
         self.assertEqual(status, 502)
-        self.assertEqual((event["outcome"], event["reason"], event["retried"], event["retriedReason"]), ("failed", "backend", 1, "backend"))
-        self.assertEqual(len(self.attempts), 2)
+        self.assertEqual((event["outcome"], event["reason"], event["retried"], event["retriedReason"], event["retriedStatus"]),
+                         ("failed", "backend", retries, "backend", 502))
+        self.assertEqual(len(self.attempts), retries + 1)
+        self.assertEqual(self.waits(), list(model_gateway.TRANSIENT_BACKOFF_SECONDS))
+        self.assertEqual(event["retryWaitSeconds"], sum(model_gateway.TRANSIENT_BACKOFF_SECONDS))
+
+    def test_an_upstream_unreachable_for_seconds_then_healthy_succeeds(self):
+        """The incident of issue #1550: connection-level failures, each fast,
+        for about 5 s; the call waits on the ladder and then succeeds."""
+        self.advance_on_sleep()
+        start = self.now[0]
+        def complete(request, seconds=None, probe=False):
+            self.attempts.append((self.now[0], seconds))
+            self.now[0] += 0.05  # a refused connection fails at once
+            if self.now[0] < start + 5:
+                raise backend_failure()
+            return self.real(request, seconds, probe)
+        self.adapter.complete = complete
+        status, answer, event = self.post()
+        self.assertEqual(status, 200)
+        self.assertEqual(answer["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "read_file")
+        # 2 s, then 5 s: the third attempt, 7 s in, finds the upstream back.
+        self.assertEqual(self.waits(), [2, 5])
+        self.assertEqual((event["outcome"], event["retried"], event["retriedReason"], event["retryWaitSeconds"]), ("ok", 2, "backend", 7))
+        self.assertNotIn("retriedStatus", event)
+        # Every attempt ends at the call's original deadline.
+        for at, seconds in self.attempts:
+            self.assertAlmostEqual(at + seconds, start + 250)
+
+    def test_an_upstream_unreachable_past_the_budget_fails_within_the_budget(self):
+        self.advance_on_sleep()
+        for budget in (60, 250):
+            self.attempts.clear()
+            self.sleep.reset_mock()
+            start = self.now[0]
+            self.script(*[(0.05, backend_failure())] * (model_gateway.TRANSIENT_RETRIES + 1))
+            status, _, event = self.post(str(budget))
+            self.assertEqual((status, event["outcome"], event["reason"]), (502, "failed", "backend"), budget)
+            # Failed before the deadline, keeping the minimum after the last wait.
+            self.assertLessEqual(self.now[0] - start, budget - model_gateway.TRANSIENT_RETRY_MIN_SECONDS)
+            self.assertEqual(event["retried"], len(self.attempts) - 1)
+            self.assertEqual(event["retryWaitSeconds"], sum(self.waits()))
+            for at, seconds in self.attempts:
+                self.assertAlmostEqual(at + seconds, start + budget)
+                self.assertGreaterEqual(seconds, model_gateway.TRANSIENT_RETRY_MIN_SECONDS)
+            # 60 s: 2, 5 and 10 s fit; a 20 s wait would leave less than 30 s.
+            # 250 s: the attempt limit, not the budget, ends the call.
+            self.assertEqual(self.waits(), [2, 5, 10] if budget == 60 else list(model_gateway.TRANSIENT_BACKOFF_SECONDS))
+
+    def test_a_gateway_error_honours_its_retry_after(self):
+        self.advance_on_sleep()
+        error = backend_failure(503)
+        error.retry_after = 12
+        self.script((1, error), (1, None))
+        status, _, event = self.post()
+        self.assertEqual((status, event["retried"], event["retryWaitSeconds"], event["retriedStatus"]), (200, 1, 12, 503))
+        self.sleep.assert_called_once_with(12)
+        # A longer Retry-After than a short wait: not retried, as for a 429.
+        self.sleep.reset_mock()
+        error = backend_failure(503)
+        error.retry_after = model_gateway.BUSY_WAIT_MAX_SECONDS + 1
+        self.script((1, error), (1, None))
+        status, _, event = self.post()
+        self.assertEqual(status, 502)
+        self.assertNotIn("retried", event)
+        self.sleep.assert_not_called()
+
+    def test_the_backoff_is_jittered_within_its_bounds(self):
+        jitter = model_gateway.TRANSIENT_BACKOFF_JITTER
+        for retry, base in enumerate(model_gateway.TRANSIENT_BACKOFF_SECONDS):
+            self.uniform.reset_mock()
+            self.uniform.return_value = 1 + jitter
+            self.assertEqual(model_gateway.retry_pause(backend_failure(), retry), base * (1 + jitter))
+            self.uniform.assert_called_once_with(1 - jitter, 1 + jitter)
+        # Past the ladder (never reached: the ladder's length bounds the retries).
+        self.uniform.return_value = 1.0
+        self.assertEqual(model_gateway.retry_pause(backend_failure(), 99), model_gateway.TRANSIENT_BACKOFF_SECONDS[-1])
+        self.assertEqual(model_gateway.TRANSIENT_RETRIES, len(model_gateway.TRANSIENT_BACKOFF_SECONDS))
 
     def test_a_retry_failing_otherwise_reports_its_own_reason(self):
         degenerate = adapters.DegenerateCompletion(1)
@@ -1070,7 +1164,7 @@ class TransientRetryTests(unittest.TestCase):
         _, _, event = self.post()
         self.assertEqual((event["outcome"], event["retriedStatus"]), ("ok", 429))
         self.assertNotIn("upstreamStatus", event)
-        self.script((0, self.busy(1)), (0, backend_failure(503)))
+        self.script((0, self.busy(1)), *[(0, backend_failure(503))] * model_gateway.TRANSIENT_RETRIES)
         _, _, event = self.post()
         self.assertEqual((event["outcome"], event["retriedStatus"], event["upstreamStatus"]), ("failed", 429, 503))
         # A connection failure has no status to record.
@@ -1086,7 +1180,8 @@ class TransientRetryTests(unittest.TestCase):
                                 (RuntimeError("completion deadline exceeded"), 502), (RuntimeError("upstream status"), 502),
                                 (RuntimeError("model upstream unavailable"), 502), (RuntimeError("anything else"), 502),
                                 (backend_failure(400), 502), (backend_failure(401), 502), (backend_failure(403), 502),
-                                (backend_failure(404), 502), (backend_failure(500), 502),
+                                (backend_failure(404), 502), (backend_failure(409), 502), (backend_failure(422), 502),
+                                (backend_failure(500), 502),
                                 (backend_failure(302), 502), (backend_failure(0), 502)):
             self.attempts.clear()
             self.script((5, failure), (5, None))
@@ -1105,11 +1200,10 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual((status, len(self.attempts)), (400, 1))
 
     def test_a_retry_never_exceeds_the_calls_deadline(self):
-        minimum = model_gateway.TRANSIENT_RETRY_MIN_SECONDS + model_gateway.TRANSIENT_RETRY_PAUSE_SECONDS
-        # Exactly the minimum (with the pause) left: retried, ending at the deadline.
+        minimum = model_gateway.TRANSIENT_RETRY_MIN_SECONDS + model_gateway.TRANSIENT_BACKOFF_SECONDS[0]
+        # Exactly the minimum (with the first backoff) left: retried, ending at the deadline.
         self.script((250 - minimum, backend_failure()), (0, None))
-        sleep_advances = lambda seconds: self.now.__setitem__(0, self.now[0] + seconds)
-        self.sleep.side_effect = sleep_advances
+        self.advance_on_sleep()
         status, _, event = self.post()
         self.assertEqual((status, event.get("retried")), (200, 1))
         (start, _), (retry_start, retry_seconds) = self.attempts
@@ -1210,12 +1304,34 @@ class UpstreamTransientRetryTests(UpstreamCase):
         self.assertEqual((status, len(FakeUpstream.seen)), (200, 2))
         model_gateway.time.sleep.assert_called_once_with(2)
         self.assertEqual([(e["outcome"], e.get("retried")) for e in events], [("ok", 1)])
-        # Busy twice: the call fails as before, after one retry.
+        # Busy every time: the call fails after its bounded retries.
         FakeUpstream.seen = []
         FakeUpstream.reply = (429, {"error": {"message": "local model service busy"}}, {})
         status, _, events = self.post(url)
-        self.assertEqual((status, len(FakeUpstream.seen)), (502, 2))
-        self.assertEqual([(e["reason"], e.get("retried")) for e in events], [("backend", 1)])
+        retries = model_gateway.TRANSIENT_RETRIES
+        self.assertEqual((status, len(FakeUpstream.seen)), (502, retries + 1))
+        self.assertEqual([(e["reason"], e.get("retried")) for e in events], [("backend", retries)])
+
+    def test_openai_upstream_refusing_connections_then_answering_is_one_call(self):
+        """A real refused connection (nothing listens on port 1) until about
+        5 s of backoff have been waited, then the live upstream: issue #1550."""
+        adapter = adapters.OpenAIAdapter("http://127.0.0.1:1/v1/chat/completions", "local-model", 120)
+        url = self.gateway(adapter)
+        FakeUpstream.reply = (200, openai_reply("", READ_CALL, {"prompt_tokens": 7, "completion_tokens": 3}), {})
+        waited = []
+        def wait(seconds):
+            waited.append(seconds)
+            if sum(waited) >= 5:
+                adapter.url = self.base + "/v1/chat/completions"
+        model_gateway.time.sleep.side_effect = wait
+        status, _, events = self.post(url)
+        self.assertEqual((status, len(FakeUpstream.seen)), (200, 1))
+        self.assertEqual(len(waited), 2)
+        self.assertTrue(all(lo <= w <= hi for w, (lo, hi) in zip(waited, (
+            (2 * (1 - model_gateway.TRANSIENT_BACKOFF_JITTER), 2 * (1 + model_gateway.TRANSIENT_BACKOFF_JITTER)),
+            (5 * (1 - model_gateway.TRANSIENT_BACKOFF_JITTER), 5 * (1 + model_gateway.TRANSIENT_BACKOFF_JITTER))))), waited)
+        self.assertEqual([(e["outcome"], e.get("retried"), e.get("retriedReason"), e.get("retryWaitSeconds"))
+                          for e in events], [("ok", 2, "backend", round(sum(waited), 1))])
 
     def test_openai_upstream_busy_with_an_oversized_retry_after_is_not_retried(self):
         """A Retry-After past the kept bound must not degrade to ``None`` and a
