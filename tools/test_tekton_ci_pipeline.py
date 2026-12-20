@@ -2945,7 +2945,7 @@ class ImageSBOMTests(unittest.TestCase):
         Path(directory, 'fixture.json').write_text(document if document is not None else cyclonedx(self.NAME, self.IMAGE_DIGEST))
         log = Path(directory, 'syft.log')
         Path(directory, 'syft').write_text(
-            '#!/bin/sh\necho "$*" >> "%s"\nfor a in "$@"; do case "$a" in cyclonedx-json@1.5=*) cp "%s" "${a#*=}";; esac; done\n'
+            '#!/bin/sh\nprintf \'%%s\\n\' "$*" >> "%s"\nfor a in "$@"; do case "$a" in cyclonedx-json@1.5=*) cp "%s" "${a#*=}";; esac; done\n'
             % (log, Path(directory, 'fixture.json')))
         Path(directory, 'syft').chmod(0o755)
         task = step('oci-image-append', 'sbom')
@@ -3063,7 +3063,7 @@ class ImageSBOMTests(unittest.TestCase):
             Path(directory, name).write_text(value)
         log = Path(directory, 'oras.log')
         Path(directory, 'oras').write_text(
-            '#!/bin/sh\necho "$*" >> "%(log)s"\ncase "$1" in attach) cat "%(d)s/attached";; discover) cat "%(d)s/listed";;'
+            '#!/bin/sh\nprintf \'%%s\\n\' "$*" >> "%(log)s"\ncase "$1" in attach) cat "%(d)s/attached";; discover) cat "%(d)s/listed";;'
             ' manifest) cat "%(d)s/manifest";; *) exit 3;; esac\n' % {'log': log, 'd': directory})
         Path(directory, 'oras').chmod(0o755)
         task = step('oci-image-append', 'attach')

@@ -319,7 +319,7 @@ class PushTaskTests(unittest.TestCase):
                 Path(directory, 'error%d' % n).write_text(error)
             log = Path(directory, 'oras.log')
             Path(directory, 'oras').write_text(
-                '#!/bin/sh\necho "$*" >> "%(log)s"\nn=$(wc -l < "%(log)s")\n'
+                '#!/bin/sh\nprintf \'%%s\\n\' "$*" >> "%(log)s"\nn=$(wc -l < "%(log)s")\n'
                 'if [ -f "%(d)s/error$((n - 1))" ]; then cat "%(d)s/error$((n - 1))" >&2; exit 1; fi\n'
                 'case "$1" in attach) echo %(ref)s;; discover) echo %(ref)s;; manifest) cat "%(d)s/manifest";; *) exit 3;; esac\n'
                 % {'log': log, 'd': directory, 'ref': referrer})
