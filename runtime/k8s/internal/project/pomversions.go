@@ -67,6 +67,11 @@ type DependencyVersionChange struct {
 	// changes with the BOM (pomplatform.go); GroupID and ArtifactID are the
 	// plugin's. It is omitted otherwise.
 	Plugin bool `json:"plugin,omitempty"`
+	// Added marks the managed BOM import an advised dependency override
+	// adds (pomoverride.go, issue #1531): From is "" and To is the BOM's
+	// release. It is omitted otherwise, so other changes and their digests
+	// are unchanged.
+	Added bool `json:"added,omitempty"`
 }
 
 // Bounds of a version update.
@@ -111,6 +116,13 @@ func ReleaseVersion(v string) bool {
 // ValidDependencyVersionChange reports whether a recorded change has the
 // shape DependencyVersionChanges produces.
 func ValidDependencyVersionChange(d DependencyVersionChange) bool {
+	if d.Added {
+		// Only an advised override adds an entry: a managed BOM import of
+		// literal coordinates at a literal release (AdvisedOverrideChange).
+		return cleanPath(d.Path) == nil && path.Base(d.Path) == "pom.xml" && overlayCoordinate.MatchString(d.GroupID) &&
+			overlayCoordinate.MatchString(d.ArtifactID) && d.Managed && d.BOM && d.From == "" && ReleaseVersion(d.To) &&
+			d.Property == "" && !d.Plugin
+	}
 	return cleanPath(d.Path) == nil && path.Base(d.Path) == "pom.xml" && coordinateText.MatchString(d.GroupID) &&
 		coordinateText.MatchString(d.ArtifactID) && coordinateText.MatchString(d.From) && d.From != d.To && (!d.BOM || d.Managed) &&
 		(d.To == "" || ReleaseVersion(d.To)) && (d.Property == "" || (d.To != "" && versionProperty(d.Property)) ||
@@ -408,7 +420,9 @@ func sameAttrs(a, b []xml.Attr) bool {
 // and no entity can be declared; strict mode refuses undeclared entities
 // beyond the five predefined ones), no processing instruction other than a
 // leading XML declaration, comments without "--", matching end elements, one
-// root element, bounded depth and node count. Names are kept raw, prefix
+// root element, only literal whitespace outside it (no CDATA section or
+// character reference, which RawToken would decode to whitespace), bounded
+// depth and node count. Names are kept raw, prefix
 // and local name as written (RawToken), because Maven reads POMs without
 // namespace processing: <p:plugin> is not <plugin> to Maven, whatever p is
 // bound to, so it is not to the comparison either. The project and its
@@ -423,6 +437,7 @@ func parsePOM(raw []byte) (*pomNode, error) {
 	stack := []*pomNode{}
 	nodes := 0
 	for first := true; ; first = false {
+		start := d.InputOffset()
 		token, err := d.RawToken()
 		if err == io.EOF {
 			break
@@ -446,7 +461,13 @@ func parsePOM(raw []byte) (*pomNode, error) {
 			}
 		case xml.CharData:
 			if len(stack) == 0 {
-				if xmlTrim(string(t)) != "" {
+				// Outside the root only literal whitespace is well-formed.
+				// RawToken decodes a CDATA section or a character
+				// reference there to text, so the raw span is checked:
+				// <![CDATA[ ]]> or &#32; after </project> is refused, as
+				// any XML parser refuses it.
+				end := d.InputOffset()
+				if start < 0 || end > int64(len(raw)) || start > end || xmlTrim(string(raw[start:end])) != "" {
 					return nil, errNotVersionUpdate
 				}
 				continue

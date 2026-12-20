@@ -68,8 +68,11 @@ const Recipe = "repository-tests/v1"
 // accepts, as already-satisfied evidence of its own kind
 // (EvidenceModifiedFiles), test files the candidate modified only by adding
 // lines whose tests all ran and passed on the base code and on the
-// candidate (modifiedEvidence), without a new test identity.
-const RulesVersion = "decide/v12"
+// candidate (modifiedEvidence), without a new test identity; v13 accepts an
+// advised dependency override (issue #1531, BuildTreesWith): for an issue
+// whose marker names it, one BOM import added ahead of every import of the
+// named pom.xml, which is never an upgrade for the maintenance rule.
+const RulesVersion = "decide/v13"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
 // than a defect of the candidate: the candidate changes only test files, and
@@ -420,7 +423,10 @@ type Change struct {
 	// lets carry a dependency version update (project.VersionUpdatable)
 	// whose change is nothing else (project.DependencyVersionChanges), with
 	// those changes in DependencyVersions (empty for a whitespace or comment
-	// change). Decide then does not count it as a harness change.
+	// change). Decide then does not count it as a harness change. It is
+	// also set, with one Added change, on the pom.xml an admitted issue's
+	// advised dependency override names when the change is exactly that
+	// override (BuildTreesWith, project.AdvisedOverrideChange).
 	VersionOnly        bool
 	DependencyVersions []project.DependencyVersionChange
 	// RemovesLines is set by BuildTrees on a modified test file (neither
@@ -1382,6 +1388,12 @@ var releaseNumbers = regexp.MustCompile(`^([0-9]{1,9}(?:\.[0-9]{1,9}){0,7})(.*)$
 // release, a changed qualifier or a version this cannot order is not an
 // upgrade.
 func Upgrade(c project.DependencyVersionChange) bool {
+	// An advised override's added BOM import (issue #1531) is never an
+	// upgrade, so the dependency maintenance rule never accepts it: its pass
+	// needs a test that fails on the base code.
+	if c.Added {
+		return false
+	}
 	from, to := releaseNumbers.FindStringSubmatch(c.From), releaseNumbers.FindStringSubmatch(c.To)
 	if from == nil || to == nil || from[2] != to[2] {
 		return false

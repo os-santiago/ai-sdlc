@@ -415,26 +415,125 @@ def _csaf_package(product_id, products, relations):
 
 def _csaf_manifest(parent, products, index):
     """The pom.xml of the repository module the parent product is: its Maven artifactId must name
-    exactly one indexed module directory that holds a pom.xml. Without an index, None."""
-    if not index or not parent:
-        return None
-    coordinates = maven_purl((products.get(parent) or {}).get('purl'))
-    if not coordinates:
-        return None
-    matches = index['_pomModules'].get(coordinates[0].split(':', 1)[1], [])
-    return f'{matches[0]}/pom.xml' if len(matches) == 1 else None
+    exactly one indexed module directory that holds a pom.xml. Without an index, None.
 
-
-def _prepare_pom_index(index):
-    """Module directories that hold a pom.xml, by directory name: computed once per document."""
+    ROOT_CANDIDATE when the product names no module directory (no parent product, or a parent
+    whose artifactId matches none): the document-level rule (_csaf_root_manifests) decides
+    whether that is the root pom.xml."""
     if not index:
         return None
-    paths = index.get('_pathset') or set(index['paths'])
+    coordinates = maven_purl((products.get(parent) or {}).get('purl')) if parent else None
+    matches = index['_pomModules'].get(coordinates[0].split(':', 1)[1], []) if coordinates else []
+    if len(matches) == 1:
+        return f'{matches[0]}/pom.xml'
+    return ROOT_CANDIDATE if not matches else None
+
+
+ROOT_CANDIDATE = object()  # marker: the product names no module directory
+PROJECT_SCHEMA = 'ai-sdlc.project/v1'
+# Build files that can resolve a Maven package: with any of them besides the root pom.xml, the
+# root pom.xml is one candidate among several.
+MAVEN_BUILD_FILES = ('pom.xml', 'build.gradle', 'build.gradle.kts')
+
+
+def _declares_single_root_module(project, repository):
+    """Whether the project contract (ai-sdlc.project/v1) for this repository declares exactly one
+    Maven module, the repository root: tekton.modules has the single key ".". The contract must name
+    the repository explicitly and exactly as the index does; a missing name proves nothing."""
+    if not isinstance(project, dict) or project.get('version') != PROJECT_SCHEMA:
+        return False
+    named = project.get('repository')
+    if not (isinstance(named, str) and isinstance(repository, str) and schema.REPOSITORY.fullmatch(named)
+            and named == repository):
+        return False
+    tekton = project.get('tekton')
+    modules = tekton.get('modules') if isinstance(tekton, dict) else None
+    return isinstance(modules, dict) and list(modules) == ['.']
+
+
+def _module_dirs(paths):
+    """vuln_fetch._modules: vendor directories are excluded by whole path component."""
+    return {p.rsplit('/', 1)[0] for p in paths
+            if '/' in p and p.rsplit('/', 1)[1] in MODULE_MARKERS
+            and not any(part in VENDOR_DIRECTORIES for part in p.split('/')[:-1])}
+
+
+# vuln_fetch.MODULE_MARKERS and VENDOR_DIRECTORIES (not imported: the parsers depend on vuln_schema only).
+VENDOR_DIRECTORIES = ('node_modules',)
+MODULE_MARKERS = ('pom.xml', 'package.json', 'build.gradle', 'build.gradle.kts', 'go.mod', 'pyproject.toml',
+                  'setup.py', 'Cargo.toml', 'Gemfile')
+
+
+def _root_pom_refusal(index, project):
+    """None when the root pom.xml is provably the repository's only Maven manifest candidate, else
+    why not (counts only: no repository path reaches the log).
+
+    Inference from absence needs complete evidence: the index must record an untruncated tree with
+    no unindexed entries (vuln_fetch.build_index), and every path must be in the path grammar. Every
+    derived fact is recomputed here from the paths; no cache or module list of the index is used.
+    Then the root pom.xml must be the only Maven build file, and either no other module of any kind
+    exists, or the project contract for this repository declares the root as its single Maven module."""
+    paths = index.get('paths')
+    if index.get('truncated') is not False:
+        return 'the repository index does not prove it is complete (truncated or unrecorded tree)'
+    unindexed = index.get('unindexed')
+    if type(unindexed) is not int or unindexed != 0:
+        return ('the repository index does not prove it lists every file '
+                + (f'({unindexed} tree entries could not be indexed)' if type(unindexed) is int and unindexed > 0
+                   else '(no count of unindexed entries)'))
+    if not isinstance(paths, list) or not all(isinstance(p, str) and schema.PATH.fullmatch(p) for p in paths):
+        return 'the repository index holds paths outside the path grammar'
+    paths = set(paths)
+    if 'pom.xml' not in paths:
+        return 'the repository has no pom.xml at its root'
+    others = sum(1 for p in paths if p != 'pom.xml' and p.rsplit('/', 1)[-1] in MAVEN_BUILD_FILES)
+    if others:
+        return f'the repository has {others} other Maven build file(s) besides the root pom.xml'
+    modules = _module_dirs(paths)
+    if modules and not _declares_single_root_module(project, index.get('repository')):
+        return (f'the repository has {len(modules)} other module(s) and no project contract naming this repository '
+                'declares the root as its single Maven module (tekton.modules ".")')
+    return None
+
+
+def _csaf_parent_key(parent, products):
+    """The identity of a parent product: its Maven group:artifact (any version), else its id."""
+    if parent is None:
+        return None
+    coordinates = maven_purl((products.get(parent) or {}).get('purl'))
+    return coordinates[0] if coordinates else ('product', parent)
+
+
+def _csaf_root_manifests(candidates, products, index, warnings):
+    """Resolve ROOT_CANDIDATE manifests: the root pom.xml when it is the repository's only Maven
+    manifest candidate (_root_pom_refusal) and the document names at most one parent product that
+    matches no module directory; otherwise the manifest stays unknown, with one warning.
+    candidates: [(package, parent)]."""
+    if not candidates:
+        return
+    refusal = index['_rootRefusal']
+    parents = {_csaf_parent_key(parent, products) for _, parent in candidates} - {None}
+    if refusal is None and len(parents) > 1:
+        refusal = (f'the report names {len(parents)} parent products that match no module directory, '
+                   'so they cannot all be the root pom.xml')
+    for package, _ in candidates:
+        package['manifest'] = 'pom.xml' if refusal is None else None
+    if refusal is not None and warnings is not None:
+        warnings.append(f'CSAF: {len(candidates)} affected product(s) name no module directory and {refusal}; '
+                        'their manifest is unknown and their findings stay unarmed')
+
+
+def _prepare_pom_index(index, project=None):
+    """Module directories that hold a pom.xml, by directory name, and whether the root pom.xml is
+    the only manifest candidate: computed once per document."""
+    if not index:
+        return None
+    paths = set(index['paths'])  # never a cache carried by the index
     modules = {}
-    for module in index['modules']:
+    for module in sorted(_module_dirs(paths)):
         if f'{module}/pom.xml' in paths:
             modules.setdefault(module.rsplit('/', 1)[-1], []).append(module)
-    return {'_pomModules': modules}
+    return {'_pomModules': modules, '_rootRefusal': _root_pom_refusal(index, project)}
 
 
 MAX_CSAF_REFERENCES = 200_000
@@ -564,7 +663,7 @@ def _csaf_fixed_version(facts, product_id, package):
     return min(candidates, key=functools.cmp_to_key(schema.maven_compare)) if candidates else None
 
 
-def parse_csaf_vex(document, *, provider='lightwell', index=None):
+def parse_csaf_vex(document, *, provider='lightwell', index=None, project=None, warnings=None):
     """Maven dependency observations from one CSAF 2.0 VEX or security advisory document.
 
     Each product with status known_affected, first_affected or last_affected
@@ -572,7 +671,12 @@ def parse_csaf_vex(document, *, provider='lightwell', index=None):
     relationship) is one observation. known_not_affected and
     under_investigation products are not findings; fixed, first_fixed and
     recommended products only supply the fixed version. With a repository
-    index, the parent product's artifactId locates the module's pom.xml."""
+    index, the parent product's artifactId locates the module's pom.xml. A
+    product that names no module directory maps to the root pom.xml only when
+    that is the repository's single Maven manifest (a root-only repository, or
+    one whose project contract declares the root as its single Maven module)
+    and the report names at most one such parent product. Every other case
+    leaves the manifest unknown and appends a reason to warnings (a list)."""
     if not isinstance(document, dict) or not isinstance(document.get('document'), dict):
         raise ReportError('Not a CSAF document')
     meta = document['document']
@@ -584,7 +688,8 @@ def parse_csaf_vex(document, *, provider='lightwell', index=None):
     if not tracking_id[0].isalnum():
         tracking_id = 'csaf-' + tracking_id
     products, relations, groups = _csaf_product_tree(document.get('product_tree'))
-    index = _prepare_pom_index(index)
+    index = _prepare_pom_index(index, project)
+    roots = []  # (package, parent) of products that name no module directory
     budget = [MAX_CSAF_REFERENCES]  # product references across the whole document
     out = []
     for position, vulnerability in enumerate(_csaf_list(document.get('vulnerabilities'), 'vulnerabilities')):
@@ -620,16 +725,20 @@ def parse_csaf_vex(document, *, provider='lightwell', index=None):
             if provider_id != raw_id or len(provider_id) > 128:
                 # Keep distinct product ids distinct after normalization (a+b and a?b) and bounded.
                 provider_id = provider_id[:110] + ':' + hashlib.sha256(raw_id.encode()).hexdigest()[:16]
+            manifest = _csaf_manifest(parent, products, index)
             out.append(observation(
                 provider=provider, providerId=provider_id, tool='csaf-vex', ruleId=cve, title=title, message=message,
                 severity=_csaf_severity(facts, product_id, meta),
                 cwe=cwes, cve=[cve] if cve else [], ghsa=_ghsa(id_texts),
                 package={'ecosystem': 'maven', 'name': name, 'versions': [version],
-                         'manifest': _csaf_manifest(parent, products, index),
+                         'manifest': None if manifest is ROOT_CANDIDATE else manifest,
                          'fixedVersion': _csaf_fixed_version(facts, product_id, package),
                          'vulnerableRange': None, 'scope': 'unknown', 'relationship': 'unknown'}))
+            if manifest is ROOT_CANDIDATE:
+                roots.append((out[-1]['package'], parent))
             if len(out) > MAX_OBSERVATIONS:
                 raise ReportError('Too many CSAF product statuses')
+    _csaf_root_manifests(roots, products, index, warnings)
     return out
 
 
@@ -644,16 +753,18 @@ def document_observation(name, text):
                        text=text[:MAX_DOCUMENT_CHARS])
 
 
-# Each parser receives the content, the envelope's provider and the optional repository index.
+# Each parser receives the content, the envelope's provider, the optional repository index and the
+# context: the optional project contract and a list that collects warnings.
 # SARIF results without an alert number are provider "sarif" whoever fetched them.
 PARSERS = {
-    'sarif': lambda data, provider, index: parse_sarif(data, provider='sarif'),
-    'github-code-scanning-alerts': lambda data, provider, index: parse_code_scanning_alerts(data),
-    'dependabot-alerts': lambda data, provider, index: parse_dependabot_alerts(data),
+    'sarif': lambda data, provider, index, context: parse_sarif(data, provider='sarif'),
+    'github-code-scanning-alerts': lambda data, provider, index, context: parse_code_scanning_alerts(data),
+    'dependabot-alerts': lambda data, provider, index, context: parse_dependabot_alerts(data),
     # From a plain report file, CSAF observations are parsed as another provider so that _as_file
     # re-namespaces them under the report name; they end up provider "file" all the same.
-    'csaf-vex': lambda data, provider, index: parse_csaf_vex(
-        data, provider='lightwell' if provider == 'file' else provider, index=index),
+    'csaf-vex': lambda data, provider, index, context: parse_csaf_vex(
+        data, provider='lightwell' if provider == 'file' else provider, index=index,
+        project=context.get('project'), warnings=context.get('warnings')),
 }
 
 
@@ -673,7 +784,7 @@ def detect_format(data):
     return None
 
 
-def _parse_content(fmt, data, name, provider, index):
+def _parse_content(fmt, data, name, provider, index, context):
     if fmt == 'text':
         if isinstance(data, str):
             try:
@@ -682,14 +793,14 @@ def _parse_content(fmt, data, name, provider, index):
                 parsed = None
             detected = detect_format(parsed)
             if detected:
-                return PARSERS[detected](parsed, provider, index)
+                return PARSERS[detected](parsed, provider, index, context)
         return [document_observation(name, data if isinstance(data, str) else json.dumps(data))]
     if fmt == 'json':
         detected = detect_format(data)
         if detected:
-            return PARSERS[detected](data, provider, index)
+            return PARSERS[detected](data, provider, index, context)
         return [document_observation(name, json.dumps(data, sort_keys=True)[:MAX_DOCUMENT_CHARS + 1])]
-    return PARSERS[fmt](data, provider, index)
+    return PARSERS[fmt](data, provider, index, context)
 
 
 def _as_file(obs, name):
@@ -707,18 +818,20 @@ def _as_file(obs, name):
     return obs
 
 
-def parse_envelope(envelope, index=None):
+def parse_envelope(envelope, index=None, project=None, warnings=None):
     """Observations from one fetch artifact (see vuln_fetch.envelope).
 
     The repository index is optional; formats that do not state a manifest
-    path (CSAF) use it to locate the module's manifest."""
+    path (CSAF) use it to locate the module's manifest, and the optional
+    project contract to recognize a single root module. Reasons a manifest
+    stays unknown are appended to warnings (a list) when given."""
     if not isinstance(envelope, dict) or envelope.get('schema') != 'ai-sdlc.vulnerability-report/v1':
         raise ReportError('Not a vulnerability report envelope')
     provider, fmt, data = envelope.get('provider'), envelope.get('format'), envelope.get('data')
     name = re.sub(r'[^A-Za-z0-9_.-]', '-', str(envelope.get('name') or 'report'))[:96]
     if fmt not in ENVELOPE_FORMATS.get(provider, ()):
         raise ReportError(f'Format {fmt!r} is not accepted from provider {provider!r}')
-    observations = _parse_content(fmt, data, name, provider, index)
+    observations = _parse_content(fmt, data, name, provider, index, {'project': project, 'warnings': warnings})
     if provider == 'file':
         return [_as_file(o, name) for o in observations]
     foreign = [o for o in observations if o['provider'] != provider]

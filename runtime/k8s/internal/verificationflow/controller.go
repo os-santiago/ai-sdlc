@@ -415,7 +415,10 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			return proof, ControllerError{stage}
 		}
 		v := *m.Verification
-		trees, e := repositorytests.BuildTrees(source, inputs.Delta(), v)
+		// An admitted issue may name one advised dependency override
+		// (issue #1531): only that exact pom.xml change is accepted beyond
+		// the version update grammar, and only for the pom.xml it names.
+		trees, e := repositorytests.BuildTreesWith(source, inputs.Delta(), v, issueOverride(snapshot.Issue.Body))
 		if e != nil {
 			return proof, ControllerError{stage}
 		}
@@ -678,6 +681,18 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		return BehaviorProof{}, ControllerError{"commit"}
 	}
 	return proof, nil
+}
+
+// issueOverride is the advised dependency override the admitted issue's
+// body names (project.ParseAdvisedOverride, issue #1531), or nil. The body
+// is the one the command's candidate snapshot binds, admitted under the
+// trigger label like every other issue; the marker can only narrow what the
+// verifier accepts to one exact pom.xml change.
+func issueOverride(body string) *project.AdvisedOverride {
+	if o, ok := project.ParseAdvisedOverride(body); ok {
+		return &o
+	}
+	return nil
 }
 
 func maxTime(a, b time.Time) time.Time {

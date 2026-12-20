@@ -24,6 +24,16 @@ type Trees struct {
 // modified files the manifest classifies as tests. Deleted tests are not
 // applied to the cross tree; Decide refuses such a candidate anyway.
 func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verification) (Trees, error) {
+	return BuildTreesWith(source, d, v, nil)
+}
+
+// BuildTreesWith is BuildTrees for an admitted issue that names an advised
+// dependency override (project.ParseAdvisedOverride, issue #1531), or none
+// (nil, exactly BuildTrees). A modified pom.xml that is not a version update
+// is accepted as one (Change.VersionOnly) only when it is the pom.xml the
+// override names and its change is exactly that override
+// (project.AdvisedOverrideChange); every other path is read as before.
+func BuildTreesWith(source workspacebundle.Bundle, d delta.Delta, v project.Verification, override *project.AdvisedOverride) (Trees, error) {
 	if v.Validate() != nil {
 		return Trees{}, ErrWorkload
 	}
@@ -51,6 +61,9 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 			// candidate (a module POM inheriting it, a filtered resource).
 			if change.VersionOnly && !project.PropertyReferencesIsolated(c.Path, change.DependencyVersions, candidateFiles(result)) {
 				change.DependencyVersions, change.VersionOnly = nil, false
+			}
+			if !change.VersionOnly && override != nil && c.Path == override.Manifest {
+				change.DependencyVersions, change.VersionOnly = project.AdvisedOverrideChange(c.Path, base.Data, c.After.Data, *override)
 			}
 		}
 		if c.Before != nil && c.After != nil && v.MatchesTest(c.Path) && !change.VersionOnly {
