@@ -63,7 +63,7 @@ full 40-char commit SHAs.)
 
 CodeQL (`.github/workflows/codeql.yml`) reads `.github/codeql/codeql-config.yml`,
 which excludes test-only code: `test_*.py`, `*_test.py`, `conftest.py`,
-`tools/fake_*.py`, the Ansible evaluation `tests/` tree, the flow-console web
+`tools/fake_ortelius.py` (a test-only fake server), the Ansible evaluation `tests/` tree, the flow-console web
 `src/test/` tree and `*.test.js`/`*.test.ts`. Go tests are never compiled by
 the extraction build.
 
@@ -73,11 +73,19 @@ directory). CodeQL's clear-text storage and logging queries flagged each of
 these, and every one needed a manual dismissal. Alerts #23, #29, #46 and #47
 were all of this kind.
 
-What still guards tests: gitleaks scans every file, including tests, and fails
-closed on any real credential (see above).
+What this costs: excluded paths lose every CodeQL query, not only the
+credential ones, so a test that, for example, prints a runtime environment
+credential is no longer flagged by dataflow analysis.
+
+What still covers tests: they remain in scope for gitleaks, which scans
+incoming commits on pull requests and pushes and the full history on its
+schedule, and fails the job on any unsuppressed finding or scanner error (the
+suppressed fingerprints are listed above). gitleaks only detects literal secret
+shapes; it does not see credentials that exist only at runtime.
 
 Production code is never excluded. An alert in shipped code needs either a real
 fix or a human dismissal with a written reason; agents do not dismiss alerts and
 do not reshape code only to avoid a query. Adding a path to `paths-ignore`
-requires that the path is test-only (not imported by shipped code) and a
-reviewed change to this section.
+requires that the path is test-only (not imported by shipped code), named
+exactly rather than by a broad glob where practical, and a reviewed change to
+this section.

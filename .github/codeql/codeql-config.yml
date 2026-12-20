@@ -6,10 +6,12 @@
 # clear-text-storage/logging queries report as true positives in form but not
 # in fact. Each one previously needed a manual dismissal.
 #
-# This file does not exclude any shipped code path. Real secrets committed in
-# tests are still caught by gitleaks (.github/workflows/secret-scan.yml), which
-# scans every file. Alerts in production code still need a real fix or a
-# documented human dismissal; see docs/security/baseline-scan.md.
+# This file does not exclude any shipped code path. Excluded paths lose ALL
+# CodeQL queries, not only the credential ones. Tests stay in scope for gitleaks
+# (.github/workflows/secret-scan.yml), which fails on any unsuppressed literal
+# secret finding or scanner error; it cannot see credentials that only exist at
+# runtime. Alerts in production code still need a real fix or a documented
+# human dismissal; see docs/security/baseline-scan.md.
 #
 # paths-ignore applies to interpreted languages (Python, JavaScript/TypeScript).
 # The Go job builds with `go build ./...`, which never compiles *_test.go files.
@@ -18,7 +20,7 @@ paths-ignore:
   - '**/test_*.py'
   - '**/*_test.py'
   - '**/conftest.py'
-  - 'tools/fake_*.py'
+  - 'tools/fake_ortelius.py'
   - 'deploy/ansible/local-evaluation/tests/**'
   - 'runtime/k8s/internal/flowconsole/web/src/test/**'
   - '**/*.test.js'
