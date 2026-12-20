@@ -616,3 +616,38 @@ func TestConnectedVerificationRepairReserveSurvivesAnExhaustedFirstAttempt(t *te
 	}
 	requireReserveAllowance(t, f)
 }
+
+// Unobservable capacity is never exhaustion (#1015): when the allowance read
+// cannot prove the parent's ledger (here an in-flight model call still
+// "started" on the parent allocation), the handoff stops at the bounded
+// "repair-allowance-unavailable" stage, consumes NO terminal outcome — the
+// refusal is not forwarded, not stopped, not marked — and the next cycle
+// forwards the same refusal once the ledger is observable again.
+func TestConnectedVerificationRepairAllowanceReadFailureRetriesNextCycle(t *testing.T) {
+	ctx := context.Background()
+	f, refused := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	var alloc string
+	if e := f.Admin.Pool.QueryRow(`SELECT allocation_id FROM execution_candidates WHERE request_id=$1`, f.Command.ID()).Scan(&alloc); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.Admin.Pool.Exec(`INSERT INTO model_calls(allocation_id,sequence,request_sha256,input_bytes,response_limit,expires_at,state) VALUES($1,63,repeat('f',64),10,1024,clock_timestamp()+interval '5 minutes','started')`, alloc); e != nil {
+		t.Fatal(e)
+	}
+	sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier"))
+	if e == nil || sent || repairflow.FailureStage(e) != "repair-allowance-unavailable" {
+		t.Fatal("unobservable allowance not staged as repair-allowance-unavailable", sent, e)
+	}
+	var n int
+	if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM verification_repair_handoffs WHERE verification_id=$1`, refused).Scan(&n); e != nil || n != 0 {
+		t.Fatal("failed allowance read consumed the terminal outcome", n, e)
+	}
+	if _, e := f.Admin.Pool.Exec(`DELETE FROM model_calls WHERE allocation_id=$1 AND sequence=63`, alloc); e != nil {
+		t.Fatal(e)
+	}
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff after restored ledger", sent, e)
+	}
+	if verificationOutcome(t, f, refused) != "forwarded" {
+		t.Fatal("refusal not forwarded on the retry")
+	}
+}
