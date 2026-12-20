@@ -125,3 +125,46 @@ func TestReviewProofBindsThePerItemSection(t *testing.T) {
 		t.Fatal("bound per-item proof refused", e)
 	}
 }
+
+// A CI-failure repair round's candidate journals its declaration of check
+// items (CHECK_ IDs, migration 0085), and the independent review's per-item
+// section binds them exactly as it binds review threads: only the round's
+// items and that declaration, with approved items declared ones.
+func TestReviewProofBindsCheckItems(t *testing.T) {
+	ctx := context.Background()
+	build, lint := "CHECK_"+strings.Repeat("ab", 12), "CHECK_"+strings.Repeat("cd", 12)
+	items := []externalreview.Item{{Thread: build, Path: "src/a.js", Line: 1, Text: `Required check "build" concluded "failure" on the pull request head.`}, {Thread: lint, Text: `Required check "lint" concluded "failure" on the pull request head.`}}
+	if externalreview.ItemsKind(items) != "check" {
+		t.Fatal("fixture is not a check round")
+	}
+	encoded, _ := externalreview.EncodeItems(items)
+	digest, _ := externalreview.FeedbackDigest(items)
+	f, db, c, proof := readyReviewProof(t, "Inspected source.\nITEM "+build+": addressed\nITEM "+lint+": not_addressed\nVERDICT: approve")
+	encode := func() []byte { v, _ := json.Marshal(proof); return v }
+	declared := externalreview.EncodeAddressed([]string{build, lint})
+	if _, e := f.Admin.Pool.Exec(`UPDATE execution_candidates SET external_review_items=$2,external_review_addressed=$3 WHERE request_id=$1`, proof["candidateID"], encoded, declared); e != nil {
+		t.Fatal("the check round's declaration was refused:", e)
+	}
+	for name, bad := range map[string]any{
+		"no section":            nil,
+		"other items":           externalreview.ItemReview{FeedbackSHA256: strings.Repeat("0", 64), Addressed: []string{build, lint}, Approved: []string{build}},
+		"other declaration":     externalreview.ItemReview{FeedbackSHA256: digest, Addressed: []string{build}, Approved: []string{build}},
+		"approved not declared": externalreview.ItemReview{FeedbackSHA256: digest, Addressed: []string{build}, Approved: []string{lint}},
+		"unknown ID":            externalreview.ItemReview{FeedbackSHA256: digest, Addressed: []string{build, "CHECK_" + strings.Repeat("ef", 12)}, Approved: []string{}},
+		"thread ID":             externalreview.ItemReview{FeedbackSHA256: digest, Addressed: []string{build, "PRRT_a"}, Approved: []string{build}},
+		"malformed ID":          externalreview.ItemReview{FeedbackSHA256: digest, Addressed: []string{build, strings.ToUpper(lint)}, Approved: []string{build}},
+	} {
+		if bad == nil {
+			delete(proof, "externalReview")
+		} else {
+			proof["externalReview"] = bad
+		}
+		if db.FinishReview(ctx, c, encode()) == nil {
+			t.Fatal("review proof accepted:", name)
+		}
+	}
+	proof["externalReview"] = externalreview.ItemReview{FeedbackSHA256: digest, Addressed: []string{build, lint}, Approved: []string{build}}
+	if e := db.FinishReview(ctx, c, encode()); e != nil {
+		t.Fatal("bound check item proof refused", e)
+	}
+}
