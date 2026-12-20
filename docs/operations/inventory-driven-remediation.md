@@ -653,9 +653,12 @@ The example is also a Kustomize base, so no install edits it by hand:
 | `components/dry-run-mode` | `--mode dry-run`. |
 | `components/create-mode` | `--mode create`, plus `--issues-token-file` and the `ai-sdlc-publication-client` mount. Plan and dry-run never mount it. |
 
-Every patch that removes or replaces an indexed argument or volume tests it
-first (JSON patch `test`), so a change of the example breaks the build
-instead of patching the wrong entry. Render one with a small overlay of your
+Every patch that removes or replaces an indexed argument, volume or egress
+rule tests the whole entry first (JSON patch `test`), so a change of the
+example breaks the build instead of patching the wrong entry. Each mode
+component also creates the `remediation-trigger-mode` ConfigMap, so
+combining `dry-run-mode` and `create-mode` (in either order) fails the build
+instead of mixing their effects. Render one with a small overlay of your
 own, for example:
 
 ```yaml
