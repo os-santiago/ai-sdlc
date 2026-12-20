@@ -1083,8 +1083,10 @@ def plan_overrides(unreachable, platform, policy, project, open_overrides, platf
             number = open_overrides.get((manifest, coordinates))
             if override['reason'] is None and number is not None:
                 entry['reason'] = f'{coordinates} already has an open advised-override issue #{number}'
+            # Membership, not value: a package the BOM manages at an unknown version still takes
+            # precedence over the platform BOM, so it clashes like a literal one.
             clashes = sorted({f['component']['name'] for f in (platform_covered or {}).get(manifest, [])
-                              if override['familyManaged'].get(f['component']['name']) is not None})
+                              if f['component']['name'] in override['familyManaged']})
             if entry['reason'] is None and clashes:
                 entry['reason'] = (f'a platform upgrade in this plan covers {clashes[0]}, which {coordinates} '
                                    f'{override["version"]} would also select ahead of the platform BOM')

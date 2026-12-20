@@ -431,9 +431,9 @@ class PlatformConflictTests(RecordedRepository, unittest.TestCase):
     """An override takes precedence over the platform BOM for every package it manages, so it must not
     move a package that a platform upgrade in the same plan covers (CodeRabbit review of #1535)."""
 
-    def test_an_override_never_moves_a_platform_covered_package(self):
+    def plan_with_platform_covered_context(self):
         # opentelemetry-context is managed by the installed Quarkus BOM at 1.57.0 and fixed by 3.36.3
-        # (1.60.1): the platform upgrade covers it, and opentelemetry-bom 1.67.0 also manages it.
+        # (1.60.1): the platform upgrade covers it.
         for path in Path(RECORDED, 'io/quarkus/platform/quarkus-bom').glob('*/*.pom'):
             version = '1.57.0' if path.parent.name in ('3.32.1', '3.33.2.1') else '1.60.1'
             entry = ('<dependency><groupId>io.opentelemetry</groupId><artifactId>opentelemetry-context</artifactId>'
@@ -442,12 +442,45 @@ class PlatformConflictTests(RecordedRepository, unittest.TestCase):
         doc = advisory_document()
         context_finding = excluded_finding(doc, fixed='1.60.1')
         context_finding.update(severity='medium', sources=by_name(doc, OTEL)['sources'])
-        result, _ = run_plan(doc=doc)
-        platform_issue = next(i for i in result['issues'] if context_finding['fingerprint'] in i['findings'])
-        self.assertEqual(platform_issue['kind'], 'platform-upgrade')
-        self.assertEqual(overrides(result), [])
-        self.assertEqual(holder(result, doc)['kind'], 'dependency-update')
-        self.assertIn(f'a platform upgrade in this plan covers {CONTEXT}', result['overrides'][0]['reason'])
+        return doc, context_finding
+
+    def test_an_override_never_moves_a_platform_covered_package(self):
+        # Presence, not value (Codex review of 5904428): opentelemetry-bom 1.67.0 manages
+        # opentelemetry-context literally, through a property (which the intake never resolves, so its
+        # value is unknown) or through an undefined property; in every case, imported first, it would
+        # select context's version over the platform BOM, so the override is refused. Only a BOM that
+        # does not manage context at all leaves the override free.
+        doc, context_finding = self.plan_with_platform_covered_context()
+        bom = Path(RECORDED, 'io/opentelemetry/opentelemetry-bom/1.67.0/opentelemetry-bom-1.67.0.pom')
+        recorded = bom.read_text()
+        literal = ('<artifactId>opentelemetry-context</artifactId>\n        <version>1.67.0</version>\n')
+        self.assertIn(literal, recorded)
+        by_property = recorded.replace(literal, literal.replace('1.67.0', '${ctx.version}'))
+        defined = by_property.replace('<dependencyManagement>',
+                                      '<properties><ctx.version>1.57.0</ctx.version></properties>\n  <dependencyManagement>', 1)
+        absent = recorded.replace('<dependency>\n        <groupId>io.opentelemetry</groupId>\n        ' + literal
+                                  + '      </dependency>\n', '')
+        self.assertNotIn('opentelemetry-context', absent)
+        # Only another management key of context (a classifier): not provably absent, so it clashes too.
+        variant = absent.replace('<dependencies>', '<dependencies><dependency><groupId>io.opentelemetry</groupId>'
+                                 '<artifactId>opentelemetry-context</artifactId><version>1.67.0</version>'
+                                 '<classifier>tests</classifier></dependency>', 1)
+        for label, text, clash in (('literal version', recorded, True), ('property-defined version', defined, True),
+                                   ('unresolvable property', by_property, True), ('variant only', variant, True),
+                                   ('absent package', absent, False)):
+            with self.subTest(label):
+                bom.write_text(text)
+                result, _ = run_plan(doc=copy.deepcopy(doc))
+                platform_issue = next(i for i in result['issues'] if context_finding['fingerprint'] in i['findings'])
+                self.assertEqual(platform_issue['kind'], 'platform-upgrade')
+                if clash:
+                    self.assertEqual(overrides(result), [])
+                    self.assertEqual(holder(result, doc)['kind'], 'dependency-update')
+                    self.assertIn(f'a platform upgrade in this plan covers {CONTEXT}', result['overrides'][0]['reason'])
+                else:
+                    self.assertEqual([(o['version'], o['armed'], o['reason']) for o in result['overrides']],
+                                     [('1.67.0', True, None)])
+                    self.assertEqual(holder(result, doc)['kind'], 'advised-override')
 
 
 class DedupTests(RecordedRepository, unittest.TestCase):

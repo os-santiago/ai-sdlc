@@ -889,8 +889,10 @@ def advised_overrides(members, pom, manifest_context, repository, override_boms,
     The version to import is not chosen here: findings is every candidate, before the intake's
     filters and gates, and the target must come only from the findings the issue covers
     (vuln_issues.plan_overrides, select_override). So versions is {fixed version: read} for each
-    distinct advised fixed version of the family, a read being {'managed': {package: version or None}
-    for every package of the manifest's findings in the family, 'packages', 'reason'}: the family BOM at that version, with reason None or why it cannot be used:
+    distinct advised fixed version of the family, a read being {'managed': {package: version or None},
+    'packages', 'reason'}: managed has a key for every package of the manifest's findings in the family
+    that the BOM manages, with None when its version is unknown (interpolated) or only a variant is
+    managed; a package the BOM does not manage has no key: the family BOM at that version, with reason None or why it cannot be used:
 
     - the BOM cannot be read, or is outside the model check_bom_model accepts (no parent, no nested
       import, no relocation, inert profiles), or the read bound is spent: MAX_OVERRIDES family BOM reads
@@ -939,7 +941,11 @@ def advised_overrides(members, pom, manifest_context, repository, override_boms,
                 read['reason'] = (f'{coordinates} {version} manages {outside[0]}, outside the {group} family, so it '
                                   'would move more than the advised packages')
             else:
-                read.update(managed={n: managed.get(n) for n in names}, packages=len(managed))
+                # Presence is kept apart from value: a package the BOM manages at an unknown version
+                # (a property, which is never resolved) or only under another key (a variant) is
+                # present with the value None; a package it does not manage has no key at all.
+                read.update(managed={n: managed.get(n) for n in names if n in managed or n in managed.variants},
+                            packages=len(managed))
     return overrides
 
 
@@ -947,8 +953,9 @@ def select_override(override, covered):
     """The advised override for exactly the covered findings (a subset of override['findings'] that
     passed the intake's filters): {'bom', 'version', 'managed', 'familyManaged', 'packages', 'reason'}. The version is
     the highest advised fixed version among the covered findings only, so a finding that is filtered
-    out or not covered never moves it. familyManaged is what that BOM manages of every family package
-    among the manifest's findings (None: not managed). reason is None, or why the family BOM at that version cannot
+    out or not covered never moves it. familyManaged is the read's managed map: a key for every family
+    package among the manifest's findings that the BOM manages (value None: managed at an unknown
+    version), none for a package it does not manage. reason is None, or why the family BOM at that version cannot
     be used: the family's reason, the read's reason, or a covered package it does not manage at its
     fixed version or later."""
     target = max((f['component']['fixedVersion'] for f in covered), key=functools.cmp_to_key(_ordered))
