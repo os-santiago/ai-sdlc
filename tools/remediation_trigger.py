@@ -442,11 +442,16 @@ def exposures(advisory, releases):
 
 # ---------------------------------------------------------------- de-duplication
 
-def already_filed(github, repository, document, policy_path, intake_login):
+def already_filed(github, repository, document, policy_path, intake_login, project_path):
     """Issue references when the intake account already filed every finding this advisory yields for
-    the repository (computed with the intake's own index, parser, triage and markers), else None."""
+    the repository (computed with the intake's own index, parser, triage and markers), else None.
+    The mapped project contract is the one handed to the intake (--project-manifest), validated as the
+    intake validates it: it decides whether a CSAF finding maps to the root pom.xml (#1538), so the
+    markers here are the markers the intake files."""
+    project = json.loads(Path(project_path).read_text(encoding='utf-8'))
+    issues.validate_project(project)
     index = fetch.repository_index(github, repository)
-    observations = parsers.parse_csaf_vex(document, index=index)
+    observations = parsers.parse_csaf_vex(document, index=index, project=project)
     findings = triage.deterministic(repository, index['revision'], observations, index)['findings']
     policy_document = json.loads(Path(policy_path).read_text(encoding='utf-8')) if policy_path else None
     if intake_login:
@@ -663,9 +668,10 @@ def decide(settings, advisory, raw, document, group, github, runner):
                 'inventoryEvidence': group['evidence']}
     if github is not None:
         try:
-            filed = already_filed(github, target['repository'], document, target['policy'], settings.get('intakeLogin'))
+            filed = already_filed(github, target['repository'], document, target['policy'], settings.get('intakeLogin'),
+                                  target['projectManifest'])
         except (fetch.FetchError, parsers.ReportError, triage.TriageError, issues.PolicyError, schema.SchemaError,
-                OSError, ValueError) as error:
+                OSError, ValueError, RecursionError) as error:
             decision.update(decision='error', reason=f'the de-duplication check failed: {clean(error)}')
             return decision
         if filed:

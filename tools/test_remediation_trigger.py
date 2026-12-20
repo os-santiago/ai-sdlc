@@ -21,7 +21,9 @@ from unittest import mock
 import fake_ortelius
 import ortelius_client
 import remediation_trigger as trigger
+import test_vuln_csaf_root_pom as rootpom
 import vuln_fetch as fetch
+import vuln_issues as issues
 import vuln_parsers as parsers
 import vuln_triage as triage
 import vulnerability_intake
@@ -656,6 +658,82 @@ class Deduplication(Fixture):
         self.assertEqual(decision['decision'], 'intake-ran')
         self.assertEqual(decision['deduplication'], 'checked: no intake issue carries these findings yet')
         self.assertEqual(len(self.runs), 1)
+
+
+class RootPomDeduplication(unittest.TestCase):
+    """The de-duplication preflight computes markers with the mapped project contract the intake
+    receives (--project-manifest): a root Maven project with a web UI module maps to pom.xml only
+    because the contract declares the root as its single module (#1538)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='trigger-rootpom-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.document = rootpom.csaf([rootpom.NETTY])
+        self.raw = json.dumps(self.document).encode()
+        self.index = rootpom.tree_index(rootpom.ROOT_WITH_UI)
+        self.project = self.tmp / 'project.json'
+        self.project.write_text(json.dumps(rootpom.CONTRACT))
+        patcher = mock.patch.object(fetch, 'repository_index', lambda client, repository, revision=None: self.index)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.runs = []
+
+    def markers(self, project):
+        """The intake's own markers for the advisory (its CLI parse path and issue markers), with or
+        without the project contract: independent of the trigger's preflight."""
+        report = self.tmp / 'report.json'
+        report.write_bytes(self.raw)
+        envelope = fetch.fetch_lightwell(rootpom.OTEL_REPO, report=str(report))
+        with redirect_stderr(io.StringIO()):
+            observations = vulnerability_intake.parse_all([envelope], self.index, project)
+        findings = triage.deterministic(rootpom.OTEL_REPO, self.index['revision'], observations, self.index)['findings']
+        return [f['component']['manifest'] for f in findings], ''.join(issues._markers(findings))
+
+    def decide(self, body):
+        class Reader:
+            def get_pages(self, path, max_pages=30):
+                return [{'number': 7, 'state': 'open', 'body': body, 'user': {'login': 'intake-bot'}}]
+
+        def runner(argv):
+            self.runs.append(argv)
+            return 0, ''
+        name, installed, fixed, severity, cve = rootpom.NETTY
+        advisory = {'id': 'LIGHTWELL-SIM-ROOT-1', 'ids': [cve], 'severity': severity,
+                    'packages': [{'name': name, 'purl': 'pkg:maven/' + name.replace(':', '/'),
+                                  'affected': [installed], 'fixed': [fixed]}]}
+        group = {'target': {'repository': rootpom.OTEL_REPO, 'module': '.', 'projectManifest': str(self.project),
+                            'policy': None},
+                 'releases': {'os-santiago/otel-example-quarkus@1.0.0'}, 'endpoints': {'kind/otel-prod'},
+                 'evidence': {}}
+        settings = {'mode': 'create', 'intakeLogin': 'intake-bot', 'issuesTokenFile': 'x'}
+        return trigger.decide(settings, advisory, self.raw, self.document, group, Reader(), runner)
+
+    def test_markers_differ_by_the_project_contract(self):
+        legacy, legacy_marker = self.markers(None)
+        current, current_marker = self.markers(rootpom.CONTRACT)
+        self.assertEqual(legacy, [None])
+        self.assertEqual(current, ['pom.xml'])
+        self.assertNotEqual(legacy_marker, current_marker)
+
+    def test_issue_with_the_pom_xml_marker_skips_the_intake(self):
+        decision = self.decide(self.markers(rootpom.CONTRACT)[1])
+        self.assertEqual(decision['decision'], 'skip', decision)
+        self.assertIn('#7 (open)', decision['reason'])
+        self.assertEqual(len(self.runs), 0)
+
+    def test_legacy_unknown_manifest_marker_does_not_suppress_the_pom_xml_finding(self):
+        decision = self.decide(self.markers(None)[1])
+        self.assertEqual(decision['decision'], 'intake-ran', decision)
+        self.assertEqual(decision['deduplication'], 'checked: no intake issue carries these findings yet')
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(self.runs[0][self.runs[0].index('--project-manifest') + 1], str(self.project))
+
+    def test_invalid_project_contract_fails_the_preflight_closed(self):
+        self.project.write_text(json.dumps({'version': 'ai-sdlc.project/v1', 'repository': rootpom.OTEL_REPO}))
+        decision = self.decide(self.markers(rootpom.CONTRACT)[1])
+        self.assertEqual(decision['decision'], 'error', decision)
+        self.assertIn('de-duplication check failed', decision['reason'])
+        self.assertEqual(len(self.runs), 0)
 
 
 class Credentials(Fixture):
