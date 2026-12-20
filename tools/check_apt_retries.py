@@ -71,7 +71,7 @@ STAGE = re.compile(r'(?i)FROM(?:\s+--\S+)*\s+\S+(?:\s+AS\s+\S+)?\s*$')
 
 
 def config_writes(body):
-    """Offsets of the pipelines in the shell text body that write a positive
+    """Offsets (of the top-level commands) of the pipelines in the shell text body that write a positive
     ``Acquire::Retries`` into an apt config file, which persists for the
     rest of the stage or job.
 
@@ -93,10 +93,10 @@ def config_writes(body):
     if not APT_CONF.search(body):
         return []
     pipelines = {}
-    for command, script in ci_text.live_commands(body):
-        pipelines.setdefault((id(script), command.pipeline), (script, []))[1].append(command)
+    for command, script, offset in ci_text.live_commands(body):
+        pipelines.setdefault((id(script), command.pipeline), (script, offset, []))[2].append(command)
     found = []
-    for (_, pipeline), (script, commands) in pipelines.items():
+    for (_, pipeline), (script, offset, commands) in pipelines.items():
         writes = False
         data = [text for _, text, number in script.bodies if number == pipeline]
         for command in commands:
@@ -105,13 +105,17 @@ def config_writes(body):
                 continue
             run = ci_text.command_words(words) or []
             tee = bool(run) and run[0].rsplit('/', 1)[-1] == 'tee'
-            if (any(APT_CONF.search(target) for target in ci_text.redirect_targets(command.text))
+            # Only standard output carries the text, and with several
+            # stdout redirections only the last one does (`> apt.conf >
+            # /dev/null` leaves apt.conf empty): the last one must be it.
+            stdout = [target for descriptor, target in ci_text.redirect_targets(command.text) if descriptor == '1']
+            if (stdout and stdout[-1] is not None and APT_CONF.search(stdout[-1])
                     or tee and any(APT_CONF.search(word) for word in run[1:] if not word.startswith('-'))):
                 writes = True
             data.append(' '.join(words))
         text = '\n'.join(data)
         if writes and any(not no_retries(text, match.end()) for match in re.finditer(RETRY_NAME, text)):
-            found.append(commands[0].offset)
+            found.append(offset)
     return sorted(set(found))
 
 
@@ -174,6 +178,12 @@ def apt_uses(script, depth=0):
             elif re.search(r'\bapt-get\b', word) or (re.search(r'\bapt$', word) and position + 1 < len(words)
                                                     and APT_VERBS.match(words[position + 1])):
                 yield command.offset, 'apt', words[position + 1:], command.text
+    for command in parsed.commands:
+        if depth < 4:
+            for body in command.substitutions:
+                if APT_USE.search(body):
+                    for _, kind, rest, text in apt_uses(body, depth + 1):
+                        yield command.offset, kind, rest, text
     for offset, body, _ in parsed.bodies:
         if depth < 4 and APT_USE.search(body):
             for _, kind, rest, text in apt_uses(body, depth + 1):
@@ -248,8 +258,11 @@ def first_uncovered(script, configured):
     --with-deps runs apt inside the Playwright driver, which no -o reaches.
     A command whose words cannot be read is covered only by a persistent
     configuration it does not mention (fail closed)."""
+    # Writes are found in the whole script, so a cut never changes which
+    # paths run; one counts for the apt uses after it.
+    writes = config_writes(script)
     for offset, kind, rest, text in apt_uses(script):
-        persistent = configured or bool(config_writes(script[:offset]))
+        persistent = configured or any(write < offset for write in writes)
         if kind == 'deps':
             covered = persistent
         elif kind == 'unknown':

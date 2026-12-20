@@ -575,6 +575,13 @@ def guarded_forms(action):
         'else-branch': 'if true; then true; else %s; fi' % action, 'loop-body': 'while false; do %s; done' % action,
         'and-chain': 'true && %s' % action, 'function': 'f() { %s; }' % action,
         'bash-c': 'bash -c %s' % quoted, 'bash-nc': 'bash -nc %s' % quoted, 'echo': 'echo %s' % quoted,
+        'and-or-recovered': 'false && %s || true' % action,
+        'and-then-more': 'false && %s; true' % action,
+        'and-chain-more': 'true && %s\ntrue' % action,
+        'substitution-suffix': 'echo $(true) %s' % action,
+        'backtick-suffix': 'echo `true` %s' % action,
+        'set-n': 'set -n; %s' % action,
+        'malformed-list': 'true || echo nope; ; %s' % action,
     }
 
 
@@ -622,9 +629,31 @@ class BashOracleRules(unittest.TestCase):
                 actual = lint_covered(script)
                 if actual != expected:
                     wrong.append((name, write, 'false pass' if actual else 'false finding'))
-        self.assertGreaterEqual(compared, 30)
+        self.assertGreaterEqual(compared, 40)
         self.assertEqual([item for item in wrong if item[2] == 'false pass'], [])
-        self.assertEqual(wrong, [])
+        # The only false findings: a write after `&&` in a list that is not
+        # the script's last one gets no credit (a failing `&&` list there
+        # does not stop the script), though here it runs.
+        self.assertEqual({item[0] for item in wrong}, {'and-chain', 'and-chain-more'})
+
+    def test_overwritten_redirect_writes_nothing(self):
+        # The last stdout redirection wins: apt.conf stays empty.
+        for script in ("printf 'Acquire::Retries \"5\";\\n' > apt.conf > /dev/null\napt-get update",
+                       "printf 'Acquire::Retries \"5\";\\n' > apt.conf >&2\napt-get update"):
+            self.assertFalse(bash_covered(script), script)
+            self.assertFalse(lint_covered(script), script)
+        # Positive control: other descriptors do not move standard output.
+        script = "printf 'Acquire::Retries \"5\";\\n' > apt.conf 2> /dev/null\napt-get update"
+        self.assertTrue(bash_covered(script))
+        self.assertTrue(lint_covered(script))
+
+    def test_audit_round_8_cases(self):
+        for case in ("false && printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf || true; apt-get update",
+                     "printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf > /dev/null; apt-get update",
+                     "set -n; printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf; apt-get update",
+                     "echo $(true) apt-get update"):
+            self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s\n' % case})), 1, case)
+            self.assertFalse(lint_covered(case.replace('/etc/apt/', '')), case)
 
     def test_positive_controls_run_the_write(self):
         for write in WRITES:

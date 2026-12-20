@@ -1785,6 +1785,17 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
                        '{\n            docker login -u u -p p\n          }'):
             self.assertFalse(self.step_warning('      - run: |\n          %s\n' % script), script)
 
+    def test_audit_round_8_logins(self):
+        # Docker is never called on a successful run: the warning stays.
+        for script in ('false && docker login -u u -p p || true', 'echo $(true) docker login -u u -p p',
+                       'echo `true` docker login -u u -p p', 'echo $(true) bash -c "docker login -u u -p p"',
+                       'set -n; docker login -u u -p p', 'true || echo nope; ; docker login -u u -p p',
+                       'false && docker login -u u -p p; true'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
+        # Positive controls: the last list's && item, and a substitution's body.
+        for script in ('true && docker login -u u -p p', 'echo "$(docker login -u u -p p)"'):
+            self.assertFalse(self.step_warning('      - run: |\n          %s\n' % script), script)
+
     def test_run_and_uses_count_only_as_step_keys(self):
         # A `run:` or `uses:` nested under env: or with: is data (#1516
         # audit round 5); each control on its own.
@@ -2837,6 +2848,13 @@ def GUARDED_FORMS(action):
         'bash-c': 'bash -c %s' % quoted,
         'bash-nc': 'bash -nc %s' % quoted,
         'echo': 'echo %s' % quoted,
+        'and-or-recovered': 'false && %s || true' % action,
+        'and-then-more': 'false && %s; true' % action,
+        'and-chain-more': 'true && %s\ntrue' % action,
+        'substitution-suffix': 'echo $(true) %s' % action,
+        'backtick-suffix': 'echo `true` %s' % action,
+        'set-n': 'set -n; %s' % action,
+        'malformed-list': 'true || echo nope; ; %s' % action,
     }
 
 
@@ -2978,9 +2996,17 @@ class RunScalarDifferentialTests(unittest.TestCase):
                              (counts['false warning'], baseline['false warning']))
 
     def test_no_regression_against_main(self):
-        # Where main's raw-text reading was right, the decoded reading is too.
+        # Where main's raw-text reading was right, the decoded reading is
+        # too, except a login after `&&` in a list that is not the script's
+        # last: it gets no credit by design (a failing `&&` list there does
+        # not stop the script), and then only as an extra warning.
+        and_rule = 'and-chain-more'
+        index = RUN_CONTENTS.index(GUARDED_FORMS('docker login -u u -p p')[and_rule].split('\n'))
         for name, step, value in run_cases():
             if main_covered(step) == shell_logs_in(value):
+                if name.endswith('/%d' % index):
+                    self.assertFalse(self.covered(step) and not main_covered(step), name)
+                    continue
                 self.assertEqual(self.covered(step), main_covered(step), name)
 
     def test_audit_findings(self):

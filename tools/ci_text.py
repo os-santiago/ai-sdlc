@@ -49,7 +49,9 @@ Node = namedtuple('Node', 'line end value_line key value raw path', defaults=(()
 # pipeline: commands joined by `|` share it; any other operator or a
 # newline starts the next one.
 # live: the command runs on every path through the script (_mark_live).
-Command = namedtuple('Command', 'offset text words pipeline live', defaults=(False,))
+# substitutions: the bodies of the command's $( ) and backtick
+# substitutions, nested scripts that run when the command does.
+Command = namedtuple('Command', 'offset text words pipeline live substitutions', defaults=(False, ()))
 Script = namedtuple('Script', 'commands bodies text')
 
 _DOUBLE_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t', 'n': '\n', 'v': '\v', 'f': '\f',
@@ -482,6 +484,7 @@ def shell_script(text):
     index, length = 0, len(text)
     pipeline = 0
     invalid = False  # a syntax error: Bash runs none of the script
+    substitutions = []  # of the current command
 
     def flush():
         nonlocal piece_start, invalid
@@ -502,8 +505,9 @@ def shell_script(text):
             except ValueError:
                 words = None  # an unclosed quote
             tokens.append(('command', len(commands)))
-            commands.append(Command(piece_start, command, words, pipeline))
+            commands.append(Command(piece_start, command, words, pipeline, False, tuple(substitutions)))
         piece.clear()
+        substitutions.clear()
         piece_start = None
 
     def add(chunk, at):
@@ -527,6 +531,18 @@ def shell_script(text):
                 continue
             add(text[index:index + 2], index)
             index += 2
+            boundary = False
+            continue
+        if (text.startswith('$(', index) or char == '`') and (quote is None or quote == '"'):
+            # A substitution stays inside its word: its body is a nested
+            # script, and the words after it stay arguments.
+            end = _substitution_end(text, index)
+            if end is None:
+                invalid = True
+                end = length
+            substitutions.append(text[index + (1 if char == '`' else 2):end])
+            add(text[index:end + 1], index)
+            index = end + 1
             boundary = False
             continue
         if quote == '"':
@@ -569,21 +585,16 @@ def shell_script(text):
                 kept.append('\n'.join(body) + '\n')
             pending = []
             continue
-        if (char in ';|()`' or char == '&' and text[index - 1:index] not in ('<', '>')
+        if (char in ';|()' or char == '&' and text[index - 1:index] not in ('<', '>')
                 and text[index + 1:index + 2] != '>'):
             two = text[index:index + 2]
-            if char == '(' and ''.join(piece).endswith('$'):
-                operator = '$('
-            elif two in ('&&', '||', ';;', '|&'):
-                operator = two
-            else:
-                operator = char
+            operator = two if two in ('&&', '||', ';;', '|&') else char
             flush()
             if operator not in ('|', '|&'):
                 pipeline += 1
             tokens.append(('operator', operator))
-            kept.append(text[index:index + len(operator) - (operator == '$(')])
-            index += len(operator) - (operator == '$(')
+            kept.append(operator)
+            index += len(operator)
             boundary = True
             continue
         if text.startswith('<<', index) and not text.startswith('<<<', index):
@@ -600,34 +611,118 @@ def shell_script(text):
         boundary = char.isspace() or char in '<>'
         index += 1
     flush()
-    live = [False] * len(commands) if invalid else _mark_live(tokens, len(commands))
+    live = [False] * len(commands) if invalid else _mark_live(tokens, commands)
     commands = [command._replace(live=live[number]) for number, command in enumerate(commands)]
     return Script(commands, bodies, ''.join(kept))
 
 
-def _mark_live(tokens, count):
-    """Which commands run on every path through the script (#1516): the
-    items of a list (separated by `;`, `&` or a newline) and of an `a && b`
-    chain, the condition of if/while/until, and a `{ }`, `( )`, `$( )` or
-    backtick group that itself runs on every path. Never: anything after
-    `||` in its and-or list (also when the `||` ends a line), a then, elif
-    or else body, a loop body, a `for` loop, a case statement, or a
-    function body. When unsure, a command is not live."""
+def _substitution_end(text, index):
+    """The index of the character closing the $( ) or backtick substitution
+    that starts at index, or None when it never closes."""
+    if text[index] == '`':
+        position = index + 1
+        while position < len(text):
+            if text[position] == '\\':
+                position += 2
+                continue
+            if text[position] == '`':
+                return position
+            position += 1
+        return None
+    depth, quote, position = 1, None, index + 2
+    while position < len(text):
+        char = text[position]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif char == '\\':
+            position += 2
+            continue
+        elif quote == '"':
+            quote = None if char == '"' else quote
+        elif char in '"\'':
+            quote = char
+        elif char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+            if depth == 0:
+                return position
+        position += 1
+    return None
+
+
+_OPENERS = {'if', 'while', 'until', 'then', 'do', 'else', 'elif', '{', '!', 'for', 'case', 'select', 'function'}
+
+
+def _noexec(words):
+    """Whether the command is `set -n` or `set -o noexec`: Bash then reads
+    the rest of the script without running it."""
+    if words[:1] != ['set']:
+        return False
+    return any(re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', word) or word == '-o' and following == 'noexec'
+               for word, following in zip(words[1:], words[2:] + ['']))
+
+
+def _mark_live(tokens, commands):
+    """Which commands run on every successful run of the script (#1516).
+
+    Live: the first pipeline of each and-or list (lists are separated by
+    `;`, `&` or a newline), the condition of if/while/until, and a `{ }` or
+    `( )` group that itself is live; a substitution's body runs when its
+    command does (live_commands). The later items of an `a && b` chain are
+    live only in the script's last top-level list, with no `||` in it: under
+    `-e` a failing `&&` list that is not the last command does not stop the
+    script, so `false && docker login; true` succeeds without logging in.
+    Never live: anything after `||`, then/elif/else and loop bodies, for
+    loops, case arms, function bodies, and everything after `set -n`. A
+    malformed list (an empty command between operators, a leading or
+    dangling operator) is a syntax error: nothing runs."""
+    count = len(commands)
     live = [False] * count
-    # Each context: [kind, live, the or-state of the enclosing list].
-    stack = [['top', True, False]]
-    after_or = False      # the current and-or list has passed `||`
-    continuation = False  # the last operator continues onto the next line
-    function = False      # the next group is a function body
+    # Each context: [kind, live, saved list state of the enclosing list].
+    stack = [['top', True, None]]
+    after_or = later = has_or = False
+    continuation = function = noexec = False
+    pending, finished = [], []  # top-level later `&&` items: current list, previous list
+    last = 'newline'
     position = 0
+
+    def state():
+        return after_or, later, has_or, pending
+
+    def end_list():
+        nonlocal after_or, later, has_or, pending, finished
+        if len(stack) == 1:
+            finished = [] if has_or else pending
+        after_or = later = has_or = False
+        pending = []
+
+    def push(kind, alive):
+        nonlocal after_or, later, has_or, pending, function
+        stack.append([kind, alive, state()])
+        after_or = later = has_or = function = False
+        pending = []
+
+    def pop():
+        nonlocal after_or, later, has_or, pending
+        after_or, later, has_or, pending = stack.pop()[2]
+
     while position < len(tokens):
         kind, value = tokens[position]
         position += 1
         context = stack[-1]
-        here = context[1] and not after_or
+        in_case = any(item[0] == 'case' for item in stack)
+        here = context[1] and not after_or and not noexec and context[0] not in ('for', 'case')
         if kind == 'command':
-            live[value] = here and context[0] not in ('for', 'case')
-            continuation = False
+            finished = []  # a command follows the previous list
+            if here and later:
+                if len(stack) == 1:
+                    pending.append(value)
+                here = False
+            live[value] = here
+            if _noexec(commands[value].words or []):
+                noexec = True
+            last, continuation = 'command', False
             if position < len(tokens) and tokens[position] == ('operator', '(') \
                     and tokens[position + 1:position + 2] == [('operator', ')')]:
                 function = True  # `name() ...` defines, it does not run
@@ -635,51 +730,66 @@ def _mark_live(tokens, count):
             continue
         if kind == 'word':
             continuation = False
+            if value in ('fi', 'done', 'esac', '}') and last in ('open', 'operator') and not in_case:
+                return [False] * count  # `then fi`, `{ }`: a syntax error
             if value in ('if', 'while', 'until'):
-                stack.append([value, here and not function, after_or])
-                after_or = function = False
+                push(value, here and not function)
             elif value in ('for', 'case', 'select'):
-                stack.append([value, False, after_or])
-                after_or = function = False
+                push(value, False)
             elif value in ('then', 'do', 'elif', 'else'):
                 context[1] = False
-                after_or = False
+                after_or = later = has_or = False
+                pending = []
             elif value in ('fi', 'done', 'esac'):
                 if len(stack) > 1:
-                    after_or = stack.pop()[2]
+                    pop()
             elif value == '{':
-                stack.append(['{', here and not function, after_or])
-                after_or = function = False
+                push('{', here and not function)
             elif value == '}':
                 if len(stack) > 1 and context[0] == '{':
-                    after_or = stack.pop()[2]
+                    pop()
             elif value == 'function':
                 function = True
+            last = 'open' if value in _OPENERS else 'command'
             continue
         # An operator.
-        if value in ('(', '$(', '`') and context[0] == 'case':
-            continue  # a case pattern's parenthesis: the statement is not live anyway
-        if value == ')' and context[0] == 'case':
-            continue
-        if value == '`' and context[0] == '`':
-            after_or = stack.pop()[2]
-        elif value in ('(', '$(', '`'):
-            stack.append([value, here and not function, after_or])
-            after_or = function = False
+        if in_case:
+            if value in ('(', ')'):
+                continue  # a case pattern's parenthesis: the statement is not live anyway
+        if value == '(':
+            if last == 'command' and not in_case:
+                return [False] * count  # `echo (x)`: a syntax error
+            push('(', here and not function)
+            last = 'open'
         elif value == ')':
-            if len(stack) > 1 and context[0] in ('(', '$('):
-                after_or = stack.pop()[2]
-        elif value == '||':
-            after_or, continuation = True, True
-        elif value in ('&&', '|', '|&'):
-            continuation = True
+            if last in ('open', 'operator') and not in_case:
+                return [False] * count  # an empty group or a dangling operator
+            if len(stack) > 1 and context[0] == '(':
+                pop()
+            last = 'command'
+        elif value in ('||', '&&', '|', '|&'):
+            if last != 'command' and not in_case:
+                return [False] * count  # an operator without a command before it
+            if value == '||':
+                after_or = has_or = True
+                pending = []
+            elif value == '&&':
+                later = True
+            continuation, last = True, 'operator'
         elif value == '\n':
             if not continuation:
-                after_or = False
+                end_list()
+                if last != 'operator':
+                    last = 'newline'
         else:  # ;  ;;  &
-            after_or = continuation = False
-    if len(stack) > 1:
-        return [False] * count  # an unclosed group or compound: a syntax error
+            if not in_case and (value == ';;' or last in ('newline', 'separator', 'operator', 'open')):
+                return [False] * count  # an empty command: a syntax error
+            end_list()
+            continuation, last = False, 'separator'
+    if len(stack) > 1 or last == 'operator':
+        return [False] * count  # an unclosed compound or a dangling operator
+    for index in finished + ([] if has_or else pending):
+        live[index] = True
     return live
 
 
@@ -790,18 +900,23 @@ def executed_script(words):
     return _shell_script_argument(found)
 
 
-def live_commands(text, depth=0):
-    """The commands that run on every path through the script text, with
-    those of each live command's executed -c script (executed_script), as
-    (Command, Script it belongs to) pairs."""
+def live_commands(text, depth=0, outer=None):
+    """The commands that run on every successful run of the script text,
+    with those of each live command's substitutions and executed -c script
+    (executed_script), as (Command, Script it belongs to, offset of the
+    top-level command in text) triples."""
     script = shell_script(text)
     for command in script.commands:
         if not command.live:
             continue
-        yield command, script
-        inner = executed_script(command.words)
-        if inner is not None and depth < 4:
-            yield from live_commands(inner, depth + 1)
+        offset = command.offset if outer is None else outer
+        yield command, script, offset
+        if depth < 4:
+            for body in command.substitutions:
+                yield from live_commands(body, depth + 1, offset)
+            inner = executed_script(command.words)
+            if inner is not None:
+                yield from live_commands(inner, depth + 1, offset)
 
 
 def runs(text, words):
@@ -815,7 +930,7 @@ def runs(text, words):
     the shell only reads it (`bash -nc`). A here-document body, a command
     with an unclosed quote and a wrapper option this scan does not know
     never count."""
-    for command, _ in live_commands(text):
+    for command, _, _ in live_commands(text):
         found = command_words(command.words or [])
         if found and found[0].rsplit('/', 1)[-1] == words[0] and found[1:len(words)] == list(words[1:]):
             return True
@@ -823,9 +938,12 @@ def runs(text, words):
 
 
 def redirect_targets(text):
-    """The file names a command's text writes through `>`, `>>` or `>|`
-    outside quotes (an fd duplication such as `>&2` names none). A target
-    that cannot be read as one word is left out (fail closed: no write)."""
+    """(file descriptor, file name) for each output redirection `>`, `>>`
+    or `>|` of a command's text outside quotes, in order: the descriptor is
+    '1' for standard output (also `&>`, which takes stderr too) or the
+    digits written before the operator. A duplication such as `>&2` has the
+    file name None (standard output goes elsewhere). A file name that
+    cannot be read as one word is None too (fail closed: no write)."""
     targets, quote, index = [], None, 0
     while index < len(text):
         char = text[index]
@@ -839,10 +957,14 @@ def redirect_targets(text):
         elif char in '"\'':
             quote = char
         elif char == '>':
+            digits = re.search(r'(?:^|(?<=[\s;&|(]))(\d*)&?$', text[:index])
+            descriptor = (digits[1] if digits and digits[1] else '1') if text[index - 1:index] != '&' else '1'
             index += 1
             while index < len(text) and text[index] in '>|':
                 index += 1
             if text[index:index + 1] == '&':
+                targets.append((descriptor, None))
+                index += 1
                 continue
             try:
                 lexer = shlex.shlex(text[index:], posix=True, punctuation_chars='<>')
@@ -851,8 +973,7 @@ def redirect_targets(text):
                 target = lexer.get_token()
             except ValueError:
                 target = None
-            if target and target != lexer.eof:
-                targets.append(target)
+            targets.append((descriptor, target if target and target != lexer.eof else None))
             continue
         index += 1
     return targets
