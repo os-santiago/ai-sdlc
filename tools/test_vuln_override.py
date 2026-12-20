@@ -24,7 +24,19 @@ from test_vuln_platform import BOM, CONTRACT, FIXTURES, MAVEN, OTEL, POLICY, by_
 ROOT = Path(__file__).resolve().parents[1]
 OVERRIDE_MAVEN = FIXTURES.parent / 'override' / 'maven'
 OTEL_BOM = 'io.opentelemetry:opentelemetry-bom'
-ENABLED = dict(POLICY, advisedOverride={'enabled': True, 'allowedSources': ['dependabot/dependabot']})
+# The real upstream advisory for opentelemetry-api below 1.67.0 is GHSA-ccrj-gw8r-854m (CVE-2026-118259),
+# severity MEDIUM. The operator's override policy arms medium advisories from allowed sources through
+# advisedOverride.minSeverity, without lowering dependencyTrigger.minSeverity (high).
+ADVISORY = ('GHSA-ccrj-gw8r-854m', 'CVE-2026-118259')
+SOURCES = ['dependabot/dependabot', 'lightwell/csaf-vex']
+
+
+def override_policy(**settings):
+    return dict(POLICY, dependencyTrigger=dict(POLICY['dependencyTrigger'], allowedSources=SOURCES),
+                advisedOverride={'enabled': True, 'allowedSources': SOURCES, 'minSeverity': 'medium', **settings})
+
+
+ENABLED = override_policy()
 MARKER_LINE = '<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->'
 PLATFORM_IMPORT = '<dependency>\n                <groupId>io.quarkus.platform</groupId>'
 # The admission controller's reviewability rules (runtime/k8s/.../admission/reviewability.go).
@@ -38,11 +50,16 @@ BASELINE_COMPARISON = re.compile(r'(?i)(byte-for-byte|every other (line|file)|al
 OPERATIONAL = re.compile(r'(?i)\b(approvals?|expir(es|y|ation)|renew(al|s)?|budgets?|authority|deadline)\b')
 
 
-def high_document():
-    """The fork's findings with the OpenTelemetry finding at high severity (the recorded alert is
-    medium, below the dependencyTrigger minimum), as the simulated Lightwell advisory states it."""
+def advisory_document(source=None):
+    """The fork's recorded findings: the OpenTelemetry finding is the real advisory (medium). With
+    source ('lightwell/csaf-vex'), its only source is that provider instead, as the simulated
+    Lightwell export states it (a finding's identity does not depend on its provider)."""
     doc = document()
-    by_name(doc, OTEL)['severity'] = 'high'
+    finding = by_name(doc, OTEL)
+    assert set(ADVISORY) <= set(finding['identifiers']['ghsa'] + finding['identifiers']['cve']) and finding['severity'] == 'medium'
+    if source:
+        provider, tool = source.split('/')
+        finding['sources'] = [{'provider': provider, 'tool': tool, 'providerId': 'LIGHTWELL-SIM-2026-0002'}]
     return doc
 
 
@@ -69,7 +86,7 @@ def context(doc, policy, manifest=None, repository=None):
 
 
 def run_plan(policy=ENABLED, project=CONTRACT, doc=None, manifest=None, repository=None, existing=()):
-    doc = doc or high_document()
+    doc = doc or advisory_document()
     policy = issues.load_policy(policy)
     return issues.plan(doc, list(existing), policy, project, context(doc, policy, manifest, repository)), doc
 
@@ -131,7 +148,9 @@ class OtelOverrideTests(RecordedRepository, unittest.TestCase):
                       '  <version>1.67.0</version>\n  <type>pom</type>\n  <scope>import</scope>\n</dependency>\n```', body)
         self.assertIn('as the first entry of `<dependencyManagement><dependencies>`, before the '
                       '`io.quarkus.platform:quarkus-bom` import', body)
-        self.assertIn('| `io.opentelemetry:opentelemetry-api` | high | 1.57.0 | 1.67.0 | 1.57.0 | 1.67.0 |', body)
+        self.assertIn('| `io.opentelemetry:opentelemetry-api` | medium | 1.57.0 | 1.67.0 | 1.57.0 | 1.67.0 | '
+                      'GHSA-ccrj-gw8r-854m, GHSA-rcgg-9c38-7xpx |', body)
+        self.assertIn('[GHSA-ccrj-gw8r-854m](https://github.com/advisories/GHSA-ccrj-gw8r-854m)', body)
         self.assertIn('it manages 23 package(s), all in the `io.opentelemetry` group', body)
         self.assertEqual(body.count('<!-- ai-sdlc-advised-override:'), 1)
         self.assertIn(MARKER_LINE + '\n', body)
@@ -157,7 +176,7 @@ class OtelOverrideTests(RecordedRepository, unittest.TestCase):
     def test_off_by_default_the_plan_is_unchanged(self):
         """Differential: without the policy key, with it disabled, and with prepare given no override
         BOMs, every plan is identical (overrides is empty)."""
-        doc = high_document()
+        doc = advisory_document()
         plans = []
         for policy in (POLICY, dict(POLICY, advisedOverride={'enabled': False}),
                        dict(POLICY, advisedOverride={'enabled': False, 'allowedSources': ['dependabot/dependabot']})):
@@ -179,8 +198,12 @@ class OtelOverrideTests(RecordedRepository, unittest.TestCase):
 
     def test_policy_validation(self):
         self.assertEqual(issues.load_policy(None)['advisedOverride'],
-                         {'enabled': False, 'allowedSources': [], 'boms': {'io.opentelemetry': OTEL_BOM}})
-        for value in ({'enabled': 'yes'}, {'allowedSources': ['nope']}, {'allowedSources': 'lightwell/csaf-vex'},
+                         {'enabled': False, 'allowedSources': [], 'minSeverity': 'high',
+                          'boms': {'io.opentelemetry': OTEL_BOM}})
+        # The override's own minimum never changes the global gates.
+        loaded = issues.load_policy(ENABLED)
+        self.assertEqual((loaded['dependencyTrigger']['minSeverity'], loaded['trigger']['minSeverity']), ('high', 'high'))
+        for value in ({'enabled': 'yes'}, {'minSeverity': 'urgent'}, {'minSeverity': None}, {'allowedSources': ['nope']}, {'allowedSources': 'lightwell/csaf-vex'},
                       {'boms': []}, {'boms': {'io.opentelemetry': 'io.other:opentelemetry-bom'}},
                       {'boms': {'io.opentelemetry': 'io.opentelemetry:bad bom'}}, {'boms': {'io/x': 'io/x:y'}},
                       {'unknown': True}):
@@ -202,13 +225,32 @@ class GatingTests(RecordedRepository, unittest.TestCase):
         self.assertTrue(any(warning in w for w in result['warnings']), result['warnings'])
 
     def test_source_must_be_allowed_by_the_override_policy(self):
-        result, doc = run_plan(dict(ENABLED, advisedOverride={'enabled': True, 'allowedSources': ['lightwell/csaf-vex']}))
+        result, doc = run_plan(override_policy(allowedSources=['lightwell/csaf-vex']))
         self.assertUnarmed(result, doc, 'not in advisedOverride.allowedSources')
 
-    def test_dependency_trigger_gates_apply(self):
-        result, doc = run_plan(dict(ENABLED, dependencyTrigger={'enabled': False}))
+    def test_a_medium_lightwell_advisory_arms_only_under_the_override_minimum(self):
+        doc = advisory_document('lightwell/csaf-vex')
+        result, _ = run_plan(doc=copy.deepcopy(doc))
+        issue = holder(result, doc)
+        self.assertEqual((issue['kind'], issue['armed']), ('advised-override', True))
+        self.assertIn('reported by: lightwell/csaf-vex', issue['body'])
+        self.assertIn('- Lightwell finding (simulated) csaf-vex LIGHTWELL-SIM-2026-0002', issue['body'])
+        # The default override minimum (high) keeps the medium advisory unarmed; the dependencyTrigger
+        # minimum (high) is never what arms it.
+        policy = override_policy()
+        del policy['advisedOverride']['minSeverity']
+        result, _ = run_plan(policy, doc=copy.deepcopy(doc))
         self.assertUnarmed(result, doc, 'not armed')
-        result, doc = run_plan(doc=document())  # medium, below dependencyTrigger.minSeverity
+        # A source that only the override allows, or only dependencyTrigger allows, does not arm.
+        for only in (dict(override_policy(), dependencyTrigger=dict(POLICY['dependencyTrigger'])),
+                     override_policy(allowedSources=['dependabot/dependabot'])):
+            result, _ = run_plan(only, doc=copy.deepcopy(doc))
+            self.assertUnarmed(result, doc, 'not armed')
+
+    def test_dependency_trigger_gates_apply(self):
+        result, doc = run_plan(dict(ENABLED, dependencyTrigger={'enabled': False, 'allowedSources': SOURCES}))
+        self.assertUnarmed(result, doc, 'not armed')
+        result, doc = run_plan(override_policy(minSeverity='high'))  # the medium advisory, below the minimum
         self.assertUnarmed(result, doc, 'not armed')
 
     def test_the_project_contract_must_allow_the_manifest(self):
@@ -220,8 +262,7 @@ class GatingTests(RecordedRepository, unittest.TestCase):
         self.assertUnarmed(result, doc, 'the project contract protects the manifest')
 
     def test_without_an_official_bom_the_finding_keeps_the_per_package_path(self):
-        result, doc = run_plan(dict(ENABLED, advisedOverride={'enabled': True, 'allowedSources': ['dependabot/dependabot'],
-                                                              'boms': {}}))
+        result, doc = run_plan(override_policy(boms={}))
         self.assertEqual(holder(result, doc)['kind'], 'dependency-update')
         self.assertEqual(result['overrides'], [])
 
@@ -290,8 +331,7 @@ class RefusalTests(RecordedRepository, unittest.TestCase):
 
     def test_a_finding_the_platform_fixes_gets_no_override(self):
         """A package whose platform BOM release fixes it is never overridden (the platform path wins)."""
-        result, doc = run_plan(dict(ENABLED, advisedOverride={'enabled': True, 'allowedSources': ['dependabot/dependabot'],
-                                                              'boms': {'io.netty': 'io.netty:netty-bom'}}))
+        result, doc = run_plan(override_policy(boms={'io.netty': 'io.netty:netty-bom'}))
         netty = by_name(doc, 'io.netty:netty-handler')
         self.assertEqual(holder(result, doc)['kind'], 'dependency-update')
         self.assertIn(netty['fingerprint'], next(i for i in result['issues'] if i['kind'] == 'platform-upgrade')['findings'])
@@ -326,7 +366,7 @@ class DedupTests(RecordedRepository, unittest.TestCase):
 
 class CliTests(RecordedRepository, unittest.TestCase):
     def test_issues_dry_run_offline_against_recorded_fixtures(self):
-        doc = high_document()
+        doc = advisory_document()
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / 'findings.json').write_text(json.dumps(doc))

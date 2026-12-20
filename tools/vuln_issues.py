@@ -81,8 +81,11 @@ DEFAULT_POLICY = {
     # platform upgrade fixes gets one issue that imports the package family's official BOM (boms:
     # {groupId: 'group:artifact'}) at the advised fixed version ahead of the platform BOM. It needs
     # platformUpgrade (the same module and BOM analysis), and is armed only when every source is in
-    # allowedSources here too, under the dependencyTrigger gates and the project contract.
-    'advisedOverride': {'enabled': False, 'allowedSources': [], 'boms': dict(platform_bom.DEFAULT_OVERRIDE_BOMS)},
+    # allowedSources here too, under the other dependencyTrigger gates and the project contract. Its own
+    # minSeverity (default high, as dependencyTrigger) replaces dependencyTrigger.minSeverity for overrides
+    # only, so an operator can arm a medium advisory from an allowed source without lowering the global gate.
+    'advisedOverride': {'enabled': False, 'allowedSources': [], 'minSeverity': 'high',
+                        'boms': dict(platform_bom.DEFAULT_OVERRIDE_BOMS)},
     'labels': {'base': ['security', 'vulnerability-intake'], 'triage': 'needs-triage',
                'dependency': 'dependency-update'},
     # The npm lockfile-update task accepts at most 16 packages per run.
@@ -171,7 +174,8 @@ def load_policy(value=None):
             or type(upgrade['maxCandidates']) is not int or not 1 <= upgrade['maxCandidates'] <= 200):
         raise PolicyError('Policy platformUpgrade values are out of range')
     override = policy['advisedOverride']
-    if (type(override['enabled']) is not bool or not isinstance(override['allowedSources'], list)
+    if (type(override['enabled']) is not bool or override['minSeverity'] not in schema.SEVERITIES
+            or not isinstance(override['allowedSources'], list)
             or not all(isinstance(v, str) and SOURCE.fullmatch(v) for v in override['allowedSources'])
             or not isinstance(override['boms'], dict) or len(override['boms']) > 64
             or not all(isinstance(g, str) and isinstance(c, str) and platform_bom.COORDINATE.fullmatch(g)
@@ -647,13 +651,15 @@ def render_dependency_upgrade(finding, policy):
             'findings': [finding['fingerprint']], 'severity': finding['severity'], 'kind': 'dependency-upgrade'}
 
 
-def platform_gates(findings, policy):
+def platform_gates(findings, policy, min_severity=None):
     """The dependencyTrigger gates for a platform upgrade covering findings: enabled for Maven,
     every covered finding from an allowed source and triaged actionable with enough confidence,
-    and the highest covered severity at the gate's minimum. The project contract is checked by plan."""
+    and the highest covered severity at the gate's minimum (or min_severity, which an advised
+    override passes from its own policy). The project contract is checked by plan."""
     rule, base = policy['dependencyTrigger'], policy['trigger']
     return (rule['enabled'] and 'maven' in rule['ecosystems']
-            and schema.severity_at_least(schema.severity_max(f['severity'] for f in findings), rule['minSeverity'])
+            and schema.severity_at_least(schema.severity_max(f['severity'] for f in findings),
+                                         min_severity or rule['minSeverity'])
             and all(f['disposition'] in base['dispositions'] and f['confidence'] >= base['minConfidence']
                     and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in f['sources'])
                     for f in findings))
@@ -1024,10 +1030,11 @@ def render_advised_override(manifest, override, platform, members, policy, armed
 
 
 def override_gates(members, policy):
-    """The advisedOverride gates on top of the dependencyTrigger ones (platform_gates): enabled, and
-    every source of every covered finding in advisedOverride.allowedSources too."""
+    """The advisedOverride gates on top of the dependencyTrigger ones (platform_gates): enabled, the
+    highest covered severity at advisedOverride.minSeverity (instead of dependencyTrigger's), and every
+    source of every covered finding in advisedOverride.allowedSources too."""
     rule = policy['advisedOverride']
-    return (rule['enabled'] and platform_gates(members, policy)
+    return (rule['enabled'] and platform_gates(members, policy, rule['minSeverity'])
             and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for f in members for s in f['sources']))
 
 
