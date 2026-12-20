@@ -191,3 +191,83 @@ func TestTyped(t *testing.T) {
 		}
 	}
 }
+
+// CEL's lexer hides a line comment (// to the end of the line, outside a
+// string literal), so it must not break type propagation nor be read as
+// code (#1518 audit). Each refused expression has an admitted twin that
+// reads a floor field instead.
+func TestCheckSkipsLineComments(t *testing.T) {
+	for _, tc := range []struct{ refused, want, admitted string }{
+		{
+			"cel.bind(s, object.spec, true ? // identity\n  s : s).schedulingGroup",
+			"cel.bind:s ?: s.schedulingGroup",
+			"cel.bind(s, object.spec, true ? // identity\n  s : s).hostname == 'h'",
+		},
+		{
+			"object.spec.containers.map(c, c.name == 'x' ? // transform\n c : c).all(d, d.notAField)",
+			"d.notAField",
+			"object.spec.containers.map(c, c.name == 'x' ? // transform\n c : c).all(d, d.name != '')",
+		},
+		{
+			"object.spec.?os.value( // unwrap\n).notAField",
+			"object.spec.os.value().notAField",
+			"object.spec.?os.value( // unwrap\n).name == 'linux'",
+		},
+		{
+			"Object.spec{ // optional\n?schedulingGroup: optional.of(1)}",
+			"Object.spec{schedulingGroup}",
+			"Object.spec{ // optional\n?hostname: optional.of('h')} != Object.spec{}",
+		},
+		{
+			"object.spec.containers.map(c, true, // transform\nc).all(d, d.notAField)",
+			"d.notAField",
+			"object.spec.containers.map(c, true, // transform\nc).all(d, d.name != '')",
+		},
+		{
+			"cel.bind(s, Object.spec{} // construction\n, s.schedulingGroup)",
+			"s.schedulingGroup",
+			"cel.bind(s, Object.spec{} // construction\n, s.hostname == '')",
+		},
+		// A comment at the end of the source, with no newline.
+		{
+			"object.spec.schedulingGroup // trailing",
+			"object.spec.schedulingGroup",
+			"object.spec.hostNetwork // object.spec.schedulingGroup",
+		},
+		// // inside a string literal of any form is text, not a comment:
+		// the selector after it is still read.
+		{
+			"'a//b' == 'x' && object.spec.schedulingGroup",
+			"object.spec.schedulingGroup",
+			"'a//b' == 'x' && object.spec.hostname == 'h'",
+		},
+		{
+			"\"//\" == '''x // y''' && \"\"\"//\"\"\" == '' && object.spec.schedulingGroup",
+			"object.spec.schedulingGroup",
+			"\"//\" == '''x // y\nz''' && \"\"\"//\"\"\" == '' && object.spec.hostname == 'h'",
+		},
+		{
+			"r'C:\\// x' == R\"//\" && b'//' == br'\\//' && object.spec.schedulingGroup",
+			"object.spec.schedulingGroup",
+			"r'C:\\// x' == R\"//\" && b'//' == BR'\\//' && object.spec.hostname == 'h'",
+		},
+		// An escaped quote does not end a non-raw literal.
+		{
+			"'it\\'s // here' == '' && object.spec.schedulingGroup",
+			"object.spec.schedulingGroup",
+			"'it\\'s // here' == '' && object.spec.hostname == 'h'",
+		},
+	} {
+		got := Check(tc.refused, pod)
+		if !slices.ContainsFunc(got, func(p string) bool { return strings.HasPrefix(p, tc.want+":") }) {
+			t.Errorf("%q: want a problem for %s, got %v", tc.refused, tc.want, got)
+		}
+		if got := Check(tc.admitted, pod); len(got) != 0 {
+			t.Errorf("%q: %v", tc.admitted, got)
+		}
+	}
+	// A comment hides what follows it on its line, a selector included.
+	if got := Check("object.spec.hostname == 'h' // && object.spec.schedulingGroup\n&& object.spec.hostNetwork", pod); len(got) != 0 {
+		t.Errorf("commented selector: %v", got)
+	}
+}

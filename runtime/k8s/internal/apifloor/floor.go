@@ -492,8 +492,9 @@ func isMacro(name string) bool {
 }
 
 // tokenize splits CEL source into identifiers, literals and punctuation;
-// string literals (quoted, triple-quoted, raw) are single tokens, so text
-// inside them is never taken for a selector.
+// string literals (quoted, triple-quoted, raw, bytes) are single tokens, so
+// text inside them is never taken for a selector, and line comments (// to
+// the end of the line, outside a literal) are dropped.
 func tokenize(s string) []celToken {
 	var out []celToken
 	for i := 0; i < len(s); {
@@ -506,7 +507,7 @@ func tokenize(s string) []celToken {
 			for j < len(s) && (isIdentStart(s[j]) || isDigit(s[j])) {
 				j++
 			}
-			if j < len(s) && (s[j] == '\'' || s[j] == '"') && strings.Contains("rRbB", s[i:j]) && j-i <= 2 {
+			if j < len(s) && (s[j] == '\'' || s[j] == '"') && isStringPrefix(s[i:j]) {
 				i = skipString(s, j, strings.ContainsAny(s[i:j], "rR"))
 				out = append(out, celToken{'s', ""})
 				continue
@@ -523,12 +524,30 @@ func tokenize(s string) []celToken {
 		case ch == '\'' || ch == '"':
 			i = skipString(s, i, false)
 			out = append(out, celToken{'s', ""})
+		case ch == '/' && i+1 < len(s) && s[i+1] == '/':
+			// A line comment runs to the end of the line; CEL's lexer
+			// hides it, so it separates tokens like whitespace.
+			if end := strings.IndexByte(s[i:], '\n'); end >= 0 {
+				i += end
+			} else {
+				i = len(s)
+			}
 		default:
 			out = append(out, celToken{ch, string(ch)})
 			i++
 		}
 	}
 	return out
+}
+
+// isStringPrefix reports whether p prefixes a string literal: r (raw), b
+// (bytes) or b then r, in either case (CEL.g4 STRING and BYTES).
+func isStringPrefix(p string) bool {
+	switch strings.ToLower(p) {
+	case "r", "b", "br":
+		return true
+	}
+	return false
 }
 
 // skipString returns the index after the string literal starting at i.
