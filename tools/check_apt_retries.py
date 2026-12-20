@@ -28,15 +28,20 @@ YAML node outside the decoder's strict subset, or a command with an unclosed
 quote, that mentions apt is covered only by a persistent configuration it
 does not mention, and an option value with an expansion is not positive
 unless its literal start already is. A configuration counts only by an
-allowlist that fails closed (writes): printf or echo with literal text that
-sets a positive Acquire::Retries, redirected once (`>` or `>>`) into an
-apt.conf path or piped into `tee [-a] PATH`, as a simple top-level command
-before any `&&`, `||`, group, reserved word, substitution or barrier such as
-`exit` or `set -n` (it then persists), or earlier in the same `&&` chain as
-the apt use, or in the script's last `&&` list. Anything else (a
-here-document, a shell's -c script, a write in a group or after `||`, text
-that names the path later) configures nothing, nor does an apt command's own
--o option in any spelling.
+allowlist that fails closed (writes): printf (no option, one literal format
+with no `%` but `%%`) or echo (no option, no backslash) whose exact emitted
+bytes (emitted) are `Name "value";` statements setting a positive
+Acquire::Retries, redirected once (`>` or `>>`) into an apt.conf path or
+piped into `tee [-a] PATH`, as a simple top-level command before any `&&`,
+`||`, group, reserved word, substitution or builtin outside a small safe set
+(it then persists), or earlier in the same `&&` chain as the apt use, or in
+the script's last `&&` list; in a workflow, only in a step's own `run:`
+value and only when the file names no `shell:` but bash or sh. Credit
+persists per path across steps and RUN instructions until any later text
+mentions the path, its file name, apt.conf or /etc/apt (disturbs). Anything
+else (a here-document, a shell's -c script, a write in a group or after
+`||`) configures nothing, nor does an apt command's own -o option in any
+spelling.
 
 Standard library only; no network access. Exit status 1 lists every finding.
 """
@@ -57,12 +62,6 @@ RETRY_NAME = '(?i:' + re.escape(RETRY) + r')(?![\w:])'  # not Acquire::Retries::
 APT_USE = re.compile(r'\bapt-get\b|\bapt\s+(?:install|update|upgrade|dist-upgrade|build-dep)\b'
                      r'|(?:^|\s)--with-deps\b')
 APT_CONF = re.compile(r'apt\.conf')  # apt.conf and apt.conf.d
-# The value right after Acquire::Retries: apt reads it with strtol(value, 0),
-# which also skips leading whitespace inside the quotes, so a sign, a 0x hex
-# prefix and a leading-zero octal form all count. Each whitespace run is
-# separated from the next by a required '=' or quote, so no two quantifiers
-# share a run of blanks (a backtracking blow-up on a long one).
-VALUE = re.compile(r'''\s*(?:=\s*)?(?:["'\\]+\s*)?([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)''')
 IMAGE_NAME = re.compile(r'containerfile|dockerfile', re.IGNORECASE)
 SKIP_DIRS = {'.git', '.devin-worktrees', 'node_modules', 'vendor'}
 WORKFLOWS = '.github/workflows'
@@ -108,31 +107,92 @@ def writes(script):
     return found
 
 
-def _literal_text(command):
-    """The words of a printf/echo command with literal arguments, or None."""
+# A redirection word: the operator alone (its target is the next word) or
+# with its target attached.
+_REDIRECT_WORD = re.compile(r'(?:\d*>>?|\d*>\||&>>?)(.*)', re.S)
+# printf escapes whose bytes this scan knows; any other one fails closed.
+_PRINTF_ESCAPES = {'n': '\n', 't': '\t', '\\': '\\', '"': '"', "'": "'"}
+# One apt.conf statement this scan reads with certainty: `Name "value";`.
+_STATEMENT = re.compile(r'\s*([A-Za-z0-9_:-]+)[ \t]+"([^"\\{}\n]*)"[ \t]*;')
+
+
+def emitted(command):
+    """The exact bytes a printf or echo command writes to standard output,
+    or None when this scan cannot know them (#1516 round 10): printf with
+    no option and exactly one literal argument, its format, holding no `%`
+    but `%%` and only the escapes \\n, \\t, \\\\, \\" and \\'; echo with no
+    option (no argument starts with `-`) and no backslash (sh's echo reads
+    escapes, bash's does not). No `$` or backtick anywhere."""
     words = command.words
     if not words or words[0] not in ('printf', 'echo') or re.search(r'[$`]', command.text):
         return None
-    return words
+    arguments, index = [], 1
+    while index < len(words):
+        redirect = _REDIRECT_WORD.fullmatch(words[index])
+        if redirect:
+            index += 1 if redirect[1] else 2
+            continue
+        if words[index].startswith('-') or '<' in words[index]:
+            return None
+        arguments.append(words[index])
+        index += 1
+    if words[0] == 'echo':
+        return None if any('\\' in word for word in arguments) else ' '.join(arguments) + '\n'
+    if len(arguments) != 1:
+        return None
+    out, text, position = [], arguments[0], 0
+    while position < len(text):
+        char = text[position]
+        if char == '%':
+            if text[position + 1:position + 2] != '%':
+                return None
+            out.append('%')
+            position += 2
+        elif char == '\\':
+            escape = _PRINTF_ESCAPES.get(text[position + 1:position + 2])
+            if escape is None:
+                return None
+            out.append(escape)
+            position += 2
+        else:
+            out.append(char)
+            position += 1
+    return ''.join(out)
+
+
+def sets_retries(text):
+    """Whether apt.conf text, read whole, sets Acquire::Retries to a positive
+    value (positive): the text is only `Name "value";` statements (no scope,
+    directive or comment), at least one sets Acquire::Retries (names are
+    case-insensitive), and every one that does is positive."""
+    values, position = [], 0
+    while position < len(text):
+        statement = _STATEMENT.match(text, position)
+        if not statement:
+            if text[position:].strip():
+                return False
+            break
+        if statement[1].lower() == RETRY.lower():
+            values.append(statement[2])
+        position = statement.end()
+    return bool(values) and all(positive(value) for value in values)
 
 
 def _write_path(pipeline):
     """The apt.conf path a write pipeline (see writes) fills with a positive
-    Acquire::Retries, or None."""
-    words = _literal_text(pipeline[0])
-    if words is None or len(pipeline) > 2:
+    Acquire::Retries, or None: the emitted bytes (emitted) must set it
+    (sets_retries)."""
+    if len(pipeline) > 2:
+        return None
+    text = emitted(pipeline[0])
+    if text is None or not sets_retries(text):
         return None
     redirects = ci_text.redirect_targets(pipeline[0].text)
-    text = ' '.join(word for word in words if not re.match(r'\d*[<>]|&>', word))
-    if not any(not no_retries(text, match.end()) for match in re.finditer(RETRY_NAME, text)):
-        return None
     if len(pipeline) == 1:
-        if '<' in ' '.join(words) or len(redirects) != 1:
+        if len(redirects) != 1:
             return None
         descriptor, target = redirects[0]
         if descriptor == '1' and target and APT_CONF.search(target):
-            # The target word follows the operator: only those two words
-            # may be redirection text.
             return target
         return None
     if redirects:
@@ -144,18 +204,27 @@ def _write_path(pipeline):
     output = ci_text.redirect_targets(pipeline[1].text)
     if output not in ([], [('1', '/dev/null')]):
         return None
-    arguments = [word for word in arguments if not re.match(r'\d*[<>]|&>', word) and word != '/dev/null'] \
+    arguments = [word for word in arguments if not _REDIRECT_WORD.fullmatch(word) and word != '/dev/null'] \
         if output else arguments
-    if len(arguments) != 1 or not APT_CONF.search(arguments[0]):
+    if len(arguments) != 1 or arguments[0].startswith('-') or not APT_CONF.search(arguments[0]):
         return None
     return arguments[0]
+
+
+def disturbs(text, path):
+    """Whether text may change or remove the config file at path, read as
+    any mention (#1516 round 10): the path, its file name, any apt.conf
+    name or /etc/apt. A redirect, truncation, tee, rm, mv, cp or sed -i of
+    the file names one of them; a later mention invalidates earlier credit."""
+    name = path.rstrip('/').rsplit('/', 1)[-1]
+    return path in text or (name and name in text) or bool(APT_CONF.search(text)) or '/etc/apt' in text
 
 
 def config_writes(body):
     """The writes (see writes) that persist for the rest of the stage or job:
     one in the unconditional prefix, or one in an `&&` chain that is the
     script's last list (a successful run ran all of it), with no later text
-    naming its path (a truncation or another write may empty it)."""
+    that disturbs its path. Returns their paths."""
     found = writes(body)
     if not found:
         return []
@@ -166,25 +235,8 @@ def config_writes(body):
         # The script's last list, which every successful run runs whole.
         return final and write.list == last
 
-    return [write.offset for write in found
-            if (write.prefix or whole_chain(write)) and write.path not in body[write.end:]]
-
-
-def _apt_command(words):
-    """Whether a command's words run apt (its options are per-invocation)."""
-    return any(not SCRIPT_WORD.search(word) and (re.search(r'\bapt-get\b', word) or re.search(r'\bapt$', word)
-                                                  and position + 1 < len(words) and APT_VERBS.match(words[position + 1]))
-               for position, word in enumerate(words))
-
-
-def no_retries(body, pos):
-    """Whether the Acquire::Retries value at ``pos`` asks for no retries
-    (zero or negative, #1433). A value apt would not read as a number is
-    left to apt. A value that starts with a zero counts as zero even when a
-    format, an expansion or more text follows (`" 0%s"`): this scan cannot
-    prove it positive, so it does not call it a retry configuration."""
-    value = VALUE.match(body, pos)
-    return bool(value) and _zero(value.group(1), value.group(2))
+    return [write.path for write in found
+            if (write.prefix or whole_chain(write)) and not disturbs(body[write.end:], write.path)]
 
 
 def _zero(sign, digits):
@@ -300,12 +352,13 @@ def positive(value):
     return bool(match) and not _zero(match.group(1), match.group(2))
 
 
-def first_uncovered(script, configured):
+def first_uncovered(script, credited):
     """Offset in script of the first apt use that runs without retries, or
     None. A use is covered by the last `-o Acquire::Retries` option of its
     own command (the command line overrides the config files) or, without
-    one, by a persistent configuration: configured (an earlier instruction,
-    step or line) or a write (writes) that ran before the command.
+    one, by a persistent configuration: a path in credited (written by an
+    earlier instruction, step or line) that no text of script before the
+    command disturbs, or a write (writes) that ran before the command.
     --with-deps runs apt inside the Playwright driver, which no -o reaches.
     A command whose words cannot be read is covered only by a persistent
     configuration it does not mention (fail closed)."""
@@ -318,8 +371,8 @@ def first_uncovered(script, configured):
         # A write covers a later apt use when it ran before it on every
         # path: in the unconditional prefix, or earlier in the same `&&`
         # chain; and no text in between names its path.
-        persistent = configured or any(
-            write.offset < offset and write.path not in script[write.end:offset]
+        persistent = any(not disturbs(script[:offset], path) for path in credited) or any(
+            write.offset < offset and not disturbs(script[write.end:offset], write.path)
             and (write.prefix or write.segment is not None and where is not None and where[0] == write.list
                  and where[1] > write.position and lists[where[0]].segments[where[1]] == write.segment)
             for write in found)
@@ -355,17 +408,21 @@ def logical_lines(text):
 
 def check_image_file(path, root):
     relative = path.relative_to(root).as_posix()
-    findings, configured = [], False
+    findings, credited = [], set()
     for number, line in logical_lines(path.read_text()):
         if STAGE.match(line.strip()):
-            configured = False
+            credited = set()
         # A RUN instruction's shell text starts after its flags.
-        script = RUN.sub('', line, count=1)
-        if APT_USE.search(script) and first_uncovered(script, configured) is not None:
+        run = RUN.match(line)
+        script = line[run.end():] if run else line
+        if APT_USE.search(script) and first_uncovered(script, credited) is not None:
             findings.append((relative, number,
                              'apt runs without %s configured earlier in the stage' % RETRY))
-        if config_writes(script):
-            configured = True
+        # Any instruction that disturbs a credited path (COPY, RUN, ...)
+        # ends its credit; only a RUN instruction's writes earn it.
+        credited = {path for path in credited if not disturbs(line, path)}
+        if run:
+            credited.update(config_writes(script))
     return findings
 
 
@@ -379,32 +436,38 @@ def check_workflow(path, root):
     relative = path.relative_to(root).as_posix()
     lines = path.read_text().splitlines()
     findings = []
+    # A `shell:` anywhere (a step, or defaults for a job or the workflow)
+    # other than bash or sh: no `run:` value of the file earns credit
+    # (another shell may not read printf the same way; a custom one may
+    # not run the script).
+    posix = all(re.fullmatch(r'\s*(?:-\s+)?shell:\s*["\']?(?:bash|sh)["\']?\s*', line)
+                for line in lines if re.match(r'\s*(?:-\s+)?["\']?shell["\']?\s*:', line))
     for name, first, last in jobs(lines) or composite_steps(lines):
-        configured = False
+        credited = set()  # paths written earlier in the job, still intact
         for start, body in steps(lines, first, last):
-            written = False  # a config write in an earlier value of this step
             for node in ci_text.decode_yaml(body.splitlines()):
                 where = None
+                text = '\n'.join(node.raw) if node.value is None else node.value
                 if node.value is None:
-                    raw = '\n'.join(node.raw)
-                    persistent = configured or written
-                    if APT_USE.search(raw) and not (persistent and not re.search(RETRY_NAME, raw)):
+                    persistent = any(not disturbs(text, path) for path in credited)
+                    if APT_USE.search(text) and not (persistent and not re.search(RETRY_NAME, text)):
                         where = node.line
                 elif APT_USE.search(node.value):
-                    offset = first_uncovered(node.value, configured or written)
+                    offset = first_uncovered(node.value, credited)
                     if offset is not None:
                         where = min(node.value_line + node.value[:offset].count('\n'), node.end)
                 if where is not None:
                     findings.append((relative, start + 1 + where,
                                      'job %s runs apt without %s configured earlier in the job' % (name, RETRY)))
                     break
-                # Each value is its own shell text: only its executable
-                # writes configure this step's later values and the job's
-                # later steps.
-                if node.value is not None and config_writes(node.value):
-                    written = True
-            configured = configured or written
+                # Any value that disturbs a credited path ends its credit.
+                # Only a step's own `run:` value runs (#1516 round 10): a
+                # write in `name:`, `env:` or `with:` earns nothing.
+                credited = {path for path in credited if not disturbs(text, path)}
+                if node.value is not None and node.key == 'run' and node.path == ('-',) and posix:
+                    credited.update(config_writes(node.value))
     return findings
+
 
 
 def image_files(root):

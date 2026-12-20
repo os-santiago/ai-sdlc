@@ -291,11 +291,14 @@ folded `>`, with their escapes, comments and line folding), then reads each
 `run:` value as shell words. A login counts by an allowlist that fails
 closed: a `docker/login-action` step, or a `docker login` command (after
 `sudo` or `env` with known options) that is a simple top-level command,
-before any `&&`, `||`, `&`, group, reserved word, substitution or command
-that ends the script or changes how it runs (`exit`, `exec`, `eval`,
-`source`, `set -n` and any `set` other than `-e`, `-u`, `-x`, `-o pipefail`
-or `set --`), or in the script's last list when it joins plain commands by
-`&&` only (a failed item there fails the step). Anything else does not
+in a step's own `run:` value (bash or sh only), before any `&&`, `||`,
+`&`, group, reserved word or substitution, where every earlier command is
+an external program or one of the builtins `cd`, `echo`, `printf` (not
+`-v`), `export`, `:`, `true`, `test`, `[`, `pwd`, `umask` or `set` with
+only `-e`, `-u`, `-x`, `-o pipefail` or `--` (any other builtin, such as
+`command exit`, `builtin`, `trap` or `unset`, ends the credit), or in the
+script's last list when it joins such commands by `&&` only (a failed item
+there fails the step). Anything else does not
 count, even where Bash would log in: text after a shell comment or inside an
 argument (`echo "docker login"`), `if docker login`, `{ docker login; }`,
 `! docker login`, `bash -c "docker login"`, `timeout 5 docker login`, a login

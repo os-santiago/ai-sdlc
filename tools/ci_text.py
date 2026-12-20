@@ -669,9 +669,18 @@ _WRAPPERS = {
     # Not env -i: without PATH the command may not resolve.
     'env': ({'--'}, {'-u', '--unset', '-C', '--chdir'}),
 }
-# Commands that end the script, replace the shell, or change how it runs
-# what follows: nothing after one earns credit.
-_BARRIERS = {'exit', 'return', 'exec', 'eval', 'source', '.', 'set', 'shopt', 'alias', 'enable'}
+# Bash builtins and reserved words. In a credited prefix or final list, a
+# command whose name (after assignments) is one of them is a barrier unless
+# it is in _SAFE_BUILTINS (#1516 round 10): it may end the script, replace
+# the shell, or change how it runs what follows (`command exit`, `trap`).
+_BUILTINS = set('''
+    . : [ [[ ]] alias bg bind break builtin caller case cd command compgen complete compopt continue
+    coproc declare dirs disown do done echo elif else enable esac eval exec exit export false fc fg fi
+    for function getopts hash help history if in jobs kill let local logout mapfile popd printf pushd
+    pwd read readarray readonly return select set shift shopt source suspend test then time times
+    trap true type typeset ulimit umask unalias unset until wait while { } !
+'''.split())
+_SAFE_BUILTINS = {'cd', 'echo', 'printf', 'export', ':', 'true', 'test', '[', 'pwd', 'umask', 'set'}
 
 
 def command_words(words):
@@ -803,23 +812,43 @@ def unconditional_prefix(text):
 
 
 def _barrier(words):
-    name = words[0].rsplit('/', 1)[-1] if words else ''
-    if name != 'set':
-        return name in _BARRIERS
-    # `set -e`, `set -euo pipefail` and `set -- args` change nothing that
-    # would keep a later command from running; any other set might (-n).
-    rest = words[1:]
-    if rest[:1] == ['--']:
-        return False
+    """Whether a command may keep a later one from running, by an allowlist
+    (#1516 round 10): after variable assignments, an external command (any
+    name that is not a bash builtin or reserved word) or a safe builtin
+    (_SAFE_BUILTINS: printf without -v, set with only -e, -u, -x,
+    -o pipefail or `--`) is not; everything else is, as is a command whose
+    words cannot be read."""
+    if words is None:
+        return True
     index = 0
-    while index < len(rest):
-        if re.fullmatch(r'[-+][euxvhB]+', rest[index]):
-            index += 1
-        elif rest[index] in ('-o', '+o') and index + 1 < len(rest) and rest[index + 1] in (
-                'pipefail', 'errexit', 'nounset', 'xtrace', 'verbose'):
-            index += 2
-        else:
+    while index < len(words) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', words[index], re.S):
+        index += 1
+    rest = words[index:]
+    if not rest:
+        return False  # assignments only
+    name = rest[0]
+    if name not in _BUILTINS:
+        return False
+    if name not in _SAFE_BUILTINS:
+        return True
+    if name == 'printf':
+        return any(word.startswith('-v') for word in rest[1:])
+    if name != 'set':
+        return False
+    options = rest[1:]
+    index = 0
+    while index < len(options):
+        option = options[index]
+        if option == '--':
+            return False  # the rest are positional arguments
+        flags = re.fullmatch(r'-([eux]*)(o?)', option)
+        if not flags or option == '-':
             return True
+        index += 1
+        if flags[2]:
+            if index >= len(options) or options[index] != 'pipefail':
+                return True
+            index += 1
     return False
 
 

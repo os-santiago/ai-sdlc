@@ -1811,6 +1811,31 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
         self.assertFalse(self.step_warning('      - run: |\n          set -- -n; docker login -u u -p p\n'))
 
+    def test_audit_round_10_logins(self):
+        # Builtins before the login: the warning stays.
+        for script in ('command exit 0', 'builtin exit 0', 'X=1 exit 0', 'builtin set -n', 'trap "exit 0" DEBUG'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          true && %s && docker login -u u -p p\n' % script), script)
+        # Positive control: safe builtins and externals first.
+        self.assertFalse(self.step_warning('      - run: cd /; set -eu; mkdir -p d; docker login -u u -p p\n'))
+
+    def test_yaml_placement_axis(self):
+        # Round 10: only a step's own `run:` value logs in, and only in bash
+        # or sh; the login in name:, env: or with: or under another shell
+        # (`bash -n {0}` reads the script without running it) does not.
+        placements = {
+            'name': '      - name: docker login -u u -p p\n        run: echo hi\n',
+            'env': '      - env:\n          LOGIN: docker login -u u -p p\n        run: echo hi\n',
+            'with': '      - uses: actions/checkout@v4\n        with:\n          run: docker login -u u -p p\n',
+            'run': '      - run: docker login -u u -p p\n',
+            'run-bash': '      - shell: bash\n        run: docker login -u u -p p\n',
+            'run-bash-n': '      - shell: bash -n {0}\n        run: docker login -u u -p p\n',
+        }
+        for name, step in placements.items():
+            self.assertEqual(bool(self.step_warning(step)), name not in ('run', 'run-bash'), name)
+
     def test_run_and_uses_count_only_as_step_keys(self):
         # A `run:` or `uses:` nested under env: or with: is data (#1516
         # audit round 5); each control on its own.
@@ -2913,6 +2938,19 @@ RUN_CONTENTS = (
     ['timeout 5 docker login -u u -p p'],
     ['while false; do echo hi; done', 'docker login -u u -p p'],
     ["'if' docker login"],
+    # Round 10 (#1516 audit): builtins before the login, as an axis of
+    # their own. Each prefix runs no login on a successful run or is not
+    # an allowlisted command; safe builtins and externals keep it.
+    ['command exit 0; docker login -u u -p p'],
+    ['builtin exit 0; docker login -u u -p p'],
+    ['X=1 exit 0; docker login -u u -p p'],
+    ['builtin set -n; docker login -u u -p p'],
+    ['trap "exit 0" DEBUG; docker login -u u -p p'],
+    ['true && command exit 0 && docker login -u u -p p'],
+    ['set +e; docker login -u u -p p'],
+    ['unset PATH; docker login -u u -p p'],
+    ['cd /; X=1; export Y=2; set -euo pipefail; docker login -u u -p p'],
+    ['mkdir -p d; true && docker login -u u -p p'],
 ) + tuple(form.split('\n') for form in GUARDED_FORMS('docker login -u u -p p').values())
 
 
@@ -2930,6 +2968,7 @@ ALLOWLIST_FALSE_WARNINGS = {
     'true && docker login -u u -p p\ntrue',  # after `&&` in a list that is not the last
     # `set -n` that never runs: the prefix stops at its list
     'true || set -n; docker login -u u -p p', '(set -n); docker login -u u -p p',
+    'set +e; docker login -u u -p p',  # a set the allowlist leaves out
 }
 
 

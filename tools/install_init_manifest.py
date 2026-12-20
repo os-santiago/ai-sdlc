@@ -1245,10 +1245,15 @@ def _anonymous_pulls(*groups):
     successful run runs, in a step's own `run:` value, so `run: "echo # docker login"`, `run: echo "docker"
     "login"`, `name: docker login` and a `run:` key under `env:` or `with:`
     log nothing in; or a step's own `uses: docker/login-action`. A node outside the decoder's strict subset
-    proves nothing, so it never silences the warning (fail closed)."""
+    proves nothing, so it never silences the warning (fail closed). A
+    `shell:` other than bash or sh in the groups (a step's, or the job's
+    defaults) leaves every `run:` value without credit: it may not run the
+    script as written (`bash -n {0}`)."""
     texts, login = [], False
-    for lines in groups:
-        for node in ci_text.decode_yaml(lines):
+    decoded = [ci_text.decode_yaml(lines) for lines in groups]
+    posix = all(node.key != 'shell' or node.value in ('bash', 'sh') for nodes in decoded for node in nodes)
+    for nodes in decoded:
+        for node in nodes:
             if node.value is None:
                 continue
             key = node.key or ''
@@ -1258,7 +1263,7 @@ def _anonymous_pulls(*groups):
             # is data.
             step = node.path == ('steps', '-')
             login = (login or step and key == 'uses' and bool(_LOGIN_ACTION.match(node.value.strip()))
-                     or step and key == 'run' and ci_text.runs(node.value, ('docker', 'login')))
+                     or step and posix and key == 'run' and ci_text.runs(node.value, ('docker', 'login')))
     text = '\n'.join(texts)
     if login or _HUB_IMAGE_NAME_PREFIX.search(text):
         return None
