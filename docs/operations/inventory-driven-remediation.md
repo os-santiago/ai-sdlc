@@ -203,6 +203,16 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
   that is a bool, float or string, and a non-object or non-JSON body.
 - **Exit codes.** It exits 1 when Ortelius reports an error. That includes a
   sync answered with 207 and a per-release error.
+- **Releases published before the correction.** The existence check is by
+  image digest. A release whose SBOM was published with syft's guessed
+  coordinates keeps that SBOM: publishing the corrected file for the same
+  digest skips the ingest (the output says so) and changes nothing that
+  Ortelius matches. Re-posting would wipe the release's CVE links, so the
+  publisher never does it. The corrected coordinates reach Ortelius with the
+  next delivered version, which has a new digest. Until then, treat a
+  no-exposure answer for that release as unverified for jars without
+  `pom.properties`. The publisher has no way to replace a release's SBOM in
+  place.
 
 After a successful delivery, publish the new version and sync it to the same
 endpoint. Ortelius marks the old version's lifecycle record

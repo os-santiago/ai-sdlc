@@ -390,7 +390,11 @@ in the task; a test keeps the copies equal) over syft's pretty-printed output:
   `ai-sdlc:maven:coordinates=syft-inferred`: the groupId is syft's guess.
 
 Deterministic and offline: no lookup, no new image, the same bytes for the same
-input. It was chosen over syft's Maven Central lookup by SHA-1
+input. The file name comes from the same build output as `pom.properties`,
+which syft already trusts. A build that can rename a jar in `lib/main` can
+also write a `pom.properties`, so the name is no weaker evidence than what syft
+reads. The property records which source set the coordinates, so a consumer
+can tell a file-name coordinate from a `pom.properties` one. It was chosen over syft's Maven Central lookup by SHA-1
 (`SYFT_JAVA_USE_NETWORK`), which needs egress the pod does not have, and over
 a build-side SBOM, which describes the Maven build rather than the delivered
 image and would need merging with the image's RPMs. On a local rest-villains
