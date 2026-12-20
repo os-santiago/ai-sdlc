@@ -120,10 +120,13 @@ def summarize(rows):
     the issue because the repository is not ready, issue #1339) is in
     progress and counted in `held` and in its class's `held`, never in a
     class's `count` or as a stop (so the unresolved classes' counts sum to
-    `stopped`), as the console's FactoryFunnel.Held."""
+    `stopped`), as the console's FactoryFunnel.Held. `waitingForLane`
+    (admission accepted the issue while the intake holds it for another
+    issue's lane, issue #1355) is in progress and counted in
+    `waitingForLane`, as the console's FactoryFunnel.WaitingForLane."""
     stops = {name: {'class': c['class'], 'phase': c['phase'], 'resolved': c['resolved'], 'held': 0, 'count': 0, 'early': 0,
                     'late': 0, 'costTotalMs': 0} for name, c in zip(CLASS_NAMES, CLASSES)}
-    out = {'dispatched': 0, 'delivered': 0, 'alreadySatisfied': 0, 'stopped': 0, 'inProgress': 0, 'held': 0, 'incomplete': 0, 'decided': 0,
+    out = {'dispatched': 0, 'delivered': 0, 'alreadySatisfied': 0, 'stopped': 0, 'inProgress': 0, 'held': 0, 'waitingForLane': 0, 'incomplete': 0, 'decided': 0,
            'rate': None, 'decidedRate': None, 'earlyStops': 0, 'lateStops': 0, 'earlyShare': None,
            'earlyCostMs': 0, 'lateCostMs': 0}
     for row in rows:
@@ -139,6 +142,10 @@ def summarize(rows):
             out['inProgress'] += 1
             out['held'] += 1
             stops[REPOSITORY_NOT_READY]['held'] += 1
+            continue
+        if state == 'waitingForLane':
+            out['inProgress'] += 1
+            out['waitingForLane'] += 1
             continue
         if state != 'stopped':
             out['inProgress'] += 1
