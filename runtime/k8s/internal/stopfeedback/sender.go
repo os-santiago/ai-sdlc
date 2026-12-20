@@ -18,10 +18,14 @@ type Journal interface {
 	StopFeedbackLive(context.Context, store.StopFeedback) (bool, error)
 	ReleaseStopFeedback(context.Context, store.StopFeedback) error
 	FinishStopFeedback(context.Context, store.StopFeedback, string, int64) error
+	ReadStopFeedbackOutcome(context.Context, store.StopFeedback) (store.StopFeedbackOutcome, error)
 }
 
 // Sender records terminal stops and posts at most one journaled comment per
-// step. It reuses the admission feedback forge writer
+// step. Each lane's stop gets its own comment (one per issue and work item),
+// naming the lane's flow identity and replacing, for the reader, any earlier
+// stop comment on the issue: a relabeled issue's new lane reports its own
+// stop with its current reason. It reuses the admission feedback forge writer
 // (admissionfeedback.Writer): the same single repository, the same
 // publication credential and the same one forge effect, creating one comment.
 type Sender struct {
@@ -72,7 +76,13 @@ func (s Sender) Step(ctx context.Context) (string, error) {
 	if err != nil || !ok {
 		return "idle", err
 	}
-	body, err := Body(row.Stop)
+	// The enumerated outcome is optional: a failed read sends the comment
+	// without it.
+	outcome, err := s.Journal.ReadStopFeedbackOutcome(ctx, row)
+	if err != nil {
+		outcome = store.StopFeedbackOutcome{}
+	}
+	body, err := Render(row, outcome)
 	if err != nil {
 		// Never sent: the journal's stop no longer renders.
 		return "superseded", s.Journal.FinishStopFeedback(ctx, row, "superseded", 0)

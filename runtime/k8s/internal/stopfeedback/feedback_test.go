@@ -175,6 +175,19 @@ type fakeJournal struct {
 	liveErr    error
 	releaseErr error
 	released   []store.StopFeedback
+	// outcomes maps a work item to its enumerated verification outcome;
+	// outcomeErr fails every read; outcomeReads counts them.
+	outcomes     map[string]store.StopFeedbackOutcome
+	outcomeErr   error
+	outcomeReads int
+}
+
+func (j *fakeJournal) ReadStopFeedbackOutcome(_ context.Context, f store.StopFeedback) (store.StopFeedbackOutcome, error) {
+	j.outcomeReads++
+	if j.outcomeErr != nil {
+		return store.StopFeedbackOutcome{}, j.outcomeErr
+	}
+	return j.outcomes[f.WorkItem], nil
 }
 
 func (j *fakeJournal) StopFeedbackCandidates(context.Context, string) ([]store.StopCandidate, error) {
@@ -378,9 +391,9 @@ func TestSenderPostsTheAlreadySatisfiedTemplateOnce(t *testing.T) {
 
 // Issue #1504 (otel-example-quarkus#5): a terminal request for changes,
 // whose review repair was spent, is recorded as review-changes-requested at
-// the review stage and posted exactly once with its fixed template. The
-// comment is the template's bytes and nothing else: no reviewer text, no
-// finding line, no issue text.
+// the review stage and posted exactly once with its fixed template and the
+// lane's flow identity, and nothing else: no reviewer text, no finding line,
+// no issue text.
 func TestSenderPostsTheReviewChangesRequestedTemplateOnce(t *testing.T) {
 	on := func() bool { return true }
 	refused := store.StopCandidate{Repository: "o/r", IssueNumber: 5, WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 2, IntakeGeneration: 4,
@@ -395,13 +408,166 @@ func TestSenderPostsTheReviewChangesRequestedTemplateOnce(t *testing.T) {
 		journal.recorded[0].Attempt != 2 || journal.recorded[0].IssueNumber != 5 {
 		t.Fatal("recorded", journal.recorded)
 	}
-	want, err := Body(ReviewChangesRequested)
-	if err != nil || writer.number != 5 || writer.body != want {
+	want, err := Render(journal.recorded[0], store.StopFeedbackOutcome{})
+	if err != nil || writer.number != 5 || writer.body != want || !strings.Contains(want, "attempt 2, issue revision 4") {
 		t.Fatalf("comment %d %q", writer.number, writer.body)
 	}
 	// The candidate is journaled now: a second step posts nothing.
 	journal.candidates = nil
 	if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
 		t.Fatal("posted twice", outcome, err, writer.calls)
+	}
+}
+
+func refusedRepair(issue int, work string, attempt int) store.StopCandidate {
+	return store.StopCandidate{Repository: "o/r", IssueNumber: issue, WorkItem: work, Attempt: attempt, IntakeGeneration: 7,
+		Stage: store.StopStageVerification, StopReason: "candidate-captured", VerificationReason: "comparison-failed",
+		VerificationDecision: "candidate-failed", StoppedAt: time.Date(2026, 12, 20, 20, 23, 37, 0, time.UTC)}
+}
+
+var terminalRejection = store.StopFeedbackOutcome{Decision: "candidate-failed", Repair: "terminal-rejection"}
+
+// Issue #1552, repair-refused: the verification repair child's candidate
+// was refused again, so the verifier ended the lane at terminal-rejection.
+// The stop is posted once as verification-refused with the lane's flow
+// identity and its enumerated outcome.
+func TestSenderPostsARepairRefusedStopWithIdentityAndOutcome(t *testing.T) {
+	work := "0b5e3c1a-2d4f-4a6b-9c8d-7e6f5a4b3c2d"
+	journal := &fakeJournal{candidates: []store.StopCandidate{refusedRepair(12, work, 2)}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: terminalRejection}}
+	writer := &fakeCommenter{id: 9}
+	sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+	outcome, err := sender.Step(context.Background())
+	if err != nil || outcome != "sent" || writer.calls != 1 || writer.number != 12 || len(journal.recorded) != 1 || journal.recorded[0].Stop != VerificationRefused {
+		t.Fatal(outcome, err, writer.calls, journal.recorded)
+	}
+	for _, want := range []string{
+		"Stop: `verification-refused`.",
+		"Flow: work item `" + work + "`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z.",
+		"it replaces any earlier ai-sdlc stop comment here",
+		"Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the one repair attempt was also refused).",
+		"It contains no generated content.",
+	} {
+		if !strings.Contains(writer.body, want) {
+			t.Fatalf("missing %q in\n%s", want, writer.body)
+		}
+	}
+	if len(writer.body) > admissionfeedback.MaxBody || strings.Contains(writer.body, "```") {
+		t.Fatal("unbounded or carries a block", len(writer.body))
+	}
+	journal.candidates = nil
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
+		t.Fatal("posted twice", outcome, err, writer.calls)
+	}
+}
+
+// Issue #1552, terminal-rejection and the other terminal hand-off outcomes
+// on an original attempt are named in fixed words; an unknown value, a
+// forwarded hand-off or a failed read leaves the outcome out, and the
+// comment is still sent.
+func TestSenderPostsATerminalRejectionOutcomeFromClosedSetsOnly(t *testing.T) {
+	work := "1c6f4d2b-3e5a-4b7c-8d9e-0f1a2b3c4d5e"
+	for name, c := range map[string]struct {
+		outcome store.StopFeedbackOutcome
+		err     error
+		want    string
+	}{
+		"terminal-rejection": {terminalRejection, nil, "repair `terminal-rejection` (the one repair attempt was also refused)"},
+		"not-authorized":     {store.StopFeedbackOutcome{Decision: "regression", Repair: "not-authorized"}, nil, "Outcome: verification decision `regression`; repair `not-authorized` (verification repair is not enabled for this installation)."},
+		"exhausted":          {store.StopFeedbackOutcome{Repair: "exhausted"}, nil, "Outcome: repair `exhausted` (the repair budget was used up)."},
+		"no-test-report":     {store.StopFeedbackOutcome{Decision: "candidate-failed", Repair: "no-test-report"}, nil, "repair `no-test-report`"},
+		"infrastructure":     {store.StopFeedbackOutcome{Decision: "verification-timeout"}, nil, "Outcome: verification decision `verification-timeout`."},
+		"forwarded":          {store.StopFeedbackOutcome{Repair: "forwarded"}, nil, ""},
+		"unknown":            {store.StopFeedbackOutcome{Decision: "Failed to start quarkus", Repair: "<b>x</b>"}, nil, ""},
+		"read failed":        {terminalRejection, errors.New("permission denied"), ""},
+	} {
+		journal := &fakeJournal{candidates: []store.StopCandidate{refusedRepair(13, work, 1)}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: c.outcome}, outcomeErr: c.err}
+		writer := &fakeCommenter{id: 3}
+		outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}.Step(context.Background())
+		if err != nil || outcome != "sent" || writer.calls != 1 || journal.outcomeReads != 1 || !strings.Contains(writer.body, "attempt 1, issue revision 7") {
+			t.Fatal(name, outcome, err, writer.calls, journal.outcomeReads, writer.body)
+		}
+		if c.want == "" {
+			if strings.Contains(writer.body, "Outcome:") || strings.Contains(writer.body, "quarkus") || strings.Contains(writer.body, "<b>") {
+				t.Fatal(name, writer.body)
+			}
+		} else if !strings.Contains(writer.body, c.want) {
+			t.Fatalf("%s: missing %q in\n%s", name, c.want, writer.body)
+		}
+	}
+}
+
+// Issue #1552, the observed relabel: the first lane stopped at generation
+// and its comment was posted; the relabeled issue's second lane ended at a
+// terminal verification refusal. The second lane gets its own comment with
+// its current reason and identity, which replaces the stale one for the
+// reader; the first lane's comment is never posted again.
+func TestSenderPostsTheSecondLaneStopWithItsCurrentReason(t *testing.T) {
+	first, second := "2d7a5e3c-4f6b-4c8d-9e0f-1a2b3c4d5e6f", "3e8b6f4d-5a7c-4d9e-8f0a-2b3c4d5e6f7a"
+	generation := store.StopCandidate{Repository: "o/r", IssueNumber: 12, WorkItem: first, Attempt: 1, IntakeGeneration: 6,
+		Stage: store.StopStageGeneration, StopReason: "uncertain", StoppedAt: time.Date(2026, 12, 20, 19, 40, 0, 0, time.UTC)}
+	journal := &fakeJournal{candidates: []store.StopCandidate{generation}, live: true, outcomes: map[string]store.StopFeedbackOutcome{second: terminalRejection, first: terminalRejection}}
+	writer := &fakeCommenter{id: 1}
+	sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "sent" || !strings.Contains(writer.body, "Stop: `generation-stopped`.") {
+		t.Fatal(outcome, err, writer.body)
+	}
+	// A generation stop never names a verification outcome.
+	if strings.Contains(writer.body, "Outcome:") {
+		t.Fatal("outcome on a generation stop", writer.body)
+	}
+	stale := writer.body
+	journal.candidates = []store.StopCandidate{refusedRepair(12, second, 2)}
+	writer.id = 2
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "sent" || writer.calls != 2 {
+		t.Fatal(outcome, err, writer.calls)
+	}
+	if writer.body == stale || !strings.Contains(writer.body, "Stop: `verification-refused`.") || !strings.Contains(writer.body, "work item `"+second+"`, attempt 2, issue revision 7") ||
+		strings.Contains(writer.body, first) || !strings.Contains(writer.body, "replaces any earlier ai-sdlc stop comment") || !strings.Contains(writer.body, "repair `terminal-rejection`") {
+		t.Fatal(writer.body)
+	}
+	if len(journal.recorded) != 2 || journal.recorded[1].WorkItem != second || journal.recorded[1].Stop != VerificationRefused {
+		t.Fatal(journal.recorded)
+	}
+}
+
+// Audit of #1555: the complete posted body of a terminal verification stop
+// carries the identity and the enumerated outcome only. Whatever private
+// data the attempt's failure carried (an email, a customer name, a path, a
+// fixture value, a test name or message) never reaches it, even when a
+// journal value tries to smuggle it.
+func TestSenderBodyExcludesPrivateFailureData(t *testing.T) {
+	work := "4f9c7a5e-6b8d-4e0f-9a1b-3c4d5e6f7a8b"
+	private := []string{"alice@example.invalid", "Acme Customer Ltd", "src/test/resources/fixtures/customers.json", "fixture-value-7731",
+		"org.acme.GreetingResourceTest#testHelloEndpoint", "Failed to start quarkus"}
+	smuggled := store.StopFeedbackOutcome{Decision: "expected customer " + private[0], Repair: private[3]}
+	for name, o := range map[string]store.StopFeedbackOutcome{"enumerated": terminalRejection, "smuggled": smuggled} {
+		journal := &fakeJournal{candidates: []store.StopCandidate{refusedRepair(21, work, 2)}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: o}}
+		writer := &fakeCommenter{id: 5}
+		if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}).Step(context.Background()); err != nil || outcome != "sent" {
+			t.Fatal(name, outcome, err)
+		}
+		for _, p := range private {
+			if strings.Contains(writer.body, p) {
+				t.Fatalf("%s: posted %q in\n%s", name, p, writer.body)
+			}
+		}
+		if !strings.Contains(writer.body, "Flow: work item `"+work+"`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z.") ||
+			!strings.Contains(writer.body, "replaces any earlier ai-sdlc stop comment") {
+			t.Fatal(name, "identity missing", writer.body)
+		}
+	}
+	// A row without a valid identity never renders.
+	row := store.StopFeedback{Repository: "o/r", IssueNumber: 1, WorkItem: "not-a-uuid", Attempt: 1, IntakeGeneration: 1,
+		Stage: store.StopStageVerification, Stop: VerificationRefused, StoppedAt: time.Unix(1_800_000_000, 0)}
+	if _, err := Render(row, store.StopFeedbackOutcome{}); err == nil {
+		t.Fatal("rendered without an identity")
+	}
+	// Every template with the longest outcome fits the comment.
+	row.WorkItem, row.Attempt, row.IntakeGeneration = work, 16, 1<<40
+	for stop := range templates {
+		row.Stop, row.Stage = stop, Stage(stop)
+		if body, err := Render(row, store.StopFeedbackOutcome{Decision: "candidate-dependencies-unavailable", Repair: "no-test-report"}); err != nil || len(body) > admissionfeedback.MaxBody {
+			t.Fatal(stop, len(body), err)
+		}
 	}
 }

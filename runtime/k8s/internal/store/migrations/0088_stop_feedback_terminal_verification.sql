@@ -1,0 +1,23 @@
+-- Stop feedback for every terminal verification stop
+-- (docs/operations/admission-feedback.md#stop-feedback, issue #1552).
+--
+-- A verification refusal is terminal once the verifier has decided its
+-- repair hand-off with a terminal outcome (terminal-rejection for a refusal
+-- of a repaired candidate, or not-authorized, no-test-report, expired,
+-- exhausted or stale): no repair can be derived from it any more. The stop
+-- feedback writer could not see that decision, so it waited for the
+-- original request to expire or for the 30-minute verification settle, and
+-- an issue whose second lane ended at terminal-rejection kept showing only
+-- the first lane's stale stop comment. The release manager now reads each
+-- hand-off's verification and outcome to recognize the terminal stop as
+-- soon as it is decided, and names the outcome, a closed-set value, in the
+-- comment.
+--
+-- The policy is SELECT-only and grants nothing by itself: role provisioning
+-- grants only verification_id and outcome (store.stopFeedbackSenderPrivileges),
+-- and only when admission feedback is enabled, never the hand-off payload.
+-- The verification failure summary (verification_failures) stays internal:
+-- no policy here admits the release manager to it. No table, column,
+-- constraint or row changes.
+CREATE POLICY stop_feedback_reader ON verification_repair_handoffs FOR SELECT
+    USING (current_user = 'aisdlc_release_manager');

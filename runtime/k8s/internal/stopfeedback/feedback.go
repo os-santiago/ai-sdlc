@@ -4,15 +4,23 @@
 // the issue author,
 // in plain words, where the work stopped and what to do next (issue #1327).
 //
-// The comment is built only from fixed templates selected by a closed stop
-// name. It never contains issue text, model or generator output, SCC output,
-// test reports or any other content of the attempt.
+// The comment is built from a fixed template selected by a closed stop name,
+// the flow identity of the stopped lane (its work item, attempt, issue
+// revision and stop time, all journal values) and, for a verification stop,
+// the verification's enumerated outcome (its decide reason and repair
+// hand-off outcome, closed sets checked here; issue #1552). It never
+// contains issue text, model or generator output, SCC output, test names,
+// test or compiler messages, paths, the failure summary or any other content
+// of the attempt: the issue is public, and the failure summary stays
+// internal to repair.
 package stopfeedback
 
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
@@ -187,9 +195,91 @@ func alreadySatisfiedUnconfirmed(c store.StopCandidate) string {
 	return ""
 }
 
-// Body renders the comment for a stop. The output is a pure function of the
-// stop, from a closed set, so the same stop always renders the same bytes.
-func Body(stop string) (string, error) {
+// Body renders the comment for a stop without a flow identity or an
+// outcome. The output is a pure function of the stop, from a closed set, so
+// the same stop always renders the same bytes.
+func Body(stop string) (string, error) { return render(stop, "", "") }
+
+// Render renders the comment the sender posts for a journal row: the stop's
+// fixed template, the row's flow identity (work item, attempt, issue
+// revision and stop time), the statement that it replaces any earlier stop
+// comment on the issue (the write fence only lets a current stop through),
+// and, for a verification stop, the verification's enumerated outcome. An
+// outcome value outside its closed set is left out. The output is a pure
+// function of its inputs.
+func Render(row store.StopFeedback, outcome store.StopFeedbackOutcome) (string, error) {
+	identity, ok := flowIdentity(row)
+	if !ok {
+		return "", ErrFeedback
+	}
+	line := ""
+	if Stage(row.Stop) == store.StopStageVerification {
+		line = OutcomeLine(outcome)
+	}
+	return render(row.Stop, identity, line)
+}
+
+// flowIdentity names the stopped lane from journal values only.
+func flowIdentity(row store.StopFeedback) (string, bool) {
+	if !workItemPattern(row.WorkItem) || row.Attempt < 1 || row.Attempt > 16 || row.IntakeGeneration < 1 || row.StoppedAt.IsZero() {
+		return "", false
+	}
+	return "Flow: work item `" + row.WorkItem + "`, attempt " + strconv.Itoa(row.Attempt) + ", issue revision " +
+		strconv.FormatInt(row.IntakeGeneration, 10) + ", stopped at " + row.StoppedAt.UTC().Truncate(time.Second).Format(time.RFC3339) + ".", true
+}
+
+// workItemPattern accepts a lowercase UUID, as the journal stores it.
+func workItemPattern(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// repairOutcomes explains each terminal verification repair hand-off
+// outcome (verification_repair_handoffs.outcome) in fixed words.
+var repairOutcomes = map[string]string{
+	"terminal-rejection": "the one repair attempt was also refused",
+	"not-authorized":     "verification repair is not enabled for this installation",
+	"no-test-report":     "the project's verification has no per-test report, so no repair could be attempted",
+	"exhausted":          "the repair budget was used up",
+	"stale":              "the authority changed before a repair could be derived",
+	"expired":            "the attempt's time ran out before a repair could start",
+}
+
+// OutcomeLine renders a verification's enumerated outcome as one fixed
+// line, or "" when neither value is in its closed set: the decide reason
+// (store.VerificationDecisions or store.VerificationInfrastructureDecisions)
+// and the terminal repair hand-off outcome. A forwarded hand-off is not
+// terminal and is never named.
+func OutcomeLine(o store.StopFeedbackOutcome) string {
+	var parts []string
+	if slices.Contains(store.VerificationDecisions, o.Decision) || slices.Contains(store.VerificationInfrastructureDecisions, o.Decision) {
+		parts = append(parts, "verification decision `"+o.Decision+"`")
+	}
+	if why, ok := repairOutcomes[o.Repair]; ok {
+		parts = append(parts, "repair `"+o.Repair+"` ("+why+")")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Outcome: " + strings.Join(parts, "; ") + "."
+}
+
+func render(stop, identity, outcome string) (string, error) {
 	t, ok := templates[stop]
 	if !ok {
 		return "", ErrFeedback
@@ -198,6 +288,12 @@ func Body(stop string) (string, error) {
 	b.WriteString(Marker + "\n")
 	b.WriteString("**ai-sdlc stopped work on this issue at " + t.stage + ".**\n\n")
 	b.WriteString("Stop: `" + stop + "`. " + t.what + "\n\n")
+	if identity != "" {
+		b.WriteString(identity + " This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.\n\n")
+	}
+	if outcome != "" {
+		b.WriteString(outcome + "\n\n")
+	}
 	b.WriteString("What you can do: " + t.next + "\n\n")
 	b.WriteString("To try again, edit the issue if needed, then remove the trigger label, wait about 30 seconds and add it again (a maintainer the installation authorizes must apply it). ")
 	b.WriteString("The stops are described in " + DocsURL + ".\n\n")
