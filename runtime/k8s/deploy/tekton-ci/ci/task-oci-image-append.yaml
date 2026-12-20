@@ -423,17 +423,18 @@ spec:
            \"schemaVersion\": 2,
            \"mediaType\": \"application/vnd.oci.image.index.v1+json\",
            \"manifests\": ["
-        listed="$(cat oci/index.json)"
-        [ "$listed" = "$index
+        # Compared byte for byte with the file (cmp), never through a command
+        # substitution, which would drop trailing line feeds.
+        closing="
+              }
+           ]
+        }"
+        printf '%s' "$index
         $entry,
-                 \"artifactType\": \"$5\"
-              }
-           ]
-        }" ] || [ "$listed" = "$index
-        $entry
-              }
-           ]
-        }" ] || { echo 'the pulled OCI layout is not the single-image index the push step wrote' >&2; exit 1; }
+                 \"artifactType\": \"$5\"$closing" | cmp -s - oci/index.json \
+          || printf '%s' "$index
+        $entry$closing" | cmp -s - oci/index.json \
+          || { echo 'the pulled OCI layout is not the single-image index the push step wrote' >&2; exit 1; }
         pushed="$1\",\"digest\":\"$2\",\"size\":$3}"
         # The registry speaks plain HTTP inside the cluster.
         registry() { oras "$@" --plain-http --registry-config "$DOCKER_CONFIG/config.json"; }

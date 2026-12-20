@@ -3270,6 +3270,26 @@ class ImageSBOMTests(unittest.TestCase):
                 self.assertFalse(Path(directory, 'result').exists(), label)
                 self.assertEqual([c for c in calls if not c.startswith('manifest fetch --oci-layout')], [], 'nothing is pushed')
 
+    def test_attach_refuses_trailing_newlines_after_the_layout_index(self):
+        """Exact through the end of the file: command substitution would drop
+        trailing line feeds, so the file itself is compared."""
+        offline = ('manifest fetch --oci-layout --format go-template --template {{.mediaType}} {{.digest}} {{.size}} '
+                   '{{.content.mediaType}} {{.content.config.mediaType}} oci@' + self.IMAGE_DIGEST)
+        index = 'the pulled OCI layout is not the single-image index the push step wrote'
+        # Whitespace parses (oras accepts it); trailing data does not.
+        for suffix, message in (('\n', index), ('\n\n', index), ('\r\n', index), (' ', index), ('\t', index),
+                                ('x', 'could not read')):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                result, calls = self.attach(directory, index=self.layout_index() + suffix)
+                self.assertEqual(result.returncode, 1, (suffix, result.stderr))
+                self.assertIn(message, result.stderr)
+                self.assertEqual(calls, [offline], 'offline only: nothing is attached, discovered or fetched')
+                self.assertFalse(Path(directory, 'result').exists())
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls = self.attach(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls[0], offline)
+
     def test_checkout_publishes_the_commit_time(self):
         text = step('source-checkout', 'clone')['script']
         for shown, code in (('1734660000', 0), ('', 1), ('17346x', 1), ('1734660000\n1', 1)):

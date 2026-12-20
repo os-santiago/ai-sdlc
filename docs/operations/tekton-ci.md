@@ -324,7 +324,9 @@ read the SBOM yet; a later slice verifies it at the release stage.
    against its blob, the media type must be the manifest's own, and
    `index.json` must be, through the end of the file, exactly the
    single-entry index crane writes (no extra, duplicate or reformatted
-   entry). Structured data is never read with line counters. Anything else, an extra layer included, fails the step. oras
+   entry, and no trailing byte, line feeds included: the file is compared
+   with `cmp`, not through a command substitution, which drops trailing
+   line feeds). Structured data is never read with line counters. Anything else, an extra layer included, fails the step. oras
    uses the registry's referrers API, or the referrers tag scheme
    (`sha256-<hex>`) where the registry lacks it. A failed attach fails the
    task, so the image run never reports an image without its SBOM.
