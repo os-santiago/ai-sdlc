@@ -145,3 +145,17 @@ func TestReviewerSeesTheDirectionOfDependencyVersionChanges(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+// An advised dependency override (issue #1531) is named as an added BOM
+// import requested by the issue, never as a downgrade or removal.
+func TestReviewerSeesAnAdvisedOverride(t *testing.T) {
+	added := project.DependencyVersionChange{Path: "pom.xml", GroupID: "io.opentelemetry", ArtifactID: "opentelemetry-bom", Managed: true, BOM: true, Added: true, To: "1.67.0"}
+	if list := dependencyVersionList([]project.DependencyVersionChange{added}); list != "pom.xml io.opentelemetry:opentelemetry-bom (advised override: BOM import added to dependencyManagement ahead of every other BOM import, as the issue's advised override names; moves all versions it manages) added at 1.67.0" {
+		t.Fatal(list)
+	}
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}, DependencyVersionChanges: []project.DependencyVersionChange{added}}})
+	text := dependencyVersionsNote("issue", verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	if !strings.Contains(text, "accepted only because the issue names exactly this advised dependency override") || strings.Contains(text, "Not an upgrade") {
+		t.Fatal(text)
+	}
+}

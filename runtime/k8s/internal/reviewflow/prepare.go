@@ -467,9 +467,16 @@ func dependencyVersionsNote(body string, b verificationflow.BehaviorProof) strin
 	}
 	note := "\n\nThe candidate changes dependency versions in pom.xml (nothing else in those files): " + dependencyVersionList(d.Summary.DependencyVersionChanges) +
 		". Judge whether this is the update the issue asks for; a release missing from the offline dependency cache would have failed the candidate run."
+	for _, c := range d.Summary.DependencyVersionChanges {
+		if c.Added {
+			note += " The added BOM import is accepted only because the issue names exactly this advised dependency override (issue #1531); dependency maintenance mode never accepts it, so a test failing on the base code shows the resolved version moved. Judge whether the import is the one the issue names."
+			break
+		}
+	}
 	var other []project.DependencyVersionChange
 	for _, c := range d.Summary.DependencyVersionChanges {
-		if !repositorytests.Upgrade(c) {
+		// An advised override's added import is named as such above.
+		if !repositorytests.Upgrade(c) && !c.Added {
 			other = append(other, c)
 		}
 	}
@@ -505,6 +512,10 @@ func dependencyVersionList(changes []project.DependencyVersionChange) string {
 		}
 		section := ""
 		switch {
+		case c.Added:
+			part := fmt.Sprintf("%s %s:%s (advised override: BOM import added to dependencyManagement ahead of every other BOM import, as the issue's advised override names; moves all versions it manages) added at %s", c.Path, c.GroupID, c.ArtifactID, c.To)
+			parts, size = append(parts, part), size+len(part)
+			continue
 		case c.Plugin:
 			section = " (build plugin, moved with the platform BOM)"
 		case c.BOM:

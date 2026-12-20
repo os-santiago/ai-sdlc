@@ -67,6 +67,11 @@ type DependencyVersionChange struct {
 	// changes with the BOM (pomplatform.go); GroupID and ArtifactID are the
 	// plugin's. It is omitted otherwise.
 	Plugin bool `json:"plugin,omitempty"`
+	// Added marks the managed BOM import an advised dependency override
+	// adds (pomoverride.go, issue #1531): From is "" and To is the BOM's
+	// release. It is omitted otherwise, so other changes and their digests
+	// are unchanged.
+	Added bool `json:"added,omitempty"`
 }
 
 // Bounds of a version update.
@@ -111,6 +116,13 @@ func ReleaseVersion(v string) bool {
 // ValidDependencyVersionChange reports whether a recorded change has the
 // shape DependencyVersionChanges produces.
 func ValidDependencyVersionChange(d DependencyVersionChange) bool {
+	if d.Added {
+		// Only an advised override adds an entry: a managed BOM import of
+		// literal coordinates at a literal release (AdvisedOverrideChange).
+		return cleanPath(d.Path) == nil && path.Base(d.Path) == "pom.xml" && overlayCoordinate.MatchString(d.GroupID) &&
+			overlayCoordinate.MatchString(d.ArtifactID) && d.Managed && d.BOM && d.From == "" && ReleaseVersion(d.To) &&
+			d.Property == "" && !d.Plugin
+	}
 	return cleanPath(d.Path) == nil && path.Base(d.Path) == "pom.xml" && coordinateText.MatchString(d.GroupID) &&
 		coordinateText.MatchString(d.ArtifactID) && coordinateText.MatchString(d.From) && d.From != d.To && (!d.BOM || d.Managed) &&
 		(d.To == "" || ReleaseVersion(d.To)) && (d.Property == "" || (d.To != "" && versionProperty(d.Property)) ||

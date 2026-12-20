@@ -374,9 +374,30 @@ dependencies under the new BOM from coordinates, without running the
 candidate's plugin
 ([candidate overlays](../operations/dependency-cache.md#candidate-overlays)).
 
+<a id="advised-dependency-overrides"></a>
+*Advised dependency overrides* (issue #1531). When the admitted issue's
+body carries exactly one marker
+`<!-- ai-sdlc-advised-override: <manifest> <groupId>:<artifactId>:<version> -->`
+(filed by the [vulnerability intake](vulnerability-intake.md#advised-dependency-overrides)),
+one more pom.xml change is accepted, for the pom.xml the marker names only
+(`project/pomoverride.go`): `project/dependencyManagement/dependencies` gains
+exactly one dependency with exactly the marker's literal `groupId`,
+`artifactId` and release `version`, `type` `pom` and `scope` `import`, no
+attributes and no other child, placed before every BOM import of the base;
+the base lists at least one BOM import and not that BOM, and nothing else in
+the POM changes. A second marker, even a malformed one, or a marker anywhere
+but on a line of its own refuses. The change is recorded as a managed `bom`
+change with `added` set (`from` empty), so the overlay resolves the candidate
+POM's BOM imports in order, the override first, and the reviewer is told the
+import was accepted only because the issue names it. It is never an upgrade
+for the dependency maintenance rule, so the pass needs a test that fails on
+the base code (the regression test asserting the resolved version). Without
+the marker every decision is unchanged.
+
 The decision summary lists every change as `dependencyVersionChanges`
 (`path`, `groupId`, `artifactId`, `managed`, `bom`, `from`, `to`, which
-is empty for a removal, `property` for a property version update, and
+is empty for a removal, `property` for a property version update,
+`added` for an advised override's import, and
 `plugin` for the plugin of a platform version move; each is omitted otherwise,
 so literal changes and their digests are unchanged). `bom` marks a managed dependency with scope
 `import`: moving it moves every version the BOM manages, and the reviewer's
