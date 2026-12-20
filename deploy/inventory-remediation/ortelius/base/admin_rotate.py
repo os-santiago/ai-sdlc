@@ -3,8 +3,9 @@
 The backend creates the admin user on first start from ADMIN_PASSWORD (Secret
 ortelius-admin-bootstrap) and prints that password to its log. This Job logs in with the final
 password (Secret ortelius-admin); if that fails, it logs in with the bootstrap password and
-changes it, so the password in the log is no longer valid. Idempotent. Prints HTTP status codes
-only, never a password or a cookie. Standard library only.
+changes it. Either way it succeeds only after checking that the final password logs in and the
+bootstrap password is rejected, so the password in the log is no longer valid. Idempotent. Prints
+HTTP status codes only, never a password or a cookie. Standard library only.
 """
 import http.cookiejar
 import json
@@ -37,12 +38,29 @@ def login(password):
     return opener, post(opener, '/auth/login', {'username': 'admin', 'password': password})
 
 
-def main():
+def verified():
+    """0 when the final password logs in and the bootstrap password does not."""
     final, bootstrap = read(FINAL), read(BOOTSTRAP)
     _, status = login(final)
+    if status != 200:
+        print('login with the final password failed: HTTP %d' % status, file=sys.stderr)
+        return 1
+    _, status = login(bootstrap)
     if status == 200:
-        print('admin already uses the final password')
-        return 0
+        print('the bootstrap password is still accepted', file=sys.stderr)
+        return 1
+    print('admin uses the final password; the bootstrap password is rejected (HTTP %d)' % status)
+    return 0
+
+
+def main():
+    final, bootstrap = read(FINAL), read(BOOTSTRAP)
+    if not final or not bootstrap or final == bootstrap:
+        print('the final and bootstrap passwords must be set and different', file=sys.stderr)
+        return 1
+    _, status = login(final)
+    if status == 200:
+        return verified()
     opener, status = login(bootstrap)
     if status != 200:
         print('bootstrap login failed: HTTP %d' % status, file=sys.stderr)
@@ -51,12 +69,7 @@ def main():
     if status != 200:
         print('change-password failed: HTTP %d' % status, file=sys.stderr)
         return 1
-    _, status = login(final)
-    if status != 200:
-        print('login with the new password failed: HTTP %d' % status, file=sys.stderr)
-        return 1
-    print('admin password rotated; the bootstrap password is no longer valid')
-    return 0
+    return verified()
 
 
 if __name__ == '__main__':

@@ -4,12 +4,12 @@
 Entry point: deploy/inventory-remediation/install.sh, which resolves the pinned kubectl
 (`./install.sh tools`) and runs this module. Standard library only.
 
-Components, applied in this order and removed in the reverse order:
+Components, applied in this order:
 
 - lightwell-sim: the SIMULATED Lightwell advisory service (examples/integrations/lightwell-sim)
-  through deploy/inventory-remediation/lightwell-sim/<platform>. The bearer token is generated
-  here and goes to the API server on stdin, into Secret lightwell-sim-token and, for the trigger,
-  remediation-trigger-lightwell. It is never printed, logged or written to disk.
+  through deploy/inventory-remediation/lightwell-sim/<platform>. One bearer token is generated
+  here for Secret lightwell-sim-token and the trigger's remediation-trigger-lightwell; it goes to
+  the API server on stdin and is never printed, logged or written to disk.
 - ortelius: Ortelius v12 (deploy/inventory-remediation/ortelius, rendered from the pinned chart),
   its generated credentials, the database preparation and admin rotation Jobs, the first OSV load,
   then the incremental loader.
@@ -19,9 +19,12 @@ Components, applied in this order and removed in the reverse order:
 - seed: publishes the SBOM of what production runs to Ortelius (tools/inventory_publish.py)
   through a temporary port-forward, from a seed file the operator writes.
 
-Commands: plan (read-only; prints the steps and can write the rendered manifests), apply
-(idempotent: server-side apply, generated Secrets created only when absent), status and
-uninstall (only objects this installer labelled, and namespaces it owns).
+Every run first renders everything and checks, read-only, that no object it would write exists
+without this installer's ownership label, that persistent credentials of an initialized stack
+are present, and that the feed origin and the cluster networks are known. Only then does `apply`
+write: namespaces are created exclusively, everything else is server-side applied, and generated
+Secrets are created on stdin. `uninstall` deletes only objects carrying the ownership label and
+retains the namespaces (and, unless --delete-data, Ortelius's data and the credentials it needs).
 """
 import argparse
 import ipaddress
@@ -46,13 +49,22 @@ MODES = ('plan', 'dry-run', 'create')
 OWNER_LABEL = 'ai-sdlc.io/installed-by'
 OWNER = 'inventory-remediation'
 COMPONENT_LABEL = 'ai-sdlc.io/inventory-remediation-component'
+# Ortelius credentials that ArangoDB's data and the rotated admin account depend on: kept by
+# uninstall while the data is kept.
+RETAIN_LABEL = 'ai-sdlc.io/retain-with-data'
+TOKEN_GENERATION_LABEL = 'ai-sdlc.io/lightwell-token-generation'
+LOG_PURGE_ANNOTATION = 'ai-sdlc.io/bootstrap-log-purged'
 FIELD_MANAGER = 'ai-sdlc-inventory-remediation'
-# The same manager as examples/integrations/remediation-trigger/create-configmaps.sh, so either
-# path can update the trigger's ConfigMaps without a conflict.
+# The same manager as examples/integrations/remediation-trigger/create-configmaps.sh.
 TRIGGER_CONFIG_MANAGER = 'ai-sdlc-remediation-trigger'
 SIM_NAMESPACE = 'lightwell-sim'
+SIM_SECRET = 'lightwell-sim-token'
+TRIGGER_SECRET = 'remediation-trigger-lightwell'
 ORTELIUS_NAMESPACE = 'ortelius'
 ORTELIUS_URL = 'http://ortelius.ortelius.svc:8080'
+ORTELIUS_SECRETS = ('arangodb', 'token-encryption', 'ortelius-admin-bootstrap', 'ortelius-admin')
+ARANGO_PVC = 'arangodata-arangodb-0'
+MODE_MARKER = 'remediation-trigger-mode'
 PRIVATE_RANGES = [ipaddress.ip_network(c) for c in
                   ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16', '127.0.0.0/8')]
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
@@ -60,6 +72,7 @@ HOST = re.compile(r'(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-
 NAMESPACE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 SEED_SCHEMA = 'ai-sdlc.inventory-remediation-seed/v1'
 ROLLOUT_TIMEOUT = '900s'
+OWNED_KINDS = 'cronjob,job,deployment,statefulset,service,configmap,secret,networkpolicy'
 
 
 class InstallError(Exception):
@@ -87,17 +100,32 @@ class Kubectl:
             raise InstallError('kubectl %s failed: %s' % (' '.join(args[:3]), (done.stderr or '').strip()[-800:]))
         return done
 
-    def exists(self, kind, name, namespace=None):
-        args = ['get', kind, name, '-o', 'name', '--ignore-not-found']
-        if namespace:
-            args += ['-n', namespace]
-        return bool(self(*args).stdout.strip())
-
-    def jsonpath(self, kind, name, path, namespace=None):
-        args = ['get', kind, name, '-o', 'jsonpath=' + path, '--ignore-not-found']
+    def _get(self, kind, name, output, namespace=None):
+        args = ['get', kind, name, '-o', output, '--ignore-not-found']
         if namespace:
             args += ['-n', namespace]
         return self(*args).stdout.strip()
+
+    def exists(self, kind, name, namespace=None):
+        return bool(self._get(kind, name, 'name', namespace))
+
+    def jsonpath(self, kind, name, path, namespace=None):
+        return self._get(kind, name, 'jsonpath=' + path, namespace)
+
+    def owner(self, kind, name, namespace=None):
+        """None when absent, else the value of the ownership label ('' when unlabelled)."""
+        out = self.jsonpath(kind, name, '{.metadata.name}|{.metadata.labels.ai-sdlc\\.io/installed-by}', namespace)
+        if not out:
+            return None
+        return out.split('|', 1)[1] if '|' in out else ''
+
+    def label(self, kind, name, key, namespace=None):
+        return self.jsonpath(kind, name, '{.metadata.labels.%s}' % key.replace('.', '\\.'), namespace)
+
+    def secret_keys(self, name, namespace):
+        """The key names of a Secret, never its values (a template that prints keys only)."""
+        out = self._get('secret', name, 'go-template={{range $k, $v := .data}}{{$k}} {{end}}', namespace)
+        return set(out.split())
 
     def apply(self, manifest, manager=FIELD_MANAGER):
         return self('apply', '--server-side', '--field-manager=' + manager, '-f', '-', stdin=manifest)
@@ -115,16 +143,24 @@ class Kubectl:
 
 def https_origin(value):
     parts = urllib.parse.urlsplit(value or '')
-    host = (parts.hostname or '')
+    try:
+        port = parts.port
+    except ValueError:
+        port = -1
+    host = parts.hostname or ''
     try:
         ipaddress.ip_address(host)
         host = ''  # a certificate for an address literal is not the supported shape
     except ValueError:
         pass
+    netloc_port = parts.netloc.rpartition(':')[2] if ':' in parts.netloc else None
     if (parts.scheme != 'https' or not HOST.fullmatch(host) or parts.username or parts.password
-            or parts.path not in ('', '/') or parts.query or parts.fragment):
-        raise InstallError('--feed-origin must be an https:// origin with a DNS host and no path')
-    return 'https://' + parts.netloc.lower()
+            or parts.path not in ('', '/') or parts.query or parts.fragment
+            or port == -1 or (port is not None and not 1 <= port <= 65535)
+            or (netloc_port is not None and not re.fullmatch(r'[1-9][0-9]{0,4}', netloc_port))):
+        raise InstallError('--feed-origin must be an https:// origin with a DNS host, an optional port 1-65535 '
+                           'and no path')
+    return 'https://' + host + ('' if port in (None, 443) else ':%d' % port)
 
 
 def cidrs(values):
@@ -132,13 +168,14 @@ def cidrs(values):
     for value in values or []:
         try:
             result.append(ipaddress.ip_network(value, strict=True))
-        except ValueError as error:
+        except (ValueError, TypeError) as error:
             raise InstallError('invalid CIDR %r: %s' % (value, error)) from None
     return result
 
 
 def uncovered(networks):
-    """The IPv4 networks that the loader's default private exceptions do not already cover."""
+    """The networks that the loader's default private exceptions do not already cover. The loader's
+    allow rule is IPv4 (0.0.0.0/0), so IPv6 networks need no exception."""
     return sorted({str(n) for n in networks if n.version == 4 and not any(n.subnet_of(p) for p in PRIVATE_RANGES)})
 
 
@@ -214,6 +251,23 @@ def load_seed(path):
 # ------------------------------------------------------------------ rendering
 
 
+def split_documents(text):
+    """The documents of a `kubectl kustomize` rendering, as text."""
+    return [d.strip('\n') + '\n' for d in re.split(r'^---\n', text, flags=re.M) if d.strip()]
+
+
+def identity(document):
+    """(kind, namespace, name) of a rendered document, from its top-level fields."""
+    kind = re.search(r'^kind: (\S+)$', document, re.M)
+    meta = re.search(r'^metadata:\n((?:  .*\n|\n)*)', document, re.M)
+    if not kind or not meta:
+        raise InstallError('cannot read the identity of a rendered document')
+    fields = dict(re.findall(r'^  (name|namespace): (\S+)$', meta.group(1), re.M))
+    if 'name' not in fields:
+        raise InstallError('a rendered %s has no name' % kind.group(1))
+    return kind.group(1), fields.get('namespace'), fields['name']
+
+
 def labels_block(component):
     return ['labels:', '  - includeSelectors: false', '    pairs:',
             '      %s: %s' % (OWNER_LABEL, OWNER), '      %s: %s' % (COMPONENT_LABEL, component)]
@@ -254,32 +308,89 @@ class Installer:
         self.k = kubectl
         self.workdir = Path(workdir)
         self.steps = []
+        self.rendered = {}
+        self.origin = None
+        self.ortelius_present = {}
 
-    # -------------------------------------------------------------- derived values
+    def selected(self, component):
+        return component in self.o.components
+
+    # -------------------------------------------------------------- read-only preparation
+
+    def preflight(self):
+        if self.o.platform == 'openshift' and not self.k('api-resources', '--api-group=route.openshift.io', '-o',
+                                                          'name').stdout.strip():
+            raise InstallError('--platform openshift but the cluster serves no route.openshift.io API')
+        if self.o.rotate_token and not (self.selected('lightwell-sim') and self.selected('trigger')):
+            raise InstallError('--rotate-token replaces the token of the service and the trigger together: select '
+                               'both components (--components lightwell-sim,trigger,...)')
+        if self.selected('trigger'):
+            if not self.o.intake_login or not LOGIN.fullmatch(self.o.intake_login):
+                raise InstallError('--intake-login must be the GitHub account of ai-sdlc-github-client (actorLogin)')
+            if not NAMESPACE.fullmatch(self.o.trigger_namespace):
+                raise InstallError('invalid --trigger-namespace')
+            required = ['ai-sdlc-github-client']
+            if self.o.trigger_mode == 'create':
+                required.append('ai-sdlc-publication-client')
+            if self.o.ortelius_login:
+                required.append('remediation-trigger-ortelius')
+            missing = [n for n in required if not self.k.exists('secret', n, self.o.trigger_namespace)]
+            if missing:
+                raise InstallError('missing Secrets in %s: %s (the AI-SDLC installer creates the ai-sdlc-* ones; '
+                                   'see docs/operations/inventory-driven-remediation.md)'
+                                   % (self.o.trigger_namespace, ', '.join(missing)))
+            trigger_config_files(self.o.trigger_mapping)
+        if self.selected('seed') and self.o.seed:
+            load_seed(self.o.seed)
 
     def feed_origin(self):
-        if self.o.feed_origin:
-            return https_origin(self.o.feed_origin)
+        """The feed's https origin. On OpenShift it is the Route's: derived from the ingress domain when the
+        service is installed in this run (and checked against the Route after apply), read from the existing
+        Route otherwise, so the trigger is never scheduled against another host."""
+        given = https_origin(self.o.feed_origin) if self.o.feed_origin else None
         if self.o.platform != 'openshift':
-            raise InstallError('--feed-origin is required on kubernetes: front Service lightwell-sim/lightwell-sim '
-                               'with an Ingress or Gateway whose certificate the trigger image trusts')
+            if not given:
+                raise InstallError('--feed-origin is required on kubernetes: front Service lightwell-sim/lightwell-sim '
+                                   'with an Ingress or Gateway whose certificate the trigger image trusts')
+            return given
+        host = self.k.jsonpath('route', 'lightwell-sim', '{.spec.host}', SIM_NAMESPACE)
+        if host:
+            actual = https_origin('https://' + host)
+            if given and given != actual:
+                raise InstallError('Route lightwell-sim serves %s, not --feed-origin %s' % (actual, given))
+            return actual
+        if not self.selected('lightwell-sim'):
+            raise InstallError('Route lightwell-sim/lightwell-sim does not exist: install lightwell-sim first')
+        if given:
+            return given
         domain = self.k.jsonpath('ingresses.config.openshift.io', 'cluster', '{.spec.domain}')
         if not HOST.fullmatch(domain or ''):
             raise InstallError('cannot read the cluster ingress domain; pass --feed-origin')
-        # The host OpenShift assigns to Route lightwell-sim in namespace lightwell-sim.
         return 'https://lightwell-sim-%s.%s' % (SIM_NAMESPACE, domain)
 
     def loader_exceptions(self):
-        extra = cidrs(self.o.exclude_cidr)
-        if self.o.platform == 'openshift':
+        """Cluster networks the OSV loader must not reach. They must be known before any write: read from
+        network.config.openshift.io on OpenShift (a failed or incomplete read stops the run), or supplied with
+        --cluster-network."""
+        networks = cidrs(self.o.cluster_network)
+        if self.o.platform == 'openshift' and not networks:
             raw = self.k('get', 'network.config.openshift.io', 'cluster', '-o', 'json', check=False)
+            status = {}
             if raw.returncode == 0:
-                status = json.loads(raw.stdout).get('status') or {}
-                extra += cidrs(status.get('serviceNetwork') or [])
-                extra += cidrs([n.get('cidr') for n in status.get('clusterNetwork') or [] if n.get('cidr')])
-        return uncovered(extra)
-
-    # -------------------------------------------------------------- renderings
+                try:
+                    status = json.loads(raw.stdout).get('status') or {}
+                except ValueError:
+                    status = {}
+            service = status.get('serviceNetwork') or []
+            pods = [n.get('cidr') for n in status.get('clusterNetwork') or [] if isinstance(n, dict)]
+            if not service or not pods or not all(pods):
+                raise InstallError('cannot read the cluster service and pod networks from network.config.openshift.io; '
+                                   'pass them with --cluster-network (repeatable)')
+            networks = cidrs(service) + cidrs(pods)
+        if not networks:
+            raise InstallError('pass the cluster service and pod networks with --cluster-network (repeatable): the '
+                               'OSV loader may reach public HTTPS only, and they must be excluded when not private')
+        return uncovered(networks + cidrs(self.o.exclude_cidr))
 
     def render_sim(self, origin):
         overlay = write_overlay(self.workdir / 'lightwell-sim', [DEPLOY / 'lightwell-sim' / self.o.platform],
@@ -294,15 +405,13 @@ class Installer:
                if self.o.platform == 'kubernetes' else []))
         return self.k.kustomize(overlay)
 
-    def render_ortelius(self, part):
+    def render_ortelius(self, part, exceptions=()):
         platform = DEPLOY / 'ortelius' / 'platform' / self.o.platform
         patches = []
-        if part == 'base':
-            exceptions = self.loader_exceptions()
-            if exceptions:
-                patches.append(({'kind': 'NetworkPolicy', 'name': 'osv-loader-egress-https'},
-                                [{'op': 'add', 'path': '/spec/egress/0/to/0/ipBlock/except/-', 'value': c}
-                                 for c in exceptions]))
+        if part == 'base' and exceptions:
+            patches.append(({'kind': 'NetworkPolicy', 'name': 'osv-loader-egress-https'},
+                            [{'op': 'add', 'path': '/spec/egress/0/to/0/ipBlock/except/-', 'value': c}
+                             for c in exceptions]))
         overlay = write_overlay(self.workdir / ('ortelius-' + part), [DEPLOY / 'ortelius' / part], [platform],
                                 namespace=ORTELIUS_NAMESPACE, component='ortelius', patches=patches)
         return self.k.kustomize(overlay)
@@ -335,173 +444,273 @@ class Installer:
                 'data': {key: Path(path).read_text() for key, path in sorted(files.items())}})
         return '\n---\n'.join(json.dumps(d, indent=1, sort_keys=True) for d in documents) + '\n'
 
-    # -------------------------------------------------------------- secrets
-
-    def secret_document(self, namespace, name, data, component):
-        return json.dumps({'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
-                           'metadata': {'name': name, 'namespace': namespace,
-                                        'labels': {OWNER_LABEL: OWNER, COMPONENT_LABEL: component}},
-                           'stringData': data})
-
-    def put_secret(self, namespace, name, data, component, replace=False):
-        """create (or replace) from stdin. `kubectl apply` would copy the values into the
-        last-applied-configuration annotation, so it is never used for Secrets."""
-        self.k('replace' if replace else 'create', '-f', '-',
-               stdin=self.secret_document(namespace, name, data, component))
-
-    def lightwell_token(self, apply):
-        """One token for the service and the trigger. Kept when every Secret that needs it exists."""
-        holders = [(SIM_NAMESPACE, 'lightwell-sim-token')] if 'lightwell-sim' in self.o.components else []
-        if 'trigger' in self.o.components:
-            holders.append((self.o.trigger_namespace, 'remediation-trigger-lightwell'))
-        present = {h: self.k.exists('secret', h[1], h[0]) for h in holders}
-        if present and all(present.values()) and not self.o.rotate_token:
-            self.steps.append('keep the existing Lightwell token Secrets (%s)' % ', '.join('%s/%s' % h for h in holders))
-            return
-        if set(holders) == {(self.o.trigger_namespace, 'remediation-trigger-lightwell')} and not present[holders[0]]:
-            raise InstallError('the trigger needs Secret remediation-trigger-lightwell; install it together with '
-                               'lightwell-sim (--components lightwell-sim,trigger) so both get the same token')
-        self.steps.append('generate one Lightwell token into %s (never printed)' % ', '.join('%s/%s' % h for h in holders))
-        if apply:
-            token = secrets.token_urlsafe(32)
-            for namespace, name in holders:
-                component = 'lightwell-sim' if namespace == SIM_NAMESPACE else 'trigger'
-                self.put_secret(namespace, name, {'token': token}, component, replace=present[(namespace, name)])
-
-    def ortelius_secrets(self, apply):
-        wanted = {
-            'arangodb': lambda: {'DBPassword': secrets.token_hex(20), 'DBUserName': 'root',
-                                 'DBHost': 'arangodb.%s.svc.cluster.local' % ORTELIUS_NAMESPACE, 'DBPort': '8529',
-                                 'DBName': 'vulnmgt'},
-            'token-encryption': lambda: {'TokenEncryptionKey': secrets.token_hex(20)},
-            'ortelius-admin-bootstrap': lambda: {'password': secrets.token_hex(20)},
-            'ortelius-admin': lambda: {'username': 'admin', 'password': secrets.token_hex(20)},
-        }
-        for name, generate in wanted.items():
-            if self.k.exists('secret', name, ORTELIUS_NAMESPACE):
-                self.steps.append('keep Secret %s/%s' % (ORTELIUS_NAMESPACE, name))
-                continue
-            self.steps.append('generate Secret %s/%s (never printed)' % (ORTELIUS_NAMESPACE, name))
-            if apply:
-                self.put_secret(ORTELIUS_NAMESPACE, name, generate(), 'ortelius')
-
-    # -------------------------------------------------------------- preflight
-
-    def preflight(self):
-        if self.o.platform == 'openshift' and not self.k('api-resources', '--api-group=route.openshift.io', '-o',
-                                                          'name').stdout.strip():
-            raise InstallError('--platform openshift but the cluster serves no route.openshift.io API')
-        if 'trigger' in self.o.components:
-            if not self.o.intake_login or not LOGIN.fullmatch(self.o.intake_login):
-                raise InstallError('--intake-login must be the GitHub account of ai-sdlc-github-client (actorLogin)')
-            if not NAMESPACE.fullmatch(self.o.trigger_namespace):
-                raise InstallError('invalid --trigger-namespace')
-            required = ['ai-sdlc-github-client']
-            if self.o.trigger_mode == 'create':
-                required.append('ai-sdlc-publication-client')
-            if self.o.ortelius_login:
-                required.append('remediation-trigger-ortelius')
-            missing = [n for n in required if not self.k.exists('secret', n, self.o.trigger_namespace)]
-            if missing:
-                raise InstallError('missing Secrets in %s: %s (the AI-SDLC installer creates the ai-sdlc-* ones; '
-                                   'see docs/operations/inventory-driven-remediation.md)'
-                                   % (self.o.trigger_namespace, ', '.join(missing)))
-            trigger_config_files(self.o.trigger_mapping)
-        if 'seed' in self.o.components and self.o.seed:
-            load_seed(self.o.seed)
-
-    # -------------------------------------------------------------- run
-
-    def run(self, apply):
-        self.preflight()
+    def prepare(self):
+        """Render everything this run would write, before any write."""
         origin = None
-        if 'lightwell-sim' in self.o.components or 'trigger' in self.o.components:
-            origin = self.feed_origin()
+        if self.selected('lightwell-sim') or self.selected('trigger'):
+            origin = self.origin = self.feed_origin()
             self.steps.append('feed origin ' + origin)
-        if 'lightwell-sim' in self.o.components:
-            self.sim(origin, apply)
-        if 'ortelius' in self.o.components:
-            self.ortelius(apply)
-        if 'trigger' in self.o.components:
-            self.trigger(origin, apply)
-        if 'seed' in self.o.components:
-            self.seed(apply)
-        return self.steps
-
-    def save(self, name, manifest):
+        if self.selected('lightwell-sim'):
+            self.rendered['lightwell-sim'] = self.render_sim(origin)
+        if self.selected('ortelius'):
+            exceptions = self.loader_exceptions()
+            if exceptions:
+                self.steps.append('exclude cluster networks from the OSV loader egress: ' + ', '.join(exceptions))
+            self.rendered['ortelius'] = self.render_ortelius('base', exceptions)
+            self.rendered['ortelius-osv-initial-load'] = self.render_ortelius('osv-initial-load')
+            self.rendered['ortelius-osv-cronjob'] = self.render_ortelius('osv-cronjob')
+        if self.selected('trigger'):
+            self.rendered['trigger'] = self.render_trigger(origin)
+            self.rendered['trigger-configmaps'] = self.trigger_configmaps()
         if self.o.output:
             out = Path(self.o.output)
             out.mkdir(parents=True, exist_ok=True)
-            (out / name).write_text(manifest)
+            for name, text in self.rendered.items():
+                (out / (name + '.yaml')).write_text(text)
+        return origin
 
-    def sim(self, origin, apply):
-        manifest = self.render_sim(origin)
-        self.save('lightwell-sim.yaml', manifest)
+    def written_objects(self):
+        """(kind, namespace, name) of every object this run may write."""
+        objects = set()
+        for name, text in self.rendered.items():
+            if name == 'trigger-configmaps':
+                for document in text.split('\n---\n'):
+                    meta = json.loads(document)['metadata']
+                    objects.add(('ConfigMap', meta['namespace'], meta['name']))
+            else:
+                objects.update(identity(d) for d in split_documents(text))
+        if self.selected('lightwell-sim'):
+            objects.add(('Secret', SIM_NAMESPACE, SIM_SECRET))
+        if self.selected('trigger'):
+            objects.add(('Secret', self.o.trigger_namespace, TRIGGER_SECRET))
+            objects.add(('ConfigMap', self.o.trigger_namespace, MODE_MARKER))
+        if self.selected('ortelius'):
+            objects.update(('Secret', ORTELIUS_NAMESPACE, n) for n in ORTELIUS_SECRETS)
+        return objects
+
+    def check_ownership(self):
+        """Refuse, before any write, an existing object this run would write that the installer did not create.
+        Server-side apply would otherwise adopt it (and uninstall would later delete it)."""
+        foreign = []
+        for kind, namespace, name in sorted(self.written_objects(), key=lambda o: (o[0], o[1] or '', o[2])):
+            owner = self.k.owner(kind.lower(), name, namespace)
+            if owner is not None and owner != OWNER:
+                foreign.append('%s %s%s' % (kind, namespace + '/' if namespace else '', name))
+        if foreign:
+            raise InstallError('these objects exist but were not created by this installer, so it will not change '
+                               'or adopt them: %s. Remove or rename them, or install into a cluster without them'
+                               % ', '.join(foreign))
+
+    def ortelius_initialized(self):
+        return (self.k.exists('pvc', ARANGO_PVC, ORTELIUS_NAMESPACE)
+                or self.k.exists('statefulset', 'arangodb', ORTELIUS_NAMESPACE)
+                or self.k.exists('job', 'ortelius-admin-rotate', ORTELIUS_NAMESPACE))
+
+    def check_credentials(self):
+        """Ortelius: an initialized stack must keep its credentials (ArangoDB stores the root password on its
+        volume; the admin account was rotated to ortelius-admin). Generating new ones would report success with
+        unusable access, so a missing one stops the run with a recovery path."""
+        if not self.selected('ortelius'):
+            return
+        present = {n: self.k.exists('secret', n, ORTELIUS_NAMESPACE) for n in ORTELIUS_SECRETS}
+        if not all(present.values()) and self.ortelius_initialized():
+            missing = [n for n, ok in present.items() if not ok]
+            raise InstallError('Ortelius is initialized (its data volume, database or admin rotation exists) but these '
+                               'Secrets are missing in %s: %s. Restore them from your backup, or start over: '
+                               'uninstall --delete-data, then apply' % (ORTELIUS_NAMESPACE, ', '.join(missing)))
+        if present['arangodb'] and 'arangosh.conf' not in self.k.secret_keys('arangodb', ORTELIUS_NAMESPACE):
+            raise InstallError('Secret %s/arangodb has no arangosh.conf key (created by an older installer); restore '
+                               'a complete one or start over with uninstall --delete-data' % ORTELIUS_NAMESPACE)
+        self.ortelius_present = present
+
+    def token_plan(self):
+        """What to do with the shared Lightwell token: 'keep', 'sim-only' or 'both'. Both Secrets carry the same
+        non-secret generation label, so a partial write is detected and never kept."""
+        if not (self.selected('lightwell-sim') or self.selected('trigger')):
+            return None
+        sim_gen = self.k.label('secret', SIM_SECRET, TOKEN_GENERATION_LABEL, SIM_NAMESPACE)
+        sim = self.k.exists('secret', SIM_SECRET, SIM_NAMESPACE)
+        if self.o.rotate_token:
+            return 'both'
+        if not self.selected('trigger'):
+            return 'keep' if sim else 'sim-only'
+        trigger = self.k.exists('secret', TRIGGER_SECRET, self.o.trigger_namespace)
+        trigger_gen = self.k.label('secret', TRIGGER_SECRET, TOKEN_GENERATION_LABEL, self.o.trigger_namespace)
+        if sim and trigger and sim_gen and sim_gen == trigger_gen:
+            return 'keep'
+        if not self.selected('lightwell-sim'):
+            raise InstallError('the trigger and the simulated service do not hold the same token generation (missing '
+                               'or partly written Secrets); run with --components lightwell-sim,trigger so both get '
+                               'a new one')
+        return 'both'
+
+    # -------------------------------------------------------------- writes
+
+    def put_secret(self, namespace, name, data, component, labels=None):
+        """create (or replace an owned one) from stdin. `kubectl apply` would copy the values into the
+        last-applied-configuration annotation, so it is never used for Secrets; kubectl's own diagnostics
+        are not relayed because they may echo the submitted document."""
+        verb = 'replace' if self.k.exists('secret', name, namespace) else 'create'
+        document = json.dumps({'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
+                               'metadata': {'name': name, 'namespace': namespace,
+                                            'labels': dict({OWNER_LABEL: OWNER, COMPONENT_LABEL: component},
+                                                           **(labels or {}))},
+                               'stringData': data})
+        done = self.k(verb, '-f', '-', stdin=document, check=False)
+        if done.returncode != 0:
+            raise InstallError('kubectl %s of Secret %s/%s failed (exit %d); its output is not shown because it may '
+                               'echo the submitted values' % (verb, namespace, name, done.returncode))
+
+    def write_tokens(self, plan):
+        generation = secrets.token_hex(8)
+        token = secrets.token_urlsafe(32)
+        holders = [(SIM_NAMESPACE, SIM_SECRET, 'lightwell-sim')]
+        if plan == 'both':
+            holders.append((self.o.trigger_namespace, TRIGGER_SECRET, 'trigger'))
+        for namespace, name, component in holders:
+            self.put_secret(namespace, name, {'token': token}, component, {TOKEN_GENERATION_LABEL: generation})
+
+    def ensure_namespaces(self, text, apply):
+        """Create missing namespaces exclusively (`kubectl create`), so an existing one is never adopted; the
+        ownership check already refused an existing namespace the installer did not create."""
+        rest = []
+        for document in split_documents(text):
+            kind, _, name = identity(document)
+            if kind != 'Namespace':
+                rest.append(document)
+                continue
+            if self.k.exists('namespace', name):
+                self.steps.append('namespace %s exists and is owned by this installer' % name)
+                rest.append(document)
+            else:
+                self.steps.append('create namespace %s' % name)
+                if apply:
+                    self.k('create', '-f', '-', stdin=document)
+        return '---\n'.join(rest)
+
+    def run(self, apply):
+        self.preflight()
+        self.prepare()
+        self.check_ownership()
+        self.check_credentials()
+        token = self.token_plan()
+        if self.selected('lightwell-sim'):
+            self.sim(apply, token)
+        if self.selected('ortelius'):
+            self.ortelius(apply)
+        if self.selected('trigger'):
+            self.trigger(apply, token)
+        if self.selected('seed'):
+            self.seed(apply)
+        return self.steps
+
+    def describe_token(self, token):
+        if token == 'keep':
+            self.steps.append('keep the Lightwell token Secrets (same generation)')
+        elif token == 'sim-only':
+            self.steps.append('generate a Lightwell token into %s/%s (never printed)' % (SIM_NAMESPACE, SIM_SECRET))
+        elif token == 'both':
+            self.steps.append('generate one Lightwell token into %s/%s and %s/%s (never printed)'
+                              % (SIM_NAMESPACE, SIM_SECRET, self.o.trigger_namespace, TRIGGER_SECRET))
+
+    def sim(self, apply, token):
+        manifest = self.ensure_namespaces(self.rendered['lightwell-sim'], apply)
         self.steps.append('apply lightwell-sim (%s overlay) in namespace %s' % (self.o.platform, SIM_NAMESPACE))
-        if apply:
-            self.k.apply(manifest)
-        self.lightwell_token(apply)
-        if apply:
-            self.k('-n', SIM_NAMESPACE, 'rollout', 'status', 'deployment/lightwell-sim', '--timeout=' + ROLLOUT_TIMEOUT)
-            if self.o.platform == 'openshift':
-                host = self.k.jsonpath('route', 'lightwell-sim', '{.spec.host}', SIM_NAMESPACE)
-                if 'https://' + host != origin:
-                    raise InstallError('Route lightwell-sim has host %s, not the expected %s; pass --feed-origin'
-                                       % (host, origin))
+        self.describe_token(token)
+        if not apply:
+            return
+        self.k.apply(manifest)
+        if token in ('sim-only', 'both'):
+            self.write_tokens(token)
+        self.k('-n', SIM_NAMESPACE, 'rollout', 'status', 'deployment/lightwell-sim', '--timeout=' + ROLLOUT_TIMEOUT)
+        if self.o.platform == 'openshift':
+            host = self.k.jsonpath('route', 'lightwell-sim', '{.spec.host}', SIM_NAMESPACE)
+            if not host or https_origin('https://' + host) != self.origin:
+                raise InstallError('Route lightwell-sim has host %s, not the expected %s; pass --feed-origin'
+                                   % (host or '(none)', self.origin))
 
     def ortelius(self, apply):
-        base = self.render_ortelius('base')
-        self.save('ortelius.yaml', base)
-        # The namespace first, so the generated Secrets can be created before the workloads start.
-        self.steps.append('apply namespace %s' % ORTELIUS_NAMESPACE)
-        if apply:
-            namespace = [d for d in base.split('\n---\n') if re.search(r'^kind: Namespace$', d, re.M)]
-            self.k.apply(namespace[0] if namespace else '')
-        self.ortelius_secrets(apply)
+        base = self.ensure_namespaces(self.rendered['ortelius'], apply)
+        missing = [n for n, ok in self.ortelius_present.items() if not ok]
+        for name in ORTELIUS_SECRETS:
+            self.steps.append(('generate Secret %s/%s (never printed)' if name in missing else
+                               'keep Secret %s/%s') % (ORTELIUS_NAMESPACE, name))
         self.steps.append('apply Ortelius (ArangoDB, API, frontend, NetworkPolicies, db-init and admin-rotate Jobs)')
         if apply:
+            values = {}
+            if 'arangodb' in missing:
+                root = secrets.token_hex(20)
+                values['arangodb'] = {
+                    'DBPassword': root, 'DBUserName': 'root', 'DBPort': '8529', 'DBName': 'vulnmgt',
+                    'DBHost': 'arangodb.%s.svc.cluster.local' % ORTELIUS_NAMESPACE,
+                    # Read by the db-init Job from a mounted file, so the password never enters a process argv.
+                    'arangosh.conf': '[server]\nendpoint = tcp://arangodb:8529\nusername = root\npassword = %s\n'
+                                     'database = vulnmgt\n' % root}
+            bootstrap, final = secrets.token_hex(20), secrets.token_hex(20)
+            values['token-encryption'] = {'TokenEncryptionKey': secrets.token_hex(20)}
+            values['ortelius-admin-bootstrap'] = {'password': bootstrap}
+            values['ortelius-admin'] = {'username': 'admin', 'password': final}
+            for name in missing:
+                self.put_secret(ORTELIUS_NAMESPACE, name, values[name], 'ortelius', {RETAIN_LABEL: 'true'})
             self.k.apply(base)
             for workload in ('statefulset/arangodb', 'deployment/ortelius', 'deployment/frontend'):
                 self.k('-n', ORTELIUS_NAMESPACE, 'rollout', 'status', workload, '--timeout=' + ROLLOUT_TIMEOUT)
             for job in ('ortelius-db-init', 'ortelius-admin-rotate'):
                 self.k('-n', ORTELIUS_NAMESPACE, 'wait', '--for=condition=complete', 'job/' + job, '--timeout=900s')
+        self.steps.append('restart the Ortelius API once after the admin rotation, so the pod log that holds the '
+                          'bootstrap password is discarded')
+        if apply:
+            self.purge_bootstrap_log()
         cronjob = self.k.exists('cronjob', 'osvdev-job', ORTELIUS_NAMESPACE)
         if cronjob:
             self.steps.append('re-apply the incremental OSV loader CronJob (initial load already done)')
             if apply:
-                self.k.apply(self.render_ortelius('osv-cronjob'))
+                self.k.apply(self.rendered['ortelius-osv-cronjob'])
             return
         self.steps.append('apply the initial OSV load Job, then the incremental CronJob once it completes')
         if not apply:
-            self.save('ortelius-osv-initial-load.yaml', self.render_ortelius('osv-initial-load'))
-            self.save('ortelius-osv-cronjob.yaml', self.render_ortelius('osv-cronjob'))
             return
-        self.k.apply(self.render_ortelius('osv-initial-load'))
+        self.k.apply(self.rendered['ortelius-osv-initial-load'])
         if self.o.osv_wait_minutes:
             self.k('-n', ORTELIUS_NAMESPACE, 'wait', '--for=condition=complete', 'job/osvdev-initial-load',
                    '--timeout=%ds' % (60 * self.o.osv_wait_minutes))
         if self.k.jsonpath('job', 'osvdev-initial-load', '{.status.succeeded}', ORTELIUS_NAMESPACE) == '1':
-            self.k.apply(self.render_ortelius('osv-cronjob'))
+            self.k.apply(self.rendered['ortelius-osv-cronjob'])
             self.steps.append('initial OSV load complete; incremental CronJob applied')
         else:
             self.steps.append('initial OSV load still running (about 45 minutes): run apply again after it '
                               'completes to add the incremental CronJob (status shows progress)')
 
-    def trigger(self, origin, apply):
-        if 'lightwell-sim' not in self.o.components:
-            self.lightwell_token(apply)
-        manifest = self.render_trigger(origin)
-        configmaps = self.trigger_configmaps()
-        self.save('trigger.yaml', manifest)
-        self.save('trigger-configmaps.yaml', configmaps)
+    def purge_bootstrap_log(self):
+        """The backend prints the bootstrap password once, when it creates the admin user (upstream
+        restapi/modules/auth/bootstrap.go, no option to silence it). After the rotation Job made that value
+        useless, one restart replaces the pod, and the kubelet discards that pod's log."""
+        uid = self.k.jsonpath('job', 'ortelius-admin-rotate', '{.metadata.uid}', ORTELIUS_NAMESPACE)
+        done = self.k.jsonpath('deployment', 'ortelius',
+                               '{.spec.template.metadata.annotations.ai-sdlc\\.io/bootstrap-log-purged}',
+                               ORTELIUS_NAMESPACE)
+        if not uid or done == uid:
+            return
+        patch = json.dumps({'spec': {'template': {'metadata': {'annotations': {LOG_PURGE_ANNOTATION: uid}}}}})
+        self.k('-n', ORTELIUS_NAMESPACE, 'patch', 'deployment', 'ortelius', '--type=merge', '-p', patch)
+        self.k('-n', ORTELIUS_NAMESPACE, 'rollout', 'status', 'deployment/ortelius', '--timeout=' + ROLLOUT_TIMEOUT)
+
+    def trigger(self, apply, token):
+        if not self.selected('lightwell-sim'):
+            self.describe_token(token)
         self.steps.append('apply the trigger code and configuration ConfigMaps in %s (server-side, manager %s)'
                           % (self.o.trigger_namespace, TRIGGER_CONFIG_MANAGER))
         self.steps.append('apply the remediation trigger (%s overlay, mode %s, %s) in %s' % (
             self.o.platform, self.o.trigger_mode, 'scheduled' if self.o.enable_schedule else 'suspended',
             self.o.trigger_namespace))
-        if apply:
-            self.k.apply(configmaps, manager=TRIGGER_CONFIG_MANAGER)
-            self.k.apply(manifest)
+        if not apply:
+            return
+        self.k.apply(self.rendered['trigger-configmaps'], manager=TRIGGER_CONFIG_MANAGER)
+        self.k.apply(self.rendered['trigger'])
+        if self.o.trigger_mode == 'plan':
+            # A marker left by an earlier dry-run or create install would misreport the mode.
+            self.k('-n', self.o.trigger_namespace, 'delete', 'configmap', MODE_MARKER, '-l',
+                   '%s=%s' % (OWNER_LABEL, OWNER), '--ignore-not-found')
 
     def seed(self, apply):
         if not self.o.seed:
@@ -532,12 +741,12 @@ class Installer:
 
     def status(self):
         report = {}
-        if 'lightwell-sim' in self.o.components:
+        if self.selected('lightwell-sim'):
             report['lightwell-sim'] = {
                 'ready': self.k.jsonpath('deployment', 'lightwell-sim', '{.status.readyReplicas}', SIM_NAMESPACE) or '0',
                 'route': self.k.jsonpath('route', 'lightwell-sim', '{.spec.host}', SIM_NAMESPACE)
                 if self.o.platform == 'openshift' else None}
-        if 'ortelius' in self.o.components:
+        if self.selected('ortelius'):
             ready = {w: self.k.jsonpath(w.split('/')[0], w.split('/')[1], '{.status.readyReplicas}',
                                         ORTELIUS_NAMESPACE) or '0'
                      for w in ('statefulset/arangodb', 'deployment/ortelius', 'deployment/frontend')}
@@ -545,7 +754,7 @@ class Installer:
                     for j in ('ortelius-db-init', 'ortelius-admin-rotate', 'osvdev-initial-load')}
             report['ortelius'] = {'ready': ready, 'jobsSucceeded': jobs,
                                   'incrementalLoader': self.k.exists('cronjob', 'osvdev-job', ORTELIUS_NAMESPACE)}
-        if 'trigger' in self.o.components:
+        if self.selected('trigger'):
             params = self.k.jsonpath('configmap', 'remediation-trigger-params', '{.data}', self.o.trigger_namespace)
             report['trigger'] = {
                 'suspend': self.k.jsonpath('cronjob', 'remediation-trigger', '{.spec.suspend}', self.o.trigger_namespace),
@@ -555,25 +764,47 @@ class Installer:
         return report
 
     def uninstall(self, apply):
-        if 'trigger' in self.o.components:
-            selector = '%s=%s,%s=trigger' % (OWNER_LABEL, OWNER, COMPONENT_LABEL)
-            self.steps.append('delete the trigger objects labelled %s in %s' % (selector, self.o.trigger_namespace))
-            if apply:
-                self.k('-n', self.o.trigger_namespace, 'delete', 'cronjob,networkpolicy,configmap,secret',
-                       '-l', selector, '--ignore-not-found', '--wait=true')
-        for component, namespace in (('ortelius', ORTELIUS_NAMESPACE), ('lightwell-sim', SIM_NAMESPACE)):
-            if component not in self.o.components:
-                continue
-            owner = self.k.jsonpath('namespace', namespace, '{.metadata.labels.ai-sdlc\\.io/installed-by}')
+        """Delete only objects carrying the ownership label; namespaces are retained. Ortelius's data volume and
+        the credentials it depends on are retained too unless --delete-data."""
+        owner = '%s=%s' % (OWNER_LABEL, OWNER)
+        plan = []
+        if self.selected('trigger'):
+            plan.append((self.o.trigger_namespace, 'trigger', OWNED_KINDS))
+        if self.selected('ortelius'):
+            plan.append((ORTELIUS_NAMESPACE, 'ortelius', OWNED_KINDS))
+        if self.selected('lightwell-sim'):
+            plan.append((SIM_NAMESPACE, 'lightwell-sim',
+                         OWNED_KINDS + (',route' if self.o.platform == 'openshift' else '')))
+        for namespace, component, kinds in plan:
             if not self.k.exists('namespace', namespace):
-                self.steps.append('namespace %s is already gone' % namespace)
-            elif owner != OWNER:
-                self.steps.append('keep namespace %s: this installer did not create it' % namespace)
-            else:
-                self.steps.append('delete namespace %s (with its data)' % namespace)
-                if apply:
-                    self.k('delete', 'namespace', namespace, '--ignore-not-found', '--wait=true', '--timeout=600s')
+                self.steps.append('namespace %s does not exist' % namespace)
+                continue
+            selector = '%s,%s=%s' % (owner, COMPONENT_LABEL, component)
+            if component == 'ortelius' and not self.o.delete_data:
+                selector += ',%s!=true' % RETAIN_LABEL
+            self.steps.append('delete %s labelled %s in %s' % (kinds, selector, namespace))
+            if apply:
+                self.k('-n', namespace, 'delete', kinds, '-l', selector, '--ignore-not-found', '--wait=true')
+            if component == 'ortelius':
+                if self.o.delete_data:
+                    self.delete_data(apply)
+                else:
+                    self.steps.append('retain PVC %s/%s and the Secrets labelled %s=true (the data and its '
+                                      'credentials); uninstall --delete-data removes them' % (
+                                          ORTELIUS_NAMESPACE, ARANGO_PVC, RETAIN_LABEL))
+            self.steps.append('retain namespace %s' % namespace)
         return self.steps
+
+    def delete_data(self, apply):
+        """The ArangoDB claim carries no label (StatefulSet claim templates), so it is deleted by name, and only in
+        a namespace this installer created."""
+        if self.k.owner('namespace', ORTELIUS_NAMESPACE) != OWNER:
+            self.steps.append('keep PVC %s/%s: namespace %s was not created by this installer'
+                              % (ORTELIUS_NAMESPACE, ARANGO_PVC, ORTELIUS_NAMESPACE))
+            return
+        self.steps.append('delete PVC %s/%s (the Ortelius data)' % (ORTELIUS_NAMESPACE, ARANGO_PVC))
+        if apply:
+            self.k('-n', ORTELIUS_NAMESPACE, 'delete', 'pvc', ARANGO_PVC, '--ignore-not-found', '--wait=true')
 
 
 class free_port:
@@ -622,10 +853,11 @@ def parser():
                    help='comma-separated subset of %s (default: all)' % ', '.join(COMPONENTS))
     p.add_argument('--kubectl', default=os.environ.get('AI_SDLC_KUBECTL') or 'kubectl')
     p.add_argument('--feed-origin', help='https:// origin of the simulated feed (required on kubernetes; on '
-                   'OpenShift derived from the cluster ingress domain)')
+                   'OpenShift the Route\'s, derived from the cluster ingress domain)')
     p.add_argument('--ingress-namespace', default='ingress-nginx',
                    help='kubernetes: namespace of the ingress controller that fronts lightwell-sim')
-    p.add_argument('--rotate-token', action='store_true', help='generate a new Lightwell token even if one exists')
+    p.add_argument('--rotate-token', action='store_true',
+                   help='generate a new Lightwell token for the service and the trigger (select both components)')
     p.add_argument('--trigger-namespace', default='ai-sdlc-runtime',
                    help='namespace with the installer-managed GitHub Secrets (default ai-sdlc-runtime)')
     p.add_argument('--intake-login', help='GitHub account of ai-sdlc-github-client (its actorLogin)')
@@ -638,12 +870,16 @@ def parser():
     p.add_argument('--ortelius-login', action='store_true',
                    help='trigger logs in to Ortelius (needs Secret remediation-trigger-ortelius)')
     p.add_argument('--ortelius-user', default='remediation-trigger')
-    p.add_argument('--exclude-cidr', action='append', help='extra network the OSV loader must not reach '
-                   '(the cluster service and pod networks; read automatically on OpenShift)')
+    p.add_argument('--cluster-network', action='append',
+                   help='the cluster service and pod networks (repeatable): required on kubernetes, read from '
+                   'network.config.openshift.io on OpenShift when not given')
+    p.add_argument('--exclude-cidr', action='append', help='any other network the OSV loader must not reach')
     p.add_argument('--osv-wait-minutes', type=int, default=0,
                    help='wait this long for the initial OSV load before returning (default 0: do not wait)')
     p.add_argument('--seed', help='seed file (%s): releases and SBOMs to publish' % SEED_SCHEMA)
-    p.add_argument('--output', help='plan: also write the rendered manifests to this directory')
+    p.add_argument('--delete-data', action='store_true',
+                   help='uninstall: also delete the Ortelius data volume and its credentials')
+    p.add_argument('--output', help='plan or apply: also write the rendered manifests to this directory')
     return p
 
 

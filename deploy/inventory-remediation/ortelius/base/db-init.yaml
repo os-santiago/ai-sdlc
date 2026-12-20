@@ -1,6 +1,7 @@
 # Prepares the Ortelius database (db-init.js): the lazy CVE edge marker and the skipped OSV
 # ecosystems. Retries until the backend has created its collections. Uses the pinned ArangoDB image
-# for arangosh; the root password comes from Secret arangodb by reference and stays in the pod.
+# for arangosh. The connection, root password included, is read from the arangosh.conf key of Secret
+# arangodb, mounted as a file: the password never enters an environment variable or a process argv.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -27,20 +28,11 @@ spec:
         - name: arangosh
           image: docker.io/library/arangodb@sha256:c9e1107262f21ebc3b09ac9b3b3dcf70ad99a29f65a3b88ec087bd5d886a2cec
           imagePullPolicy: IfNotPresent
-          command: ["sh", "-c"]
-          args:
-            - >-
-              exec arangosh --quiet --server.endpoint tcp://arangodb:8529 --server.username root
-              --server.password "$ARANGO_ROOT_PASSWORD" --server.database vulnmgt
-              --javascript.execute /opt/ortelius-db-init/db-init.js
+          command: ["arangosh", "--configuration", "/etc/ortelius-db-init/arangosh.conf", "--quiet",
+                    "--javascript.execute", "/opt/ortelius-db-init/db-init.js"]
           env:
             - name: HOME
               value: /tmp
-            - name: ARANGO_ROOT_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: arangodb
-                  key: DBPassword
           resources:
             requests: {cpu: 50m, memory: 128Mi}
             limits: {cpu: 500m, memory: 512Mi}
@@ -53,9 +45,19 @@ spec:
             - name: script
               mountPath: /opt/ortelius-db-init
               readOnly: true
+            - name: connection
+              mountPath: /etc/ortelius-db-init
+              readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: connection
+          secret:
+            secretName: arangodb
+            defaultMode: 0440
+            items:
+              - key: arangosh.conf
+                path: arangosh.conf
         - name: script
           configMap:
             name: ortelius-db-init

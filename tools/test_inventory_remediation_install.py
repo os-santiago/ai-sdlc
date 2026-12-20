@@ -9,6 +9,7 @@ the committed Ortelius render (re-rendered from the pinned chart when Helm and t
 available; INVENTORY_REMEDIATION_REQUIRE_RENDER=1 turns that skip into a failure).
 """
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -35,6 +36,12 @@ DOMAIN = 'apps.cluster.example.test'
 ORIGIN = 'https://lightwell-sim-lightwell-sim.' + DOMAIN
 
 
+NETWORK = {'status': {'serviceNetwork': ['172.30.0.0/16'], 'clusterNetwork': [{'cidr': '10.128.0.0/14'}]}}
+OWNED = {'ai-sdlc.io/installed-by': 'inventory-remediation'}
+ALIASES = {'pvc': 'persistentvolumeclaim'}
+MARKER = 'synthetic-stderr-marker-7f3a'
+
+
 class Done:
     def __init__(self, stdout='', returncode=0, stderr=''):
         self.stdout, self.returncode, self.stderr = stdout, returncode, stderr
@@ -51,15 +58,36 @@ class FakeForward:
         return 0
 
 
-class FakeKubectl(inst.Kubectl):
-    """Cluster state: existing objects as (kind, namespace, name); jsonpath answers by (kind, name, path)."""
+def matches(labels, selector):
+    for term in selector.split(','):
+        if '!=' in term:
+            key, value = term.split('!=')
+            if labels.get(key) == value:
+                return False
+        else:
+            key, value = term.split('=')
+            if labels.get(key) != value:
+                return False
+    return True
 
-    def __init__(self, objects=(), answers=None, network=None, routes=True):
+
+class FakeKubectl(inst.Kubectl):
+    """Cluster state: objects {(kind, namespace, name): {'labels': {}, 'keys': set()}} (kind lower-case;
+    tuples given as a set are unlabelled, i.e. not the installer's); other jsonpath answers by (kind, name,
+    path). `apply` and `create` record what they write, `delete` honours names and label selectors."""
+
+    def __init__(self, objects=(), answers=None, network=NETWORK, routes=True, after_apply=None,
+                 fail_secret_writes=False):
         super().__init__(overlay.KUBECTL)
-        self.objects = set(objects)
+        self.objects = {}
+        for item in objects:
+            meta = objects[item] if isinstance(objects, dict) else {}
+            self.objects[item] = {'labels': dict(meta.get('labels', {})), 'keys': set(meta.get('keys', ()))}
         self.answers = dict(answers or {})
         self.network = network
         self.routes = routes
+        self.after_apply = after_apply
+        self.fail_secret_writes = fail_secret_writes
         self.calls = []
         self.forwards = []
         self._run = self.fake_run
@@ -71,44 +99,84 @@ class FakeKubectl(inst.Kubectl):
         self.forwards.append(forward)
         return forward
 
+    def record(self, text):
+        for document in documents(text):
+            meta = document['metadata']
+            key = (document['kind'].lower(), meta.get('namespace'), meta['name'])
+            entry = self.objects.setdefault(key, {'labels': {}, 'keys': set()})
+            entry['labels'] = dict(meta.get('labels') or {})
+            entry['keys'] = set(document.get('stringData') or document.get('data') or {})
+
     def fake_run(self, argv, input=None, **kwargs):
-        args = argv[1:]
+        args = list(argv[1:])
         self.calls.append((tuple(args), input))
-        verb = args[0] if args[0] != '-n' else args[2]
+        namespace = None
+        if args[0] == '-n':
+            namespace, args = args[1], args[2:]
+        verb = args[0]
+        if '-n' in args:
+            namespace = args[args.index('-n') + 1]
         if verb == 'kustomize':
             return subprocess.run(argv, capture_output=True, text=True, check=False)
         if verb == 'api-resources':
             return Done('routes.route.openshift.io\n' if self.routes else '')
         if verb == 'get':
-            kind, name = args[1], args[2]
-            namespace = args[args.index('-n') + 1] if '-n' in args else None
+            kind, name = ALIASES.get(args[1], args[1]), args[2]
             output = args[args.index('-o') + 1]
             if kind == 'network.config.openshift.io':
-                return Done(json.dumps(self.network)) if self.network else Done('', 1, 'not found')
+                return Done(json.dumps(self.network)) if self.network else Done('', 1, 'forbidden')
+            entry = self.objects.get((kind, namespace, name))
             if output == 'name':
-                return Done('%s/%s\n' % (kind, name) if (kind, namespace, name) in self.objects else '')
-            if output.startswith('jsonpath='):
-                return Done(self.answers.get((kind, name, output[len('jsonpath='):]), ''))
+                return Done('%s/%s\n' % (kind, name) if entry else '')
+            if output.startswith('go-template='):
+                return Done(''.join(k + ' ' for k in sorted(entry['keys'])) if entry else '')
+            path = output[len('jsonpath='):]
+            if path == '{.metadata.name}|{.metadata.labels.ai-sdlc\\.io/installed-by}':
+                return Done(name + '|' + entry['labels'].get(inst.OWNER_LABEL, '') if entry else '')
+            label = re.fullmatch(r'\{\.metadata\.labels\.(.+)\}', path)
+            if label:
+                return Done(entry['labels'].get(label.group(1).replace('\\.', '.'), '') if entry else '')
+            return Done(self.answers.get((kind, name, path), ''))
         if verb in ('create', 'replace'):
-            document = json.loads(input)
-            self.objects.add((document['kind'].lower(), document['metadata']['namespace'], document['metadata']['name']))
+            if self.fail_secret_writes and '"kind": "Secret"' in input:
+                return Done('', 1, 'error: rejected object %s' % MARKER)
+            self.record(input)
+        if verb == 'apply':
+            self.record(input)
+            if self.after_apply:
+                self.answers.update(self.after_apply)
+        if verb == 'delete':
+            kinds = [ALIASES.get(k, k) for k in args[1].split(',')]
+            name = args[2] if len(args) > 2 and not args[2].startswith('-') else None
+            selector = args[args.index('-l') + 1] if '-l' in args else None
+            for key in list(self.objects):
+                if key[0] in kinds and key[1] == namespace and (name is None or key[2] == name) and (
+                        selector is None or matches(self.objects[key]['labels'], selector)):
+                    del self.objects[key]
         return Done()
 
     def mutations(self):
         def verb(args):
             return args[0] if args[0] != '-n' else args[2]
-        return [(args, stdin) for args, stdin in self.calls if verb(args) in ('apply', 'create', 'replace', 'delete')]
+        return [(args, stdin) for args, stdin in self.calls
+                if verb(args) in ('apply', 'create', 'replace', 'delete', 'patch')]
 
 
-def openshift_answers(**extra):
+def owned(component, **labels):
+    return {'labels': dict(OWNED, **{inst.COMPONENT_LABEL: component}, **labels)}
+
+
+def openshift_answers(extra=None):
     answers = {('ingresses.config.openshift.io', 'cluster', '{.spec.domain}'): DOMAIN,
                ('route', 'lightwell-sim', '{.spec.host}'): ORIGIN[len('https://'):]}
-    answers.update(extra)
+    answers.update(extra or {})
     return answers
 
 
-TRIGGER_SECRETS = {('secret', 'ai-sdlc-runtime', 'ai-sdlc-github-client'),
-                   ('secret', 'ai-sdlc-runtime', 'ai-sdlc-publication-client')}
+TRIGGER_SECRETS = {('namespace', None, 'ai-sdlc-runtime'): {},
+                   ('secret', 'ai-sdlc-runtime', 'ai-sdlc-github-client'): {},
+                   ('secret', 'ai-sdlc-runtime', 'ai-sdlc-publication-client'): {}}
+APPLY = ['apply', '--platform', 'openshift', '--intake-login', 'intake-bot']
 
 
 def run(argv, fake):
@@ -131,6 +199,21 @@ def applied(fake):
     return result
 
 
+def secret_writes(fake):
+    return [(args, json.loads(stdin)) for args, stdin in fake.calls
+            if args[0] in ('create', 'replace') and stdin.startswith('{') and '"kind": "Secret"' in stdin]
+
+
+def with_tokens(objects, sim_generation='g1', trigger_generation='g1'):
+    objects = dict(objects)
+    gen = inst.TOKEN_GENERATION_LABEL
+    if sim_generation is not None:
+        objects[('secret', 'lightwell-sim', inst.SIM_SECRET)] = owned('lightwell-sim', **{gen: sim_generation})
+    if trigger_generation is not None:
+        objects[('secret', 'ai-sdlc-runtime', inst.TRIGGER_SECRET)] = owned('trigger', **{gen: trigger_generation})
+    return objects
+
+
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         overlay.require_tools(self)
@@ -143,8 +226,9 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual(fake.mutations(), [])
             self.assertIn('would: feed origin ' + ORIGIN, stdout)
-            self.assertIn('would: generate one Lightwell token into lightwell-sim/lightwell-sim-token, '
+            self.assertIn('would: generate one Lightwell token into lightwell-sim/lightwell-sim-token and '
                           'ai-sdlc-runtime/remediation-trigger-lightwell (never printed)', stdout)
+            self.assertIn('would: create namespace ortelius', stdout)
             rendered = {p.name: documents(p.read_text()) for p in Path(out).iterdir()}
         self.assertEqual(sorted(rendered), ['lightwell-sim.yaml', 'ortelius-osv-cronjob.yaml',
                                             'ortelius-osv-initial-load.yaml', 'ortelius.yaml', 'trigger-configmaps.yaml',
@@ -164,6 +248,18 @@ class InstallerTests(unittest.TestCase):
         for document in everything:
             if document['kind'] == 'Secret':
                 self.assertEqual(set((document.get('data') or {}).values()), {''})
+        # The database preparation reads its connection from a mounted file: no password in env or argv.
+        [db_init] = [d for d in rendered['ortelius.yaml'] if d['metadata']['name'] == 'ortelius-db-init'
+                     and d['kind'] == 'Job']
+        pod = db_init['spec']['template']['spec']
+        container = pod['containers'][0]
+        self.assertNotIn('args', container)
+        self.assertEqual(container['command'][:3], ['arangosh', '--configuration',
+                                                    '/etc/ortelius-db-init/arangosh.conf'])
+        self.assertFalse([e for e in container.get('env', []) if 'valueFrom' in e])
+        [volume] = [v for v in pod['volumes'] if v['name'] == 'connection']
+        self.assertEqual(volume['secret'], {'secretName': 'arangodb', 'defaultMode': 0o440,
+                                            'items': [{'key': 'arangosh.conf', 'path': 'arangosh.conf'}]})
         [sim] = [d for d in rendered['lightwell-sim.yaml'] if d['kind'] == 'Deployment']
         self.assertEqual(sim['spec']['template']['spec']['containers'][0]['env'][0],
                          {'name': 'LIGHTWELL_SIM_PUBLIC_URL', 'value': ORIGIN})
@@ -181,9 +277,9 @@ class InstallerTests(unittest.TestCase):
 
     def test_apply_creates_generated_secrets_once_on_stdin_and_is_idempotent(self):
         fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
-        code, stdout, err = run(['apply', '--platform', 'openshift', '--intake-login', 'intake-bot'], fake)
+        code, stdout, err = run(APPLY, fake)
         self.assertEqual(code, 0, err)
-        created = [(args, json.loads(stdin)) for args, stdin in fake.calls if args[0] in ('create', 'replace')]
+        created = secret_writes(fake)
         self.assertEqual([a for a, _ in created], [('create', '-f', '-')] * 6)
         names = [(d['metadata']['namespace'], d['metadata']['name']) for _, d in created]
         self.assertEqual(names, [('lightwell-sim', 'lightwell-sim-token'),
@@ -192,6 +288,12 @@ class InstallerTests(unittest.TestCase):
                                  ('ortelius', 'ortelius-admin-bootstrap'), ('ortelius', 'ortelius-admin')])
         tokens = {d['stringData']['token'] for _, d in created[:2]}
         self.assertEqual(len(tokens), 1, 'the service and the trigger share one token')
+        generations = {d['metadata']['labels'][inst.TOKEN_GENERATION_LABEL] for _, d in created[:2]}
+        self.assertEqual(len(generations), 1)
+        for _, document in created[2:]:
+            self.assertEqual(document['metadata']['labels'][inst.RETAIN_LABEL], 'true')
+        arangodb = created[2][1]['stringData']
+        self.assertIn('\npassword = %s\n' % arangodb['DBPassword'], arangodb['arangosh.conf'])
         generated = [v for _, d in created for k, v in d['stringData'].items()
                      if k in ('token', 'DBPassword', 'TokenEncryptionKey', 'password')]
         self.assertEqual(len(generated), 6)
@@ -203,15 +305,14 @@ class InstallerTests(unittest.TestCase):
                 if stdin and args[0] not in ('create', 'replace'):
                     self.assertNotIn(value, stdin)
             self.assertNotIn(value, stdout + err)
-        # Order: namespace, then its Secrets, then the workloads that read them.
-        sequence = [(args[0] if args[0] != '-n' else args[2], (documents(stdin)[0]['kind'] if args[0] == 'apply' else
-                     json.loads(stdin)['metadata']['name']) if stdin else args[-2:]) for args, stdin in fake.calls
-                    if (args[0] if args[0] != '-n' else args[2]) in ('apply', 'create', 'wait', 'rollout')]
-        ns_apply = sequence.index(('apply', 'Namespace'), 1)
-        secret = sequence.index(('create', 'arangodb'))
-        workloads = [i for i, s in enumerate(sequence) if s[0] == 'apply' and i > ns_apply and s[1] != 'Namespace']
-        self.assertLess(ns_apply, secret)
-        self.assertLess(secret, workloads[0])
+        # Namespaces are created exclusively, before their Secrets; workloads are applied after them.
+        writes = [(args[0], documents(stdin)[0]['kind'], documents(stdin)[0]['metadata']['name'])
+                  for args, stdin in fake.calls if args[0] in ('create', 'replace', 'apply')]
+        self.assertLess(writes.index(('create', 'Namespace', 'ortelius')), writes.index(('create', 'Secret', 'arangodb')))
+        first_ortelius_apply = [i for i, w in enumerate(writes) if w[0] == 'apply' and w[2] != 'lightwell-sim'
+                                and i > writes.index(('create', 'Secret', 'arangodb'))]
+        self.assertTrue(first_ortelius_apply)
+        self.assertNotIn('Namespace', [d['kind'] for d in applied(fake)], 'a new namespace is never applied')
         kinds = [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)]
         self.assertIn('Job/osvdev-initial-load', kinds)
         self.assertNotIn('CronJob/osvdev-job', kinds, 'the incremental loader waits for the initial load')
@@ -219,14 +320,14 @@ class InstallerTests(unittest.TestCase):
         # Second run: the Secrets exist and the initial load is done: nothing is created, the loader is added.
         fake.calls.clear()
         fake.answers[('job', 'osvdev-initial-load', '{.status.succeeded}')] = '1'
-        code, stdout, err = run(['apply', '--platform', 'openshift', '--intake-login', 'intake-bot'], fake)
+        code, stdout, err = run(APPLY, fake)
         self.assertEqual(code, 0, err)
         self.assertEqual([a for a, _ in fake.calls if a[0] in ('create', 'replace')], [])
+        self.assertIn('keep the Lightwell token Secrets (same generation)', stdout)
         self.assertIn('CronJob/osvdev-job', [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)])
         # Third run: the loader exists, so the initial load is never applied again.
         fake.calls.clear()
-        fake.objects.add(('cronjob', 'ortelius', 'osvdev-job'))
-        code, stdout, err = run(['apply', '--platform', 'openshift', '--intake-login', 'intake-bot'], fake)
+        code, stdout, err = run(APPLY, fake)
         self.assertEqual(code, 0, err)
         self.assertNotIn('Job/osvdev-initial-load', [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)])
         for args, stdin in fake.calls:
@@ -234,29 +335,176 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn('--server-side', args)
                 self.assertFalse(any(d['kind'] == 'Secret' and d.get('stringData') for d in documents(stdin or '')))
 
-    def test_rotate_token_replaces_both_secrets(self):
-        objects = TRIGGER_SECRETS | {('secret', 'lightwell-sim', 'lightwell-sim-token'),
-                                     ('secret', 'ai-sdlc-runtime', 'remediation-trigger-lightwell')}
-        fake = FakeKubectl(objects, openshift_answers())
+    def test_existing_objects_it_did_not_create_are_refused_before_any_write(self):
+        for foreign in (('namespace', None, 'ortelius'), ('namespace', None, 'lightwell-sim'),
+                        ('configmap', 'ai-sdlc-runtime', 'remediation-trigger-config'),
+                        ('cronjob', 'ai-sdlc-runtime', 'remediation-trigger'),
+                        ('secret', 'ai-sdlc-runtime', inst.TRIGGER_SECRET),
+                        ('secret', 'ortelius', 'arangodb'), ('statefulset', 'ortelius', 'arangodb')):
+            for labels in ({}, {inst.OWNER_LABEL: 'another-tool'}):
+                with self.subTest(foreign=foreign, labels=labels):
+                    objects = {**TRIGGER_SECRETS, foreign: {'labels': labels}}
+                    fake = FakeKubectl(objects, openshift_answers())
+                    code, _, err = run(APPLY, fake)
+                    self.assertEqual(code, 1)
+                    self.assertIn('were not created by this installer', err)
+                    self.assertIn(foreign[2], err)
+                    self.assertEqual(fake.mutations(), [])
+
+    def test_uninstall_keeps_unrelated_objects_namespaces_and_data(self):
+        unrelated_before = {('configmap', 'ai-sdlc-runtime', 'before'): {},
+                            ('secret', 'ai-sdlc-runtime', 'kept-secret'): {'labels': {inst.COMPONENT_LABEL: 'trigger'}},
+                            ('cronjob', 'ai-sdlc-runtime', 'other-tool'): {'labels': {inst.OWNER_LABEL: 'other'}}}
+        fake = FakeKubectl({**TRIGGER_SECRETS, **unrelated_before}, openshift_answers())
+        self.assertEqual(run(APPLY, fake)[0], 0)
+        unrelated_after = {('configmap', 'ortelius', 'after'): {},
+                           ('deployment', 'lightwell-sim', 'after'): {},
+                           ('secret', 'ortelius', 'after'): {'labels': {inst.OWNER_LABEL: 'other'}},
+                           ('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC): {}}
+        for key, meta in unrelated_after.items():
+            fake.objects[key] = {'labels': dict(meta.get('labels', {})), 'keys': set()}
+        installed = set(fake.objects)
+        code, stdout, err = run(['uninstall', '--platform', 'openshift'], fake)
+        self.assertEqual(code, 0, err)
+        remaining = set(fake.objects)
+        for key in list(unrelated_before) + list(unrelated_after) + list(TRIGGER_SECRETS):
+            self.assertIn(key, remaining)
+        for namespace in ('ortelius', 'lightwell-sim', 'ai-sdlc-runtime'):
+            self.assertIn(('namespace', None, namespace), remaining)
+            self.assertIn('retain namespace ' + namespace, stdout)
+        retained = {k for k in remaining if k[0] == 'secret' and k[1] == 'ortelius' and k[2] != 'after'}
+        self.assertEqual(retained, {('secret', 'ortelius', n) for n in inst.ORTELIUS_SECRETS})
+        gone = installed - remaining
+        self.assertIn(('statefulset', 'ortelius', 'arangodb'), gone)
+        self.assertIn(('secret', 'lightwell-sim', inst.SIM_SECRET), gone)
+        self.assertIn(('configmap', 'ai-sdlc-runtime', 'remediation-trigger-params'), gone)
+        self.assertNotIn(('delete', 'namespace'), [a[:2] for a, _ in fake.calls])
+        # A later apply finds an initialized stack with its credentials and data, and reuses them.
+        fake.calls.clear()
+        code, _, err = run(APPLY, fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([d['metadata']['name'] for _, d in secret_writes(fake)
+                          if d['metadata']['namespace'] == 'ortelius'], [])
+        # --delete-data removes the claim and the credentials too, still not the namespaces or unrelated objects.
+        code, stdout, err = run(['uninstall', '--platform', 'openshift', '--delete-data'], fake)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC), fake.objects)
+        self.assertFalse([k for k in fake.objects if k[0] == 'secret' and k[1] == 'ortelius' and k[2] != 'after'])
+        for key in list(unrelated_before) + [k for k in unrelated_after if k[0] != 'persistentvolumeclaim']:
+            self.assertIn(key, fake.objects)
+        self.assertIn(('namespace', None, 'ortelius'), fake.objects)
+        # Repeating it is safe; a missing namespace is reported, not created.
+        code, stdout, _ = run(['uninstall', '--platform', 'openshift', '--components', 'ortelius'], FakeKubectl())
+        self.assertEqual(code, 0)
+        self.assertIn('namespace ortelius does not exist', stdout)
+
+    def test_delete_data_keeps_a_claim_in_a_namespace_it_did_not_create(self):
+        fake = FakeKubectl({('namespace', None, 'ortelius'): {},
+                            ('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC): {}})
+        code, stdout, err = run(['uninstall', '--platform', 'openshift', '--components', 'ortelius',
+                                 '--delete-data'], fake)
+        self.assertEqual(code, 0, err)
+        self.assertIn(('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC), fake.objects)
+        self.assertIn('keep PVC ortelius/%s' % inst.ARANGO_PVC, stdout)
+
+    def test_initialized_ortelius_refuses_missing_or_incomplete_credentials(self):
+        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
+        self.assertEqual(run(APPLY, fake)[0], 0)
+        fake.objects[('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC)] = {'labels': {}, 'keys': set()}
+        for name in ('ortelius-admin', 'arangodb', 'token-encryption'):
+            with self.subTest(missing=name):
+                saved = fake.objects.pop(('secret', 'ortelius', name))
+                fake.calls.clear()
+                code, _, err = run(APPLY, fake)
+                self.assertEqual(code, 1)
+                self.assertIn('Ortelius is initialized', err)
+                self.assertIn(name, err)
+                self.assertIn('uninstall --delete-data', err)
+                self.assertEqual(fake.mutations(), [])
+                fake.objects[('secret', 'ortelius', name)] = saved
+        fake.objects[('secret', 'ortelius', 'arangodb')]['keys'].discard('arangosh.conf')
+        fake.calls.clear()
+        code, _, err = run(APPLY, fake)
+        self.assertEqual(code, 1)
+        self.assertIn('has no arangosh.conf key', err)
+        self.assertEqual(fake.mutations(), [])
+
+    def test_secret_write_failures_do_not_relay_kubectl_output(self):
+        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers(), fail_secret_writes=True)
+        code, stdout, err = run(APPLY, fake)
+        self.assertEqual(code, 1)
+        self.assertNotIn(MARKER, stdout + err)
+        self.assertIn('Secret lightwell-sim/lightwell-sim-token failed', err)
+        self.assertIn('not shown', err)
+
+    def test_bootstrap_log_is_discarded_once_after_the_rotation(self):
+        uid = '0f1e2d3c-0000-4000-8000-000000000001'
+        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers(
+            {('job', 'ortelius-admin-rotate', '{.metadata.uid}'): uid}))
+        self.assertEqual(run(APPLY, fake)[0], 0)
+        patches = [a for a, _ in fake.calls if 'patch' in a]
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(patches[0][:5], ('-n', 'ortelius', 'patch', 'deployment', 'ortelius'))
+        self.assertEqual(json.loads(patches[0][-1]), {'spec': {'template': {'metadata': {'annotations': {
+            inst.LOG_PURGE_ANNOTATION: uid}}}}})
+        waits = [i for i, (a, _) in enumerate(fake.calls) if a[-2:] == ('job/ortelius-admin-rotate', '--timeout=900s')]
+        self.assertLess(waits[0], fake.calls.index((patches[0], None)))
+        fake.calls.clear()
+        fake.answers[('deployment', 'ortelius',
+                      '{.spec.template.metadata.annotations.ai-sdlc\\.io/bootstrap-log-purged}')] = uid
+        self.assertEqual(run(APPLY, fake)[0], 0)
+        self.assertEqual([a for a, _ in fake.calls if 'patch' in a], [])
+
+    def test_rotate_token_replaces_both_secrets_with_one_generation(self):
+        fake = FakeKubectl(with_tokens(TRIGGER_SECRETS), openshift_answers())
         code, _, err = run(['apply', '--platform', 'openshift', '--components', 'lightwell-sim,trigger',
                             '--intake-login', 'intake-bot', '--rotate-token'], fake)
         self.assertEqual(code, 0, err)
-        replaced = [json.loads(stdin) for args, stdin in fake.calls if args[0] == 'replace']
+        replaced = [d for args, d in secret_writes(fake) if args[0] == 'replace']
         self.assertEqual(len(replaced), 2)
         self.assertEqual(len({d['stringData']['token'] for d in replaced}), 1)
+        self.assertEqual(len({d['metadata']['labels'][inst.TOKEN_GENERATION_LABEL] for d in replaced}), 1)
+        self.assertNotEqual(replaced[0]['metadata']['labels'][inst.TOKEN_GENERATION_LABEL], 'g1')
+        for components in ('trigger', 'lightwell-sim'):
+            with self.subTest(components=components):
+                fake = FakeKubectl(with_tokens(TRIGGER_SECRETS), openshift_answers())
+                code, _, err = run(['apply', '--platform', 'openshift', '--components', components,
+                                    '--intake-login', 'intake-bot', '--rotate-token'], fake)
+                self.assertEqual(code, 1)
+                self.assertIn('select both components', err)
+                self.assertEqual(fake.mutations(), [])
 
-    def test_trigger_alone_refuses_to_invent_a_token_the_service_does_not_have(self):
-        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
+    def test_trigger_alone_refuses_a_missing_or_partly_written_token_pair(self):
+        for sim_generation, trigger_generation in ((None, None), ('g1', None), (None, 'g1'), ('g1', 'g2'),
+                                                   ('', '')):
+            with self.subTest(sim=sim_generation, trigger=trigger_generation):
+                fake = FakeKubectl(with_tokens(TRIGGER_SECRETS, sim_generation, trigger_generation),
+                                   openshift_answers())
+                code, _, err = run(['apply', '--platform', 'openshift', '--components', 'trigger',
+                                    '--intake-login', 'intake-bot'], fake)
+                self.assertEqual(code, 1)
+                self.assertIn('do not hold the same token generation', err)
+                self.assertEqual(fake.mutations(), [])
+        # Installing both components repairs a partial write with a new shared generation.
+        fake = FakeKubectl(with_tokens(TRIGGER_SECRETS, 'g1', 'g2'), openshift_answers())
+        code, _, err = run(['apply', '--platform', 'openshift', '--components', 'lightwell-sim,trigger',
+                            '--intake-login', 'intake-bot'], fake)
+        self.assertEqual(code, 0, err)
+        written = [d for _, d in secret_writes(fake)]
+        self.assertEqual(len(written), 2)
+        self.assertEqual(len({d['metadata']['labels'][inst.TOKEN_GENERATION_LABEL] for d in written}), 1)
+        # A consistent pair is kept by a trigger-only run.
+        fake = FakeKubectl(with_tokens(TRIGGER_SECRETS), openshift_answers())
         code, _, err = run(['apply', '--platform', 'openshift', '--components', 'trigger',
                             '--intake-login', 'intake-bot'], fake)
-        self.assertEqual(code, 1)
-        self.assertIn('install it together with lightwell-sim', err)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(secret_writes(fake), [])
 
     def test_preflight_refuses_before_any_change(self):
         cases = [
-            (['--intake-login', 'intake-bot'], set(), 'missing Secrets in ai-sdlc-runtime: ai-sdlc-github-client'),
+            (['--intake-login', 'intake-bot'], {}, 'missing Secrets in ai-sdlc-runtime: ai-sdlc-github-client'),
             (['--intake-login', 'intake-bot', '--trigger-mode', 'create'], {('secret', 'ai-sdlc-runtime',
-                                                                             'ai-sdlc-github-client')},
+                                                                             'ai-sdlc-github-client'): {}},
              'ai-sdlc-publication-client'),
             (['--intake-login', 'intake-bot', '--ortelius-login'], TRIGGER_SECRETS, 'remediation-trigger-ortelius'),
             ([], TRIGGER_SECRETS, '--intake-login must be'),
@@ -274,29 +522,64 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('no route.openshift.io API', err)
         self.assertEqual(fake.mutations(), [])
 
-    def test_openshift_route_host_must_match_the_feed_origin(self):
+    def test_openshift_feed_origin_is_the_route_host(self):
+        # A Route that serves another host than --feed-origin: refused before any write.
+        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
+        code, _, err = run(APPLY + ['--feed-origin', 'https://other.example.test'], fake)
+        self.assertEqual(code, 1)
+        self.assertIn('Route lightwell-sim serves %s, not --feed-origin https://other.example.test' % ORIGIN, err)
+        self.assertEqual(fake.mutations(), [])
+        # Trigger only: the Route must exist, and its host is the feed origin.
         answers = openshift_answers()
-        answers[('route', 'lightwell-sim', '{.spec.host}')] = 'other.example.test'
-        fake = FakeKubectl(TRIGGER_SECRETS, answers)
-        code, _, err = run(['apply', '--platform', 'openshift', '--components', 'lightwell-sim'], fake)
+        del answers[('route', 'lightwell-sim', '{.spec.host}')]
+        fake = FakeKubectl(with_tokens(TRIGGER_SECRETS), answers)
+        code, _, err = run(['apply', '--platform', 'openshift', '--components', 'trigger',
+                            '--intake-login', 'intake-bot', '--feed-origin', ORIGIN], fake)
+        self.assertEqual(code, 1)
+        self.assertIn('Route lightwell-sim/lightwell-sim does not exist', err)
+        self.assertEqual(fake.mutations(), [])
+        fake = FakeKubectl(with_tokens(TRIGGER_SECRETS),
+                           openshift_answers({('route', 'lightwell-sim', '{.spec.host}'): 'feed.example.test'}))
+        with tempfile.TemporaryDirectory() as out:
+            code, stdout, err = run(['apply', '--platform', 'openshift', '--components', 'trigger',
+                                     '--intake-login', 'intake-bot', '--output', out], fake)
+            self.assertEqual(code, 0, err)
+            params = [d for d in documents((Path(out) / 'trigger.yaml').read_text()) if d['kind'] == 'ConfigMap']
+        self.assertEqual(params[0]['data']['feed-url'], 'https://feed.example.test/csaf/v2/vex/feed.json')
+        # A new Route that the router admits with another host than expected: the run stops before the trigger.
+        answers = openshift_answers()
+        del answers[('route', 'lightwell-sim', '{.spec.host}')]
+        fake = FakeKubectl(TRIGGER_SECRETS, answers,
+                           after_apply={('route', 'lightwell-sim', '{.spec.host}'): 'other.example.test'})
+        code, _, err = run(APPLY, fake)
         self.assertEqual(code, 1)
         self.assertIn('Route lightwell-sim has host other.example.test', err)
+        self.assertFalse([d for d in applied(fake) if d['kind'] == 'CronJob'])
 
-    def test_kubernetes_needs_a_feed_origin_and_renders_a_fixed_non_root_identity(self):
+    def test_feed_origin_validation(self):
+        for bad in ('http://feed.example.test', 'https://feed.example.test/path', 'https://user@feed.example.test',
+                    'https://10.0.0.1', 'https://feed.example.test:invalid', 'https://feed.example.test:',
+                    'https://feed.example.test:0', 'https://feed.example.test:70000', 'https://feed.example.test:08443',
+                    'https://feed.example.test?x=1', 'https://[::1]'):
+            with self.subTest(origin=bad):
+                with self.assertRaisesRegex(inst.InstallError, '--feed-origin must be'):
+                    inst.https_origin(bad)
+        self.assertEqual(inst.https_origin('https://feed.example.test:8443/'), 'https://feed.example.test:8443')
+        self.assertEqual(inst.https_origin('https://feed.example.test:443'), 'https://feed.example.test')
+
+    def test_kubernetes_needs_origin_and_networks_and_renders_a_fixed_non_root_identity(self):
         fake = FakeKubectl(TRIGGER_SECRETS)
         code, _, err = run(['plan', '--platform', 'kubernetes', '--intake-login', 'intake-bot'], fake)
         self.assertEqual(code, 1)
         self.assertIn('--feed-origin is required on kubernetes', err)
-        for bad in ('http://feed.example.test', 'https://feed.example.test/path', 'https://user@feed.example.test',
-                    'https://10.0.0.1'):
-            with self.subTest(origin=bad):
-                code, _, err = run(['plan', '--platform', 'kubernetes', '--intake-login', 'intake-bot',
-                                    '--feed-origin', bad], FakeKubectl(TRIGGER_SECRETS))
-                self.assertEqual(code, 1)
-                self.assertIn('--feed-origin must be', err)
+        code, _, err = run(['plan', '--platform', 'kubernetes', '--intake-login', 'intake-bot', '--feed-origin',
+                            'https://feed.example.test'], FakeKubectl(TRIGGER_SECRETS))
+        self.assertEqual(code, 1)
+        self.assertIn('--cluster-network', err)
         with tempfile.TemporaryDirectory() as out:
             code, _, err = run(['plan', '--platform', 'kubernetes', '--intake-login', 'intake-bot', '--feed-origin',
                                 'https://feed.example.test', '--ingress-namespace', 'gateway-system',
+                                '--cluster-network', '10.96.0.0/12', '--cluster-network', '10.244.0.0/16',
                                 '--output', out], FakeKubectl(TRIGGER_SECRETS))
             self.assertEqual(code, 0, err)
             rendered = {p.name: documents(p.read_text()) for p in Path(out).iterdir()}
@@ -318,7 +601,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(dns['spec']['egress'][0]['to'][0]['namespaceSelector']['matchLabels'],
                          {'kubernetes.io/metadata.name': 'kube-system'})
 
-    def test_loader_exceptions_add_cluster_networks_outside_the_private_ranges(self):
+    def test_loader_exceptions_need_known_cluster_networks(self):
         network = {'status': {'serviceNetwork': ['198.51.100.0/24'],
                               'clusterNetwork': [{'cidr': '10.128.0.0/14'}, {'cidr': '198.18.0.0/15'}]}}
         fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers(), network=network)
@@ -333,10 +616,28 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn('10.128.0.0/14', excepted)
         self.assertEqual(run(['plan', '--platform', 'openshift', '--components', 'ortelius', '--exclude-cidr',
                               '10.0.0.1/8'], FakeKubectl())[0], 1)
+        # A forbidden or incomplete discovery stops the run before any write, unless the operator gives the networks.
+        for broken in (None, {'status': {'serviceNetwork': ['172.30.0.0/16']}},
+                       {'status': {'clusterNetwork': [{'cidr': '10.128.0.0/14'}]}},
+                       {'status': {'serviceNetwork': ['172.30.0.0/16'], 'clusterNetwork': [{}]}}):
+            with self.subTest(network=broken):
+                fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers(), network=broken)
+                code, _, err = run(['apply', '--platform', 'openshift', '--components', 'ortelius'], fake)
+                self.assertEqual(code, 1)
+                self.assertIn('cannot read the cluster service and pod networks', err)
+                self.assertEqual(fake.mutations(), [])
+        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers(), network=None)
+        with tempfile.TemporaryDirectory() as out:
+            code, _, err = run(['plan', '--platform', 'openshift', '--components', 'ortelius', '--output', out,
+                                '--cluster-network', '198.18.0.0/15'], fake)
+            self.assertEqual(code, 0, err)
+            docs = documents((Path(out) / 'ortelius.yaml').read_text())
+        [policy] = [d for d in docs if d['metadata']['name'] == 'osv-loader-egress-https']
+        self.assertEqual(policy['spec']['egress'][0]['to'][0]['ipBlock']['except'][-1], '198.18.0.0/15')
 
     def test_trigger_modes_and_schedule(self):
-        fake = FakeKubectl(TRIGGER_SECRETS | {('secret', 'ai-sdlc-runtime', 'remediation-trigger-ortelius')},
-                           openshift_answers())
+        objects = with_tokens({**TRIGGER_SECRETS, ('secret', 'ai-sdlc-runtime', 'remediation-trigger-ortelius'): {}})
+        fake = FakeKubectl(objects, openshift_answers())
         with tempfile.TemporaryDirectory() as out:
             code, _, err = run(['plan', '--platform', 'openshift', '--components', 'lightwell-sim,trigger',
                                 '--intake-login', 'intake-bot', '--trigger-mode', 'create', '--enable-schedule',
@@ -349,25 +650,14 @@ class InstallerTests(unittest.TestCase):
         self.assertIsNotNone(parsed.issues_token_file)
         [cronjob] = [d for d in docs if d['kind'] == 'CronJob']
         self.assertIs(cronjob['spec']['suspend'], False)
-
-    def test_uninstall_removes_only_what_it_labelled(self):
-        answers = {('namespace', 'ortelius', '{.metadata.labels.ai-sdlc\\.io/installed-by}'): inst.OWNER,
-                   ('namespace', 'lightwell-sim', '{.metadata.labels.ai-sdlc\\.io/installed-by}'): ''}
-        fake = FakeKubectl({('namespace', None, 'ortelius'), ('namespace', None, 'lightwell-sim')}, answers)
-        code, stdout, err = run(['uninstall', '--platform', 'openshift'], fake)
-        self.assertEqual(code, 0, err)
-        deletes = [args for args, _ in fake.mutations()]
-        self.assertEqual(deletes, [
-            ('-n', 'ai-sdlc-runtime', 'delete', 'cronjob,networkpolicy,configmap,secret', '-l',
-             'ai-sdlc.io/installed-by=inventory-remediation,ai-sdlc.io/inventory-remediation-component=trigger',
-             '--ignore-not-found', '--wait=true'),
-            ('delete', 'namespace', 'ortelius', '--ignore-not-found', '--wait=true', '--timeout=600s')])
-        self.assertIn('keep namespace lightwell-sim: this installer did not create it', stdout)
-        # Repeating it is safe.
-        fake = FakeKubectl()
-        code, stdout, _ = run(['uninstall', '--platform', 'openshift', '--components', 'ortelius'], fake)
-        self.assertEqual(code, 0)
-        self.assertIn('namespace ortelius is already gone', stdout)
+        # create, then back to plan: the owned mode marker of the earlier install is removed.
+        fake = FakeKubectl(with_tokens(TRIGGER_SECRETS), openshift_answers())
+        self.assertEqual(run(['apply', '--platform', 'openshift', '--components', 'trigger', '--intake-login',
+                              'intake-bot', '--trigger-mode', 'create'], fake)[0], 0)
+        self.assertIn(('configmap', 'ai-sdlc-runtime', inst.MODE_MARKER), fake.objects)
+        self.assertEqual(run(['apply', '--platform', 'openshift', '--components', 'trigger', '--intake-login',
+                              'intake-bot'], fake)[0], 0)
+        self.assertNotIn(('configmap', 'ai-sdlc-runtime', inst.MODE_MARKER), fake.objects)
 
     def test_seed_publishes_through_a_port_forward_and_stops_it(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -445,6 +735,64 @@ class InstallerTests(unittest.TestCase):
         for args, _ in fake.calls:
             self.assertNotIn('secret', args)
         self.assertEqual(fake.mutations(), [])
+
+
+class AdminRotateTests(unittest.TestCase):
+    """deploy/inventory-remediation/ortelius/base/admin_rotate.py against a fake Ortelius login API."""
+
+    def load(self, passwords, accepted, change_status=200):
+        spec = importlib.util.spec_from_file_location(
+            'admin_rotate', ROOT / 'deploy/inventory-remediation/ortelius/base/admin_rotate.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        state = {'accepted': set(accepted), 'changes': 0}
+        module.read = lambda path: passwords[path]
+
+        def login(password):
+            return None, 200 if password in state['accepted'] else 401
+
+        def post(opener, path, body):
+            self.assertEqual(path, '/auth/change-password')
+            state['changes'] += 1
+            if change_status == 200:
+                state['accepted'] = {body['new_password']}
+            return change_status
+        module.login, module.post = login, post
+        return module, state
+
+    def run_main(self, module):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = module.main()
+        return code, out.getvalue() + err.getvalue()
+
+    def test_rotation_succeeds_only_when_the_bootstrap_password_is_rejected(self):
+        final, bootstrap = 'final-value', 'bootstrap-value'
+        paths = {'/var/run/ortelius-admin/password': final, '/var/run/ortelius-bootstrap/password': bootstrap}
+        module, state = self.load(paths, {bootstrap})
+        code, output = self.run_main(module)
+        self.assertEqual((code, state['changes']), (0, 1), output)
+        module, state = self.load(paths, {final})
+        self.assertEqual(self.run_main(module)[0], 0)
+        self.assertEqual(state['changes'], 0)
+        # Both accepted (for example a backend that ignored the change): not reported as revoked.
+        module, state = self.load(paths, {final, bootstrap})
+        code, output = self.run_main(module)
+        self.assertEqual(code, 1)
+        self.assertIn('still accepted', output)
+        module, state = self.load(paths, {bootstrap}, change_status=500)
+        self.assertEqual(self.run_main(module)[0], 1)
+        for value in (final, bootstrap):
+            self.assertNotIn(value, output)
+
+    def test_equal_or_empty_passwords_are_refused(self):
+        for final, bootstrap in (('same', 'same'), ('', 'x'), ('x', '')):
+            with self.subTest(final=final, bootstrap=bootstrap):
+                module, state = self.load({'/var/run/ortelius-admin/password': final,
+                                           '/var/run/ortelius-bootstrap/password': bootstrap}, {bootstrap})
+                code, output = self.run_main(module)
+                self.assertEqual(code, 1)
+                self.assertIn('must be set and different', output)
+                self.assertEqual(state['changes'], 0)
 
 
 class OrteliusRenderTests(unittest.TestCase):

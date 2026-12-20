@@ -68,6 +68,11 @@ deploy/inventory-remediation/install.sh uninstall --platform openshift
   exist.
 - Rights to create namespaces, Secrets, workloads and NetworkPolicies, and a
   default StorageClass (ArangoDB claims 20 Gi).
+- The cluster's service and pod networks, so the OSV loader cannot reach
+  them. On OpenShift they are read from `network.config.openshift.io/cluster`;
+  if that read is forbidden or incomplete, the run stops until you pass them
+  with `--cluster-network` (repeatable). On Kubernetes `--cluster-network`
+  is required. Add any other network with `--exclude-cidr`.
 - Egress from the cluster to `www.googleapis.com` on 443 for the OSV data.
 - For the feed: on OpenShift, an ingress certificate that the trigger's Python
   image trusts (a publicly trusted default certificate). On Kubernetes, there
@@ -81,9 +86,9 @@ deploy/inventory-remediation/install.sh uninstall --platform openshift
 
 | Component | Effect |
 | --- | --- |
-| `lightwell-sim` | `deploy/inventory-remediation/lightwell-sim/<platform>`, which wraps the example. `LIGHTWELL_SIM_PUBLIC_URL` is set to the origin: `https://lightwell-sim-lightwell-sim.<ingress domain>` on OpenShift, read from `ingresses.config.openshift.io/cluster` and checked against the Route afterwards. One bearer token is generated for `lightwell-sim-token` and for the trigger's `remediation-trigger-lightwell`. An existing pair is kept unless you pass `--rotate-token`. |
-| `ortelius` | Applies the namespace, then generates the four Secrets when they are absent: `arangodb`, `token-encryption`, `ortelius-admin-bootstrap` and `ortelius-admin`. Then it applies `deploy/inventory-remediation/ortelius/base` with the platform component and waits for ArangoDB, the API and the frontend. Two Jobs follow: `ortelius-db-init` writes the lazy CVE edge marker and marks the OSV ecosystems that are irrelevant and huge, so Maven loads in about 25 minutes instead of many hours; `ortelius-admin-rotate` rotates the admin password away from the bootstrap value, which the backend prints to its log. Then the initial OSV load Job runs. The incremental CronJob is added only after that Job completes (`--osv-wait-minutes`, or a later `apply`), so two loaders never write at once. |
-| `trigger` | Applies the code and configuration ConfigMaps server-side, with the same field manager as `create-configmaps.sh`. The configuration holds `--trigger-mapping` (the example by default), its policy and its project manifests. Then the CronJob goes in through the [overlays and components](#remediation-trigger), with `--trigger-mode plan|dry-run|create`, `--enable-schedule` (otherwise it stays suspended) and `--ortelius-login`. |
+| `lightwell-sim` | `deploy/inventory-remediation/lightwell-sim/<platform>`, which wraps the example. `LIGHTWELL_SIM_PUBLIC_URL` is set to the origin. On OpenShift that is the host of an existing Route `lightwell-sim`; for a new Route it is `https://lightwell-sim-lightwell-sim.<ingress domain>`, from `ingresses.config.openshift.io/cluster`, and the run stops if the admitted Route has another host. One bearer token is generated for `lightwell-sim-token` and for the trigger's `remediation-trigger-lightwell`. Both Secrets carry the same non-secret label `ai-sdlc.io/lightwell-token-generation`. The pair is kept only when both exist with the same generation; otherwise both are written again. `--rotate-token` needs both components. |
+| `ortelius` | Creates the namespace, then generates the four Secrets when they are absent: `arangodb`, `token-encryption`, `ortelius-admin-bootstrap` and `ortelius-admin`. Once Ortelius is initialized (the ArangoDB claim, StatefulSet or rotation Job exists), a missing Secret stops the run: new values would not match the database or the rotated admin account. Restore the Secret, or start over with `uninstall --delete-data`. Then it applies `deploy/inventory-remediation/ortelius/base` with the platform component and waits for ArangoDB, the API and the frontend. Two Jobs follow: `ortelius-db-init` writes the lazy CVE edge marker and marks the OSV ecosystems that are irrelevant and huge, so Maven loads in about 25 minutes instead of many hours; `ortelius-db-init` reads its connection, root password included, from the `arangosh.conf` key of Secret `arangodb`, mounted as a file, so the password never enters a process argv. `ortelius-admin-rotate` rotates the admin password away from the bootstrap value. It refuses equal values, and succeeds only once the final password logs in and the bootstrap password is rejected. Then the installer restarts the API once (annotation `ai-sdlc.io/bootstrap-log-purged`), because the backend prints the bootstrap password to its log on first start and has no option to stop that. Until the restart, that pod log holds a password that is already revoked. A log collector may keep the line, still revoked. Then the initial OSV load Job runs. The incremental CronJob is added only after that Job completes (`--osv-wait-minutes`, or a later `apply`), so two loaders never write at once. |
+| `trigger` | On OpenShift without `lightwell-sim` in the same run, Route `lightwell-sim` must exist; its host is the feed origin, and a different `--feed-origin` stops the run. Applies the code and configuration ConfigMaps server-side, with the same field manager as `create-configmaps.sh`. The configuration holds `--trigger-mapping` (the example by default), its policy and its project manifests. Then the CronJob goes in through the [overlays and components](#remediation-trigger), with `--trigger-mode plan|dry-run|create`, `--enable-schedule` (otherwise it stays suspended) and `--ortelius-login`. |
 | `seed` | Publishes each release of the `--seed` file ([example](../../deploy/inventory-remediation/seed.example.json): name, version, commit, image digest, repository, endpoint, environment, and the SBOM path). The SBOM is generated and normalized as in [Publish what production runs](#publish-what-production-runs). Publication goes through a temporary `kubectl port-forward` to the API, with `tools/inventory_publish.py`. That tool checks for the release first, so a repeated seed changes nothing. |
 
 **Pins.** [`versions.lock.json`](../../deploy/inventory-remediation/versions.lock.json)
@@ -96,23 +101,34 @@ post-processes the result. Its docstring lists each change and the reason
 for it. CI re-renders and fails when the committed files differ, so a
 reviewer and a GitOps tool see exactly what runs.
 
+**Ownership.** Before any write, every run renders everything and checks
+each object it would write, Secrets included. If one exists without the
+label `ai-sdlc.io/installed-by=inventory-remediation`, the run stops and
+names it. The installer never adopts a hand-made install. Missing namespaces
+are created with `kubectl create`, so an existing one is never taken over.
+
 **Credentials.** Generated values reach the API server on stdin, through
 `kubectl create`/`replace`. They are never sent with `kubectl apply`, which
 would copy them into an annotation. They never appear in argv, output or a
-file. GitHub credentials are referenced by name only. `status` reads no
-Secret.
+file. When a Secret write fails, kubectl's output is not shown, because it
+may echo the submitted document. GitHub credentials are referenced by name
+only. `status` reads no Secret.
 
-**Uninstall** deletes only what the installer labelled
-(`ai-sdlc.io/installed-by=inventory-remediation`): the trigger's objects in
-`ai-sdlc-runtime`, and the `ortelius` and `lightwell-sim` namespaces with
-their data. It keeps a namespace it did not create.
+**Uninstall** deletes only objects that carry the installer's label and the
+component's label: the trigger's objects in `ai-sdlc-runtime`, and the
+objects in `ortelius` and `lightwell-sim`. Namespaces are retained, with
+anything else in them. The ArangoDB claim `arangodata-arangodb-0`, and the
+four Ortelius Secrets it depends on (label `ai-sdlc.io/retain-with-data`),
+are retained too. A later `apply` reuses them.
+`uninstall --delete-data` also deletes those Secrets, and the claim when the
+installer created the `ortelius` namespace.
 
 **Platforms.** OpenShift: no fixed identity, because restricted-v2 assigns it;
-DNS goes to `openshift-dns` on 5353; the OSV loader's egress exceptions gain
-the cluster's service and pod networks when they lie outside the private
-ranges. Kubernetes: the Ortelius, ArangoDB and Python images declare a root
-user, so the platform component sets the non-root identity 65532 and sends
-DNS to kube-dns; pass extra exceptions with `--exclude-cidr`.
+DNS goes to `openshift-dns` on 5353. On both platforms, the OSV loader's
+egress exceptions gain the cluster's service and pod networks when they lie
+outside the private ranges. Kubernetes: the Ortelius, ArangoDB and Python
+images declare a root user, so the platform component sets the non-root
+identity 65532 and sends DNS to kube-dns.
 
 **Not verified yet.** The installer, renderings and Jobs are tested offline
 (below). They reproduce the stack of the 2026-12-20 OpenShift demo, which
@@ -786,11 +802,19 @@ CI job `inventory-remediation / test`
     the trigger's parser, the OpenShift rendering passes restricted-v2, only
     `create` mounts the issues credential, and the guarded patches refuse a
     changed example
-  - the installer against a recording kubectl: a read-only plan, an
-    idempotent apply (Secrets created once, on stdin only), ordering, the
-    initial-load-then-CronJob sequence, preflight refusals, the uninstall
-    scope, the loader network exceptions, seed validation, and restricted-v2
-    plus digest pinning of every rendering on both platforms
+  - the installer against a recording kubectl that models labels: a
+    read-only plan, an idempotent apply (Secrets created once, on stdin
+    only), ordering, the initial-load-then-CronJob sequence, and preflight
+    refusals. Also: refusal of unowned objects before any write; uninstall
+    with unrelated objects added before and after the install (namespaces,
+    data and credentials retained); refusal of missing credentials on an
+    initialized stack; token generation pairing; Route-derived origins and
+    origin port validation; required network discovery; suppressed kubectl
+    output on Secret writes; the one-time API restart after the admin
+    rotation; seed validation; and restricted-v2 plus digest pinning of every
+    rendering on both platforms
+  - `admin_rotate.py` against a fake login API: equal or empty values are
+    refused, and success needs the bootstrap password rejected
   - the committed Ortelius render, re-rendered from the hash-verified
     pinned chart
 
