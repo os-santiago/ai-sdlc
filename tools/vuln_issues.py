@@ -1232,14 +1232,146 @@ def existing_platform_upgrades(issues, login=None):
     return found
 
 
+def label_names(issue):
+    """The label names of a GitHub issue object (label objects or plain names)."""
+    labels = issue.get('labels') if isinstance(issue, dict) else None
+    names = []
+    for label in labels if isinstance(labels, list) else []:
+        name = label.get('name') if isinstance(label, dict) else label
+        if isinstance(name, str):
+            names.append(name)
+    return names
+
+
+def _trusted(issue, login):
+    return (isinstance(issue, dict) and 'pull_request' not in issue and type(issue.get('number')) is int
+            and ((issue.get('user') or {}).get('login') or '').lower() == login.lower())
+
+
+def replannable(issue, policy):
+    """Whether an issue may be re-planned (issue #1542): open, authored by the intake account
+    (policy intakeLogin; never without one), still carrying the unarmed label the intake filed it
+    with (labels.dependency or labels.triage), without the trigger label, and with at least one
+    finding marker. A maintainer keeps an issue out of re-planning by closing it or removing its
+    unarmed label; an issue someone disarmed by removing the trigger label carries no unarmed label,
+    so it is never re-armed."""
+    login = policy['intakeLogin']
+    if not login or not _trusted(issue, login) or issue.get('state') != 'open':
+        return False
+    labels = set(label_names(issue))
+    unarmed = {policy['labels']['dependency'], policy['labels']['triage']}
+    return policy['triggerLabel'] not in labels and bool(labels & unarmed) and bool(MARKER.search(issue.get('body') or ''))
+
+
+def may_arm(finding, policy):
+    """A cheap, conservative test of whether an enabled policy path could arm one finding: the code
+    trigger, the per-package upgrade, or the platform-upgrade and advised-override gates of the finding
+    alone. The project contract and the BOM analysis are left to plan, so True means "plan may arm it"
+    (the remediation trigger's de-duplication preflight runs the intake then) and False means no
+    path can."""
+    if finding['category'] == 'code':
+        return triggers(finding, policy)
+    if dependency_triggers(finding, policy):
+        return True
+    if not (policy['platformUpgrade']['enabled'] and platform_bom.eligible(finding)):
+        return False
+    return platform_gates([finding], policy) or override_gates([finding], policy)
+
+
+def replannable_fingerprints(existing_issues, policy):
+    """Fingerprint -> issue number of each finding that only one intake issue carries and that issue
+    is replannable: the findings a re-plan may move from "already filed" to an armed update."""
+    login = policy['intakeLogin']
+    if not login:
+        return {}
+    owners = {}
+    for issue in existing_issues:
+        if _trusted(issue, login):
+            for fp in MARKER.findall(issue.get('body') or ''):
+                owners.setdefault(fp, set()).add(issue['number'])
+    candidates = {issue['number'] for issue in existing_issues if replannable(issue, policy)}
+    return {fp: next(iter(numbers)) for fp, numbers in owners.items()
+            if len(numbers) == 1 and next(iter(numbers)) in candidates}
+
+
+def _reservations(issue):
+    """The (manifest, group:artifact) keys a planned platform-upgrade or advised-override issue reserves."""
+    keys = {(m, b) for m, b in PLATFORM_MARKER.findall(issue['body'])}
+    override = parse_advised_override(issue['body'])
+    if override is not None:
+        keys.add((override['manifest'], f'{override["groupId"]}:{override["artifactId"]}'))
+    return keys
+
+
+def merged_labels(current, rendered, policy):
+    """The labels of an updated issue: the rendered ones plus every label a person added, without the
+    intake's unarmed labels (labels.dependency, labels.triage) that the armed rendering replaces."""
+    dropped = {policy['labels']['dependency'], policy['labels']['triage']} - set(rendered)
+    return list(dict.fromkeys(list(rendered) + [n for n in current if n not in dropped]))
+
+
 def plan(document, existing_issues, policy, project=None, platform=None):
-    """The issues to create, in priority order, and what was skipped and why.
+    """The issues to create, the issues to update, in priority order, and what was skipped and why.
 
     With the repository's AI-SDLC project contract, a dependency upgrade is
     armed only when the contract lets the factory change and publish the
     manifest; otherwise it is filed unarmed with a warning. With a platform
     context (vuln_platform.prepare), BOM-managed Maven findings of a module
-    are covered by one platform upgrade per module and BOM instead."""
+    are covered by one platform upgrade per module and BOM instead.
+
+    Re-planning (issue #1542): an open issue the intake account filed unarmed
+    (replannable) blocks re-filing its findings, as every filed issue does.
+    When the policy and the contract would now arm exactly those findings as
+    one issue (for example after advisedOverride was enabled), the plan lists
+    that issue under updates with the existing issue number instead of
+    skipping it: the same rendering, title and labels an armed issue gets,
+    plus the labels a person added. Closed issues, armed issues, issues of
+    another author and findings another intake issue also carries are never
+    re-planned. An update that would reserve the same manifest and BOM as a
+    new issue of this plan is dropped with a warning. Updates count towards
+    maxIssuesPerRun after the new issues."""
+    result = _plan(document, existing_issues, policy, project, platform)
+    result['updates'] = []
+    owners = replannable_fingerprints(existing_issues, policy)
+    if not owners:
+        return result
+    reserved = set().union(*(_reservations(i) for i in result['issues'])) if result['issues'] else set()
+    by_issue = {}
+    for finding in document['findings']:
+        if finding['fingerprint'] in owners:
+            by_issue.setdefault(owners[finding['fingerprint']], []).append(finding)
+    current = {i['number']: i for i in existing_issues if isinstance(i, dict) and type(i.get('number')) is int}
+    updates = []
+    for number, members in sorted(by_issue.items()):
+        subset = dict(document, findings=members)
+        others = [i for i in existing_issues if not (isinstance(i, dict) and i.get('number') == number)]
+        # Two slots: the re-plan must be exactly one issue; the run limit applies to the updates below.
+        sub = _plan(subset, others, dict(policy, maxIssuesPerRun=2), project, platform)
+        if (len(sub['issues']) != 1 or not sub['issues'][0]['armed']
+                or set(sub['issues'][0]['findings']) != {f['fingerprint'] for f in members}):
+            continue
+        issue = sub['issues'][0]
+        if _reservations(issue) & reserved:
+            result['warnings'].append(f'#{number}: not re-planned, a new issue of this plan reserves the same '
+                                      'manifest and BOM')
+            continue
+        reserved |= _reservations(issue)
+        updates.append(dict(issue, number=number,
+                            labels=merged_labels(label_names(current[number]), issue['labels'], policy)))
+    budget = max(policy['maxIssuesPerRun'] - len(result['issues']), 0)
+    result['deferred'] += [{'title': u['title'], 'findings': u['findings'], 'update': u['number']}
+                           for u in updates[budget:]]
+    result['updates'] = updates[:budget]
+    replanned = {fp: u['number'] for u in result['updates'] for fp in u['findings']}
+    ids = {f['id']: f['fingerprint'] for f in document['findings']}
+    for item in result['skipped']:
+        fp = ids.get(item['finding'])
+        if fp in replanned:
+            item['reason'] = f'already filed as #{replanned[fp]} (open, unarmed); re-planned as an armed update'
+    return result
+
+
+def _plan(document, existing_issues, policy, project=None, platform=None):
     schema.validate_document(document)
     if project is not None:
         validate_project(project)
@@ -1322,3 +1454,26 @@ def create(client, repository, issue_plan):
             raise RuntimeError('Issue creation failed')
         created.append({'number': value['number'], 'title': issue['title'], 'findings': issue['findings']})
     return created
+
+
+def update(client, repository, issue_plan, policy):
+    """Apply the planned re-plans (plan updates). Each issue is read again first and updated only while
+    it is still replannable and still carries every marker of its planned findings, so an issue closed,
+    armed, relabelled or edited since the listing is left alone; one PATCH sets title, body and labels
+    together. Returns [{number, title, findings, updated}], updated False for an issue left alone."""
+    done = []
+    for item in issue_plan.get('updates') or []:
+        number = item['number']
+        if type(number) is not int or number <= 0:
+            raise RuntimeError('Issue update failed')
+        current = client.get_json(f'/repos/{repository}/issues/{number}')
+        still = (replannable(current, policy) and current.get('number') == number
+                 and set(item['findings']) <= set(MARKER.findall(current.get('body') or '')))
+        if still:
+            labels = merged_labels(label_names(current), item['labels'], policy)
+            status, value = client.patch_json(f'/repos/{repository}/issues/{number}',
+                                              {'title': item['title'], 'body': item['body'], 'labels': labels})
+            if status != 200 or not isinstance(value, dict) or value.get('number') != number:
+                raise RuntimeError('Issue update failed')
+        done.append({'number': number, 'title': item['title'], 'findings': item['findings'], 'updated': still})
+    return done

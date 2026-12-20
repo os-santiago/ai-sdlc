@@ -38,13 +38,14 @@ FEED = 'https://lightwell.test/csaf/v2/vex/feed.json'
 ADVISORY = 'https://lightwell.test/csaf/v2/advisories/lw-2026-0001.json'
 ORTELIUS = 'https://ortelius.test'
 LW_TOKEN = 'lw-sim-TOKEN-0123456789abcdef'
+ISSUES_TOKEN = 'ghp_FIXTUREissues0123456789abcdefABCD'
 REPO = 'os-santiago/otel-example-quarkus'
 RELEASE = 'os-santiago/otel-example-quarkus'
 SHA = 'ae00455c01a7a50d89ae8f1db99483abd27abe25'
 DIGEST = 'sha256:' + 'ab' * 32
 OTEL_VULN = {'cve_id': 'GHSA-ccrj-gw8r-854m', 'aliases': ['CVE-2026-118259'],
              'package': 'pkg:maven/io.opentelemetry/opentelemetry-api', 'affected_version': '< 1.67.0',
-             'full_purl': 'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0', 'fixed_in': ['1.67.0'],
+             'full_purl': 'pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0', 'fixed_in': ['1.67.0'],
              'severity_rating': 'MEDIUM'}
 TEXT4SHELL = {'cve_id': 'GHSA-599f-7c49-w659', 'aliases': ['CVE-2022-42889'],
               'package': 'pkg:maven/org.apache.commons/commons-text', 'affected_version': '>= 1.5, < 1.10.0',
@@ -56,7 +57,7 @@ TEXT4SHELL = {'cve_id': 'GHSA-599f-7c49-w659', 'aliases': ['CVE-2022-42889'],
 DOT_SPELLINGS = ['.', '%2e', '%2E']
 DOT_SEGMENTS = DOT_SPELLINGS + [a + b for a in DOT_SPELLINGS for b in DOT_SPELLINGS]
 SLASH_SEGMENTS = ['a%2Fb', 'a%2fb', '%2F', '%2f']
-OTEL_PURL = 'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0'
+OTEL_PURL = 'pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0'
 
 
 def traversal_purls():
@@ -64,7 +65,7 @@ def traversal_purls():
     out = []
     for seg in DOT_SEGMENTS + SLASH_SEGMENTS:
         out += [f'{OTEL_PURL}#{seg}/x', f'{OTEL_PURL}#x/{seg}', f'{OTEL_PURL}#{seg}',
-                f'pkg:maven/{seg}/opentelemetry-api@1.62.0', f'pkg:maven/io.opentelemetry/{seg}@1.62.0']
+                f'pkg:maven/{seg}/opentelemetry-api@1.57.0', f'pkg:maven/io.opentelemetry/{seg}@1.57.0']
     return out
 
 
@@ -74,6 +75,9 @@ class Fixture(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         (self.tmp / 'lw-token').write_text(LW_TOKEN + '\n')
         (self.tmp / 'sim-token').write_text(LW_TOKEN + '\n')
+        # A test fixture, never a real credential: the trigger validates the issues credential file up front.
+        self.issues_token = str(self.tmp / 'issues-token')
+        Path(self.issues_token).write_text(ISSUES_TOKEN + '\n')
         self.sim = lightwell_sim.make_server(str(SIM_DIR / 'catalog.json'), str(self.tmp / 'sim-token'),
                                              'https://lightwell.test', '127.0.0.1:0')
         self.sim.RequestHandlerClass.log_message = lambda *args: None
@@ -146,7 +150,7 @@ class TriggerDecisions(Fixture):
         self.assertEqual(advisory['ids'], ['CVE-2026-118259', 'GHSA-ccrj-gw8r-854m'])
         self.assertEqual(advisory['packages'], [{'name': 'io.opentelemetry:opentelemetry-api',
                                                  'purl': 'pkg:maven/io.opentelemetry/opentelemetry-api',
-                                                 'affected': ['1.62.0'], 'fixed': ['1.67.0']}])
+                                                 'affected': ['1.57.0'], 'fixed': ['1.67.0']}])
         self.assertEqual([(e['release'], e['endpoint'], e['environment']) for e in advisory['exposures']],
                          [('os-santiago/legacy-app', 'ai-sdlc-kind/legacy-prod', 'production'),
                           (RELEASE, 'ai-sdlc-kind/otel-prod', 'production')])
@@ -194,12 +198,12 @@ class TriggerDecisions(Fixture):
     def test_create_runs_the_intake_once_and_records_the_issue(self):
         created = [{'number': 42, 'title': 'fix(deps): update 1 vulnerable maven packages in . (medium)',
                     'findings': ['vf-0123456789abcdef']}]
-        code, log, output = self.run_main('--issues-token-file', str(self.tmp / 'issues'), '--intake-login',
+        code, log, output = self.run_main('--issues-token-file', self.issues_token, '--intake-login',
                                           'ai-sdlc-intake', mode='create', runner=self.runner(created=created))
         self.assertEqual(code, 0, output)
         [argv] = self.runs
         self.assertIn('--create', argv)
-        self.assertEqual(argv[argv.index('--issues-token-file') + 1], str(self.tmp / 'issues'))
+        self.assertEqual(argv[argv.index('--issues-token-file') + 1], self.issues_token)
         self.assertNotIn('--lightwell-token-file', argv, 'the intake reads the evaluated snapshot, not the feed')
         decision = log['advisories'][0]['decisions'][1]
         self.assertEqual(decision['decision'], 'intake-ran')
@@ -325,7 +329,8 @@ class TriggerDecisions(Fixture):
                      full_purl='pkg:maven/io.opentelemetry/opentelemetry-api@1.67.0')
         self.ortelius.add_release(RELEASE, '1.0.4', [other], git_url=f'https://github.com/{REPO}')
         self.ortelius.endpoints = {'ai-sdlc-kind/otel-prod': {'environment': 'production', 'releases': [(RELEASE, '1.0.4')]}}
-        _, log, _ = self.run_main('--issues-token-file', 'x', '--intake-login', 'ai-sdlc-intake', mode='create')
+        _, log, _ = self.run_main('--issues-token-file', self.issues_token, '--intake-login', 'ai-sdlc-intake',
+                                  mode='create')
         self.assertEqual(log['advisories'][0]['decisions'][0]['decision'], 'no-exposure')
         self.assertEqual(self.runs, [])
 
@@ -370,7 +375,7 @@ class TriggerDecisions(Fixture):
         _, log, _ = self.run_main()
         exposure = [e for e in log['advisories'][0]['exposures'] if e['release'] == RELEASE][0]
         self.assertEqual(exposure['matchedBy'],
-                         'package pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0 (known_affected)')
+                         'package pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0 (known_affected)')
 
     def test_severity_floor_is_configurable(self):
         """The real advisory is medium: the default floor (medium) acts on it, --min-severity high skips it."""
@@ -497,7 +502,7 @@ class TriggerDecisions(Fixture):
             'fixed_in a string': vuln(fixed_in='1.67.0'),
             'fixed_in missing': vuln(fixed_in=...),
             'full_purl a number': vuln(full_purl=7),
-            'full_purl not a purl': vuln(full_purl='opentelemetry-api 1.62.0'),
+            'full_purl not a purl': vuln(full_purl='opentelemetry-api 1.57.0'),
             'full_purl missing': vuln(full_purl=...),
             'endpoint environment missing': endpoint(environment=...),
             'endpoint environment a number': endpoint(environment=1),
@@ -515,8 +520,8 @@ class TriggerDecisions(Fixture):
     def test_malformed_purls_are_incomplete_inventory(self):
         """Probe shape from the audit: an unrelated GHSA without aliases, so only the PURL can match."""
         unrelated = dict(OTEL_VULN, cve_id='GHSA-xxxx-yyyy-zzzz', aliases=[])
-        for purl in ('pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0?bad qualifier', 'pkg:maven//',
-                     'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0#../x'):
+        for purl in ('pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0?bad qualifier', 'pkg:maven//',
+                     'pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0#../x'):
             for where in ('only row', 'last row'):
                 with self.subTest(purl=purl, where=where):
                     self.setUp()
@@ -558,7 +563,7 @@ class TriggerDecisions(Fixture):
     def test_null_full_purl_falls_back_to_the_package_purl(self):
         """The same versioned PURL matches the same way whether Ortelius puts it in full_purl or, with
         full_purl null, in package: base and version both come from the fallback."""
-        purl = 'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0'
+        purl = 'pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0'
         results = {}
         for name, fields in {'full_purl': {'full_purl': purl, 'package': None},
                              'package only': {'full_purl': None, 'package': purl}}.items():
@@ -570,7 +575,7 @@ class TriggerDecisions(Fixture):
                 self.assertEqual(code, 0, output)
                 exposure = [e for e in log['advisories'][0]['exposures'] if e['release'] == RELEASE]
                 self.assertEqual([e['matchedBy'] for e in exposure],
-                                 [f'package {purl.split("@")[0]}@1.62.0 (known_affected)'])
+                                 [f'package {purl.split("@")[0]}@1.57.0 (known_affected)'])
                 self.assertEqual(len(self.runs), 1)
                 results[name] = exposure
         self.assertEqual(results['full_purl'], results['package only'])
@@ -620,20 +625,26 @@ class TriggerDecisions(Fixture):
 
 
 class Deduplication(Fixture):
-    def github(self, author):
-        """A GitHub reader whose intake issue carries the marker of the advisory's finding."""
+    def github(self, author, labels=(), state='open', complete=False):
+        """A GitHub reader whose intake issue carries the marker of the advisory's finding. complete: a
+        complete repository index with the root pom.xml, and the shipped contract, as the trigger computes
+        the markers (the finding maps to pom.xml, #1538)."""
         tree = {'sha': SHA, 'tree': [{'path': 'pom.xml', 'type': 'blob'}, {'path': 'src', 'type': 'tree'}]}
-        index = fetch.build_index(REPO, SHA, tree)
+        index = rootpom.tree_index(rootpom.ROOT_ONLY, REPO) if complete else fetch.build_index(REPO, SHA, tree)
         with self.opener.open(_request(ADVISORY, LW_TOKEN), timeout=5) as response:
             document = json.loads(response.read())
         self.opener.requests.clear()
-        findings = triage.deterministic(REPO, SHA, parsers.parse_csaf_vex(document, index=index), index)['findings']
+        project = json.loads((self.config / 'otel-example-quarkus.project.json').read_text()) if complete else None
+        findings = triage.deterministic(REPO, index['revision'], parsers.parse_csaf_vex(document, index=index,
+                                                                                       project=project),
+                                        index)['findings']
         body = ''.join(f'<!-- ai-sdlc-finding: {f["fingerprint"]} -->' for f in findings)
 
         class Reader:
             def get_pages(self, path, max_pages=30):
                 self.path = path
-                return [{'number': 7, 'state': 'open', 'body': body, 'user': {'login': author}}]
+                return [{'number': 7, 'state': state, 'body': body, 'user': {'login': author},
+                         'labels': [{'name': n} for n in labels]}]
         patcher = mock.patch.object(fetch, 'repository_index', lambda client, repository, revision=None: index)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -641,7 +652,7 @@ class Deduplication(Fixture):
 
     def test_already_filed_by_the_intake_account_is_skipped(self):
         reader = self.github('ai-sdlc-intake')
-        code, log, output = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', 'x',
+        code, log, output = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', self.issues_token,
                                           mode='create', github=reader)
         self.assertEqual(code, 0, output)
         decision = log['advisories'][0]['decisions'][1]
@@ -650,9 +661,62 @@ class Deduplication(Fixture):
         self.assertIn('creator=ai-sdlc-intake', reader.path)
         self.assertEqual(self.runs, [])
 
+    def test_unarmed_issue_the_policy_may_arm_now_runs_the_intake_to_replan_it(self):
+        """#1542: an open, unarmed (dependency-update) intake issue does not count as filed when the
+        policy's advised override may arm the finding now: the intake runs and re-plans it in place."""
+        reader = self.github('ai-sdlc-intake', labels=('security', 'vulnerability-intake', 'dependency-update'),
+                             complete=True)
+        code, log, output = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', self.issues_token,
+                                          mode='create', github=reader)
+        self.assertEqual(code, 0, output)
+        decision = log['advisories'][0]['decisions'][1]
+        self.assertEqual(decision['decision'], 'intake-ran', decision)
+        self.assertEqual(len(self.runs), 1)
+
+    def test_decision_log_records_the_replanned_issues(self):
+        out = self.tmp / 'plan-out'
+        out.mkdir()
+        (out / 'plan.json').write_text(json.dumps({
+            'issues': [], 'skipped': [], 'warnings': [], 'created': [],
+            'updates': [{'number': 7, 'title': 'fix(deps): import opentelemetry-bom 1.67.0 ahead of quarkus-bom',
+                         'armed': True, 'body': 'not logged'}],
+            'updated': [{'number': 7, 'updated': True}]}))
+        summary = trigger.plan_summary(out, REPO)
+        self.assertEqual(summary['replanned'], [{'number': 7, 'armed': True,
+                                                 'title': 'fix(deps): import opentelemetry-bom 1.67.0 ahead of quarkus-bom'}])
+        self.assertEqual(summary['updated'], [{'number': 7, 'updated': True,
+                                               'url': f'https://github.com/{REPO}/issues/7'}])
+        self.assertNotIn('not logged', json.dumps(summary))
+
+    def test_unarmed_issue_stays_filed_when_closed_armed_or_unarmable(self):
+        unarmed = ('security', 'vulnerability-intake', 'dependency-update')
+        cases = {'closed': dict(labels=unarmed, state='closed'),
+                 'armed': dict(labels=unarmed + ('ai-sdlc:shadow',)),
+                 'no unarmed label': dict(labels=('security', 'vulnerability-intake'))}
+        for name, options in cases.items():
+            with self.subTest(name):
+                self.runs.clear()
+                reader = self.github('ai-sdlc-intake', complete=True, **options)
+                code, log, output = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file',
+                                                  self.issues_token, mode='create', github=reader)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(log['advisories'][0]['decisions'][1]['decision'], 'skip')
+                self.assertEqual(self.runs, [])
+        # A policy with no dependency arming path cannot arm it: the open unarmed issue stays filed.
+        policy = json.loads((self.config / 'lightwell-policy.json').read_text())
+        del policy['advisedOverride']
+        policy['dependencyTrigger']['enabled'] = False
+        (self.config / 'lightwell-policy.json').write_text(json.dumps(policy))
+        self.runs.clear()
+        reader = self.github('ai-sdlc-intake', labels=unarmed, complete=True)
+        _, log, _ = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', self.issues_token,
+                                  mode='create', github=reader)
+        self.assertEqual(log['advisories'][0]['decisions'][1]['decision'], 'skip')
+        self.assertEqual(self.runs, [])
+
     def test_marker_from_another_author_does_not_suppress(self):
         reader = self.github('someone-else')
-        code, log, _ = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', 'x',
+        code, log, _ = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', self.issues_token,
                                      mode='create', github=reader)
         decision = log['advisories'][0]['decisions'][1]
         self.assertEqual(decision['decision'], 'intake-ran')
@@ -736,16 +800,149 @@ class RootPomDeduplication(unittest.TestCase):
         self.assertEqual(len(self.runs), 0)
 
 
+class ShippedExampleArmsTheAdvisedOverride(unittest.TestCase):
+    """Issue #1542 item 1: the shipped catalog (known_affected 1.57.0, the version quarkus-bom resolves in
+    production), the shipped policy (advisedOverride for lightwell/csaf-vex at medium) and the shipped
+    project contract arm one advised override of opentelemetry-api 1.57.0 -> 1.67.0 in the root pom.xml.
+    The intake runs for real, offline: the recorded pom of os-santiago/otel-example-quarkus and the
+    recorded Quarkus BOMs (tools/fixtures/vulnerability-intake/platform/; the installed 3.32.1 manages
+    opentelemetry-api 1.57.0, as production's 3.33.5 does, and no 3.x release manages 1.67.0) plus the
+    recorded opentelemetry-bom 1.67.0."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='trigger-shipped-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        fixtures = ROOT / 'tools' / 'fixtures' / 'vulnerability-intake'
+        self.maven = self.tmp / 'maven'
+        shutil.copytree(fixtures / 'platform' / 'maven', self.maven)
+        shutil.copytree(fixtures / 'override' / 'maven', self.maven, dirs_exist_ok=True)
+        self.pom = fixtures / 'platform' / 'otel-pom.xml'
+        (self.tmp / 'maven.config').write_text('-B\n')
+        self.report = self.tmp / 'lw-2026-0001.json'
+        self.serve(json.loads((SIM_DIR / 'catalog.json').read_text()))
+        index = rootpom.tree_index(rootpom.ROOT_ONLY)
+        patcher = mock.patch.object(fetch, 'repository_index', lambda client, repository, revision=None: index)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def serve(self, catalog):
+        """The CSAF document the simulated service serves for this catalog, as the intake's report."""
+        site = lightwell_sim.Site(lightwell_sim.validate_catalog(catalog), 'https://lightwell.test')
+        self.report.write_bytes(site.documents['/csaf/v2/advisories/lw-2026-0001.json'][1])
+
+    def intake(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ['run', '--repository', REPO, '--provider', 'lightwell', '--report', str(self.report),
+                '--project-manifest', str(ROOT / 'examples' / 'otel-example-quarkus.project.json'),
+                '--policy', str(EXAMPLE_DIR / 'lightwell-policy.json'), '--intake-login', 'intake-bot', '--offline',
+                '--manifest-file', f'pom.xml={self.pom}', '--manifest-file', f'.mvn/maven.config={self.tmp / "maven.config"}',
+                '--maven-repository-dir', str(self.maven), '--output-dir', str(self.tmp / 'out'), '--dry-run', *extra]
+        with redirect_stdout(out), redirect_stderr(err):
+            code = vulnerability_intake.main(argv) or 0
+        self.assertEqual(code, 0, err.getvalue())
+        return json.loads((self.tmp / 'out' / 'plan.json').read_text()), err.getvalue()
+
+    def test_the_catalog_names_the_version_production_resolves(self):
+        [advisory] = json.loads((SIM_DIR / 'catalog.json').read_text())['advisories']
+        self.assertIn('1.57.0', advisory['knownAffected'])
+        for version in advisory['knownAffected']:  # inside the OSV range: affected <= 1.66.0, fixed in 1.67.0
+            self.assertLess(issues.schema.maven_compare(version, advisory['affectedRange']['fixed']), 0)
+
+    def test_the_shipped_policy_and_contract_arm_the_advised_override(self):
+        plan, log = self.intake()
+        [issue] = plan['issues']
+        self.assertEqual((issue['kind'], issue['armed']), ('advised-override', True), log)
+        self.assertIn('<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->',
+                      issue['body'])
+        self.assertIn('| `io.opentelemetry:opentelemetry-api` | medium | 1.57.0 | 1.67.0 | 1.57.0 | 1.67.0 |', issue['body'])
+        self.assertIn('ai-sdlc:shadow', issue['labels'])
+        self.assertEqual([(o['manifest'], o['bom'], o['version'], o['armed']) for o in plan['overrides']],
+                         [('pom.xml', 'io.opentelemetry:opentelemetry-bom', '1.67.0', True)])
+
+    def test_the_previous_catalog_version_is_not_what_the_bom_manages(self):
+        """With 1.62.0 (the catalog before #1542) the BOM manages 1.57.0, not the stated version, so the
+        finding stays on the per-package path and nothing is armed: the gap the live run found."""
+        catalog = json.loads((SIM_DIR / 'catalog.json').read_text())
+        catalog['advisories'][0]['knownAffected'] = ['1.62.0']
+        self.serve(catalog)
+        plan, log = self.intake()
+        self.assertEqual([i['armed'] for i in plan['issues']], [False])
+        self.assertIn('manages io.opentelemetry:opentelemetry-api 1.57.0, not the installed 1.62.0', log)
+
+    def test_a_contract_that_protects_pom_xml_files_it_unarmed(self):
+        contract = json.loads((ROOT / 'examples' / 'otel-example-quarkus.project.json').read_text())
+        contract['verification']['harnessGlobs'].append('pom.xml')
+        path = self.tmp / 'protected.project.json'
+        path.write_text(json.dumps(contract))
+        plan, log = self.intake('--project-manifest', str(path))
+        self.assertEqual([i['armed'] for i in plan['issues']], [False])
+        self.assertIn('advised override not armed', log)
+
+
+def credential_document(repository=REPO, login='ai-sdlc-intake', token=ISSUES_TOKEN):
+    """An installer-managed credential.json (tools/github_client.py) holding a fixture token."""
+    return json.dumps({'version': 1, 'mode': 'gh-cli', 'host': 'github.com', 'repository': repository,
+                       'actorID': 42, 'actorLogin': login, 'token': token}, sort_keys=True)
+
+
 class Credentials(Fixture):
+    def test_installer_managed_credential_documents_are_accepted_by_reference(self):
+        """#1542: the CronJob mounts ai-sdlc-github-client and ai-sdlc-publication-client (credential.json);
+        the trigger validates both and hands the intake their paths, never their contents."""
+        read, write = self.tmp / 'github-client.json', self.tmp / 'publication-client.json'
+        read.write_text(credential_document())
+        write.write_text(credential_document())
+        code, log, output = self.run_main('--token-file', str(read), '--issues-token-file', str(write),
+                                          '--intake-login', 'ai-sdlc-intake', mode='create',
+                                          github=self.no_issues())
+        self.assertEqual(code, 0, output)
+        [argv] = self.runs
+        self.assertEqual(argv[argv.index('--token-file') + 1], str(read))
+        self.assertEqual(argv[argv.index('--issues-token-file') + 1], str(write))
+        text = (self.tmp / 'decisions.json').read_text() + output + ' '.join(argv)
+        self.assertNotIn(ISSUES_TOKEN, text)
+
+    def no_issues(self):
+        index = rootpom.tree_index(rootpom.ROOT_ONLY, REPO)
+        patcher = mock.patch.object(fetch, 'repository_index', lambda client, repository, revision=None: index)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        class Reader:
+            def get_pages(self, path, max_pages=30):
+                return []
+        return Reader()
+
+    def test_credential_documents_are_refused_before_any_request(self):
+        cases = {'another repository': ('--token-file', credential_document(repository='os-santiago/other'),
+                                        'scoped to os-santiago/other, not to the mapped repositories'),
+                 'issues credential of another account': ('--issues-token-file', credential_document(login='someone'),
+                                                          'another account than --intake-login'),
+                 'not a credential document': ('--token-file', '{"token": "x"}', 'not an installer-managed')}
+        for name, (flag, text, message) in cases.items():
+            with self.subTest(name):
+                path = self.tmp / 'credential.json'
+                path.write_text(text)
+                self.opener.requests.clear()
+                extra = [flag, str(path), '--intake-login', 'ai-sdlc-intake']
+                if flag == '--token-file':
+                    extra += ['--issues-token-file', self.issues_token]
+                code, _, output = self.run_main(*extra, mode='create')
+                self.assertEqual(code, 1)
+                self.assertIn(message, output)
+                self.assertNotIn(ISSUES_TOKEN, output)
+                self.assertEqual(self.opener.requests, [], 'refused before the feed or Ortelius is contacted')
+                self.assertEqual(self.runs, [])
+
     def test_secrets_never_reach_the_log_or_output(self):
-        code, log, output = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', 'x',
+        code, log, output = self.run_main('--intake-login', 'ai-sdlc-intake', '--issues-token-file', self.issues_token,
                                           mode='create')
         self.assertEqual(code, 0, output)
         text = (self.tmp / 'decisions.json').read_text() + output
-        for secret in (self.ortelius.password, self.ortelius.cookie, LW_TOKEN):
+        for secret in (self.ortelius.password, self.ortelius.cookie, LW_TOKEN, ISSUES_TOKEN):
             self.assertNotIn(secret, text)
         for argv in self.runs:
-            for secret in (self.ortelius.password, self.ortelius.cookie, LW_TOKEN):
+            for secret in (self.ortelius.password, self.ortelius.cookie, LW_TOKEN, ISSUES_TOKEN):
                 self.assertNotIn(secret, ' '.join(argv))
 
     def test_each_credential_goes_only_to_its_own_host(self):
@@ -857,7 +1054,7 @@ class Matching(unittest.TestCase):
     ADVISORY = {'ids': ['CVE-2026-118259', 'GHSA-ccrj-gw8r-854m'],
                 'packages': [{'name': 'io.opentelemetry:opentelemetry-api',
                               'purl': 'pkg:maven/io.opentelemetry/opentelemetry-api',
-                              'affected': ['1.62.0'], 'fixed': ['1.67.0']}]}
+                              'affected': ['1.57.0'], 'fixed': ['1.67.0']}]}
 
     def endpoints(self, *vulnerabilities):
         return [{'name': 'o/a', 'version': '1', 'record': {}, 'endpoints': [('c/ns', 'production')],
@@ -868,18 +1065,18 @@ class Matching(unittest.TestCase):
         self.assertIsNone(row['endpoint'])
 
     def test_purl_forms(self):
-        self.assertEqual(trigger.split_purl('pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0?type=jar'),
-                         ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.62.0'))
+        self.assertEqual(trigger.split_purl('pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0?type=jar'),
+                         ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.57.0'))
         self.assertEqual(trigger.split_purl('pkg:maven/g/a'), ('pkg:maven/g/a', None))
         self.assertEqual(trigger.split_purl('not a purl'), (None, None))
         self.assertEqual(trigger.split_purl(None), (None, None))
 
     def test_purl_grammar_is_validated_completely(self):
         valid = {
-            'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0':
-                ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.62.0'),
-            'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0?classifier=sources&type=jar#src/main':
-                ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.62.0'),
+            'pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0':
+                ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.57.0'),
+            'pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0?classifier=sources&type=jar#src/main':
+                ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.57.0'),
             'pkg:MAVEN/g/a@1': ('pkg:maven/g/a', '1'),
             'pkg:maven/org.example/na%20me@1.0%2Bb1': ('pkg:maven/org.example/na me', '1.0+b1'),
             'pkg:npm/%40scope/name@1.0.0': ('pkg:npm/@scope/name', '1.0.0'),
@@ -889,7 +1086,7 @@ class Matching(unittest.TestCase):
             with self.subTest(purl=purl):
                 self.assertEqual(trigger.split_purl(purl), expected)
         invalid = [
-            'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0?bad qualifier',
+            'pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0?bad qualifier',
             'pkg:maven//', 'pkg:maven/', 'pkg:/g/a', 'pkg:1maven/g/a', 'pkg:maven/g//a', 'pkg:maven/g/a@',
             'pkg:maven/g/a@1?', 'pkg:maven/g/a@1?type', 'pkg:maven/g/a@1?type=', 'pkg:maven/g/a@1?Type=jar',
             'pkg:maven/g/a@1?1type=jar', 'pkg:maven/g/a@1?type=jar&type=war', 'pkg:maven/g/a@1#../x',
@@ -902,10 +1099,10 @@ class Matching(unittest.TestCase):
         self.assertEqual(len(DOT_SEGMENTS), 12)
         # Decoded exactly once: %252e is the literal text "%2e", a valid (odd) segment, not a dot.
         self.assertEqual(trigger.split_purl(OTEL_PURL + '#%252e/x'),
-                         ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.62.0'))
+                         ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.57.0'))
 
     def test_same_id_on_another_package_does_not_match(self):
-        vulnerability = dict(OTEL_VULN, full_purl='pkg:maven/io.opentelemetry/opentelemetry-sdk@1.62.0')
+        vulnerability = dict(OTEL_VULN, full_purl='pkg:maven/io.opentelemetry/opentelemetry-sdk@1.57.0')
         self.assertEqual(trigger.exposures(self.ADVISORY, self.endpoints(vulnerability)), [])
 
     def test_fixed_version_of_the_package_does_not_match_by_purl(self):
@@ -961,6 +1158,28 @@ class Example(unittest.TestCase):
         parsed = trigger.parser().parse_args(container['command'][5:] + args)
         self.assertEqual(parsed.ortelius_url, 'http://ortelius.ortelius.svc:8080')
         ortelius_client.validate_base_url(parsed.ortelius_url)
+        # The installer-managed GitHub credentials, mounted by reference (credential.json, #1542).
+        volumes = {v['name']: v for v in pod['volumes']}
+        self.assertEqual(volumes['github']['secret']['secretName'], 'ai-sdlc-github-client')
+        self.assertEqual(volumes['github-issues']['secret']['secretName'], 'ai-sdlc-publication-client')
+        for name in ('github', 'github-issues'):
+            self.assertEqual(volumes[name]['secret']['items'], [{'key': 'credential.json', 'path': 'credential.json'}])
+        self.assertEqual(Path(parsed.token_file), Path(mounts['github']) / 'credential.json')
+        self.assertIn(f'# - {mounts["github-issues"]}/credential.json', (EXAMPLE_DIR / 'cronjob.yaml').read_text())
+
+    def test_configmap_script_uses_server_side_apply(self):
+        """#1542: the code ConfigMap exceeds the 262,144-byte last-applied annotation of a client-side apply."""
+        import re
+        script = (EXAMPLE_DIR / 'create-configmaps.sh').read_text()
+        applies = re.findall(r'kubectl apply[^\n]*', script)
+        self.assertEqual(len(applies), 2)
+        for line in applies:
+            self.assertIn('--server-side', line)
+            self.assertIn('--field-manager="$manager"', line)
+        self.assertIn('manager=ai-sdlc-remediation-trigger', script)
+        shipped = re.findall(r'--from-file=(tools/[a-z_]+\.py)', script)
+        size = sum((ROOT / path).stat().st_size for path in shipped)
+        self.assertGreater(size, 262144, 'the reason for server-side apply still holds')
 
 
 class _Response(io.BytesIO):

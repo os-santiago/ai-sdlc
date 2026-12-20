@@ -79,6 +79,62 @@ def read_token(path):
     return token
 
 
+# The installer-managed GitHub credential document (credential.json of the ai-sdlc-github-client and
+# ai-sdlc-publication-client Secrets, tools/github_client.py; runtime/k8s/internal/forge/github.go
+# Load and New): exactly these keys, version 1, mode gh-cli, host github.com, one repository.
+CREDENTIAL_KEYS = frozenset({'version', 'mode', 'host', 'repository', 'actorID', 'actorLogin', 'token'})
+MAX_CREDENTIAL_BYTES = 16384
+CREDENTIAL_LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
+
+
+def _unique_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError('duplicate key')
+    return dict(pairs)
+
+
+def read_github_credential(path, repository=None):
+    """A GitHub credential from a file: a plain token, or the installer-managed credential.json
+    document. Returns {'token', 'repository', 'actorLogin'}; the last two are None for a plain token.
+    A document is validated as the Go runtime validates it (forge.Load and New): at most 16 KiB,
+    exactly its keys, version 1, mode gh-cli, host github.com, a positive actorID, a login and a token.
+    With repository, a document scoped to another repository is refused, so a credential is used only
+    for the repository it was imported for. The value is never echoed."""
+    try:
+        with open(path, 'rb') as handle:
+            raw = handle.read(MAX_CREDENTIAL_BYTES + 1)
+    except OSError:
+        raise FetchError('The credential file is not readable') from None
+    if len(raw) > MAX_CREDENTIAL_BYTES:
+        raise FetchError('The credential file exceeds its bound')
+    try:
+        text = raw.decode('utf-8').strip()
+    except ValueError:  # never echo a byte of the file
+        raise FetchError('The credential file is not readable') from None
+    if not text.startswith('{'):
+        if not TOKEN.fullmatch(text):
+            raise FetchError('The credential file does not hold a GitHub token')
+        return {'token': text, 'repository': None, 'actorLogin': None}
+    try:
+        document = json.loads(text, object_pairs_hook=_unique_keys)
+    except ValueError:
+        raise FetchError('The credential document is not valid JSON') from None
+    if (not isinstance(document, dict) or set(document) != CREDENTIAL_KEYS
+            or type(document['version']) is not int or document['version'] != 1
+            or document['mode'] != 'gh-cli' or document['host'] != 'github.com'
+            or not isinstance(document['repository'], str) or not schema.REPOSITORY.fullmatch(document['repository'])
+            or any(part in ('.', '..') for part in document['repository'].split('/'))
+            or type(document['actorID']) is not int or document['actorID'] <= 0
+            or not isinstance(document['actorLogin'], str) or not CREDENTIAL_LOGIN.fullmatch(document['actorLogin'])
+            or not isinstance(document['token'], str) or not TOKEN.fullmatch(document['token'])):
+        raise FetchError('The credential document is not an installer-managed GitHub credential '
+                         '(version 1, mode gh-cli, host github.com)')
+    if repository is not None and document['repository'] != repository:
+        raise FetchError('The credential document is scoped to another repository')
+    return {'token': document['token'], 'repository': document['repository'], 'actorLogin': document['actorLogin']}
+
+
 def read_bearer_token(path):
     """A bearer token for a report URL from a file. Its value is validated and never echoed."""
     try:
@@ -174,6 +230,13 @@ class GitHub:
 
     def post_json(self, path, body):
         status, raw, _ = self._request('POST', path, body=body)
+        try:
+            return status, json.loads(raw)
+        except ValueError:
+            raise FetchError('GitHub returned invalid JSON') from None
+
+    def patch_json(self, path, body):
+        status, raw, _ = self._request('PATCH', path, body=body)
         try:
             return status, json.loads(raw)
         except ValueError:

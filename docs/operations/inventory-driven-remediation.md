@@ -63,17 +63,41 @@ advisory, which the catalog cites as `upstream`:
 | Summary | OpenTelemetry Java: quadratic CPU consumption in W3C `tracestate` parsing (denial of service), CWE-1333. |
 | Package | `pkg:maven/io.opentelemetry/opentelemetry-api`, affected `<= 1.66.0`, fixed in **1.67.0**. |
 | Severity | CVSS 3.1 `AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L` = 5.3, **medium**. |
-| Simulated statuses | `known_affected`: 1.62.0; `fixed`: 1.67.0. Remediation `vendor_fix` "Upgrade to 1.67.0." |
+| Simulated statuses | `known_affected`: 1.57.0; `fixed`: 1.67.0. Remediation `vendor_fix` "Upgrade to 1.67.0." |
+
+The `known_affected` version is the one production runs: `otel-example-quarkus`
+does not declare `opentelemetry-api`, and its `quarkus-bom` 3.33.5 import
+resolves it to 1.57.0. It must match exactly. The intake covers a BOM-managed
+finding only when the BOM manages the stated version: "quarkus-bom manages
+1.57.0, not the installed 1.62.0" keeps the finding on the per-package path,
+and then no advised override is armed. 1.57.0 lies inside the upstream range
+(`<= 1.66.0`), and the CSAF document stays valid against the official schema.
 
 Because the advisory is real and in OSV, Ortelius matches it natively on any
-SBOM that contains `opentelemetry-api` 1.62.0. Ortelius cannot ingest a
-custom advisory, so a Lightwell-only id would never show up there.
+SBOM that contains an affected `opentelemetry-api`, 1.57.0 included. Ortelius
+cannot ingest a custom advisory, so a Lightwell-only id would never show up
+there.
 
-The advisory is **medium**. The intake arms dependency upgrades only at or
-above `dependencyTrigger.minSeverity`, which defaults to `high`. The example
-policy
+The advisory is **medium**, and no 3.x release of `quarkus-bom` manages
+1.67.0. The fix is therefore an advised override: the intake imports
+`io.opentelemetry:opentelemetry-bom` 1.67.0 ahead of `quarkus-bom` in the root
+`pom.xml` (see
+[advised dependency overrides](../architecture/vulnerability-intake.md#advised-dependency-overrides)).
+The example policy
 [`remediation-trigger/lightwell-policy.json`](../../examples/integrations/remediation-trigger/lightwell-policy.json)
-lowers it to `medium`, and only for `lightwell/csaf-vex`.
+enables it, for `lightwell/csaf-vex` only:
+
+- `platformUpgrade.enabled`, which the override analysis needs;
+- `advisedOverride` with `minSeverity: medium`;
+- `dependencyTrigger` at `medium`. The default for both is `high`.
+
+The project contract
+[`otel-example-quarkus.project.json`](../../examples/otel-example-quarkus.project.json)
+lets the factory deliver that change. It lists `pom.xml` in
+`dependencies.keyGlobs` and not in `harnessGlobs`, so a key file may carry the
+override, and it publishes `pom.xml`. Its delivery module also selects a merge
+that changes `pom.xml`. With these three files, the intake files one **armed**
+issue, `fix(deps): import opentelemetry-bom 1.67.0 ahead of quarkus-bom`.
 
 ## Simulated Lightwell service
 
@@ -266,7 +290,12 @@ exposure.
    advisory's findings the way the intake does: repository index,
    `parse_csaf_vex`, deterministic triage. It skips the repository when the
    intake account (`--intake-login`) already filed every one of them, open or
-   closed. The intake checks the markers again itself.
+   closed. The intake checks the markers again itself. One exception
+   applies: an open issue that the intake filed unarmed does not count, when
+   an enabled policy path may arm its finding now (`vuln_issues.may_arm`). The
+   intake then runs and
+   [re-plans that issue in place](../architecture/vulnerability-intake.md#issue-creation)
+   instead of skipping it.
 7. **Handoff.** One intake run per advisory and mapped repository. The trigger
    reads each advisory document once and hands the intake that exact snapshot,
    written to a private temporary directory (mode 0700, file 0600):
@@ -304,7 +333,7 @@ exposure.
 | --- | --- |
 | `plan` (default) | Decide and log the intake command it would run; nothing runs. |
 | `dry-run` | Run the intake with `--dry-run`. It reads only and records the planned issues. |
-| `create` | Run the intake with `--create`. Requires `--intake-login` and `--issues-token-file`. |
+| `create` | Run the intake with `--create`. Requires `--intake-login` and `--issues-token-file`. The intake files new issues and re-plans unarmed ones it filed earlier. |
 
 **Local run:**
 
@@ -333,7 +362,7 @@ stderr. Below is an excerpt from the test fixture: four endpoints, one in
                "endpoints": 4, "endpointsInScope": 3},
  "advisories": [{
    "id": "LW-2026-0001", "ids": ["CVE-2026-118259", "GHSA-ccrj-gw8r-854m"], "severity": "medium",
-   "packages": [{"name": "io.opentelemetry:opentelemetry-api", "affected": ["1.62.0"], "fixed": ["1.67.0"]}],
+   "packages": [{"name": "io.opentelemetry:opentelemetry-api", "affected": ["1.57.0"], "fixed": ["1.67.0"]}],
    "exposures": [
     {"release": "os-santiago/legacy-app", "version": "2.0.0", "endpoint": "ai-sdlc-kind/legacy-prod",
      "environment": "production", "matchedBy": "advisory id CVE-2026-118259"},
@@ -344,7 +373,7 @@ stderr. Below is an excerpt from the test fixture: four endpoints, one in
    "decisions": [
     {"decision": "refused", "reason": "release os-santiago/legacy-app is not in the reviewed mapping; the repository is never guessed from a release name"},
     {"decision": "would-run-intake", "repository": "os-santiago/otel-example-quarkus",
-     "reason": "LW-2026-0001 (CVE-2026-118259, GHSA-ccrj-gw8r-854m, medium) is deployed in ai-sdlc-kind/otel-prod (production); fix: io.opentelemetry:opentelemetry-api 1.62.0 -> 1.67.0",
+     "reason": "LW-2026-0001 (CVE-2026-118259, GHSA-ccrj-gw8r-854m, medium) is deployed in ai-sdlc-kind/otel-prod (production); fix: io.opentelemetry:opentelemetry-api 1.57.0 -> 1.67.0",
      "inventoryEvidence": {"os-santiago/otel-example-quarkus@1.0.3": {"git_commit": "ae00455c…", "docker_sha": "sha256:abab…",
                                                                       "repository": "os-santiago/otel-example-quarkus"}},
      "command": ["python3", "-B", ".../vulnerability_intake.py", "run", "--repository", "os-santiago/otel-example-quarkus",
@@ -374,8 +403,23 @@ Other decisions are:
   [`create-configmaps.sh`](../../examples/integrations/remediation-trigger/create-configmaps.sh),
   which also creates the configuration ConfigMap (mapping, policy, project
   manifests).
-- **Credentials.** They come from three Secrets, each created from a file
-  (commands in the manifest header).
+- **Credentials.** The Lightwell token and the Ortelius password come from
+  two Secrets, each created from a file (commands in the manifest header).
+  The GitHub credentials are the installer-managed `credential.json` Secrets,
+  mounted by reference, so nobody reads or copies them:
+  `ai-sdlc-github-client` for reads, and `ai-sdlc-publication-client`
+  (optional) for `create`. Both exist in `ai-sdlc-runtime` only, so the
+  example runs there. Each document is scoped to the installation's
+  repository, so the mapping may list only that repository. `--intake-login`
+  must be the document's account (`actorLogin`). The trigger refuses either
+  mismatch before its first request. A Secret made from plain token files
+  still works, for another namespace or repository.
+- **ConfigMaps.** The script applies them server-side (`kubectl apply
+  --server-side --field-manager=ai-sdlc-remediation-trigger
+  --force-conflicts`). The code ConfigMap, about 360 KB, is larger than the
+  262,144-byte `last-applied-configuration` annotation of a client-side apply.
+  `--force-conflicts` takes over the keys of a ConfigMap created by an earlier
+  client-side apply.
 - **Network.** The NetworkPolicy allows only DNS, port 443 (the feed Route and
   GitHub), and the Ortelius API Service (`http://ortelius.ortelius.svc:8080`) in the `ortelius` namespace.
 
@@ -389,7 +433,12 @@ Review a decision log (`kubectl logs`) before switching to `dry-run`, then to
     The intake never receives it: it reads the trigger's advisory snapshot.
   - The Ortelius password goes only in the login body to the Ortelius origin.
     The session cookie stays in memory.
-  - The GitHub tokens are passed to the intake by path.
+  - The GitHub credentials are passed to the intake by path. Each is a plain
+    token file or an installer-managed `credential.json` document (`version`
+    1, `mode` `gh-cli`, host `github.com`, one `repository`, `actorID`,
+    `actorLogin`, `token`), validated as the Go runtime validates it. A
+    document is used only for its own repository. The issues credential
+    must belong to the intake account.
 
   None appears in the decision log, on stdout or stderr, or in an error
   message. Errors name the host, path and HTTP status only. The tests assert
@@ -429,16 +478,15 @@ Observed on a demo install of v12.0.556:
 
 ## Known limits
 
-- **Arming.** The intake arms a Maven upgrade only when the CSAF document
-  names a parent product whose artifactId is a module directory holding a
-  `pom.xml`. The demo catalog has no parent product, and
-  `otel-example-quarkus` builds from the root `pom.xml`. The issue is
-  therefore filed **unarmed** (`dependency-update`) for a maintainer to arm.
-  The verification rules of the
-  [Lightwell runbook](vulnerability-intake-lightwell-demo.md) also apply. A
-  deliverable fix needs a pom that declares the dependency with a literal
-  `<version>`, or a qualifying property. A version managed by the Quarkus BOM
-  is a platform upgrade.
+- **Arming.** The demo catalog names no parent product. The intake maps the
+  finding to the root `pom.xml` because the contract declares the root as its
+  only module and the repository index proves it is the only Maven manifest
+  ([single-module repositories](vulnerability-intake-lightwell-demo.md#single-module-repositories-root-pomxml)).
+  It arms the advised override only under the example policy and contract
+  above, with the `known_affected` version that the BOM really manages. An
+  issue filed unarmed before that (for example by an older catalog or policy)
+  is re-planned in place on the next `create` run while it stays open, unarmed
+  and authored by the intake account. A closed issue stays closed.
 - **Lookup.** Ortelius has no query by purl or CVE. The trigger reads every
   deployed or affected release on each run, which suits demo-scale
   inventories (bounded to 500 releases). `affectedReleases` reports only each
@@ -471,11 +519,19 @@ CI job `inventory-remediation / test`
   - plan, dry-run and create modes, including one dry run through the real
     intake
   - environment scope, unmapped and mismatched releases, remediated versions
-  - de-duplication by the intake account and not by others
+  - de-duplication by the intake account and not by others, and a re-plan
+    run for an open unarmed issue that the policy may now arm
+  - the shipped catalog, policy and contract, through the real intake
+    (offline, with recorded Quarkus and OpenTelemetry BOMs): one armed advised
+    override from 1.57.0 to 1.67.0, and unarmed with the old 1.62.0 or a
+    contract that protects `pom.xml`
+  - installer-managed `credential.json` documents: accepted by path, refused
+    for another repository or account before any request
   - credential confinement per host
   - mapping refusals
-  - the CronJob, and the ConfigMap script against the modules actually
-    imported
+  - the CronJob, including the credential Secrets mounted by reference, and
+    the ConfigMap script against the modules actually imported, applied
+    server-side
 - `tools/test_inventory_publish.py`:
   - payloads and call order, the existence check before the POST, and the
     content SHA fields in the sync
