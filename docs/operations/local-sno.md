@@ -142,6 +142,8 @@ if that happens.
   cached `oc` (`/root/.cache/ai-sdlc/local-sno/<version>/oc`).
 - `kubeadmin` password file: `/root/.config/ai-sdlc/local-sno/kubeadmin-password`.
 - Node shell for debugging: `ssh -i /root/.config/ai-sdlc/local-sno/id_ed25519 core@192.168.150.10`.
+- The network autostarts with libvirt; the VM does not. After a host reboot,
+  rerun `up` (it only starts the existing VM and re-checks every step).
 - `status` prints VM and network state, DNS answers, cluster version,
   operators that are not Available or are Degraded, and StorageClasses.
 
