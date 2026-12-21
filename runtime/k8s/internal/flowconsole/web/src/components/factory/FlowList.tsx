@@ -17,6 +17,7 @@ import {
   categoryLabel,
   causeLabel,
   describeMilestone,
+  flowOutcome,
   laneName,
   laneRoute,
   progressBadge,
@@ -30,12 +31,6 @@ interface FlowListProps {
   flows: FactoryFlow[];
   totalFlows: number;
   t: Translate;
-}
-
-function outcome(flow: FactoryFlow, t: Translate): { color: 'green' | 'red' | 'orange' | 'blue'; text: string } {
-  if (flow.outcome === 'delivered') return { color: 'green', text: t('fx.out.delivered') };
-  if (flow.outcome === 'failed') return { color: 'red', text: t('fx.out.failed') };
-  return { color: flow.state === 'blocked' ? 'orange' : 'blue', text: t('fx.out.inprogress') };
 }
 
 function progressBar(flow: FactoryFlow, t: Translate) {
@@ -181,7 +176,7 @@ export function FlowList({ flows, totalFlows, t }: FlowListProps) {
               </Tr>
             </Thead>
             {shown.map((flow) => {
-              const state = outcome(flow, t);
+              const state = flowOutcome(flow, t);
               const isOpen = expanded.has(flow.lane);
               return (
                 <Tbody key={flow.lane} isExpanded={isOpen}>

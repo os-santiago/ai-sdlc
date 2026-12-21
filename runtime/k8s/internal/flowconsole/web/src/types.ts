@@ -23,6 +23,11 @@ export interface FactoryYield {
   successRate: Nullable<number>;
   firstPassYield: Nullable<number>;
   repairRecovery: Nullable<number>;
+  // Delivered (merged) flows by production state; zero without the outer
+  // loop (issue #1580). Optional for documents from older servers.
+  inProduction?: number;
+  deliveryInProgress?: number;
+  deliveryStopped?: number;
 }
 
 export interface FactoryFailure {
@@ -102,6 +107,9 @@ export interface FactoryFlow {
   leadTimeMs?: number;
   milestones: FactoryMilestone[];
   progress: FactoryProgress;
+  // A delivered flow's production state with the outer loop (issue #1580):
+  // delivered-to-production, delivery-in-progress or delivery-stopped.
+  production?: string;
   modules?: FactoryModule[];
   reviewFindings?: FactoryReviewFindings;
 }
@@ -198,6 +206,7 @@ export interface FactoryIncident {
   blocking?: boolean;
   drill?: boolean;
   drillRollbackFailed?: boolean;
+  deliveryStop?: boolean;
 }
 
 export interface FactoryIncidents {

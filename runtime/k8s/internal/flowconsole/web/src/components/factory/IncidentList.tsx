@@ -39,6 +39,7 @@ export function IncidentList({ incidents, t }: { incidents: FactoryIncidents; t:
                   {incident.kind} · {incident.diagnostic}{incident.module ? ` · ${incident.module}` : ''}
                 </div>
                 {incident.blocking && <div className="aisf-incident-note">{t('fx.blocking', { m: incident.module || '' })}</div>}
+                {incident.deliveryStop && <div className="aisf-incident-note">{t('fx.deliverystop')}</div>}
                 {incident.drill && <div className="aisf-incident-note">{t('fx.drill')}</div>}
                 {incident.drillRollbackFailed && <div className="aisf-incident-note">{t('fx.drill.failed')}</div>}
                 {incident.resolved && incident.resolvedAt && (

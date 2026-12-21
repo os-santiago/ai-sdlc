@@ -273,7 +273,9 @@ tooltips and the *Definitions* panel).
   repair).
 - **Outcome.** Exactly one per flow:
   - **delivered**: its merge verdict completed (a reopened issue whose work
-    started again is in progress again until its next merge);
+    started again is in progress again until its next merge). *Delivered*
+    means merged: it does not say the change reached production. With the
+    outer loop, the flow's `production` state says that (below);
   - **failed**: its newest stop (a `failed` or `stopped-safely` event) is not
     followed by more work (a queued, claimed or retried stage, an accepted
     admission, a planned work item, a forwarded repair or an external
@@ -395,6 +397,26 @@ tooltips and the *Definitions* panel).
     decision whose child never started does not count.
 
   A rate whose denominator is zero is shown as a dash (`null` in the API).
+- **Production state** (issue #1580). With the outer loop configured, every
+  delivered flow carries `production`, derived from its progress bar's
+  outer milestones (the newest delivery run of its merge):
+  - `delivered-to-production`: every planned module reached
+    `production-verified`;
+  - `delivery-stopped`: a module stopped after the merge (a `failed` or
+    `stopped-safely` outer verdict other than `superseded`, or an ended
+    rollback), for example `image-push-failed` at built. The merged change
+    is not in production, and the stop raises an andon incident (below);
+  - `delivery-in-progress`: neither yet. The run has not shown, is under
+    way or blocked (a quarantine hold, an approval, a quarantine), its plan
+    is unknown, or it was superseded and the carrying run has not shown.
+
+  `yield.inProduction`, `yield.deliveryInProgress` and
+  `yield.deliveryStopped` count the delivered flows by production state and
+  add up to `yield.delivered`. Without the outer loop, `production` is
+  absent and the three counts are 0. The rates above keep their meaning
+  (delivered = merged), so earlier consumers read the same figures; the
+  page adds an *In production* tile, and a delivered flow's chip reads *in
+  production*, *merged · delivering* or *merged · delivery stopped*.
 - **Stations.** Intake; admission (with planning, the work item it
   creates); generation (execution); verification (the deterministic
   Tekton runs); independent review; publication; external review; repair
@@ -540,14 +562,30 @@ tooltips and the *Definitions* panel).
   [capture stops](executor-failure-diagnostics.md#candidate-capture-stops)),
   `tool-error`, `tool-abandoned` and `tool-timeout`,
   `reply-uncertain` and `resolve-uncertain`, stale waits, `model-status-5xx`
-  and uncertain or ambiguous model calls. Each is listed with its time,
+  and uncertain or ambiguous model calls, and **delivery stops after the
+  merge** (`deliveryStop: true`, issue #1580): the first `failed` or
+  `stopped-safely` outer verdict of a delivery run other than `superseded`
+  (for example `image-push-failed`, `build-failed`, a rollback after a
+  failed smoke check, `approval-expired`, `no-changed-paths`), at the outer
+  stage as station and with its `module`. A run that ended quarantined is
+  already an incident and adds none, an operator's failure drill keeps its
+  own labelled incident, and a run shown on a superseded flow's lane counts
+  once, on the flow whose merge it delivers. Each is listed with its time,
   station, flow and attempt. It is *resolved* once a later event of the same
   flow shows work moving again (started, progressed or completed outside
   intake and admission labels) or a retained merge of the flow came at or
   after it (even if the issue was reopened since); *Open incidents*
   counts the others. The list shows open incidents first, newest first
   within each group, and is bounded after that order (at most 500); the
-  total and open counts cover every incident. Resolution says the flow recovered, not that, for
+  total and open counts cover every incident. A delivery stop is resolved
+  differently, since a sibling module's progress is no recovery: by a new
+  run of the module on the flow (a retry, or a pipeline of a newer attempt),
+  by a passed production verification of the same repository and module,
+  on any flow, whose run started after the stop (the controller claims a
+  module's runs oldest first and a newer merge supersedes older queued runs,
+  so that run carries the stopped change), or by a later merge of the flow.
+  The flow's own `production` stays `delivery-stopped`: its merge's run did
+  not reach production. Resolution says the flow recovered, not that, for
   example, an uncertain cleanup was cleaned up. Cleanup retries and other
   degradations the stage absorbed are not incidents.
 - **Held delivery modules.** A delivery quarantine holds its module: the
@@ -800,9 +838,10 @@ The journal collector derives them from the delivery journal (migration
 outer loop is configured (`-outer-loop`, `AI_SDLC_FLOW_CONSOLE_OUTER_LOOP=true`,
 Helm `console.outerLoop: true`, which the installer sets with `--delivery`
 and `--flow-console` together) they are `not-configured` and the bar counts 7
-milestones; with it, 11. The flag only changes how the bars count. Outer-loop events follow a delivery: they never
+milestones; with it, 11. The flag only changes how the bars count (and
+whether a delivered flow carries its [production state](#definitions)). Outer-loop events follow a delivery: they never
 change a flow's outcome, category, station or path (*delivered* keeps
-meaning merged).
+meaning merged; `production` says whether the merge reached production).
 
 #### Outer-loop event contract (flow-event v3, for `delivery-controller`)
 
@@ -1093,7 +1132,7 @@ The console accepts only `GET` and `HEAD`:
 | `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
 | `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
 | `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
-| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). `funnel` is the [delivery funnel](#delivery-funnel) of every retained flow (`total` and per repository `repositories`), counted before the flow list is bounded; each flow also carries its own `funnel` (`dispatched`, `reached`, and once decided `costMs`, `resolved`, and for a failed flow `class`, `phase` and the no-change `detail`). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`), and a flow that failed as `generation-no-change` its `noChange` diagnostic when the stop recorded one, and a flow refused at review its `reviewFindings` when the review recorded any; `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
+| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts, the success, first-pass and repair recovery rates, and the delivered flows by production state `inProduction`, `deliveryInProgress` and `deliveryStopped`), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). `funnel` is the [delivery funnel](#delivery-funnel) of every retained flow (`total` and per repository `repositories`), counted before the flow list is bounded; each flow also carries its own `funnel` (`dispatched`, `reached`, and once decided `costMs`, `resolved`, and for a failed flow `class`, `phase` and the no-change `detail`). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`), a delivered flow with the outer loop its `production` state, an incident of a delivery stopped after the merge `deliveryStop: true`, and a flow that failed as `generation-no-change` its `noChange` diagnostic when the stop recorded one, and a flow refused at review its `reviewFindings` when the review recorded any; `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
 | `/api/funnel` | JSON (`ai-sdlc.flow-funnel/v1`): the [delivery funnel](#delivery-funnel) of the retained flows: `{version, window, filter, funnel}`. Optional parameters, each at most once: `repository` (`owner/name`, lowercase, as in a lane), `from` and `to` (RFC 3339; flows dispatched at or after `from` and before `to`; `from` must be before `to`). An invalid or unknown parameter is 400. `funnel` has the counts (`dispatched`, `delivered`, `alreadySatisfied`, `stopped`, `inProgress`, `held`, `decided`), the rates (`rate`, `decidedRate`, `earlyShare`), `earlyStops`, `lateStops`, `earlyCostMs`, `lateCostMs`, `stages` (each with `reached`) and `stops` (every class, in order, with `count`, `early`, `late`, `costTotalMs`, `costP50Ms`, `costP90Ms` and `causes`). It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 

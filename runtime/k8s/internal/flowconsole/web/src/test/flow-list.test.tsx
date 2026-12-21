@@ -139,3 +139,18 @@ describe('FlowList review findings', () => {
     expect(html).not.toContain('urgent');
   });
 });
+
+describe('FlowList production state (#1580)', () => {
+  it('tells a merge stopped after the merge from one in production', () => {
+    const stopped = { ...flow(), lane: 'example-org/app#13', issue: 13, production: 'delivery-stopped' };
+    const live = { ...flow(), production: 'delivered-to-production' };
+    const delivering = { ...flow(), lane: 'example-org/app#7', issue: 7, production: 'delivery-in-progress' };
+    const html = renderToStaticMarkup(<FlowList flows={[stopped, live, delivering, flow()]} totalFlows={4} t={en} />);
+    expect(html).toContain('<span data-color="red">merged · delivery stopped</span>');
+    expect(html).toContain('<span data-color="green">in production</span>');
+    expect(html).toContain('<span data-color="blue">merged · delivering</span>');
+    expect(html).toContain('<span data-color="green">delivered</span>');
+    const spanish = renderToStaticMarkup(<FlowList flows={[stopped]} totalFlows={1} t={es} />);
+    expect(spanish).toContain('fusionado · entrega detenida');
+  });
+});

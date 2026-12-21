@@ -1,4 +1,4 @@
-import type { FactoryBlockedModule, FactoryDORA, FactoryFlow, FactoryMilestone, FactoryModule } from '../types';
+import type { FactoryBlockedModule, FactoryDORA, FactoryFlow, FactoryMilestone, FactoryModule, FactoryYield } from '../types';
 import { dur, pct, secs } from '../format';
 import type { Translate } from '../i18n';
 
@@ -151,6 +151,34 @@ export function moduleLine(m: FactoryModule, t: Translate): string {
   if (m.diagnostic && ['failed', 'stopped', 'blocked'].includes(state)) text += `: ${causeLabel(m.diagnostic, t)}`;
   else if (m.diagnostic === 'superseded') text += ` · ${t('pg.superseded.module')}`;
   return text;
+}
+
+export type OutcomeColor = 'green' | 'red' | 'orange' | 'blue';
+
+const PRODUCTION_STATES: Record<string, [OutcomeColor, string]> = {
+  'delivered-to-production': ['green', 'fx.out.production'],
+  'delivery-in-progress': ['blue', 'fx.out.delivering'],
+  'delivery-stopped': ['red', 'fx.out.deliverystopped']
+};
+
+/**
+ * A flow's outcome label. A delivered flow is merged; with the outer loop
+ * its production state (issue #1580) says whether the change reached
+ * production, is still being delivered or stopped after the merge. An
+ * unknown state reads as delivered.
+ */
+export function flowOutcome(flow: Pick<FactoryFlow, 'outcome' | 'state' | 'production'>, t: Translate): { color: OutcomeColor; text: string } {
+  if (flow.outcome === 'delivered') {
+    const state = flow.production ? PRODUCTION_STATES[flow.production] : undefined;
+    return state ? { color: state[0], text: t(state[1]) } : { color: 'green', text: t('fx.out.delivered') };
+  }
+  if (flow.outcome === 'failed') return { color: 'red', text: t('fx.out.failed') };
+  return { color: flow.state === 'blocked' ? 'orange' : 'blue', text: t('fx.out.inprogress') };
+}
+
+/** The production tile's note: delivered flows still delivering or stopped after the merge. */
+export function productionNote(y: FactoryYield, t: Translate): string {
+  return t('fx.production.note', { n: y.delivered || 0, p: y.deliveryInProgress || 0, s: y.deliveryStopped || 0 });
 }
 
 export function laneName(lane: string, issue?: number): string {

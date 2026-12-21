@@ -41,6 +41,24 @@ const (
 	OutcomeFailed     = "failed"
 )
 
+// Production states of a delivered flow (FactoryFlow.Production, issue
+// #1580): where its merge stands in the outer loop. A delivered flow is
+// merged; only ProductionDelivered says the change reached production.
+const (
+	// ProductionDelivered: every planned module of the newest delivery run
+	// reached production-verified.
+	ProductionDelivered = "delivered-to-production"
+	// ProductionInProgress: the delivery has not reached production and has
+	// not stopped: no run shown yet, a run under way or blocked (a hold, an
+	// approval, a quarantine), a superseded run waiting for its carrier, or
+	// an unknown module plan.
+	ProductionInProgress = "delivery-in-progress"
+	// ProductionStopped: a module of the newest run stopped after the merge
+	// (a failed or stopped-safely verdict, or an ended rollback): the change
+	// is not in production, and the stop raises an andon incident.
+	ProductionStopped = "delivery-stopped"
+)
+
 // Categories besides <station>-refused and <station>-stopped.
 const (
 	CategoryDelivered    = "delivered"
@@ -116,6 +134,11 @@ type FactoryWindow struct {
 //   - RepairRecovery = RepairedDelivered / RepairedTerminal, over terminal
 //     flows that had at least one repair child (verification, review or
 //     external review repair).
+//
+// Delivered counts merges. With the outer loop, InProduction,
+// DeliveryInProgress and DeliveryStopped split the delivered flows by
+// their production state (FactoryFlow.Production; they add up to
+// Delivered); without it they are zero.
 type FactoryYield struct {
 	Flows             int      `json:"flows"`
 	Delivered         int      `json:"delivered"`
@@ -129,6 +152,10 @@ type FactoryYield struct {
 	SuccessRate       *float64 `json:"successRate"`
 	FirstPassYield    *float64 `json:"firstPassYield"`
 	RepairRecovery    *float64 `json:"repairRecovery"`
+	// The delivered flows by production state (outer loop only).
+	InProduction       int `json:"inProduction"`
+	DeliveryInProgress int `json:"deliveryInProgress"`
+	DeliveryStopped    int `json:"deliveryStopped"`
 }
 
 // FactoryFailure is one group of failed flows: same category and cause.
@@ -217,6 +244,11 @@ type FactoryFlow struct {
 	// production (see Milestones).
 	Milestones []FactoryMilestone `json:"milestones"`
 	Progress   FactoryProgress    `json:"progress"`
+	// Production is a delivered flow's production state with the outer
+	// loop: ProductionDelivered, ProductionInProgress or ProductionStopped.
+	// Absent for a flow not delivered (not merged) or without the outer
+	// loop. Outcome delivered keeps meaning merged.
+	Production string `json:"production,omitempty"`
 	// Modules is each module's state in the newest delivery run (outer
 	// loop only).
 	Modules []FactoryModule `json:"modules,omitempty"`
@@ -380,6 +412,13 @@ type FactoryIncident struct {
 	// as uncertain): a real production incident found by the drill, never
 	// labelled as injected.
 	DrillRollbackFailed bool `json:"drillRollbackFailed,omitempty"`
+	// DeliveryStop marks a delivery stopped after the merge (issue #1580):
+	// a module's failed or stopped-safely outer verdict other than
+	// superseded, so the merged change is not in production. It is resolved
+	// by a retry of the module on the flow, a later merge of the flow, or a
+	// passed production verification of the same module (on any flow) whose
+	// run started after the stop, which carries the change.
+	DeliveryStop bool `json:"deliveryStop,omitempty"`
 }
 
 // stationOf maps an event to its station. A child attempt's start
@@ -1643,6 +1682,26 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 	return ms, p, modules
 }
 
+// productionOf is a classified flow's production state from its progress
+// bar (issue #1580): "" unless the flow is delivered (merged) and the outer
+// loop is configured; delivered to production once production-verified is
+// reached, stopped once the outer loop stopped (only the outer loop can stop
+// a delivered flow's bar), otherwise in progress.
+func productionOf(f FactoryFlow, outer bool) string {
+	if !outer || f.Outcome != OutcomeDelivered {
+		return ""
+	}
+	for _, m := range f.Milestones {
+		if m.Name == MilestoneProductionVerified && m.State == MilestoneReached {
+			return ProductionDelivered
+		}
+	}
+	if f.Progress.StoppedAt != "" {
+		return ProductionStopped
+	}
+	return ProductionInProgress
+}
+
 // generationTrace is the step trace summary line of the lineage head's newest
 // captured candidate (its trace attribute), or "" when it has none.
 func generationTrace(cycle []flowevent.Event, inHead func(flowevent.Event) bool) string {
@@ -1781,6 +1840,7 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		lane := byLane[k]
 		f := classify(k, lane)
 		f.Milestones, f.Progress, f.Modules = progress(f, lane, options.OuterLoop)
+		f.Production = productionOf(f, options.OuterLoop)
 		f.ReviewFindings = reviewFindingsOf(f, lane)
 		if f.NoChange = noChangeOf(f, lane); f.NoChange != nil {
 			// The generating milestone, where the flow stopped, reads why.
@@ -1797,6 +1857,14 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 			y.Delivered++
 			if !f.Repaired {
 				y.FirstPass++
+			}
+			switch f.Production {
+			case ProductionDelivered:
+				y.InProduction++
+			case ProductionInProgress:
+				y.DeliveryInProgress++
+			case ProductionStopped:
+				y.DeliveryStopped++
 			}
 		case OutcomeFailed:
 			y.Failed++
@@ -2153,6 +2221,25 @@ func unblocks(e flowevent.Event) bool {
 	return false
 }
 
+// deliveryStop reports a module's delivery stopped after its merge (issue
+// #1580): an outer verdict of the delivery controller, failed or stopped
+// safely, other than superseded (neither a stop nor progress: the carrying
+// run decides). Such a merged change is not in production.
+func deliveryStop(e flowevent.Event) bool {
+	return outerStage(e.Stage) && e.Component == ComponentDeliveryController && e.Step == OuterStepVerdict &&
+		stopKind(e.Kind) && e.Diagnostic != DiagnosticSuperseded && flowevent.IsName(e.Attributes[AttributeModule])
+}
+
+// runStart reports the start of a module's delivery run: its pipeline
+// started at build, or a retry the contract names (kind retried).
+func runStart(e flowevent.Event) bool {
+	return outerStage(e.Stage) && (e.Kind == flowevent.KindRetried || (e.Stage == StageBuild && e.Step == OuterStepPipeline && e.Kind == flowevent.KindStarted))
+}
+
+// moduleVerification is a passed production verification of a module and
+// the start of the run that passed it.
+type moduleVerification struct{ started, verified time.Time }
+
 func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncidents {
 	out := FactoryIncidents{Items: []FactoryIncident{}}
 	// The newest unblocking event of each module, across lanes.
@@ -2180,6 +2267,56 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 		for _, e := range byLane[k] {
 			if outerStage(e.Stage) && e.Kind == flowevent.KindQuarantined && drilled[deliveryRunKey(e)] {
 				drillFailed[deliveryRunKey(e)] = true
+			}
+		}
+	}
+	// The runs already on the andon as quarantined: their stop verdict adds
+	// no second incident. The passed production verifications of each
+	// module, across lanes, with the start of their run: one whose run
+	// started after a delivery stop carries the stopped change (the
+	// controller claims a module's runs oldest first and a newer merge
+	// supersedes the older queued ones), so it resolves the stop.
+	quarantinedRun := map[string]bool{}
+	runStarted := map[string]time.Time{}
+	for _, k := range lanes {
+		for _, e := range byLane[k] {
+			if !outerStage(e.Stage) {
+				continue
+			}
+			if e.Kind == flowevent.KindQuarantined {
+				quarantinedRun[deliveryRunKey(e)] = true
+			}
+			if runStart(e) {
+				if at, ok := runStarted[deliveryRunKey(e)]; !ok || e.Time.Before(at) {
+					runStarted[deliveryRunKey(e)] = e.Time
+				}
+			}
+		}
+	}
+	// One incident per stopped run: its first stop verdict (a failed smoke
+	// check, not the deploy verdict of the rollback that follows), on the
+	// flow whose merge it delivers (an event with its work item) rather than
+	// on a superseded flow that shows the carrying run.
+	stopOf := map[string]flowevent.Event{}
+	for _, k := range lanes {
+		for _, e := range byLane[k] {
+			if !deliveryStop(e) {
+				continue
+			}
+			r := deliveryRunKey(e)
+			if c, ok := stopOf[r]; !ok || (c.WorkItem == "" && e.WorkItem != "") || ((c.WorkItem == "") == (e.WorkItem == "") && e.Time.Before(c.Time)) {
+				stopOf[r] = e
+			}
+		}
+	}
+	verifications := map[string][]moduleVerification{}
+	for _, k := range lanes {
+		for _, e := range byLane[k] {
+			if outerStage(e.Stage) && e.Component == ComponentDeliveryController && e.Stage == StageProductionVerify &&
+				e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted && e.Attributes[AttributeModule] != "" {
+				if at, ok := runStarted[deliveryRunKey(e)]; ok {
+					verifications[moduleKey(e)] = append(verifications[moduleKey(e)], moduleVerification{started: at, verified: e.Time})
+				}
 			}
 		}
 	}
@@ -2214,7 +2351,10 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 		}
 		for i, e := range lane {
-			if !andon(e) {
+			// A drilled run's stop is the drill's own (labelled) signal; a
+			// quarantined run's is already on the andon.
+			stop := deliveryStop(e) && !andon(e) && !drilled[deliveryRunKey(e)] && !quarantinedRun[deliveryRunKey(e)] && stopOf[deliveryRunKey(e)].ID == e.ID
+			if !andon(e) && !stop {
 				continue
 			}
 			item := FactoryIncident{ID: e.ID, Time: e.Time, Lane: k, Issue: e.Issue, Attempt: e.Attempt, Station: ctx.station(e), Kind: e.Kind, Diagnostic: e.Diagnostic}
@@ -2226,6 +2366,25 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			// example a cleanup quarantine recorded at the merge verdict),
 			// even if the issue was reopened since.
 			at := next[i]
+			if stop {
+				// A delivery stop ends its run: a sibling module's progress
+				// is no recovery. Only a new run of the module on the flow,
+				// or a passed production verification of the module whose
+				// run started after the stop, resolves it (then the merges).
+				item.DeliveryStop = true
+				at = time.Time{}
+				for _, x := range lane[i+1:] {
+					if x.Time.After(e.Time) && runStart(x) && moduleKey(x) == moduleKey(e) {
+						at = x.Time
+						break
+					}
+				}
+				for _, v := range verifications[moduleKey(e)] {
+					if v.started.After(e.Time) && (at.IsZero() || v.verified.Before(at)) {
+						at = v.verified
+					}
+				}
+			}
 			for _, m := range merges {
 				if !m.Before(e.Time) {
 					if at.IsZero() || m.Before(at) {

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Translate } from '../i18n';
-import { categoryLabel, doraTiles, frequency, laneRoute, progressBadge, progressSummary } from '../utils/factory';
+import { categoryLabel, doraTiles, flowOutcome, frequency, laneRoute, productionNote, progressBadge, progressSummary } from '../utils/factory';
 
 let en: Translate;
 let es: Translate;
@@ -81,5 +81,22 @@ describe('flow progress helpers', () => {
     expect(progressBadge({ progress: { attempt: 3, repair: 'external-review' } } as never, es)).toBe('reparación de revisión externa, intento 3');
     expect(laneRoute('os-santiago/quarkus-super-heroes#14')).toBe('#/flow/os-santiago/quarkus-super-heroes/14');
     expect(laneRoute('work-item/00000000-0000-4000-8000-000000000001')).toBeNull();
+  });
+});
+
+describe('production state helpers (#1580)', () => {
+  it('labels delivered flows by production state and keeps unknown states as delivered', () => {
+    expect(flowOutcome({ outcome: 'delivered', production: 'delivery-stopped' }, en)).toEqual({ color: 'red', text: 'merged · delivery stopped' });
+    expect(flowOutcome({ outcome: 'delivered', production: 'delivered-to-production' }, en)).toEqual({ color: 'green', text: 'in production' });
+    expect(flowOutcome({ outcome: 'delivered', production: 'delivery-in-progress' }, es)).toEqual({ color: 'blue', text: 'fusionado · entregándose' });
+    expect(flowOutcome({ outcome: 'delivered', production: 'future-state' }, en)).toEqual({ color: 'green', text: 'delivered' });
+    expect(flowOutcome({ outcome: 'delivered' }, en)).toEqual({ color: 'green', text: 'delivered' });
+    expect(flowOutcome({ outcome: 'in-progress', state: 'blocked' }, en).color).toBe('orange');
+  });
+
+  it('writes the production tile note', () => {
+    const y = { flows: 3, delivered: 3, failed: 0, inProgress: 0, blocked: 0, terminal: 3, firstPass: 3, repairedTerminal: 0, repairedDelivered: 0,
+      successRate: 1, firstPassYield: 1, repairRecovery: null, inProduction: 1, deliveryInProgress: 1, deliveryStopped: 1 };
+    expect(productionNote(y, en)).toBe('of 3 delivered · 1 delivering · 1 stopped after merge');
   });
 });

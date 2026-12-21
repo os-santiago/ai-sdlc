@@ -1305,7 +1305,7 @@
     {
       "kind": "factory",
       "name": "battery-29-partial-factory.json",
-      "sha256": "sha256:463b548911fdddcc627f100559c5b551bc0c31ebe896ded11ada8db206658e54",
+      "sha256": "sha256:e544b5693e7ba37deef53ea7c639bc3c1c141c9fa12b209dd199f09d8223e600",
       "now": "2026-11-25T16:10:00Z",
       "events": 592,
       "truncated": false,

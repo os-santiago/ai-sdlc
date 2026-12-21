@@ -195,3 +195,13 @@ test('the delivery funnel headline, rows and repository choice', () => {
   assert.strictEqual(factory.funnelFor(funnels, 'example/none'), total);
   assert.strictEqual(factory.funnelFor(undefined, ''), null);
 });
+
+test('the production tile counts delivering and stopped-after-merge flows (#1580)', () => {
+  const t = translator('en');
+  assert.strictEqual(factory.productionNote({ delivered: 3, inProduction: 1, deliveryInProgress: 1, deliveryStopped: 1 }, t),
+    'of 3 delivered · 1 delivering · 1 stopped after merge');
+  assert.strictEqual(factory.productionNote({}, t), 'of 0 delivered · 0 delivering · 0 stopped after merge');
+  const es = translator('es');
+  for (const key of ['fx.production', 'fx.production.help', 'fx.deliverystop']) es(key);
+  assert.match(factory.productionNote({ delivered: 2, deliveryInProgress: 0, deliveryStopped: 2 }, es), /2 detenidos tras la fusión/);
+});
