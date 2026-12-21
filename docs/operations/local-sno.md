@@ -183,8 +183,11 @@ after it. A disk is deleted only after a fresh listing shows the domain is gone.
 Firewall rules are removed by their recorded zone, rule text and scope, not by
 the current options; a rule query that answers neither yes nor no stops `up`
 or `down` before any change. Each removal retires its own record as soon as it
-succeeds, so after a partial `down` a new file at a removed path is reported as
-kept, never deleted, on the retry.
+succeeds, and a confirmed `down` first drops records of paths that are already
+gone, so after a partial `down` a new file at such a path is reported as kept,
+never deleted, on the retry. A failed re-export after the exports file is
+removed is remembered and retried first, and the share is deleted only once
+`exportfs -s` no longer lists it.
 
 The state file also records the installation's identity (names, subnet, node
 address, paths). `up` and `down` with different values are refused before any

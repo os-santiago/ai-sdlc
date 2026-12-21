@@ -39,6 +39,8 @@ class FakeHost(local_sno.Host):
             return subprocess.CompletedProcess(list(argv), 0, "", "")
         for prefix, (code, out) in self.answers.items():
             if " ".join(argv).startswith(prefix):
+                if check and mutate and code != 0:  # like Host.run: a failed change raises
+                    raise local_sno.SnoError(f"{argv[0]} failed ({code})")
                 return subprocess.CompletedProcess(list(argv), code, out, "")
         return subprocess.CompletedProcess(list(argv), 0, "", "")
 
@@ -343,7 +345,8 @@ class ReviewFixesTest(unittest.TestCase):
     def test_preexisting_firewall_rule_is_not_claimed(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config(Path(tmp))
-            host = FakeHost({"firewall-cmd --zone": (0, "yes"), "firewall-cmd --permanent": (1, "no")})
+            host = FakeHost({"firewall-cmd --zone=libvirt --query-rich-rule": (0, "yes"),
+                             "firewall-cmd --permanent --zone=libvirt --query-rich-rule": (1, "no")})
             sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
             sno.ensure_firewall()
             self.assertEqual(sno.created()["firewall_rules"],
@@ -665,6 +668,79 @@ class AuditRoundTwoTest(unittest.TestCase):
                 self.assertIn("query failed", err)
                 self.assertEqual(self.mutating(host), [])
                 self.assertEqual(json.loads(cfg.state_file.read_text())["created"]["firewall_rules"], rules)
+
+
+class AuditRoundThreeTest(unittest.TestCase):
+    """Codex audit of 2ed0c5d1: absent-at-start records and a failed re-export."""
+
+    def mutating(self, host):
+        return [c[0] for c in host.calls if c[1]]
+
+    def test_absent_recorded_paths_are_retired_before_fallible_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.state_dir.mkdir()
+            cfg.state_file.write_text(json.dumps({"created": {
+                "files": [str(cfg.root_disk)], "iso": str(cfg.iso), "nfs_server_enabled": True}}))
+            answers = {"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
+                       "firewall-cmd": (1, ""), "exportfs -s": (1, "")}
+            sno = local_sno.LocalSno(cfg, FakeHost(answers), local_sno.load_lock())
+            with redirect_stdout(io.StringIO()), self.assertRaises(local_sno.SnoError):
+                sno.down(plan=False, confirm=cfg.vm)
+            self.assertEqual(sno.created().get("files"), [])
+            self.assertNotIn("iso", sno.created())
+            cfg.root_disk.write_text("foreign")
+            cfg.iso.write_text("foreign")
+            retry = local_sno.LocalSno(cfg, FakeHost(dict(answers, **{"exportfs -s": (0, "")})),
+                                       local_sno.load_lock())
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(retry.down(plan=False, confirm=cfg.vm), 0)
+            self.assertEqual(cfg.root_disk.read_text(), "foreign")
+            self.assertEqual(cfg.iso.read_text(), "foreign")
+
+    def test_plan_mode_does_not_retire_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.state_dir.mkdir()
+            data = {"created": {"files": [str(cfg.root_disk)], "iso": str(cfg.iso)}}
+            cfg.state_file.write_text(json.dumps(data))
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
+                             "firewall-cmd": (1, "")})
+            with redirect_stdout(io.StringIO()):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).down(plan=True, confirm=None)
+            self.assertEqual(json.loads(cfg.state_file.read_text()), data)
+
+    def test_failed_reexport_is_retried_before_the_share_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.state_dir.mkdir()
+            cfg.state_file.write_text(json.dumps({"created": {"exports_file": str(cfg.exports_file),
+                                                              "nfs_dir": str(cfg.nfs_dir)}}))
+            cfg.exports_file.parent.mkdir()
+            cfg.exports_file.write_text(local_sno.render_exports(cfg))
+            cfg.nfs_dir.mkdir()
+            (cfg.nfs_dir / local_sno.NFS_MARKER).write_text("x")
+            base = {"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
+                    "firewall-cmd": (1, "")}
+            first = FakeHost(dict(base, **{"exportfs -ra": (1, "")}))
+            sno = local_sno.LocalSno(cfg, first, local_sno.load_lock())
+            with redirect_stdout(io.StringIO()), self.assertRaises(local_sno.SnoError):
+                sno.down(plan=False, confirm=cfg.vm)
+            self.assertFalse(cfg.exports_file.exists())
+            self.assertTrue(cfg.nfs_dir.exists())
+            self.assertTrue(sno.created().get("exports_reload_pending"))
+            # Retry: the reload runs first; the share is removed only once it is no longer listed.
+            still_listed = FakeHost(dict(base, **{"exportfs -s": (0, f"{cfg.nfs_dir}  192.168.150.0/24(rw)\n")}))
+            with redirect_stdout(io.StringIO()), self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(cfg, still_listed, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
+            self.assertEqual([c for c in still_listed.calls if c[1]][0][0], ["exportfs", "-ra"])
+            self.assertTrue(cfg.nfs_dir.exists())
+            cleared = FakeHost(dict(base, **{"exportfs -s": (0, "")}))
+            with redirect_stdout(io.StringIO()):
+                local_sno.LocalSno(cfg, cleared, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
+            self.assertFalse(cfg.nfs_dir.exists())
+            self.assertFalse(cfg.state_file.exists())
 
 
 class ScriptedHost(FakeHost):

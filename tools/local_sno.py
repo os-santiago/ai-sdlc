@@ -1162,13 +1162,15 @@ class LocalSno:
         if cfg.exports_file.exists():
             if not cfg.exports_file.read_text().startswith(EXPORTS_HEADER):
                 raise SnoError(f"{cfg.exports_file} is not owned by local-sno; refusing")
-            steps.append((f"delete {cfg.exports_file} and re-export", self.retiring(lambda: (
-                cfg.exports_file.unlink(), self.host.run(["exportfs", "-ra"])), "exports_file")))
+            steps.append((f"delete {cfg.exports_file} and re-export", self.remove_exports))
+        elif state.get("exports_reload_pending"):
+            steps.append(("re-export (a previous down removed the exports file but the reload failed)",
+                          self.reload_exports))
         if cfg.nfs_dir.exists():
             if not (cfg.nfs_dir / NFS_MARKER).exists():
                 raise SnoError(f"{cfg.nfs_dir} has no local-sno marker; refusing")
-            steps.append((f"delete {cfg.nfs_dir} and every RWX volume in it",
-                          self.retiring(lambda: shutil.rmtree(cfg.nfs_dir), "nfs_dir")))
+            steps.append((f"delete {cfg.nfs_dir} and every RWX volume in it (once it is no longer exported)",
+                          self.retiring(self.remove_share, "nfs_dir")))
         if state.get("nfs_server_enabled"):
             steps.append(("disable and stop nfs-server (local-sno enabled it) unless other exports remain",
                           self.retiring(self.stop_nfs_server, "nfs_server_enabled")))
@@ -1197,6 +1199,42 @@ class LocalSno:
             if rule is not None:
                 self.record("firewall_rules", [e for e in self.created().get("firewall_rules", []) if e != rule])
         return step
+
+    def remove_exports(self) -> None:
+        # The pending flag survives a failed reload, so a retry reloads even
+        # though the file is already gone.
+        self.record("exports_reload_pending")
+        self.cfg.exports_file.unlink()
+        self.forget("exports_file")
+        self.reload_exports()
+
+    def reload_exports(self) -> None:
+        self.host.run(["exportfs", "-ra"])
+        self.forget("exports_reload_pending")
+
+    def remove_share(self) -> None:
+        listing = self.host.probe(["exportfs", "-s"])
+        if listing.returncode != 0:
+            raise SnoError("cannot list NFS exports; the share is kept")
+        if any(line.split()[:1] == [str(self.cfg.nfs_dir)] for line in listing.stdout.splitlines()):
+            raise SnoError(f"{self.cfg.nfs_dir} is still exported; the share is kept")
+        shutil.rmtree(self.cfg.nfs_dir)
+
+    def retire_absent(self) -> None:
+        """On a confirmed down, drop records of paths that are already gone, so a
+        file created there later is never mistaken for ours."""
+        created = self.created()
+        files = [f for f in created.get("files", []) if Path(f).exists()]
+        if files != created.get("files", files):
+            self.record("files", files)
+        for key in ("iso", "install_dir", "kubeconfig", "kubeadmin_password", "images_dir", "nfs_dir",
+                    "exports_file"):
+            value = created.get(key)
+            if isinstance(value, str) and not Path(value).exists():
+                self.forget(key)
+        if created.get("ssh_key") and not self.cfg.ssh_key.exists() \
+                and not Path(str(self.cfg.ssh_key) + ".pub").exists():
+            self.forget("ssh_key")
 
     def remove_network(self) -> None:
         info = self.host.probe(virsh("net-info", self.cfg.network))
@@ -1262,6 +1300,8 @@ class LocalSno:
             confirm = input(f"type the VM name ({self.cfg.vm}) to confirm: ").strip()
         if confirm != self.cfg.vm:
             raise SnoError("confirmation does not match; nothing removed")
+        if self.cfg.state_file.exists():
+            self.retire_absent()
         for label, action in steps:
             self.log(f"removing: {label}")
             action()
