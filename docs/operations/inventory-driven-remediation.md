@@ -39,8 +39,11 @@ flowchart LR
 ```
 
 Step 5 is built separately (epic "Delivery: SBOM per delivered image and
-inventory publication"). Until it lands, publish production's current SBOM
-with [`tools/inventory_publish.py`](#publish-what-production-runs).
+inventory publication"). Every delivered image already carries its SBOM in
+the delivery registry, in each registry mode
+([The delivered SBOM](#the-delivered-sbom)). Until the controller publishes
+it, publish production's current SBOM with
+[`tools/inventory_publish.py`](#publish-what-production-runs).
 
 ## Install the demo stack as code
 
@@ -303,6 +306,36 @@ Ortelius only knows what is published to it. Until the delivery controller
 publishes every delivered image, an operator publishes the current production
 version once. Generate the SBOM from the delivered image (CycloneDX 1.5, so
 that every component carries a purl), then publish it:
+
+### The delivered SBOM
+
+Each delivered image already has its SBOM in the delivery registry. The
+image pipeline's `normalize` step corrected its coordinates, and its subject
+is the image digest ([Delivery SBOM](tekton-ci.md#delivery-sbom)). The image
+run's `sbom` result names the referrer, and `sbom-sha256` names the
+document. Publishing that document sends Ortelius the exact inventory that
+was delivered, so prefer it over a new scan. The controller does not publish
+it yet; an operator fetches it and runs the same `inventory_publish.py`
+command as below with `--sbom sbom.cdx.json`. Fetching depends on the
+delivery registry mode:
+
+| Mode | Where the SBOM is | Fetch it |
+| --- | --- | --- |
+| `zot` (default) | an OCI 1.1 referrer of the image; zot answers the referrers API | from inside the cluster, or after `kubectl -n ai-sdlc-delivery port-forward svc/registry 5000:5000`: `oras pull --plain-http -o . 127.0.0.1:5000/<module>@sha256:<referrer digest>` |
+| `internal` (OpenShift) | the same referrer; the integrated registry has no referrers API, so the attach step indexes it under the tag `<module>:sha256-<image hex>` with the image's platform ([details](tekton-ci.md#sbom-on-the-openshift-integrated-registry)) | through the registry's default route, logged in with `oc whoami -t` on standard input: `oras pull -o . <route>/<namespace>/<module>@sha256:<referrer digest>` ([commands](tekton-ci.md#delivery-sbom)) |
+| `external` | the same referrer, through the registry's referrers API or oras's tag scheme | with the operator's own pull credential: `oras pull -o . <registry>/<module>@sha256:<referrer digest>` |
+
+The referrer digest comes from the `sbom` result. Without it, run `oras
+discover --artifact-type application/vnd.cyclonedx+json
+<registry>/<module>@sha256:<image digest>`, which lists the same digest in
+every mode. Before publishing, check that `sha256sum sbom.cdx.json` equals
+the `sbom-sha256` result. A delivery that stopped as `image-push-failed`
+before the fix for #1583 has no SBOM, and its image never reached
+production: publish nothing for it
+([re-deliver it](tekton-ci.md#re-deliver-a-merge-stopped-at-image-push-failed)).
+For an image delivered before #1534, generate the SBOM as shown below.
+
+### Generate and publish
 
 The Ortelius API has no Route (see [Security](#security)). From a workstation,
 reach it through `kubectl -n ortelius port-forward svc/ortelius 3000:8080`.
