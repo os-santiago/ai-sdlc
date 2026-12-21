@@ -223,8 +223,10 @@ class CredentialTest(unittest.TestCase):
             host = FakeHost()
             sno = local_sno.LocalSno(config(Path(tmp)), host, local_sno.load_lock())
             fake = mock.MagicMock()
-            fake.stdout = iter(['INFO password: "abc"\n', "INFO Cluster is installed\n"])
+            fake.stdout = io.StringIO('INFO password: "abc"\nINFO Cluster is installed\n')
             fake.wait.return_value = 0
+            fake.poll.return_value = 0
+            fake.returncode = 0
             with mock.patch.object(local_sno.subprocess, "Popen", return_value=fake) as popen:
                 sno.stream(["openshift-install", "agent", "wait-for"], timeout=60)
             env = popen.call_args.kwargs["env"]
@@ -268,6 +270,8 @@ class OwnershipTest(unittest.TestCase):
                              "firewall-cmd": (0, "yes")})
             cfg.nfs_dir.mkdir()
             (cfg.nfs_dir / local_sno.NFS_MARKER).write_text("x")
+            cfg.state_dir.mkdir()
+            cfg.state_file.write_text(json.dumps({"created": {"firewall_scopes": ["permanent", "runtime"]}}))
             cfg.exports_file.parent.mkdir()
             cfg.exports_file.write_text(local_sno.render_exports(cfg))
             out = io.StringIO()
@@ -305,6 +309,105 @@ class OwnershipTest(unittest.TestCase):
                 local_sno.LocalSno(cfg, host, local_sno.load_lock()).ensure_nfs()
             self.assertFalse(cfg.nfs_dir.exists())  # refused before any change
             self.assertEqual(host.calls, [])
+
+
+class ReviewFixesTest(unittest.TestCase):
+    def test_owner_requires_the_exact_metadata_element(self):
+        forged = (f"<domain><name>x</name><description>{local_sno.OWNER_NS} {local_sno.OWNER_TAG}</description>"
+                  "</domain>")
+        self.assertFalse(local_sno.is_owned_xml(forged))
+        self.assertFalse(local_sno.is_owned_xml("not xml"))
+        self.assertTrue(local_sno.is_owned_xml(local_sno.render_domain_xml(local_sno.Config())))
+
+    def test_dhcp_pool_stays_inside_small_subnets(self):
+        import ipaddress
+        cfg = local_sno.Config(subnet="192.168.150.0/25", node_ip="192.168.150.10")
+        cfg.validate()
+        start, end = cfg.dhcp_range
+        net = ipaddress.ip_network(cfg.subnet)
+        self.assertTrue(start in net and end in net and start <= end)
+        root = ET.fromstring(local_sno.render_network_xml(cfg))
+        self.assertEqual(root.find("ip/dhcp/range").get("end"), str(end))
+        with self.assertRaises(local_sno.SnoError):
+            local_sno.Config(subnet="192.168.150.0/29", node_ip="192.168.150.2").validate()
+        with self.assertRaises(local_sno.SnoError):
+            local_sno.Config(node_ip="192.168.150.150").validate()  # inside the pool
+
+    def test_nfs_class_has_no_path_pattern(self):
+        items = local_sno.nfs_provisioner_manifests(local_sno.Config(), local_sno.load_lock())
+        sc = next(i for i in items if i["kind"] == "StorageClass")
+        self.assertNotIn("pathPattern", sc["parameters"])
+
+    def test_preexisting_firewall_rule_is_not_claimed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            host = FakeHost({"firewall-cmd --zone": (0, "yes"), "firewall-cmd --permanent": (1, "no")})
+            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
+            sno.ensure_firewall()
+            self.assertEqual(sno.created()["firewall_scopes"], ["permanent"])
+
+    def test_unrecorded_disk_refused_without_owned_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.root_disk.write_text("")
+            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+                             "firewall-cmd": (1, "")})
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()
+
+    def test_disks_of_the_owned_vm_are_removable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.root_disk.write_text("")
+            host = FakeHost({"virsh -c qemu:///system dominfo": (0, ""),
+                             "virsh -c qemu:///system dumpxml": (0, local_sno.render_domain_xml(cfg)),
+                             "virsh -c qemu:///system net-info": (1, ""), "firewall-cmd": (1, "")})
+            labels = [label for label, _ in local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()]
+            self.assertIn(f"delete {cfg.root_disk}", labels)
+
+    def test_reused_ssh_key_is_not_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.state_dir.mkdir()
+            cfg.ssh_key.write_text("existing")
+            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+                             "firewall-cmd": (1, "")})
+            labels = [label for label, _ in local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()]
+            self.assertNotIn(f"delete {cfg.ssh_key}", labels)
+
+    def test_non_empty_images_dir_is_kept_and_down_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            (cfg.images_dir / "other.img").write_text("")
+            sno = local_sno.LocalSno(cfg, FakeHost(), local_sno.load_lock())
+            sno.remove_images_dir()
+            self.assertTrue(cfg.images_dir.exists())
+
+    def test_stream_deadline_applies_to_a_silent_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sno = local_sno.LocalSno(config(Path(tmp)), FakeHost(), local_sno.load_lock())
+            started = local_sno.time.monotonic()
+            with self.assertRaises(local_sno.SnoError):
+                sno.stream([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+            self.assertLess(local_sno.time.monotonic() - started, 10)
+
+    def test_plan_rejected_for_verify_and_status(self):
+        for command in ("verify", "status"):
+            with self.subTest(command=command), mock.patch("sys.stderr", new=io.StringIO()):
+                self.assertEqual(local_sno.main([command, "--plan"]), 2)
+
+    def test_eject_failure_keeps_the_iso(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.iso.write_text("iso")
+            host = FakeHost({"virsh -c qemu:///system dumpxml": (0, local_sno.render_domain_xml(cfg))})
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).finish_install()
+            self.assertTrue(cfg.iso.exists())
 
 
 class PlanTest(unittest.TestCase):

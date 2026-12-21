@@ -22,8 +22,11 @@ tests are `tools/test_local_sno.py` and run in the `local-sno` workflow.
 
 ## Prerequisites
 
-- Linux host with KVM, libvirt (`virsh`, system URI `qemu:///system`),
-  `qemu-img`, firewalld, `nfs-utils`, `ssh-keygen`; run as root.
+- Linux host with KVM, libvirt 10.1 or newer (`virsh`, system URI
+  `qemu:///system`; 10.1 added `<domain register='yes'>`), an active
+  systemd-resolved (libvirt registers the cluster domain with it), `qemu-img`,
+  firewalld, `nfs-utils`, `ssh-keygen`; run as root. `up` checks the libvirt
+  version and systemd-resolved before it changes anything.
 - Nested virtualization enabled (`/sys/module/kvm_amd/parameters/nested` or
   `kvm_intel` equal to `1`/`Y`) if the node must expose `/dev/kvm`.
 - Free resources for the default size: 12 vCPU, 32 GiB memory (plus 3 GiB host
@@ -92,7 +95,8 @@ refused rather than reused.
    `lvms-vg1` is the **default RWO** StorageClass. Then the
    nfs-subdir-external-provisioner (image pinned by digest) in
    `ai-sdlc-nfs-provisioner`, providing the **RWX** class `nfs-rwx` for
-   ai-sdlc's `sharedStorageClass`.
+   ai-sdlc's `sharedStorageClass`. Each volume gets its own directory named
+   after the unique PV (no `pathPattern`), so claims never share a directory.
 
 `--no-wait` returns after the VM starts; rerun `up` to resume at the wait.
 
@@ -143,9 +147,10 @@ if that happens.
 
 ## Verify
 
-`verify` creates the namespace `local-sno-verify` with one RWO PVC (default
-class) and one RWX PVC (`nfs-rwx`), runs a non-root probe pod that writes to
-both and probes the URL, prints the result, and deletes the namespace. It then
+`verify` creates a fresh namespace `local-sno-verify-<timestamp>` (create, never
+adopt) with one RWO PVC (default class) and one RWX PVC (`nfs-rwx`), runs a
+non-root probe pod that writes to both and probes the URL, prints the result,
+and deletes only that namespace. It then
 runs `oc debug node/<node>` (read-only commands) to check that `/dev/kvm`
 exists on the node.
 
@@ -155,14 +160,18 @@ exists on the node.
 same, asks for the VM name (or takes `--confirm ai-sdlc-sno`) and removes only
 objects `up` created:
 
-- the libvirt domain (after checking its ownership metadata), its disks, the
-  ISO and the images directory;
+- the libvirt domain (after checking its exact ownership metadata element), its
+  disks (recorded as created, or referenced by that domain), the ISO and the
+  images directory (kept, with a note, if it holds anything else);
 - the libvirt network (ownership metadata checked), which also removes its
   split-DNS registration;
-- the firewalld rich rule (runtime and permanent);
+- the firewalld rich rule, only in the scopes (runtime, permanent) `up` added;
+  a rule that existed before is kept;
 - the exports file and the NFS directory (marker checked) with all RWX data;
 - `nfs-server` is disabled only if `up` enabled it and no other export remains;
-- the kubeconfig, kubeadmin password, SSH key, installer directory and state file.
+- the kubeconfig, kubeadmin password, SSH key and installer directory when the
+  state file records that `up` created them (a pre-existing SSH key is reused
+  and kept), and the state file.
 
 The verified binary cache is kept. Objects with the same names but without the
 ownership marker are refused, never removed.
@@ -172,7 +181,10 @@ ownership marker are refused, never removed.
 `--name`, `--base-domain`, `--network`, `--bridge`, `--subnet`, `--node-ip`,
 `--node-mac`, `--vm`, `--vcpus`, `--memory-mib`, `--disk-gib`,
 `--lvms-disk-gib`, `--pull-secret` (or `LOCAL_SNO_PULL_SECRET`), `--probe-url`,
-`--no-wait`, `--plan`, `--confirm`. Use the same values for every command.
+`--no-wait`, `--plan` (`up` and `down` only; refused elsewhere), `--confirm`.
+Use the same values for every command. The DHCP pool is `.100`-`.199` of a
+`/24` (derived inside smaller subnets, at least `/28`); the node IP must be
+outside it.
 
 ## Upgrading the pinned version
 

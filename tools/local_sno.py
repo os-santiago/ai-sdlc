@@ -25,10 +25,12 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import errno
 import hashlib
 import ipaddress
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -36,10 +38,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Callable, Sequence
+import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
 REPO_DIR = Path(__file__).resolve().parent.parent
@@ -126,6 +130,15 @@ class Config:
         return self.images_dir / "lvms.qcow2"
 
     @property
+    def dhcp_range(self) -> tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]:
+        """Dynamic pool inside the subnet (.100-.199 of a /24), clear of the
+        gateway; the node uses its reservation outside it."""
+        hosts = list(ipaddress.ip_network(self.subnet).hosts())
+        if len(hosts) < 14:
+            raise SnoError(f"{self.subnet} is too small; use a /28 or larger")
+        return hosts[min(99, len(hosts) // 2)], hosts[min(198, len(hosts) - 1)]
+
+    @property
     def nfs_rule(self) -> str:
         return f'rule family="ipv4" source address="{self.subnet}" service name="nfs" accept'
 
@@ -146,6 +159,9 @@ class Config:
         for value in (self.network, self.vm):
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
                 raise SnoError(f"libvirt object name {value!r} has unsupported characters")
+        start, end = self.dhcp_range
+        if start <= node <= end:
+            raise SnoError(f"node IP {self.node_ip} falls inside the DHCP pool {start}-{end}")
         if self.vcpus < 8 or self.memory_mib < 16384 or self.disk_gib < 120:
             raise SnoError("Single Node OpenShift needs at least 8 vCPU, 16 GiB memory and 120 GiB disk")
 
@@ -162,7 +178,7 @@ def render_network_xml(cfg: Config) -> str:
     (split DNS for that domain only). Other names go to the host resolver, so
     VPN-only names resolve inside the cluster through the host."""
     d = cfg.cluster_domain
-    first = ipaddress.ip_network(cfg.subnet).network_address
+    pool_start, pool_end = cfg.dhcp_range
     return "\n".join([
         "<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'>",
         f"  <name>{escape(cfg.network)}</name>",
@@ -179,7 +195,7 @@ def render_network_xml(cfg: Config) -> str:
         "  </dns>",
         f"  <ip address={quoteattr(cfg.gateway)} netmask={quoteattr(cfg.netmask)}>",
         "    <dhcp>",
-        f"      <range start={quoteattr(str(first + 100))} end={quoteattr(str(first + 199))}/>",
+        f"      <range start={quoteattr(str(pool_start))} end={quoteattr(str(pool_end))}/>",
         f"      <host mac={quoteattr(cfg.node_mac)} name={quoteattr(cfg.hostname)} ip={quoteattr(cfg.node_ip)}/>",
         "    </dhcp>",
         "  </ip>",
@@ -303,6 +319,7 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
     return lock
 
 
+FIREWALL_SCOPES = (("runtime", []), ("permanent", ["--permanent"]))
 NFS_NAMESPACE = "ai-sdlc-nfs-provisioner"
 NFS_STORAGECLASS = "nfs-rwx"
 NFS_PROVISIONER = "ai-sdlc.local/nfs-subdir"
@@ -405,7 +422,9 @@ def nfs_provisioner_manifests(cfg: Config, lock: dict) -> list[dict]:
          "metadata": {"name": NFS_STORAGECLASS, "labels": {OWNER_TAG: "true"}},
          "provisioner": NFS_PROVISIONER, "reclaimPolicy": "Delete", "volumeBindingMode": "Immediate",
          "mountOptions": ["nfsvers=4.2"],
-         "parameters": {"archiveOnDelete": "false", "pathPattern": "${.PVC.namespace}-${.PVC.name}"}},
+         # No pathPattern: the default directory name includes the unique PV
+         # name, so two claims can never share (or delete) one directory.
+         "parameters": {"archiveOnDelete": "false"}},
     ]
 
 
@@ -461,7 +480,21 @@ def check_memory(stage: str) -> None:
 
 
 def is_owned_xml(xml: str) -> bool:
-    return OWNER_NS in xml and OWNER_TAG in xml
+    """True only when the top-level <metadata> holds our exact owner element."""
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return False
+    owners = root.findall(f"metadata/{{{OWNER_NS}}}owner")
+    return len(owners) == 1 and (owners[0].text or "").strip() == OWNER_TAG
+
+
+def referenced_files(xml: str) -> set[str]:
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return set()
+    return {source.get("file") for source in root.findall("devices/disk/source") if source.get("file")}
 
 
 class LocalSno:
@@ -485,6 +518,19 @@ class LocalSno:
         data.setdefault("created", {})[key] = value
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_private(self.cfg.state_file, json.dumps(data, indent=2) + "\n")
+
+    def created(self) -> dict:
+        return self.state().get("created", {})
+
+    def record_file(self, path: Path) -> None:
+        files = set(self.created().get("files", []))
+        files.add(str(path))
+        self.record("files", sorted(files))
+
+    def owns_file(self, path: Path, domain_xml: str = "") -> bool:
+        """A file is ours when `up` recorded creating it, or when it is a disk of
+        the VM whose ownership metadata was verified."""
+        return str(path) in self.created().get("files", []) or str(path) in referenced_files(domain_xml)
 
     # ---- tools
     def tool_dir(self) -> Path:
@@ -549,6 +595,11 @@ class LocalSno:
             nested = Path("/sys/module/kvm_intel/parameters/nested")
         if nested.exists() and nested.read_text().strip() not in ("1", "Y"):
             self.log("WARNING: nested virtualization is off; /dev/kvm will be missing inside the node")
+        if self.host.probe(["systemctl", "is-active", "systemd-resolved"]).stdout.strip() != "active":
+            raise SnoError("systemd-resolved must be active: libvirt registers the cluster domain with it (split DNS)")
+        version = re.search(r"Using library: libvirt (\d+)\.(\d+)", self.host.probe(virsh("version")).stdout)
+        if not version or (int(version.group(1)), int(version.group(2))) < (10, 1):
+            raise SnoError("libvirt 10.1 or newer is required (<domain register='yes'> split DNS)")
         check_memory("preflight")
         if not self.vm_exists():
             needed = self.cfg.memory_mib * 1024 + LOW_MEMORY_KIB
@@ -612,6 +663,7 @@ class LocalSno:
         for disk, size in ((self.cfg.root_disk, self.cfg.disk_gib), (self.cfg.lvms_disk, self.cfg.lvms_disk_gib)):
             if not disk.exists():
                 self.host.run(["qemu-img", "create", "-q", "-f", "qcow2", str(disk), f"{size}G"])
+                self.record_file(disk)
         with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False) as handle:
             handle.write(render_domain_xml(self.cfg))
         try:
@@ -667,11 +719,15 @@ class LocalSno:
         libvirt zone (runtime and permanent, no reload, so runtime rules of
         other zones are untouched)."""
         zone, rule = self.cfg.firewalld_zone, self.cfg.nfs_rule
-        for scope in ([], ["--permanent"]):
+        for label, scope in FIREWALL_SCOPES:
             query = self.host.probe(["firewall-cmd", *scope, f"--zone={zone}", f"--query-rich-rule={rule}"])
             if query.returncode != 0:
                 self.host.run(["firewall-cmd", *scope, f"--zone={zone}", f"--add-rich-rule={rule}"])
-        self.record("firewall_rich_rule", {"zone": zone, "rule": rule})
+                # Only scopes this tool added are removed by `down`; a rule that
+                # already existed stays.
+                owned = set(self.created().get("firewall_scopes", []))
+                owned.add(label)
+                self.record("firewall_scopes", sorted(owned))
 
     # ---- installer assets
     def ensure_ssh_key(self) -> str:
@@ -727,17 +783,48 @@ class LocalSno:
         if self.host.dry_run:
             self.log("PLAN: " + " ".join(argv))
             return
-        started = time.monotonic()
+        deadline = time.monotonic() + timeout
         # The agent installer runs `oc` (base ISO extraction, artifacts): the pinned one comes first.
         env = dict(os.environ, PATH=f"{self.tool_dir()}{os.pathsep}{os.environ.get('PATH', '')}")
         process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-        assert process.stdout is not None
-        for line in process.stdout:
-            self.log(redact(line.rstrip("\n")))
-            if time.monotonic() - started > timeout:
+        lines: queue.Queue = queue.Queue()
+
+        def pump() -> None:
+            assert process.stdout is not None
+            for raw in process.stdout:
+                lines.put(raw)
+            lines.put(None)
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        finished_output = False
+        while not finished_output or process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 process.kill()
-                raise SnoError(f"{' '.join(argv[1:3])} exceeded {int(timeout)} s")
-        if process.wait() != 0:
+                process.wait()
+                reader.join(timeout=5)
+                if process.stdout is not None:
+                    process.stdout.close()
+                raise SnoError(f"{' '.join(argv[1:4])} exceeded {int(timeout)} s")
+            if finished_output:
+                try:
+                    process.wait(timeout=min(remaining, 5))
+                except subprocess.TimeoutExpired:
+                    pass
+                continue
+            try:
+                raw = lines.get(timeout=min(remaining, 5))
+            except queue.Empty:
+                continue
+            if raw is None:
+                finished_output = True
+            else:
+                self.log(redact(raw.rstrip("\n")))
+        reader.join(timeout=5)
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.returncode != 0:
             raise SnoError(f"{' '.join(argv[1:4])} failed ({process.returncode})")
 
     # ---- cluster
@@ -766,10 +853,15 @@ class LocalSno:
             self.log(f"PLAN: eject and delete {cfg.iso}; delete {cfg.install_dir}")
             return
         if cfg.iso.exists():
-            xml = self.host.probe(virsh("dumpxml", cfg.vm)).stdout
-            if str(cfg.iso) in xml:
-                self.host.run(virsh("change-media", cfg.vm, "sda", "--eject", "--config", "--live"), check=False)
+            if str(cfg.iso) in referenced_files(self.host.probe(virsh("dumpxml", cfg.vm)).stdout):
+                self.host.run(virsh("change-media", cfg.vm, "sda", "--eject", "--live", "--config"), check=False)
+            if str(cfg.iso) in referenced_files(self.host.probe(virsh("dumpxml", "--inactive", cfg.vm)).stdout):
                 self.host.run(virsh("change-media", cfg.vm, "sda", "--eject", "--config"), check=False)
+            for flags in ((), ("--inactive",)):
+                if str(cfg.iso) in referenced_files(self.host.probe(virsh("dumpxml", *flags, cfg.vm)).stdout):
+                    # Deleting it now would leave the persistent definition pointing at
+                    # a missing medium; keep the ISO so a rerun can retry the eject.
+                    raise SnoError(f"could not eject {cfg.iso} from {cfg.vm}; it is kept, rerun `up` to retry")
             cfg.iso.unlink()
         if cfg.install_dir.exists():
             shutil.rmtree(cfg.install_dir)
@@ -880,10 +972,12 @@ class LocalSno:
         reaches the probe URL without credentials, and /dev/kvm exists on the
         node (read-only debug pod)."""
         results: dict = {}
-        ns = "local-sno-verify"
+        # A fresh namespace per run: `create` fails rather than adopting an existing
+        # one, and only that namespace is deleted afterwards.
+        ns = f"local-sno-verify-{time.strftime('%Y%m%d%H%M%S')}"
         image = self.lock["images"]["probe"]
-        self.oc("delete", "namespace", ns, "--ignore-not-found", "--wait=true", timeout=300)
-        self.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": {OWNER_TAG: "true"}}}])
+        self.oc("create", "-f", "-", input_text=json.dumps(
+            {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": {OWNER_TAG: "true"}}}))
         try:
             pvcs = [{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": name, "namespace": ns},
                      "spec": {"accessModes": [mode], "resources": {"requests": {"storage": "1Gi"}},
@@ -935,26 +1029,35 @@ class LocalSno:
 
     def down_plan(self) -> list[tuple[str, Callable[[], None]]]:
         cfg, steps = self.cfg, []
-        state = self.state().get("created", {})
+        state = self.created()
+        domain_xml = ""
         if self.vm_exists():
             self.assert_owned("domain", cfg.vm)
+            domain_xml = self.host.probe(virsh("dumpxml", "--inactive", cfg.vm)).stdout
             steps.append((f"destroy and undefine libvirt domain {cfg.vm}", lambda: (
                 self.host.run(virsh("destroy", cfg.vm), check=False),
                 self.host.run(virsh("undefine", cfg.vm)))))
-        for path in (cfg.root_disk, cfg.lvms_disk, cfg.iso):
+        for path in (cfg.root_disk, cfg.lvms_disk):
             if path.exists():
+                if not self.owns_file(path, domain_xml):
+                    raise SnoError(f"{path} was not created by local-sno; refusing")
                 steps.append((f"delete {path}", lambda p=path: p.unlink()))
+        if cfg.iso.exists():
+            if not (state.get("iso") == str(cfg.iso) or self.owns_file(cfg.iso, domain_xml)):
+                raise SnoError(f"{cfg.iso} was not created by local-sno; refusing")
+            steps.append((f"delete {cfg.iso}", lambda: cfg.iso.unlink()))
         if cfg.images_dir.exists() and state.get("images_dir"):
-            steps.append((f"remove directory {cfg.images_dir} (only if empty)", lambda: cfg.images_dir.rmdir()))
+            steps.append((f"remove directory {cfg.images_dir} (kept if anything else is in it)", self.remove_images_dir))
         if self.network_exists():
             self.assert_owned("network", cfg.network)
             steps.append((f"destroy and undefine libvirt network {cfg.network} (also drops its split-DNS registration)",
                           lambda: (self.host.run(virsh("net-destroy", cfg.network), check=False),
                                    self.host.run(virsh("net-undefine", cfg.network)))))
         zone, rule = cfg.firewalld_zone, cfg.nfs_rule
-        for scope in ([], ["--permanent"]):
+        for label, scope in FIREWALL_SCOPES:
+            if label not in state.get("firewall_scopes", []):
+                continue
             if self.host.probe(["firewall-cmd", *scope, f"--zone={zone}", f"--query-rich-rule={rule}"]).returncode == 0:
-                label = "permanent" if scope else "runtime"
                 steps.append((f"remove {label} firewalld rich rule from zone {zone}: {rule}",
                               lambda s=scope: self.host.run(["firewall-cmd", *s, f"--zone={zone}",
                                                              f"--remove-rich-rule={rule}"])))
@@ -970,15 +1073,24 @@ class LocalSno:
         if state.get("nfs_server_enabled"):
             steps.append(("disable and stop nfs-server (local-sno enabled it) unless other exports remain",
                           self.stop_nfs_server))
-        owned = [cfg.kubeconfig, cfg.kubeadmin_password, cfg.ssh_key, Path(str(cfg.ssh_key) + ".pub")]
-        for path in owned:
-            if path.exists():
+        owned = [(cfg.kubeconfig, "kubeconfig"), (cfg.kubeadmin_password, "kubeadmin_password"),
+                 (cfg.ssh_key, "ssh_key"), (Path(str(cfg.ssh_key) + ".pub"), "ssh_key")]
+        for path, key in owned:
+            if path.exists() and state.get(key):  # a pre-existing file was reused, never recorded
                 steps.append((f"delete {path}", lambda p=path: p.unlink()))
-        if cfg.install_dir.exists():
+        if cfg.install_dir.exists() and state.get("install_dir"):
             steps.append((f"delete installer directory {cfg.install_dir}", lambda: shutil.rmtree(cfg.install_dir)))
         if cfg.state_file.exists():
             steps.append((f"delete {cfg.state_file}", lambda: cfg.state_file.unlink()))
         return steps
+
+    def remove_images_dir(self) -> None:
+        try:
+            self.cfg.images_dir.rmdir()
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            self.log(f"kept {self.cfg.images_dir}: it holds files local-sno did not create")
 
     def stop_nfs_server(self) -> None:
         remaining = self.host.probe(["exportfs", "-s"]).stdout.strip()
@@ -1066,6 +1178,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                  pull_secret=Path(args.pull_secret) if args.pull_secret else None)
     sno = LocalSno(cfg, Host(dry_run=args.plan and args.command == "up",
                              log=lambda m: print(m, flush=True)), load_lock())
+    if args.plan and args.command not in ("up", "down"):
+        print(f"local-sno: --plan is only supported by up and down; {args.command} is read-only or verifies live",
+              file=sys.stderr)
+        return 2
     try:
         cfg.validate()
         if args.command == "up":
