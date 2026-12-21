@@ -411,70 +411,73 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual([d['metadata']['name'] for _, d in secret_writes(fake)
                           if d['metadata']['namespace'] == 'ortelius'], [])
-        # --delete-data removes the claim and the credentials too, still not the namespaces or unrelated objects.
-        code, stdout, err = run(['uninstall', '--platform', 'openshift', '--delete-data'], fake)
-        self.assertEqual(code, 0, err)
-        self.assertNotIn(('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC), fake.objects)
-        self.assertFalse([k for k in fake.objects if k[0] == 'secret' and k[1] == 'ortelius' and k[2] != 'after'])
-        for key in list(unrelated_before) + list(unrelated_after):
-            self.assertIn(key, fake.objects)
-        self.assertIn(('namespace', None, 'ortelius'), fake.objects)
         # Repeating it is safe; a missing namespace is reported, not created.
         code, stdout, _ = run(['uninstall', '--platform', 'openshift', '--components', 'ortelius'], FakeKubectl())
         self.assertEqual(code, 0)
         self.assertIn('namespace ortelius does not exist', stdout)
 
-    def test_delete_data_needs_the_recorded_claim(self):
+    def test_uninstall_never_deletes_a_claim_under_any_flags(self):
         pvc = ('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC)
-        record = ('configmap', 'ortelius', inst.CLAIM_RECORD)
+        self.assertNotIn('pvc', inst.OWNED_KINDS.split(','))
+        self.assertNotIn('persistentvolumeclaim', inst.OWNED_KINDS.split(','))
+        extras = ([], ['--rotate-token'], ['--enable-schedule'], ['--trigger-mode', 'create'], ['--ortelius-login'],
+                  ['--osv-wait-minutes', '5'], ['--trigger-namespace', 'ai-sdlc-runtime'])
+        selections = (None, 'ortelius', 'ortelius,trigger', 'lightwell-sim,ortelius', ','.join(inst.COMPONENTS))
+        for platform in inst.PLATFORMS:
+            for components in selections:
+                for extra in extras:
+                    argv = ['uninstall', '--platform', platform] + extra
+                    if components:
+                        argv += ['--components', components]
+                    with self.subTest(argv=argv):
+                        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
+                        self.assertEqual(run(APPLY, fake)[0], 0)
+                        self.assertIn(pvc, fake.objects)
+                        uid = fake.objects[pvc]['uid']
+                        fake.calls.clear()
+                        code, stdout, err = run(argv, fake)
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(fake.objects[pvc]['uid'], uid)
+                        for args, _ in fake.calls:
+                            self.assertFalse({'pvc', 'persistentvolumeclaim', 'persistentvolumeclaims'}
+                                             & set(','.join(args).split(',')), args)
+                            self.assertFalse(any(a.startswith(('pvc/', 'persistentvolumeclaim')) for a in args),
+                                             args)
+                        if 'ortelius' in (components or 'ortelius'):
+                            self.assertIn('retain PVC ortelius/%s' % inst.ARANGO_PVC, stdout)
+                            self.assertIn('kubectl -n ortelius delete pvc %s' % inst.ARANGO_PVC, stdout)
+                            self.assertEqual(
+                                {k for k in fake.objects if k[0] == 'secret' and k[1] == 'ortelius'},
+                                {('secret', 'ortelius', n) for n in inst.ORTELIUS_SECRETS})
 
-        def installed():
-            fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
-            self.assertEqual(run(APPLY, fake)[0], 0)
-            self.assertEqual(fake.objects[record]['data'], {'claim': inst.ARANGO_PVC, 'uid': fake.objects[pvc]['uid']})
-            self.assertEqual(run(['uninstall', '--platform', 'openshift'], fake)[0], 0)
-            self.assertIn(pvc, fake.objects)
-            self.assertIn(record, fake.objects, 'the record is retained with the data')
-            fake.calls.clear()
-            return fake
+    def test_delete_data_flag_is_rejected_as_unknown(self):
+        for command in ('uninstall', 'apply', 'plan'):
+            with self.subTest(command=command):
+                fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    inst.main([command, '--platform', 'openshift', '--delete-data'], kubectl_factory=lambda _: fake)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn('unrecognized arguments: --delete-data', err.getvalue())
+                self.assertEqual(fake.calls, [])
 
-        def refused(fake, message):
-            before = set(fake.objects)
-            code, _, err = run(['uninstall', '--platform', 'openshift', '--delete-data'], fake)
-            self.assertEqual(code, 1)
-            self.assertIn(message, err)
-            self.assertIn('nothing was deleted', err)
-            self.assertEqual(fake.mutations(), [])
-            self.assertEqual(set(fake.objects), before)
-            self.assertIn(pvc, fake.objects)
-
-        # A replacement claim of the same name in the retained, installer-owned namespace.
-        fake = installed()
+    def test_reapply_reuses_a_retained_claim_as_it_is(self):
+        pvc = ('persistentvolumeclaim', 'ortelius', inst.ARANGO_PVC)
+        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers())
+        self.assertEqual(run(APPLY, fake)[0], 0)
+        self.assertEqual(run(['uninstall', '--platform', 'openshift'], fake)[0], 0)
+        self.assertIn(pvc, fake.objects)
+        # Whatever claim of that name exists is the StatefulSet's volume: the installer neither records,
+        # compares nor deletes it.
         fake.objects[pvc] = fake.entry()
-        refused(fake, 'UID differs')
-        # No record (for example deleted by hand).
-        fake = installed()
-        del fake.objects[record]
-        refused(fake, 'no record')
-        # A record that is not the installer's.
-        fake = installed()
-        fake.objects[record]['labels'] = {}
-        refused(fake, 'no record')
-        # A namespace the installer did not create.
-        fake = FakeKubectl({('namespace', None, 'ortelius'): {}, pvc: {}})
-        refused(fake, 'namespace ortelius was not created by this installer')
-        # The recorded claim: deleted, with its credentials and the record.
-        fake = installed()
-        code, stdout, err = run(['uninstall', '--platform', 'openshift', '--delete-data'], fake)
+        uid = fake.objects[pvc]['uid']
+        fake.calls.clear()
+        code, stdout, err = run(APPLY, fake)
         self.assertEqual(code, 0, err)
-        self.assertNotIn(pvc, fake.objects)
-        self.assertNotIn(record, fake.objects)
-        # A later apply that finds a replaced claim stops instead of recording it.
-        fake = installed()
-        fake.objects[pvc] = fake.entry()
-        code, _, err = run(APPLY, fake)
-        self.assertEqual(code, 1)
-        self.assertIn('not the claim this installer recorded', err)
+        self.assertEqual(fake.objects[pvc]['uid'], uid)
+        self.assertIn('is reused as it is', stdout)
+        self.assertFalse([k for k in fake.objects if k[0] == 'configmap' and k[2] == 'ortelius-data-claim'])
+        self.assertFalse([a for a, _ in fake.mutations() if 'pvc' in a or 'persistentvolumeclaim' in a])
 
     def test_trigger_plan_removes_the_mode_marker_the_way_kubectl_accepts(self):
         # Fresh plan install: no marker exists; the delete must be a valid kubectl call.
@@ -509,7 +512,7 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn('Ortelius is initialized', err)
                 self.assertIn(name, err)
-                self.assertIn('uninstall --delete-data', err)
+                self.assertIn('the commands uninstall prints', err)
                 self.assertEqual(fake.mutations(), [])
                 fake.objects[('secret', 'ortelius', name)] = saved
         fake.objects[('secret', 'ortelius', 'arangodb')]['keys'].discard('arangosh.conf')
