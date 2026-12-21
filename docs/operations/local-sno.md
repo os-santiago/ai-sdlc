@@ -1,0 +1,183 @@
+# Local Single Node OpenShift (libvirt, agent-based)
+
+`deploy/local-sno/install.sh` brings up a full Single Node OpenShift (SNO) in a
+libvirt/KVM virtual machine on a Linux workstation, from this repository alone
+(#1593). It is a local OpenShift test bed for ai-sdlc: real OpenShift admission
+(SCCs, restricted-v2), OVN-Kubernetes, the OperatorHub catalog, and a node
+with nested virtualization for sandboxed runtimes. It is not OpenShift Local
+(CRC): it runs the regular agent-based installer, so the cluster behaves like
+the beta clusters, with the same release stream.
+
+```bash
+sudo deploy/local-sno/install.sh up --plan --pull-secret ~/Downloads/pull-secret.txt   # read-only preview
+sudo deploy/local-sno/install.sh up --pull-secret ~/Downloads/pull-secret.txt          # 60-90 min
+sudo deploy/local-sno/install.sh status                                                # JSON summary
+sudo deploy/local-sno/install.sh verify                                                # acceptance checks
+sudo deploy/local-sno/install.sh down --plan                                           # what down removes
+sudo deploy/local-sno/install.sh down                                                  # asks for the VM name
+```
+
+The script is `tools/local_sno.py` (Python standard library only); its unit
+tests are `tools/test_local_sno.py` and run in the `local-sno` workflow.
+
+## Prerequisites
+
+- Linux host with KVM, libvirt (`virsh`, system URI `qemu:///system`),
+  `qemu-img`, firewalld, `nfs-utils`, `ssh-keygen`; run as root.
+- Nested virtualization enabled (`/sys/module/kvm_amd/parameters/nested` or
+  `kvm_intel` equal to `1`/`Y`) if the node must expose `/dev/kvm`.
+- Free resources for the default size: 12 vCPU, 32 GiB memory (plus 3 GiB host
+  headroom, checked before the VM starts), 200 GiB root disk and a 120 GiB LVM
+  Storage disk (both thin qcow2). OpenShift's SNO minimum is 8 vCPU, 16 GiB and
+  120 GiB; smaller values are refused. Use `--vcpus`/`--memory-mib` for
+  another size at creation; an existing VM can be resized later with
+  `virsh setmaxmem`/`setmem` and `setvcpus --config` while it is shut down,
+  then started again.
+- A Red Hat pull secret file. It is read by the script and written only into
+  the installer's working directory (mode 0700), never printed or logged.
+
+## What `up` does
+
+Every step inspects the current state first, so `up` can be rerun after an
+interruption; an existing object without the local-sno ownership marker is
+refused rather than reused.
+
+1. **Pinned tools.** Downloads `openshift-install` and `oc` for the version in
+   `deploy/local-sno/versions.lock.json` from `mirror.openshift.com`, verifies
+   the SHA-256 against the lock, and checks that the installer embeds the
+   pinned release image digest. Binaries are cached under
+   `/root/.cache/ai-sdlc/local-sno/<version>/`.
+2. **Network.** Defines and autostarts the libvirt NAT network `ai-sdlc-sno`
+   (bridge `virbr-aisdlc`, `192.168.150.0/24`) with:
+   - a DHCP reservation of `192.168.150.10` for the VM's MAC address
+     (`52:54:00:a1:5d:10`), which is also the agent rendezvous IP;
+   - dnsmasq host records for `api.ai-sdlc.sno.lab`, `api-int.ai-sdlc.sno.lab`
+     and the node name, and a wildcard `*.apps.ai-sdlc.sno.lab`;
+   - `<domain name='ai-sdlc.sno.lab' localOnly='yes' register='yes'/>`: libvirt
+     registers that domain with systemd-resolved on the bridge link, so the host
+     resolves cluster names through the network's dnsmasq **for that domain
+     only**. VPN split DNS and every other name are untouched, and no resolver
+     drop-in file is written; the registration disappears with the network.
+3. **RWX share.** Creates `/srv/ai-sdlc-sno-nfs` (owned by `nobody`, with an
+   ownership marker file), writes `/etc/exports.d/ai-sdlc-local-sno.exports`
+   exporting it to `192.168.150.0/24` only with `all_squash` (no remote root on
+   the host; any pod UID can write), enables `nfs-server` if it was not enabled
+   (recorded, so `down` disables it again), and adds one firewalld rich rule to
+   the **libvirt** zone, runtime and permanent:
+   `rule family="ipv4" source address="192.168.150.0/24" service name="nfs" accept`.
+   No reload is performed (a reload would drop other zones' runtime-only
+   rules), no other zone is changed, and LAN or VPN clients cannot reach it.
+4. **Agent ISO.** Writes `install-config.yaml` (one control-plane replica,
+   zero workers, `platform: none`, machine network `192.168.150.0/24`, OVN-K
+   with the default cluster/service networks) and `agent-config.yaml`
+   (rendezvous IP, host MAC, root device `/dev/vda`) into
+   `/root/.config/ai-sdlc/local-sno/install/` (0700), then runs
+   `openshift-install agent create image`. The installer consumes both files;
+   any copy left behind is deleted. The kubeconfig and kubeadmin password are
+   copied to `/root/.config/ai-sdlc/local-sno/kubeconfig` and
+   `kubeadmin-password` (0600). A dedicated SSH key for the `core` user is kept
+   next to them. DHCP is used, so `nmstatectl` is not needed.
+5. **VM.** Creates the two qcow2 disks under
+   `/var/lib/libvirt/images/ai-sdlc-sno/`, defines the domain `ai-sdlc-sno`
+   (q35, `host-passthrough` CPU so nested virtualization reaches the node,
+   virtio disk/NIC, VNC on 127.0.0.1 only, boot order disk then CD-ROM so the
+   empty disk falls through to the ISO once) and starts it.
+6. **Install.** Runs `openshift-install agent wait-for install-complete`.
+   Installer lines that mention a password are redacted from the output.
+7. **Clean-up of installer credentials.** Ejects and deletes the ISO and
+   deletes the installer directory: both embed the pull secret.
+8. **Storage.** Installs the LVM Storage operator (`lvms-operator`,
+   `stable-4.21`, `redhat-operators`) and an `LVMCluster` on the second disk
+   (`/dev/disk/by-id/virtio-aisdlc-lvms`, thin pool, xfs). Its class
+   `lvms-vg1` is the **default RWO** StorageClass. Then the
+   nfs-subdir-external-provisioner (image pinned by digest) in
+   `ai-sdlc-nfs-provisioner`, providing the **RWX** class `nfs-rwx` for
+   ai-sdlc's `sharedStorageClass`.
+
+`--no-wait` returns after the VM starts; rerun `up` to resume at the wait.
+
+### Storage choice
+
+- **RWO:** LVM Storage is Red Hat's supported local-storage operator for
+  single-node clusters: dynamic thin provisioning, snapshots and resize on a
+  dedicated disk, with no extra node footprint.
+- **RWX:** a single node has no in-cluster shared storage that is both light and
+  supported: OpenShift Data Foundation needs far more CPU and memory than this
+  VM can spare, and LVMS is block/RWO only. A host NFS export over the private
+  libvirt network is the smallest dependable RWX option. The provisioner mounts
+  the share through a static PV/PVC because restricted-v2 forbids inline `nfs`
+  volumes, so no extra SCC is granted; it runs non-root under restricted-v2.
+  Workload PVs are NFSv4.2 mounts made by the kubelet. `all_squash` maps every
+  client user to `nobody`, which suits OpenShift's random UIDs and keeps host
+  files out of reach of remote root.
+
+## Corporate (VPN) names inside the cluster
+
+Pods resolve through CoreDNS, which forwards to the node's resolver, which is
+the network's dnsmasq at `192.168.150.1`. dnsmasq answers the cluster domain
+itself and forwards every other name to the host's `/etc/resolv.conf`, which on
+a systemd-resolved host is the stub `127.0.0.53`; resolved routes VPN domains to
+the VPN DNS server. Traffic leaves through libvirt's NAT and follows the host's
+routing, VPN routes included. No DNS operator change is needed. `verify` checks
+this end to end: a pod runs `curl` against the probe URL (default
+`https://models.corp.redhat.com/oai/v1/models`) without any credential. HTTP
+status codes (such as 401) or a TLS verification failure (internal CA, curl
+exit 60) both prove resolution and connectivity; exit 6 (DNS) or 7/28
+(connection) do not.
+
+Overlap note: the cluster network `10.128.0.0/14` and service network
+`172.30.0.0/16` are internal to the node. A VPN service inside those ranges
+would be unreachable from pods; change the networks in `render_install_config`
+if that happens.
+
+## Access
+
+- API: `https://api.ai-sdlc.sno.lab:6443`;
+  console: `https://console-openshift-console.apps.ai-sdlc.sno.lab`.
+- `export KUBECONFIG=/root/.config/ai-sdlc/local-sno/kubeconfig` and use the
+  cached `oc` (`/root/.cache/ai-sdlc/local-sno/<version>/oc`).
+- `kubeadmin` password file: `/root/.config/ai-sdlc/local-sno/kubeadmin-password`.
+- Node shell for debugging: `ssh -i /root/.config/ai-sdlc/local-sno/id_ed25519 core@192.168.150.10`.
+- `status` prints VM and network state, DNS answers, cluster version,
+  operators that are not Available or are Degraded, and StorageClasses.
+
+## Verify
+
+`verify` creates the namespace `local-sno-verify` with one RWO PVC (default
+class) and one RWX PVC (`nfs-rwx`), runs a non-root probe pod that writes to
+both and probes the URL, prints the result, and deletes the namespace. It then
+runs `oc debug node/<node>` (read-only commands) to check that `/dev/kvm`
+exists on the node.
+
+## Remove
+
+`down --plan` lists what would be removed and changes nothing. `down` lists the
+same, asks for the VM name (or takes `--confirm ai-sdlc-sno`) and removes only
+objects `up` created:
+
+- the libvirt domain (after checking its ownership metadata), its disks, the
+  ISO and the images directory;
+- the libvirt network (ownership metadata checked), which also removes its
+  split-DNS registration;
+- the firewalld rich rule (runtime and permanent);
+- the exports file and the NFS directory (marker checked) with all RWX data;
+- `nfs-server` is disabled only if `up` enabled it and no other export remains;
+- the kubeconfig, kubeadmin password, SSH key, installer directory and state file.
+
+The verified binary cache is kept. Objects with the same names but without the
+ownership marker are refused, never removed.
+
+## Options
+
+`--name`, `--base-domain`, `--network`, `--bridge`, `--subnet`, `--node-ip`,
+`--node-mac`, `--vm`, `--vcpus`, `--memory-mib`, `--disk-gib`,
+`--lvms-disk-gib`, `--pull-secret` (or `LOCAL_SNO_PULL_SECRET`), `--probe-url`,
+`--no-wait`, `--plan`, `--confirm`. Use the same values for every command.
+
+## Upgrading the pinned version
+
+Update `deploy/local-sno/versions.lock.json` with the version, the release
+image digest from `release.txt`, and the `sha256sum.txt` values of the two
+tarballs from `https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/<version>/`.
+Prefer the head of `stable-4.21`/`fast-4.21`; `candidate` builds are not GA.
+An existing cluster is upgraded with `oc adm upgrade`, not by rerunning `up`.

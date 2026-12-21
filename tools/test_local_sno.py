@@ -1,0 +1,330 @@
+"""Tests for tools/local_sno.py (#1593): rendering, ownership refusal, plan
+mode, credential handling. No libvirt, root or network access needed."""
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import local_sno  # noqa: E402
+
+DNSMASQ_NS = "{http://libvirt.org/schemas/network/dnsmasq/1.0}"
+
+
+class FakeHost(local_sno.Host):
+    """Records commands; answers probes from a table keyed by argv prefix."""
+
+    def __init__(self, answers=None, dry_run=False):
+        super().__init__(dry_run=dry_run, log=self.capture)
+        self.answers = answers or {}
+        self.calls = []
+        self.lines = []
+
+    def capture(self, message):
+        self.lines.append(message)
+
+    def run(self, argv, *, input_text=None, check=True, capture=True, env=None, mutate=True, timeout=None):
+        self.calls.append((list(argv), mutate))
+        if mutate and self.dry_run:
+            self.lines.append("PLAN: " + " ".join(argv))
+            return subprocess.CompletedProcess(list(argv), 0, "", "")
+        for prefix, (code, out) in self.answers.items():
+            if " ".join(argv).startswith(prefix):
+                return subprocess.CompletedProcess(list(argv), code, out, "")
+        return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+
+def config(tmp: Path, **overrides) -> local_sno.Config:
+    values = dict(images_dir=tmp / "images", state_dir=tmp / "state", cache_dir=tmp / "cache",
+                  nfs_dir=tmp / "nfs", exports_file=tmp / "exports.d" / "local-sno.exports")
+    values.update(overrides)
+    return local_sno.Config(**values)
+
+
+class RenderingTest(unittest.TestCase):
+    def setUp(self):
+        self.cfg = local_sno.Config()
+
+    def test_network_xml_dns_dhcp_and_owner(self):
+        root = ET.fromstring(local_sno.render_network_xml(self.cfg))
+        self.assertEqual(root.findtext("name"), "ai-sdlc-sno")
+        self.assertEqual(root.find("forward").get("mode"), "nat")
+        domain = root.find("domain")
+        self.assertEqual((domain.get("name"), domain.get("localOnly"), domain.get("register")),
+                         ("ai-sdlc.sno.lab", "yes", "yes"))
+        host = root.find("dns/host")
+        self.assertEqual(host.get("ip"), "192.168.150.10")
+        names = {h.text for h in host.findall("hostname")}
+        self.assertTrue({"api.ai-sdlc.sno.lab", "api-int.ai-sdlc.sno.lab"} <= names)
+        reservation = root.find("ip/dhcp/host")
+        self.assertEqual((reservation.get("mac"), reservation.get("ip")), ("52:54:00:a1:5d:10", "192.168.150.10"))
+        self.assertEqual(root.find("ip").get("address"), "192.168.150.1")
+        dhcp_range = root.find("ip/dhcp/range")
+        self.assertEqual((dhcp_range.get("start"), dhcp_range.get("end")), ("192.168.150.100", "192.168.150.199"))
+        option = root.find(f"{DNSMASQ_NS}options/{DNSMASQ_NS}option")
+        self.assertEqual(option.get("value"), "address=/apps.ai-sdlc.sno.lab/192.168.150.10")
+        self.assertTrue(local_sno.is_owned_xml(local_sno.render_network_xml(self.cfg)))
+        # No upstream forwarder is configured: names outside the cluster domain go to the host resolver.
+        self.assertIsNone(root.find("dns/forwarder"))
+
+    def test_domain_xml_vm_shape(self):
+        root = ET.fromstring(local_sno.render_domain_xml(self.cfg))
+        self.assertEqual(root.find("cpu").get("mode"), "host-passthrough")
+        self.assertEqual(root.findtext("vcpu"), "12")
+        self.assertEqual((root.find("memory").text, root.find("memory").get("unit")), ("32768", "MiB"))
+        self.assertEqual([b.get("dev") for b in root.findall("os/boot")], ["hd", "cdrom"])
+        disks = root.findall("devices/disk")
+        self.assertEqual([d.find("target").get("dev") for d in disks], ["vda", "vdb", "sda"])
+        self.assertEqual(disks[1].findtext("serial"), "aisdlc-lvms")
+        self.assertIsNotNone(disks[2].find("readonly"))
+        iface = root.find("devices/interface")
+        self.assertEqual(iface.find("mac").get("address"), self.cfg.node_mac)
+        self.assertEqual(iface.find("source").get("network"), self.cfg.network)
+        self.assertEqual(root.find("devices/graphics").get("listen"), "127.0.0.1")
+        self.assertTrue(local_sno.is_owned_xml(local_sno.render_domain_xml(self.cfg)))
+
+    def test_install_config_single_node_platform_none(self):
+        secret = json.dumps({"auths": {"example.invalid": {"auth": "c2VjcmV0"}}}, separators=(",", ":"))
+        doc = json.loads(local_sno.render_install_config(self.cfg, secret, "ssh-ed25519 AAAA test\n"))
+        self.assertEqual(doc["controlPlane"]["replicas"], 1)
+        self.assertEqual(doc["compute"][0]["replicas"], 0)
+        self.assertEqual(doc["platform"], {"none": {}})
+        self.assertEqual(doc["networking"]["machineNetwork"], [{"cidr": "192.168.150.0/24"}])
+        self.assertEqual(doc["pullSecret"], secret)
+        self.assertEqual(doc["sshKey"], "ssh-ed25519 AAAA test")
+        self.assertEqual((doc["metadata"]["name"], doc["baseDomain"]), ("ai-sdlc", "sno.lab"))
+
+    def test_agent_config_rendezvous_is_the_reserved_ip(self):
+        doc = local_sno.render_agent_config(self.cfg)
+        self.assertEqual(doc["rendezvousIP"], "192.168.150.10")
+        host = doc["hosts"][0]
+        self.assertEqual(host["interfaces"][0]["macAddress"], self.cfg.node_mac)
+        self.assertEqual(host["rootDeviceHints"], {"deviceName": "/dev/vda"})
+        self.assertNotIn("networkConfig", host)  # DHCP reservation: nmstatectl is not needed
+
+    def test_exports_scoped_to_the_cluster_network_without_root(self):
+        line = local_sno.render_exports(self.cfg).splitlines()[1]
+        self.assertEqual(line.split()[0], "/srv/ai-sdlc-sno-nfs")
+        self.assertTrue(line.split()[1].startswith("192.168.150.0/24("))
+        self.assertIn("all_squash", line)
+        self.assertNotIn("no_root_squash", line)
+
+    def test_nfs_rich_rule_is_scoped_to_subnet(self):
+        self.assertEqual(self.cfg.nfs_rule,
+                         'rule family="ipv4" source address="192.168.150.0/24" service name="nfs" accept')
+
+
+class ManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.lock = local_sno.load_lock()
+        self.cfg = local_sno.Config()
+
+    def test_lock_pins_mirror_artifacts_and_image_digests(self):
+        version = self.lock["openshift"]["version"]
+        self.assertRegex(version, r"^4\.21\.\d+$")
+        self.assertIn("@sha256:", self.lock["openshift"]["releaseImage"])
+        for artifact in self.lock["openshift"]["artifacts"].values():
+            self.assertTrue(artifact["url"].startswith("https://mirror.openshift.com/"))
+            self.assertIn(version, artifact["url"])
+
+    def test_lock_refuses_unpinned_image(self):
+        broken = json.loads(local_sno.LOCK_PATH.read_text())
+        broken["images"]["probe"] = "registry.access.redhat.com/ubi9/ubi-minimal:latest"
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as handle:
+            json.dump(broken, handle)
+            handle.flush()
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.load_lock(Path(handle.name))
+
+    def test_lock_refuses_other_hosts(self):
+        broken = json.loads(local_sno.LOCK_PATH.read_text())
+        broken["openshift"]["artifacts"]["openshift-client"]["url"] = "https://example.invalid/oc-4.21.47.tar.gz"
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as handle:
+            json.dump(broken, handle)
+            handle.flush()
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.load_lock(Path(handle.name))
+
+    def test_lvms_default_class_on_the_serial_disk(self):
+        subscription = local_sno.lvms_operator_manifests(self.lock)[2]
+        self.assertEqual(subscription["spec"]["name"], "lvms-operator")
+        device_class = local_sno.lvms_cluster_manifest()["spec"]["storage"]["deviceClasses"][0]
+        self.assertTrue(device_class["default"])
+        self.assertEqual(device_class["deviceSelector"]["paths"], ["/dev/disk/by-id/virtio-aisdlc-lvms"])
+
+    def test_nfs_provisioner_restricted_v2_compatible(self):
+        items = local_sno.nfs_provisioner_manifests(self.cfg, self.lock)
+        deployment = next(i for i in items if i["kind"] == "Deployment")
+        pod = deployment["spec"]["template"]["spec"]
+        # restricted-v2 forbids inline nfs volumes: the root share comes through a PVC.
+        self.assertEqual([list(v) for v in pod["volumes"]], [["name", "persistentVolumeClaim"]])
+        container = pod["containers"][0]
+        self.assertIn("@sha256:", container["image"])
+        self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
+        self.assertEqual(container["securityContext"]["capabilities"], {"drop": ["ALL"]})
+        self.assertNotIn("runAsUser", container["securityContext"])
+        env = {e["name"]: e["value"] for e in container["env"]}
+        self.assertEqual(env["NFS_SERVER"], "192.168.150.1")
+        pv = next(i for i in items if i["kind"] == "PersistentVolume")
+        self.assertEqual(pv["spec"]["nfs"], {"server": "192.168.150.1", "path": "/srv/ai-sdlc-sno-nfs"})
+        sc = next(i for i in items if i["kind"] == "StorageClass")
+        self.assertEqual((sc["metadata"]["name"], sc["provisioner"]), ("nfs-rwx", env["PROVISIONER_NAME"]))
+        self.assertNotIn("annotations", sc["metadata"])  # LVMS stays the default class
+        self.assertFalse(any(i["kind"] == "SecurityContextConstraints" for i in items))
+
+
+class ConfigValidationTest(unittest.TestCase):
+    def test_defaults_valid(self):
+        local_sno.Config().validate()
+
+    def test_rejects_node_ip_outside_subnet_or_gateway(self):
+        for ip in ("192.168.151.10", "192.168.150.1", "192.168.150.0"):
+            with self.subTest(ip=ip), self.assertRaises(local_sno.SnoError):
+                local_sno.Config(node_ip=ip).validate()
+
+    def test_rejects_undersized_vm(self):
+        with self.assertRaises(local_sno.SnoError):
+            local_sno.Config(memory_mib=8192).validate()
+
+    def test_rejects_long_bridge(self):
+        with self.assertRaises(local_sno.SnoError):
+            local_sno.Config(bridge="virbr-way-too-long-name").validate()
+
+
+class CredentialTest(unittest.TestCase):
+    def test_pull_secret_errors_do_not_echo_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ps.txt"
+            path.write_text("not-json SENSITIVE-VALUE")
+            with self.assertRaises(local_sno.SnoError) as caught:
+                local_sno.read_pull_secret(path)
+            self.assertNotIn("SENSITIVE", str(caught.exception))
+            path.write_text(json.dumps({"auths": {}}))
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.read_pull_secret(path)
+            path.write_text(json.dumps({"auths": {"r.example": {"auth": "eA=="}}}, indent=4))
+            self.assertEqual(local_sno.read_pull_secret(path), '{"auths":{"r.example":{"auth":"eA=="}}}')
+
+    def test_installer_password_lines_are_redacted(self):
+        line = 'INFO Login to the console with user: "kubeadmin", and password: "abcde-fghij"'
+        self.assertEqual(local_sno.redact(line), local_sno.REDACTED)
+        self.assertEqual(local_sno.redact("INFO Cluster is installed"), "INFO Cluster is installed")
+
+    def test_write_private_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "f"
+            local_sno.write_private(path, "x")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+
+class OwnershipTest(unittest.TestCase):
+    def test_down_refuses_foreign_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = FakeHost({"virsh -c qemu:///system dominfo": (0, "Name: ai-sdlc-sno"),
+                             "virsh -c qemu:///system dumpxml": (0, "<domain><name>ai-sdlc-sno</name></domain>")})
+            sno = local_sno.LocalSno(config(Path(tmp)), host, local_sno.load_lock())
+            with self.assertRaises(local_sno.SnoError):
+                sno.down_plan()
+            self.assertFalse(any(c[0][3:4] == ["destroy"] for c in host.calls))
+
+    def test_down_refuses_unmarked_nfs_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.nfs_dir.mkdir()
+            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+                             "firewall-cmd": (1, "")})
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()
+
+    def test_down_plan_lists_owned_objects_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            owned = local_sno.render_domain_xml(cfg)
+            host = FakeHost({"virsh -c qemu:///system dominfo": (0, ""),
+                             "virsh -c qemu:///system dumpxml": (0, owned),
+                             "virsh -c qemu:///system net-info": (0, ""),
+                             "virsh -c qemu:///system net-dumpxml": (0, local_sno.render_network_xml(cfg)),
+                             "firewall-cmd": (0, "yes")})
+            cfg.nfs_dir.mkdir()
+            (cfg.nfs_dir / local_sno.NFS_MARKER).write_text("x")
+            cfg.exports_file.parent.mkdir()
+            cfg.exports_file.write_text(local_sno.render_exports(cfg))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(local_sno.LocalSno(cfg, host, local_sno.load_lock()).down(plan=True, confirm=None), 0)
+            text = out.getvalue()
+            for expected in ("libvirt domain ai-sdlc-sno", "libvirt network ai-sdlc-sno", "runtime firewalld",
+                             "permanent firewalld", str(cfg.exports_file), str(cfg.nfs_dir)):
+                self.assertIn(expected, text)
+            self.assertTrue(all(not mutate for _, mutate in host.calls), host.calls)
+            self.assertTrue(cfg.nfs_dir.exists())
+
+    def test_down_requires_matching_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.state_dir.mkdir()
+            cfg.state_file.write_text("{}")
+            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+                             "firewall-cmd": (1, "")})
+            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
+            with redirect_stdout(io.StringIO()), self.assertRaises(local_sno.SnoError):
+                sno.down(plan=False, confirm="wrong")
+            self.assertTrue(cfg.state_file.exists())
+            with redirect_stdout(io.StringIO()):
+                sno.down(plan=False, confirm=cfg.vm)
+            self.assertFalse(cfg.state_file.exists())
+
+    def test_existing_foreign_exports_file_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.exports_file.parent.mkdir()
+            cfg.exports_file.write_text("/data *(rw)\n")
+            host = FakeHost()
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).ensure_nfs()
+
+
+class PlanTest(unittest.TestCase):
+    def test_up_plan_mutates_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp), pull_secret=Path(tmp) / "ps")
+            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+                             "firewall-cmd": (1, ""), "systemctl is-enabled": (1, "disabled")}, dry_run=True)
+            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
+            sno.ensure_tools()
+            sno.ensure_network()
+            sno.ensure_nfs()
+            sno.create_iso()
+            sno.ensure_vm()
+            self.assertFalse(cfg.nfs_dir.exists())
+            self.assertFalse(cfg.exports_file.exists())
+            self.assertFalse(cfg.state_dir.exists())
+            self.assertFalse(cfg.images_dir.exists())
+            planned = "\n".join(host.lines)
+            for expected in ("net-define", "net-start", "systemctl enable --now nfs-server", "--add-rich-rule",
+                             "agent create image", "qemu-img create", " define ", " start ai-sdlc-sno"):
+                self.assertIn(expected, planned)
+
+    def test_existing_foreign_network_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = FakeHost({"virsh -c qemu:///system net-info": (0, "Active: yes"),
+                             "virsh -c qemu:///system net-dumpxml": (0, "<network><name>ai-sdlc-sno</name></network>")})
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(config(Path(tmp)), host, local_sno.load_lock()).ensure_network()
+
+    def test_low_memory_stops(self):
+        with mock.patch.object(local_sno, "mem_available_kib", return_value=2 * 1024 * 1024):
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.check_memory("test")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,31 @@
+{
+  "schema": "ai-sdlc.local-sno-lock/v1",
+  "openshift": {
+    "version": "4.21.47",
+    "channel": "latest-4.21 (fast-4.21); 4.21.48 was candidate-only when pinned",
+    "releaseImage": "quay.io/openshift-release-dev/ocp-release@sha256:728f19790058a74509409389cdc8522843dc360f03e82dac60c2c8bb2d97ecc5",
+    "artifacts": {
+      "openshift-install": {
+        "url": "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/4.21.47/openshift-install-linux-4.21.47.tar.gz",
+        "sha256": "6ef3fe6c9a2660fb0a905c34982ed4fc0382c048a281d392aac17c308cd335f7",
+        "binaries": ["openshift-install"]
+      },
+      "openshift-client": {
+        "url": "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/4.21.47/openshift-client-linux-4.21.47.tar.gz",
+        "sha256": "19ab92f22cb0a24a80d7cfcfb625140da1d07f60b0c85cdbef633e4926c0cb92",
+        "binaries": ["oc"]
+      }
+    }
+  },
+  "operators": {
+    "lvms": {
+      "package": "lvms-operator",
+      "channel": "stable-4.21",
+      "source": "redhat-operators"
+    }
+  },
+  "images": {
+    "nfs-subdir-external-provisioner": "registry.k8s.io/sig-storage/nfs-subdir-external-provisioner@sha256:63d5e04551ec8b5aae83b6f35938ca5ddc50a88d85492d9731810c31591fa4c9",
+    "probe": "registry.access.redhat.com/ubi9/ubi-minimal@sha256:47b58c9be571650bbf7007cd1a8249889cf72c0bfc2b01e62256284911d9d986"
+  }
+}

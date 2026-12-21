@@ -46,6 +46,9 @@ Start here:
 - [Expose the local model service to a remote cluster](operations/remote-model-bridge.md):
   publish the agent-CLI model service on a public HTTPS name for a remote
   (OpenShift) cluster, with router, firewall, CGNAT, rotation and teardown steps.
+- [Local Single Node OpenShift](operations/local-sno.md): a full SNO in a
+  libvirt/KVM VM through the agent-based installer, with split DNS, LVM
+  Storage (RWO), a scoped NFS RWX class and owned-only teardown.
 - [Installation doctor](operations/doctor.md): `./install.sh doctor`, a
   read-only JSON health report of a local installation with stable reason codes.
 - [Local evaluation troubleshooting](operations/local-evaluation-troubleshooting.md):
