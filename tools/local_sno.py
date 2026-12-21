@@ -502,6 +502,7 @@ def referenced_files(xml: str) -> set[str]:
 class LocalSno:
     def __init__(self, cfg: Config, host: Host, lock: dict) -> None:
         self.cfg = cfg
+        self.kept: list[str] = []
         self.host = host
         self.lock = lock
         self.log = host.log
@@ -778,9 +779,10 @@ class LocalSno:
         libvirt zone (runtime and permanent, no reload, so runtime rules of
         other zones are untouched)."""
         zone, rule = self.cfg.firewalld_zone, self.cfg.nfs_rule
+        # Both scopes get a definitive answer before anything is added.
+        present = {label: self.rule_present(zone, rule, scope) for label, scope in FIREWALL_SCOPES}
         for label, scope in FIREWALL_SCOPES:
-            query = self.host.probe(["firewall-cmd", *scope, f"--zone={zone}", f"--query-rich-rule={rule}"])
-            if query.returncode != 0:
+            if not present[label]:
                 self.host.run(["firewall-cmd", *scope, f"--zone={zone}", f"--add-rich-rule={rule}"])
                 # Only the exact (zone, rule, scope) entries this tool added are
                 # removed by `down`; a rule that already existed stays.
@@ -1117,59 +1119,101 @@ class LocalSno:
         return 0 if ok else 1
 
     def down_plan(self) -> list[tuple[str, Callable[[], None]]]:
+        """Ordered removal steps. Each step retires its own creation record right
+        after it succeeds, so a later failure never leaves a removed path marked
+        as owned (a replacement at that path is then refused on retry)."""
         cfg, steps = self.cfg, []
+        self.kept = []
         state = self.created()
         domain_xml = ""
         if self.vm_exists():
             self.assert_owned("domain", cfg.vm)
             domain_xml = self.host.probe(virsh("dumpxml", "--inactive", cfg.vm)).stdout
-            steps.append((f"destroy and undefine libvirt domain {cfg.vm}", self.remove_vm))
+            steps.append((f"destroy and undefine libvirt domain {cfg.vm}", self.retiring(self.remove_vm, "vm")))
         for path in (cfg.root_disk, cfg.lvms_disk):
             if path.exists():
                 if not self.owns_file(path, domain_xml):
-                    raise SnoError(f"{path} was not created by local-sno; refusing")
-                steps.append((f"delete {path}", lambda p=path: self.unlink_detached(p)))
+                    self.kept.append(f"{path} (not created by local-sno)")
+                    continue
+                steps.append((f"delete {path}", self.retiring(lambda p=path: self.unlink_detached(p), file=path)))
         if cfg.iso.exists():
             if state.get("iso") != str(cfg.iso):
-                raise SnoError(f"{cfg.iso} was not created by local-sno; refusing")
-            steps.append((f"delete {cfg.iso}", lambda: self.unlink_detached(cfg.iso)))
+                self.kept.append(f"{cfg.iso} (not created by local-sno)")
+            else:
+                steps.append((f"delete {cfg.iso}", self.retiring(lambda: self.unlink_detached(cfg.iso), "iso")))
         if cfg.images_dir.exists() and state.get("images_dir"):
-            steps.append((f"remove directory {cfg.images_dir} (kept if anything else is in it)", self.remove_images_dir))
+            steps.append((f"remove directory {cfg.images_dir} (kept if anything else is in it)",
+                          self.retiring(self.remove_images_dir, "images_dir")))
         if self.network_exists():
             self.assert_owned("network", cfg.network)
             steps.append((f"destroy and undefine libvirt network {cfg.network} (also drops its split-DNS registration)",
-                          lambda: (self.host.run(virsh("net-destroy", cfg.network), check=False),
-                                   self.host.run(virsh("net-undefine", cfg.network)))))
+                          self.retiring(self.remove_network, "network")))
         scopes = dict(FIREWALL_SCOPES)
         for entry in state.get("firewall_rules", []):
             zone, rule, label = entry["zone"], entry["rule"], entry["scope"]
             scope = scopes[label]
-            if self.host.probe(["firewall-cmd", *scope, f"--zone={zone}", f"--query-rich-rule={rule}"]).returncode == 0:
-                steps.append((f"remove {label} firewalld rich rule from zone {zone}: {rule}",
-                              lambda s=scope, z=zone, r=rule: self.host.run(
-                                  ["firewall-cmd", *s, f"--zone={z}", f"--remove-rich-rule={r}"])))
+            if self.rule_present(zone, rule, scope):
+                steps.append((f"remove {label} firewalld rich rule from zone {zone}: {rule}", self.retiring(
+                    lambda s=scope, z=zone, r=rule: self.host.run(
+                        ["firewall-cmd", *s, f"--zone={z}", f"--remove-rich-rule={r}"]), rule=entry)))
+            else:
+                steps.append((f"forget the {label} firewalld rule record (already absent)",
+                              self.retiring(lambda: None, rule=entry)))
         if cfg.exports_file.exists():
             if not cfg.exports_file.read_text().startswith(EXPORTS_HEADER):
                 raise SnoError(f"{cfg.exports_file} is not owned by local-sno; refusing")
-            steps.append((f"delete {cfg.exports_file} and re-export", lambda: (
-                cfg.exports_file.unlink(), self.host.run(["exportfs", "-ra"]))))
+            steps.append((f"delete {cfg.exports_file} and re-export", self.retiring(lambda: (
+                cfg.exports_file.unlink(), self.host.run(["exportfs", "-ra"])), "exports_file")))
         if cfg.nfs_dir.exists():
             if not (cfg.nfs_dir / NFS_MARKER).exists():
                 raise SnoError(f"{cfg.nfs_dir} has no local-sno marker; refusing")
-            steps.append((f"delete {cfg.nfs_dir} and every RWX volume in it", lambda: shutil.rmtree(cfg.nfs_dir)))
+            steps.append((f"delete {cfg.nfs_dir} and every RWX volume in it",
+                          self.retiring(lambda: shutil.rmtree(cfg.nfs_dir), "nfs_dir")))
         if state.get("nfs_server_enabled"):
             steps.append(("disable and stop nfs-server (local-sno enabled it) unless other exports remain",
-                          self.stop_nfs_server))
-        owned = [(cfg.kubeconfig, "kubeconfig"), (cfg.kubeadmin_password, "kubeadmin_password"),
-                 (cfg.ssh_key, "ssh_key"), (Path(str(cfg.ssh_key) + ".pub"), "ssh_key")]
-        for path, key in owned:
-            if path.exists() and state.get(key):  # a pre-existing file was reused, never recorded
-                steps.append((f"delete {path}", lambda p=path: p.unlink()))
+                          self.retiring(self.stop_nfs_server, "nfs_server_enabled")))
+        for path, key in ((cfg.kubeconfig, "kubeconfig"), (cfg.kubeadmin_password, "kubeadmin_password")):
+            if path.exists() and state.get(key):
+                steps.append((f"delete {path}", self.retiring(lambda p=path: p.unlink(), key)))
+        public = Path(str(cfg.ssh_key) + ".pub")
+        if state.get("ssh_key") and (cfg.ssh_key.exists() or public.exists()):  # a reused key is never recorded
+            steps.append((f"delete {cfg.ssh_key} and {public.name}", self.retiring(lambda: (
+                cfg.ssh_key.unlink(missing_ok=True), public.unlink(missing_ok=True)), "ssh_key")))
         if cfg.install_dir.exists() and state.get("install_dir"):
-            steps.append((f"delete installer directory {cfg.install_dir}", lambda: shutil.rmtree(cfg.install_dir)))
+            steps.append((f"delete installer directory {cfg.install_dir}",
+                          self.retiring(lambda: shutil.rmtree(cfg.install_dir), "install_dir")))
         if cfg.state_file.exists():
             steps.append((f"delete {cfg.state_file}", lambda: cfg.state_file.unlink()))
         return steps
+
+    def retiring(self, action: Callable[[], object], key: str | None = None, *, file: Path | None = None,
+                 rule: dict | None = None) -> Callable[[], None]:
+        def step() -> None:
+            action()
+            if key:
+                self.forget(key)
+            if file is not None:
+                self.record("files", [f for f in self.created().get("files", []) if f != str(file)])
+            if rule is not None:
+                self.record("firewall_rules", [e for e in self.created().get("firewall_rules", []) if e != rule])
+        return step
+
+    def remove_network(self) -> None:
+        info = self.host.probe(virsh("net-info", self.cfg.network))
+        if info.returncode != 0:
+            raise SnoError(f"cannot read the state of network {self.cfg.network}; nothing more is removed")
+        if re.search(r"^Active:\s+yes", info.stdout, re.MULTILINE):
+            self.host.run(virsh("net-destroy", self.cfg.network))
+        self.host.run(virsh("net-undefine", self.cfg.network))
+
+    def rule_present(self, zone: str, rule: str, scope: Sequence[str]) -> bool:
+        """firewall-cmd --query-rich-rule answers 0 (yes) or 1 (no); anything
+        else is an error and stops before any change."""
+        result = self.host.probe(["firewall-cmd", *scope, f"--zone={zone}", f"--query-rich-rule={rule}"])
+        if result.returncode not in (0, 1):
+            label = "permanent" if scope else "runtime"
+            raise SnoError(f"firewall-cmd {label} query failed (exit {result.returncode}); nothing was changed")
+        return result.returncode == 0
 
     def remove_vm(self) -> None:
         state = self.host.probe(virsh("domstate", self.cfg.vm))
@@ -1201,11 +1245,15 @@ class LocalSno:
         steps = self.down_plan()
         if not steps:
             print("nothing owned by local-sno is present")
+            for note in self.kept:
+                print(f"kept: {note}")
             return 0
         print("local-sno down would remove:" if plan else "local-sno down removes:")
         for label, _ in steps:
             print(f"  - {label}")
         print(f"kept: binary cache {self.cfg.cache_dir} (verified downloads)")
+        for note in self.kept:
+            print(f"kept: {note}")
         if plan:
             return 0
         if confirm is None:

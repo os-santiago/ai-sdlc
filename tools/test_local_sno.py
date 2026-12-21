@@ -2,6 +2,7 @@
 mode, credential handling. No libvirt, root or network access needed."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import subprocess
@@ -355,8 +356,10 @@ class ReviewFixesTest(unittest.TestCase):
             cfg.root_disk.write_text("")
             host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
                              "firewall-cmd": (1, "")})
-            with self.assertRaises(local_sno.SnoError):
-                local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()
+            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
+            labels = [label for label, _ in sno.down_plan()]
+            self.assertNotIn(f"delete {cfg.root_disk}", labels)
+            self.assertEqual(sno.kept, [f"{cfg.root_disk} (not created by local-sno)"])
 
     def test_disks_of_the_owned_vm_are_removable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -578,6 +581,112 @@ class AuditRoundTest(unittest.TestCase):
                 self.assertEqual(local_sno.main(["down", "--confirm", "ai-sdlc-sno"]), 1)
             self.assertIn("cannot list libvirt", err.getvalue())
             self.assertEqual(self.mutating(host), [])
+
+
+class AuditRoundTwoTest(unittest.TestCase):
+    """Codex audit of 24742862: retire ownership per removal; firewall queries
+    need a definitive yes/no."""
+
+    def mutating(self, host):
+        return [c[0] for c in host.calls if c[1]]
+
+    def test_late_failure_then_replacement_is_not_removed_on_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.root_disk.write_text("ours")
+            cfg.state_dir.mkdir()
+            rule = {"zone": "libvirt", "rule": cfg.nfs_rule, "scope": "runtime"}
+            cfg.state_file.write_text(json.dumps({"created": {
+                "files": [str(cfg.root_disk)], "firewall_rules": [rule], "nfs_server_enabled": True}}))
+            answers = {"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
+                       "firewall-cmd": (0, "yes"), "exportfs -s": (1, "")}
+            sno = local_sno.LocalSno(cfg, FakeHost(answers), local_sno.load_lock())
+            with redirect_stdout(io.StringIO()), self.assertRaises(local_sno.SnoError):
+                sno.down(plan=False, confirm=cfg.vm)  # disk and rule removed, export listing fails
+            self.assertFalse(cfg.root_disk.exists())
+            created = sno.created()
+            self.assertEqual(created.get("files"), [])
+            self.assertEqual(created.get("firewall_rules"), [])
+            self.assertTrue(created.get("nfs_server_enabled"))  # kept for the retry
+            cfg.root_disk.write_text("foreign replacement")
+            retry_host = FakeHost(dict(answers, **{"exportfs -s": (0, "")}))
+            retry = local_sno.LocalSno(cfg, retry_host, local_sno.load_lock())
+            with redirect_stdout(io.StringIO()):
+                retry.down(plan=False, confirm=cfg.vm)
+            self.assertEqual(cfg.root_disk.read_text(), "foreign replacement")
+            self.assertFalse(any("--remove-rich-rule" in " ".join(c) for c in self.mutating(retry_host)))
+
+    def query_failing(self, scope_flag, code=252):
+        def answer(argv):
+            joined = " ".join(argv)
+            if "--query-rich-rule" in joined and (("--permanent" in argv) == (scope_flag == "permanent")):
+                return code
+            return None
+        return answer
+
+    def run_main(self, argv, cfg, host, extra_patches=()):
+        patches = [mock.patch.object(local_sno, "Host", return_value=host),
+                   mock.patch.object(local_sno, "Config", return_value=cfg), *extra_patches]
+        err = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch("sys.stderr", new=err))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            code = local_sno.main(argv)
+        return code, err.getvalue()
+
+    def test_up_firewall_query_error_in_either_scope_adds_nothing(self):
+        for failing in ("runtime", "permanent"):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as tmp:
+                cfg = config(Path(tmp))
+                host = ScriptedHost(self.query_failing(failing), default=(1, ""))
+                patches = [mock.patch.object(local_sno.LocalSno, name, lambda self: None)
+                           for name in ("preflight", "ensure_tools", "ensure_network", "create_iso", "ensure_vm")]
+                patches.append(mock.patch.object(local_sno.LocalSno, "ensure_nfs",
+                                                 lambda self: self.ensure_firewall()))
+                code, err = self.run_main(["up", "--no-wait"], cfg, host, patches)
+                self.assertEqual(code, 1)
+                self.assertIn("query failed", err)
+                self.assertFalse(any("--add-rich-rule" in " ".join(c) for c in self.mutating(host)))
+                self.assertNotIn("firewall_rules", local_sno.LocalSno(cfg, host, local_sno.load_lock()).created())
+
+    def test_down_firewall_query_error_in_either_scope_changes_nothing(self):
+        for failing in ("runtime", "permanent"):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as tmp:
+                cfg = config(Path(tmp))
+                cfg.state_dir.mkdir()
+                rules = [{"zone": "libvirt", "rule": cfg.nfs_rule, "scope": s} for s in ("runtime", "permanent")]
+                cfg.state_file.write_text(json.dumps({"created": {"firewall_rules": rules}}))
+                host = ScriptedHost(self.query_failing(failing), default=(0, ""))
+                code, err = self.run_main(["down", "--confirm", cfg.vm], cfg, host)
+                self.assertEqual(code, 1)
+                self.assertIn("query failed", err)
+                self.assertEqual(self.mutating(host), [])
+                self.assertEqual(json.loads(cfg.state_file.read_text())["created"]["firewall_rules"], rules)
+
+
+class ScriptedHost(FakeHost):
+    """FakeHost whose answers come from a function (None falls back to default)."""
+
+    def __init__(self, script, default=(0, "")):
+        super().__init__()
+        self.script = script
+        self.default = default
+
+    def run(self, argv, *, input_text=None, check=True, capture=True, env=None, mutate=True, timeout=None):
+        self.calls.append((list(argv), mutate))
+        code = self.script(list(argv))
+        if code is None:
+            joined = " ".join(argv)
+            if joined.startswith("virsh -c qemu:///system list") or joined.startswith("virsh -c qemu:///system net-list"):
+                code, out = 0, ""
+            else:
+                code, out = self.default
+        else:
+            out = ""
+        return subprocess.CompletedProcess(list(argv), code, out, "")
 
 
 class PlanTest(unittest.TestCase):
