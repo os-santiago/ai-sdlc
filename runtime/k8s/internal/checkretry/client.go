@@ -48,6 +48,12 @@ var (
 	// or 409 without a permission or rate limit cause), such as a re-run
 	// of a workflow run that has not completed.
 	ErrRefused = errors.New("forge refused the infrastructure retry call")
+	// ErrNotRetryable: the forge answered that the workflow run cannot be
+	// re-run at all (HTTP 403 "This workflow run cannot be retried"), as it
+	// does for a dynamic run such as CodeQL default setup (issue #1502) or
+	// a run too old to re-run. Waiting never changes it, so it is not
+	// transient and never a permission diagnostic.
+	ErrNotRetryable = errors.New("forge cannot re-run the workflow run")
 	// ErrUnavailable: any other failed or unexpected forge response.
 	ErrUnavailable = errors.New("infrastructure retry forge call unavailable")
 )
@@ -387,7 +393,8 @@ func (c *Client) request(ctx context.Context, method, suffix string) (*http.Requ
 // 401 and a 403 naming a missing permission are ErrPermission; 429, and a
 // 403 of the primary or secondary rate limit (an exhausted
 // X-RateLimit-Remaining, a Retry-After header or a rate limit message), are
-// ErrRateLimited; any other 403, and 409, are ErrRefused; the rest is
+// ErrRateLimited; a 403 of a run that cannot be re-run ("cannot be
+// retried") is ErrNotRetryable; any other 403, and 409, are ErrRefused; the rest is
 // ErrUnavailable. It reads at most 4 KiB of the body for the message, which
 // is only matched, never returned or logged.
 func refusal(response *http.Response) error {
@@ -413,6 +420,8 @@ func refusal(response *http.Response) error {
 		return ErrRateLimited
 	case strings.Contains(message, "not accessible by") || strings.Contains(message, "must have admin rights") || strings.Contains(message, "permission"):
 		return ErrPermission
+	case strings.Contains(message, "cannot be retried"):
+		return ErrNotRetryable
 	}
 	return ErrRefused
 }

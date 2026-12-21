@@ -56,11 +56,19 @@ const DefaultStaleWait = 10 * time.Minute
 // written, which needs its author, so the factory reads it as review-refused
 // with that cause, and no repair follows it.
 //
+// Under strictChecks, a merge stopped because a check that is not required
+// failed for good with a real finding and stayed failed for the bounded wait
+// (non-required-check-failed, issue #1502) is a verdict on the work too. One
+// stopped because such a check failed on infrastructure that its one re-run
+// could not clear (non-required-check-infra-failure: CodeQL default setup
+// cannot be re-run, for example) is a safe stop: nothing says the work is
+// wrong.
+//
 // closureWindow bounds how long after a merge's issue-closed step a refusal
 // at the same risk still counts as the closed issue's own revision.
 const closureWindow = 10 * time.Minute
 
-var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true,
+var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true, store.MergeNonRequiredCheckFailed: true,
 	"out-of-publication-scope": true, "delta-too-large": true, "tree-plan-refused": true, store.ReviewCriterionConflict: true}
 
 type deriver struct {
@@ -836,7 +844,9 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 			d.emit(l, stage, "infra-retry", flowevent.KindRetried, r.Reason, r.CreatedAt, 0, 0, attrs("reason", r.Reason), key)
 			continue
 		}
-		if stage != "merge" || r.State != "failed" || r.Reason != store.MergeRequiredCheckFailed {
+		// The non-required stops of issue #1502 are inserted failed the
+		// same way.
+		if stage != "merge" || r.State != "failed" || (r.Reason != store.MergeRequiredCheckFailed && r.Reason != store.MergeNonRequiredCheckFailed && r.Reason != store.MergeNonRequiredCheckInfraFailure) {
 			d.wait(l, stage, r.CreatedAt, first, r.State == "queued", key)
 		}
 		start := r.CreatedAt

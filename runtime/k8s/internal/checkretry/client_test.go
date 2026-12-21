@@ -256,7 +256,8 @@ func TestClassifyRefusesForeignJob(t *testing.T) {
 // M2: a workflow run with a job still in progress is classified with
 // RunsCompleted false and is never re-run (GitHub refuses rerun-failed-jobs
 // of a run that has not completed); a 403 or 409 of the re-run that names no
-// permission or rate limit is ErrRefused, not a permission diagnostic, and a
+// permission or rate limit is ErrRefused, not a permission diagnostic, a
+// 403 of a run that cannot be re-run is ErrNotRetryable, and a
 // rate-limited 403 or 429 is ErrRateLimited.
 func TestRunNotCompletedAndRefusalCauses(t *testing.T) {
 	f := &forgeFixture{logs: map[int64]string{7: "ryuk-429.log"}, runStatus: "in_progress"}
@@ -279,6 +280,10 @@ func TestRunNotCompletedAndRefusalCauses(t *testing.T) {
 	}{
 		{403, `{"message":"This workflow run is not completed"}`, ErrRefused},
 		{409, `{"message":"conflict"}`, ErrRefused},
+		// Issue #1502: CodeQL default setup (a dynamic run) cannot be
+		// re-run through the API; waiting never changes that.
+		{403, `{"message":"This workflow run cannot be retried"}`, ErrNotRetryable},
+		{403, `{"message":"This workflow run cannot be retried","documentation_url":"https://docs.github.com/rest/actions/workflow-runs#re-run-failed-jobs-from-a-workflow-run"}`, ErrNotRetryable},
 		{403, `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`, ErrRateLimited},
 		{429, `{}`, ErrRateLimited},
 		{403, `{"message":"Must have admin rights to Repository."}`, ErrPermission},

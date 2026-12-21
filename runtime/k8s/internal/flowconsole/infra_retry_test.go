@@ -61,3 +61,38 @@ func TestInfraRetryIsARetriedStep(t *testing.T) {
 		t.Fatal("funnel class", f.Funnel)
 	}
 }
+
+// Issue #1502: a stop for a check that is not required is inserted failed,
+// never queued, so it has no queued interval; with a real finding
+// (non-required-check-failed) it is a verdict on the work, the merge-refused
+// class; on infrastructure its re-run could not clear
+// (non-required-check-infra-failure) it is a safe stop (merge-stopped, not
+// merge-refused).
+func TestNonRequiredCheckStops(t *testing.T) {
+	base := time.Date(2026, 12, 19, 2, 45, 0, 0, time.UTC)
+	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2c"
+	link := store.FlowLink{WorkItem: item, Attempt: 1, Repository: "example/app"}
+	for reason, want := range map[string]string{store.MergeNonRequiredCheckFailed: flowevent.KindFailed, store.MergeNonRequiredCheckInfraFailure: flowevent.KindStoppedSafely} {
+		stop := store.FlowVerdict{ID: "merge-stop", FlowLink: link, State: "failed", Reason: reason, CreatedAt: base.Add(70 * time.Minute), ExpiresAt: base.Add(70*time.Minute + 25*time.Second)}
+		journal := store.FlowJournal{ObservedAt: base.Add(2 * time.Hour),
+			WorkItems: []store.FlowWorkItem{{UUID: item, Repository: "example/app", Issues: []int{110}, Status: "running", CreatedAt: base, UpdatedAt: base}},
+			Merges:    []store.FlowVerdict{stop}}
+		events := Derive(journal, DeriveOptions{})
+		var merge []flowevent.Event
+		for _, e := range events {
+			if e.Stage == "merge" {
+				merge = append(merge, e)
+			}
+		}
+		if len(merge) != 1 || merge[0].Step != "verdict" || merge[0].Kind != want || merge[0].Diagnostic != reason {
+			t.Fatal(reason, merge)
+		}
+		f := flowOf(t, Factory(events, Status{}, base.Add(2*time.Hour)), 110)
+		if want == flowevent.KindFailed && (f.Outcome != OutcomeFailed || f.Funnel == nil || f.Funnel.Class != StopMergeRefused) {
+			t.Fatal(reason, f.Outcome, f.Funnel)
+		}
+		if want == flowevent.KindStoppedSafely && (f.Category != "merge-stopped" || f.Cause != reason) {
+			t.Fatal(reason, f.Outcome, f.Category, f.Cause)
+		}
+	}
+}

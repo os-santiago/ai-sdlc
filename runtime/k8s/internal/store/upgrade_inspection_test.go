@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 86)
+	db, name, source := upgradeFenceFixture(t, 87)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0088_stop_feedback_terminal_verification.sql" {
+	if last != "0089_merge_non_required_check_stop.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -279,7 +279,9 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_review_stop_check') LIKE '%review-changes-requested%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_candidates_external_review_addressed_check') LIKE '%PRRT\_%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_candidates_external_review_addressed_check') LIKE '%a-f0-9]{24}%'
- AND NOT EXISTS(SELECT 1 FROM pg_policy WHERE polname='stop_feedback_reader' AND polrelid='public.verification_repair_handoffs'::regclass)`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='stop_feedback_reader' AND polrelid='public.verification_repair_handoffs'::regclass)
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%required-check-infra-retry%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') NOT LIKE '%non-required-check%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

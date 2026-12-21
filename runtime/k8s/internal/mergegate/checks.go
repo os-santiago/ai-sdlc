@@ -2,6 +2,7 @@ package mergegate
 
 import (
 	"context"
+	"sort"
 	"time"
 )
 
@@ -17,9 +18,57 @@ var concludedFailure = map[string]bool{"failure": true, "timed_out": true, "acti
 
 // checkState is one bounded observation of the head's checks. Ready: every
 // required check passed and nothing else is pending or failed. Failed: a
-// required check failed for good (requiredFailed).
+// required check failed for good (requiredFailed). NonRequiredFailed: the
+// head is held only by checks that are not required and failed for good
+// (nonRequiredFailed), and every commit status passed (issue #1502).
 type checkState struct {
-	Ready, Failed bool
+	Ready, Failed, NonRequiredFailed bool
+}
+
+// nonRequiredFailed reports whether the head's check runs are held only by
+// checks that are not required and failed for good, and names them sorted:
+// every required check has runs only from its required app, all completed
+// and successful; every other check name either passed (each run completed
+// success, neutral or skipped) or failed for good (requiredFailed: nothing
+// pending, nothing succeeded, the newest run concluded as a failure); at
+// least one failed for good. A check still pending, one with a pass and a
+// failure, or a cancelled or stale newest run is none of these, so the gate
+// keeps waiting on it as before.
+func nonRequiredFailed(names map[string][]checkRun, required []RequiredCheck) ([]string, bool) {
+	isRequired := map[string]bool{}
+	for _, expected := range required {
+		isRequired[expected.Context] = true
+		group := names[expected.Context]
+		if len(group) == 0 {
+			return nil, false
+		}
+		for _, r := range group {
+			if r.App.ID != expected.AppID || r.Status != "completed" || r.Conclusion != "success" {
+				return nil, false
+			}
+		}
+	}
+	failed := []string{}
+	for name, group := range names {
+		if isRequired[name] {
+			continue
+		}
+		passed := true
+		for _, r := range group {
+			if r.Status != "completed" || (r.Conclusion != "success" && r.Conclusion != "neutral" && r.Conclusion != "skipped") {
+				passed = false
+			}
+		}
+		switch {
+		case passed:
+		case requiredFailed(group):
+			failed = append(failed, name)
+		default:
+			return nil, false
+		}
+	}
+	sort.Strings(failed)
+	return failed, len(failed) > 0
 }
 
 // requiredFailed judges the runs of one required check name from its
@@ -117,10 +166,18 @@ func (c *Client) checks(ctx context.Context, head string, required []RequiredChe
 			ready = false
 		}
 	}
+	statusesPassed := true
+	for _, s := range statuses.Statuses {
+		if s.State != "success" {
+			statusesPassed = false
+		}
+	}
 	if len(statuses.Statuses) > 0 && statuses.State != "success" {
 		ready = false
+		statusesPassed = false
 	}
-	return checkState{Ready: ready, Failed: failed}, digest(struct {
+	_, held := nonRequiredFailed(names, required)
+	return checkState{Ready: ready, Failed: failed, NonRequiredFailed: held && statusesPassed && !failed && !ready}, digest(struct {
 		Runs     []checkRun
 		Statuses any
 	}{runs.Runs, statuses}), nil

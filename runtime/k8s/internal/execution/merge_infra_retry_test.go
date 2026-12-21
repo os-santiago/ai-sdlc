@@ -29,9 +29,22 @@ type fixtureInfraRetry struct {
 	rerunErr    error
 	reruns      int
 	during      func() // runs once inside Classify
+	// scopes records which classification each call asked for: "required"
+	// (Classify) or "non-required" (ClassifyNonRequired, issue #1502).
+	scopes []string
 }
 
-func (f *fixtureInfraRetry) Classify(_ context.Context, _ mergegate.Expected) (checkretry.Classification, error) {
+func (f *fixtureInfraRetry) Classify(ctx context.Context, e mergegate.Expected) (checkretry.Classification, error) {
+	f.scopes = append(f.scopes, "required")
+	return f.classify(ctx, e)
+}
+
+func (f *fixtureInfraRetry) ClassifyNonRequired(ctx context.Context, e mergegate.Expected) (checkretry.Classification, error) {
+	f.scopes = append(f.scopes, "non-required")
+	return f.classify(ctx, e)
+}
+
+func (f *fixtureInfraRetry) classify(_ context.Context, _ mergegate.Expected) (checkretry.Classification, error) {
 	if f.classifyErr != nil {
 		return checkretry.Classification{CompletedAt: f.completedAt}, f.classifyErr
 	}

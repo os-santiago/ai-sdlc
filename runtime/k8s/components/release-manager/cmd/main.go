@@ -449,7 +449,7 @@ func main() {
 					metrics.MergeAttemptsExhausted()
 				}
 				log.Print(mergeStopLine(state, e))
-			} else if state == mergeflow.StateRequiredCheckFailed {
+			} else if state == mergeflow.StateRequiredCheckFailed || state == mergeflow.StateNonRequiredCheckInfraFailure || state == mergeflow.StateNonRequiredCheckFailed {
 				log.Print(mergeStateLine(state, stopped))
 			} else if state != "" {
 				log.Print(mergeStateLine(state, wait))
@@ -595,6 +595,12 @@ func mergeStateLine(state string, wait *mergeflow.Wait) string {
 	case wait.UnresolvedThreads > 0:
 		line += " unresolved_threads=" + strconv.Itoa(wait.UnresolvedThreads)
 	}
+	if wait.Infra.State != "" {
+		// The classification that decided the stop or the wait (issues
+		// #1589 and #1502), with the same bounded fields as its own line.
+		state, fields := infraFields(wait.Infra)
+		line += " infra=" + state + fields
+	}
 	return line
 }
 
@@ -685,6 +691,22 @@ func (g gateInfraRetry) Classify(ctx context.Context, e mergegate.Expected) (che
 	return g.client.Classify(ctx, e, runs)
 }
 
+// ClassifyNonRequired classifies the failed checks that are not required of
+// a head held only by them under strictChecks (issue #1502): the gate's
+// read-only listing (mergegate.Client.FailedNonRequiredRuns), then their job
+// logs through checkretry, exactly as Classify does for required checks.
+func (g gateInfraRetry) ClassifyNonRequired(ctx context.Context, e mergegate.Expected) (checkretry.Classification, error) {
+	p, err := g.policy()
+	if err != nil {
+		return checkretry.Classification{}, checkretry.ErrUnavailable
+	}
+	runs, err := g.gates.FailedNonRequiredRuns(ctx, e, p)
+	if err != nil {
+		return checkretry.Classification{}, checkretry.ErrUnavailable
+	}
+	return g.client.Classify(ctx, e, runs)
+}
+
 func (g gateInfraRetry) Rerun(ctx context.Context, c checkretry.Classification) error {
 	return g.client.Rerun(ctx, c)
 }
@@ -695,6 +717,15 @@ func (g gateInfraRetry) Rerun(ctx context.Context, c checkretry.Classification) 
 // constant (the state, a signature ID of the shipped table, a cause) or a
 // number; anything else is "unknown". It never carries log text.
 func infraRetryLine(o mergeflow.InfraOutcome) string {
+	state, fields := infraFields(o)
+	return "merge infrastructure retry: " + state + " pull_request=" + strconv.Itoa(o.PullRequest) + fields
+}
+
+// infraFields are the bounded fields of one infrastructure classification:
+// the state, then the signature and the cause, each a fixed value of its
+// closed set or "unknown", and "checks=non-required" for the classification
+// of checks that are not required (issue #1502).
+func infraFields(o mergeflow.InfraOutcome) (string, string) {
 	state, signature, cause := "unknown", "unknown", "unknown"
 	for _, s := range mergeflow.InfraStates {
 		if s == o.State {
@@ -711,14 +742,17 @@ func infraRetryLine(o mergeflow.InfraOutcome) string {
 			cause = s
 		}
 	}
-	line := "merge infrastructure retry: " + state + " pull_request=" + strconv.Itoa(o.PullRequest)
+	fields := ""
 	if signature != "" {
-		line += " signature=" + signature
+		fields += " signature=" + signature
 	}
 	if cause != "" {
-		line += " cause=" + cause
+		fields += " cause=" + cause
 	}
-	return line
+	if o.NonRequired {
+		fields += " checks=non-required"
+	}
+	return state, fields
 }
 
 // ciFailureLine is the bounded log line of one CI-failure repair decision:
@@ -846,6 +880,10 @@ func deliveryOutcome(state string) string {
 		return "required-check-failed"
 	case mergeflow.StateInfraRetry:
 		return "required-check-infra-retry"
+	case mergeflow.StateNonRequiredCheckInfraFailure:
+		return "non-required-check-infra-failure"
+	case mergeflow.StateNonRequiredCheckFailed:
+		return "non-required-check-failed"
 	}
 	return ""
 }

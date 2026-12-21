@@ -1,0 +1,77 @@
+2026-12-15T13:21:39.0303912Z ##[group]Run ./mvnw -B clean verify -pl rest-villains,rest-heroes \
+2026-12-15T13:21:39.0304852Z [36;1m./mvnw -B clean verify -pl rest-villains,rest-heroes \[0m
+2026-12-15T13:40:12.7387618Z Proxy:			<none>
+2026-12-15T13:40:12.7387858Z Request params:	<none>
+2026-12-15T13:40:12.7388100Z Query params:	<none>
+2026-12-15T13:40:12.7388330Z Form params:	<none>
+2026-12-15T13:40:12.7388556Z Path params:	<none>
+2026-12-15T13:40:12.7388946Z Headers:		Accept=application/json, application/javascript, text/javascript, text/json
+2026-12-15T13:40:12.7389404Z 				Content-Type=application/json
+2026-12-15T13:40:12.7389684Z Cookies:		<none>
+2026-12-15T13:40:12.7389903Z Multiparts:		<none>
+2026-12-15T13:40:12.7390122Z Body:
+2026-12-15T13:40:12.7390317Z {
+2026-12-15T13:40:12.7390522Z     "id": null,
+2026-12-15T13:40:12.7391309Z     "name": "Super Chocolatine",
+2026-12-15T13:40:12.7391773Z     "otherName": "Super Chocolatine chocolate in",
+2026-12-15T13:40:12.7392091Z     "level": 42,
+2026-12-15T13:40:12.7392340Z     "picture": "super_chocolatine.png",
+2026-12-15T13:40:12.7392868Z     "powers": "does not eat pain au chocolat"
+2026-12-15T13:40:12.7393180Z }
+2026-12-15T13:40:12.7393287Z 
+2026-12-15T13:40:12.7393387Z HTTP/1.1 400 Bad Request
+2026-12-15T13:40:12.7393630Z content-length: 0
+2026-12-15T13:40:12.7393899Z [INFO]    '-- [OK] shouldPingOpenAPI - 0.213 s
+2026-12-15T13:40:20.5713197Z [INFO] 
+2026-12-15T13:40:20.5713497Z [INFO] Results:
+2026-12-15T13:40:20.5713987Z [INFO] 
+2026-12-15T13:40:20.5714488Z [ERROR] Failures: 
+2026-12-15T13:40:20.5715247Z [ERROR]   VillainResourceIT.shouldAddAnItem:276 1 expectation failed.
+2026-12-15T13:40:20.5716024Z Expected status code <201> but was <400>.
+2026-12-15T13:40:20.5716360Z 
+2026-12-15T13:40:20.5716873Z [ERROR]   VillainResourceIT.shouldNotFullyUpdateNotFoundItem:186 1 expectation failed.
+2026-12-15T13:40:20.5717835Z Expected status code <404> but was <400>.
+2026-12-15T13:40:20.5718203Z 
+2026-12-15T13:40:20.5718756Z [ERROR]   VillainResourceIT.shouldNotPartiallyUpdateNotFoundItem:216 1 expectation failed.
+2026-12-15T13:40:20.5719746Z Expected status code <404> but was <400>.
+2026-12-15T13:40:20.5720163Z 
+2026-12-15T13:40:20.5720814Z [ERROR]   VillainResourceIT.shouldReplaceAllVillains:455 1 expectation failed.
+2026-12-15T13:40:20.5721716Z Expected status code <201> but was <400>.
+2026-12-15T13:40:20.5722081Z 
+2026-12-15T13:40:20.5722211Z [ERROR] Errors: 
+2026-12-15T13:40:20.5723266Z [ERROR]   VillainResourceIT.shouldDeleteVillain:397 » IllegalArgument Unnamed path parameter cannot be null (path parameter at index 0 is null)
+2026-12-15T13:40:20.5724439Z [ERROR]   VillainResourceIT.shouldFullyUpdateAnItem:321 » NumberFormat Cannot parse null string
+2026-12-15T13:40:20.5725255Z [ERROR]   VillainResourceIT.shouldPartiallyUpdateAnItem:368 » NumberFormat Cannot parse null string
+2026-12-15T13:40:20.5725947Z [INFO] 
+2026-12-15T13:40:20.5726245Z [ERROR] Tests run: 25, Failures: 4, Errors: 3, Skipped: 0
+2026-12-15T13:40:20.5726574Z [INFO] 
+2026-12-15T13:40:20.5728760Z [INFO] 
+2026-12-15T13:40:20.5729262Z [INFO] --- failsafe:3.6.0:verify (default) @ rest-villains ---
+2026-12-15T13:40:20.5784267Z [INFO] ------------------------------------------------------------------------
+2026-12-15T13:40:20.5785214Z [INFO] Reactor Summary for Quarkus Sample :: Super-Heroes :: Heroes Microservice 1.0:
+2026-12-15T13:40:20.5785850Z [INFO] 
+2026-12-15T13:40:20.5790815Z [INFO] Quarkus Sample :: Super-Heroes :: Heroes Microservice SUCCESS [06:49 min]
+2026-12-15T13:40:20.5791830Z [ERROR] Quarkus Sample :: Super-Heroes :: Villains Microservice FAILURE [11:46 min]
+2026-12-15T13:40:20.5792605Z [INFO] ------------------------------------------------------------------------
+2026-12-15T13:40:20.5793202Z [ERROR] BUILD FAILURE
+2026-12-15T13:40:20.5793850Z [INFO] ------------------------------------------------------------------------
+2026-12-15T13:40:20.5794797Z [INFO] Total time:  18:38 min
+2026-12-15T13:40:20.5795364Z [INFO] Finished at: 2026-12-15T13:40:20Z
+2026-12-15T13:40:20.5795993Z [INFO] ------------------------------------------------------------------------
+2026-12-15T13:40:20.5813958Z [ERROR] Failed to execute goal org.apache.maven.plugins:maven-failsafe-plugin:3.6.0:verify (default) on project rest-villains: There are test failures.
+2026-12-15T13:40:20.5815086Z [ERROR] 
+2026-12-15T13:40:20.5816244Z [ERROR] See /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/rest-villains/target/failsafe-reports for the individual test results.
+2026-12-15T13:40:20.5817220Z [ERROR] See dump files (if any exist) [date].dump, [date]-jvmRun[N].dump and [date].dumpstream.
+2026-12-15T13:40:20.5817697Z [ERROR] -> [Help 1]
+2026-12-15T13:40:20.5817925Z [ERROR] 
+2026-12-15T13:40:20.5818262Z [ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+2026-12-15T13:40:20.5818798Z [ERROR] Re-run Maven using the -X switch to enable full debug logging.
+2026-12-15T13:40:20.5819167Z [ERROR] 
+2026-12-15T13:40:20.5819592Z [ERROR] For more information about the errors and possible solutions, please read the following articles:
+2026-12-15T13:40:20.5820502Z [ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoFailureException
+2026-12-15T13:40:20.5821191Z [ERROR] 
+2026-12-15T13:40:20.5821532Z [ERROR] After correcting the problems, you can resume the build with the command
+2026-12-15T13:40:20.5821980Z [ERROR]   mvn <args> -rf :rest-villains
+2026-12-15T13:40:20.7246664Z ##[error]Process completed with exit code 1.
+2026-12-15T13:40:20.7449083Z Post job cleanup.
+2026-12-15T13:40:20.8456006Z Post job cleanup.

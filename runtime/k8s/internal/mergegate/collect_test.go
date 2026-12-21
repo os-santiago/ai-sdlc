@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 )
@@ -277,6 +278,28 @@ func fixtureAPIFor(t *testing.T, mode string, expected Expected, parents map[str
 				runs[0]["head_sha"] = strings.Repeat("e", 40)
 			case "failed-optional":
 				runs = append(runs, map[string]any{"id": 10, "name": "optional", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "failure"})
+			case "optional-failed-for-good", "optional-failed-status-failed", "optional-failed-required-pending", "optional-failed-required-failed", "optional-failed-other-pending", "optional-failed-rerun-pending", "optional-failed-newer-cancelled", "optional-failed-other-passed":
+				// Issue #1502: CodeQL default setup's analysis job failed
+				// (not required); its neutral summary check and a skipped
+				// check pass.
+				runs = append(runs,
+					map[string]any{"id": 10, "name": "Analyze (java-kotlin)", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "failure", "completed_at": "2026-12-03T10:01:00Z"},
+					map[string]any{"id": 11, "name": "CodeQL", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 57789}, "status": "completed", "conclusion": "neutral", "completed_at": "2026-12-03T10:02:00Z"},
+					map[string]any{"id": 12, "name": "CodeRabbit", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 347564}, "status": "completed", "conclusion": "skipped", "completed_at": "2026-12-03T10:02:00Z"})
+				switch mode {
+				case "optional-failed-required-pending":
+					runs[0]["status"], runs[0]["conclusion"] = "in_progress", nil
+				case "optional-failed-required-failed":
+					runs[0]["conclusion"] = "failure"
+				case "optional-failed-other-pending":
+					runs = append(runs, map[string]any{"id": 13, "name": "lint", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "queued", "conclusion": nil})
+				case "optional-failed-rerun-pending":
+					runs = append(runs, map[string]any{"id": 13, "name": "Analyze (java-kotlin)", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "in_progress", "conclusion": nil})
+				case "optional-failed-newer-cancelled":
+					runs = append(runs, map[string]any{"id": 13, "name": "Analyze (java-kotlin)", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "cancelled", "completed_at": "2026-12-03T10:09:00Z"})
+				case "optional-failed-other-passed":
+					runs = append(runs, map[string]any{"id": 13, "name": "Analyze (java-kotlin)", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "success", "completed_at": "2026-12-03T10:09:00Z"})
+				}
 			}
 			if mode == "late-check" && checkReads.Load() > 0 {
 				runs[0]["conclusion"] = "failure"
@@ -293,7 +316,7 @@ func fixtureAPIFor(t *testing.T, mode string, expected Expected, parents map[str
 			out = map[string]any{"total_count": len(runs), "check_runs": runs}
 		case repoPath("/commits/" + expected.HeadSHA + "/status"):
 			state := "success"
-			if mode == "failed-status" || mode == "late-status" && statusReads.Load() > 0 {
+			if mode == "failed-status" || mode == "optional-failed-status-failed" || mode == "late-status" && statusReads.Load() > 0 {
 				state = "failure"
 			}
 			statusReads.Add(1)
@@ -514,6 +537,58 @@ func TestAuthenticatedGateTellsAConcludedFailureFromAPendingCheck(t *testing.T) 
 		t.Fatal("flapping check stopped", r, e)
 	}
 }
+
+// Issue #1502: a head held only by checks that are not required and failed
+// for good (every required check and commit status passed, every other
+// check passed or failed for good) is NonRequiredCheckFailed, never
+// RequiredCheckFailed and never ready. A pending check, a pending re-run, a
+// failed status, a pending or failed required check, a newer cancelled run
+// or a pass of the same name keep today's plain wait. FailedNonRequiredRuns
+// names the failed check and its newest run, and refuses any other state.
+func TestAuthenticatedGateTellsANonRequiredFailureForGood(t *testing.T) {
+	for mode, held := range map[string]bool{
+		"optional-failed-for-good":         true,
+		"optional-failed-status-failed":    false,
+		"optional-failed-required-pending": false,
+		"optional-failed-required-failed":  false,
+		"optional-failed-other-pending":    false,
+		"optional-failed-rerun-pending":    false,
+		"optional-failed-newer-cancelled":  false,
+		"optional-failed-other-passed":     false,
+		// No completion time: the judgement is unknown.
+		"failed-optional": false,
+		"failed-check":    false,
+		"pending-check":   false,
+		"":                false,
+	} {
+		t.Run(mode, func(t *testing.T) {
+			c, _ := fixtureAPI(t, mode)
+			r, e := c.Collect(context.Background(), fixtureExpected(), PilotPolicy())
+			if e != nil || r.NonRequiredCheckFailed != held || (held && (r.Ready || r.RequiredCheckFailed || !slices.Contains(r.Reasons, ReasonChecksNotPassed))) {
+				t.Fatal("non-required failure", r, e)
+			}
+			if mode == "optional-failed-required-failed" && !r.RequiredCheckFailed {
+				t.Fatal("a required failure is still terminal", r)
+			}
+			raw, _ := json.Marshal(r)
+			if strings.Contains(string(raw), "nonRequiredCheckFailed") != held {
+				t.Fatal("observation shape", string(raw))
+			}
+			failed, err := c.FailedNonRequiredRuns(context.Background(), fixtureExpected(), PilotPolicy())
+			if !held {
+				if !errors.Is(err, ErrGate) || failed != nil {
+					t.Fatal("listed a head that is not held by a non-required failure", failed, err)
+				}
+				return
+			}
+			want := []FailedRun{{Context: "Analyze (java-kotlin)", AppID: 15368, ID: 10, CompletedAt: time.Date(2026, 12, 3, 10, 1, 0, 0, time.UTC)}}
+			if err != nil || !slices.Equal(failed, want) {
+				t.Fatal("failed non-required runs", failed, err)
+			}
+		})
+	}
+}
+
 func TestAuthenticatedGateRejectsAmbiguityChangesAndTransport(t *testing.T) {
 	for _, mode := range []string{"changed-head", "changed-base", "late-head", "late-base", "late-protection", "wrong-tree", "cross-app-check", "late-check", "late-status", "late-review", "late-thread", "wrong-check-head", "truncated-threads", "graphql-error", "pagination", "redirect", "forbidden", "duplicate", "oversize"} {
 		t.Run(mode, func(t *testing.T) {
