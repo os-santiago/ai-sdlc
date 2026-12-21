@@ -48,7 +48,9 @@ refused rather than reused.
 1. **Pinned tools.** Downloads `openshift-install` and `oc` for the version in
    `deploy/local-sno/versions.lock.json` from `mirror.openshift.com`, verifies
    the SHA-256 against the lock, and checks that the installer embeds the
-   pinned release image digest. Binaries are cached under
+   pinned release image digest. The SHA-256 of each extracted binary is kept
+   next to it and re-checked whenever the cache is reused; a mismatch
+   downloads and verifies the archive again. Binaries are cached under
    `/root/.cache/ai-sdlc/local-sno/<version>/`.
 2. **Network.** Defines and autostarts the libvirt NAT network `ai-sdlc-sno`
    (bridge `virbr-aisdlc`, `192.168.150.0/24`) with:
@@ -181,8 +183,10 @@ failed lookup: if listing libvirt domains or networks, the domain state, or the
 NFS exports fails, `down` stops before or at that step and keeps everything
 after it. A disk is deleted only after a fresh listing shows the domain is gone.
 Firewall rules are removed by their recorded zone, rule text and scope, not by
-the current options; a rule query that answers neither yes nor no stops `up`
-or `down` before any change. Each removal retires its own record as soon as it
+the current options. A rule query that answers neither yes nor no stops `down`
+during planning, before any change, and stops `up` before it adds any rule
+(both scopes are queried first; changes from earlier `up` steps, such as the
+network or the NFS export, stay and are reused by the next run). Each removal retires its own record as soon as it
 succeeds, and a confirmed `down` first drops records of paths that are already
 gone, so after a partial `down` a new file at such a path is reported as kept,
 never deleted, on the retry. A failed re-export after the exports file is

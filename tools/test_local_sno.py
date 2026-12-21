@@ -884,6 +884,34 @@ class AuditRoundSixTest(unittest.TestCase):
             self.assertTrue(cfg.nfs_dir.exists())
 
 
+class CodeRabbitRoundThreeTest(unittest.TestCase):
+    def test_commands_run_with_a_fixed_locale(self):
+        completed = subprocess.CompletedProcess(["virsh"], 0, "", "")
+        with mock.patch.object(local_sno.subprocess, "run", return_value=completed) as run, \
+                mock.patch.dict(os.environ, {"LANG": "es_ES.UTF-8", "LC_ALL": "es_ES.UTF-8"}):
+            local_sno.Host().probe(["virsh", "version"])
+            local_sno.Host().run(["virsh", "net-info", "x"], env={"KUBECONFIG": "k", "LC_ALL": "es_ES.UTF-8"})
+        for call in run.call_args_list:
+            self.assertEqual((call.kwargs["env"]["LC_ALL"], call.kwargs["env"]["LANG"]), ("C", "C"))
+        self.assertEqual(run.call_args_list[1].kwargs["env"]["KUBECONFIG"], "k")
+
+    def test_cached_binary_is_rechecked_against_its_recorded_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = local_sno.load_lock()
+            sno = local_sno.LocalSno(config(Path(tmp)), FakeHost(), lock)
+            artifact = lock["openshift"]["artifacts"]["openshift-client"]
+            tdir = sno.tool_dir()
+            tdir.mkdir(parents=True)
+            (tdir / "oc").write_bytes(b"original")
+            sidecar = {"archive": artifact["sha256"], "binaries": {"oc": local_sno.file_sha256(tdir / "oc")}}
+            (tdir / "openshift-client.sha256").write_text(json.dumps(sidecar))
+            self.assertTrue(sno.cached_tool_ok("openshift-client", artifact))
+            (tdir / "oc").write_bytes(b"tampered")
+            self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
+            (tdir / "openshift-client.sha256").write_text(artifact["sha256"] + "\n")  # old sidecar format
+            self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
+
+
 class ScriptedHost(FakeHost):
     """FakeHost whose answers come from a function (None falls back to default)."""
 

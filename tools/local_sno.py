@@ -452,8 +452,11 @@ class Host:
         if mutate and self.dry_run:
             self.log("PLAN: " + " ".join(argv))
             return subprocess.CompletedProcess(list(argv), 0, "", "")
+        # A fixed locale: virsh and firewall-cmd output is parsed (Active:, shut off,
+        # Using library) and translated catalogs would change it.
+        run_env = dict(os.environ if env is None else env, LC_ALL="C", LANG="C")
         result = subprocess.run(list(argv), input=input_text, text=True, capture_output=capture,
-                                env=env, timeout=timeout, check=False)
+                                env=run_env, timeout=timeout, check=False)
         if check and result.returncode != 0:
             detail = (result.stderr or "").strip().splitlines()[-3:] if capture else []
             raise SnoError(f"{argv[0]} {argv[1] if len(argv) > 1 else ''} failed ({result.returncode}): "
@@ -580,8 +583,7 @@ class LocalSno:
     def ensure_tools(self) -> None:
         tdir = self.tool_dir()
         for name, artifact in self.lock["openshift"]["artifacts"].items():
-            if all((tdir / b).is_file() for b in artifact["binaries"]) and (tdir / f"{name}.sha256").is_file() \
-                    and (tdir / f"{name}.sha256").read_text().strip() == artifact["sha256"]:
+            if self.cached_tool_ok(name, artifact):
                 continue
             if self.host.dry_run:
                 self.log(f"PLAN: download {artifact['url']} and verify sha256 {artifact['sha256']}")
@@ -593,6 +595,7 @@ class LocalSno:
                 digest = download(artifact["url"], archive)
                 if digest != artifact["sha256"]:
                     raise SnoError(f"{name}: SHA-256 mismatch (got {digest}, pinned {artifact['sha256']})")
+                binaries: dict[str, str] = {}
                 with tarfile.open(archive) as tar:
                     for binary in artifact["binaries"]:
                         member = tar.getmember(binary)
@@ -604,11 +607,30 @@ class LocalSno:
                             shutil.copyfileobj(source, out)
                         os.chmod(target.with_suffix(".tmp"), 0o755)
                         os.replace(target.with_suffix(".tmp"), target)
-                (tdir / f"{name}.sha256").write_text(artifact["sha256"] + "\n")
+                        binaries[binary] = file_sha256(target)
+                (tdir / f"{name}.sha256").write_text(json.dumps(
+                    {"archive": artifact["sha256"], "binaries": binaries}, indent=2) + "\n")
         if not self.host.dry_run:
             out = self.host.probe([str(self.tool("openshift-install")), "version"]).stdout
             if self.lock["openshift"]["releaseImage"] not in out:
                 raise SnoError("openshift-install does not embed the pinned release image")
+
+    def cached_tool_ok(self, name: str, artifact: dict) -> bool:
+        """Reuse a cached tool only when the sidecar names the pinned archive and
+        every extracted binary still has the digest recorded at extraction."""
+        try:
+            sidecar = json.loads((self.tool_dir() / f"{name}.sha256").read_text())
+        except (OSError, ValueError):
+            return False
+        if not isinstance(sidecar, dict) or sidecar.get("archive") != artifact["sha256"]:
+            return False
+        recorded = sidecar.get("binaries", {})
+        for binary in artifact["binaries"]:
+            path = self.tool_dir() / binary
+            if not path.is_file() or recorded.get(binary) != file_sha256(path):
+                self.log(f"cached {binary} does not match its recorded digest; downloading again")
+                return False
+        return True
 
     def oc(self, *args: str, input_text: str | None = None, check: bool = True, mutate: bool = True,
            timeout: float | None = 300) -> subprocess.CompletedProcess:
@@ -1359,6 +1381,14 @@ def read_pull_secret(path: Path | None) -> str:
     if not isinstance(data, dict) or not isinstance(data.get("auths"), dict) or not data["auths"]:
         raise SnoError(f"{path} has no auths entries")
     return json.dumps(data, separators=(",", ":"))
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def download(url: str, target: Path) -> str:
