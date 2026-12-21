@@ -197,9 +197,11 @@ retry, remove the label, wait about 30 seconds (one intake poll) and add it
 again; the new label event becomes a fresh work item. When the earlier
 attempt left a pull request open (for example a merge stopped by
 `required-check-failed`), it stays open until the retry publishes its own
-pull request; the release manager then closes the earlier one with a comment
-that links the new one and deletes its ai-sdlc branch, so the issue has one
-open ai-sdlc pull request
+pull request; the release manager then normally closes the earlier one with a
+comment that links the new one and deletes its ai-sdlc branch, leaving one
+open ai-sdlc pull request. It leaves the earlier one open when someone pushed
+to it or the new one was closed without merging; check the issue's pull
+requests then
 ([retried publications](operations/merge-controller.md#retried-publications)).
 
 | You see | Meaning | What to do |

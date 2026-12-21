@@ -144,8 +144,12 @@ published publication that is not its issue's current generation while a
 newer generation of the same repository and issue has published its own pull
 request (the replacement). Nothing is recorded while the retry has not
 published yet, so the earlier pull request stays open until a replacement
-exists, and an issue never has more than one open ai-sdlc pull request
-afterwards. A publication is never recorded `retried` while it is merged,
+exists. Once the supersession completes (outcome `superseded`), the issue
+has one open ai-sdlc pull request. It does not complete when the earlier
+pull request's head was moved by someone (it is left open, retried after
+`store.SupersessionRetry`), when the replacement is no longer open or
+merged, or when its outcome is `uncertain` (never sent again): check the
+issue's pull requests by hand in those cases. A publication is never recorded `retried` while it is merged,
 while a merge request for it is queued or claimed, or while its merge outcome
 is unknown (an `uncertain` request or a merge effect neither acknowledged nor
 proven not sent): closing it then could race the merge or
@@ -157,8 +161,15 @@ replacement is already published and no rollback makes the earlier pull
 request selectable again. The release manager reads the pull request, which
 must still come from the publication branch the journal recorded, have the
 proven head and target `main`, so a pull request a person opened or pushed to
-is never written to. It then posts one fixed comment that links the
-replacement and closes the pull request:
+is not written to. It also reads the replacement, which must still be open
+or merged from a publication branch of the same repository: a replacement a
+person closed without merging can no longer continue, so the earlier pull
+request is left open (tried again after `store.SupersessionRetry`). It then
+posts one fixed comment that links the replacement, reads the pull request
+again (still open at the proven head; a head moved meanwhile stops before the
+close, as `uncertain` since the comment is posted) and closes it. The forge's
+close takes no head precondition, so this re-read narrows, but cannot remove,
+the window in which a push lands between the read and the close:
 
 ```text
 ai-sdlc superseded this pull request: issue #15 was delivered again, and pull request #17 (https://github.com/<owner>/<repo>/pull/17) replaces it (reason `retried`). This pull request is closed without merging; its ai-sdlc branch is deleted next unless it changed.

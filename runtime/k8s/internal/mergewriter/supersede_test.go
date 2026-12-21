@@ -37,6 +37,10 @@ type supersedeServer struct {
 	commentStatus, closed int
 	// closedObject answers the close; nil answers {"state":"closed","merged":false}.
 	closedObject map[string]any
+	// replacement answers the read of pull request 43 (issue #1587).
+	replacement map[string]any
+	// moveAfterComment moves the head once the comment is posted.
+	moveAfterComment bool
 }
 
 func (s *supersedeServer) handler(t *testing.T) http.HandlerFunc {
@@ -50,7 +54,12 @@ func (s *supersedeServer) handler(t *testing.T) http.HandlerFunc {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/os-santiago/homedir/pulls/42":
 			json.NewEncoder(out).Encode(s.pr)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/os-santiago/homedir/pulls/43" && s.replacement != nil:
+			json.NewEncoder(out).Encode(s.replacement)
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/os-santiago/homedir/issues/42/comments":
+			if s.moveAfterComment {
+				s.pr["head"].(map[string]any)["sha"] = strings.Repeat("b", 40)
+			}
 			var body map[string]string
 			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body["body"] != "superseded" {
 				t.Error("unbounded comment")
@@ -86,9 +95,69 @@ func TestSupersedeCommentsThenClosesTheExpectedPullRequest(t *testing.T) {
 	if e != nil || outcome != SupersedeClosed || comment != 9001 {
 		t.Fatal(outcome, comment, e)
 	}
-	want := []string{"GET /repos/os-santiago/homedir/pulls/42", "POST /repos/os-santiago/homedir/issues/42/comments", "PATCH /repos/os-santiago/homedir/pulls/42"}
+	want := []string{"GET /repos/os-santiago/homedir/pulls/42", "POST /repos/os-santiago/homedir/issues/42/comments", "GET /repos/os-santiago/homedir/pulls/42", "PATCH /repos/os-santiago/homedir/pulls/42"}
 	if strings.Join(s.calls, ",") != strings.Join(want, ",") {
 		t.Fatal("request trace", s.calls)
+	}
+}
+
+func replacementObject(state string, merged bool, ref string) map[string]any {
+	o := pullRequestObject(state, merged, ref)
+	o["number"] = 43
+	return o
+}
+
+// A retried publication (issue #1587) is closed only while its replacement
+// is open or merged, from a publication branch of the same repository; a
+// replacement closed without a merge, or a person's, sends no write.
+func TestSupersedeRequiresALiveReplacement(t *testing.T) {
+	retried := target
+	retried.Replacement = 43
+	newer := "ai-sdlc/issue-3-" + strings.Repeat("e", 32)
+	for _, c := range []struct {
+		name        string
+		replacement map[string]any
+		outcome     string
+		err         error
+	}{
+		{"open replacement", replacementObject("open", false, newer), SupersedeClosed, nil},
+		{"merged replacement", replacementObject("closed", true, newer), SupersedeClosed, nil},
+		{"replacement closed unmerged", replacementObject("closed", false, newer), "", ErrSupersedeNotSent},
+		{"replacement from a person's branch", replacementObject("open", false, "fix/issue-3"), "", ErrSupersedeNotSent},
+	} {
+		s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK, replacement: c.replacement}
+		w, ctx := fixture(t, s.handler(t))
+		outcome, _, e := w.Supersede(ctx, retried, "superseded", allow)
+		if outcome != c.outcome || !errors.Is(e, c.err) && !(c.err == nil && e == nil) {
+			t.Fatal(c.name, outcome, e)
+		}
+		if c.err != nil {
+			for _, call := range s.calls {
+				if !strings.HasPrefix(call, "GET ") {
+					t.Fatal(c.name, "wrote", s.calls)
+				}
+			}
+		}
+	}
+	if bad := retried; func() bool { bad.Replacement = 42; return bad.valid() }() {
+		t.Fatal("a pull request replacing itself was accepted")
+	}
+}
+
+// A head moved after the comment is caught by the read immediately before
+// the close: the close is not sent, and the outcome is uncertain with the
+// comment ID.
+func TestSupersedeRereadsTheHeadBeforeTheClose(t *testing.T) {
+	s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK, moveAfterComment: true}
+	w, ctx := fixture(t, s.handler(t))
+	outcome, comment, e := w.Supersede(ctx, target, "superseded", allow)
+	if !errors.Is(e, ErrSupersedeUncertain) || outcome != "" || comment != 9001 {
+		t.Fatal(outcome, comment, e)
+	}
+	for _, call := range s.calls {
+		if strings.HasPrefix(call, "PATCH ") {
+			t.Fatal("closed a pull request whose head moved", s.calls)
+		}
 	}
 }
 
@@ -153,7 +222,7 @@ func TestSupersedeFailureAfterTheFirstWriteIsUncertain(t *testing.T) {
 	}
 	s = &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusUnprocessableEntity}
 	w, ctx = fixture(t, s.handler(t))
-	if _, comment, e := w.Supersede(ctx, target, "superseded", allow); !errors.Is(e, ErrSupersedeUncertain) || comment != 9001 || len(s.calls) != 3 {
+	if _, comment, e := w.Supersede(ctx, target, "superseded", allow); !errors.Is(e, ErrSupersedeUncertain) || comment != 9001 || len(s.calls) != 4 {
 		t.Fatal("failed close", comment, e, s.calls)
 	}
 }
@@ -179,7 +248,7 @@ func TestSupersedeCloseAnswerMustSayNotMerged(t *testing.T) {
 		s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK, closedObject: c.answer}
 		w, ctx := fixture(t, s.handler(t))
 		outcome, comment, e := w.Supersede(ctx, target, "superseded", allow)
-		if outcome != c.outcome || comment != c.comment || !errors.Is(e, c.err) && !(c.err == nil && e == nil) || len(s.calls) != 3 {
+		if outcome != c.outcome || comment != c.comment || !errors.Is(e, c.err) && !(c.err == nil && e == nil) || len(s.calls) != 4 {
 			t.Fatal(c.name, outcome, comment, e, s.calls)
 		}
 	}

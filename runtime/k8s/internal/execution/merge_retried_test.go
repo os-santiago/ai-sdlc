@@ -126,8 +126,8 @@ func TestRetryAfterMergeStopSupersedesTheEarlierPullRequest(t *testing.T) {
 	if state := h.step(t, true); state != mergeflow.StrandingSuperseded || h.writes != 1 {
 		t.Fatal("the earlier pull request was not superseded once its replacement published", state, h.writes)
 	}
-	if h.pullRequest != 17 || h.branch != "ai-sdlc/issue-3-"+strings.Repeat("b", 32) || h.target.HeadSHA != h.publishedHead(t) || h.target.BaseRef != "main" {
-		t.Fatal("supersession not bound to the earlier publication's pull request, branch and proven head", h.target)
+	if h.pullRequest != 17 || h.branch != "ai-sdlc/issue-3-"+strings.Repeat("b", 32) || h.target.HeadSHA != h.publishedHead(t) || h.target.BaseRef != "main" || h.target.Replacement != 18 {
+		t.Fatal("supersession not bound to the earlier publication's pull request, branch, proven head and replacement", h.target)
 	}
 	if !strings.Contains(h.body, "pull request #18 (https://github.com/os-santiago/homedir/pull/18) replaces it") || !strings.Contains(h.body, "issue #3") || !strings.Contains(h.body, "`retried`") {
 		t.Fatal("supersession comment does not link the replacement", h.body)

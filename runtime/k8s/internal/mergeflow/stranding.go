@@ -211,6 +211,9 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 		}
 		return nil
 	}
+	// A retried publication is closed only in favour of a replacement that
+	// can still continue (open) or already merged (Supersede checks it).
+	target.Replacement = s.Replacement
 	outcome, comment, e := writer.Supersede(send, target, SupersessionBody(s), fence)
 	// The outcome is recorded with its own bound (finish), started after
 	// the send, even when the send used up the poll's context.

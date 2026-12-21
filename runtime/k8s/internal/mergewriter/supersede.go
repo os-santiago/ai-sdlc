@@ -45,10 +45,17 @@ type SupersedeFence func(context.Context) error
 // publication branch, the last head the journal proved for it (the
 // published commit or the last external review round's pushed result) and
 // its base branch.
+//
+// Replacement, when set (a retried publication, issue #1587), is the newer
+// ai-sdlc pull request of the same issue the comment links: it must still be
+// open or merged, from a publication branch of the same repository, before
+// anything is written, so the earlier pull request is never closed in favour
+// of a replacement that can no longer continue.
 type SupersedeTarget struct {
 	PullRequest     int
 	Branch, HeadSHA string
 	BaseRef         string
+	Replacement     int
 }
 
 var (
@@ -57,7 +64,8 @@ var (
 )
 
 func (t SupersedeTarget) valid() bool {
-	return t.PullRequest >= 1 && branch.MatchString(t.Branch) && supersedeHead.MatchString(t.HeadSHA) && supersedeBaseRef.MatchString(t.BaseRef)
+	return t.PullRequest >= 1 && branch.MatchString(t.Branch) && supersedeHead.MatchString(t.HeadSHA) && supersedeBaseRef.MatchString(t.BaseRef) &&
+		t.Replacement >= 0 && t.Replacement != t.PullRequest
 }
 
 // Supersede closes one stranded ai-sdlc pull request of the credential's
@@ -66,9 +74,11 @@ func (t SupersedeTarget) valid() bool {
 // same repository. A merged or already closed one is reported without any
 // write. An open one is written to only while its head is still the proven
 // head and its base the expected branch: a head someone moved is not the
-// work the journal proved, so nothing is sent. Otherwise, after the fence,
-// it posts body as a comment and then closes the pull request: two
-// requests, never retried; any failure after the first was sent is
+// work the journal proved, so nothing is sent. A target with a replacement
+// (a retried publication) also requires that replacement to be open or
+// merged first. Otherwise, after the fence, it posts body as a comment,
+// reads the pull request again (still open at the proven head) and then
+// closes it: two writes, never retried; any failure after the first was sent is
 // uncertain, and a close the forge answers as merged is reported merged
 // (merged must be explicitly false for a supersession). It returns the outcome and the comment
 // ID (0 when nothing was written). It never reopens, edits, merges or
@@ -113,6 +123,9 @@ func (w *Writer) Supersede(ctx context.Context, target SupersedeTarget, body str
 	case observed.State != "open" || observed.Head.SHA != target.HeadSHA || observed.Base.Ref != target.BaseRef:
 		return "", 0, ErrSupersedeNotSent
 	}
+	if target.Replacement > 0 && !w.replacementLive(ctx, target.Replacement) {
+		return "", 0, ErrSupersedeNotSent
+	}
 	if ctx.Err() != nil || fence(ctx) != nil {
 		return "", 0, ErrSupersedeNotSent
 	}
@@ -128,6 +141,21 @@ func (w *Writer) Supersede(ctx context.Context, target SupersedeTarget, body str
 	// The fence is checked again before the close; the comment is already
 	// posted, so a refusal is uncertain (never retried), not not-sent.
 	if ctx.Err() != nil || fence(ctx) != nil {
+		return "", comment.ID, ErrSupersedeUncertain
+	}
+	// The head is read again immediately before the close: a head someone
+	// moved after the first read is not the proven work, so the close is not
+	// sent (uncertain: the comment is posted). The forge's close takes no
+	// head precondition, so only this re-read narrows the window.
+	var again struct {
+		State string `json:"state"`
+		Head  struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if w.supersedeRequest(ctx, http.MethodGet, path, nil, http.StatusOK, &again) != nil || again.State != "open" || again.Head.Ref != branchName || again.Head.SHA != target.HeadSHA ||
+		ctx.Err() != nil {
 		return "", comment.ID, ErrSupersedeUncertain
 	}
 	var closed struct {
@@ -146,6 +174,28 @@ func (w *Writer) Supersede(ctx context.Context, target SupersedeTarget, body str
 	default:
 		return "", comment.ID, ErrSupersedeUncertain
 	}
+}
+
+// replacementLive reports whether the replacement pull request is still
+// open, or merged, and comes from a publication branch of the credential's
+// repository.
+func (w *Writer) replacementLive(ctx context.Context, number int) bool {
+	var pr struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+		Merged *bool  `json:"merged"`
+		Head   struct {
+			Ref  string `json:"ref"`
+			Repo *struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"head"`
+	}
+	if w.supersedeRequest(ctx, http.MethodGet, "/repos/"+w.repository+"/pulls/"+strconv.Itoa(number), nil, http.StatusOK, &pr) != nil {
+		return false
+	}
+	return pr.Number == number && pr.Merged != nil && branch.MatchString(pr.Head.Ref) && pr.Head.Repo != nil && pr.Head.Repo.FullName == w.repository &&
+		(pr.State == "open" || *pr.Merged)
 }
 
 // supersedeRequest sends one request and decodes a JSON object answered
