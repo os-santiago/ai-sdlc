@@ -1,0 +1,18 @@
+{
+  "schema": "ai-sdlc.inventory-remediation-lock/v1",
+  "charts": {
+    "ortelius": {
+      "version": "12.0.540",
+      "url": "https://github.com/ortelius/helmcharts/releases/download/v12.0.540/ortelius-12.0.540.tgz",
+      "sha256": "4ef07bd409b360283a5d195a87c88ae7e27e088b561bd36e419d569aaffd0054"
+    }
+  },
+  "images": {
+    "arangodb:3.12.14": "docker.io/library/arangodb@sha256:c9e1107262f21ebc3b09ac9b3b3dcf70ad99a29f65a3b88ec087bd5d886a2cec",
+    "quay.io/ortelius/ortelius:main-v12.0.556-g5df74b": "quay.io/ortelius/ortelius@sha256:352e6698acd6625421f6666e592870891eabf6b530924042dd010effa74d36f4",
+    "quay.io/ortelius/frontend:main-v12.0.1699-g5ac052": "quay.io/ortelius/frontend@sha256:63d205590a869c84f7816c67221b4f41fd051ae7acb61791de2a26a2472a9886",
+    "quay.io/ortelius/osvdev-job:main-v12.0.240-gc88678": "quay.io/ortelius/osvdev-job@sha256:3a17af671467333718fff09193919701f60a6bec929fa33672b3ff9c50949935",
+    "python:3-slim (intake image)": "docker.io/library/python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b",
+    "lightwell-sim base": "gcr.io/distroless/python3-debian12:nonroot@sha256:7d1042ce588ab97019fe95c24ffca7bc5a82ccdac572511d5e09bda4435c89c5"
+  }
+}

@@ -1,0 +1,46 @@
+# Render-time values for chart ortelius/ortelius 12.0.540 (versions.lock.json), used only by
+# tools/inventory_remediation_render.py to regenerate base/ortelius.yaml. No real secret is placed
+# here: the chart insists on these three values, the render drops the Secrets that would carry
+# them, and deploy/inventory-remediation/install.sh creates those Secrets in the cluster with
+# generated values that never leave the installer's memory.
+arangodb:
+  arangodb_pass: "not-used-dropped-by-render"
+  storage:
+    size: 20Gi
+  service:
+    type: ClusterIP
+  ingress:
+    enabled: false
+  probes:
+    enabled: true
+  nodeSelector: null
+  # The umbrella default caps CPU at 300m, which throttles RocksDB during the first full OSV load.
+  # Memory stays request == limit == 4Gi (chart invariant with the detected-memory override).
+  resources:
+    requests: {cpu: 500m, memory: 4Gi}
+    limits: {cpu: "2", memory: 4Gi}
+ortelius:
+  rbac_repo: "not-used-dropped-by-render"
+  rbac_repo_token: "not-used-dropped-by-render"
+  tokenEncryptionKey: "not-used-dropped-by-render"
+  ingress:
+    type: ssloff
+  global:
+    apiBaseUrl: "http://localhost:3000"
+    baseUrl: "http://localhost:4000"
+    github: {appName: "", appId: "", clientId: ""}
+  github:
+    readonly_token: ""
+  nodeSelector: null
+frontend:
+  ingress:
+    type: kind   # renders an Ingress, which the render drops (no Ingress or Route)
+  graphqlEndpoint: "http://localhost:3000/api/v1/graphql"
+  restapiEndpoint: "http://localhost:3000/api/v1"
+  nodeSelector: null
+osvdev-job:
+  nodeSelector: null
+  tolerations: null
+relscanner-job:
+  nodeSelector: null
+  tolerations: null

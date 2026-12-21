@@ -1,0 +1,27 @@
+# The SIMULATED Lightwell service on kind or vanilla Kubernetes: no Route. The trigger needs an
+# https:// feed with a certificate its image trusts, so the operator fronts Service lightwell-sim
+# (port 8080) with an Ingress or Gateway of their own and passes its origin as --feed-origin.
+# Ingress to the pod is admitted from the namespace of that ingress controller (default
+# ingress-nginx; the installer's --ingress-namespace replaces it).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../examples/integrations/lightwell-sim
+patches:
+  - target:
+      group: route.openshift.io
+      kind: Route
+      name: lightwell-sim
+    patch: |-
+      $patch: delete
+      apiVersion: route.openshift.io/v1
+      kind: Route
+      metadata:
+        name: lightwell-sim
+  - target:
+      group: networking.k8s.io
+      kind: NetworkPolicy
+      name: lightwell-sim
+    patch: |-
+      - {"op": "test", "path": "/spec/ingress/0/from/0/namespaceSelector/matchLabels", "value": {"network.openshift.io/policy-group": "ingress"}}
+      - {"op": "replace", "path": "/spec/ingress/0/from/0/namespaceSelector/matchLabels", "value": {"kubernetes.io/metadata.name": "ingress-nginx"}}

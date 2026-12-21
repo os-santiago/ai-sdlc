@@ -1,0 +1,7 @@
+# The incremental OSV loader (every 15 minutes). The installer applies it only after the initial
+# load Job has completed, so two loaders never write at once.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ortelius
+resources:
+  - cronjob.yaml
