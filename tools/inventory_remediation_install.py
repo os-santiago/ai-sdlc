@@ -77,12 +77,22 @@ NAMESPACE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 SEED_SCHEMA = 'ai-sdlc.inventory-remediation-seed/v1'
 ROLLOUT_TIMEOUT = '900s'
 OSV_POLL_SECONDS = 20
-KUBECTL_EXIT_GRACE = 5
+# Upper bound of one OSV-load status read; within --osv-wait-minutes the time left lowers it further.
+OSV_QUERY_SECONDS = 60
+# Both terminal conditions of the initial OSV load in one snapshot: "<Failed status>|<Complete status>".
+OSV_CONDITIONS = ('{.status.conditions[?(@.type=="Failed")].status}|'
+                  '{.status.conditions[?(@.type=="Complete")].status}')
 OWNED_KINDS = 'cronjob,job,deployment,statefulset,service,configmap,secret,networkpolicy'
 
 
 class InstallError(Exception):
     pass
+
+
+def excerpt(text, head=600, tail=800):
+    """kubectl's diagnostics, shortened without losing their start (which names the resource) or their end."""
+    text = (text or '').strip()
+    return text if len(text) <= head + tail else text[:head] + ' [...] ' + text[-tail:]
 
 
 class JobFailed(InstallError):
@@ -111,7 +121,7 @@ class Kubectl:
         except subprocess.TimeoutExpired:
             raise InstallError('kubectl %s did not return within %ss' % (' '.join(args[:3]), timeout)) from None
         if check and done.returncode != 0:
-            raise InstallError('kubectl %s failed: %s' % (' '.join(args[:3]), (done.stderr or '').strip()[-800:]))
+            raise InstallError('kubectl %s failed: %s' % (' '.join(args[:3]), excerpt(done.stderr)))
         return done
 
     def _get(self, kind, name, output, namespace=None, timeout=None):
@@ -119,9 +129,10 @@ class Kubectl:
         if namespace:
             args += ['-n', namespace]
         if timeout is not None:
-            # The API request and the process (credential plugins included) are both bounded.
-            args.append('--request-timeout=%ds' % timeout)
-            return self(*args, timeout=timeout + KUBECTL_EXIT_GRACE).stdout.strip()
+            # The API request and the process (credential plugins included) are both bounded by `timeout`
+            # seconds; the request timeout is rounded down to whole milliseconds, so it never exceeds it.
+            args.append('--request-timeout=%dms' % max(1, math.floor(timeout * 1000)))
+            return self(*args, timeout=timeout).stdout.strip()
         return self(*args).stdout.strip()
 
     def exists(self, kind, name, namespace=None):
@@ -703,24 +714,22 @@ class Installer:
             values['ortelius-admin'] = {'username': 'admin', 'password': final}
             for name in missing:
                 self.put_secret(ORTELIUS_NAMESPACE, name, values[name], 'ortelius', {RETAIN_LABEL: 'true'})
-            try:
-                self.k.apply(base)
-            except InstallError as error:
-                if 'field is immutable' not in str(error):
-                    raise
-                # kubectl's message keeps only its tail, so name the base's Jobs that already exist.
+            # Each Job is applied on its own, after everything it uses, so an immutable-field error from that
+            # apply is known to be about that Job: its pod template, set by an earlier revision.
+            documents = split_documents(base)
+            jobs = [d for d in documents if identity(d)[0] == 'Job']
+            self.k.apply('---\n'.join(d for d in documents if d not in jobs))
+            for job in jobs:
+                name = identity(job)[2]
                 try:
-                    jobs = [name for kind, _, name in map(identity, split_documents(base))
-                            if kind == 'Job' and self.k.exists('job', name, ORTELIUS_NAMESPACE)]
-                except InstallError as query_error:
-                    raise InstallError('%s; listing the Jobs also failed: %s' % (error, query_error)) from error
-                if not jobs:
-                    raise
-                # A Job's pod template is immutable: a Job left by an earlier revision blocks the corrected one.
-                raise InstallError('%s. Job %s from an earlier revision has an immutable pod template: delete it '
-                                   'with kubectl -n %s delete job %s (Secrets and the ArangoDB claim are kept) and '
-                                   'run apply again' % (error, ', '.join(jobs), ORTELIUS_NAMESPACE, ' '.join(jobs))
-                                   ) from error
+                    self.k.apply(job)
+                except InstallError as error:
+                    if 'field is immutable' not in str(error):
+                        raise
+                    raise InstallError('%s. Job %s/%s from an earlier revision has an immutable pod template: '
+                                       'delete it with kubectl -n %s delete job %s (Secrets and the ArangoDB claim '
+                                       'are kept) and run apply again'
+                                       % (error, ORTELIUS_NAMESPACE, name, ORTELIUS_NAMESPACE, name)) from error
             for workload in ('statefulset/arangodb', 'deployment/ortelius', 'deployment/frontend'):
                 self.k('-n', ORTELIUS_NAMESPACE, 'rollout', 'status', workload, '--timeout=' + ROLLOUT_TIMEOUT)
             for job in ('ortelius-db-init', 'ortelius-admin-rotate'):
@@ -746,36 +755,35 @@ class Installer:
             self.steps.append('initial OSV load still running (about 45 minutes): run apply again after it '
                               'completes to add the incremental CronJob (status shows progress)')
 
-    def osv_initial_load_complete(self, timeout=None):
-        """True once the initial OSV load Job has condition Complete=True, False while it runs; raises once it has
-        Failed=True. status.succeeded is not enough: since Kubernetes 1.31 it can count a success while pods of the
-        Job are still terminating, before the Complete condition is added."""
-        def condition(kind):
-            return self.k.jsonpath('job', 'osvdev-initial-load', '{.status.conditions[?(@.type=="%s")].status}' % kind,
-                                   ORTELIUS_NAMESPACE, timeout) == 'True'
-        if condition('Failed'):
+    def osv_initial_load_complete(self, timeout):
+        """True once the initial OSV load Job has condition Complete=True, False while it runs (or is absent); raises
+        once it has Failed=True, which beats Complete. Both conditions come from ONE read, bounded by `timeout`
+        seconds. status.succeeded is not enough: since Kubernetes 1.31 it can count a success while pods of the Job
+        are still terminating, before the Complete condition is added."""
+        failed, _, complete = self.k.jsonpath('job', 'osvdev-initial-load', OSV_CONDITIONS, ORTELIUS_NAMESPACE,
+                                              timeout).partition('|')
+        if failed == 'True':
             raise JobFailed('Job %s/osvdev-initial-load failed (no retries left): inspect it with kubectl -n %s '
                             'describe job osvdev-initial-load and kubectl -n %s logs job/osvdev-initial-load, '
                             'then delete the Job and run apply again to recreate it' % ((ORTELIUS_NAMESPACE,) * 3))
-        return condition('Complete')
+        return complete == 'True'
 
     def wait_osv_initial_load(self):
         """Watch both terminal states of the initial OSV load for up to --osv-wait-minutes: a failed Job is
         reported at once (kubectl wait --for=condition=complete would sit out the whole timeout on it), a
-        Complete one returns True, and a Job still running at the deadline returns False. Each query is bounded
-        by the time left, so an unresponsive API cannot stretch the wait; a kubectl error (that expiry included)
-        stops the run with that error. The incremental CronJob is applied only on True."""
+        Complete one observed before the deadline returns True, and anything else at the deadline returns False:
+        no read starts after it, each read is bounded by the time left, and a success observed after it counts
+        as the timeout. A kubectl error stops the run with that error. The incremental CronJob is applied only
+        on True."""
         if not self.o.osv_wait_minutes:
-            return self.osv_initial_load_complete()
+            return self.osv_initial_load_complete(OSV_QUERY_SECONDS)
         deadline = self.clock() + 60 * self.o.osv_wait_minutes
-        first = True
-        while first or self.clock() < deadline:
-            if not first:
-                self.sleep(max(0.0, min(OSV_POLL_SECONDS, deadline - self.clock())))
-            first = False
+        while True:
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                return False
             try:
-                if self.osv_initial_load_complete(timeout=max(1, math.ceil(deadline - self.clock()))):
-                    return True
+                complete = self.osv_initial_load_complete(min(remaining, OSV_QUERY_SECONDS))
             except JobFailed:
                 raise
             except InstallError as error:
@@ -783,7 +791,12 @@ class Installer:
                 raise InstallError('waiting for Job %s/osvdev-initial-load%s: %s. The incremental CronJob was not '
                                    'applied; check the Job with status, then run apply again once it completes'
                                    % (ORTELIUS_NAMESPACE, late, error)) from error
-        return False
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                return False
+            if complete:
+                return True
+            self.sleep(min(OSV_POLL_SECONDS, remaining))
 
     def purge_bootstrap_log(self):
         """The backend prints the bootstrap password once, when it creates the admin user (upstream

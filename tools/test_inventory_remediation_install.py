@@ -40,8 +40,25 @@ NETWORK = {'status': {'serviceNetwork': ['172.30.0.0/16'], 'clusterNetwork': [{'
 OWNED = {'ai-sdlc.io/installed-by': 'inventory-remediation'}
 ALIASES = {'pvc': 'persistentvolumeclaim'}
 MARKER = 'synthetic-stderr-marker-7f3a'
-OSV_FAILED = '{.status.conditions[?(@.type=="Failed")].status}'
-OSV_COMPLETE = '{.status.conditions[?(@.type=="Complete")].status}'
+OSV_CONDITIONS = inst.OSV_CONDITIONS
+
+
+def osv_snapshots(failed, complete):
+    """The answers of the one-snapshot condition read, from per-condition answers (a value or a list of them,
+    the last one repeating; a Done is returned as it is)."""
+    failed = failed if isinstance(failed, list) else [failed]
+    complete = complete if isinstance(complete, list) else [complete]
+    result = []
+    for i in range(max(len(failed), len(complete))):
+        f, c = failed[min(i, len(failed) - 1)], complete[min(i, len(complete) - 1)]
+        result.append(f if isinstance(f, Done) else f + '|' + c)
+    return result
+
+
+def request_timeouts(calls):
+    """The --request-timeout of every OSV-load read, in seconds."""
+    return [int(a[len('--request-timeout='):-2]) / 1000 for args, _ in calls
+            if 'job' in args and 'osvdev-initial-load' in args for a in args if a.startswith('--request-timeout=')]
 
 
 class Done:
@@ -357,7 +374,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('initial OSV load still running', stdout)
         # Second run: the Secrets exist and the initial load is done: nothing is created, the loader is added.
         fake.calls.clear()
-        fake.answers[('job', 'osvdev-initial-load', OSV_COMPLETE)] = 'True'
+        fake.answers[('job', 'osvdev-initial-load', OSV_CONDITIONS)] = '|True'
         code, stdout, err = run(APPLY, fake)
         self.assertEqual(code, 0, err)
         self.assertEqual([a for a, _ in fake.calls if a[0] in ('create', 'replace')], [])
@@ -723,7 +740,8 @@ class InstallerTests(unittest.TestCase):
                          ([{'protocol': 'TCP', 'port': 443}, {'protocol': 'TCP', 'port': 8443}], 3))
 
     def test_failed_initial_osv_load_is_reported_not_awaited(self):
-        failed = {('job', 'osvdev-initial-load', '{.status.conditions[?(@.type=="Failed")].status}'): 'True'}
+        # Failed beats Complete in the same snapshot.
+        failed = {('job', 'osvdev-initial-load', OSV_CONDITIONS): 'True|True'}
         fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers(failed))
         code, stdout, err = run(APPLY, fake)
         self.assertEqual(code, 1)
@@ -734,22 +752,19 @@ class InstallerTests(unittest.TestCase):
 
     def run_osv_wait(self, failed, complete, minutes='60', succeeded=''):
         """apply with --osv-wait-minutes on a fake clock (each sleep advances it); returns the run, the
-        number of Failed-condition queries and the documents applied."""
+        number of condition reads and the documents applied."""
         now = [0.0]
 
         def sleep(seconds):
             now[0] += seconds
         fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers({
-            ('job', 'osvdev-initial-load', OSV_FAILED): failed,
-            ('job', 'osvdev-initial-load', OSV_COMPLETE): complete,
+            ('job', 'osvdev-initial-load', OSV_CONDITIONS): osv_snapshots(failed, complete),
             ('job', 'osvdev-initial-load', '{.status.succeeded}'): succeeded}))
         with mock.patch.object(inst.Installer, 'clock', staticmethod(lambda: now[0])), \
                 mock.patch.object(inst.Installer, 'sleep', staticmethod(sleep)):
             code, stdout, err = run(APPLY + ['--osv-wait-minutes', minutes], fake)
-        queries = sum(1 for args, _ in fake.calls if 'jsonpath=' + OSV_FAILED in args)
-        self.request_timeouts = [int(a[len('--request-timeout='):-1]) for args, _ in fake.calls
-                                 if 'job' in args and 'osvdev-initial-load' in args
-                                 for a in args if a.startswith('--request-timeout=')]
+        queries = sum(1 for args, _ in fake.calls if 'jsonpath=' + OSV_CONDITIONS in args)
+        self.request_timeouts = request_timeouts(fake.calls)
         kinds = [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)]
         self.assertFalse([a for a, _ in fake.calls if 'wait' in a and 'job/osvdev-initial-load' in a],
                          'the initial load is polled for both terminal states, not awaited for Complete only')
@@ -796,10 +811,8 @@ class InstallerTests(unittest.TestCase):
     def test_osv_wait_applies_the_cronjob_once_the_load_completes(self):
         code, stdout, err, queries, kinds, elapsed = self.run_osv_wait('', ['', '', 'True'])
         self.assertEqual(code, 0, err)
-        # Every query of the wait is bounded by the time left, so the deadline holds against a slow API.
-        self.assertEqual(len(self.request_timeouts), 6)
-        self.assertEqual(self.request_timeouts[:2], [3600, 3600])
-        self.assertEqual(self.request_timeouts[2:], [3580, 3580, 3560, 3560])
+        # One read per poll, each bounded by the per-read cap.
+        self.assertEqual(self.request_timeouts, [60, 60, 60])
         self.assertIn('incremental CronJob applied', stdout)
         self.assertEqual(queries, 3)
         self.assertLess(elapsed, 3600)
@@ -811,6 +824,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn('initial OSV load still running', stdout)
         self.assertEqual(elapsed, 60)
+        # Each read is bounded by the time left; none starts at the deadline.
+        self.assertEqual(self.request_timeouts, [60, 40, 20])
         self.assertNotIn('CronJob/osvdev-job', kinds)
         fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers({('job', 'osvdev-initial-load', '{.status.succeeded}'): '1'}))
         code, stdout, err = run(APPLY, fake)
@@ -824,27 +839,75 @@ class InstallerTests(unittest.TestCase):
         class Slow(FakeKubectl):
             def fake_run(self, argv, input=None, **kwargs):
                 if 'osvdev-initial-load' in argv and any(a.startswith('--request-timeout=') for a in argv):
-                    now[0] += 3600  # the API hangs until the request timeout, which is the whole time left
+                    now[0] += kwargs['timeout']  # the API hangs until the request timeout
                     self.calls.append((tuple(argv[1:]), input))
                     return Done('', 1, 'error: context deadline exceeded %s' % MARKER)
                 return super().fake_run(argv, input, **kwargs)
         fake = Slow(TRIGGER_SECRETS, openshift_answers())
         with mock.patch.object(inst.Installer, 'clock', staticmethod(lambda: now[0])), \
                 mock.patch.object(inst.Installer, 'sleep', staticmethod(lambda _: None)):
-            code, stdout, err = run(APPLY + ['--osv-wait-minutes', '60'], fake)
+            code, stdout, err = run(APPLY + ['--osv-wait-minutes', '1'], fake)
         self.assertEqual(code, 1)
         self.assertIn('the --osv-wait-minutes deadline passed', err)
         self.assertIn(MARKER, err)
         self.assertIn('run apply again once it completes', err)
-        self.assertIn('--request-timeout=3600s', [a for args, _ in fake.calls for a in args])
+        self.assertEqual(request_timeouts(fake.calls), [60])
         self.assertNotIn('CronJob/osvdev-job', [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)])
 
     def test_kubectl_process_timeout_is_an_install_error(self):
         def hang(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
         k = inst.Kubectl('kubectl', run=hang)
-        with self.assertRaisesRegex(inst.InstallError, 'did not return within 15s'):
+        with self.assertRaisesRegex(inst.InstallError, 'did not return within 10s'):
             k.jsonpath('job', 'x', '{.status}', 'ns', timeout=10)
+
+    def test_osv_wait_slow_reads_never_succeed_or_query_after_the_deadline(self):
+        """A one-minute budget on a fake clock where each read takes `durations` seconds: no read starts at or
+        after the deadline, each read's request and process timeouts fit in the time left, and a Complete
+        observed after the deadline is a timeout that writes no CronJob."""
+        def wait(durations, snapshots):
+            now = [0.0]
+            reads = []
+
+            class Slow(FakeKubectl):
+                def fake_run(self, argv, input=None, **kwargs):
+                    if 'jsonpath=' + OSV_CONDITIONS in argv:
+                        reads.append((now[0], kwargs['timeout']))
+                        now[0] += durations.pop(0)
+                    return super().fake_run(argv, input, **kwargs)
+
+            def sleep(seconds):
+                now[0] += seconds
+            fake = Slow(TRIGGER_SECRETS,
+                        openshift_answers({('job', 'osvdev-initial-load', OSV_CONDITIONS): snapshots}))
+            with mock.patch.object(inst.Installer, 'clock', staticmethod(lambda: now[0])), \
+                    mock.patch.object(inst.Installer, 'sleep', staticmethod(sleep)):
+                code, stdout, err = run(APPLY + ['--osv-wait-minutes', '1'], fake)
+            self.assertEqual(code, 0, err)
+            for start, timeout in reads:
+                self.assertLess(start, 60, 'no read starts at or after the deadline')
+                self.assertLessEqual(start + timeout, 60, 'the process timeout fits in the time left')
+            for (start, _), limit in zip(reads, request_timeouts(fake.calls)):
+                self.assertLessEqual(start + limit, 60, 'the request timeout fits in the time left')
+            kinds = [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)]
+            return reads, stdout, kinds
+
+        # The read takes 55 s and returns Complete at t=110 in the reported case; here, at t=65: still a timeout.
+        reads, stdout, kinds = wait([30, 15], ['|', '|True'])
+        self.assertEqual([r[0] for r in reads], [0, 50])
+        self.assertEqual(reads[1][1], 10)
+        self.assertIn('initial OSV load still running', stdout)
+        self.assertNotIn('CronJob/osvdev-job', kinds)
+        # A read that ends after 55 s leaves 5 s: the next sleep reaches the deadline and no read follows.
+        reads, stdout, kinds = wait([55], ['|'])
+        self.assertEqual(len(reads), 1)
+        self.assertIn('initial OSV load still running', stdout)
+        self.assertNotIn('CronJob/osvdev-job', kinds)
+        # A Complete observed before the deadline is a success (Failed beating Complete: the test above).
+        reads, stdout, kinds = wait([30], ['|True'])
+        self.assertEqual(len(reads), 1)
+        self.assertIn('incremental CronJob applied', stdout)
+        self.assertIn('CronJob/osvdev-job', kinds)
 
     def test_every_in_cluster_ortelius_host_form_is_guarded(self):
         objects = {('secret', 'elsewhere', 'ai-sdlc-github-client'): {}}
@@ -882,48 +945,53 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('invalid --cluster-domain', err)
 
     def test_a_job_left_by_an_earlier_revision_gets_recovery_steps(self):
-        class Immutable(FakeKubectl):
-            def fake_run(self, argv, input=None, **kwargs):
-                if 'apply' in argv and input and 'name: ortelius-db-init' in input:
-                    self.calls.append((tuple(argv[1:]), input))
-                    return Done('', 1, 'core.PodTemplateSpec{...}: field is immutable')
-                return super().fake_run(argv, input, **kwargs)
-        objects = dict(TRIGGER_SECRETS)
-        objects[('job', 'ortelius', 'ortelius-db-init')] = owned('ortelius')
-        fake = Immutable(objects, openshift_answers())
+        def rejecting(kind, name, stderr):
+            """A fake whose apply of a manifest holding `kind` `name` fails with `stderr`."""
+            class Rejecting(FakeKubectl):
+                def fake_run(self, argv, input=None, **kwargs):
+                    if 'apply' in argv and input and any(inst.identity(d)[0::2] == (kind, name)
+                                                         for d in inst.split_documents(input)):
+                        self.calls.append((tuple(argv[1:]), input))
+                        return Done('', 1, stderr)
+                    return super().fake_run(argv, input, **kwargs)
+            objects = dict(TRIGGER_SECRETS)
+            for job in ('ortelius-db-init', 'ortelius-admin-rotate'):
+                objects[('job', 'ortelius', job)] = owned('ortelius')
+            for secret in inst.ORTELIUS_SECRETS:  # the credentials of the initialized stack those Jobs imply
+                objects[('secret', 'ortelius', secret)] = dict(owned('ortelius', **{inst.RETAIN_LABEL: 'true'}),
+                                                               keys={'arangosh.conf'})
+            return Rejecting(objects, openshift_answers())
+
+        # Both Jobs exist and one conflicts: the hint names exactly that one.
+        padding = 'x' * 3000  # kubectl prints the whole pod template; the excerpt keeps the name and the cause
+        fake = rejecting('Job', 'ortelius-db-init', 'The Job "ortelius-db-init" is invalid: spec.template: '
+                         'Invalid value: core.PodTemplateSpec{%s}: field is immutable' % padding)
         code, _, err = run(APPLY, fake)
         self.assertEqual(code, 1)
+        self.assertIn('The Job "ortelius-db-init" is invalid', err, 'the resource identity stays visible')
         self.assertIn('field is immutable', err, 'the kubectl error stays visible')
-        self.assertIn('Job ortelius-db-init from an earlier revision', err)
+        self.assertIn('Job ortelius/ortelius-db-init from an earlier revision', err)
         self.assertIn('kubectl -n ortelius delete job ortelius-db-init ', err)
         self.assertIn('Secrets and the ArangoDB claim are kept', err)
-        # When listing the Jobs fails too, both errors are reported.
-        class ListingFails(Immutable):
-            def fake_run(self, argv, input=None, **kwargs):
-                if 'get' in argv and 'job' in argv and '-o' in argv and argv[argv.index('-o') + 1] == 'name' \
-                        and self.listing:
-                    return Done('', 1, 'error: connection refused %s' % MARKER)
-                return super().fake_run(argv, input, **kwargs)
-        fake = ListingFails(objects, openshift_answers())
-        fake.listing = False
-        original = inst.Kubectl.apply
-
-        def apply_then_break_listing(self, manifest, manager=inst.FIELD_MANAGER):
-            self.listing = 'name: ortelius-db-init' in manifest
-            return original(self, manifest, manager)
-        with mock.patch.object(inst.Kubectl, 'apply', apply_then_break_listing):
-            code, _, err = run(APPLY, fake)
+        self.assertNotIn('ortelius-admin-rotate', err)
+        # Each Job is applied on its own, after the rest of the base.
+        applies = [inst.split_documents(stdin) for args, stdin in fake.calls if 'apply' in args and stdin
+                   and any(inst.identity(d)[1] == 'ortelius' for d in inst.split_documents(stdin))]
+        self.assertGreater(len(applies[0]), 1)
+        self.assertNotIn('Job', [inst.identity(d)[0] for d in applies[0]])
+        self.assertEqual([[inst.identity(d)[0::2] for d in docs] for docs in applies[1:]],
+                         [[('Job', 'ortelius-admin-rotate')], [('Job', 'ortelius-db-init')]])
+        # An immutable field of another resource, while both Jobs exist, gets no Job deletion hint.
+        fake = rejecting('Deployment', 'ortelius', 'The Deployment "ortelius" is invalid: spec.selector: Invalid '
+                         'value: v1.LabelSelector{...}: field is immutable')
+        code, _, err = run(APPLY, fake)
         self.assertEqual(code, 1)
-        self.assertIn('field is immutable', err)
-        self.assertIn('listing the Jobs also failed', err)
-        self.assertIn(MARKER, err)
-        # Any other apply error is reported as it is.
-        class Rejected(FakeKubectl):
-            def fake_run(self, argv, input=None, **kwargs):
-                if 'apply' in argv and input and 'name: ortelius-db-init' in input:
-                    return Done('', 1, 'admission webhook denied the request %s' % MARKER)
-                return super().fake_run(argv, input, **kwargs)
-        code, _, err = run(APPLY, Rejected(objects, openshift_answers()))
+        self.assertIn('The Deployment "ortelius" is invalid', err)
+        self.assertNotIn('earlier revision', err)
+        self.assertNotIn('delete job', err)
+        # Any other error of a Job apply is reported as it is.
+        code, _, err = run(APPLY, rejecting('Job', 'ortelius-db-init', 'admission webhook denied the request %s'
+                                            % MARKER))
         self.assertEqual(code, 1)
         self.assertIn(MARKER, err)
         self.assertNotIn('earlier revision', err)
