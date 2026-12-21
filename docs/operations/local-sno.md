@@ -176,7 +176,16 @@ objects `up` created:
   and kept), and the state file.
 
 The verified binary cache is kept. Objects with the same names but without the
-ownership marker are refused, never removed.
+ownership marker are refused, never removed. Absence is never inferred from a
+failed lookup: if listing libvirt domains or networks, the domain state, or the
+NFS exports fails, `down` stops before or at that step and keeps everything
+after it. A disk is deleted only after a fresh listing shows the domain is gone.
+Firewall rules are removed by their recorded zone, rule text and scope, not by
+the current options.
+
+The state file also records the installation's identity (names, subnet, node
+address, paths). `up` and `down` with different values are refused before any
+change, so a changed `--subnet` cannot make them act on other objects.
 
 ## Options
 

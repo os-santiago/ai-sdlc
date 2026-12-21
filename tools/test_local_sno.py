@@ -243,7 +243,7 @@ class CredentialTest(unittest.TestCase):
 class OwnershipTest(unittest.TestCase):
     def test_down_refuses_foreign_vm(self):
         with tempfile.TemporaryDirectory() as tmp:
-            host = FakeHost({"virsh -c qemu:///system dominfo": (0, "Name: ai-sdlc-sno"),
+            host = FakeHost({"virsh -c qemu:///system list": (0, "ai-sdlc-sno\n"),
                              "virsh -c qemu:///system dumpxml": (0, "<domain><name>ai-sdlc-sno</name></domain>")})
             sno = local_sno.LocalSno(config(Path(tmp)), host, local_sno.load_lock())
             with self.assertRaises(local_sno.SnoError):
@@ -254,7 +254,7 @@ class OwnershipTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config(Path(tmp))
             cfg.nfs_dir.mkdir()
-            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
                              "firewall-cmd": (1, "")})
             with self.assertRaises(local_sno.SnoError):
                 local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()
@@ -263,15 +263,16 @@ class OwnershipTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config(Path(tmp))
             owned = local_sno.render_domain_xml(cfg)
-            host = FakeHost({"virsh -c qemu:///system dominfo": (0, ""),
+            host = FakeHost({"virsh -c qemu:///system list": (0, "ai-sdlc-sno\n"),
                              "virsh -c qemu:///system dumpxml": (0, owned),
-                             "virsh -c qemu:///system net-info": (0, ""),
+                             "virsh -c qemu:///system net-list": (0, "ai-sdlc-sno\n"),
                              "virsh -c qemu:///system net-dumpxml": (0, local_sno.render_network_xml(cfg)),
                              "firewall-cmd": (0, "yes")})
             cfg.nfs_dir.mkdir()
             (cfg.nfs_dir / local_sno.NFS_MARKER).write_text("x")
             cfg.state_dir.mkdir()
-            cfg.state_file.write_text(json.dumps({"created": {"firewall_scopes": ["permanent", "runtime"]}}))
+            rules = [{"zone": "libvirt", "rule": cfg.nfs_rule, "scope": scope} for scope in ("runtime", "permanent")]
+            cfg.state_file.write_text(json.dumps({"created": {"firewall_rules": rules}}))
             cfg.exports_file.parent.mkdir()
             cfg.exports_file.write_text(local_sno.render_exports(cfg))
             out = io.StringIO()
@@ -289,7 +290,7 @@ class OwnershipTest(unittest.TestCase):
             cfg = config(Path(tmp))
             cfg.state_dir.mkdir()
             cfg.state_file.write_text("{}")
-            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
                              "firewall-cmd": (1, "")})
             sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
             with redirect_stdout(io.StringIO()), self.assertRaises(local_sno.SnoError):
@@ -344,14 +345,15 @@ class ReviewFixesTest(unittest.TestCase):
             host = FakeHost({"firewall-cmd --zone": (0, "yes"), "firewall-cmd --permanent": (1, "no")})
             sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
             sno.ensure_firewall()
-            self.assertEqual(sno.created()["firewall_scopes"], ["permanent"])
+            self.assertEqual(sno.created()["firewall_rules"],
+                             [{"zone": "libvirt", "rule": cfg.nfs_rule, "scope": "permanent"}])
 
     def test_unrecorded_disk_refused_without_owned_vm(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config(Path(tmp))
             cfg.images_dir.mkdir()
             cfg.root_disk.write_text("")
-            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
                              "firewall-cmd": (1, "")})
             with self.assertRaises(local_sno.SnoError):
                 local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()
@@ -361,9 +363,9 @@ class ReviewFixesTest(unittest.TestCase):
             cfg = config(Path(tmp))
             cfg.images_dir.mkdir()
             cfg.root_disk.write_text("")
-            host = FakeHost({"virsh -c qemu:///system dominfo": (0, ""),
+            host = FakeHost({"virsh -c qemu:///system list": (0, "ai-sdlc-sno\n"),
                              "virsh -c qemu:///system dumpxml": (0, local_sno.render_domain_xml(cfg)),
-                             "virsh -c qemu:///system net-info": (1, ""), "firewall-cmd": (1, "")})
+                             "virsh -c qemu:///system net-list": (0, ""), "firewall-cmd": (1, "")})
             labels = [label for label, _ in local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()]
             self.assertIn(f"delete {cfg.root_disk}", labels)
 
@@ -372,7 +374,7 @@ class ReviewFixesTest(unittest.TestCase):
             cfg = config(Path(tmp))
             cfg.state_dir.mkdir()
             cfg.ssh_key.write_text("existing")
-            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
                              "firewall-cmd": (1, "")})
             labels = [label for label, _ in local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()]
             self.assertNotIn(f"delete {cfg.ssh_key}", labels)
@@ -431,7 +433,7 @@ class ReviewRoundTwoTest(unittest.TestCase):
             cfg = config(Path(tmp))
             cfg.images_dir.mkdir()
             cfg.root_disk.write_text("")
-            host = FakeHost({"virsh -c qemu:///system dominfo": (1, "")})
+            host = FakeHost({"virsh -c qemu:///system list": (0, "")})
             with self.assertRaises(local_sno.SnoError):
                 local_sno.LocalSno(cfg, host, local_sno.load_lock()).ensure_vm()
             self.assertFalse(any("define" in " ".join(c[0]) for c in host.calls))
@@ -444,7 +446,7 @@ class ReviewRoundTwoTest(unittest.TestCase):
                 cfg.images_dir.mkdir()
                 path = getattr(cfg, target)
                 path.mkdir() if target == "install_dir" else path.write_text("existing")
-                host = FakeHost({"virsh -c qemu:///system dominfo": (1, "")})
+                host = FakeHost({"virsh -c qemu:///system list": (0, "")})
                 with self.assertRaises(local_sno.SnoError):
                     local_sno.LocalSno(cfg, host, local_sno.load_lock()).create_iso()
                 self.assertTrue(path.exists())
@@ -458,7 +460,7 @@ class ReviewRoundTwoTest(unittest.TestCase):
             cfg.kubeconfig.write_text("k")
             cfg.state_file.write_text(json.dumps({"created": {"images_dir": str(cfg.images_dir),
                                                               "kubeconfig": str(cfg.kubeconfig)}}))
-            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
                              "firewall-cmd": (1, "")})
             with redirect_stdout(io.StringIO()):
                 local_sno.LocalSno(cfg, host, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
@@ -467,11 +469,122 @@ class ReviewRoundTwoTest(unittest.TestCase):
             self.assertFalse(cfg.state_file.exists())
 
 
+class AuditRoundTest(unittest.TestCase):
+    """Codex audit of 7d40605a: failed lookups are not absence, cleanup needs
+    exact identity, and refusals write nothing."""
+
+    def mutating(self, host):
+        return [c[0] for c in host.calls if c[1]]
+
+    def test_failed_inventory_aborts_down_before_any_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.root_disk.write_text("disk")
+            cfg.state_dir.mkdir()
+            cfg.state_file.write_text(json.dumps({"created": {"files": [str(cfg.root_disk)]}}))
+            for failing in ("virsh -c qemu:///system list", "virsh -c qemu:///system net-list"):
+                answers = {"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
+                           "firewall-cmd": (1, "")}
+                answers[failing] = (1, "")
+                host = FakeHost(answers)
+                with self.subTest(failing=failing), redirect_stdout(io.StringIO()), \
+                        self.assertRaises(local_sno.SnoError):
+                    local_sno.LocalSno(cfg, host, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
+                self.assertTrue(cfg.root_disk.exists())
+                self.assertEqual(self.mutating(host), [])
+
+    def test_disk_kept_while_the_domain_is_still_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.root_disk.write_text("disk")
+            host = FakeHost({"virsh -c qemu:///system list": (0, "ai-sdlc-sno\n")})
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).unlink_detached(cfg.root_disk)
+            self.assertTrue(cfg.root_disk.exists())
+
+    def test_finish_install_refuses_unrecorded_iso_and_installer_dir(self):
+        for target in ("iso", "install_dir"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                cfg = config(Path(tmp))
+                cfg.images_dir.mkdir()
+                cfg.state_dir.mkdir()
+                path = getattr(cfg, target)
+                path.mkdir() if target == "install_dir" else path.write_text("x")
+                host = FakeHost({"virsh -c qemu:///system dumpxml": (0, "<domain><devices/></domain>")})
+                with self.assertRaises(local_sno.SnoError):
+                    local_sno.LocalSno(cfg, host, local_sno.load_lock()).finish_install()
+                self.assertTrue(path.exists())
+                self.assertEqual(self.mutating(host), [])
+
+    def test_finish_install_retires_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.state_dir.mkdir()
+            cfg.iso.write_text("x")
+            cfg.install_dir.mkdir()
+            cfg.state_file.write_text(json.dumps({"created": {"iso": str(cfg.iso), "install_dir": str(cfg.install_dir)}}))
+            host = FakeHost({"virsh -c qemu:///system dumpxml": (0, "<domain><devices/></domain>")})
+            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
+            sno.finish_install()
+            self.assertFalse(cfg.iso.exists() or cfg.install_dir.exists())
+            self.assertNotIn("iso", sno.created())
+            self.assertNotIn("install_dir", sno.created())
+
+    def test_failed_export_listing_keeps_nfs_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = FakeHost({"exportfs -s": (1, "")})
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(config(Path(tmp)), host, local_sno.load_lock()).stop_nfs_server()
+            self.assertEqual(self.mutating(host), [])
+
+    def test_down_removes_the_recorded_rule_not_the_current_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            custom = 'rule family="ipv4" source address="192.168.160.0/24" service name="nfs" accept'
+            cfg.state_dir.mkdir()
+            cfg.state_file.write_text(json.dumps({"created": {"firewall_rules": [
+                {"zone": "libvirt", "rule": custom, "scope": "runtime"}]}}))
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
+                             "firewall-cmd": (0, "yes")})
+            with redirect_stdout(io.StringIO()):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
+            removals = [c for c in self.mutating(host) if c[0] == "firewall-cmd"]
+            self.assertEqual(removals, [["firewall-cmd", "--zone=libvirt", f"--remove-rich-rule={custom}"]])
+
+    def test_option_drift_refused_before_any_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = config(Path(tmp), subnet="192.168.160.0/24", node_ip="192.168.160.10")
+            sno = local_sno.LocalSno(recorded, FakeHost(), local_sno.load_lock())
+            sno.cfg.state_dir.mkdir()
+            sno.remember_identity()
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, "")})
+            drifted = local_sno.LocalSno(config(Path(tmp)), host, local_sno.load_lock())
+            for action in (lambda: drifted.down(plan=True, confirm=None), lambda: drifted.up()):
+                with redirect_stdout(io.StringIO()), self.assertRaises(local_sno.SnoError) as caught:
+                    action()
+                self.assertIn("subnet", str(caught.exception))
+            self.assertEqual(host.calls, [])
+
+    def test_main_down_with_unavailable_libvirt_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = FakeHost({"virsh": (1, "")})
+            cfg = config(Path(tmp))
+            with mock.patch.object(local_sno, "Host", return_value=host), \
+                    mock.patch.object(local_sno, "Config", return_value=cfg), \
+                    mock.patch("sys.stderr", new=io.StringIO()) as err, redirect_stdout(io.StringIO()):
+                self.assertEqual(local_sno.main(["down", "--confirm", "ai-sdlc-sno"]), 1)
+            self.assertIn("cannot list libvirt", err.getvalue())
+            self.assertEqual(self.mutating(host), [])
+
+
 class PlanTest(unittest.TestCase):
     def test_up_plan_mutates_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config(Path(tmp), pull_secret=Path(tmp) / "ps")
-            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
                              "firewall-cmd": (1, ""), "systemctl is-enabled": (1, "disabled")}, dry_run=True)
             sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
             sno.ensure_tools()
@@ -490,7 +603,8 @@ class PlanTest(unittest.TestCase):
 
     def test_existing_foreign_network_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
-            host = FakeHost({"virsh -c qemu:///system net-info": (0, "Active: yes"),
+            host = FakeHost({"virsh -c qemu:///system net-list": (0, "ai-sdlc-sno\n"),
+                             "virsh -c qemu:///system net-info": (0, "Active: yes"),
                              "virsh -c qemu:///system net-dumpxml": (0, "<network><name>ai-sdlc-sno</name></network>")})
             with self.assertRaises(local_sno.SnoError):
                 local_sno.LocalSno(config(Path(tmp)), host, local_sno.load_lock()).ensure_network()

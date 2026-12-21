@@ -521,6 +521,15 @@ class LocalSno:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_private(self.cfg.state_file, json.dumps(data, indent=2) + "\n")
 
+    def forget(self, key: str) -> None:
+        """Retire a creation record once the object is gone, so a later object at
+        the same path is not mistaken for ours."""
+        if self.host.dry_run or key not in self.created():
+            return
+        data = self.state()
+        data["created"].pop(key, None)
+        write_private(self.cfg.state_file, json.dumps(data, indent=2) + "\n")
+
     def created(self) -> dict:
         return self.state().get("created", {})
 
@@ -533,6 +542,32 @@ class LocalSno:
         """A file is ours when `up` recorded creating it, or when it is a disk of
         the VM whose ownership metadata was verified."""
         return str(path) in self.created().get("files", []) or str(path) in referenced_files(domain_xml)
+
+    def identity(self) -> dict:
+        cfg = self.cfg
+        return {"name": cfg.name, "base_domain": cfg.base_domain, "network": cfg.network, "bridge": cfg.bridge,
+                "subnet": cfg.subnet, "node_ip": cfg.node_ip, "node_mac": cfg.node_mac, "vm": cfg.vm,
+                "images_dir": str(cfg.images_dir), "nfs_dir": str(cfg.nfs_dir),
+                "exports_file": str(cfg.exports_file), "firewalld_zone": cfg.firewalld_zone}
+
+    def check_identity(self) -> None:
+        """The recorded installation's identity must match these options; a
+        different subnet or name would make up and down act on other objects."""
+        recorded = self.state().get("config")
+        if recorded is None:
+            return
+        drift = sorted(k for k, v in self.identity().items() if recorded.get(k) != v)
+        if drift:
+            raise SnoError("options differ from the recorded installation (" + ", ".join(drift)
+                           + f"); rerun with the values in {self.cfg.state_file}")
+
+    def remember_identity(self) -> None:
+        if self.host.dry_run or "config" in self.state():
+            return
+        data = self.state()
+        data["config"] = self.identity()
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_private(self.cfg.state_file, json.dumps(data, indent=2) + "\n")
 
     # ---- tools
     def tool_dir(self) -> Path:
@@ -624,11 +659,27 @@ class LocalSno:
                 raise SnoError(f"{self.cfg.subnet} overlaps an existing route ({word}); pick --subnet")
 
     # ---- libvirt
+    def inventory(self, kind: str) -> set[str]:
+        """Names from a successful libvirt listing. A failed listing is an error:
+        absence is never inferred from a failed lookup."""
+        command = virsh("list", "--all", "--name") if kind == "domain" else virsh("net-list", "--all", "--name")
+        result = self.host.probe(command)
+        if result.returncode != 0:
+            raise SnoError(f"cannot list libvirt {kind}s (virsh exit {result.returncode}); nothing was changed")
+        return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
     def vm_exists(self) -> bool:
-        return self.host.probe(virsh("dominfo", self.cfg.vm)).returncode == 0
+        return self.cfg.vm in self.inventory("domain")
 
     def network_exists(self) -> bool:
-        return self.host.probe(virsh("net-info", self.cfg.network)).returncode == 0
+        return self.cfg.network in self.inventory("network")
+
+    def unlink_detached(self, path: Path) -> None:
+        """Delete a VM disk only once a fresh, successful inventory shows the
+        domain is gone."""
+        if self.vm_exists():
+            raise SnoError(f"{self.cfg.vm} is still defined; {path} is kept")
+        path.unlink()
 
     def assert_owned(self, kind: str, name: str) -> None:
         cmd = virsh("dumpxml" if kind == "domain" else "net-dumpxml", name)
@@ -731,11 +782,12 @@ class LocalSno:
             query = self.host.probe(["firewall-cmd", *scope, f"--zone={zone}", f"--query-rich-rule={rule}"])
             if query.returncode != 0:
                 self.host.run(["firewall-cmd", *scope, f"--zone={zone}", f"--add-rich-rule={rule}"])
-                # Only scopes this tool added are removed by `down`; a rule that
-                # already existed stays.
-                owned = set(self.created().get("firewall_scopes", []))
-                owned.add(label)
-                self.record("firewall_scopes", sorted(owned))
+                # Only the exact (zone, rule, scope) entries this tool added are
+                # removed by `down`; a rule that already existed stays.
+                entries = [e for e in self.created().get("firewall_rules", [])
+                           if e != {"zone": zone, "rule": rule, "scope": label}]
+                entries.append({"zone": zone, "rule": rule, "scope": label})
+                self.record("firewall_rules", entries)
 
     # ---- installer assets
     def ensure_ssh_key(self) -> str:
@@ -868,6 +920,11 @@ class LocalSno:
         if self.host.dry_run:
             self.log(f"PLAN: eject and delete {cfg.iso}; delete {cfg.install_dir}")
             return
+        created = self.created()
+        if cfg.iso.exists() and created.get("iso") != str(cfg.iso):
+            raise SnoError(f"{cfg.iso} was not created by local-sno; it is left in place")
+        if cfg.install_dir.exists() and created.get("install_dir") != str(cfg.install_dir):
+            raise SnoError(f"{cfg.install_dir} was not created by local-sno; it is left in place")
         if cfg.iso.exists():
             if str(cfg.iso) in self.domain_files():
                 self.host.run(virsh("change-media", cfg.vm, "sda", "--eject", "--live", "--config"), check=False)
@@ -879,8 +936,10 @@ class LocalSno:
                     # a missing medium; keep the ISO so a rerun can retry the eject.
                     raise SnoError(f"could not eject {cfg.iso} from {cfg.vm}; it is kept, rerun `up` to retry")
             cfg.iso.unlink()
+        self.forget("iso")
         if cfg.install_dir.exists():
             shutil.rmtree(cfg.install_dir)
+        self.forget("install_dir")
 
     def domain_files(self, *flags: str) -> set[str]:
         """Files the domain definition references; a failed query or unparsable
@@ -932,7 +991,9 @@ class LocalSno:
 
     # ---- commands
     def up(self, wait: bool = True) -> None:
+        self.check_identity()
         self.preflight()
+        self.remember_identity()
         self.ensure_tools()
         self.ensure_network()
         self.ensure_nfs()
@@ -1062,18 +1123,16 @@ class LocalSno:
         if self.vm_exists():
             self.assert_owned("domain", cfg.vm)
             domain_xml = self.host.probe(virsh("dumpxml", "--inactive", cfg.vm)).stdout
-            steps.append((f"destroy and undefine libvirt domain {cfg.vm}", lambda: (
-                self.host.run(virsh("destroy", cfg.vm), check=False),
-                self.host.run(virsh("undefine", cfg.vm)))))
+            steps.append((f"destroy and undefine libvirt domain {cfg.vm}", self.remove_vm))
         for path in (cfg.root_disk, cfg.lvms_disk):
             if path.exists():
                 if not self.owns_file(path, domain_xml):
                     raise SnoError(f"{path} was not created by local-sno; refusing")
-                steps.append((f"delete {path}", lambda p=path: p.unlink()))
+                steps.append((f"delete {path}", lambda p=path: self.unlink_detached(p)))
         if cfg.iso.exists():
-            if not (state.get("iso") == str(cfg.iso) or self.owns_file(cfg.iso, domain_xml)):
+            if state.get("iso") != str(cfg.iso):
                 raise SnoError(f"{cfg.iso} was not created by local-sno; refusing")
-            steps.append((f"delete {cfg.iso}", lambda: cfg.iso.unlink()))
+            steps.append((f"delete {cfg.iso}", lambda: self.unlink_detached(cfg.iso)))
         if cfg.images_dir.exists() and state.get("images_dir"):
             steps.append((f"remove directory {cfg.images_dir} (kept if anything else is in it)", self.remove_images_dir))
         if self.network_exists():
@@ -1081,14 +1140,14 @@ class LocalSno:
             steps.append((f"destroy and undefine libvirt network {cfg.network} (also drops its split-DNS registration)",
                           lambda: (self.host.run(virsh("net-destroy", cfg.network), check=False),
                                    self.host.run(virsh("net-undefine", cfg.network)))))
-        zone, rule = cfg.firewalld_zone, cfg.nfs_rule
-        for label, scope in FIREWALL_SCOPES:
-            if label not in state.get("firewall_scopes", []):
-                continue
+        scopes = dict(FIREWALL_SCOPES)
+        for entry in state.get("firewall_rules", []):
+            zone, rule, label = entry["zone"], entry["rule"], entry["scope"]
+            scope = scopes[label]
             if self.host.probe(["firewall-cmd", *scope, f"--zone={zone}", f"--query-rich-rule={rule}"]).returncode == 0:
                 steps.append((f"remove {label} firewalld rich rule from zone {zone}: {rule}",
-                              lambda s=scope: self.host.run(["firewall-cmd", *s, f"--zone={zone}",
-                                                             f"--remove-rich-rule={rule}"])))
+                              lambda s=scope, z=zone, r=rule: self.host.run(
+                                  ["firewall-cmd", *s, f"--zone={z}", f"--remove-rich-rule={r}"])))
         if cfg.exports_file.exists():
             if not cfg.exports_file.read_text().startswith(EXPORTS_HEADER):
                 raise SnoError(f"{cfg.exports_file} is not owned by local-sno; refusing")
@@ -1112,6 +1171,14 @@ class LocalSno:
             steps.append((f"delete {cfg.state_file}", lambda: cfg.state_file.unlink()))
         return steps
 
+    def remove_vm(self) -> None:
+        state = self.host.probe(virsh("domstate", self.cfg.vm))
+        if state.returncode != 0:
+            raise SnoError(f"cannot read the state of {self.cfg.vm}; nothing more is removed")
+        if state.stdout.strip() != "shut off":
+            self.host.run(virsh("destroy", self.cfg.vm))
+        self.host.run(virsh("undefine", self.cfg.vm))
+
     def remove_images_dir(self) -> None:
         try:
             self.cfg.images_dir.rmdir()
@@ -1121,13 +1188,16 @@ class LocalSno:
             self.log(f"kept {self.cfg.images_dir}: it holds files local-sno did not create")
 
     def stop_nfs_server(self) -> None:
-        remaining = self.host.probe(["exportfs", "-s"]).stdout.strip()
-        if remaining:
+        listing = self.host.probe(["exportfs", "-s"])
+        if listing.returncode != 0:
+            raise SnoError("cannot list NFS exports; nfs-server is left running (rerun down to retry)")
+        if listing.stdout.strip():
             self.log("nfs-server kept: other exports remain")
             return
         self.host.run(["systemctl", "disable", "--now", "nfs-server"])
 
     def down(self, plan: bool, confirm: str | None) -> int:
+        self.check_identity()
         steps = self.down_plan()
         if not steps:
             print("nothing owned by local-sno is present")
