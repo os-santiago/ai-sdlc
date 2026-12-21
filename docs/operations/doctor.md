@@ -172,9 +172,11 @@ fails with `model-upstream-unavailable`. A reachable one gives
 `--model-credential-file`. Without it the probe is skipped with
 `model-upstream-credential-unavailable`, because the doctor never reads the
 Secret.
-If the gateways trust a
-[private CA bundle](bring-your-own-model.md#private-ca-internal-endpoints),
-the probe is skipped with `model-upstream-private-ca`: the doctor does not
+If the installation recorded a
+[private CA bundle](bring-your-own-model.md#private-ca-internal-endpoints)
+(`modelUpstreamCA` in `installation.json`), or any gateway declares one, the
+probe is skipped with `model-upstream-private-ca` before the credential file
+is read: the doctor does not
 read the bundle, so a host probe would not test the gateways' trust. Their
 startup benchmark checks the endpoint from the cluster.
 

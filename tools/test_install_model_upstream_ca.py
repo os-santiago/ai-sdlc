@@ -193,6 +193,39 @@ class BundleValidationTests(unittest.TestCase):
         self.assertEqual(ca.parse(self.pki.text(*many[:ca.MAX_CERTIFICATES]).encode())['certificates'], 16)
         self.refused(self.pki.text(*many), r'it holds more than 16 certificates')
 
+    @staticmethod
+    def wide(text, width=128):
+        """``text`` re-wrapped at ``width`` base64 columns (accepted input,
+        shorter than the canonical 64-column form)."""
+        out = []
+        for block in text.split('-----END CERTIFICATE-----')[:-1]:
+            body = ''.join(block.split('-----BEGIN CERTIFICATE-----')[1].split())
+            out.append('-----BEGIN CERTIFICATE-----\n'
+                       + '\n'.join(body[i:i + width] for i in range(0, len(body), width))
+                       + '\n-----END CERTIFICATE-----\n')
+        return ''.join(out)
+
+    def test_the_canonical_form_is_bounded_not_only_the_input(self):
+        """128-column input is shorter than its 64-column canonical form:
+        the bound the chart and the gateway enforce applies to the canonical
+        text, checked inside parse (before any caller's effect)."""
+        wide = self.wide(self.pki.text('ca.crt', 'int.crt', 'pathlen.crt')).encode()
+        canonical = ca.parse(wide)['pem']
+        self.assertGreater(len(canonical), len(wide))
+        with patch.object(ca, 'MAX_BUNDLE_BYTES', len(wide)):
+            self.refused(wide, r'its canonical PEM form exceeds %d bytes' % len(wide))
+        with patch.object(ca, 'MAX_BUNDLE_BYTES', len(canonical)):
+            self.assertEqual(ca.parse(wide)['pem'], canonical)
+
+    def test_the_bound_is_the_chart_and_gateway_bound(self):
+        root = Path(__file__).resolve().parents[1]
+        schema = json.loads((root / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/values.schema.json').read_text())
+        upstream = schema['properties']['modelGateway']['properties']['upstream']['properties']
+        self.assertEqual(upstream['caBundle']['maxLength'], ca.MAX_BUNDLE_BYTES)
+        gateway = (root / 'runtime/k8s/tools/model_adapters.py').read_text()
+        self.assertIn('MAX_CA_BUNDLE_BYTES = %d' % ca.MAX_BUNDLE_BYTES, gateway)
+        self.assertIn('MAX_CA_CERTIFICATES = %d' % ca.MAX_CERTIFICATES, gateway)
+
     def test_an_unreadable_file_names_its_path_only(self):
         missing = Path(self.tmp.name) / 'missing.pem'
         with self.assertRaisesRegex(ValueError, 'not readable: ' + str(missing)):
@@ -357,6 +390,15 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(self.calls, [])
                 self.assertEqual(self.probed, [])
 
+    def test_local_refuses_a_canonical_overflow_at_entry(self):
+        wide = self.dir / 'wide.pem'
+        wide.write_text(BundleValidationTests.wide(self.pki.text('ca.crt', 'int.crt')))
+        with patch.object(ca, 'MAX_BUNDLE_BYTES', len(wide.read_bytes())), \
+                self.assertRaisesRegex(ValueError, r'canonical PEM form exceeds'):
+            self.run_main('local', '--model-upstream-ca-file', str(wide), probe_result={'status': 'reachable'})
+        # Refused while reading the options: no render, probe, cluster or Helm call.
+        self.assertEqual((self.calls, self.probed), ([], []))
+
     def test_a_bundle_with_plain_http_is_refused_before_any_effect(self):
         self.upstream.write_text(json.dumps(HTTP_UPSTREAM))
         with self.assertRaisesRegex(ValueError, r'--model-upstream-ca-file requires an https:// model upstream'):
@@ -395,30 +437,62 @@ class InstallerTests(unittest.TestCase):
 
 
 class DoctorTests(unittest.TestCase):
-    def deployment(self, private_ca):
+    """The doctor's host probe never runs with the host's system trust for
+    an installation whose upstream trusts a private CA (#1594): recorded in
+    installation.json, or declared by any live gateway, in any order."""
+
+    @staticmethod
+    def gateway(private_ca, credential=True):
         env = [{'name': 'AI_SDLC_MODEL_ADAPTER', 'value': 'openai'},
                {'name': 'AI_SDLC_MODEL_UPSTREAM_URL', 'value': HTTPS_UPSTREAM['url']},
                {'name': 'AI_SDLC_MODEL_UPSTREAM_MODEL', 'value': 'team-model'},
                {'name': 'AI_SDLC_MODEL_UPSTREAM_SECONDS', 'value': '300'}]
+        if credential:
+            env.append({'name': 'AI_SDLC_MODEL_UPSTREAM_CREDENTIAL_FILE',
+                        'value': '/var/run/ai-sdlc/model-upstream/credential'})
         if private_ca:
             env.append({'name': 'AI_SDLC_MODEL_UPSTREAM_CA_FILE', 'value': '/var/run/ai-sdlc/model-upstream-ca/ca.crt'})
-        return {'ai-sdlc-worker': {'spec': {'template': {'spec': {'containers': [
-            {'name': 'model-gateway', 'env': env}]}}}}}
+        return {'spec': {'template': {'spec': {'containers': [{'name': 'model-gateway', 'env': env}]}}}}
 
-    def test_the_host_probe_is_skipped_for_a_private_ca(self):
-        """The doctor does not read the bundle: probing with the system
-        trust would report a false tls failure, so nothing is sent."""
-        def never(*args, **kwargs):
-            raise AssertionError('no probe expected')
-        configured = install_doctor.gateway_configuration(self.deployment(True))
-        self.assertEqual(install_doctor.host_probe(configured, None, never, never),
-                         {'status': 'skipped', 'reason': 'model-upstream-private-ca'})
+    def deployments(self, *flags):
+        # Sorted names fix the order gateway_configuration sees them in.
+        return {'ai-sdlc-%d-gateway' % n: self.gateway(flag) for n, flag in enumerate(flags)}
+
+    RECORD = {'modelUpstreamProbe': {'url': HTTPS_UPSTREAM['url'], 'model': 'team-model'}}
+    RECORD_CA = dict(RECORD, modelUpstreamCA={'configMap': 'ai-sdlc-model-upstream-ca', 'sha256': 'a' * 64,
+                                              'certificates': 1})
+
+    def run_probe(self, flags, record):
+        callbacks = []
+        def read(path):
+            callbacks.append(('read', str(path)))
+            return 'fixture-token'
+        def send(target, credential):
+            callbacks.append(('probe', target['url'], credential))
+            return {'status': 'reachable'}
+        configured = install_doctor.gateway_configuration(self.deployments(*flags))
+        result = install_doctor.host_probe(configured, Path('/operator/token'), send, read, record)
+        return result, callbacks
+
+    def test_any_private_ca_signal_skips_before_any_credential_access(self):
+        skipped = {'status': 'skipped', 'reason': 'model-upstream-private-ca'}
+        cases = [((True,), self.RECORD), ((True, False), self.RECORD), ((False, True), self.RECORD),
+                 ((True, True), self.RECORD),
+                 # Drift: the record declares a CA, a live gateway lost it.
+                 ((False,), self.RECORD_CA), ((False, False), self.RECORD_CA),
+                 ((True, False), self.RECORD_CA), ((False, True), self.RECORD_CA), ((True,), self.RECORD_CA)]
+        for flags, record in cases:
+            with self.subTest(flags=flags, recordCA='modelUpstreamCA' in record):
+                result, callbacks = self.run_probe(flags, record)
+                self.assertEqual(result, skipped)
+                self.assertEqual(callbacks, [])
         self.assertIn('ai-sdlc-model-upstream-ca', install_doctor.SKIP_REMEDIES[install_doctor.PRIVATE_CA])
-        sent = []
-        configured = install_doctor.gateway_configuration(self.deployment(False))
-        install_doctor.host_probe(configured, None, lambda target, credential: sent.append(target) or
-                                  {'status': 'reachable'}, never)
-        self.assertEqual([t['url'] for t in sent], [HTTPS_UPSTREAM['url']])
+
+    def test_without_any_private_ca_signal_the_probe_still_runs(self):
+        result, callbacks = self.run_probe((False, False), self.RECORD)
+        self.assertEqual(result, {'status': 'reachable'})
+        self.assertEqual(callbacks, [('read', '/operator/token'),
+                                     ('probe', HTTPS_UPSTREAM['url'], 'fixture-token')])
 
 
 class OpenShiftConfigurationTests(unittest.TestCase):

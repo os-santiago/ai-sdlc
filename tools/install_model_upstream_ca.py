@@ -192,6 +192,13 @@ def parse(raw):
             raise _refuse('certificate %d repeats an earlier one' % position)
         ders.append(der)
     pem = ''.join(ssl.DER_cert_to_PEM_cert(der) for der in ders)
+    # The canonical re-encoding (64-column lines) can be longer than the
+    # input (wider lines, no CRLF): the chart, the gateway and the
+    # installation record bound THIS text, so it is checked here, before
+    # any caller can reach an effect.
+    if len(pem) > MAX_BUNDLE_BYTES:
+        raise _refuse('its canonical PEM form exceeds %d bytes (64-column lines); give fewer certificates'
+                      % MAX_BUNDLE_BYTES)
     # The gateway loads the bundle with OpenSSL: it must agree on every
     # certificate and count each one as a CA.
     try:

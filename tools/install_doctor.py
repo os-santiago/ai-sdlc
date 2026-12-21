@@ -521,10 +521,16 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     live Deployment, which someone able to patch it could redirect: it must
     be one of the reviewed endpoint forms (TARGET_UNSAFE otherwise), and the
     operator's credential is sent only when url and model also equal the
-    installation record (TARGET_MISMATCH otherwise)."""
+    installation record (TARGET_MISMATCH otherwise). A private CA bundle,
+    recorded by the installation (modelUpstreamCA) or declared by ANY live
+    gateway, skips the probe before anything is read or sent: the host
+    would probe with its system trust, not the reviewed bundle, and a live
+    gateway missing the CA flag (drift) must not make it look public."""
     upstreams = {(c['url'], c['model']): c for c in configured.values() if c.get('url')}
     if not upstreams:
         return {'status': 'skipped', 'reason': 'model-upstream-not-configured'}
+    if (record or {}).get('modelUpstreamCA') or any(c.get('privateCA') for c in configured.values()):
+        return {'status': 'skipped', 'reason': PRIVATE_CA}
     if len(upstreams) != 1:
         return {'status': 'skipped', 'reason': 'model-upstream-ambiguous'}
     [upstream] = upstreams.values()
@@ -534,8 +540,6 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
               'directAnswers': bool(upstream.get('directAnswers'))}
     if not install_model_probe.safe_target(target['url']):
         return {'status': 'skipped', 'reason': TARGET_UNSAFE}
-    if upstream.get('privateCA'):
-        return {'status': 'skipped', 'reason': PRIVATE_CA}
     credential = None
     if upstream.get('credential'):
         if credential_file is None:
