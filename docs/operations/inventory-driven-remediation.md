@@ -769,7 +769,8 @@ created as described above.
   - Use a NetworkPolicy that admits the API port only from the publisher and
     trigger namespaces. The demo install admits `ai-sdlc-runtime`,
     `ai-sdlc-ci` and `ai-sdlc-vuln-intake`; run the trigger CronJob in one of
-    them.
+    them (the installer refuses any other `--trigger-namespace` with the
+    in-cluster Ortelius URL).
 
   The tools still log in with a dedicated local user, as a best effort for
   attribution. Raise this as a real gap in any production discussion.

@@ -63,6 +63,8 @@ SIM_SECRET = 'lightwell-sim-token'
 TRIGGER_SECRET = 'remediation-trigger-lightwell'
 ORTELIUS_NAMESPACE = 'ortelius'
 ORTELIUS_URL = 'http://ortelius.ortelius.svc:8080'
+# The namespaces that NetworkPolicy api-ingress (deploy/inventory-remediation/ortelius/base) admits to the API.
+ORTELIUS_CLIENT_NAMESPACES = ('ai-sdlc-runtime', 'ai-sdlc-ci', 'ai-sdlc-vuln-intake')
 ORTELIUS_SECRETS = ('arangodb', 'token-encryption', 'ortelius-admin-bootstrap', 'ortelius-admin')
 ARANGO_PVC = 'arangodata-arangodb-0'
 MODE_MARKER = 'remediation-trigger-mode'
@@ -197,6 +199,8 @@ def trigger_config_files(mapping_path):
     for name in [n for n in names if n]:
         if not isinstance(name, str) or Path(name).name != name or name in ('.', '..'):
             raise InstallError('mapping file reference %r must be a plain file name' % (name,))
+        if name == 'mapping.json':
+            raise InstallError('mapping file reference mapping.json is reserved for the mapping itself')
         for candidate in (mapping_path.parent / name, ROOT / 'examples' / name):
             if candidate.is_file():
                 files[name] = candidate
@@ -330,6 +334,13 @@ class Installer:
                 raise InstallError('--intake-login must be the GitHub account of ai-sdlc-github-client (actorLogin)')
             if not NAMESPACE.fullmatch(self.o.trigger_namespace):
                 raise InstallError('invalid --trigger-namespace')
+            host = urllib.parse.urlsplit(self.o.ortelius_url).hostname or ''
+            in_cluster = 'ortelius.%s.svc' % ORTELIUS_NAMESPACE
+            if ((host == in_cluster or host.startswith(in_cluster + '.'))
+                    and self.o.trigger_namespace not in ORTELIUS_CLIENT_NAMESPACES):
+                raise InstallError('--trigger-namespace %s cannot reach the in-cluster Ortelius API: its NetworkPolicy '
+                                   'api-ingress admits only %s' % (self.o.trigger_namespace,
+                                                                   ', '.join(ORTELIUS_CLIENT_NAMESPACES)))
             required = ['ai-sdlc-github-client']
             if self.o.trigger_mode == 'create':
                 required.append('ai-sdlc-publication-client')
@@ -429,6 +440,12 @@ class Installer:
             literals['ortelius-user'] = self.o.ortelius_user
         patches = [({'kind': 'CronJob', 'name': 'remediation-trigger'},
                     [{'op': 'replace', 'path': '/spec/suspend', 'value': not self.o.enable_schedule}])]
+        port = urllib.parse.urlsplit(origin).port
+        if port not in (None, 443):
+            # The feed is served on another HTTPS port: add it to the HTTPS rule, nothing else.
+            patches.append(({'kind': 'NetworkPolicy', 'name': 'remediation-trigger'}, [
+                {'op': 'test', 'path': '/spec/egress/1', 'value': {'ports': [{'protocol': 'TCP', 'port': 443}]}},
+                {'op': 'add', 'path': '/spec/egress/1/ports/-', 'value': {'protocol': 'TCP', 'port': port}}]))
         overlay = write_overlay(self.workdir / 'trigger', [DEPLOY / 'trigger' / self.o.platform], components,
                                 namespace=self.o.trigger_namespace, component='trigger', literals=literals,
                                 patches=patches)
@@ -679,6 +696,12 @@ class Installer:
         if self.o.osv_wait_minutes:
             self.k('-n', ORTELIUS_NAMESPACE, 'wait', '--for=condition=complete', 'job/osvdev-initial-load',
                    '--timeout=%ds' % (60 * self.o.osv_wait_minutes))
+        if self.k.jsonpath('job', 'osvdev-initial-load', '{.status.conditions[?(@.type=="Failed")].status}',
+                           ORTELIUS_NAMESPACE) == 'True':
+            raise InstallError('Job %s/osvdev-initial-load failed (no retries left): inspect it with kubectl -n %s '
+                               'describe job osvdev-initial-load and kubectl -n %s logs job/osvdev-initial-load, '
+                               'then delete the Job and run apply again to recreate it'
+                               % ((ORTELIUS_NAMESPACE,) * 3))
         if self.k.jsonpath('job', 'osvdev-initial-load', '{.status.succeeded}', ORTELIUS_NAMESPACE) == '1':
             self.k.apply(self.rendered['ortelius-osv-cronjob'])
             self.steps.append('initial OSV load complete; incremental CronJob applied')

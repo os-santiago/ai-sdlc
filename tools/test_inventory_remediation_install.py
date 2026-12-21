@@ -602,6 +602,9 @@ class InstallerTests(unittest.TestCase):
             (['--intake-login', 'intake-bot', '--ortelius-login'], TRIGGER_SECRETS, 'remediation-trigger-ortelius'),
             ([], TRIGGER_SECRETS, '--intake-login must be'),
             (['--intake-login', 'bad login'], TRIGGER_SECRETS, '--intake-login must be'),
+            (['--intake-login', 'intake-bot', '--trigger-namespace', 'elsewhere'],
+             {('secret', 'elsewhere', 'ai-sdlc-github-client'): {}},
+             '--trigger-namespace elsewhere cannot reach the in-cluster Ortelius API'),
         ]
         for extra, objects, message in cases:
             with self.subTest(message=message):
@@ -693,6 +696,30 @@ class InstallerTests(unittest.TestCase):
         dns = [d for d in rendered['ortelius.yaml'] if d['metadata']['name'] == 'allow-dns-egress'][0]
         self.assertEqual(dns['spec']['egress'][0]['to'][0]['namespaceSelector']['matchLabels'],
                          {'kubernetes.io/metadata.name': 'kube-system'})
+
+    def test_trigger_egress_admits_the_feed_port(self):
+        def https_ports(origin):
+            with tempfile.TemporaryDirectory() as out:
+                code, _, err = run(['plan', '--platform', 'kubernetes', '--intake-login', 'intake-bot',
+                                    '--components', 'trigger', '--feed-origin', origin, '--output', out],
+                                   FakeKubectl(with_tokens(TRIGGER_SECRETS)))
+                self.assertEqual(code, 0, err)
+                [policy] = [d for d in documents((Path(out) / 'trigger.yaml').read_text())
+                            if d['kind'] == 'NetworkPolicy']
+            return policy['spec']['egress'][1]['ports'], len(policy['spec']['egress'])
+        self.assertEqual(https_ports('https://feed.example.test'), ([{'protocol': 'TCP', 'port': 443}], 3))
+        self.assertEqual(https_ports('https://feed.example.test:8443'),
+                         ([{'protocol': 'TCP', 'port': 443}, {'protocol': 'TCP', 'port': 8443}], 3))
+
+    def test_failed_initial_osv_load_is_reported_not_awaited(self):
+        failed = {('job', 'osvdev-initial-load', '{.status.conditions[?(@.type=="Failed")].status}'): 'True'}
+        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers(failed))
+        code, stdout, err = run(APPLY, fake)
+        self.assertEqual(code, 1)
+        self.assertIn('Job ortelius/osvdev-initial-load failed', err)
+        self.assertIn('delete the Job and run apply again', err)
+        self.assertNotIn('still running', stdout)
+        self.assertNotIn('CronJob/osvdev-job', [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)])
 
     def test_loader_exceptions_need_known_cluster_networks(self):
         network = {'status': {'serviceNetwork': ['198.51.100.0/24'],
@@ -813,6 +840,10 @@ class InstallerTests(unittest.TestCase):
             mapping['policy'] = 'absent.json'
             path.write_text(json.dumps(mapping))
             with self.assertRaisesRegex(inst.InstallError, 'not found'):
+                inst.trigger_config_files(path)
+            mapping['policy'] = 'mapping.json'
+            path.write_text(json.dumps(mapping))
+            with self.assertRaisesRegex(inst.InstallError, 'reserved for the mapping'):
                 inst.trigger_config_files(path)
 
     def test_status_reports_without_secret_data(self):
