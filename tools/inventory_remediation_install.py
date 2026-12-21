@@ -312,16 +312,16 @@ def write_overlay(directory, resources, components=(), namespace=None, component
     return directory
 
 
-def in_cluster_ortelius(url):
-    """Whether url names the in-cluster Ortelius Service in any form cluster DNS resolves from another
-    namespace: ortelius.ortelius, .svc, .svc.<cluster domain> (cluster.local by default), in any case and with
-    or without the trailing root dot."""
+def in_cluster_ortelius(url, cluster_domain='cluster.local'):
+    """Whether url names the in-cluster Ortelius Service in a form cluster DNS resolves from another namespace:
+    ortelius.ortelius, ortelius.ortelius.svc or ortelius.ortelius.svc.<cluster domain>, in any case and with or
+    without the trailing root dot. Other names under that prefix (ortelius.ortelius.svc.example.com) are external."""
     try:
         host = (urllib.parse.urlsplit(url.strip()).hostname or '').rstrip('.')
     except ValueError:
         return False
     service = 'ortelius.%s' % ORTELIUS_NAMESPACE
-    return host in (service, service + '.svc') or host.startswith(service + '.svc.')
+    return host in (service, service + '.svc', '%s.svc.%s' % (service, cluster_domain.lower().rstrip('.')))
 
 
 class Installer:
@@ -355,7 +355,7 @@ class Installer:
                 raise InstallError('--intake-login must be the GitHub account of ai-sdlc-github-client (actorLogin)')
             if not NAMESPACE.fullmatch(self.o.trigger_namespace):
                 raise InstallError('invalid --trigger-namespace')
-            if (in_cluster_ortelius(self.o.ortelius_url)
+            if (in_cluster_ortelius(self.o.ortelius_url, self.o.cluster_domain)
                     and self.o.trigger_namespace not in ORTELIUS_CLIENT_NAMESPACES):
                 raise InstallError('--trigger-namespace %s cannot reach the in-cluster Ortelius API: its NetworkPolicy '
                                    'api-ingress admits only %s' % (self.o.trigger_namespace,
@@ -693,7 +693,19 @@ class Installer:
             values['ortelius-admin'] = {'username': 'admin', 'password': final}
             for name in missing:
                 self.put_secret(ORTELIUS_NAMESPACE, name, values[name], 'ortelius', {RETAIN_LABEL: 'true'})
-            self.k.apply(base)
+            try:
+                self.k.apply(base)
+            except InstallError as error:
+                # kubectl's message keeps only its tail, so name the base's Jobs that already exist.
+                jobs = [name for kind, _, name in map(identity, split_documents(base))
+                        if kind == 'Job' and self.k.exists('job', name, ORTELIUS_NAMESPACE)]
+                if 'field is immutable' not in str(error) or not jobs:
+                    raise
+                # A Job's pod template is immutable: a Job left by an earlier revision blocks the corrected one.
+                raise InstallError('%s. Job %s from an earlier revision has an immutable pod template: delete it '
+                                   'with kubectl -n %s delete job %s (Secrets and the ArangoDB claim are kept) and '
+                                   'run apply again' % (error, ', '.join(jobs), ORTELIUS_NAMESPACE, ' '.join(jobs))
+                                   ) from error
             for workload in ('statefulset/arangodb', 'deployment/ortelius', 'deployment/frontend'):
                 self.k('-n', ORTELIUS_NAMESPACE, 'rollout', 'status', workload, '--timeout=' + ROLLOUT_TIMEOUT)
             for job in ('ortelius-db-init', 'ortelius-admin-rotate'):
@@ -938,6 +950,8 @@ def parser():
     p.add_argument('--cluster-network', action='append',
                    help='the cluster service and pod networks (repeatable): required on kubernetes, read from '
                    'network.config.openshift.io on OpenShift when not given')
+    p.add_argument('--cluster-domain', default='cluster.local',
+                   help='the cluster DNS domain (default cluster.local), to recognise the in-cluster Ortelius URL')
     p.add_argument('--exclude-cidr', action='append', help='any other network the OSV loader must not reach')
     p.add_argument('--osv-wait-minutes', type=int, default=0,
                    help='wait this long for the initial OSV load before returning (default 0: do not wait)')
@@ -954,6 +968,9 @@ def main(argv=None, kubectl_factory=Kubectl):
         print('inventory-remediation: unknown components: %s' % ', '.join(unknown or ['(none)']), file=sys.stderr)
         return 2
     options.components = [c for c in COMPONENTS if c in chosen]
+    if not HOST.fullmatch(options.cluster_domain.lower().rstrip('.')):
+        print('inventory-remediation: invalid --cluster-domain', file=sys.stderr)
+        return 2
     if options.osv_wait_minutes < 0:
         print('inventory-remediation: --osv-wait-minutes must be >= 0', file=sys.stderr)
         return 2

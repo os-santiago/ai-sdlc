@@ -802,7 +802,7 @@ class InstallerTests(unittest.TestCase):
                 '--intake-login', 'intake-bot', '--trigger-namespace', 'elsewhere', '--ortelius-url']
         for host in ('ortelius.ortelius', 'ortelius.ortelius.svc', 'ortelius.ortelius.svc.cluster.local',
                      'ortelius.ortelius.', 'ortelius.ortelius.svc.', 'ortelius.ortelius.svc.cluster.local.',
-                     'Ortelius.ORTELIUS', 'ORTELIUS.ortelius.SVC.Cluster.Local', 'ortelius.ortelius.svc.corp.internal'):
+                     'Ortelius.ORTELIUS', 'ORTELIUS.ortelius.SVC.Cluster.Local'):
             for url in ('http://%s:8080' % host, 'http://%s' % host, 'https://user@%s:8443/api' % host):
                 with self.subTest(url=url):
                     fake = FakeKubectl(objects, openshift_answers())
@@ -810,10 +810,53 @@ class InstallerTests(unittest.TestCase):
                     self.assertEqual(code, 1, err)
                     self.assertIn('--trigger-namespace elsewhere cannot reach the in-cluster Ortelius API', err)
                     self.assertEqual(fake.mutations(), [])
+        # Another cluster domain: its full name is guarded once given, and cluster.local is then not assumed.
+        fake = FakeKubectl(objects, openshift_answers())
+        code, _, err = run(argv + ['http://ortelius.ortelius.svc.corp.internal.:8080', '--cluster-domain',
+                                   'Corp.Internal'], fake)
+        self.assertEqual(code, 1, err)
+        self.assertIn('cannot reach the in-cluster Ortelius API', err)
+        self.assertEqual(fake.mutations(), [])
+        self.assertFalse(inst.in_cluster_ortelius('http://ortelius.ortelius.svc.cluster.local', 'corp.internal'))
+        # External names, including ones under the in-cluster prefix, are not the guarded Service.
         for url in ('http://ortelius.example.test:8080', 'http://ortelius.other:8080', 'http://ortelius:8080',
-                    'http://ortelius.ortelius.example.test'):
+                    'http://ortelius.ortelius.example.test', 'https://ortelius.ortelius.svc.example.com',
+                    'https://ortelius.ortelius.svc.corp.internal'):
             with self.subTest(url=url):
                 self.assertFalse(inst.in_cluster_ortelius(url))
+        fake = FakeKubectl(objects, openshift_answers())
+        code, _, err = run(argv + ['https://ortelius.ortelius.svc.example.com'], fake)
+        self.assertNotIn('cannot reach the in-cluster Ortelius API', err)
+        code, _, err = run(argv + ['http://ortelius.ortelius', '--cluster-domain', 'not a domain'], fake)
+        self.assertEqual(code, 2)
+        self.assertIn('invalid --cluster-domain', err)
+
+    def test_a_job_left_by_an_earlier_revision_gets_recovery_steps(self):
+        class Immutable(FakeKubectl):
+            def fake_run(self, argv, input=None, **kwargs):
+                if 'apply' in argv and input and 'name: ortelius-db-init' in input:
+                    self.calls.append((tuple(argv[1:]), input))
+                    return Done('', 1, 'core.PodTemplateSpec{...}: field is immutable')
+                return super().fake_run(argv, input, **kwargs)
+        objects = dict(TRIGGER_SECRETS)
+        objects[('job', 'ortelius', 'ortelius-db-init')] = owned('ortelius')
+        fake = Immutable(objects, openshift_answers())
+        code, _, err = run(APPLY, fake)
+        self.assertEqual(code, 1)
+        self.assertIn('field is immutable', err, 'the kubectl error stays visible')
+        self.assertIn('Job ortelius-db-init from an earlier revision', err)
+        self.assertIn('kubectl -n ortelius delete job ortelius-db-init ', err)
+        self.assertIn('Secrets and the ArangoDB claim are kept', err)
+        # Any other apply error is reported as it is.
+        class Rejected(FakeKubectl):
+            def fake_run(self, argv, input=None, **kwargs):
+                if 'apply' in argv and input and 'name: ortelius-db-init' in input:
+                    return Done('', 1, 'admission webhook denied the request %s' % MARKER)
+                return super().fake_run(argv, input, **kwargs)
+        code, _, err = run(APPLY, Rejected(objects, openshift_answers()))
+        self.assertEqual(code, 1)
+        self.assertIn(MARKER, err)
+        self.assertNotIn('earlier revision', err)
 
     def test_loader_exceptions_need_known_cluster_networks(self):
         network = {'status': {'serviceNetwork': ['198.51.100.0/24'],
