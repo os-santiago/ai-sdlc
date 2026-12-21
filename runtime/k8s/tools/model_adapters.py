@@ -89,6 +89,7 @@ MAX_CREDENTIAL_BYTES = 4096
 UPSTREAM_CA_ENV = "AI_SDLC_MODEL_UPSTREAM_CA_FILE"
 MAX_CA_BUNDLE_BYTES = 65536
 MAX_CA_CERTIFICATES = 16
+CA_BLOCK = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----")
 # The upstream's largest request body, declared by the installation (optional;
 # issue #1015). Without it the gateway's own ceiling applies
 # (MAX_UPSTREAM_REQUEST_BYTES); a larger declaration is bounded by it. Below
@@ -1218,6 +1219,10 @@ def upstream_tls_context(path):
         raise unavailable from None
     labels = re.findall(r"-----BEGIN ([A-Z0-9 ]+)-----", text)
     if len(raw) > MAX_CA_BUNDLE_BYTES or not labels or set(labels) != {"CERTIFICATE"}:
+        raise unavailable
+    # Only CERTIFICATE blocks and whitespace between them: OpenSSL would
+    # silently skip any other text, so it is refused here.
+    if CA_BLOCK.sub("", text).strip(" \t\r\n"):
         raise unavailable
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # hostname check and CERT_REQUIRED
     context.minimum_version = ssl.TLSVersion.TLSv1_2

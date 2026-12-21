@@ -205,6 +205,17 @@ class PrivateCATest(unittest.TestCase):
             with self.subTest(content=content[:40]):
                 self.assert_refused(content)
 
+    def test_text_outside_the_certificate_blocks_is_refused(self):
+        # OpenSSL skips such text silently; the gateway does not (#1596 review).
+        root = self.pki.text("ca.crt")
+        for content in (root + "garbage\n", "garbage\n" + root, root + "# note\n" + self.pki.text("int.crt"),
+                        root.replace("-----END CERTIFICATE-----", "-----END CERTIFICATE----- trailing")):
+            with self.subTest(content=content[-40:]):
+                self.assert_refused(content)
+        # Whitespace between and around blocks stays accepted.
+        context = adapters.upstream_tls_context(self.bundle("\n\n" + root + "\n  \n" + self.pki.text("int.crt") + "\n"))
+        self.assertEqual(2, context.cert_store_stats()["x509_ca"])
+
     def test_oversized_and_overfull_bundles_are_refused(self):
         root = self.pki.text("ca.crt")
         self.assert_refused(root + "#" * adapters.MAX_CA_BUNDLE_BYTES)

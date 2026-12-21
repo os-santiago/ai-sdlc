@@ -478,7 +478,10 @@ def gateway_configuration(deployments):
                 continue
             env = {v.get('name'): v.get('value') for v in container.get('env') or [] if 'value' in v}
             if 'AI_SDLC_MODEL_UPSTREAM_URL' not in env:
-                configured[name] = {'adapter': 'agent-cli'}
+                # A private CA flag is kept even without a URL (drift): any
+                # gateway declaring one skips the host probe (#1594).
+                configured[name] = dict({'adapter': 'agent-cli'},
+                                        **({'privateCA': True} if PRIVATE_CA_ENV in env else {}))
                 continue
             configured[name] = {'adapter': env.get('AI_SDLC_MODEL_ADAPTER'), 'url': env.get('AI_SDLC_MODEL_UPSTREAM_URL'),
                                 'model': env.get('AI_SDLC_MODEL_UPSTREAM_MODEL'),
@@ -526,11 +529,11 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     gateway, skips the probe before anything is read or sent: the host
     would probe with its system trust, not the reviewed bundle, and a live
     gateway missing the CA flag (drift) must not make it look public."""
+    if (record or {}).get('modelUpstreamCA') or any(c.get('privateCA') for c in configured.values()):
+        return {'status': 'skipped', 'reason': PRIVATE_CA}
     upstreams = {(c['url'], c['model']): c for c in configured.values() if c.get('url')}
     if not upstreams:
         return {'status': 'skipped', 'reason': 'model-upstream-not-configured'}
-    if (record or {}).get('modelUpstreamCA') or any(c.get('privateCA') for c in configured.values()):
-        return {'status': 'skipped', 'reason': PRIVATE_CA}
     if len(upstreams) != 1:
         return {'status': 'skipped', 'reason': 'model-upstream-ambiguous'}
     [upstream] = upstreams.values()

@@ -1393,6 +1393,9 @@ def _main(argv, stack):
     if args.model_upstream_ca_file is not None and (args.model_upstream is None or args.command not in ('plan', 'local')
                                                     or args.configure_prepared):
         raise ValueError('--model-upstream-ca-file requires plan or local with --model-upstream (not a prepared configuration)')
+    # Read and validated before any effect, tool download included (#1594).
+    model_upstream_ca = (install_model_upstream_ca.read_bundle(args.model_upstream_ca_file)
+                         if args.model_upstream_ca_file is not None else None)
     if args.bridge_config is not None and (args.model_upstream is None or args.command != 'local'
                                            or args.platform != 'kind' or args.configure_prepared):
         raise ValueError('--bridge-config requires local with --model-upstream on the kind platform')
@@ -1472,8 +1475,7 @@ def _main(argv, stack):
         if args.model_upstream is not None:
             candidate_install.apply_model_upstream(
                 execution_values, args.model_upstream, credential=args.model_credential_file is not None,
-                ca_bundle=install_model_upstream_ca.read_bundle(args.model_upstream_ca_file)
-                if args.model_upstream_ca_file is not None else None)
+                ca_bundle=model_upstream_ca)
         if generation_tools is not None:
             sandbox_tool_default = (args.generation_tool_seconds is None
                                     and candidate_install.vm_sandbox_runtime(args.platform, runtime_class))

@@ -25,6 +25,7 @@ import install_model_bridge
 import install_model_probe as probe
 import install_model_upstream_ca as ca
 import openshift_up as up
+import test_openshift_up_install as openshift_tests
 from test_install_model_probe import Stub
 
 HTTPS_UPSTREAM = {'adapter': 'openai', 'url': 'https://models.internal.example/v1/chat/completions',
@@ -399,6 +400,16 @@ class InstallerTests(unittest.TestCase):
         # Refused while reading the options: no render, probe, cluster or Helm call.
         self.assertEqual((self.calls, self.probed), ([], []))
 
+    def test_an_invalid_bundle_is_refused_before_the_tools_are_acquired(self):
+        for command in ('plan', 'local'):
+            with self.subTest(command=command), \
+                    patch.object(install, 'tools', side_effect=AssertionError('tools acquired')) as tools, \
+                    patch.object(install, 'run', side_effect=AssertionError('command run')), \
+                    self.assertRaisesRegex(ValueError, 'is not a CA certificate'):
+                install.main([command, '--profile', 'candidate', '--model-upstream', str(self.upstream),
+                              '--model-upstream-ca-file', str(self.pki.path('leaf.crt'))])
+            tools.assert_not_called()
+
     def test_a_bundle_with_plain_http_is_refused_before_any_effect(self):
         self.upstream.write_text(json.dumps(HTTP_UPSTREAM))
         with self.assertRaisesRegex(ValueError, r'--model-upstream-ca-file requires an https:// model upstream'):
@@ -488,11 +499,65 @@ class DoctorTests(unittest.TestCase):
                 self.assertEqual(callbacks, [])
         self.assertIn('ai-sdlc-model-upstream-ca', install_doctor.SKIP_REMEDIES[install_doctor.PRIVATE_CA])
 
+    def test_a_ca_flag_on_a_gateway_without_a_url_still_skips(self):
+        unconfigured = self.gateway(True)
+        container = unconfigured['spec']['template']['spec']['containers'][0]
+        container['env'] = [e for e in container['env'] if e['name'] != 'AI_SDLC_MODEL_UPSTREAM_URL']
+        for order in ((unconfigured, self.gateway(False)), (self.gateway(False), unconfigured)):
+            with self.subTest(first_has_url='AI_SDLC_MODEL_UPSTREAM_URL' in str(order[0])):
+                callbacks = []
+                configured = install_doctor.gateway_configuration(
+                    {'ai-sdlc-%d-gateway' % n: d for n, d in enumerate(order)})
+                result = install_doctor.host_probe(
+                    configured, Path('/operator/token'), lambda *a: callbacks.append('probe'),
+                    lambda *a: callbacks.append('read'), self.RECORD)
+                self.assertEqual(result, {'status': 'skipped', 'reason': 'model-upstream-private-ca'})
+                self.assertEqual(callbacks, [])
+
     def test_without_any_private_ca_signal_the_probe_still_runs(self):
         result, callbacks = self.run_probe((False, False), self.RECORD)
         self.assertEqual(result, {'status': 'reachable'})
         self.assertEqual(callbacks, [('read', '/operator/token'),
                                      ('probe', HTTPS_UPSTREAM['url'], 'fixture-token')])
+
+
+@unittest.skipUnless(shutil.which('openssl'), 'the openssl CLI generates the test PKI')
+class OpenShiftUpValidationTests(openshift_tests.Base):
+    """up validates the bundle while loading the configuration, before the
+    operator credential bootstrap or any cluster call (#1596 review)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pki_dir = tempfile.TemporaryDirectory()
+        cls.pki = PKI(cls.pki_dir.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.pki_dir.cleanup()
+
+    def config(self, name):
+        shutil.copy(self.pki.path(name), self.dir / 'internal-ca.pem')
+        return self.write(install={'modelUpstreamCaFile': 'internal-ca.pem'})
+
+    def test_up_refuses_an_invalid_bundle_while_loading(self):
+        for name, pattern in (('leaf.crt', 'is not a CA certificate'), ('ca.key', 'holds a private key')):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, pattern):
+                up.load(self.config(name), 'up')
+        self.assertEqual(up.load(self.config('ca.crt'), 'up')['install']['modelUpstreamCaFile'],
+                         str((self.dir / 'internal-ca.pem').resolve()))
+
+    def test_status_and_down_never_read_the_bundle(self):
+        path = self.config('leaf.crt')
+        with patch.object(ca, 'read_bundle', side_effect=AssertionError('bundle read')):
+            for action in ('status', 'down'):
+                up.load(path, action)
+
+    def test_up_refuses_before_the_operator_credential_and_any_cluster_call(self):
+        path = self.config('leaf.crt')
+        with patch.object(up, 'activate_operator_credential', side_effect=AssertionError('credential bootstrap')), \
+                patch.object(up, 'cluster_tools', side_effect=AssertionError('tools acquired')), \
+                self.assertRaisesRegex(ValueError, 'is not a CA certificate'):
+            up.main(['up', '--config', str(path)], runner=lambda *a, **k: self.fail('cluster call'))
 
 
 class OpenShiftConfigurationTests(unittest.TestCase):

@@ -1400,6 +1400,11 @@ def load(path, action='up'):
         default_manifest_output(resolved, path)
         if action == 'up':
             check_bootstrap_paths(resolved, path)
+    if action == 'up' and 'modelUpstreamCaFile' in resolved['install']:
+        # Validated before the operator credential bootstrap or any other
+        # effect (#1594); status and down never read it.
+        import install_model_upstream_ca
+        install_model_upstream_ca.read_bundle(resolved['install']['modelUpstreamCaFile'])
     return resolved
 
 
