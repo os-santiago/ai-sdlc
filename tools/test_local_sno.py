@@ -379,7 +379,7 @@ class ReviewFixesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config(Path(tmp))
             cfg.state_dir.mkdir()
-            cfg.ssh_key.write_text("existing")
+            cfg.ssh_key.write_text("existing")  # reused: never recorded in files
             host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
                              "firewall-cmd": (1, "")})
             labels = [label for label, _ in local_sno.LocalSno(cfg, host, local_sno.load_lock()).down_plan()]
@@ -741,6 +741,75 @@ class AuditRoundThreeTest(unittest.TestCase):
                 local_sno.LocalSno(cfg, cleared, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
             self.assertFalse(cfg.nfs_dir.exists())
             self.assertFalse(cfg.state_file.exists())
+
+
+class AuditRoundFourTest(unittest.TestCase):
+    """Codex audit of 22318e89: key halves tracked independently; exports that
+    overlap the share by path components."""
+
+    BASE = {"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
+            "firewall-cmd": (1, "")}
+
+    def test_missing_key_half_is_retired_and_a_foreign_file_survives_retry(self):
+        for missing in ("private", "public"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                cfg = config(Path(tmp))
+                cfg.state_dir.mkdir()
+                public = Path(str(cfg.ssh_key) + ".pub")
+                present, absent = (public, cfg.ssh_key) if missing == "private" else (cfg.ssh_key, public)
+                present.write_text("ours")
+                cfg.state_file.write_text(json.dumps({"created": {
+                    "files": [str(cfg.ssh_key), str(public)], "nfs_server_enabled": True}}))
+                sno = local_sno.LocalSno(cfg, FakeHost(dict(self.BASE, **{"exportfs -s": (1, "")})),
+                                         local_sno.load_lock())
+                with redirect_stdout(io.StringIO()), self.assertRaises(local_sno.SnoError):
+                    sno.down(plan=False, confirm=cfg.vm)
+                absent.write_text("foreign")
+                retry = local_sno.LocalSno(cfg, FakeHost(dict(self.BASE, **{"exportfs -s": (0, "")})),
+                                           local_sno.load_lock())
+                with redirect_stdout(io.StringIO()):
+                    retry.down(plan=False, confirm=cfg.vm)
+                self.assertEqual(absent.read_text(), "foreign")
+                self.assertFalse(present.exists())
+
+    def test_failure_between_key_unlinks_keeps_the_rest_tracked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.state_dir.mkdir()
+            public = Path(str(cfg.ssh_key) + ".pub")
+            cfg.ssh_key.write_text("k")
+            public.write_text("p")
+            cfg.state_file.write_text(json.dumps({"created": {"files": [str(cfg.ssh_key), str(public)]}}))
+            sno = local_sno.LocalSno(cfg, FakeHost(self.BASE), local_sno.load_lock())
+            steps = sno.down_plan()
+            next(action for label, action in steps if label == f"delete {cfg.ssh_key}")()
+            self.assertEqual(sno.created()["files"], [str(public)])
+
+    def test_share_kept_while_a_nested_export_is_listed(self):
+        share = Path("/synthetic/nfs")
+        cases = {"/synthetic/nfs/volume client(rw)": ["/synthetic/nfs/volume"],
+                 "/synthetic/nfs client(rw)": ["/synthetic/nfs"],
+                 "/synthetic/nfs-other client(rw)\n/synthetic/nf client(rw)": [],
+                 "/synthetic/nfs\\040x client(rw)": [],
+                 "/synthetic client(rw)": []}
+        for listing, expected in cases.items():
+            with self.subTest(listing=listing):
+                self.assertEqual(local_sno.exported_within(listing, share), expected)
+        with self.assertRaises(local_sno.SnoError):
+            local_sno.exported_within("garbled-line", share)
+
+    def test_down_keeps_the_share_with_a_nested_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.nfs_dir.mkdir()
+            (cfg.nfs_dir / local_sno.NFS_MARKER).write_text("x")
+            nested = f"{cfg.nfs_dir}/volume 192.168.150.0/24(rw)\n{cfg.nfs_dir}-sibling *(ro)\n"
+            host = FakeHost(dict(self.BASE, **{"exportfs -s": (0, nested)}))
+            with mock.patch.object(local_sno.shutil, "rmtree") as rmtree, redirect_stdout(io.StringIO()), \
+                    self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
+            rmtree.assert_not_called()
+            self.assertTrue(cfg.nfs_dir.exists())
 
 
 class ScriptedHost(FakeHost):

@@ -793,11 +793,16 @@ class LocalSno:
 
     # ---- installer assets
     def ensure_ssh_key(self) -> str:
+        public = Path(str(self.cfg.ssh_key) + ".pub")
+        if public.exists() and not self.cfg.ssh_key.exists():
+            raise SnoError(f"{public} exists without its private key; remove it or restore the pair")
         if not self.cfg.ssh_key.exists():
             self.make_dir(self.cfg.state_dir, 0o700)
             self.host.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"local-sno@{self.cfg.cluster_domain}",
                            "-f", str(self.cfg.ssh_key)])
-            self.record("ssh_key", str(self.cfg.ssh_key))
+            # Each half is tracked (and later retired) on its own.
+            self.record_file(self.cfg.ssh_key)
+            self.record_file(public)
         if self.host.dry_run and not self.cfg.ssh_key.exists():
             return "ssh-ed25519 PLAN"
         return Path(str(self.cfg.ssh_key) + ".pub").read_text()
@@ -1177,10 +1182,9 @@ class LocalSno:
         for path, key in ((cfg.kubeconfig, "kubeconfig"), (cfg.kubeadmin_password, "kubeadmin_password")):
             if path.exists() and state.get(key):
                 steps.append((f"delete {path}", self.retiring(lambda p=path: p.unlink(), key)))
-        public = Path(str(cfg.ssh_key) + ".pub")
-        if state.get("ssh_key") and (cfg.ssh_key.exists() or public.exists()):  # a reused key is never recorded
-            steps.append((f"delete {cfg.ssh_key} and {public.name}", self.retiring(lambda: (
-                cfg.ssh_key.unlink(missing_ok=True), public.unlink(missing_ok=True)), "ssh_key")))
+        for path in (cfg.ssh_key, Path(str(cfg.ssh_key) + ".pub")):
+            if path.exists() and str(path) in state.get("files", []):  # a reused key is never recorded
+                steps.append((f"delete {path}", self.retiring(lambda p=path: p.unlink(), file=path)))
         if cfg.install_dir.exists() and state.get("install_dir"):
             steps.append((f"delete installer directory {cfg.install_dir}",
                           self.retiring(lambda: shutil.rmtree(cfg.install_dir), "install_dir")))
@@ -1216,8 +1220,9 @@ class LocalSno:
         listing = self.host.probe(["exportfs", "-s"])
         if listing.returncode != 0:
             raise SnoError("cannot list NFS exports; the share is kept")
-        if any(line.split()[:1] == [str(self.cfg.nfs_dir)] for line in listing.stdout.splitlines()):
-            raise SnoError(f"{self.cfg.nfs_dir} is still exported; the share is kept")
+        overlapping = exported_within(listing.stdout, self.cfg.nfs_dir)
+        if overlapping:
+            raise SnoError(f"{', '.join(overlapping)} is still exported; {self.cfg.nfs_dir} is kept")
         shutil.rmtree(self.cfg.nfs_dir)
 
     def retire_absent(self) -> None:
@@ -1232,9 +1237,6 @@ class LocalSno:
             value = created.get(key)
             if isinstance(value, str) and not Path(value).exists():
                 self.forget(key)
-        if created.get("ssh_key") and not self.cfg.ssh_key.exists() \
-                and not Path(str(self.cfg.ssh_key) + ".pub").exists():
-            self.forget("ssh_key")
 
     def remove_network(self) -> None:
         info = self.host.probe(virsh("net-info", self.cfg.network))
@@ -1306,6 +1308,25 @@ class LocalSno:
             self.log(f"removing: {label}")
             action()
         return 0
+
+
+def exported_within(listing: str, share: Path) -> list[str]:
+    """Exports (from `exportfs -s`) equal to or below `share`, compared by path
+    components. A line that does not start with an absolute path makes the
+    listing uncertain, which is an error (fail closed)."""
+    found = []
+    share_parts = Path(share).parts
+    for line in listing.splitlines():
+        if not line.strip():
+            continue
+        token = line.split()[0]
+        if not token.startswith("/"):
+            raise SnoError("unexpected `exportfs -s` output; the share is kept")
+        # exportfs escapes spaces and other characters as \ooo octal sequences.
+        path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), token)
+        if Path(path).parts[:len(share_parts)] == share_parts:
+            found.append(path)
+    return found
 
 
 def write_private(path: Path, content: str) -> None:
