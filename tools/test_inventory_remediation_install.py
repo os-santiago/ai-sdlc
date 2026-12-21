@@ -908,6 +908,12 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(len(reads), 1)
         self.assertIn('incremental CronJob applied', stdout)
         self.assertIn('CronJob/osvdev-job', kinds)
+        # Reads of 19.9995 s and 0 s with two 20 s sleeps leave 0.0005 s: less than the smallest request timeout
+        # (1 ms), so no third read starts (audit round 8).
+        reads, stdout, kinds = wait([19.9995, 0], ['|', '|'])
+        self.assertEqual([r[0] for r in reads], [0, 39.9995])
+        self.assertIn('initial OSV load still running', stdout)
+        self.assertNotIn('CronJob/osvdev-job', kinds)
 
     def test_every_in_cluster_ortelius_host_form_is_guarded(self):
         objects = {('secret', 'elsewhere', 'ai-sdlc-github-client'): {}}

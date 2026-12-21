@@ -79,6 +79,9 @@ ROLLOUT_TIMEOUT = '900s'
 OSV_POLL_SECONDS = 20
 # Upper bound of one OSV-load status read; within --osv-wait-minutes the time left lowers it further.
 OSV_QUERY_SECONDS = 60
+# The smallest request timeout kubectl takes (--request-timeout in whole milliseconds): with less time left,
+# no read can be bounded by the deadline, so the wait stops instead.
+MIN_QUERY_SECONDS = 0.001
 # Both terminal conditions of the initial OSV load in one snapshot: "<Failed status>|<Complete status>".
 OSV_CONDITIONS = ('{.status.conditions[?(@.type=="Failed")].status}|'
                   '{.status.conditions[?(@.type=="Complete")].status}')
@@ -780,7 +783,7 @@ class Installer:
         deadline = self.clock() + 60 * self.o.osv_wait_minutes
         while True:
             remaining = deadline - self.clock()
-            if remaining <= 0:
+            if remaining < MIN_QUERY_SECONDS:
                 return False
             try:
                 complete = self.osv_initial_load_complete(min(remaining, OSV_QUERY_SECONDS))
