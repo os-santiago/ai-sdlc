@@ -910,6 +910,13 @@ class CodeRabbitRoundThreeTest(unittest.TestCase):
             self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
             (tdir / "openshift-client.sha256").write_text(artifact["sha256"] + "\n")  # old sidecar format
             self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
+            for malformed in (None, [], "bad", 1, {"oc": None}, {"oc": 5}):
+                with self.subTest(binaries=malformed):
+                    (tdir / "openshift-client.sha256").write_text(
+                        json.dumps({"archive": artifact["sha256"], "binaries": malformed}))
+                    self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
+            (tdir / "openshift-client.sha256").write_text(json.dumps({"archive": artifact["sha256"]}))
+            self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
 
 
 class ScriptedHost(FakeHost):

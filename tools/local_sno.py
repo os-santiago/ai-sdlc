@@ -624,7 +624,9 @@ class LocalSno:
             return False
         if not isinstance(sidecar, dict) or sidecar.get("archive") != artifact["sha256"]:
             return False
-        recorded = sidecar.get("binaries", {})
+        recorded = sidecar.get("binaries")
+        if not isinstance(recorded, dict):
+            return False
         for binary in artifact["binaries"]:
             path = self.tool_dir() / binary
             if not path.is_file() or recorded.get(binary) != file_sha256(path):
