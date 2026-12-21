@@ -410,6 +410,63 @@ class ReviewFixesTest(unittest.TestCase):
             self.assertTrue(cfg.iso.exists())
 
 
+class ReviewRoundTwoTest(unittest.TestCase):
+    def test_failed_dumpxml_keeps_the_iso(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.iso.write_text("iso")
+            for answer in ((1, ""), (0, "<domain")):
+                host = FakeHost({"virsh -c qemu:///system dumpxml": answer})
+                with self.subTest(answer=answer), self.assertRaises(local_sno.SnoError):
+                    local_sno.LocalSno(cfg, host, local_sno.load_lock()).finish_install()
+                self.assertTrue(cfg.iso.exists())
+
+    def test_dhcp_range_of_a_large_subnet_is_computed(self):
+        cfg = local_sno.Config(subnet="10.0.0.0/8", node_ip="10.0.0.10")
+        self.assertEqual(tuple(map(str, cfg.dhcp_range)), ("10.0.0.100", "10.0.0.199"))
+
+    def test_unowned_disk_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            cfg.root_disk.write_text("")
+            host = FakeHost({"virsh -c qemu:///system dominfo": (1, "")})
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).ensure_vm()
+            self.assertFalse(any("define" in " ".join(c[0]) for c in host.calls))
+
+    def test_unowned_installer_dir_credentials_or_iso_are_not_replaced(self):
+        for target in ("install_dir", "kubeconfig", "iso"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                cfg = config(Path(tmp), pull_secret=Path(tmp) / "ps")
+                cfg.state_dir.mkdir()
+                cfg.images_dir.mkdir()
+                path = getattr(cfg, target)
+                path.mkdir() if target == "install_dir" else path.write_text("existing")
+                host = FakeHost({"virsh -c qemu:///system dominfo": (1, "")})
+                with self.assertRaises(local_sno.SnoError):
+                    local_sno.LocalSno(cfg, host, local_sno.load_lock()).create_iso()
+                self.assertTrue(path.exists())
+
+    def test_down_continues_after_keeping_a_non_empty_images_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.images_dir.mkdir()
+            (cfg.images_dir / "other.img").write_text("")
+            cfg.state_dir.mkdir()
+            cfg.kubeconfig.write_text("k")
+            cfg.state_file.write_text(json.dumps({"created": {"images_dir": str(cfg.images_dir),
+                                                              "kubeconfig": str(cfg.kubeconfig)}}))
+            host = FakeHost({"virsh -c qemu:///system dominfo": (1, ""), "virsh -c qemu:///system net-info": (1, ""),
+                             "firewall-cmd": (1, "")})
+            with redirect_stdout(io.StringIO()):
+                local_sno.LocalSno(cfg, host, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
+            self.assertTrue(cfg.images_dir.exists())
+            self.assertFalse(cfg.kubeconfig.exists())
+            self.assertFalse(cfg.state_file.exists())
+
+
 class PlanTest(unittest.TestCase):
     def test_up_plan_mutates_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:

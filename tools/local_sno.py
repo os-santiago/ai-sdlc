@@ -133,10 +133,12 @@ class Config:
     def dhcp_range(self) -> tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]:
         """Dynamic pool inside the subnet (.100-.199 of a /24), clear of the
         gateway; the node uses its reservation outside it."""
-        hosts = list(ipaddress.ip_network(self.subnet).hosts())
-        if len(hosts) < 14:
+        net = ipaddress.ip_network(self.subnet)
+        count = net.num_addresses - 2  # usable hosts, without building the list
+        if count < 14:
             raise SnoError(f"{self.subnet} is too small; use a /28 or larger")
-        return hosts[min(99, len(hosts) // 2)], hosts[min(198, len(hosts) - 1)]
+        first = net.network_address + 1
+        return first + min(99, count // 2), first + min(198, count - 1)
 
     @property
     def nfs_rule(self) -> str:
@@ -658,9 +660,10 @@ class LocalSno:
                 check_memory("VM start")
                 self.host.run(virsh("start", self.cfg.vm))
             return
-        self.make_dir(self.cfg.images_dir, 0o711)
-        self.record("images_dir", str(self.cfg.images_dir))
+        self.ensure_images_dir()
         for disk, size in ((self.cfg.root_disk, self.cfg.disk_gib), (self.cfg.lvms_disk, self.cfg.lvms_disk_gib)):
+            if disk.exists() and not self.owns_file(disk):
+                raise SnoError(f"{disk} exists but was not created by local-sno; refusing to reuse it")
             if not disk.exists():
                 self.host.run(["qemu-img", "create", "-q", "-f", "qcow2", str(disk), f"{size}G"])
                 self.record_file(disk)
@@ -673,6 +676,11 @@ class LocalSno:
         self.record("vm", self.cfg.vm)
         check_memory("VM start")
         self.host.run(virsh("start", self.cfg.vm))
+
+    def ensure_images_dir(self) -> None:
+        if not self.cfg.images_dir.exists():
+            self.make_dir(self.cfg.images_dir, 0o711)
+            self.record("images_dir", str(self.cfg.images_dir))
 
     def make_dir(self, path: Path, mode: int) -> None:
         if self.host.dry_run:
@@ -742,8 +750,17 @@ class LocalSno:
 
     def create_iso(self) -> None:
         cfg = self.cfg
-        if cfg.iso.exists() or self.vm_exists():
+        if self.vm_exists():
             return
+        if cfg.iso.exists():
+            if self.created().get("iso") != str(cfg.iso):
+                raise SnoError(f"{cfg.iso} exists but was not created by local-sno; refusing to reuse it")
+            return
+        created = self.created()
+        for path, key in ((cfg.install_dir, "install_dir"), (cfg.kubeconfig, "kubeconfig"),
+                          (cfg.kubeadmin_password, "kubeadmin_password")):
+            if path.exists() and not created.get(key):
+                raise SnoError(f"{path} exists but was not created by local-sno; refusing to replace it")
         ssh_public = self.ensure_ssh_key()
         if self.host.dry_run:
             self.log(f"PLAN: write install-config.yaml and agent-config.yaml into {cfg.install_dir} (0700) "
@@ -772,8 +789,7 @@ class LocalSno:
             os.chmod(target, 0o600)
         self.record("kubeconfig", str(cfg.kubeconfig))
         self.record("kubeadmin_password", str(cfg.kubeadmin_password))
-        self.make_dir(cfg.images_dir, 0o711)
-        self.record("images_dir", str(cfg.images_dir))
+        self.ensure_images_dir()
         shutil.move(str(cfg.install_dir / "agent.x86_64.iso"), cfg.iso)
         os.chmod(cfg.iso, 0o600)
         self.record("iso", str(cfg.iso))
@@ -853,18 +869,30 @@ class LocalSno:
             self.log(f"PLAN: eject and delete {cfg.iso}; delete {cfg.install_dir}")
             return
         if cfg.iso.exists():
-            if str(cfg.iso) in referenced_files(self.host.probe(virsh("dumpxml", cfg.vm)).stdout):
+            if str(cfg.iso) in self.domain_files():
                 self.host.run(virsh("change-media", cfg.vm, "sda", "--eject", "--live", "--config"), check=False)
-            if str(cfg.iso) in referenced_files(self.host.probe(virsh("dumpxml", "--inactive", cfg.vm)).stdout):
+            if str(cfg.iso) in self.domain_files("--inactive"):
                 self.host.run(virsh("change-media", cfg.vm, "sda", "--eject", "--config"), check=False)
             for flags in ((), ("--inactive",)):
-                if str(cfg.iso) in referenced_files(self.host.probe(virsh("dumpxml", *flags, cfg.vm)).stdout):
+                if str(cfg.iso) in self.domain_files(*flags):
                     # Deleting it now would leave the persistent definition pointing at
                     # a missing medium; keep the ISO so a rerun can retry the eject.
                     raise SnoError(f"could not eject {cfg.iso} from {cfg.vm}; it is kept, rerun `up` to retry")
             cfg.iso.unlink()
         if cfg.install_dir.exists():
             shutil.rmtree(cfg.install_dir)
+
+    def domain_files(self, *flags: str) -> set[str]:
+        """Files the domain definition references; a failed query or unparsable
+        XML is an error, never an empty set."""
+        result = self.host.probe(virsh("dumpxml", *flags, self.cfg.vm))
+        if result.returncode != 0:
+            raise SnoError(f"virsh dumpxml {' '.join(flags)} {self.cfg.vm} failed; the ISO is kept")
+        try:
+            root = ET.fromstring(result.stdout)
+        except ET.ParseError:
+            raise SnoError(f"virsh dumpxml {self.cfg.vm} returned unparsable XML; the ISO is kept") from None
+        return {src.get("file") for src in root.findall("devices/disk/source") if src.get("file")}
 
     def apply(self, items: Sequence[dict]) -> None:
         self.oc("apply", "--server-side", "--field-manager=ai-sdlc-local-sno", "-f", "-", input_text=as_list(items))
