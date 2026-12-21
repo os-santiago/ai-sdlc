@@ -30,6 +30,7 @@ PersistentVolumeClaim: it prints the commands an operator may run to remove the 
 import argparse
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -76,6 +77,7 @@ NAMESPACE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 SEED_SCHEMA = 'ai-sdlc.inventory-remediation-seed/v1'
 ROLLOUT_TIMEOUT = '900s'
 OSV_POLL_SECONDS = 20
+KUBECTL_EXIT_GRACE = 5
 OWNED_KINDS = 'cronjob,job,deployment,statefulset,service,configmap,secret,networkpolicy'
 
 
@@ -102,23 +104,31 @@ class Kubectl:
         self._run = run
         self._popen = popen
 
-    def __call__(self, *args, stdin=None, check=True):
-        done = self._run([self.binary, *args], input=stdin, capture_output=True, text=True, check=False)
+    def __call__(self, *args, stdin=None, check=True, timeout=None):
+        try:
+            done = self._run([self.binary, *args], input=stdin, capture_output=True, text=True, check=False,
+                             timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise InstallError('kubectl %s did not return within %ss' % (' '.join(args[:3]), timeout)) from None
         if check and done.returncode != 0:
             raise InstallError('kubectl %s failed: %s' % (' '.join(args[:3]), (done.stderr or '').strip()[-800:]))
         return done
 
-    def _get(self, kind, name, output, namespace=None):
+    def _get(self, kind, name, output, namespace=None, timeout=None):
         args = ['get', kind, name, '-o', output, '--ignore-not-found']
         if namespace:
             args += ['-n', namespace]
+        if timeout is not None:
+            # The API request and the process (credential plugins included) are both bounded.
+            args.append('--request-timeout=%ds' % timeout)
+            return self(*args, timeout=timeout + KUBECTL_EXIT_GRACE).stdout.strip()
         return self(*args).stdout.strip()
 
     def exists(self, kind, name, namespace=None):
         return bool(self._get(kind, name, 'name', namespace))
 
-    def jsonpath(self, kind, name, path, namespace=None):
-        return self._get(kind, name, 'jsonpath=' + path, namespace)
+    def jsonpath(self, kind, name, path, namespace=None, timeout=None):
+        return self._get(kind, name, 'jsonpath=' + path, namespace, timeout)
 
     def owner(self, kind, name, namespace=None):
         """None when absent, else the value of the ownership label ('' when unlabelled)."""
@@ -696,10 +706,15 @@ class Installer:
             try:
                 self.k.apply(base)
             except InstallError as error:
+                if 'field is immutable' not in str(error):
+                    raise
                 # kubectl's message keeps only its tail, so name the base's Jobs that already exist.
-                jobs = [name for kind, _, name in map(identity, split_documents(base))
-                        if kind == 'Job' and self.k.exists('job', name, ORTELIUS_NAMESPACE)]
-                if 'field is immutable' not in str(error) or not jobs:
+                try:
+                    jobs = [name for kind, _, name in map(identity, split_documents(base))
+                            if kind == 'Job' and self.k.exists('job', name, ORTELIUS_NAMESPACE)]
+                except InstallError as query_error:
+                    raise InstallError('%s; listing the Jobs also failed: %s' % (error, query_error)) from error
+                if not jobs:
                     raise
                 # A Job's pod template is immutable: a Job left by an earlier revision blocks the corrected one.
                 raise InstallError('%s. Job %s from an earlier revision has an immutable pod template: delete it '
@@ -731,35 +746,43 @@ class Installer:
             self.steps.append('initial OSV load still running (about 45 minutes): run apply again after it '
                               'completes to add the incremental CronJob (status shows progress)')
 
-    def osv_initial_load_complete(self):
-        """True when the initial OSV load Job completed, False while it runs; raises once it has failed."""
-        if self.k.jsonpath('job', 'osvdev-initial-load', '{.status.conditions[?(@.type=="Failed")].status}',
-                           ORTELIUS_NAMESPACE) == 'True':
+    def osv_initial_load_complete(self, timeout=None):
+        """True once the initial OSV load Job has condition Complete=True, False while it runs; raises once it has
+        Failed=True. status.succeeded is not enough: since Kubernetes 1.31 it can count a success while pods of the
+        Job are still terminating, before the Complete condition is added."""
+        def condition(kind):
+            return self.k.jsonpath('job', 'osvdev-initial-load', '{.status.conditions[?(@.type=="%s")].status}' % kind,
+                                   ORTELIUS_NAMESPACE, timeout) == 'True'
+        if condition('Failed'):
             raise JobFailed('Job %s/osvdev-initial-load failed (no retries left): inspect it with kubectl -n %s '
-                               'describe job osvdev-initial-load and kubectl -n %s logs job/osvdev-initial-load, '
-                               'then delete the Job and run apply again to recreate it'
-                               % ((ORTELIUS_NAMESPACE,) * 3))
-        return self.k.jsonpath('job', 'osvdev-initial-load', '{.status.succeeded}', ORTELIUS_NAMESPACE) == '1'
+                            'describe job osvdev-initial-load and kubectl -n %s logs job/osvdev-initial-load, '
+                            'then delete the Job and run apply again to recreate it' % ((ORTELIUS_NAMESPACE,) * 3))
+        return condition('Complete')
 
     def wait_osv_initial_load(self):
         """Watch both terminal states of the initial OSV load for up to --osv-wait-minutes: a failed Job is
         reported at once (kubectl wait --for=condition=complete would sit out the whole timeout on it), a
-        Complete one returns True, and a Job still running at the deadline returns False. A kubectl error while
-        polling stops the run with that error; the incremental CronJob is applied only on True."""
-        if self.osv_initial_load_complete():
-            return True
+        Complete one returns True, and a Job still running at the deadline returns False. Each query is bounded
+        by the time left, so an unresponsive API cannot stretch the wait; a kubectl error (that expiry included)
+        stops the run with that error. The incremental CronJob is applied only on True."""
+        if not self.o.osv_wait_minutes:
+            return self.osv_initial_load_complete()
         deadline = self.clock() + 60 * self.o.osv_wait_minutes
-        while self.clock() < deadline:
-            self.sleep(max(0.0, min(OSV_POLL_SECONDS, deadline - self.clock())))
+        first = True
+        while first or self.clock() < deadline:
+            if not first:
+                self.sleep(max(0.0, min(OSV_POLL_SECONDS, deadline - self.clock())))
+            first = False
             try:
-                if self.osv_initial_load_complete():
+                if self.osv_initial_load_complete(timeout=max(1, math.ceil(deadline - self.clock()))):
                     return True
             except JobFailed:
                 raise
             except InstallError as error:
-                raise InstallError('waiting for Job %s/osvdev-initial-load: %s. The incremental CronJob was not '
+                late = ' (the --osv-wait-minutes deadline passed)' if self.clock() >= deadline else ''
+                raise InstallError('waiting for Job %s/osvdev-initial-load%s: %s. The incremental CronJob was not '
                                    'applied; check the Job with status, then run apply again once it completes'
-                                   % (ORTELIUS_NAMESPACE, error)) from error
+                                   % (ORTELIUS_NAMESPACE, late, error)) from error
         return False
 
     def purge_bootstrap_log(self):

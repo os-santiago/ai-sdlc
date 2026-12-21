@@ -41,6 +41,7 @@ OWNED = {'ai-sdlc.io/installed-by': 'inventory-remediation'}
 ALIASES = {'pvc': 'persistentvolumeclaim'}
 MARKER = 'synthetic-stderr-marker-7f3a'
 OSV_FAILED = '{.status.conditions[?(@.type=="Failed")].status}'
+OSV_COMPLETE = '{.status.conditions[?(@.type=="Complete")].status}'
 
 
 class Done:
@@ -356,7 +357,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('initial OSV load still running', stdout)
         # Second run: the Secrets exist and the initial load is done: nothing is created, the loader is added.
         fake.calls.clear()
-        fake.answers[('job', 'osvdev-initial-load', '{.status.succeeded}')] = '1'
+        fake.answers[('job', 'osvdev-initial-load', OSV_COMPLETE)] = 'True'
         code, stdout, err = run(APPLY, fake)
         self.assertEqual(code, 0, err)
         self.assertEqual([a for a, _ in fake.calls if a[0] in ('create', 'replace')], [])
@@ -731,7 +732,7 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn('still running', stdout)
         self.assertNotIn('CronJob/osvdev-job', [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)])
 
-    def run_osv_wait(self, failed, succeeded, minutes='60'):
+    def run_osv_wait(self, failed, complete, minutes='60', succeeded=''):
         """apply with --osv-wait-minutes on a fake clock (each sleep advances it); returns the run, the
         number of Failed-condition queries and the documents applied."""
         now = [0.0]
@@ -740,11 +741,15 @@ class InstallerTests(unittest.TestCase):
             now[0] += seconds
         fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers({
             ('job', 'osvdev-initial-load', OSV_FAILED): failed,
+            ('job', 'osvdev-initial-load', OSV_COMPLETE): complete,
             ('job', 'osvdev-initial-load', '{.status.succeeded}'): succeeded}))
         with mock.patch.object(inst.Installer, 'clock', staticmethod(lambda: now[0])), \
                 mock.patch.object(inst.Installer, 'sleep', staticmethod(sleep)):
             code, stdout, err = run(APPLY + ['--osv-wait-minutes', minutes], fake)
         queries = sum(1 for args, _ in fake.calls if 'jsonpath=' + OSV_FAILED in args)
+        self.request_timeouts = [int(a[len('--request-timeout='):-1]) for args, _ in fake.calls
+                                 if 'job' in args and 'osvdev-initial-load' in args
+                                 for a in args if a.startswith('--request-timeout=')]
         kinds = [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)]
         self.assertFalse([a for a, _ in fake.calls if 'wait' in a and 'job/osvdev-initial-load' in a],
                          'the initial load is polled for both terminal states, not awaited for Complete only')
@@ -789,12 +794,57 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn('CronJob/osvdev-job', kinds)
 
     def test_osv_wait_applies_the_cronjob_once_the_load_completes(self):
-        code, stdout, err, queries, kinds, elapsed = self.run_osv_wait('', ['', '', '1'])
+        code, stdout, err, queries, kinds, elapsed = self.run_osv_wait('', ['', '', 'True'])
         self.assertEqual(code, 0, err)
+        # Every query of the wait is bounded by the time left, so the deadline holds against a slow API.
+        self.assertEqual(len(self.request_timeouts), 6)
+        self.assertEqual(self.request_timeouts[:2], [3600, 3600])
+        self.assertEqual(self.request_timeouts[2:], [3580, 3580, 3560, 3560])
         self.assertIn('incremental CronJob applied', stdout)
         self.assertEqual(queries, 3)
         self.assertLess(elapsed, 3600)
         self.assertIn('CronJob/osvdev-job', kinds)
+
+    def test_osv_wait_needs_the_complete_condition_not_the_success_count(self):
+        # Since Kubernetes 1.31 succeeded=1 can precede the Complete condition while pods still terminate.
+        code, stdout, err, queries, kinds, elapsed = self.run_osv_wait('', '', minutes='1', succeeded='1')
+        self.assertEqual(code, 0, err)
+        self.assertIn('initial OSV load still running', stdout)
+        self.assertEqual(elapsed, 60)
+        self.assertNotIn('CronJob/osvdev-job', kinds)
+        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers({('job', 'osvdev-initial-load', '{.status.succeeded}'): '1'}))
+        code, stdout, err = run(APPLY, fake)
+        self.assertEqual(code, 0, err)
+        self.assertIn('initial OSV load still running', stdout)
+        self.assertNotIn('CronJob/osvdev-job', [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)])
+
+    def test_osv_wait_query_that_outlives_the_deadline_is_reported(self):
+        now = [0.0]
+
+        class Slow(FakeKubectl):
+            def fake_run(self, argv, input=None, **kwargs):
+                if 'osvdev-initial-load' in argv and any(a.startswith('--request-timeout=') for a in argv):
+                    now[0] += 3600  # the API hangs until the request timeout, which is the whole time left
+                    self.calls.append((tuple(argv[1:]), input))
+                    return Done('', 1, 'error: context deadline exceeded %s' % MARKER)
+                return super().fake_run(argv, input, **kwargs)
+        fake = Slow(TRIGGER_SECRETS, openshift_answers())
+        with mock.patch.object(inst.Installer, 'clock', staticmethod(lambda: now[0])), \
+                mock.patch.object(inst.Installer, 'sleep', staticmethod(lambda _: None)):
+            code, stdout, err = run(APPLY + ['--osv-wait-minutes', '60'], fake)
+        self.assertEqual(code, 1)
+        self.assertIn('the --osv-wait-minutes deadline passed', err)
+        self.assertIn(MARKER, err)
+        self.assertIn('run apply again once it completes', err)
+        self.assertIn('--request-timeout=3600s', [a for args, _ in fake.calls for a in args])
+        self.assertNotIn('CronJob/osvdev-job', [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)])
+
+    def test_kubectl_process_timeout_is_an_install_error(self):
+        def hang(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+        k = inst.Kubectl('kubectl', run=hang)
+        with self.assertRaisesRegex(inst.InstallError, 'did not return within 15s'):
+            k.jsonpath('job', 'x', '{.status}', 'ns', timeout=10)
 
     def test_every_in_cluster_ortelius_host_form_is_guarded(self):
         objects = {('secret', 'elsewhere', 'ai-sdlc-github-client'): {}}
@@ -847,6 +897,26 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('Job ortelius-db-init from an earlier revision', err)
         self.assertIn('kubectl -n ortelius delete job ortelius-db-init ', err)
         self.assertIn('Secrets and the ArangoDB claim are kept', err)
+        # When listing the Jobs fails too, both errors are reported.
+        class ListingFails(Immutable):
+            def fake_run(self, argv, input=None, **kwargs):
+                if 'get' in argv and 'job' in argv and '-o' in argv and argv[argv.index('-o') + 1] == 'name' \
+                        and self.listing:
+                    return Done('', 1, 'error: connection refused %s' % MARKER)
+                return super().fake_run(argv, input, **kwargs)
+        fake = ListingFails(objects, openshift_answers())
+        fake.listing = False
+        original = inst.Kubectl.apply
+
+        def apply_then_break_listing(self, manifest, manager=inst.FIELD_MANAGER):
+            self.listing = 'name: ortelius-db-init' in manifest
+            return original(self, manifest, manager)
+        with mock.patch.object(inst.Kubectl, 'apply', apply_then_break_listing):
+            code, _, err = run(APPLY, fake)
+        self.assertEqual(code, 1)
+        self.assertIn('field is immutable', err)
+        self.assertIn('listing the Jobs also failed', err)
+        self.assertIn(MARKER, err)
         # Any other apply error is reported as it is.
         class Rejected(FakeKubectl):
             def fake_run(self, argv, input=None, **kwargs):
