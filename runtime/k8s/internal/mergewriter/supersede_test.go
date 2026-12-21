@@ -117,6 +117,9 @@ func TestSupersedeWritesNothingUnlessTheExpectedPullRequestIsOpen(t *testing.T) 
 		{"fence refused", pullRequestObject("open", false, supersedeBranch), refuse, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
 		{"other branch", pullRequestObject("open", false, "ai-sdlc/issue-3-"+strings.Repeat("e", 32)), allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
 		{"fork head", foreign, allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
+		// A person's pull request for the same issue (issue #1587): its
+		// branch is not the publication branch the journal proved.
+		{"human branch", pullRequestObject("open", false, "fix/issue-3-by-hand"), allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
 		{"head moved since the proof", moved, allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
 		{"head without a commit", headless, allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
 		{"other base branch", rebased, allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},

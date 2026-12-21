@@ -20,10 +20,18 @@ const (
 	StrandedReviewProfile       = "review-profile"
 	StrandedReviewConfiguration = "review-configuration"
 	StrandedRecipe              = "recipe"
+	// StrandedRetried (migration 0089, issue #1587) is not a configuration
+	// reason: the publication's issue was delivered again (a retry records
+	// a new intake generation) and a newer generation of the same issue has
+	// published its own pull request, which replaces this one.
+	StrandedRetried = "retried"
 )
 
-// StrandingReasons is the closed reason set, in evaluation order.
-var StrandingReasons = []string{StrandedAuthority, StrandedIntake, StrandedExecutionProfile, StrandedReviewProfile, StrandedReviewConfiguration, StrandedRecipe}
+// StrandingReasons is the closed reason set, in evaluation order. A
+// publication is stranded for a configuration reason only while it is its
+// issue's current generation, and retried only while it is not, so the two
+// never apply to the same publication at once.
+var StrandingReasons = []string{StrandedAuthority, StrandedIntake, StrandedExecutionProfile, StrandedReviewProfile, StrandedReviewConfiguration, StrandedRecipe, StrandedRetried}
 
 // Supersession outcomes (FinishMergeSupersession).
 const (
@@ -57,7 +65,10 @@ const maxStrandingReports = 16
 
 // MergeStranding is one recorded stranded publication: its pull request
 // and publication branch (from the publication proof), the issue it
-// addresses and the reason it is stranded.
+// addresses and the reason it is stranded. Replacement is set only by
+// BeginMergeSupersession, and only for StrandedRetried: the pull request of
+// the newest published generation of the same issue, which the supersession
+// comment links.
 type MergeStranding struct {
 	PublicationID string
 	Repository    string
@@ -66,6 +77,7 @@ type MergeStranding struct {
 	Branch        string
 	Reason        string
 	State         string
+	Replacement   int
 }
 
 var strandingBranch = regexp.MustCompile(`^ai-sdlc/issue-([1-9][0-9]{0,9})-[a-f0-9]{32}$`)
@@ -73,7 +85,8 @@ var strandingBranch = regexp.MustCompile(`^ai-sdlc/issue-([1-9][0-9]{0,9})-[a-f0
 func (s MergeStranding) valid() bool {
 	match := strandingBranch.FindStringSubmatch(s.Branch)
 	return publicationIDPattern.MatchString(s.PublicationID) && laneRepository.MatchString(s.Repository) && s.Issue >= 1 &&
-		s.PullRequest >= 1 && len(match) == 2 && match[1] == strconv.Itoa(s.Issue) && validStrandingReason(s.Reason)
+		s.PullRequest >= 1 && len(match) == 2 && match[1] == strconv.Itoa(s.Issue) && validStrandingReason(s.Reason) &&
+		(s.Reason == StrandedRetried) == (s.Replacement >= 1) && s.Replacement != s.PullRequest
 }
 
 func validStrandingReason(reason string) bool {
@@ -104,19 +117,62 @@ const mergeStrandingReason = `CASE WHEN e.authority_revision IS DISTINCT FROM $1
   WHEN r.configuration_digest IS DISTINCT FROM $5 THEN 'review-configuration'
   WHEN convert_from(v.payload,'UTF8')::jsonb->>'recipeRevision' IS DISTINCT FROM $6 THEN 'recipe' END`
 
-// strandedPublications selects the publications the merge loop will never
+// configurationStranded selects the publications the merge loop will never
 // select under selection ($1..$6) although nothing else ends them: they meet
 // mergeSelectionBase, may still be merged (mergeStillOpen) and are the
 // issue's current generation, but not mergeSelectionMatches. Each row has
-// the publication, repository, issue, generation, pull request, branch and
-// reason.
-var strandedPublications = `SELECT * FROM (SELECT f.publication_id, e.repository, h.issue_number, h.generation,
+// the publication, repository, issue, generation, pull request, branch,
+// reason and a NULL replacement.
+var configurationStranded = `SELECT f.publication_id, e.repository, h.issue_number, h.generation,
   (convert_from(f.proof,'UTF8')::jsonb->>'pullRequest')::integer AS pull_request,
   convert_from(f.proof,'UTF8')::jsonb->>'branch' AS branch,
-  ` + mergeStrandingReason + ` AS reason
+  ` + mergeStrandingReason + ` AS reason, NULL::integer AS replacement
  ` + mergeSelectionFrom + `
- WHERE ` + mergeSelectionBase + ` AND ` + mergeStillOpen + `) s
- WHERE s.reason IS NOT NULL AND s.pull_request BETWEEN 1 AND 2147483647 AND s.branch ~ '^ai-sdlc/issue-[1-9][0-9]{0,9}-[a-f0-9]{32}$'`
+ WHERE ` + mergeSelectionBase + ` AND ` + mergeStillOpen
+
+// retriedPublications selects the publications a retry left behind (issue
+// #1587): a published publication that is no longer its issue's current
+// intake generation, while a newer generation of the same repository and
+// issue has published its own pull request (replacement, the newest one).
+// It is never merged, by the merge loop (which selects only the current
+// generation) or outside it, and none of its merge requests is queued,
+// claimed or of unknown outcome, so closing its pull request cannot race a
+// merge or a merge reconciliation. The work item's state does not matter: a
+// merge-stage stop such as required-check-failed ends it. It reads no
+// configuration, so the supersession is the same under any selection.
+var retriedPublications = `SELECT f.publication_id, e.repository,
+  (convert_from(e.payload,'UTF8')::jsonb->>'issueNumber')::integer AS issue_number,
+  (convert_from(e.payload,'UTF8')::jsonb->>'generation')::bigint AS generation,
+  (convert_from(f.proof,'UTF8')::jsonb->>'pullRequest')::integer AS pull_request,
+  convert_from(f.proof,'UTF8')::jsonb->>'branch' AS branch,
+  '` + StrandedRetried + `' AS reason,
+  (SELECT (convert_from(nf.proof,'UTF8')::jsonb->>'pullRequest')::integer FROM published_records nf
+    JOIN publication_requests np ON np.id=nf.publication_id JOIN execution_requests ne ON ne.id=np.candidate_id
+   WHERE np.state='published' AND ne.repository=e.repository
+    AND (convert_from(ne.payload,'UTF8')::jsonb->>'issueNumber')::integer=(convert_from(e.payload,'UTF8')::jsonb->>'issueNumber')::integer
+    AND (convert_from(ne.payload,'UTF8')::jsonb->>'generation')::bigint>(convert_from(e.payload,'UTF8')::jsonb->>'generation')::bigint
+   ORDER BY (convert_from(ne.payload,'UTF8')::jsonb->>'generation')::bigint DESC, nf.published_at DESC, nf.publication_id DESC LIMIT 1) AS replacement
+ FROM published_records f
+ JOIN publication_requests p ON p.id=f.publication_id
+ JOIN execution_requests e ON e.id=p.candidate_id
+ WHERE p.state='published'
+  AND NOT EXISTS(SELECT 1 FROM intake_heads h WHERE h.repository=e.repository
+   AND h.issue_number=(convert_from(e.payload,'UTF8')::jsonb->>'issueNumber')::integer
+   AND h.generation=(convert_from(e.payload,'UTF8')::jsonb->>'generation')::bigint)
+  AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=f.publication_id
+   AND (m.state IN ('queued','claimed','merged') OR m.reason='uncertain'
+    OR EXISTS(SELECT 1 FROM merge_effects x WHERE x.request_id=m.id AND x.not_sent_at IS NULL)))`
+
+// strandedPublications is every stranded publication: the configuration
+// strandings under selection ($1..$6) and the retried publications. Each row
+// has the publication, repository, issue, generation, pull request, branch,
+// reason and replacement (set only for a retried one, and never its own pull
+// request).
+var strandedPublications = `SELECT * FROM (` + configurationStranded + `
+ UNION ALL ` + retriedPublications + `) s
+ WHERE s.reason IS NOT NULL AND s.pull_request BETWEEN 1 AND 2147483647 AND s.branch ~ '^ai-sdlc/issue-[1-9][0-9]{0,9}-[a-f0-9]{32}$'
+  AND (s.reason='` + StrandedRetried + `') = (s.replacement IS NOT NULL)
+  AND (s.replacement IS NULL OR (s.replacement BETWEEN 1 AND 2147483647 AND s.replacement<>s.pull_request))`
 
 func (selection MergeSelection) args() ([]any, bool) {
 	values := []string{selection.AuthorityRevision, selection.IntakeConfiguration, selection.ExecutionProfile, selection.ReviewProfile, selection.ReviewConfiguration, selection.RecipeRevision}
@@ -209,9 +265,12 @@ func reportStrandings(ctx context.Context, tx *sql.Tx, limit int) ([]MergeStrand
 var ErrSupersession = errors.New("merge supersession journal denied")
 
 // BeginMergeSupersession moves the oldest publication stranded for at least
-// StrandingSettle, still stranded under selection, not waiting for a retry
-// (SupersessionRetry) and with no external review round in progress (it may
-// still push to the pull request), to intent, and returns it; ok is false when there is none. The caller must check
+// StrandingSettle (a retried one at once: its replacement is already
+// published and no rollback makes it selectable again), still stranded under
+// selection, not waiting for a retry (SupersessionRetry) and with no external
+// review round in progress (it may still push to the pull request), to
+// intent, and returns it with its replacement pull request when it is
+// retried; ok is false when there is none. The caller must check
 // MergeSupersessionLive immediately before each forge request and record
 // the outcome with FinishMergeSupersession.
 func (db *DB) BeginMergeSupersession(ctx context.Context, selection MergeSelection) (MergeStranding, bool, error) {
@@ -231,12 +290,13 @@ func (db *DB) BeginMergeSupersession(ctx context.Context, selection MergeSelecti
 		err := tx.QueryRowContext(ctx, `UPDATE merge_strandings m SET state='intent',started_at=clock_timestamp(),retry_at=NULL
  WHERE m.publication_id=(SELECT c.publication_id FROM merge_strandings c WHERE c.state='stranded'
    AND (c.retry_at IS NULL OR c.retry_at<=clock_timestamp())
-   AND c.first_observed_at<=clock_timestamp()-interval '`+strconv.Itoa(int(StrandingSettle/time.Second))+` seconds'
+   AND (c.reason='`+StrandedRetried+`' OR c.first_observed_at<=clock_timestamp()-interval '`+strconv.Itoa(int(StrandingSettle/time.Second))+` seconds')
    AND EXISTS(SELECT 1 FROM (`+strandedPublications+`) s WHERE s.publication_id=c.publication_id AND s.pull_request=c.pull_request AND s.branch=c.branch)
    AND NOT EXISTS(SELECT 1 FROM external_review_rounds o WHERE o.publication_id=c.publication_id AND o.state='planned')
    ORDER BY c.first_observed_at, c.publication_id LIMIT 1 FOR UPDATE SKIP LOCKED)
   AND m.state='stranded'
- RETURNING m.publication_id,m.repository,m.issue_number,m.pull_request,m.branch,m.reason,m.state`, args...).Scan(&s.PublicationID, &s.Repository, &s.Issue, &s.PullRequest, &s.Branch, &s.Reason, &s.State)
+ RETURNING m.publication_id,m.repository,m.issue_number,m.pull_request,m.branch,m.reason,m.state,
+  COALESCE((SELECT s.replacement FROM (`+strandedPublications+`) s WHERE s.publication_id=m.publication_id),0)`, args...).Scan(&s.PublicationID, &s.Repository, &s.Issue, &s.PullRequest, &s.Branch, &s.Reason, &s.State, &s.Replacement)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -327,7 +387,9 @@ func (db *DB) FinishMergeSupersession(ctx context.Context, s MergeStranding, out
 // generation under the current configuration (issue #1508). Binding the
 // generation (not a time comparison) makes one supersession authorize
 // exactly one re-delivery: once the next generation is recorded the head no
-// longer matches, whatever timestamps concurrent transactions recorded. It
+// longer matches, whatever timestamps concurrent transactions recorded.
+// A retried supersession (StrandedRetried) never matches: its publication is
+// by definition not the issue's current generation. It
 // reads only the stranding record's issue, generation and state and the
 // lineage columns the lane check already reads. A merge of any of the issue's work items ends
 // it: the issue is done, not stranded.

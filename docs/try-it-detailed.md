@@ -194,7 +194,12 @@ Every stop is fail-closed. The stage and diagnostic are shown in the row's
 label, next to its last bar, and in its events. Blocked or quarantined work
 also appears in "What is wrong now". The runtime does not start a second attempt by itself. To
 retry, remove the label, wait about 30 seconds (one intake poll) and add it
-again; the new label event becomes a fresh work item.
+again; the new label event becomes a fresh work item. When the earlier
+attempt left a pull request open (for example a merge stopped by
+`required-check-failed`), it stays open until the retry publishes its own
+pull request; the release manager then closes the earlier one with a comment
+that links the new one, so the issue has one open ai-sdlc pull request
+([retried publications](operations/merge-controller.md#retried-publications)).
 
 | You see | Meaning | What to do |
 |---|---|---|

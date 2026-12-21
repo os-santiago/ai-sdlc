@@ -127,6 +127,60 @@ branch, so it never collides with the closed pull request. An issue whose work
 merged is not delivered again. To keep a stranded pull request instead, merge
 it by hand before the settle period ends, or roll back the upgrade.
 
+### Retried publications
+
+A retry records the issue as a new intake generation (remove the trigger
+label, wait one intake poll, add it again; see
+[when it stops](../try-it-detailed.md#when-it-stops)). The new generation is
+generated, verified and reviewed again and publishes its own pull request on
+its own branch (publication branches are per candidate). The earlier
+generation's pull request, for example one whose merge stopped with
+`required-check-failed`, is no longer the issue's current generation: the
+merge loop never selects it, and it is not stranded for a configuration
+reason either (issue #1587).
+
+Each merge poll therefore also records, with reason `retried`, every
+published publication that is not its issue's current generation while a
+newer generation of the same repository and issue has published its own pull
+request (the replacement). Nothing is recorded while the retry has not
+published yet, so the earlier pull request stays open until a replacement
+exists, and an issue never has more than one open ai-sdlc pull request
+afterwards. A publication is never recorded `retried` while it is merged,
+while a merge request for it is queued or claimed, or while its merge outcome
+is unknown (an `uncertain` request or a merge effect neither acknowledged nor
+proven not sent): closing it then could race the merge or
+[merge reconciliation](merge-reconciliation.md).
+
+A retried publication is superseded on the same journal, write fence and forge
+checks as a stranded one, but without `store.StrandingSettle`: the
+replacement is already published and no rollback makes the earlier pull
+request selectable again. The release manager reads the pull request, which
+must still come from the publication branch the journal recorded, have the
+proven head and target `main`, so a pull request a person opened or pushed to
+is never written to. It then posts one fixed comment that links the
+replacement and closes the pull request without deleting its branch:
+
+```text
+ai-sdlc superseded this pull request: issue #15 was delivered again, and pull request #17 (https://github.com/<owner>/<repo>/pull/17) replaces it (reason `retried`). This pull request is closed without merging; its branch is kept.
+```
+
+The log line is `merge reconciliation: merge-stranded pull_request=16
+reason=retried`, then `merge reconciliation: stranding-superseded`; the
+counter is `ai_sdlc_merge_stranded_total{reason="retried"}`. The flow console
+shows no blocked event for a retried publication (its lane already stopped),
+only the stopped-safely `merge-superseded` outcome with reason `retried`. A
+retried supersession never makes the intake deliver the issue again: its
+record carries the earlier generation, which is not the issue's current one.
+
+The comment and the close are the same two forge requests (a comment on the
+pull request and a state change to closed), sent with the same merge
+credential, as a stranded supersession. No permission is added, and the
+publication writer still never closes, edits or deletes anything on the
+forge. A schema without migration 0089 refuses the `retried` reason: the
+stranding observation then stops safely each poll (`merge stranding
+reconciliation stopped safely`) and nothing is sent, so apply the migration
+with the release.
+
 `openshift up` refuses before any change while published ai-sdlc pull
 requests are still open (it lists them with the operator's `gh` credential,
 read-only), unless `--accept-stranding` acknowledges that they will be

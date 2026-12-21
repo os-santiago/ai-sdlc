@@ -17,7 +17,11 @@ import (
 // recorded under another configuration than the current merge selection is
 // never selected again. Strandings records each once and, after
 // store.StrandingSettle, supersedes its pull request so the intake delivers
-// the issue again under the current configuration.
+// the issue again under the current configuration. A retried publication
+// (store.StrandedRetried, issue #1587) is an earlier generation's pull
+// request a newer generation of the same issue replaced: it is superseded at
+// once, with a comment linking the replacement, so a retry never leaves two
+// open ai-sdlc pull requests for one issue.
 
 // StrandingJournal is the stranded publication journal (*store.DB).
 type StrandingJournal interface {
@@ -92,8 +96,14 @@ func StrandingLine(s store.MergeStranding) string {
 }
 
 // SupersessionBody is the fixed comment that closes a stranded pull
-// request. It is rendered only from the closed reason and the issue number.
+// request. It is rendered only from the closed reason, the issue number and,
+// for a retried publication, the repository and the replacement pull
+// request it links.
 func SupersessionBody(s store.MergeStranding) string {
+	if s.Reason == store.StrandedRetried {
+		return fmt.Sprintf("ai-sdlc superseded this pull request: issue #%d was delivered again, and pull request #%d (https://github.com/%s/pull/%d) replaces it (reason `%s`). "+
+			"This pull request is closed without merging; its branch is kept.", s.Issue, s.Replacement, s.Repository, s.Replacement, s.Reason)
+	}
 	what := map[string]string{
 		store.StrandedAuthority:           "the installation's signed authority policy",
 		store.StrandedIntake:              "the installation's intake configuration",
