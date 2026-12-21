@@ -1331,7 +1331,9 @@ def exported_within(listing: str, share: Path) -> list[str]:
         # exportfs escapes spaces and other characters as \ooo octal sequences.
         path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), token)
         try:
-            real = Path(path).resolve(strict=False).parts
+            # strict: a non-strict resolve hides I/O errors on a symlink and
+            # would fall back to the lexical form.
+            real = Path(path).resolve(strict=True).parts
         except (OSError, RuntimeError):
             raise SnoError(f"cannot resolve exported path {path}; the share is kept") from None
         if Path(path).parts[:len(share_parts)] == share_parts or real[:len(share_real)] == share_real:

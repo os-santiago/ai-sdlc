@@ -3,8 +3,10 @@ mode, credential handling. No libvirt, root or network access needed."""
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -786,20 +788,22 @@ class AuditRoundFourTest(unittest.TestCase):
             self.assertEqual(sno.created()["files"], [str(public)])
 
     def test_share_kept_while_a_nested_export_is_listed(self):
-        share = Path("/synthetic/nfs")
-        resolve = mock.patch.object(local_sno.Path, "resolve", lambda self, strict=False: self)
-        resolve.start()
-        self.addCleanup(resolve.stop)
-        cases = {"/synthetic/nfs/volume client(rw)": ["/synthetic/nfs/volume"],
-                 "/synthetic/nfs client(rw)": ["/synthetic/nfs"],
-                 "/synthetic/nfs-other client(rw)\n/synthetic/nf client(rw)": [],
-                 "/synthetic/nfs\\040x client(rw)": [],
-                 "/synthetic client(rw)": []}
-        for listing, expected in cases.items():
-            with self.subTest(listing=listing):
-                self.assertEqual(local_sno.exported_within(listing, share), expected)
-        with self.assertRaises(local_sno.SnoError):
-            local_sno.exported_within("garbled-line", share)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "synthetic"
+            share = root / "nfs"
+            for directory in (share / "volume", root / "nfs-other", root / "nf", root / "nfs x"):
+                directory.mkdir(parents=True)
+            cases = {f"{share}/volume client(rw)": [f"{share}/volume"],
+                     f"{share} client(rw)": [str(share)],
+                     f"{root}/nfs-other client(rw)\n{root}/nf client(rw)": [],
+                     f"{root}/nfs\\040x client(rw)": [],
+                     f"{root} client(rw)": []}
+            for listing, expected in cases.items():
+                with self.subTest(listing=listing):
+                    self.assertEqual(local_sno.exported_within(listing, share), expected)
+            for uncertain in ("garbled-line", f"{root}/does-not-exist client(rw)"):
+                with self.subTest(uncertain=uncertain), self.assertRaises(local_sno.SnoError):
+                    local_sno.exported_within(uncertain, share)
 
     def test_down_keeps_the_share_with_a_nested_export(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -844,6 +848,40 @@ class AuditRoundFiveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(local_sno.SnoError):
                 local_sno.exported_within("", Path(tmp) / "missing")
+
+
+class AuditRoundSixTest(unittest.TestCase):
+    """Codex audit of e41f657e: an I/O error while resolving an export alias
+    must keep the share (strict resolution)."""
+
+    def test_io_error_on_an_export_alias_keeps_the_share(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            cfg.nfs_dir.mkdir()
+            (cfg.nfs_dir / local_sno.NFS_MARKER).write_text("x")
+            (cfg.nfs_dir / "volume").mkdir()
+            alias = Path(tmp) / "alias"
+            alias.symlink_to(cfg.nfs_dir)
+            self.assertTrue((alias / "volume").samefile(cfg.nfs_dir / "volume"))
+            real_lstat = local_sno.os.lstat
+
+            def failing_lstat(path, *args, **kwargs):
+                if os.fspath(path) == str(alias):
+                    raise OSError(errno.EIO, "injected I/O error", str(path))
+                return real_lstat(path, *args, **kwargs)
+
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, ""),
+                             "firewall-cmd": (1, ""), "exportfs -s": (0, f"{alias}/volume *(ro)\n")})
+            err = io.StringIO()
+            with mock.patch.object(local_sno.shutil, "rmtree") as rmtree, \
+                    mock.patch.object(local_sno.os, "lstat", failing_lstat), \
+                    mock.patch.object(local_sno, "Host", return_value=host), \
+                    mock.patch.object(local_sno, "Config", return_value=cfg), \
+                    mock.patch("sys.stderr", new=err), redirect_stdout(io.StringIO()):
+                self.assertEqual(local_sno.main(["down", "--confirm", cfg.vm]), 1)
+            rmtree.assert_not_called()
+            self.assertIn(f"cannot resolve exported path {alias}/volume", err.getvalue())
+            self.assertTrue(cfg.nfs_dir.exists())
 
 
 class ScriptedHost(FakeHost):
