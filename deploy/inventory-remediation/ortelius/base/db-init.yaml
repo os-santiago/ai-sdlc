@@ -28,7 +28,10 @@ spec:
         - name: arangosh
           image: docker.io/library/arangodb@sha256:c9e1107262f21ebc3b09ac9b3b3dcf70ad99a29f65a3b88ec087bd5d886a2cec
           imagePullPolicy: IfNotPresent
-          command: ["arangosh", "--configuration", "/etc/ortelius-db-init/arangosh.conf", "--quiet",
+          # --configuration replaces the image's default arangosh.conf, which is the only place that
+          # sets the JavaScript startup directory; without it arangosh exits 1 with no output.
+          command: ["arangosh", "--configuration", "/etc/ortelius-db-init/arangosh.conf",
+                    "--javascript.startup-directory", "/usr/share/arangodb3/js",
                     "--javascript.execute", "/opt/ortelius-db-init/db-init.js"]
           env:
             - name: HOME

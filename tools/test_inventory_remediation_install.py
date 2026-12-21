@@ -283,6 +283,11 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn('args', container)
         self.assertEqual(container['command'][:3], ['arangosh', '--configuration',
                                                     '/etc/ortelius-db-init/arangosh.conf'])
+        # A custom --configuration drops the image default that names the JS startup directory;
+        # arangosh then exits 1 silently (seen live on OpenShift 4.21 with arangodb 3.12.14).
+        self.assertEqual(container['command'][3:5], ['--javascript.startup-directory',
+                                                     '/usr/share/arangodb3/js'])
+        self.assertNotIn('--quiet', container['command'])
         self.assertFalse([e for e in container.get('env', []) if 'valueFrom' in e])
         [volume] = [v for v in pod['volumes'] if v['name'] == 'connection']
         self.assertEqual(volume['secret'], {'secretName': 'arangodb', 'defaultMode': 0o440,
