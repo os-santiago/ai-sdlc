@@ -303,6 +303,8 @@ class OwnershipTest(unittest.TestCase):
             host = FakeHost()
             with self.assertRaises(local_sno.SnoError):
                 local_sno.LocalSno(cfg, host, local_sno.load_lock()).ensure_nfs()
+            self.assertFalse(cfg.nfs_dir.exists())  # refused before any change
+            self.assertEqual(host.calls, [])
 
 
 class PlanTest(unittest.TestCase):

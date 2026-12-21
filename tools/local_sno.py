@@ -635,16 +635,17 @@ class LocalSno:
         cfg = self.cfg
         if cfg.nfs_dir.exists() and not (cfg.nfs_dir / NFS_MARKER).exists():
             raise SnoError(f"{cfg.nfs_dir} exists without the local-sno marker; refusing to export it")
+        # Every ownership precondition is checked before the first change.
+        wanted = render_exports(cfg)
+        current = cfg.exports_file.read_text() if cfg.exports_file.exists() else None
+        if current is not None and not current.startswith(EXPORTS_HEADER):
+            raise SnoError(f"{cfg.exports_file} exists and is not owned by local-sno")
         if not cfg.nfs_dir.exists():
             self.make_dir(cfg.nfs_dir, 0o775)
             if not self.host.dry_run:
                 (cfg.nfs_dir / NFS_MARKER).write_text("owned by ai-sdlc deploy/local-sno\n")
                 os.chown(cfg.nfs_dir, 65534, 65534)
             self.record("nfs_dir", str(cfg.nfs_dir))
-        wanted = render_exports(cfg)
-        current = cfg.exports_file.read_text() if cfg.exports_file.exists() else None
-        if current is not None and not current.startswith(EXPORTS_HEADER):
-            raise SnoError(f"{cfg.exports_file} exists and is not owned by local-sno")
         if current != wanted:
             if self.host.dry_run:
                 self.log(f"PLAN: write {cfg.exports_file}: {wanted.splitlines()[1]}")
