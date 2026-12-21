@@ -727,7 +727,9 @@ class LocalSno:
             self.log("PLAN: " + " ".join(argv))
             return
         started = time.monotonic()
-        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # The agent installer runs `oc` (base ISO extraction, artifacts): the pinned one comes first.
+        env = dict(os.environ, PATH=f"{self.tool_dir()}{os.pathsep}{os.environ.get('PATH', '')}")
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         assert process.stdout is not None
         for line in process.stdout:
             self.log(redact(line.rstrip("\n")))

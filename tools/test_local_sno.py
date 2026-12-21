@@ -218,6 +218,19 @@ class CredentialTest(unittest.TestCase):
         self.assertEqual(local_sno.redact(line), local_sno.REDACTED)
         self.assertEqual(local_sno.redact("INFO Cluster is installed"), "INFO Cluster is installed")
 
+    def test_installer_output_redacted_and_pinned_oc_first_on_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = FakeHost()
+            sno = local_sno.LocalSno(config(Path(tmp)), host, local_sno.load_lock())
+            fake = mock.MagicMock()
+            fake.stdout = iter(['INFO password: "abc"\n', "INFO Cluster is installed\n"])
+            fake.wait.return_value = 0
+            with mock.patch.object(local_sno.subprocess, "Popen", return_value=fake) as popen:
+                sno.stream(["openshift-install", "agent", "wait-for"], timeout=60)
+            env = popen.call_args.kwargs["env"]
+            self.assertTrue(env["PATH"].startswith(str(sno.tool_dir()) + ":"))
+            self.assertEqual(host.lines, [local_sno.REDACTED, "INFO Cluster is installed"])
+
     def test_write_private_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "f"
