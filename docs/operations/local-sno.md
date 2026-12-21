@@ -188,7 +188,7 @@ gone, so after a partial `down` a new file at such a path is reported as kept,
 never deleted, on the retry. A failed re-export after the exports file is
 removed is remembered and retried first, and the share is deleted only once
 `exportfs -s` lists neither it nor any export below it (compared by path
-components; unexpected listing lines stop the removal). The two halves of the
+components, both as listed and after resolving symlinks; unexpected listing lines or an unresolvable path stop the removal). The two halves of the
 SSH key are tracked and retired separately.
 
 The state file also records the installation's identity (names, subnet, node

@@ -787,6 +787,9 @@ class AuditRoundFourTest(unittest.TestCase):
 
     def test_share_kept_while_a_nested_export_is_listed(self):
         share = Path("/synthetic/nfs")
+        resolve = mock.patch.object(local_sno.Path, "resolve", lambda self, strict=False: self)
+        resolve.start()
+        self.addCleanup(resolve.stop)
         cases = {"/synthetic/nfs/volume client(rw)": ["/synthetic/nfs/volume"],
                  "/synthetic/nfs client(rw)": ["/synthetic/nfs"],
                  "/synthetic/nfs-other client(rw)\n/synthetic/nf client(rw)": [],
@@ -810,6 +813,37 @@ class AuditRoundFourTest(unittest.TestCase):
                 local_sno.LocalSno(cfg, host, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
             rmtree.assert_not_called()
             self.assertTrue(cfg.nfs_dir.exists())
+
+
+class AuditRoundFiveTest(unittest.TestCase):
+    """Codex audit of 17f57b55: a symlinked parent gives the share two spellings."""
+
+    def test_canonical_spelling_of_a_nested_export_keeps_the_share(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_parent = Path(tmp) / "var-srv"
+            real_parent.mkdir()
+            link_parent = Path(tmp) / "srv"
+            link_parent.symlink_to(real_parent)
+            cfg = config(Path(tmp), nfs_dir=link_parent / "ai-sdlc-sno-nfs")
+            cfg.nfs_dir.mkdir()
+            (cfg.nfs_dir / local_sno.NFS_MARKER).write_text("x")
+            (cfg.nfs_dir / "volume").mkdir()
+            canonical = real_parent / "ai-sdlc-sno-nfs" / "volume"
+            self.assertTrue(canonical.samefile(cfg.nfs_dir / "volume"))
+            for listed in (cfg.nfs_dir / "volume", canonical):
+                with self.subTest(listed=str(listed)):
+                    host = FakeHost({"virsh -c qemu:///system list": (0, ""),
+                                     "virsh -c qemu:///system net-list": (0, ""), "firewall-cmd": (1, ""),
+                                     "exportfs -s": (0, f"{listed} *(ro)\n")})
+                    with mock.patch.object(local_sno.shutil, "rmtree") as rmtree, \
+                            redirect_stdout(io.StringIO()), self.assertRaises(local_sno.SnoError):
+                        local_sno.LocalSno(cfg, host, local_sno.load_lock()).down(plan=False, confirm=cfg.vm)
+                    rmtree.assert_not_called()
+
+    def test_unresolvable_share_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(local_sno.SnoError):
+                local_sno.exported_within("", Path(tmp) / "missing")
 
 
 class ScriptedHost(FakeHost):

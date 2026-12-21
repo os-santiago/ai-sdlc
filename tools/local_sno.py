@@ -1316,6 +1316,12 @@ def exported_within(listing: str, share: Path) -> list[str]:
     listing uncertain, which is an error (fail closed)."""
     found = []
     share_parts = Path(share).parts
+    try:
+        # Symlinked parents give one directory two spellings: compare both the
+        # listed and the resolved forms.
+        share_real = Path(share).resolve(strict=True).parts
+    except (OSError, RuntimeError):
+        raise SnoError(f"cannot resolve {share}; the share is kept") from None
     for line in listing.splitlines():
         if not line.strip():
             continue
@@ -1324,7 +1330,11 @@ def exported_within(listing: str, share: Path) -> list[str]:
             raise SnoError("unexpected `exportfs -s` output; the share is kept")
         # exportfs escapes spaces and other characters as \ooo octal sequences.
         path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), token)
-        if Path(path).parts[:len(share_parts)] == share_parts:
+        try:
+            real = Path(path).resolve(strict=False).parts
+        except (OSError, RuntimeError):
+            raise SnoError(f"cannot resolve exported path {path}; the share is kept") from None
+        if Path(path).parts[:len(share_parts)] == share_parts or real[:len(share_real)] == share_real:
             found.append(path)
     return found
 
