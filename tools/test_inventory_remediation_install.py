@@ -40,6 +40,7 @@ NETWORK = {'status': {'serviceNetwork': ['172.30.0.0/16'], 'clusterNetwork': [{'
 OWNED = {'ai-sdlc.io/installed-by': 'inventory-remediation'}
 ALIASES = {'pvc': 'persistentvolumeclaim'}
 MARKER = 'synthetic-stderr-marker-7f3a'
+OSV_FAILED = '{.status.conditions[?(@.type=="Failed")].status}'
 
 
 class Done:
@@ -152,7 +153,11 @@ class FakeKubectl(inst.Kubectl):
             data = re.fullmatch(r'\{\.data\.([A-Za-z0-9._-]+)\}', path)
             if data:
                 return Done(entry['data'].get(data.group(1), '') if entry else '')
-            return Done(self.answers.get((kind, name, path), ''))
+            answer = self.answers.get((kind, name, path), '')
+            if isinstance(answer, list):
+                # A sequence of answers, one per query; the last one repeats.
+                answer = answer.pop(0) if len(answer) > 1 else answer[0]
+            return answer if isinstance(answer, Done) else Done(answer)
         if verb in ('create', 'replace'):
             if self.fail_secret_writes and '"kind": "Secret"' in input:
                 return Done('', 1, 'error: rejected object %s' % MARKER)
@@ -725,6 +730,90 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('delete the Job and run apply again', err)
         self.assertNotIn('still running', stdout)
         self.assertNotIn('CronJob/osvdev-job', [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)])
+
+    def run_osv_wait(self, failed, succeeded, minutes='60'):
+        """apply with --osv-wait-minutes on a fake clock (each sleep advances it); returns the run, the
+        number of Failed-condition queries and the documents applied."""
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+        fake = FakeKubectl(TRIGGER_SECRETS, openshift_answers({
+            ('job', 'osvdev-initial-load', OSV_FAILED): failed,
+            ('job', 'osvdev-initial-load', '{.status.succeeded}'): succeeded}))
+        with mock.patch.object(inst.Installer, 'clock', staticmethod(lambda: now[0])), \
+                mock.patch.object(inst.Installer, 'sleep', staticmethod(sleep)):
+            code, stdout, err = run(APPLY + ['--osv-wait-minutes', minutes], fake)
+        queries = sum(1 for args, _ in fake.calls if 'jsonpath=' + OSV_FAILED in args)
+        kinds = [d['kind'] + '/' + d['metadata']['name'] for d in applied(fake)]
+        self.assertFalse([a for a, _ in fake.calls if 'wait' in a and 'job/osvdev-initial-load' in a],
+                         'the initial load is polled for both terminal states, not awaited for Complete only')
+        return code, stdout, err, queries, kinds, now[0]
+
+    def test_osv_wait_reports_an_already_failed_load_at_once(self):
+        code, stdout, err, queries, kinds, elapsed = self.run_osv_wait('True', '')
+        self.assertEqual(code, 1)
+        self.assertIn('Job ortelius/osvdev-initial-load failed', err)
+        self.assertIn('delete the Job and run apply again', err)
+        self.assertEqual(queries, 1)
+        self.assertEqual(elapsed, 0, 'a failed Job is not awaited')
+        self.assertNotIn('CronJob/osvdev-job', kinds)
+
+    def test_osv_wait_reports_a_load_that_fails_during_the_wait(self):
+        code, stdout, err, queries, kinds, elapsed = self.run_osv_wait(['', '', '', 'True'], '')
+        self.assertEqual(code, 1)
+        self.assertIn('Job ortelius/osvdev-initial-load failed', err)
+        self.assertIn('delete the Job and run apply again', err)
+        self.assertEqual(queries, 4)
+        self.assertLess(elapsed, 3600, 'the failure ends the wait before the deadline')
+        self.assertNotIn('still running', stdout)
+        self.assertNotIn('CronJob/osvdev-job', kinds)
+
+    def test_osv_wait_timeout_leaves_a_running_load_for_a_later_apply(self):
+        code, stdout, err, queries, kinds, elapsed = self.run_osv_wait('', '')
+        self.assertEqual(code, 0, err)
+        self.assertIn('initial OSV load still running', stdout)
+        self.assertIn('run apply again after it completes', stdout)
+        self.assertGreater(queries, 1)
+        self.assertEqual(elapsed, 3600)
+        self.assertNotIn('CronJob/osvdev-job', kinds)
+
+    def test_osv_wait_error_is_reported_and_adds_no_cronjob(self):
+        error = Done('', 1, 'error: the server was unable to return a response %s' % MARKER)
+        code, stdout, err, queries, kinds, _ = self.run_osv_wait(['', error], '')
+        self.assertEqual(code, 1)
+        self.assertIn('waiting for Job ortelius/osvdev-initial-load', err)
+        self.assertIn(MARKER, err, 'the kubectl error stays visible')
+        self.assertIn('run apply again once it completes', err)
+        self.assertEqual(queries, 2)
+        self.assertNotIn('CronJob/osvdev-job', kinds)
+
+    def test_osv_wait_applies_the_cronjob_once_the_load_completes(self):
+        code, stdout, err, queries, kinds, elapsed = self.run_osv_wait('', ['', '', '1'])
+        self.assertEqual(code, 0, err)
+        self.assertIn('incremental CronJob applied', stdout)
+        self.assertEqual(queries, 3)
+        self.assertLess(elapsed, 3600)
+        self.assertIn('CronJob/osvdev-job', kinds)
+
+    def test_every_in_cluster_ortelius_host_form_is_guarded(self):
+        objects = {('secret', 'elsewhere', 'ai-sdlc-github-client'): {}}
+        argv = ['plan', '--platform', 'openshift', '--components', 'lightwell-sim,trigger',
+                '--intake-login', 'intake-bot', '--trigger-namespace', 'elsewhere', '--ortelius-url']
+        for host in ('ortelius.ortelius', 'ortelius.ortelius.svc', 'ortelius.ortelius.svc.cluster.local',
+                     'ortelius.ortelius.', 'ortelius.ortelius.svc.', 'ortelius.ortelius.svc.cluster.local.',
+                     'Ortelius.ORTELIUS', 'ORTELIUS.ortelius.SVC.Cluster.Local', 'ortelius.ortelius.svc.corp.internal'):
+            for url in ('http://%s:8080' % host, 'http://%s' % host, 'https://user@%s:8443/api' % host):
+                with self.subTest(url=url):
+                    fake = FakeKubectl(objects, openshift_answers())
+                    code, _, err = run(argv + [url], fake)
+                    self.assertEqual(code, 1, err)
+                    self.assertIn('--trigger-namespace elsewhere cannot reach the in-cluster Ortelius API', err)
+                    self.assertEqual(fake.mutations(), [])
+        for url in ('http://ortelius.example.test:8080', 'http://ortelius.other:8080', 'http://ortelius:8080',
+                    'http://ortelius.ortelius.example.test'):
+            with self.subTest(url=url):
+                self.assertFalse(inst.in_cluster_ortelius(url))
 
     def test_loader_exceptions_need_known_cluster_networks(self):
         network = {'status': {'serviceNetwork': ['198.51.100.0/24'],

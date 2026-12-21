@@ -75,11 +75,16 @@ HOST = re.compile(r'(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-
 NAMESPACE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 SEED_SCHEMA = 'ai-sdlc.inventory-remediation-seed/v1'
 ROLLOUT_TIMEOUT = '900s'
+OSV_POLL_SECONDS = 20
 OWNED_KINDS = 'cronjob,job,deployment,statefulset,service,configmap,secret,networkpolicy'
 
 
 class InstallError(Exception):
     pass
+
+
+class JobFailed(InstallError):
+    """A Job reached its terminal Failed state."""
 
 
 def log(message):
@@ -307,7 +312,23 @@ def write_overlay(directory, resources, components=(), namespace=None, component
     return directory
 
 
+def in_cluster_ortelius(url):
+    """Whether url names the in-cluster Ortelius Service in any form cluster DNS resolves from another
+    namespace: ortelius.ortelius, .svc, .svc.<cluster domain> (cluster.local by default), in any case and with
+    or without the trailing root dot."""
+    try:
+        host = (urllib.parse.urlsplit(url.strip()).hostname or '').rstrip('.')
+    except ValueError:
+        return False
+    service = 'ortelius.%s' % ORTELIUS_NAMESPACE
+    return host in (service, service + '.svc') or host.startswith(service + '.svc.')
+
+
 class Installer:
+    # Injected by tests; the initial OSV load is polled, not awaited with kubectl wait (see wait_osv_initial_load).
+    clock = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
+
     def __init__(self, options, kubectl, workdir):
         self.o = options
         self.k = kubectl
@@ -334,9 +355,7 @@ class Installer:
                 raise InstallError('--intake-login must be the GitHub account of ai-sdlc-github-client (actorLogin)')
             if not NAMESPACE.fullmatch(self.o.trigger_namespace):
                 raise InstallError('invalid --trigger-namespace')
-            host = urllib.parse.urlsplit(self.o.ortelius_url).hostname or ''
-            in_cluster = 'ortelius.%s.svc' % ORTELIUS_NAMESPACE
-            if ((host == in_cluster or host.startswith(in_cluster + '.'))
+            if (in_cluster_ortelius(self.o.ortelius_url)
                     and self.o.trigger_namespace not in ORTELIUS_CLIENT_NAMESPACES):
                 raise InstallError('--trigger-namespace %s cannot reach the in-cluster Ortelius API: its NetworkPolicy '
                                    'api-ingress admits only %s' % (self.o.trigger_namespace,
@@ -693,21 +712,43 @@ class Installer:
         if not apply:
             return
         self.k.apply(self.rendered['ortelius-osv-initial-load'])
-        if self.o.osv_wait_minutes:
-            self.k('-n', ORTELIUS_NAMESPACE, 'wait', '--for=condition=complete', 'job/osvdev-initial-load',
-                   '--timeout=%ds' % (60 * self.o.osv_wait_minutes))
-        if self.k.jsonpath('job', 'osvdev-initial-load', '{.status.conditions[?(@.type=="Failed")].status}',
-                           ORTELIUS_NAMESPACE) == 'True':
-            raise InstallError('Job %s/osvdev-initial-load failed (no retries left): inspect it with kubectl -n %s '
-                               'describe job osvdev-initial-load and kubectl -n %s logs job/osvdev-initial-load, '
-                               'then delete the Job and run apply again to recreate it'
-                               % ((ORTELIUS_NAMESPACE,) * 3))
-        if self.k.jsonpath('job', 'osvdev-initial-load', '{.status.succeeded}', ORTELIUS_NAMESPACE) == '1':
+        if self.wait_osv_initial_load():
             self.k.apply(self.rendered['ortelius-osv-cronjob'])
             self.steps.append('initial OSV load complete; incremental CronJob applied')
         else:
             self.steps.append('initial OSV load still running (about 45 minutes): run apply again after it '
                               'completes to add the incremental CronJob (status shows progress)')
+
+    def osv_initial_load_complete(self):
+        """True when the initial OSV load Job completed, False while it runs; raises once it has failed."""
+        if self.k.jsonpath('job', 'osvdev-initial-load', '{.status.conditions[?(@.type=="Failed")].status}',
+                           ORTELIUS_NAMESPACE) == 'True':
+            raise JobFailed('Job %s/osvdev-initial-load failed (no retries left): inspect it with kubectl -n %s '
+                               'describe job osvdev-initial-load and kubectl -n %s logs job/osvdev-initial-load, '
+                               'then delete the Job and run apply again to recreate it'
+                               % ((ORTELIUS_NAMESPACE,) * 3))
+        return self.k.jsonpath('job', 'osvdev-initial-load', '{.status.succeeded}', ORTELIUS_NAMESPACE) == '1'
+
+    def wait_osv_initial_load(self):
+        """Watch both terminal states of the initial OSV load for up to --osv-wait-minutes: a failed Job is
+        reported at once (kubectl wait --for=condition=complete would sit out the whole timeout on it), a
+        Complete one returns True, and a Job still running at the deadline returns False. A kubectl error while
+        polling stops the run with that error; the incremental CronJob is applied only on True."""
+        if self.osv_initial_load_complete():
+            return True
+        deadline = self.clock() + 60 * self.o.osv_wait_minutes
+        while self.clock() < deadline:
+            self.sleep(max(0.0, min(OSV_POLL_SECONDS, deadline - self.clock())))
+            try:
+                if self.osv_initial_load_complete():
+                    return True
+            except JobFailed:
+                raise
+            except InstallError as error:
+                raise InstallError('waiting for Job %s/osvdev-initial-load: %s. The incremental CronJob was not '
+                                   'applied; check the Job with status, then run apply again once it completes'
+                                   % (ORTELIUS_NAMESPACE, error)) from error
+        return False
 
     def purge_bootstrap_log(self):
         """The backend prints the bootstrap password once, when it creates the admin user (upstream
