@@ -3086,6 +3086,68 @@ class ImageSBOMTests(unittest.TestCase):
                 outputs.append(Path(directory, 'work/sbom.cdx.json').read_bytes())
         self.assertEqual(len(set(outputs)), 1, 'compact, pretty and re-indented syft output give the same bytes')
 
+    def test_normalize_records_the_image_platform_from_the_pulled_config(self):
+        """The normalize step writes the image's os, architecture and variant
+        (its config, read by digest from the pulled layout) for an attach
+        that needs them (the OpenShift integrated registry's referrers
+        index). It is advisory: anything else writes no file, and the SBOM
+        is published as before."""
+        def image(config, config_bytes=None, manifest_change=None):
+            raw = config_bytes if config_bytes is not None else json.dumps(config, separators=(',', ':')).encode()
+            manifest = {'schemaVersion': 2, 'mediaType': OCI_MANIFEST,
+                        'config': {'mediaType': OCI_CONFIG, 'size': len(raw), 'digest': 'sha256:' + hashlib.sha256(raw).hexdigest()},
+                        'layers': []}
+            if manifest_change:
+                manifest_change(manifest)
+            body = json.dumps(manifest, separators=(',', ':')).encode()
+            return body, raw
+
+        def run(body, raw, store=None):
+            digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+            with tempfile.TemporaryDirectory() as directory:
+                blobs = Path(directory, 'work/oci/blobs/sha256')
+                blobs.mkdir(parents=True)
+                blobs.joinpath(digest.split(':')[1]).write_bytes(body)
+                config_digest = json.loads(body).get('config', {}).get('digest')
+                if isinstance(config_digest, str) and config_digest.startswith('sha256:') and '/' not in config_digest:
+                    blobs.joinpath(config_digest.split(':')[1]).write_bytes(raw if store is None else store)
+                layout = json.dumps({'schemaVersion': 2, 'manifests': [{'mediaType': OCI_MANIFEST, 'digest': digest,
+                                                                       'size': len(body)}]}, indent=3)
+                result, _ = self.sbom(directory, cyclonedx(self.NAME, digest), digest=digest, layout=layout)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(Path(directory, 'sha256').exists(), 'the SBOM is published either way')
+                self.assertFalse(Path(directory, 'work/image.platform.new').exists())
+                written = Path(directory, 'work/image.platform')
+                return (written.read_text() if written.exists() else None), result.stderr
+
+        base = {'architecture': 'amd64', 'os': 'linux', 'rootfs': {'type': 'layers', 'diff_ids': []}}
+        self.assertEqual(run(*image(base))[0], 'linux amd64')
+        self.assertEqual(run(*image(dict(base, architecture='arm64', variant='v8')))[0], 'linux arm64 v8')
+        for label, body_raw, store, message in (
+                ('no os', image({'architecture': 'amd64'}), None, 'names no plain os and architecture'),
+                ('empty architecture', image(dict(base, architecture='')), None, 'names no plain os and architecture'),
+                ('upper case', image(dict(base, os='Linux')), None, 'names no plain os and architecture'),
+                ('a space', image(dict(base, architecture='amd 64')), None, 'names no plain os and architecture'),
+                ('a line feed', image(dict(base, architecture='amd64\nx')), None, 'names no plain os and architecture'),
+                ('a non-string variant', image(dict(base, variant=8)), None, 'names no plain os and architecture'),
+                ('a repeated key', image(None, b'{"os":"linux","os":"windows","architecture":"amd64"}'), None, 'a repeated key'),
+                ('NaN', image(None, b'{"os":"linux","architecture":"amd64","x":NaN}'), None, 'a non-finite number'),
+                ('not an object', image(None, b'["linux"]'), None, 'not a JSON object'),
+                ('a config that is not its digest', image(base), b'{"os":"linux","architecture":"s390x"}', 'not its digest'),
+                ('a traversing config digest', image(base, manifest_change=lambda m: m['config'].__setitem__(
+                    'digest', 'sha256:../../etc/passwd')), None, 'a malformed digest'),
+                ('no config', image(base, manifest_change=lambda m: m.pop('config')), None, 'a malformed digest')):
+            with self.subTest(label=label):
+                platform, stderr = run(*body_raw, store=store)
+                self.assertIsNone(platform)
+                self.assertIn('No image platform', stderr)
+                self.assertIn(message, stderr)
+        # No blob at all (the layout of an earlier test): no file, no failure.
+        with tempfile.TemporaryDirectory() as directory:
+            result, _ = self.sbom(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(Path(directory, 'work/image.platform').exists())
+
     def test_sbom_step_holds_no_credential_and_turns_every_lookup_off(self):
         task = by_kind('Task')['oci-image-append']['spec']
         sbom = step('oci-image-append', 'sbom')

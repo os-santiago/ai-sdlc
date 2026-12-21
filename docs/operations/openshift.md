@@ -1092,6 +1092,14 @@ that holds the token after login lives on a memory-backed emptyDir that only
 those two steps mount, so the token never reaches the node's disk. The sbom
 step between them mounts no credential.
 
+The integrated registry has no referrers API and refuses the referrers
+index oras writes, because that index has no platform on its entry. In
+this mode the attach step therefore pushes the SBOM referrer alone and
+writes the `sha256-<image hex>` index itself, with the image's platform on
+the entry. The ImageStream of each module shows that tag next to
+`<commit>`. See
+[SBOM on the OpenShift integrated registry](tekton-ci.md#sbom-on-the-openshift-integrated-registry).
+
 To rotate the token, delete the Secret and run `helm upgrade` again (the
 installer's `local` or `openshift up` does this; on a chart that predates
 this change, apply the manifest above instead).
