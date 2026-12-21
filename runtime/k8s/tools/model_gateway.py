@@ -511,7 +511,17 @@ def write_termination(message, path=TERMINATION_LOG):
 def main():
     if len(os.environ.get("CODEX_WRAPPER_TOKEN", "")) < 32:
         raise RuntimeError("model client identity unavailable")
-    adapter = adapter_from_environ()
+    try:
+        adapter = adapter_from_environ()
+    except RuntimeError as error:
+        # Every configuration refusal is a fixed text (never a value), such
+        # as "model upstream CA bundle unavailable": name it in the
+        # termination message instead of the generic startup failure.
+        message = str(error)[:512]
+        print(json.dumps({"event": "model-gateway-exit", "reason": "model-gateway-configuration",
+                          "message": message}), flush=True)
+        write_termination(message)
+        raise
     tools = tool_allowlist()
     prompt_tokens, completion_tokens = envelope()
     stagger = stagger_seconds()

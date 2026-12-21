@@ -48,6 +48,12 @@ one that still does not fit is refused before
 anything is sent (``UpstreamRequestTooLarge``). An upstream refusal on size
 (HTTP 413, or a 400 recognizable as one) is retried once with the body
 compacted to three quarters of its size, inside the same call budget.
+
+An HTTPS upstream is verified against the image's system trust store, unless
+the installation declares a private CA bundle
+(``AI_SDLC_MODEL_UPSTREAM_CA_FILE``, ``upstream_tls_context``): that bundle is
+then the upstream connection's only trust pool. Hostname verification, TLS
+1.2 or later, no proxy and no redirects hold either way.
 """
 import http.client
 import ipaddress
@@ -55,6 +61,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -77,6 +84,11 @@ MODEL_ALIAS = re.compile(r"[A-Za-z0-9._:/-]{1,128}\Z")
 # Some models emit an inline reasoning block even with thinking disabled.
 THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.S)
 MAX_CREDENTIAL_BYTES = 4096
+# The installation's private CA bundle (tools/install_model_upstream_ca.py
+# validates it at install with the same bounds).
+UPSTREAM_CA_ENV = "AI_SDLC_MODEL_UPSTREAM_CA_FILE"
+MAX_CA_BUNDLE_BYTES = 65536
+MAX_CA_CERTIFICATES = 16
 # The upstream's largest request body, declared by the installation (optional;
 # issue #1015). Without it the gateway's own ceiling applies
 # (MAX_UPSTREAM_REQUEST_BYTES); a larger declaration is bounded by it. Below
@@ -1183,6 +1195,43 @@ def read_credential(path):
     return value
 
 
+def upstream_tls_context(path):
+    """The upstream connection's TLS context for a declared private CA
+    bundle: only the bundle's certificates are trusted (the system store is
+    never loaded), each one a trust anchor, so the root or the issuing
+    intermediate may be declared. The certificate must still be valid for
+    the URL's host. ``None`` (no bundle) keeps the default system trust. A
+    bundle that is unreadable, oversized, holds no certificate, holds a
+    certificate OpenSSL does not count as a CA, or holds anything but
+    certificates refuses to start; the error never carries its content."""
+    if not path:
+        return None
+    unavailable = RuntimeError("model upstream CA bundle unavailable")
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_CA_BUNDLE_BYTES + 1)
+    except OSError:
+        raise unavailable from None
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise unavailable from None
+    labels = re.findall(r"-----BEGIN ([A-Z0-9 ]+)-----", text)
+    if len(raw) > MAX_CA_BUNDLE_BYTES or not labels or set(labels) != {"CERTIFICATE"}:
+        raise unavailable
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # hostname check and CERT_REQUIRED
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        context.load_verify_locations(cadata=text)
+    except (ssl.SSLError, ValueError):
+        raise unavailable from None
+    stats = context.cert_store_stats()
+    if not 1 <= stats["x509"] <= MAX_CA_CERTIFICATES or stats["x509"] != len(labels) or stats["x509_ca"] != stats["x509"]:
+        raise unavailable
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    return context
+
+
 class _Deadline:
     """Shuts down the upstream socket at one total deadline, covering connect,
     TLS, headers and a slowly dripped body."""
@@ -1237,8 +1286,8 @@ class _HTTP(urllib.request.HTTPHandler):
 
 
 class _HTTPS(urllib.request.HTTPSHandler):
-    def __init__(self, deadline):
-        super().__init__()
+    def __init__(self, deadline, context=None):
+        super().__init__(context=context)
         self.deadline = deadline
 
     def https_open(self, req):
@@ -1335,19 +1384,21 @@ def size_refusal(failure, sent):
     return isinstance(head, bytes) and SIZE_REFUSAL.search(head) is not None
 
 
-def _exchange(url, payload, headers, seconds, read):
+def _exchange(url, payload, headers, seconds, read, context=None):
     """POST once with no proxy and no redirects, then ``read(response,
     deadline)``. One total deadline covers the whole call: a watchdog armed
     before connecting shuts the socket down. ``read`` ends early by raising
     ``_Stop``; the connection is then shut down before the error is raised.
     ``payload`` is the encoded body (``fit_payload``) or a value to encode; a
-    body over ``MAX_UPSTREAM_REQUEST_BYTES`` is never sent."""
+    body over ``MAX_UPSTREAM_REQUEST_BYTES`` is never sent. ``context`` is the
+    installation's private CA context (``upstream_tls_context``), or ``None``
+    for the system trust store."""
     raw = payload if isinstance(payload, bytes) else encode_payload(payload)
     if len(raw) > MAX_UPSTREAM_REQUEST_BYTES:
         raise UpstreamRequestTooLarge()
     call = urllib.request.Request(url, data=raw, method="POST", headers=dict(headers, **{"Content-Type": "application/json"}))
     deadline = _Deadline(seconds)
-    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}), _HTTP(deadline), _HTTPS(deadline))
+    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}), _HTTP(deadline), _HTTPS(deadline, context))
     deadline.timer.start()
     try:
         with opener.open(call, timeout=seconds) as response:
@@ -1427,9 +1478,9 @@ def _read_body(response, deadline):
     return body
 
 
-def post_json(url, payload, headers, seconds):
+def post_json(url, payload, headers, seconds, context=None):
     """POST once and return the bounded JSON answer (see ``_exchange``)."""
-    return json.loads(_exchange(url, payload, headers, seconds, _read_body))
+    return json.loads(_exchange(url, payload, headers, seconds, _read_body, context))
 
 
 class _Stream:
@@ -1622,11 +1673,11 @@ def _read_completion(response, deadline, rewrite=None):
     return _Stream(DegenerateGuard(), rewrite).read(response, deadline)
 
 
-def post_completion(url, payload, headers, seconds, rewrite=None):
+def post_completion(url, payload, headers, seconds, rewrite=None, context=None):
     """POST once and return the answer in the non-streaming shape, streamed
     and guarded when the upstream streams (see ``_exchange``)."""
     answer = _exchange(url, payload, headers, seconds,
-                       lambda response, deadline: _read_completion(response, deadline, rewrite))
+                       lambda response, deadline: _read_completion(response, deadline, rewrite), context)
     return answer.answer() if isinstance(answer, _Stream) else answer
 
 
@@ -1644,8 +1695,10 @@ class Adapter:
     name = ""
 
     def __init__(self, url="", model="", seconds=300, credential="", direct_answers=False, rewrite_guard=True,
-                 upstream_limit=MAX_UPSTREAM_REQUEST_BYTES):
+                 upstream_limit=MAX_UPSTREAM_REQUEST_BYTES, tls_context=None):
         self.url, self.model, self.seconds, self.credential = url, model, seconds, credential
+        # The installation's private CA trust (upstream_tls_context), or None.
+        self.tls_context = tls_context
         self.direct_answers, self.rewrite_guard = direct_answers, rewrite_guard
         self.upstream_limit = min(upstream_limit, MAX_UPSTREAM_REQUEST_BYTES)
 
@@ -1820,7 +1873,8 @@ class OpenAIAdapter(Adapter):
         call = self._call or _Call(deadline)
         while True:
             try:
-                answer = self.send(lambda body, left: post_completion(self.url, body, headers, left, call.rewrite),
+                answer = self.send(lambda body, left: post_completion(self.url, body, headers, left, call.rewrite,
+                                                                         self.tls_context),
                                    payload, results, max(deadline - time.monotonic(), 0.001), call)
             except DegenerateCompletion:
                 if call.degenerate_retries < DEGENERATE_RETRIES and deadline - time.monotonic() >= DEGENERATE_RETRY_MIN_SECONDS:
@@ -1925,7 +1979,7 @@ class AnthropicAdapter(Adapter):
         results = [(block, "content") for turn in payload["messages"] for block in turn["content"]
                    if block.get("type") == "tool_result"]
         headers = {"x-api-key": self.credential, "anthropic-version": self.version}
-        answer = self.send(lambda body, left: post_json(self.url, body, headers, left),
+        answer = self.send(lambda body, left: post_json(self.url, body, headers, left, self.tls_context),
                            payload, results, seconds, self._call or _Call(time.monotonic() + seconds))
         if not isinstance(answer, dict) or answer.get("role") != "assistant" or not isinstance(answer.get("content"), list):
             raise ValueError("invalid completion")
@@ -1978,7 +2032,13 @@ def adapter_from_environ(environ=os.environ):
     direct = environ.get("AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS", "false")
     if direct not in ("true", "false"):
         raise RuntimeError("model upstream unavailable")
-    return cls(url, model, int(seconds), credential, direct == "true", guard == "true", upstream_limit(environ))
+    # A private CA bundle only ever narrows HTTPS trust: with plain HTTP it
+    # would protect nothing, so that combination refuses to start.
+    ca_file = environ.get(UPSTREAM_CA_ENV, "")
+    if ca_file and urlsplit(url).scheme != "https":
+        raise RuntimeError("model upstream CA bundle unavailable")
+    return cls(url, model, int(seconds), credential, direct == "true", guard == "true", upstream_limit(environ),
+               upstream_tls_context(ca_file))
 
 
 def upstream_limit(environ=os.environ):

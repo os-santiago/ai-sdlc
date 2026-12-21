@@ -28,7 +28,7 @@ a personal Codex CLI login can keep `install.codexAuthFile`.
 |---|---|
 | API | OpenAI **Chat Completions**: `POST /v1/chat/completions` with streaming (`stream: true`, server-sent events) and `stream_options.include_usage`, OpenAI **tool calling** (`tools` in, `tool_calls` out), `max_tokens`, `temperature` and `tool_choice`. Token `usage` in the answer is recommended; without it, the counts are estimated. |
 | Endpoint URL | `https://HOST/v1/chat/completions`. `HOST` is one lowercase, fully qualified DNS name; the port is 443 only (`:443` may be written). There is no path prefix, query, fragment or user info. The other accepted form is `http://PRIVATE-ADDRESS:PORT/v1/chat/completions`, with a literal RFC 1918 or ULA address (see [Private HTTP](#private-http-endpoints)). |
-| Certificate | Valid for `HOST` and issued by a public CA in the gateway image's system trust store. A private or self-signed CA is not supported. Redirects are refused, and proxy variables are ignored. |
+| Certificate | Valid for `HOST` and issued by a public CA in the gateway image's system trust store. A certificate from a private (internal) CA needs its CA certificates declared explicitly: see [Private CA](#private-ca-internal-endpoints). Redirects are refused, and proxy variables are ignored. |
 | Authentication | `Authorization: Bearer <token>`, or none. The token is one line of printable ASCII, without spaces, up to 4096 bytes. Other header styles (`api-key`, `x-api-key`) need a proxy. |
 | Model name | The `model` value your endpoint expects: 1 to 128 characters from letters, digits and `. _ : / -`. |
 | Speed | The startup benchmark must derive a per-call timeout within `seconds` (default 300) for 16,384 prompt tokens plus 4,096 answer tokens (8,192 with `--generation-answer-tokens 8192`). With the defaults, that takes roughly 25 output tokens per second or more ([Startup benchmark](model-gateway-adapters.md#startup-benchmark)). |
@@ -178,6 +178,90 @@ from a public CA:
 4. Revoke the old key. Calls that still use it fail with 401 until the
    gateways have rolled.
 
+## Private CA (internal endpoints)
+
+Some organizations serve their model endpoint inside the corporate network,
+for example an internal Models-as-a-Service reached over a VPN, with a
+certificate issued by the organization's own CA. The gateways reject such a
+certificate by default. Declare the CA explicitly:
+
+1. Get the CA certificates in PEM form from your PKI team or your
+   organization's published trust bundle. You need the CA that issued the
+   endpoint's certificate: its root, or the issuing intermediate. To see the
+   chain the endpoint presents (the issuer names, not a trust decision):
+
+   ```bash
+   openssl s_client -connect models.internal.example:443 -servername models.internal.example -showcerts </dev/null
+   ```
+
+   Do not take the trust anchor from that output on trust. Get it from a
+   source you already trust and compare its fingerprint
+   (`openssl x509 -in internal-ca.pem -noout -fingerprint -sha256`).
+
+2. Name the file next to the endpoint document:
+
+   ```json
+   "install": {"profile": "verification", "modelUpstream": "model/model-upstream.json",
+               "modelCredentialFile": "model/model-credential",
+               "modelUpstreamCaFile": "model/internal-ca.pem", "...": "..."}
+   ```
+
+   With `./install.sh plan` or `./install.sh local`, pass
+   `--model-upstream-ca-file model/internal-ca.pem`. The endpoint document
+   itself does not change, for example
+   `"url": "https://models.internal.example/v1/chat/completions"`. When the
+   name resolves to a private address from the pods (typical behind a VPN),
+   put that one address in `cidr`, as in
+   [example (b)](#b-openshift-ai-or-vllm-in-the-cluster).
+
+What the option does:
+
+- **Exclusive trust for this connection only.** The bundle replaces the
+  system trust store for the gateways' upstream connection and for the
+  installer's preflight probe. It is not added to the system store: the
+  endpoint is trusted only through the CA you declared, so a certificate from
+  any public CA is refused for it. No other connection, in the gateways or
+  anywhere else, changes its trust. Each certificate in the bundle is a trust
+  anchor, so declaring the issuing intermediate alone narrows trust further.
+- **Unchanged checks.** The certificate must still be valid for the URL's
+  host name. TLS 1.2 or later, no redirects, and no proxies still apply.
+- **Validated before any effect.** The file must be PEM text holding only
+  `CERTIFICATE` blocks, at most 16 certificates and 64 KiB, each an X.509
+  certificate with `basicConstraints CA:TRUE`, without duplicates. A private
+  key, any other PEM block, a server (non-CA) certificate, DER or other
+  content is refused with a message that names the problem and the
+  certificate's position, never the content. The model upstream must be
+  `https://`. `./install.sh plan` runs the same validation and reports the
+  bundle in `modelUpstream.caBundle`.
+- **Delivery.** The chart renders the bundle into the ConfigMap
+  `ai-sdlc-model-upstream-ca` in `ai-sdlc-runtime` (CA certificates are
+  public, so it is not a Secret). The ConfigMap is mounted read-only only into
+  the `model-gateway` containers of the worker and the verifier. Its SHA-256
+  is a pod-template annotation, so replacing the file and rerunning `up` (or
+  `local`) rolls the gateways. It is also recorded in `installation.json`:
+
+  ```json
+  "modelUpstreamCA": {"configMap": "ai-sdlc-model-upstream-ca", "sha256": "3f1c...", "certificates": 1}
+  ```
+
+- **Rotation.** Before the endpoint switches to a certificate from a new CA,
+  put both CAs in the file, rerun `up`, switch the endpoint, then remove the
+  old CA and rerun `up`. Removing `install.modelUpstreamCaFile` returns the
+  gateways to the system trust store.
+
+A gateway whose bundle is unreadable or invalid does not start. Its
+termination message is `model upstream CA bundle unavailable`.
+`./install.sh doctor --probe-model-upstream` does not read the bundle, so it
+skips its host probe with `model-upstream-private-ca`, and the gateways'
+startup benchmark checks the endpoint from the cluster.
+
+Not covered: the model-upstream runtime switch and release refresh upgrades
+(`tools/*runtime_upgrade.py`) do not carry a bundle. A release refresh of an
+installation with a bundle is refused, because its recorded model upstream
+differs; rerun `up` instead. In-cluster Services signed by the OpenShift
+service CA are tracked in
+[#1305](https://github.com/os-santiago/ai-sdlc/issues/1305).
+
 ## Network: egress and allowlists
 
 - **From the cluster.** Only the worker and verifier pods, which run the
@@ -292,7 +376,7 @@ in a **call** (the gateway's `model-call` event, `reason` and
 | `timeout` (probe) or `deadline` (call) | The endpoint is unreachable, overloaded or too slow for the window | Check the address and firewalls. Raise `seconds` and `callSeconds` within their bounds, or use a faster model. |
 | `model-benchmark-failed: model too slow ...` | The derived timeout exceeds `seconds` | Use a faster model, or raise `seconds` (up to 570). |
 | `model-benchmark-failed: model did not propose a valid tool call` | Tool calling is off or unsupported | Enable tool calling on the server or choose another model. |
-| `tls` | Certificate not valid for the name, or from a private CA | Use a certificate from a public CA. |
+| `tls` | Certificate not valid for the name, from a private CA that is not declared, or, with a declared bundle, not issued by a CA in it | Use a certificate valid for the name. For a private (internal) CA, pass its CA certificates with `install.modelUpstreamCaFile` (`--model-upstream-ca-file`); with a bundle already set, include the CA that issued the server certificate (see [Private CA](#private-ca-internal-endpoints)). |
 | `name-resolution` | The installer host cannot resolve the name | Fix DNS, or skip the probe when only the cluster can resolve it (`install.skipModelProbe` on OpenShift, `--skip-model-probe` with `local`). |
 | `Exact reviewed model upstream document required: ...` or `... bounded settings: ...` | The document is invalid | The message names the missing, unknown or out-of-range field and its bound. |
 

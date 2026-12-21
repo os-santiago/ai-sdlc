@@ -50,6 +50,7 @@ import kind_nodes
 import host_resources
 import install_model_bridge
 import install_model_probe
+import install_model_upstream_ca
 import tekton_ci_install
 import delivery_registry
 import storage_options
@@ -1089,6 +1090,7 @@ def _main(argv, stack):
     parser.add_argument('--model-upstream', type=Path, help='Reviewed OpenAI-compatible model service document: plain HTTP to a private address or HTTPS to a DNS name (see docs/operations/model-gateway-adapters.md)')
     parser.add_argument('--skip-model-probe', action='store_true', default=None, help='Do not probe the --model-upstream from this host before applying the chart (docs/operations/model-gateway-adapters.md#model-upstream-availability); for a host that cannot reach an upstream the cluster can, such as an air-gapped host; local then applies the chart even when the upstream does not answer')
     parser.add_argument('--bridge-config', type=Path, help='Local model service configuration (tools/local_model_service/README.md) that the installer may update: after the kind cluster exists and before the chart, the node addresses are added to its allowedClients (a regular file you own, serving the --model-upstream address and port; docs/quickstart.md#local-model-bridge); requires local with --model-upstream on kind')
+    parser.add_argument('--model-upstream-ca-file', type=Path, help='PEM file of the CA certificates (basicConstraints CA:TRUE, no keys, at most 16 and 64 KiB) that issued an https:// --model-upstream certificate from a private CA; it becomes the only trust pool of the model gateways\' upstream connection and of the preflight probe, delivered as the ConfigMap ai-sdlc-model-upstream-ca (docs/operations/bring-your-own-model.md#private-ca-internal-endpoints); requires plan or local with --model-upstream')
     parser.add_argument('--model-credential-file', type=Path, help='File with the model service bearer token (one line); stored in the installer-owned Secret ai-sdlc-model-upstream-credential and sent only by the gateways; requires --model-upstream on a local candidate or verification installation')
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
@@ -1388,6 +1390,9 @@ def _main(argv, stack):
                          'credential and sends no model request, so leave the file out of plan')
     if args.model_credential_file is not None and (args.model_upstream is None or args.configure_prepared):
         raise ValueError('--model-credential-file requires --model-upstream (not a prepared configuration)')
+    if args.model_upstream_ca_file is not None and (args.model_upstream is None or args.command not in ('plan', 'local')
+                                                    or args.configure_prepared):
+        raise ValueError('--model-upstream-ca-file requires plan or local with --model-upstream (not a prepared configuration)')
     if args.bridge_config is not None and (args.model_upstream is None or args.command != 'local'
                                            or args.platform != 'kind' or args.configure_prepared):
         raise ValueError('--bridge-config requires local with --model-upstream on the kind platform')
@@ -1465,8 +1470,10 @@ def _main(argv, stack):
                                                           generation_answer_tokens=args.generation_answer_tokens, verdict_reask=bool(args.review_verdict_reask),
                                                           verification_repair=bool(getattr(args, 'verification_repair', None)))
         if args.model_upstream is not None:
-            candidate_install.apply_model_upstream(execution_values, args.model_upstream,
-                                                   credential=args.model_credential_file is not None)
+            candidate_install.apply_model_upstream(
+                execution_values, args.model_upstream, credential=args.model_credential_file is not None,
+                ca_bundle=install_model_upstream_ca.read_bundle(args.model_upstream_ca_file)
+                if args.model_upstream_ca_file is not None else None)
         if generation_tools is not None:
             sandbox_tool_default = (args.generation_tool_seconds is None
                                     and candidate_install.vm_sandbox_runtime(args.platform, runtime_class))
@@ -2267,6 +2274,10 @@ def _main(argv, stack):
               **({'vulnerabilityIntake': vulnerability_intake} if vulnerability_intake else {}),
               **({'generatorTools': generator_tools_report} if generation_tools else {}),
               **({'modelUpstreamProbe': model_probe_report} if model_probe_report else {}),
+              # Only with --model-upstream-ca-file: the installed private CA
+              # bundle's digest, so a rotation is visible (#1594).
+              **({'modelUpstreamCA': install_model_upstream_ca.report(model_gateway['upstream']['caBundle'])}
+                 if model_gateway and model_gateway['upstream'].get('caBundle') else {}),
               **({'modelBridge': bridge_report} if bridge_report else {}),
               **({'repositoryManager': repository_manager_report} if repository_manager_report else {}),
               **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),

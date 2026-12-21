@@ -484,14 +484,21 @@ def gateway_configuration(deployments):
                                 'model': env.get('AI_SDLC_MODEL_UPSTREAM_MODEL'),
                                 'seconds': env.get('AI_SDLC_MODEL_UPSTREAM_SECONDS'),
                                 'directAnswers': env.get('AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS') == 'true',
-                                'credential': CREDENTIAL_FILE_ENV in env}
+                                'credential': CREDENTIAL_FILE_ENV in env,
+                                # A private CA bundle (#1594) the doctor does not read.
+                                'privateCA': PRIVATE_CA_ENV in env}
     return configured
 
 
+PRIVATE_CA_ENV = 'AI_SDLC_MODEL_UPSTREAM_CA_FILE'
+PRIVATE_CA = 'model-upstream-private-ca'
 TARGET_MISMATCH = 'model-upstream-target-mismatch'
 TARGET_UNSAFE = 'model-upstream-target-unsafe'
 SKIP_REMEDIES = {
     install_model_probe.CREDENTIAL_UNAVAILABLE: 'pass --model-credential-file to probe it from the host',
+    PRIVATE_CA: ('the gateways trust only the installation\'s private CA bundle (ConfigMap '
+                 'ai-sdlc-model-upstream-ca), which the doctor does not read, so a host probe would not test the same '
+                 'trust; the gateways\' startup benchmark checks the endpoint from the cluster'),
     TARGET_MISMATCH: ('the gateways call another url or model than the installation recorded; review the worker and '
                       'verifier Deployments, then ' + LOCAL_REMEDY),
     TARGET_UNSAFE: ('the gateways call an endpoint outside the reviewed forms (HTTPS to a DNS name, or plain HTTP to '
@@ -527,6 +534,8 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
               'directAnswers': bool(upstream.get('directAnswers'))}
     if not install_model_probe.safe_target(target['url']):
         return {'status': 'skipped', 'reason': TARGET_UNSAFE}
+    if upstream.get('privateCA'):
+        return {'status': 'skipped', 'reason': PRIVATE_CA}
     credential = None
     if upstream.get('credential'):
         if credential_file is None:

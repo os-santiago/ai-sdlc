@@ -109,7 +109,7 @@ installation report that is unreadable or names another cluster fails
 | `cluster-egress` | from each kind node container: `getent hosts api.github.com` and one bounded HTTPS request to `https://api.github.com/zen` | `egress-ok` | `egress-not-checked` | `egress-dns-failed`, `egress-blocked` |
 | `runtime-workloads` | Deployments and StatefulSets in `ai-sdlc-runtime` | `runtime-workloads-available` | | `runtime-workloads-unavailable`, `runtime-not-installed` |
 | `runtime-images` | the six component Deployments against the recorded image lock digests | `image-digests-match` | `image-lock-not-recorded` | `image-digest-drift` |
-| `model-upstream` | the `model-gateway` containers' configuration (plain env values in the worker and verifier Deployments) and their state in `kubectl get pods`; with `--probe-model-upstream`, one request from the host | `model-gateway-running`, `model-gateway-recovered`, `model-upstream-reachable`, `model-gateway-not-installed` | `model-gateway-restarted`, `model-upstream-credential-unavailable`, `model-upstream-ambiguous`, `model-upstream-not-configured` | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-not-ready`, `model-upstream-target-mismatch`, `model-upstream-target-unsafe` |
+| `model-upstream` | the `model-gateway` containers' configuration (plain env values in the worker and verifier Deployments) and their state in `kubectl get pods`; with `--probe-model-upstream`, one request from the host | `model-gateway-running`, `model-gateway-recovered`, `model-upstream-reachable`, `model-gateway-not-installed` | `model-gateway-restarted`, `model-upstream-credential-unavailable`, `model-upstream-private-ca`, `model-upstream-ambiguous`, `model-upstream-not-configured` | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-not-ready`, `model-upstream-target-mismatch`, `model-upstream-target-unsafe` |
 | `flow-console` | its Deployment and ready EndpointSlice endpoints, when installed | `console-serving`, `console-not-enabled` | | `console-missing`, `console-not-ready`, `console-no-endpoints` |
 | `tekton-ci` | the Tekton controllers, hardened flags, pipelines and tasks (the same observation as `status --tekton-ci`), when installed | `tekton-ready`, `tekton-not-enabled` | | `tekton-not-ready` |
 | `repository-manager` | the in-cluster Nexus Deployment and the consumer contract ConfigMap name, when configured | `repository-manager-ready`, `repository-manager-not-enabled` | | `repository-manager-missing`, `repository-manager-not-ready`, `repository-manager-contract-missing` |
@@ -172,6 +172,11 @@ fails with `model-upstream-unavailable`. A reachable one gives
 `--model-credential-file`. Without it the probe is skipped with
 `model-upstream-credential-unavailable`, because the doctor never reads the
 Secret.
+If the gateways trust a
+[private CA bundle](bring-your-own-model.md#private-ca-internal-endpoints),
+the probe is skipped with `model-upstream-private-ca`: the doctor does not
+read the bundle, so a host probe would not test the gateways' trust. Their
+startup benchmark checks the endpoint from the cluster.
 
 The probe target comes from the live Deployment, which anyone able to patch it
 could redirect. The doctor therefore probes only the reviewed endpoint forms
