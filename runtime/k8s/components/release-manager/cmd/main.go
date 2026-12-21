@@ -684,11 +684,11 @@ func (g gateInfraRetry) Classify(ctx context.Context, e mergegate.Expected) (che
 	if err != nil {
 		return checkretry.Classification{}, checkretry.ErrUnavailable
 	}
-	runs, err := g.gates.FailedRuns(ctx, e, p)
+	runs, checks, err := g.gates.FailedRuns(ctx, e, p)
 	if err != nil {
 		return checkretry.Classification{}, checkretry.ErrUnavailable
 	}
-	return g.client.Classify(ctx, e, runs)
+	return classified(ctx, g.client, e, runs, checks)
 }
 
 // ClassifyNonRequired classifies the failed checks that are not required of
@@ -700,11 +700,21 @@ func (g gateInfraRetry) ClassifyNonRequired(ctx context.Context, e mergegate.Exp
 	if err != nil {
 		return checkretry.Classification{}, checkretry.ErrUnavailable
 	}
-	runs, err := g.gates.FailedNonRequiredRuns(ctx, e, p)
+	runs, checks, err := g.gates.FailedNonRequiredRuns(ctx, e, p)
 	if err != nil {
 		return checkretry.Classification{}, checkretry.ErrUnavailable
 	}
-	return g.client.Classify(ctx, e, runs)
+	return classified(ctx, g.client, e, runs, checks)
+}
+
+// classified classifies listed failed runs and binds the result, also one
+// returned with an error, to the checks digest of the snapshot they were
+// listed from, so the merge controller decides on it only with that
+// snapshot's observation (issue #1589).
+func classified(ctx context.Context, client *checkretry.Client, e mergegate.Expected, runs []mergegate.FailedRun, checks string) (checkretry.Classification, error) {
+	cls, err := client.Classify(ctx, e, runs)
+	cls.ChecksSHA256 = checks
+	return cls, err
 }
 
 func (g gateInfraRetry) Rerun(ctx context.Context, c checkretry.Classification) error {

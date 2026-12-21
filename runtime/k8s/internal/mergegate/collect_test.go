@@ -278,7 +278,7 @@ func fixtureAPIFor(t *testing.T, mode string, expected Expected, parents map[str
 				runs[0]["head_sha"] = strings.Repeat("e", 40)
 			case "failed-optional":
 				runs = append(runs, map[string]any{"id": 10, "name": "optional", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "failure"})
-			case "optional-failed-for-good", "optional-failed-status-failed", "optional-failed-required-pending", "optional-failed-required-failed", "optional-failed-other-pending", "optional-failed-rerun-pending", "optional-failed-newer-cancelled", "optional-failed-other-passed":
+			case "optional-failed-for-good", "optional-failed-status-failed", "optional-failed-required-pending", "optional-failed-required-failed", "optional-failed-other-pending", "optional-failed-rerun-pending", "optional-failed-newer-cancelled", "optional-failed-other-passed", "optional-failed-rotating":
 				// Issue #1502: CodeQL default setup's analysis job failed
 				// (not required); its neutral summary check and a skipped
 				// check pass.
@@ -299,10 +299,26 @@ func fixtureAPIFor(t *testing.T, mode string, expected Expected, parents map[str
 					runs = append(runs, map[string]any{"id": 13, "name": "Analyze (java-kotlin)", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "cancelled", "completed_at": "2026-12-03T10:09:00Z"})
 				case "optional-failed-other-passed":
 					runs = append(runs, map[string]any{"id": 13, "name": "Analyze (java-kotlin)", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "success", "completed_at": "2026-12-03T10:09:00Z"})
+				case "optional-failed-rotating":
+					// From the third read on (after one Collect), the
+					// failed run is replaced on the same head by a newly
+					// failed run (a person re-ran it and it failed again):
+					// same flags, another run and completion time.
+					if checkReads.Load() >= 2 {
+						runs[len(runs)-3]["id"], runs[len(runs)-3]["completed_at"] = 14, "2026-12-03T11:02:00Z"
+					}
 				}
 			}
 			if mode == "late-check" && checkReads.Load() > 0 {
 				runs[0]["conclusion"] = "failure"
+			}
+			if mode == "failed-check-rotating" {
+				// A required failure replaced, after one Collect, by a
+				// newly failed run of the same check.
+				runs[0]["conclusion"] = "failure"
+				if checkReads.Load() >= 2 {
+					runs[0]["id"], runs[0]["completed_at"] = 50, "2026-12-03T11:00:00Z"
+				}
 			}
 			if mode == "late-rerun" {
 				// A failure observed first, then re-run while the gate
@@ -525,6 +541,18 @@ func TestAuthenticatedGateTellsAConcludedFailureFromAPendingCheck(t *testing.T) 
 			if strings.Contains(string(raw), "requiredCheckFailed") != failed {
 				t.Fatal("observation shape", string(raw))
 			}
+			// FailedAt comes with the flag, from the same snapshot: the
+			// newest completion of the failed required check's runs.
+			want := time.Time{}
+			if failed {
+				want = time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+				if mode == "both-suites-failed" {
+					want = time.Date(2026, 12, 3, 10, 5, 0, 0, time.UTC)
+				}
+			}
+			if !r.FailedAt.Equal(want) || strings.Contains(string(raw), "failedAt") != failed {
+				t.Fatal("failure time", r.FailedAt, string(raw))
+			}
 		})
 	}
 	if slices.Contains(Reasons, ReasonRequiredCheckFailed) {
@@ -574,16 +602,71 @@ func TestAuthenticatedGateTellsANonRequiredFailureForGood(t *testing.T) {
 			if strings.Contains(string(raw), "nonRequiredCheckFailed") != held {
 				t.Fatal("observation shape", string(raw))
 			}
-			failed, err := c.FailedNonRequiredRuns(context.Background(), fixtureExpected(), PilotPolicy())
+			if held != !r.FailedAt.IsZero() && !r.RequiredCheckFailed {
+				t.Fatal("failure time", r.FailedAt)
+			}
+			failed, checks, err := c.FailedNonRequiredRuns(context.Background(), fixtureExpected(), PilotPolicy())
 			if !held {
-				if !errors.Is(err, ErrGate) || failed != nil {
+				if !errors.Is(err, ErrGate) || failed != nil || checks != "" {
 					t.Fatal("listed a head that is not held by a non-required failure", failed, err)
 				}
 				return
 			}
-			want := []FailedRun{{Context: "Analyze (java-kotlin)", AppID: 15368, ID: 10, CompletedAt: time.Date(2026, 12, 3, 10, 1, 0, 0, time.UTC)}}
+			at := time.Date(2026, 12, 3, 10, 1, 0, 0, time.UTC)
+			want := []FailedRun{{Context: "Analyze (java-kotlin)", AppID: 15368, ID: 10, CompletedAt: at}}
 			if err != nil || !slices.Equal(failed, want) {
 				t.Fatal("failed non-required runs", failed, err)
+			}
+			// The listing is bound to the observation by the checks
+			// digest of its one snapshot, and FailedAt is the newest
+			// failure's completion (the failed CodeQL analysis, not its
+			// later neutral summary).
+			if checks != r.ChecksSHA256 || !r.FailedAt.Equal(at) {
+				t.Fatal("listing not bound to the observation", checks, r.ChecksSHA256, r.FailedAt)
+			}
+		})
+	}
+}
+
+// Issue #1589 audit: a failed run replaced on the same head by a newly
+// failed run between the observation and the listing keeps the gate's flags
+// and head, but not its checks digest. Each listing returns the runs, the
+// judgement and the digest of one snapshot, so the caller sees that its
+// classification is not the observation's evidence; the replacement's own
+// observation carries the new run's completion time.
+func TestFailedRunListingsAreBoundToTheirSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		list func(*Client) ([]FailedRun, string, error)
+		id   int64
+		at   time.Time
+	}{
+		{"optional-failed-rotating", func(c *Client) ([]FailedRun, string, error) {
+			return c.FailedNonRequiredRuns(context.Background(), fixtureExpected(), PilotPolicy())
+		}, 14, time.Date(2026, 12, 3, 11, 2, 0, 0, time.UTC)},
+		{"failed-check-rotating", func(c *Client) ([]FailedRun, string, error) {
+			return c.FailedRuns(context.Background(), fixtureExpected(), PilotPolicy())
+		}, 50, time.Date(2026, 12, 3, 11, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			c, _ := fixtureAPI(t, tc.mode)
+			first, e := c.Collect(context.Background(), fixtureExpected(), PilotPolicy())
+			if e != nil || (!first.NonRequiredCheckFailed && !first.RequiredCheckFailed) || first.FailedAt.IsZero() {
+				t.Fatal("first observation", first, e)
+			}
+			failed, checks, err := tc.list(c)
+			if err != nil || len(failed) != 1 || failed[0].ID != tc.id || !failed[0].CompletedAt.Equal(tc.at) {
+				t.Fatal("listing", failed, err)
+			}
+			if checks == "" || checks == first.ChecksSHA256 {
+				t.Fatal("a replaced failed run kept the observation's digest", checks)
+			}
+			second, e := c.Collect(context.Background(), fixtureExpected(), PilotPolicy())
+			if e != nil || second.RequiredCheckFailed != first.RequiredCheckFailed || second.NonRequiredCheckFailed != first.NonRequiredCheckFailed {
+				t.Fatal("same flags", second, e)
+			}
+			if second.ChecksSHA256 != checks || !second.FailedAt.Equal(tc.at) {
+				t.Fatal("the listing's snapshot is not the replacement's observation", second, checks)
 			}
 		})
 	}

@@ -21,7 +21,7 @@ func (h *retryHarness) nonRequiredGate() {
 	h.r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
 		h.observations++
 		return mergegate.Observation{Expected: e, PolicySHA256: strings.Repeat("a", 64), ChecksSHA256: strings.Repeat("b", 64), ReviewsSHA256: strings.Repeat("c", 64),
-			NonRequiredCheckFailed: true, Reasons: []string{mergegate.ReasonChecksNotPassed, mergegate.ReasonNativeMergeNotReady}, ObservedAt: time.Now()}, nil
+			NonRequiredCheckFailed: true, Reasons: []string{mergegate.ReasonChecksNotPassed, mergegate.ReasonNativeMergeNotReady}, ObservedAt: time.Now(), FailedAt: h.failureTime()}, nil
 	})
 }
 
@@ -214,7 +214,7 @@ func TestMergeNonRequiredStopBindsAFreshObservation(t *testing.T) {
 	pending := false
 	h.r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
 		o := mergegate.Observation{Expected: e, PolicySHA256: strings.Repeat("a", 64), ChecksSHA256: strings.Repeat("b", 64), ReviewsSHA256: strings.Repeat("c", 64),
-			NonRequiredCheckFailed: true, Reasons: []string{mergegate.ReasonChecksNotPassed}, ObservedAt: time.Now()}
+			NonRequiredCheckFailed: true, Reasons: []string{mergegate.ReasonChecksNotPassed}, ObservedAt: time.Now(), FailedAt: h.failureTime()}
 		if pending {
 			o.NonRequiredCheckFailed = false
 		}

@@ -56,7 +56,9 @@ records the same kind of refusal with reason `non-required-check-infra-failure`
 or `non-required-check-failed`, bound to a gate that reports
 `nonRequiredCheckFailed`; the journal binds every refusal reason to its kind
 of gate, and a re-run record (of required checks or of checks that are not
-required) to exactly one kind. After the claim
+required) to exactly one kind. Every refusal and re-run record gate carries
+the failure's completion time (`failedAt`, from the same snapshot of the
+head's checks as its flag), and a ready gate never does. After the claim
 has settled, [merge reconciliation](merge-reconciliation.md) may resolve the
 effect of a failed request through `ResolveMergeEffect`, from a read-only forge
 observation only; the request stays failed and no merged record is written.

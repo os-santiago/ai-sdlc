@@ -21,8 +21,14 @@ var concludedFailure = map[string]bool{"failure": true, "timed_out": true, "acti
 // required check failed for good (requiredFailed). NonRequiredFailed: the
 // head is held only by checks that are not required and failed for good
 // (nonRequiredFailed), and every commit status passed (issue #1502).
+//
+// FailedAt is set with Failed or NonRequiredFailed: the newest completion
+// time of the runs that make the head fail for good (the failed required
+// checks, or the failed checks that are not required), so a caller's
+// windows come from the same validated read as the flag.
 type checkState struct {
 	Ready, Failed, NonRequiredFailed bool
+	FailedAt                         time.Time
 }
 
 // nonRequiredFailed reports whether the head's check runs are held only by
@@ -105,26 +111,60 @@ type checkRun struct {
 	App                      struct{ ID int64 }
 }
 
+// headSnapshot is one bounded read of the head's checks: the check runs
+// grouped by name, the state the gate judges from them and the commit
+// statuses, and the digest of exactly those reads (Observation.ChecksSHA256).
+// Every decision taken from the runs (the gate's flags, the failed runs
+// listed for classification, FailedAt) comes from the same snapshot, so a
+// caller can bind it to an earlier observation by the digest alone.
+type headSnapshot struct {
+	names  map[string][]checkRun
+	state  checkState
+	digest string
+}
+
 func (c *Client) checks(ctx context.Context, head string, required []RequiredCheck) (checkState, string, error) {
+	s, err := c.snapshot(ctx, head, required)
+	if err != nil {
+		return checkState{}, "", err
+	}
+	return s.state, s.digest, nil
+}
+
+// headRuns reads the head's check runs once and groups them by name. The
+// shape is refused unless every run is on the head, run IDs are unique and
+// every run of one name comes from one app.
+func (c *Client) headRuns(ctx context.Context, head string) ([]checkRun, map[string][]checkRun, error) {
 	var runs struct {
 		Total *int       `json:"total_count"`
 		Runs  []checkRun `json:"check_runs"`
 	}
 	if c.read(ctx, c.repoPath("/commits/"+head+"/check-runs?filter=latest&per_page=100"), nil, &runs) != nil || runs.Total == nil || *runs.Total < 0 || *runs.Total > 100 || len(runs.Runs) != *runs.Total || runs.Runs == nil {
-		return checkState{}, "", ErrGate
+		return nil, nil, ErrGate
 	}
-	ready, failed := true, false
 	names := map[string][]checkRun{}
 	ids := map[int64]bool{}
 	for _, r := range runs.Runs {
 		if r.ID <= 0 || r.Name == "" || len(r.Name) > 256 || r.HeadSHA != head || r.App.ID <= 0 || ids[r.ID] {
-			return checkState{}, "", ErrGate
+			return nil, nil, ErrGate
 		}
 		if existing := names[r.Name]; len(existing) > 0 && existing[0].App.ID != r.App.ID {
-			return checkState{}, "", ErrGate
+			return nil, nil, ErrGate
 		}
 		names[r.Name] = append(names[r.Name], r)
 		ids[r.ID] = true
+	}
+	return runs.Runs, names, nil
+}
+
+func (c *Client) snapshot(ctx context.Context, head string, required []RequiredCheck) (headSnapshot, error) {
+	list, names, err := c.headRuns(ctx, head)
+	if err != nil {
+		return headSnapshot{}, ErrGate
+	}
+	ready, failed := true, false
+	var failedAt time.Time
+	for _, r := range list {
 		if r.Status != "completed" || (r.Conclusion != "success" && r.Conclusion != "neutral" && r.Conclusion != "skipped") {
 			ready = false
 		}
@@ -143,6 +183,7 @@ func (c *Client) checks(ctx context.Context, head string, required []RequiredChe
 		// of one name has the same app, checked above).
 		if len(group) > 0 && group[0].App.ID == expected.AppID && requiredFailed(group) {
 			failed = true
+			failedAt = later(failedAt, newestCompletion(group))
 		}
 	}
 	var statuses struct {
@@ -154,12 +195,12 @@ func (c *Client) checks(ctx context.Context, head string, required []RequiredChe
 		}
 	}
 	if c.read(ctx, c.repoPath("/commits/"+head+"/status?per_page=100"), nil, &statuses) != nil || statuses.SHA != head || statuses.Total == nil || *statuses.Total < 0 || *statuses.Total > 100 || len(statuses.Statuses) != *statuses.Total || statuses.Statuses == nil {
-		return checkState{}, "", ErrGate
+		return headSnapshot{}, ErrGate
 	}
 	contexts := map[string]bool{}
 	for _, s := range statuses.Statuses {
 		if s.ID <= 0 || s.Context == "" || len(s.Context) > 256 || contexts[s.Context] {
-			return checkState{}, "", ErrGate
+			return headSnapshot{}, ErrGate
 		}
 		contexts[s.Context] = true
 		if s.State != "success" {
@@ -176,9 +217,35 @@ func (c *Client) checks(ctx context.Context, head string, required []RequiredChe
 		ready = false
 		statusesPassed = false
 	}
-	_, held := nonRequiredFailed(names, required)
-	return checkState{Ready: ready, Failed: failed, NonRequiredFailed: held && statusesPassed && !failed && !ready}, digest(struct {
+	state := checkState{Ready: ready, Failed: failed && !ready}
+	if optional, held := nonRequiredFailed(names, required); held && statusesPassed && !failed && !ready {
+		state.NonRequiredFailed = true
+		for _, name := range optional {
+			failedAt = later(failedAt, newestCompletion(names[name]))
+		}
+	}
+	if state.Failed || state.NonRequiredFailed {
+		state.FailedAt = failedAt
+	}
+	return headSnapshot{names: names, state: state, digest: digest(struct {
 		Runs     []checkRun
 		Statuses any
-	}{runs.Runs, statuses}), nil
+	}{list, statuses})}, nil
+}
+
+// newestCompletion is the completion time of the run requiredFailed judged
+// (newestRun), in UTC; zero when it cannot be read.
+func newestCompletion(group []checkRun) time.Time {
+	at, err := time.Parse(time.RFC3339, newestRun(group).CompletedAt)
+	if err != nil {
+		return time.Time{}
+	}
+	return at.UTC()
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }

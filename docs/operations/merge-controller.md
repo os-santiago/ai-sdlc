@@ -310,11 +310,13 @@ once (issue #1358). The step is deterministic, with no model involved:
     also runs) printing `wget: Failed to fetch` or `curl: Failed to fetch`
     for the Apache Maven distribution on Maven Central
     (`https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/<version>/apache-maven-<version>-bin.zip`,
-    or `repo1.maven.org`). A missing artifact (404), a refused credential, or
-    a 429 of a loopback or private repository does not match. The wrapper
-    prints the same line for a distribution URL that does not exist; a
-    candidate that pins one therefore costs one re-run, whose own failure is
-    refused or stopped like any other.
+    or `repo1.maven.org`), with nothing but whitespace after the URL. A
+    missing artifact (404), a refused credential, a 429 of a loopback or
+    private repository, or a wrapper line that names an HTTP status after
+    the URL (`(HTTP 404 Not Found)`, `(HTTP 403 Forbidden)`) does not match.
+    The wrapper prints the bare line for a distribution URL that does not
+    exist too; a candidate that pins one therefore costs one re-run, whose
+    own failure is refused or stopped like any other.
 
   The table's tests hold hard negatives of each kind next to the real
   Docker Hub 429 and repository 5xx logs. Version 3 (issues #1589 and
@@ -325,9 +327,10 @@ once (issue #1358). The step is deterministic, with no model involved:
   quarkus-super-heroes run 50433473963 (PR #116); real Quarkus test failures
   of the same repository are its negatives. A differential test compares it
   with version 2 over every fixture line and generated mutations (case,
-  spacing, tabs, quoting, escapes, indentation, malformed bytes): no line
-  version 2 matched changes, and only the intended 429 and wrapper lines
-  start matching. The failure counts as infrastructure
+  spacing, tabs, quoting, escapes, indentation, malformed bytes, a status
+  or text after the line): no line version 2 matched changes, and only the
+  intended 429 and wrapper lines start matching, judged by an oracle written
+  without the table's regular expressions. The failure counts as infrastructure
   only when every failed required check is a GitHub Actions job whose failed
   step matches a signature, and at most four of them failed. Anything else
   (a test failure, a compile error, a missing artifact, another app's check)
@@ -392,9 +395,24 @@ once (issue #1358). The step is deterministic, with no model involved:
   error waits too, for at most the 10-minute register window. A re-run that
   never showed by then is refused as `required-check-failed` with outcome
   `rerun-not-registered`.
-- **Gate changes.** A refusal or a record always binds a fresh observation
-  taken after the forge reads. A gate that turned ready or pending while the
-  logs were read is a wait, never a refusal.
+- **Gate changes.** Every decision is bound to the evidence it was taken
+  on (issue #1589). The windows count from the observation's own failure
+  time (`mergegate.Observation.FailedAt`: the newest completion of the
+  failed runs, from the same snapshot of the head's checks as the flag), so
+  a listing or log read that fails, and carries no time, still waits
+  within them. The failed runs are listed with the checks digest of the one
+  snapshot they come from (`mergegate.Client.FailedRuns` and
+  `FailedNonRequiredRuns`), and a classification is decided on only when
+  that digest is the observation's (`checksSHA256`): a failed run replaced
+  on the same head while the logs were read (same head, same flag, another
+  run) is a wait, outcome `classification-unavailable` with
+  `cause=evidence-changed`, and the next poll observes and classifies
+  again. A refusal, a stop or a record always binds a fresh observation
+  taken after the forge reads, and only while it has the classified
+  observation's head, flag and checks digest; a gate that turned ready,
+  pending or changed meanwhile is a wait, never a refusal. The refusal that
+  follows the [CI-failure repair](ci-failure-repair.md) hook binds a fresh
+  observation of the same checks digest in the same way.
 
 Each classification logs one bounded line made only of fixed values, for
 example:
@@ -475,7 +493,8 @@ signature table) and decides deterministically:
 |---|---|
 | Every failed check matched an infrastructure signature | The head's one re-run, recorded in the journal first (`required-check-infra-retry`, the same record, windows and backoff as a required check; a head has one re-run in total). A re-run that passes merges as usual. |
 | Infrastructure that the re-run cannot clear: GitHub cannot re-run the run (`cause=not-retryable`), the credential lacks Actions write (`cause=permission-actions-write`), the re-run failed again (`infra-retry-exhausted`), it never showed (`rerun-not-registered`), or the workflow run never completed (`cause=run-not-completed`) | Stop `merge-non-required-check-infra-failure`, reason `non-required-check-infra-failure`. |
-| No signature (a real finding), or a classification that cannot be read (for example `cause=permission-actions-read`) | The check still blocks: the publication waits (`merge-waiting-for-non-required-check`) for at most 60 minutes after the newest failure completed (`mergeflow.NonRequiredCheckFailedWindow`), so a person can re-run or fix it, then stops `merge-non-required-check-failed`, reason `non-required-check-failed`. |
+| No signature (a real finding), or a classification that cannot be read (for example `cause=permission-actions-read`, or a listing that timed out) | The check still blocks: the publication waits (`merge-waiting-for-non-required-check`) for at most 60 minutes after the newest failure completed (`mergeflow.NonRequiredCheckFailedWindow`, counted from the observation's `failedAt`), so a person can re-run or fix it, then stops `merge-non-required-check-failed`, reason `non-required-check-failed`. |
+| The failed runs listed are not the observation's (another checks digest) | Nothing is decided: a wait with `cause=evidence-changed`, and the next poll classifies again (see [gate changes](#infrastructure-retry)). |
 
 The policy never merges past a failed check: `strictChecks` declares that
 every reported check must pass, and a failed CodeQL analysis means the code
@@ -516,7 +535,8 @@ uniqueness index of 0080 already counts them as attempts), so it is listed in
 release older than this one reads either reason as a stop of its
 publication, the safe direction. It cannot decode the gate of a re-run record
 written for a check that is not required (`nonRequiredCheckFailed` is a field
-it does not know): if a required check of that head fails under it, its poll
+it does not know), nor any refusal or re-run record gate of this release,
+which carries `failedAt`: if a check of such a head fails under it, its poll
 stops safely (`merge-observation-unavailable`) until it is upgraded again.
 
 ## Stopping before the send

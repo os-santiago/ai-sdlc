@@ -85,7 +85,15 @@ func TestMatchLineV3(t *testing.T) {
 		"wget: Failed to fetch https://maven.acme.example/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip":                               "",
 		"wget: Failed to fetch https://repo.maven.apache.org/maven2/com/acme/app/1.0/app-1.0.jar":                                                                "",
 		"wget: Failed to fetch https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip.sha512":                     "",
-		"wget: Failed to fetch":                       "",
+		"wget: Failed to fetch": "",
+		// Issue #1589 audit: the distribution URL must end the line
+		// (trailing whitespace only). wget names a missing or forbidden
+		// distribution after the URL; that is no transient failure.
+		"wget: Failed to fetch https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip (HTTP 404 Not Found)": "",
+		"wget: Failed to fetch https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip (HTTP 403 Forbidden)": "",
+		"curl: Failed to fetch https://repo1.maven.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.tar.gz: 404":                      "",
+		"wget: Failed to fetch https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip, giving up":           "",
+		"wget: Failed to fetch https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip \t\r":                 "artifact-transfer",
 		"Failed to fetch apache-maven-3.10.1-bin.zip": "",
 	} {
 		if got := table.MatchLine(line, true); got != want {
@@ -113,9 +121,33 @@ func v2Table(t *testing.T) Table {
 // intendedV3 is the change v3 means to make: a Maven or Gradle transfer of a
 // public repository refused with 429, or the Maven wrapper's distribution
 // download from Maven Central. Only such lines may change their result.
-var intendedV3 = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(could not transfer artifact|could not (get|head) ').*(status code: 429|http status: 429|429 too many requests|received status code 429)`),
-	regexp.MustCompile(`(?i)(wget|curl): failed to fetch https://(repo\.maven\.apache\.org|repo1\.maven\.org)/maven2/org/apache/maven/apache-maven/`),
+var intendedV3 = []func(string) bool{
+	regexp.MustCompile(`(?i)(could not transfer artifact|could not (get|head) ').*(status code: 429|http status: 429|429 too many requests|received status code 429)`).MatchString,
+	mavenDistributionFetch,
+}
+
+// mavenDistributionFetch is the oracle of the wrapper download signature,
+// written without the table's regular expression: after "wget: failed to
+// fetch " or "curl: failed to fetch " comes one Maven Central URL of the
+// apache-maven binary distribution, and nothing but whitespace after it.
+func mavenDistributionFetch(line string) bool {
+	lower := strings.ToLower(line)
+	for _, tool := range []string{"wget: failed to fetch ", "curl: failed to fetch "} {
+		_, rest, ok := strings.Cut(lower, tool)
+		if !ok {
+			continue
+		}
+		url, tail, _ := strings.Cut(rest, " ")
+		url = strings.TrimRight(url, " \t\r\n\v\f")
+		if strings.TrimSpace(tail) != "" || strings.ContainsAny(url, " \t\r\n") {
+			continue
+		}
+		central := strings.HasPrefix(url, "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/") || strings.HasPrefix(url, "https://repo1.maven.org/maven2/org/apache/maven/apache-maven/")
+		if central && (strings.HasSuffix(url, "-bin.zip") || strings.HasSuffix(url, "-bin.tar.gz")) {
+			return true
+		}
+	}
+	return false
 }
 
 // mutations returns the line and generated variants: case flips, doubled
@@ -125,7 +157,8 @@ func mutations(line string) []string {
 	out := []string{line, strings.ToUpper(line), strings.ToLower(line), "    " + line, "\t" + line,
 		strings.ReplaceAll(line, " ", "  "), strings.ReplaceAll(line, " ", "\t"),
 		`"` + line + `"`, "'" + line + "'", strings.ReplaceAll(line, "/", `\/`),
-		"\xff" + line, line + "\xff", strings.ReplaceAll(line, ": ", ":"), strings.ReplaceAll(line, "429", "4 29")}
+		"\xff" + line, line + "\xff", strings.ReplaceAll(line, ": ", ":"), strings.ReplaceAll(line, "429", "4 29"),
+		line + " ", line + "\r", line + " (HTTP 404 Not Found)", line + " (HTTP 403 Forbidden)", line + ": 404", line + " 503"}
 	if n := len(line); n > 2 {
 		out = append(out, line[:n/2]+"\xc3"+line[n/2:], line[:n/2]+"~"+line[n/2+1:])
 	}
@@ -147,6 +180,8 @@ func TestV3DifferentialAgainstMain(t *testing.T) {
 		"Could not GET 'https://repo/a/b/1/b-1.pom'. Received status code 404 from server: Not Found",
 		"wget: Failed to fetch https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip",
 		"wget: Failed to fetch https://example.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip",
+		"wget: Failed to fetch https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip (HTTP 404 Not Found)",
+		"wget: Failed to fetch https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip (HTTP 403 Forbidden)",
 		"Expected status code <200> but was <429>.",
 		"Error response from daemon: 429 Too Many Requests",
 		"HTTP/1.1 429 Too Many Requests",
@@ -176,8 +211,8 @@ func TestV3DifferentialAgainstMain(t *testing.T) {
 					continue
 				}
 				intended := false
-				for _, re := range intendedV3 {
-					intended = intended || re.MatchString(line)
+				for _, match := range intendedV3 {
+					intended = intended || match(line)
 				}
 				if old != "" || got != "artifact-transfer" || !intended {
 					t.Errorf("v2 %q, v3 %q (killed=%v): %q", old, got, killed, line)

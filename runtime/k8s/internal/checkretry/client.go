@@ -81,6 +81,13 @@ const (
 // re-run of the run has started (Advanced). A classification returned with
 // an error carries only CompletedAt (zero when the failed runs were not
 // listed).
+//
+// ChecksSHA256 is the checks digest of the gate snapshot the failed runs
+// were listed from (mergegate.Client.FailedRuns), set by the caller that
+// listed them; Classify never sets it. The merge controller decides on a
+// classification only when it equals the digest of the observation it
+// decides on (issue #1589): otherwise the runs it read are not that
+// observation's evidence.
 type Classification struct {
 	Signature     string
 	Cause         string
@@ -88,6 +95,7 @@ type Classification struct {
 	Current       []mergegate.RunAttempt
 	RunsCompleted bool
 	CompletedAt   time.Time
+	ChecksSHA256  string
 }
 
 // Advanced reports whether a re-run of a recorded workflow run has started:

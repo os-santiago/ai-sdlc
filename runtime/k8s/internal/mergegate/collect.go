@@ -162,6 +162,12 @@ type Observation struct {
 	// and re-runs or stops instead of holding the lane. It never holds
 	// together with RequiredCheckFailed, and a ready gate never carries it.
 	NonRequiredCheckFailed bool `json:"nonRequiredCheckFailed,omitempty"`
+	// FailedAt is set with RequiredCheckFailed or NonRequiredCheckFailed:
+	// the newest completion time (UTC) of the runs that make the head fail
+	// for good, from the same snapshot of the head's checks as the flag and
+	// ChecksSHA256. The merge controller's windows count from it, so they
+	// never depend on a later forge read that may fail (issue #1589).
+	FailedAt time.Time `json:"failedAt,omitzero"`
 	// InfraRetryRuns is set only on the gate of an infrastructure re-run
 	// record (issue #1358, store.MergeJournal.RecordInfraRetry), never by
 	// Collect: the GitHub Actions workflow runs whose failed jobs the merge
@@ -432,6 +438,6 @@ func (c *Client) Collect(ctx context.Context, e Expected, p Policy) (Observation
 		list = append(list, reason)
 	}
 	sort.Strings(list)
-	return Observation{Expected: e, PolicySHA256: policyDigest, ChecksSHA256: digest, ReviewsSHA256: reviewDigest, ObservedAt: time.Now().UTC(), Ready: len(list) == 0, Reasons: list, UnresolvedThreads: reviews.UnresolvedThreads, UnresolvedThreadsUnknown: reviews.ThreadsTruncated, RequiredCheckFailed: checks.Failed && !checks.Ready, NonRequiredCheckFailed: checks.NonRequiredFailed && !checks.Failed && !checks.Ready}, nil
+	return Observation{Expected: e, PolicySHA256: policyDigest, ChecksSHA256: digest, ReviewsSHA256: reviewDigest, ObservedAt: time.Now().UTC(), Ready: len(list) == 0, Reasons: list, UnresolvedThreads: reviews.UnresolvedThreads, UnresolvedThreadsUnknown: reviews.ThreadsTruncated, RequiredCheckFailed: checks.Failed && !checks.Ready, NonRequiredCheckFailed: checks.NonRequiredFailed && !checks.Failed && !checks.Ready, FailedAt: checks.FailedAt}, nil
 }
 func digest(v any) string { raw, _ := json.Marshal(v); return authority.Digest(raw) }

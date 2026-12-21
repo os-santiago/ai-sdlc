@@ -52,7 +52,7 @@ func (c *Client) FailedChecks(ctx context.Context, e Expected, p Policy) ([]cifa
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	failed, err := c.failedRequired(ctx, e, p)
+	failed, _, err := c.failedRequired(ctx, e, p, false)
 	if err != nil {
 		return nil, ErrGate
 	}
@@ -90,33 +90,36 @@ type FailedRun struct {
 // FailedRuns lists, in policy order, the newest run of every required check
 // of the reviewed policy that failed for good on the expected head
 // (requiredFailed), for the infrastructure re-run classification
-// (internal/checkretry, issue #1358). Like FailedChecks it reads only the
-// pull request, the native policy and the head's check run list, with the
-// gate's read-only client; the pull request must be open at the expected
-// head before and after. No failed required check, or any other shape, is
-// refused.
-func (c *Client) FailedRuns(ctx context.Context, e Expected, p Policy) ([]FailedRun, error) {
+// (internal/checkretry, issue #1358), with the checks digest of the one
+// snapshot they were taken from (Observation.ChecksSHA256): a caller binds
+// the classification to the observation it decides on by that digest, so a
+// failed run replaced while the logs were read is never decided on with an
+// earlier observation. Like FailedChecks it reads only the pull request, the
+// native policy and the head's checks, with the gate's read-only client;
+// the pull request must be open at the expected head before and after. No
+// failed required check, or any other shape, is refused.
+func (c *Client) FailedRuns(ctx context.Context, e Expected, p Policy) ([]FailedRun, string, error) {
 	if c == nil || c.http == nil || !project.Supported(c.repository) || p.Repository != c.repository || e.Repository != c.repository || !workspacebundle.ValidSourceSHA(e.HeadSHA) || !p.valid() {
-		return nil, ErrGate
+		return nil, "", ErrGate
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	failed, err := c.failedRequired(ctx, e, p)
+	failed, digest, err := c.failedRequired(ctx, e, p, true)
 	if err != nil {
-		return nil, ErrGate
+		return nil, "", ErrGate
 	}
 	out := []FailedRun{}
 	for _, f := range failed {
 		at, err := time.Parse(time.RFC3339, f.newest.CompletedAt)
 		if err != nil {
-			return nil, ErrGate
+			return nil, "", ErrGate
 		}
 		out = append(out, FailedRun{Context: f.required.Context, AppID: f.required.AppID, ID: f.newest.ID, CompletedAt: at.UTC()})
 	}
 	if c.Current(ctx, e) != nil || ctx.Err() != nil {
-		return nil, ErrGate
+		return nil, "", ErrGate
 	}
-	return out, nil
+	return out, digest, nil
 }
 
 type failedRequiredRun struct {
@@ -124,47 +127,30 @@ type failedRequiredRun struct {
 	newest   checkRun
 }
 
-// headRuns reads the head's check runs, grouped by check name, with the
-// native policy's required checks. The pull request must be open at the
-// expected head first. The shape is the one checks() requires: unique run
-// IDs on the head and one app per check name.
-func (c *Client) headRuns(ctx context.Context, e Expected, p Policy) (map[string][]checkRun, []RequiredCheck, error) {
+// failedRequired returns, in policy order, each required check that failed
+// for good with its newest run. With statuses set it judges one snapshot of
+// the head's checks (snapshot: the check runs and the commit statuses) and
+// returns its digest, which FailedRuns binds to; otherwise it reads only the
+// check runs (FailedChecks). The pull request must be open at the expected
+// head first; none failed is refused.
+func (c *Client) failedRequired(ctx context.Context, e Expected, p Policy, statuses bool) ([]failedRequiredRun, string, error) {
 	if c.Current(ctx, e) != nil {
-		return nil, nil, ErrGate
+		return nil, "", ErrGate
 	}
 	_, required, _, err := c.nativePolicy(ctx, p)
 	if err != nil {
-		return nil, nil, ErrGate
+		return nil, "", ErrGate
 	}
-	var runs struct {
-		Total *int       `json:"total_count"`
-		Runs  []checkRun `json:"check_runs"`
-	}
-	if c.read(ctx, c.repoPath("/commits/"+e.HeadSHA+"/check-runs?filter=latest&per_page=100"), nil, &runs) != nil || runs.Total == nil || *runs.Total < 0 || *runs.Total > 100 || len(runs.Runs) != *runs.Total || runs.Runs == nil {
-		return nil, nil, ErrGate
-	}
-	names := map[string][]checkRun{}
-	ids := map[int64]bool{}
-	for _, r := range runs.Runs {
-		if r.ID <= 0 || r.Name == "" || len(r.Name) > 256 || r.HeadSHA != e.HeadSHA || r.App.ID <= 0 || ids[r.ID] {
-			return nil, nil, ErrGate
+	var names map[string][]checkRun
+	digest := ""
+	if statuses {
+		s, err := c.snapshot(ctx, e.HeadSHA, required)
+		if err != nil || !s.state.Failed {
+			return nil, "", ErrGate
 		}
-		if existing := names[r.Name]; len(existing) > 0 && existing[0].App.ID != r.App.ID {
-			return nil, nil, ErrGate
-		}
-		ids[r.ID] = true
-		names[r.Name] = append(names[r.Name], r)
-	}
-	return names, required, nil
-}
-
-// failedRequired reads the head's check runs and returns, in policy order,
-// each required check that failed for good with its newest run. The pull
-// request must be open at the expected head first; none failed is refused.
-func (c *Client) failedRequired(ctx context.Context, e Expected, p Policy) ([]failedRequiredRun, error) {
-	names, required, err := c.headRuns(ctx, e, p)
-	if err != nil {
-		return nil, ErrGate
+		names, digest = s.names, s.digest
+	} else if _, names, err = c.headRuns(ctx, e.HeadSHA); err != nil {
+		return nil, "", ErrGate
 	}
 	out := []failedRequiredRun{}
 	for _, expected := range required {
@@ -175,51 +161,55 @@ func (c *Client) failedRequired(ctx context.Context, e Expected, p Policy) ([]fa
 		out = append(out, failedRequiredRun{required: expected, newest: newestRun(group)})
 	}
 	if len(out) == 0 {
-		return nil, ErrGate
+		return nil, "", ErrGate
 	}
-	return out, nil
+	return out, digest, nil
 }
 
 // FailedNonRequiredRuns lists, sorted by check name, the newest run of
 // every check that is not required and failed for good on the expected
 // head (the gate's Observation.NonRequiredCheckFailed, issue #1502), for the
-// infrastructure classification of a strictChecks wait. It reads exactly
-// what FailedRuns reads, and the head's commit statuses. It is refused unless the head's checks are in the
-// state the gate reports as NonRequiredCheckFailed (nonRequiredFailed): every
-// required check passed and every other check passed or failed for good.
-// FailedRun.Context is then the check's name and AppID its app.
-func (c *Client) FailedNonRequiredRuns(ctx context.Context, e Expected, p Policy) ([]FailedRun, error) {
+// infrastructure classification of a strictChecks wait, with the checks
+// digest of the one snapshot they were taken from, as FailedRuns does. The
+// runs, the judgement and the digest all come from that one read of the
+// check runs and commit statuses: it is refused unless that snapshot is in
+// the state the gate reports as NonRequiredCheckFailed (every required check
+// passed, every commit status passed and every other check passed or failed
+// for good). FailedRun.Context is then the check's name and AppID its app.
+func (c *Client) FailedNonRequiredRuns(ctx context.Context, e Expected, p Policy) ([]FailedRun, string, error) {
 	if c == nil || c.http == nil || !project.Supported(c.repository) || p.Repository != c.repository || e.Repository != c.repository || !workspacebundle.ValidSourceSHA(e.HeadSHA) || !p.valid() {
-		return nil, ErrGate
+		return nil, "", ErrGate
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	names, required, err := c.headRuns(ctx, e, p)
+	if c.Current(ctx, e) != nil {
+		return nil, "", ErrGate
+	}
+	_, required, _, err := c.nativePolicy(ctx, p)
 	if err != nil {
-		return nil, ErrGate
+		return nil, "", ErrGate
 	}
-	failed, ok := nonRequiredFailed(names, required)
+	s, err := c.snapshot(ctx, e.HeadSHA, required)
+	if err != nil || !s.state.NonRequiredFailed {
+		return nil, "", ErrGate
+	}
+	failed, ok := nonRequiredFailed(s.names, required)
 	if !ok {
-		return nil, ErrGate
-	}
-	// The commit statuses too: the listing is refused unless the gate
-	// itself would report the head NonRequiredCheckFailed.
-	if state, _, err := c.checks(ctx, e.HeadSHA, required); err != nil || !state.NonRequiredFailed {
-		return nil, ErrGate
+		return nil, "", ErrGate
 	}
 	out := []FailedRun{}
 	for _, name := range failed {
-		newest := newestRun(names[name])
+		newest := newestRun(s.names[name])
 		at, err := time.Parse(time.RFC3339, newest.CompletedAt)
 		if err != nil {
-			return nil, ErrGate
+			return nil, "", ErrGate
 		}
 		out = append(out, FailedRun{Context: name, AppID: newest.App.ID, ID: newest.ID, CompletedAt: at.UTC()})
 	}
 	if c.Current(ctx, e) != nil || ctx.Err() != nil {
-		return nil, ErrGate
+		return nil, "", ErrGate
 	}
-	return out, nil
+	return out, s.digest, nil
 }
 
 // newestRun is the run requiredFailed judged: the newest by completion time,

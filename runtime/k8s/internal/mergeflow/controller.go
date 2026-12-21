@@ -199,7 +199,14 @@ var InfraStates = []string{"not-infrastructure", "classification-unavailable", "
 // InfraCauses is the closed set of InfraOutcome causes. not-retryable: the
 // forge cannot re-run the workflow run at all (a dynamic run such as CodeQL
 // default setup); the failure is refused or stopped at once with that cause.
-var InfraCauses = []string{"", checkretry.CauseNoSignature, checkretry.CauseNotActions, checkretry.CauseTooMany, "permission-actions-read", "permission-actions-write", "rate-limited", "forge-refused", "not-retryable", "run-not-completed", "unavailable"}
+//
+// evidence-changed: the classification was not read from the snapshot of
+// the head's checks the controller decides on (its checks digest differs
+// from the observation's, or an observation re-collected before a stop
+// differs from the one classified: a failed run replaced on the same head,
+// issue #1589). Nothing is decided on it; the poll waits and the next one
+// observes and classifies again.
+var InfraCauses = []string{"", checkretry.CauseNoSignature, checkretry.CauseNotActions, checkretry.CauseTooMany, "permission-actions-read", "permission-actions-write", "rate-limited", "forge-refused", "not-retryable", "run-not-completed", "unavailable", "evidence-changed"}
 
 // infraCause names a forge error of the infrastructure retry with a cause
 // of InfraCauses: permission for a missing Actions permission (read or
@@ -688,6 +695,18 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 				case <-hookCtx.Done():
 				}
 				cancel()
+				// The hook read the forge meanwhile: the refusal binds a
+				// fresh observation of the same failed runs (the same
+				// checks digest). A failed run replaced or re-run in the
+				// meantime is a wait, decided again next poll.
+				current, e := r.Gates.Collect(ctx, want, gp)
+				if e != nil {
+					return "merge-observation-unavailable", observationUnavailable(want.PullRequest, e)
+				}
+				if current.Ready || !current.RequiredCheckFailed || current.NonRequiredCheckFailed || current.Expected != want || current.ChecksSHA256 != observed.ChecksSHA256 {
+					return waitOn(infraStep{observed: current, outcome: infra}), nil
+				}
+				observed = current
 			}
 			request, state, e := r.sign(ctx, publicationID, c, fact, want, observed)
 			if e != nil {
@@ -774,6 +793,46 @@ type reporter struct {
 	last        InfraOutcome
 }
 
+// unbound reports whether a classification cannot be decided on with the
+// observation it was taken for: its failed runs were listed from another
+// snapshot of the head's checks (another checks digest), or, read without
+// error, from no known snapshot. A classification that failed before the
+// listing carries no digest and only its error counts.
+func unbound(cls checkretry.Classification, e error, observed mergegate.Observation) bool {
+	return cls.ChecksSHA256 != observed.ChecksSHA256 && (e == nil || cls.ChecksSHA256 != "")
+}
+
+// failedAt is the time the decision windows count from: the newest
+// completion of the failures that make the observed head terminal, from the
+// same snapshot as its flag (mergegate.Observation.FailedAt), never a later
+// forge read that may fail. A bound classification's own completion time is
+// the same instant and only stands in when the observation has none.
+func failedAt(cls checkretry.Classification, e error, observed mergegate.Observation) time.Time {
+	if !observed.FailedAt.IsZero() || unbound(cls, e, observed) {
+		return observed.FailedAt
+	}
+	return cls.CompletedAt
+}
+
+// fresh re-collects the gate before a refusal or a re-run record and keeps
+// it only while it is the observation the step classified: the same head,
+// the same terminal kind and the same checks digest (so the same failed
+// runs). Anything else is a wait, never a decision on stale evidence.
+func (r Runtime) fresh(ctx context.Context, want mergegate.Expected, gp mergegate.Policy, observed mergegate.Observation, rep *reporter) infraStep {
+	fresh, e := r.Gates.Collect(ctx, want, gp)
+	if e != nil {
+		return infraStep{state: "merge-observation-unavailable", err: observationUnavailable(want.PullRequest, e)}
+	}
+	if fresh.Ready || fresh.Expected != want || fresh.RequiredCheckFailed != observed.RequiredCheckFailed || fresh.NonRequiredCheckFailed != observed.NonRequiredCheckFailed || (!fresh.RequiredCheckFailed && !fresh.NonRequiredCheckFailed) {
+		return infraStep{observed: fresh, wait: true}
+	}
+	if fresh.ChecksSHA256 != observed.ChecksSHA256 {
+		rep.report("classification-unavailable", "", "evidence-changed")
+		return infraStep{observed: fresh, state: StateInfraRetryWaiting, wait: true}
+	}
+	return infraStep{observed: fresh}
+}
+
 func (p *reporter) report(state, signature, cause string) {
 	p.last = InfraOutcome{PullRequest: p.pr, State: state, Signature: signature, Cause: cause, NonRequired: p.nonRequired}
 	if p.r.Infra != nil {
@@ -805,7 +864,6 @@ func (r Runtime) infraRetry(ctx context.Context, j *store.MergeJournal, publicat
 }
 
 func (r Runtime) requiredInfraStep(ctx context.Context, j *store.MergeJournal, publicationID string, c publication.Command, fact store.PublishedRecord, want mergegate.Expected, gp mergegate.Policy, observed mergegate.Observation, rep *reporter) infraStep {
-	pr := want.PullRequest
 	retry, retried, e := j.InfraRetryOf(ctx, publicationID, want.HeadSHA)
 	if e != nil {
 		return infraStep{state: "merge-observation-unavailable", err: ErrMerge}
@@ -816,21 +874,22 @@ func (r Runtime) requiredInfraStep(ctx context.Context, j *store.MergeJournal, p
 	waiting := infraStep{observed: observed, state: StateInfraRetryWaiting, wait: true}
 	refuse := func() infraStep {
 		// The forge reads took time: the refusal binds a fresh terminal
-		// observation of the same head. A gate that turned ready or
-		// pending meanwhile is a wait, never a refusal.
-		fresh, e := r.Gates.Collect(ctx, want, gp)
-		if e != nil {
-			return infraStep{state: "merge-observation-unavailable", err: observationUnavailable(pr, e)}
-		}
-		if fresh.Ready || !fresh.RequiredCheckFailed || fresh.Expected != want {
-			return infraStep{observed: fresh, wait: true}
-		}
-		return infraStep{observed: fresh}
+		// observation of the same head and the same failed runs. A gate
+		// that turned ready, pending or changed meanwhile is a wait, never
+		// a refusal.
+		return r.fresh(ctx, want, gp, observed, rep)
 	}
+	if unbound(cls, e, observed) {
+		// The runs classified are not this observation's (a failed run
+		// replaced while the logs were read): decide nothing on either.
+		rep.report("classification-unavailable", "", "evidence-changed")
+		return waiting
+	}
+	failed := failedAt(cls, e, observed)
 	registering := retried && r.now().Before(retry.RecordedAt.Add(InfraRetryRegisterWindow))
 	// Before the record, waiting spends nothing until the window after the
 	// failure ends.
-	early := !retried && !cls.CompletedAt.IsZero() && r.now().Before(cls.CompletedAt.Add(InfraRunCompleteWindow))
+	early := !retried && !failed.IsZero() && r.now().Before(failed.Add(InfraRunCompleteWindow))
 	switch {
 	case e != nil:
 		cause := infraCause(e, "permission-actions-read")
@@ -882,7 +941,7 @@ func (r Runtime) requiredInfraStep(ctx context.Context, j *store.MergeJournal, p
 		}
 		rep.report("classification-unavailable", cls.Signature, "run-not-completed")
 		return refuse()
-	case r.now().Before(cls.CompletedAt.Add(InfraRetryBackoff)):
+	case r.now().Before(failed.Add(InfraRetryBackoff)):
 		rep.report("backoff", cls.Signature, "")
 		return waiting
 	}
@@ -923,7 +982,6 @@ func (r Runtime) nonRequiredRetry(ctx context.Context, j *store.MergeJournal, pu
 }
 
 func (r Runtime) nonRequiredStep(ctx context.Context, j *store.MergeJournal, publicationID string, c publication.Command, fact store.PublishedRecord, want mergegate.Expected, gp mergegate.Policy, observed mergegate.Observation, rep *reporter) infraStep {
-	pr := want.PullRequest
 	retry, retried, e := j.InfraRetryOf(ctx, publicationID, want.HeadSHA)
 	if e != nil {
 		return infraStep{state: "merge-observation-unavailable", err: ErrMerge}
@@ -934,24 +992,32 @@ func (r Runtime) nonRequiredStep(ctx context.Context, j *store.MergeJournal, pub
 	waiting := infraStep{observed: observed, state: StateInfraRetryWaiting, wait: true}
 	refuse := func(reason string) func() infraStep {
 		return func() infraStep {
-			// A fresh terminal observation of the same head: a gate that
-			// turned ready, pending or required-failed meanwhile is a
-			// wait, never this refusal.
-			fresh, e := r.Gates.Collect(ctx, want, gp)
-			if e != nil {
-				return infraStep{state: "merge-observation-unavailable", err: observationUnavailable(pr, e)}
+			// A fresh terminal observation of the same head and the same
+			// failed runs: a gate that turned ready, pending,
+			// required-failed or changed meanwhile is a wait, never this
+			// refusal.
+			step := r.fresh(ctx, want, gp, observed, rep)
+			if step.err == nil && !step.wait {
+				step.reason = reason
 			}
-			if fresh.Ready || !fresh.NonRequiredCheckFailed || fresh.RequiredCheckFailed || fresh.Expected != want {
-				return infraStep{observed: fresh, wait: true}
-			}
-			return infraStep{observed: fresh, reason: reason}
+			return step
 		}
 	}
 	infraFailure := refuse(store.MergeNonRequiredCheckInfraFailure)
+	if unbound(cls, e, observed) {
+		// The runs classified are not this observation's (a failed run
+		// replaced while the logs were read): decide nothing on either.
+		rep.report("classification-unavailable", "", "evidence-changed")
+		return waiting
+	}
+	failed := failedAt(cls, e, observed)
 	registering := retried && r.now().Before(retry.RecordedAt.Add(InfraRetryRegisterWindow))
-	// The bounded wait: until the window after the newest failure ends. A
-	// classification without a completion time has nothing to wait for.
-	early := !cls.CompletedAt.IsZero() && r.now().Before(cls.CompletedAt.Add(NonRequiredCheckFailedWindow))
+	// The bounded wait: until the window after the newest failure ends,
+	// counted from the observation's own failure time, so a classification
+	// that could not be read (no completion time) still waits. An
+	// observation without one (never one of Collect's) waits too: the next
+	// poll observes again.
+	early := failed.IsZero() || r.now().Before(failed.Add(NonRequiredCheckFailedWindow))
 	// notInfrastructure: the check still blocks under strictChecks, for
 	// the bounded wait (one non-required-wait outcome per poll), then the
 	// publication stops with the classification's own outcome.
@@ -995,7 +1061,7 @@ func (r Runtime) nonRequiredStep(ctx context.Context, j *store.MergeJournal, pub
 		}
 		rep.report("classification-unavailable", cls.Signature, "run-not-completed")
 		return infraFailure()
-	case r.now().Before(cls.CompletedAt.Add(InfraRetryBackoff)):
+	case r.now().Before(failed.Add(InfraRetryBackoff)):
 		rep.report("backoff", cls.Signature, "")
 		return waiting
 	}

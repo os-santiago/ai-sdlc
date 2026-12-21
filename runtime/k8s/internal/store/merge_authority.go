@@ -71,10 +71,12 @@ func verifyGateAuthority(p authority.Policy, payload, receipt, gate []byte, now 
 		// required check, or (issue #1502) a head held only by failed
 		// checks that are not required. insertMerge binds the kind to the
 		// reason (refusalGateKind).
-		if observed.Ready || observed.RequiredCheckFailed == observed.NonRequiredCheckFailed || !slices.Contains(observed.Reasons, mergegate.ReasonChecksNotPassed) {
+		// The failure's completion time comes with the flag, from the same
+		// snapshot (mergegate.Observation.FailedAt, issue #1589).
+		if observed.Ready || observed.RequiredCheckFailed == observed.NonRequiredCheckFailed || observed.FailedAt.IsZero() || !slices.Contains(observed.Reasons, mergegate.ReasonChecksNotPassed) {
 			return ErrExecution
 		}
-	} else if !observed.Ready || observed.RequiredCheckFailed || observed.NonRequiredCheckFailed || len(observed.Reasons) != 0 {
+	} else if !observed.Ready || observed.RequiredCheckFailed || observed.NonRequiredCheckFailed || !observed.FailedAt.IsZero() || len(observed.Reasons) != 0 {
 		return ErrExecution
 	}
 	for _, d := range []string{observed.PolicySHA256, observed.ChecksSHA256, observed.ReviewsSHA256} {
