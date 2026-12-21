@@ -158,10 +158,10 @@ request selectable again. The release manager reads the pull request, which
 must still come from the publication branch the journal recorded, have the
 proven head and target `main`, so a pull request a person opened or pushed to
 is never written to. It then posts one fixed comment that links the
-replacement and closes the pull request without deleting its branch:
+replacement and closes the pull request:
 
 ```text
-ai-sdlc superseded this pull request: issue #15 was delivered again, and pull request #17 (https://github.com/<owner>/<repo>/pull/17) replaces it (reason `retried`). This pull request is closed without merging; its branch is kept.
+ai-sdlc superseded this pull request: issue #15 was delivered again, and pull request #17 (https://github.com/<owner>/<repo>/pull/17) replaces it (reason `retried`). This pull request is closed without merging; its ai-sdlc branch is deleted next unless it changed.
 ```
 
 The log line is `merge reconciliation: merge-stranded pull_request=16
@@ -172,14 +172,41 @@ only the stopped-safely `merge-superseded` outcome with reason `retried`. A
 retried supersession never makes the intake deliver the issue again: its
 record carries the earlier generation, which is not the issue's current one.
 
+Then, on a later poll (one per poll), the release manager deletes that
+attempt's publication branch (issue #1360), but only when it closed the pull
+request itself: a pull request a person had already closed keeps its branch.
+It reads the pull request again, which must still be closed without a merge
+and come from that branch (one opened again or merged is left alone), then
+the branch: already gone is recorded `absent`, and a branch whose head is no
+longer the proven head is recorded `kept`. Otherwise it sends one GraphQL
+`updateRefs` that deletes the ref only if it still points at the proven head
+(a compare-and-swap checked by the forge in the same write, so a commit
+pushed meanwhile is never lost) and confirms the deletion by reading the
+branch again (`deleted`). Any failure (a read, the write fence, a refused or
+unconfirmed deletion) leaves the deletion `pending` and it is tried again
+after `store.RetiredBranchRetryAfter` (10 minutes); trying it again can never
+delete anything but that ref at that head. It never blocks a merge or a
+delivery. The log line is `merge reconciliation: retired-branch-deleted` (or
+`retired-branch-absent`, `retired-branch-kept`, `retired-branch-retry`); a
+frozen authority deletes nothing.
+
 The comment and the close are the same two forge requests (a comment on the
 pull request and a state change to closed), sent with the same merge
-credential, as a stranded supersession. No permission is added, and the
-publication writer still never closes, edits or deletes anything on the
-forge. A schema without migration 0089 refuses the `retried` reason: the
-stranding observation then stops safely each poll (`merge stranding
-reconciliation stopped safely`) and nothing is sent, so apply the migration
-with the release.
+credential, as a stranded supersession. The branch deletion is a ref update
+with the same credential, which already needs repository contents write to
+merge. No permission is added, and the publication writer still never
+closes, edits or deletes anything on the forge. Migration 0089 admits the `retried` reason and adds the branch deletion
+columns (`branch_state`, `branch_retry_at`); role provisioning grants the
+release manager UPDATE on them. A schema without it refuses the new reason
+and columns: the stranding observation then stops safely each poll (`merge
+stranding reconciliation stopped safely`) and nothing is sent, so apply the
+migration and re-provision roles with the release.
+
+A pull request whose merge stopped for good and that is never retried
+(`required-check-failed` with no newer generation) is not closed here: a
+[CI-failure repair](#a-required-check-failed) round, an infrastructure
+re-run or a person may still act on it. Closing such refused pull requests
+is tracked in issue #1590.
 
 `openshift up` refuses before any change while published ai-sdlc pull
 requests are still open (it lists them with the operator's `gh` credential,

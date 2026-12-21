@@ -194,3 +194,104 @@ func TestRetriedSupersessionNotSentIsRetriedLater(t *testing.T) {
 		t.Fatal("a retried supersession was tried again before its retry time", h.writes)
 	}
 }
+
+// branchHarness is the forge of the branch deletion step.
+type branchHarness struct {
+	writes  int
+	target  mergewriter.SupersedeTarget
+	outcome string
+	err     error
+	fenced  error
+}
+
+func (b *branchHarness) DeleteBranch(ctx context.Context, target mergewriter.SupersedeTarget, fence mergewriter.SupersedeFence) (string, error) {
+	b.writes++
+	b.target = target
+	b.fenced = fence(ctx)
+	return b.outcome, b.err
+}
+
+func (h *strandingHarness) branchState(t *testing.T) (string, bool) {
+	t.Helper()
+	var state *string
+	var retry bool
+	if e := h.f.Admin.Pool.QueryRow(`SELECT branch_state,branch_retry_at IS NOT NULL FROM merge_strandings WHERE publication_id=$1`, h.f.PublicationID).Scan(&state, &retry); e != nil {
+		t.Fatal(e)
+	}
+	if state == nil {
+		return "", retry
+	}
+	return *state, retry
+}
+
+// After the release manager closed the earlier pull request, it deletes
+// that attempt's publication branch once, bound to the proven head; a
+// failed deletion stays pending and is tried again only after
+// store.RetiredBranchRetryAfter, and never blocks anything else.
+func TestRetiredBranchIsDeletedOnceAfterTheSupersession(t *testing.T) {
+	h := mergeStopped(t)
+	h.closing(t)
+	recordRetry(t, h)
+	publishRetry(t, h)
+	deleter := &branchHarness{err: mergewriter.ErrBranchNotDeleted}
+	// Nothing to delete before the supersession.
+	if state, e := h.runtime().RetiredBranches(context.Background(), h.f.DB, deleter); e != nil || state != mergeflow.RetiredBranchIdle || deleter.writes != 0 {
+		t.Fatal("a branch deletion ran before the supersession", state, e)
+	}
+	if h.step(t, true) != mergeflow.StrandingSuperseded {
+		t.Fatal("retried publication not superseded")
+	}
+	if state, retry := h.branchState(t); state != store.RetiredBranchRetry || retry {
+		t.Fatal("closed retried pull request left no pending branch deletion", state, retry)
+	}
+	// A forge failure: still pending, with a retry time, not tried again yet.
+	if state, e := h.runtime().RetiredBranches(context.Background(), h.f.DB, deleter); e != nil || state != mergeflow.RetiredBranchRetry || deleter.writes != 1 || deleter.fenced != nil {
+		t.Fatal("failed branch deletion", state, e, deleter.writes, deleter.fenced)
+	}
+	if deleter.target.PullRequest != 17 || deleter.target.Branch != "ai-sdlc/issue-3-"+strings.Repeat("b", 32) || deleter.target.HeadSHA != h.publishedHead(t) {
+		t.Fatal("branch deletion not bound to the earlier publication's branch and proven head", deleter.target)
+	}
+	if state, retry := h.branchState(t); state != store.RetiredBranchRetry || !retry {
+		t.Fatal("failed branch deletion not left pending with a retry time", state, retry)
+	}
+	if state, _ := h.runtime().RetiredBranches(context.Background(), h.f.DB, deleter); state != mergeflow.RetiredBranchIdle || deleter.writes != 1 {
+		t.Fatal("a failed branch deletion was tried again before its retry time", state, deleter.writes)
+	}
+	if _, e := h.f.Admin.Pool.Exec(`UPDATE merge_strandings SET branch_retry_at=clock_timestamp()-interval '1 second'`); e != nil {
+		t.Fatal(e)
+	}
+	deleter.outcome, deleter.err = mergewriter.BranchDeleted, nil
+	if state, e := h.runtime().RetiredBranches(context.Background(), h.f.DB, deleter); e != nil || state != mergeflow.RetiredBranchDeleted || deleter.writes != 2 || deleter.fenced != nil {
+		t.Fatal("branch not deleted on retry", state, e, deleter.writes, deleter.fenced)
+	}
+	if state, retry := h.branchState(t); state != store.RetiredBranchDeleted || retry {
+		t.Fatal("branch deletion not recorded", state, retry)
+	}
+	for range 3 {
+		h.runtime().RetiredBranches(context.Background(), h.f.DB, deleter)
+	}
+	if deleter.writes != 2 {
+		t.Fatal("a deleted branch was deleted again", deleter.writes)
+	}
+}
+
+// A retried pull request a person had already closed keeps its branch: the
+// release manager deletes only the branch of a pull request it closed.
+func TestRetiredBranchOfAPersonClosedPullRequestIsKept(t *testing.T) {
+	h := mergeStopped(t)
+	recordRetry(t, h)
+	publishRetry(t, h)
+	h.supersede = func(context.Context, mergewriter.SupersedeFence) (string, int64, error) {
+		return mergewriter.SupersedeAlreadyClosed, 0, nil
+	}
+	if h.step(t, true) != mergeflow.StrandingSuperseded {
+		t.Fatal("retried publication not superseded")
+	}
+	if state, _ := h.branchState(t); state != "" {
+		t.Fatal("a person-closed pull request got a branch deletion", state)
+	}
+	deleter := &branchHarness{outcome: mergewriter.BranchDeleted}
+	if state, _ := h.runtime().RetiredBranches(context.Background(), h.f.DB, deleter); state != mergeflow.RetiredBranchIdle || deleter.writes != 0 {
+		t.Fatal("deleted the branch of a pull request a person closed", state, deleter.writes)
+	}
+}

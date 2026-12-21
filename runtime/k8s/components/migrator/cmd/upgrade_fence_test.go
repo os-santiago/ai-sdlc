@@ -71,9 +71,11 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 		t.Fatal("fixture catalog changed")
 	}
 	if count < 89 {
-		// Reverse 0089: the stranding journal's reason checks as 0084
-		// created them (without retried).
-		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.merge_strandings DROP CONSTRAINT merge_strandings_reason_check;
+		// Reverse 0089: the branch deletion columns, and the stranding
+		// journal's reason checks as 0084 created them (without retried).
+		if _, err = db.Pool.ExecContext(ctx, `DROP INDEX public.merge_strandings_branch_pending;
+ALTER TABLE public.merge_strandings DROP COLUMN branch_retry_at, DROP COLUMN branch_state;
+ALTER TABLE public.merge_strandings DROP CONSTRAINT merge_strandings_reason_check;
 ALTER TABLE public.merge_strandings ADD CONSTRAINT merge_strandings_reason_check
     CHECK (reason IN ('authority', 'intake', 'execution-profile', 'review-profile', 'review-configuration', 'recipe'));
 ALTER TABLE public.merge_strandings DROP CONSTRAINT merge_strandings_reported_reason_check;
@@ -1201,7 +1203,7 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 }
 
 // The configuration protocol admits the current catalog (89), a source
-// missing only the retried stranding relaxation (88), a source missing the
+// missing only the retried stranding journal extension (88), a source missing the
 // stop feedback terminal verification relaxation too (87), a
 // source missing the CI-failure check item relaxation too (86), a source
 // missing the review findings record too (85), a source missing the

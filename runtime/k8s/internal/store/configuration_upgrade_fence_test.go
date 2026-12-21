@@ -366,7 +366,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("stranded publication migration misclassified")
 		}
 	}
-	if !slices.Equal(MergeStrandingMigrations, []string{catalog[len(catalog)-6].Filename}) || catalog[len(catalog)-6].Filename != "0084_merge_strandings.sql" {
+	if !slices.Equal(MergeStrandingMigrations, []string{catalog[len(catalog)-6].Filename, catalog[len(catalog)-1].Filename}) || catalog[len(catalog)-6].Filename != "0084_merge_strandings.sql" {
 		t.Fatal("stranded publication migration misclassified")
 	}
 	// 0085 adds only the observer's held-decision helper (issue #1384), inert
@@ -400,10 +400,11 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if !slices.Contains(RelaxationMigrations, "0088_stop_feedback_terminal_verification.sql") || catalog[len(catalog)-2].Filename != "0088_stop_feedback_terminal_verification.sql" {
 		t.Fatal("stop feedback terminal verification relaxation misclassified")
 	}
-	// 0089 admits the retried stranding reason (issue #1587): a relaxation,
-	// as 0054 was.
-	if !slices.Contains(RelaxationMigrations, "0089_merge_stranding_retried.sql") || catalog[len(catalog)-1].Filename != "0089_merge_stranding_retried.sql" {
-		t.Fatal("retried stranding relaxation misclassified")
+	// 0089 extends the stranded publication journal (issues #1587, #1360):
+	// it adds columns, so it is admitted only by that journal's reviewed
+	// list, never as a relaxation.
+	if slices.Contains(RelaxationMigrations, "0089_merge_stranding_retried.sql") || catalog[len(catalog)-1].Filename != "0089_merge_stranding_retried.sql" {
+		t.Fatal("retried stranding migration misclassified")
 	}
 	changed := slices.Clone(catalog)
 	changed[len(changed)-1].SHA256 = strings.Repeat("0", 64)

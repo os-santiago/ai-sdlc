@@ -34,6 +34,13 @@ type StrandingJournal interface {
 	ExpireExternalReviewRounds(context.Context) error
 }
 
+// provenHeads is what supersessionTarget reads: the publication record and
+// the last external review round's pushed result.
+type provenHeads interface {
+	ReadPublishedRecord(context.Context, string) (store.PublishedRecord, error)
+	ExternalReviewMergeTarget(context.Context, string, string, string) (store.ExternalReviewMergeTarget, error)
+}
+
 // Superseder is the supersession forge effect (*mergewriter.Writer).
 type Superseder interface {
 	Supersede(context.Context, mergewriter.SupersedeTarget, string, mergewriter.SupersedeFence) (string, int64, error)
@@ -50,7 +57,7 @@ const SupersedeBase = "main"
 // review round's pushed result). It reads the recorded proof without
 // re-checking it against the current configuration, which by definition
 // no longer admits a stranded publication.
-func supersessionTarget(ctx context.Context, journal StrandingJournal, s store.MergeStranding) (mergewriter.SupersedeTarget, error) {
+func supersessionTarget(ctx context.Context, journal provenHeads, s store.MergeStranding) (mergewriter.SupersedeTarget, error) {
 	f, e := journal.ReadPublishedRecord(ctx, s.PublicationID)
 	if e != nil {
 		return mergewriter.SupersedeTarget{}, ErrMerge
@@ -102,7 +109,7 @@ func StrandingLine(s store.MergeStranding) string {
 func SupersessionBody(s store.MergeStranding) string {
 	if s.Reason == store.StrandedRetried {
 		return fmt.Sprintf("ai-sdlc superseded this pull request: issue #%d was delivered again, and pull request #%d (https://github.com/%s/pull/%d) replaces it (reason `%s`). "+
-			"This pull request is closed without merging; its branch is kept.", s.Issue, s.Replacement, s.Repository, s.Replacement, s.Reason)
+			"This pull request is closed without merging; its ai-sdlc branch is deleted next unless it changed.", s.Issue, s.Replacement, s.Repository, s.Replacement, s.Reason)
 	}
 	what := map[string]string{
 		store.StrandedAuthority:           "the installation's signed authority policy",

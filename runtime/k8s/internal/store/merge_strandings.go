@@ -354,7 +354,12 @@ func (db *DB) FinishMergeSupersession(ctx context.Context, s MergeStranding, out
 		statement = `UPDATE merge_strandings SET state='stranded',started_at=NULL,retry_at=clock_timestamp()+interval '` + strconv.Itoa(int(SupersessionRetry/time.Second)) + ` seconds'
  WHERE publication_id=$1 AND state='intent' AND $2::bigint IS NULL`
 	case SupersessionSuperseded, SupersessionMerged, SupersessionUncertain:
-		statement = `UPDATE merge_strandings SET state='` + outcome + `',comment_id=$2,finished_at=clock_timestamp() WHERE publication_id=$1 AND state='intent'`
+		// A retried pull request the release manager closed itself (a
+		// comment was posted) leaves its publication branch to delete
+		// (NextRetiredBranch).
+		statement = `UPDATE merge_strandings SET state='` + outcome + `',comment_id=$2,finished_at=clock_timestamp(),
+  branch_state=CASE WHEN '` + outcome + `'='` + SupersessionSuperseded + `' AND reason='` + StrandedRetried + `' AND $2::bigint IS NOT NULL THEN 'pending' END
+ WHERE publication_id=$1 AND state='intent'`
 	default:
 		return ErrSupersession
 	}

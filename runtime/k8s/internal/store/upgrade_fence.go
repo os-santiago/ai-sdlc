@@ -123,12 +123,7 @@ var repairUpgradeTables = []string{"execution_repairs", "repair_model_budgets", 
 // verification repair hand-offs (issue #1552). Like 0047's policies it
 // admits nothing until role provisioning grants the columns, and it adds no
 // table, column, role, grant or row; no history changes meaning.
-// 0089 admits the retried stranding reason (issue #1587) in the stranding
-// journal's reason and reported reason checks of 0084, as 0054 admitted
-// required-check-failed: every row the replaced checks admitted still
-// satisfies them. A source missing 0089 may also miss the earlier admitted
-// migrations, 0084's table included: the migrator applies them, in order.
-var RelaxationMigrations = []string{"0038_generic_publication_scope.sql", "0039_flow_console_reader.sql", "0040_merge_retry_before_send.sql", "0041_large_workspace_bounds.sql", "0047_flow_console_work_reader.sql", "0053_model_call_cap_48.sql", "0054_merge_required_check_failed.sql", "0057_review_budget_exhausted.sql", "0058_publication_scope_refusals.sql", "0059_capture_refusal_reasons.sql", "0060_model_call_cap_64.sql", "0061_publication_lookup_retry.sql", "0062_delivery_dependency_refresh.sql", "0063_delivery_production_soak.sql", "0067_already_satisfied_decision.sql", "0069_infrastructure_stop_decision.sql", "0070_tool_call_timeout.sql", "0071_publication_base_moved.sql", "0073_delivery_policy_frozen.sql", "0074_verification_kill_stop_decisions.sql", "0077_review_criterion_conflict.sql", "0080_required_check_infra_retry.sql", "0081_module_mismatch_decision.sql", "0085_flow_console_held_decision.sql", "0087_ci_failure_check_items.sql", "0088_stop_feedback_terminal_verification.sql", "0089_merge_stranding_retried.sql"}
+var RelaxationMigrations = []string{"0038_generic_publication_scope.sql", "0039_flow_console_reader.sql", "0040_merge_retry_before_send.sql", "0041_large_workspace_bounds.sql", "0047_flow_console_work_reader.sql", "0053_model_call_cap_48.sql", "0054_merge_required_check_failed.sql", "0057_review_budget_exhausted.sql", "0058_publication_scope_refusals.sql", "0059_capture_refusal_reasons.sql", "0060_model_call_cap_64.sql", "0061_publication_lookup_retry.sql", "0062_delivery_dependency_refresh.sql", "0063_delivery_production_soak.sql", "0067_already_satisfied_decision.sql", "0069_infrastructure_stop_decision.sql", "0070_tool_call_timeout.sql", "0071_publication_base_moved.sql", "0073_delivery_policy_frozen.sql", "0074_verification_kill_stop_decisions.sql", "0077_review_criterion_conflict.sql", "0080_required_check_infra_retry.sql", "0081_module_mismatch_decision.sql", "0085_flow_console_held_decision.sql", "0087_ci_failure_check_items.sql", "0088_stop_feedback_terminal_verification.sql"}
 
 // ToolJournalMigrations is NOT a relaxation: 0042 adds the tool_calls table,
 // its owner policy and (through role provisioning) worker grants. It is the
@@ -584,7 +579,16 @@ var StopFeedbackDetailMigrations = []string{"0079_verification_stop_review.sql",
 //     that the fence refuses. An older intent is history (uncertain once
 //     swept), and a stranded row is not in flight: nothing was sent, and the
 //     restarted release manager re-evaluates it under its own selection.
-var MergeStrandingMigrations = []string{"0084_merge_strandings.sql"}
+//
+// 0089 (issues #1587 and #1360) extends the same journal by the same
+// argument: it admits the retried reason in the reason checks (every row the
+// replaced checks admitted still satisfies them) and adds two empty columns
+// for the branch deletion of a retried pull request, with checks that every
+// existing row satisfies (both NULL). Only the release manager writes them,
+// after role provisioning grants it UPDATE; no history changes meaning. A
+// pending branch deletion is not in flight: its ref update is conditional on
+// the proven head, so a restarted release manager may send it again.
+var MergeStrandingMigrations = []string{"0084_merge_strandings.sql", "0089_merge_stranding_retried.sql"}
 
 // ReviewFindingMigrations is NOT a relaxation either: 0086 adds the
 // review_findings record (issue #1504), its verifier writer and reader

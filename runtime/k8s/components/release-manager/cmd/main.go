@@ -879,4 +879,17 @@ func strandingStep(ctx context.Context, db *store.DB, r mergeflow.Runtime) {
 	if state != mergeflow.StrandingIdle {
 		log.Print("merge reconciliation: " + state)
 	}
+	// The merge writer also deletes the publication branch of a retried pull
+	// request it closed (issues #1587, #1360): one per poll, never stopping
+	// the merge loop.
+	deleter, _ := r.Superseder.(mergeflow.BranchDeleter)
+	state, e = r.RetiredBranches(ctx, db, deleter)
+	if e != nil {
+		metrics.Stop("release-manager", "merge-retired-branch", metrics.Unclassified)
+		log.Print("merge retired branch reconciliation stopped safely")
+		return
+	}
+	if state != mergeflow.RetiredBranchIdle {
+		log.Print("merge reconciliation: " + state)
+	}
 }
