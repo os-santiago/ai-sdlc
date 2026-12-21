@@ -578,14 +578,31 @@ tooltips and the *Definitions* panel).
   counts the others. The list shows open incidents first, newest first
   within each group, and is bounded after that order (at most 500); the
   total and open counts cover every incident. A delivery stop is resolved
-  differently, since a sibling module's progress is no recovery: by a new
-  run of the module on the flow (a retry, or a pipeline of a newer attempt),
-  by a passed production verification of the same repository and module,
-  on any flow, whose run started after the stop (the controller claims a
-  module's runs oldest first and a newer merge supersedes older queued runs,
-  so that run carries the stopped change), or by a later merge of the flow.
-  The flow's own `production` stays `delivery-stopped`: its merge's run did
-  not reach production. Resolution says the flow recovered, not that, for
+  differently, since a sibling module's progress is no recovery. Only valid
+  outer events count (component `delivery-controller`, a 12-hex `revision`
+  and a `module`), and the stop is resolved by the earliest of:
+  - the retry that restarts it, as the progress bar clears a stop: a later
+    event of the same module and revision with kind `retried`, or a
+    `pipeline` `started` at `build` with an attempt above every earlier
+    event of that module and revision, at the stopped stage or an earlier
+    one (a start of the same attempt, another revision or a sibling module
+    is none);
+  - a passed production verification of the same repository and module, on
+    any flow, whose attempt started (valid `pipeline` `started` or
+    `retried`) after the stop and at or before the verification (the
+    controller claims a module's runs oldest first and a newer merge
+    supersedes older queued runs, so that run carries the stopped change);
+    while a newer revision on the flow is still on its way, the bar reads
+    `delivery-in-progress` but the incident stays open;
+  - a merge of the flow strictly after the stop.
+
+  Each attempt is its own unit: events of one run are split at each such
+  retry (recordings without the `run` attribute share their change's key),
+  so a retried attempt that stops again is a second, open incident, and an
+  earlier attempt's quarantine or drill never hides or labels a later one.
+  When a stop is resolved by a verification on another flow, the flow's
+  own `production` stays `delivery-stopped`: its merge's run did not reach
+  production. Resolution says the flow recovered, not that, for
   example, an uncertain cleanup was cleaned up. Cleanup retries and other
   degradations the stage absorbed are not incidents.
 - **Held delivery modules.** A delivery quarantine holds its module: the

@@ -2,6 +2,7 @@ package flowconsole
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -201,37 +202,216 @@ func TestLaterVerifiedRunOfTheModuleResolvesTheStop(t *testing.T) {
 	}
 }
 
-// A retry of the module on the flow (a new attempt's pipeline) resolves
-// the stop: work moves again.
-func TestRetryResolvesADeliveryStop(t *testing.T) {
-	b := newFB(t, 25).admitted().stage(1, "execution", C(), "").delivered(1)
-	outer := func(dt time.Duration, attempt int, step, kind, diagnostic string) {
-		b.at = b.at.Add(dt)
-		e := flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID("retry-test", step, kind, b.at.String()), Time: b.at, Component: ComponentDeliveryController,
-			Repository: "example-org/service", Issue: 25, WorkItem: b.item, Attempt: attempt, Stage: StageBuild, Step: step, Kind: kind, Work: flowevent.Classify(StageBuild, step),
-			Diagnostic: diagnostic, Attributes: map[string]string{AttributeRevision: villainsSHA[:12], AttributeModule: "rest-villains"}}
-		if step == OuterStepPlan {
-			delete(e.Attributes, AttributeModule)
-			e.Attributes[AttributeModules], e.Attributes[AttributeModuleCount] = "rest-villains", "1"
-		}
-		if err := e.Validate(); err != nil {
-			t.Fatal(err)
-		}
-		b.events = append(b.events, e)
+// outerLane builds a delivered flow's lane plus hand-written outer events
+// (no run attribute, like recordings from before it), for the retry and
+// resolution rules.
+type outerLane struct {
+	t *testing.T
+	b *fb
+	n int
+}
+
+func newOuterLane(t *testing.T, issue int) *outerLane {
+	return &outerLane{t: t, b: newFB(t, issue).admitted().stage(1, "execution", C(), "").delivered(1)}
+}
+
+// add appends an outer event dt after the previous one; revision "" leaves
+// it out (an invalid event the console ignores).
+func (o *outerLane) add(dt time.Duration, attempt int, stage, step, kind, diagnostic, module, revision string) time.Time {
+	o.t.Helper()
+	o.b.at = o.b.at.Add(dt)
+	o.n++
+	a := map[string]string{}
+	if revision != "" {
+		a[AttributeRevision] = revision[:12]
 	}
-	outer(time.Second, 1, OuterStepPlan, flowevent.KindStarted, "")
-	outer(time.Second, 1, OuterStepPipeline, flowevent.KindStarted, "")
-	outer(time.Second, 1, OuterStepVerdict, flowevent.KindFailed, "image-push-failed")
-	stopAt := b.at
-	outer(time.Minute, 2, OuterStepPipeline, flowevent.KindStarted, "")
-	retryAt := b.at
-	doc := FactoryFor(b.events, Status{}, b.at.Add(time.Minute), DeriveOptions{OuterLoop: true})
+	if step == OuterStepPlan {
+		a[AttributeModules], a[AttributeModuleCount] = module, "1"
+	} else {
+		a[AttributeModule] = module
+	}
+	e := flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID("outer-lane", strconv.Itoa(o.b.issue), strconv.Itoa(o.n)), Time: o.b.at, Component: ComponentDeliveryController,
+		Repository: "example-org/service", Issue: o.b.issue, WorkItem: o.b.item, Attempt: attempt, Stage: stage, Step: step, Kind: kind, Work: flowevent.Classify(stage, step),
+		Diagnostic: diagnostic, Attributes: a}
+	if err := e.Validate(); err != nil {
+		o.t.Fatal(err)
+	}
+	o.b.events = append(o.b.events, e)
+	return o.b.at
+}
+
+// pushFailed is a run of rest-villains at villainsSHA whose image push
+// failed at attempt 1; it returns the stop time.
+func (o *outerLane) pushFailed() time.Time {
+	o.add(time.Second, 1, StageBuild, OuterStepPlan, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	o.add(time.Second, 1, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	return o.add(time.Second, 1, StageBuild, OuterStepVerdict, flowevent.KindFailed, "image-push-failed", "rest-villains", villainsSHA)
+}
+
+func (o *outerLane) doc() FactoryDocument {
+	return FactoryFor(o.b.events, Status{}, o.b.at.Add(time.Minute), DeriveOptions{OuterLoop: true})
+}
+
+// Only a retry the contract names resolves a delivery stop, and exactly
+// when the progress bar clears it: kind retried, or a pipeline of a higher
+// attempt of the same module and revision, at the stopped stage or an
+// earlier one. Anything else leaves the incident open and the flow
+// delivery-stopped.
+func TestOnlyAContractRetryResolvesADeliveryStop(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		after      func(o *outerLane)
+		resolves   bool
+		production string
+	}{
+		{"new attempt's pipeline", func(o *outerLane) {
+			o.add(time.Minute, 2, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+		}, true, ProductionInProgress},
+		{"kind retried at the stopped stage", func(o *outerLane) {
+			o.add(time.Minute, 1, StageBuild, OuterStepPipeline, flowevent.KindRetried, "", "rest-villains", villainsSHA)
+		}, true, ProductionInProgress},
+		{"pipeline of the same attempt", func(o *outerLane) {
+			o.add(time.Minute, 1, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+		}, false, ProductionStopped},
+		{"new attempt without a revision", func(o *outerLane) {
+			o.add(time.Minute, 2, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", "")
+		}, false, ProductionStopped},
+		{"retried without a revision", func(o *outerLane) {
+			o.add(time.Minute, 2, StageBuild, OuterStepPipeline, flowevent.KindRetried, "", "rest-villains", "")
+		}, false, ProductionStopped},
+		{"sibling module's new attempt", func(o *outerLane) {
+			o.add(time.Minute, 2, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-heroes", villainsSHA)
+		}, false, ProductionStopped},
+		{"another revision's pipeline", func(o *outerLane) {
+			o.add(time.Minute, 2, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", olderSHA)
+		}, false, ProductionInProgress},
+		{"retried at a later stage", func(o *outerLane) {
+			o.add(time.Minute, 2, StageDeploy, "patch", flowevent.KindRetried, "", "rest-villains", villainsSHA)
+		}, false, ProductionStopped},
+		{"retry at a later stage, then progress at build", func(o *outerLane) {
+			o.add(time.Minute, 2, StageDeploy, "patch", flowevent.KindRetried, "", "rest-villains", villainsSHA)
+			o.add(time.Minute, 2, StageBuild, "push", flowevent.KindProgressed, "", "rest-villains", villainsSHA)
+		}, false, ProductionStopped},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := newOuterLane(t, 25)
+			stopAt := o.pushFailed()
+			c.after(o)
+			doc := o.doc()
+			f := docFlow(t, doc, 25)
+			stops := deliveryStops(doc)
+			if len(stops) != 1 || !stops[0].Time.Equal(stopAt) || stops[0].Resolved != c.resolves {
+				t.Fatalf("stop: %+v", stops)
+			}
+			// Never resolved while the bar still reads the stop. A newer
+			// revision on the flow moves the bar, but only its passed
+			// production verification resolves the stop.
+			if f.Production != c.production || (c.resolves && f.Production == ProductionStopped) {
+				t.Fatalf("resolved=%v, production=%s, want %s (%s %+v)", c.resolves, f.Production, c.production, bar(f), f.Progress)
+			}
+			if c.resolves && !stops[0].ResolvedAt.After(stopAt) {
+				t.Fatal("resolved at", stops[0].ResolvedAt)
+			}
+		})
+	}
+}
+
+// Events without a run attribute share their change's run key across
+// attempts: each attempt (between contract retries) is its own unit, so a
+// retry that fails again is a second, open incident, and an earlier
+// attempt's quarantine or drill never hides or labels a later failure.
+func TestEachRetriedAttemptIsItsOwnDeliveryStop(t *testing.T) {
+	o := newOuterLane(t, 30)
+	first := o.pushFailed()
+	retryAt := o.add(time.Minute, 2, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	second := o.add(time.Second, 2, StageBuild, OuterStepVerdict, flowevent.KindFailed, "image-push-failed", "rest-villains", villainsSHA)
+	doc := o.doc()
 	stops := deliveryStops(doc)
-	if len(stops) != 1 || !stops[0].Resolved || !stops[0].Time.Equal(stopAt) || !stops[0].ResolvedAt.Equal(retryAt) {
-		t.Fatalf("retry did not resolve the stop: %+v", stops)
+	if len(stops) != 2 || doc.Incidents.Open != 1 || doc.Incidents.Total != 2 {
+		t.Fatalf("incidents %+v", doc.Incidents)
 	}
-	if f := docFlow(t, doc, 25); f.Production != ProductionInProgress {
-		t.Fatal("a retried delivery is in progress", f.Production, f.Progress)
+	for _, s := range stops {
+		switch {
+		case s.Time.Equal(first):
+			if !s.Resolved || !s.ResolvedAt.Equal(retryAt) {
+				t.Fatalf("first attempt %+v", s)
+			}
+		case s.Time.Equal(second):
+			if s.Resolved || s.Attempt != 2 {
+				t.Fatalf("second attempt %+v", s)
+			}
+		default:
+			t.Fatalf("unexpected %+v", s)
+		}
+	}
+	if f := docFlow(t, doc, 30); f.Production != ProductionStopped {
+		t.Fatal("production", f.Production, f.Progress)
+	}
+
+	// An earlier attempt quarantined: the later attempt's failure is still
+	// a delivery stop.
+	o = newOuterLane(t, 31)
+	o.add(time.Second, 1, StageBuild, OuterStepPlan, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	o.add(time.Second, 1, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	o.add(time.Second, 1, StageDeploy, OuterStepVerdict, flowevent.KindQuarantined, "uncertain", "rest-villains", villainsSHA)
+	o.add(time.Minute, 2, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	o.add(time.Second, 2, StageBuild, OuterStepVerdict, flowevent.KindFailed, "build-failed", "rest-villains", villainsSHA)
+	if stops := deliveryStops(o.doc()); len(stops) != 1 || stops[0].Diagnostic != "build-failed" || stops[0].Resolved {
+		t.Fatalf("after a quarantined attempt: %+v", stops)
+	}
+
+	// An earlier attempt drilled: the later attempt's real failure is a
+	// delivery stop and is not labelled as a drill.
+	o = newOuterLane(t, 32)
+	o.add(time.Second, 1, StageBuild, OuterStepPlan, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	o.add(time.Second, 1, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	o.add(time.Second, 1, StageProductionVerify, OuterStepDrill, flowevent.KindProgressed, DiagnosticDrillSmokeFailed, "rest-villains", villainsSHA)
+	o.add(time.Second, 1, StageProductionVerify, OuterStepVerdict, flowevent.KindFailed, DiagnosticDrillSmokeFailed, "rest-villains", villainsSHA)
+	o.add(time.Minute, 2, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	o.add(time.Second, 2, StageBuild, OuterStepVerdict, flowevent.KindFailed, "build-failed", "rest-villains", villainsSHA)
+	doc = o.doc()
+	stops = deliveryStops(doc)
+	if len(stops) != 1 || stops[0].Diagnostic != "build-failed" || stops[0].Drill || stops[0].DrillRollbackFailed {
+		t.Fatalf("after a drilled attempt: %+v", doc.Incidents.Items)
+	}
+}
+
+// A merge at the stop's own instant does not resolve a delivery stop (the
+// stop follows its merge); a strictly later merge of the flow does.
+func TestOnlyALaterMergeResolvesADeliveryStop(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		dt       time.Duration
+		resolves bool
+	}{{"merge at the stop's instant", 0, false}, {"later merge", time.Minute, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			o := newOuterLane(t, 33)
+			stopAt := o.pushFailed()
+			o.b.add(c.dt, 1, "merge", "verdict", flowevent.KindCompleted, "")
+			doc := o.doc()
+			stops := deliveryStops(doc)
+			if len(stops) != 1 || stops[0].Resolved != c.resolves {
+				t.Fatalf("stop: %+v", stops)
+			}
+			if c.resolves && !stops[0].ResolvedAt.Equal(stopAt.Add(c.dt)) {
+				t.Fatal("resolved at", stops[0].ResolvedAt)
+			}
+		})
+	}
+}
+
+// A verification of the module whose attempt has no valid start (here a
+// pipeline without a revision) resolves nothing, and neither does a
+// verification without a revision.
+func TestVerificationWithoutAValidStartDoesNotResolve(t *testing.T) {
+	o := newOuterLane(t, 34)
+	o.pushFailed()
+	o.add(time.Minute, 1, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", "")
+	o.add(time.Second, 1, StageProductionVerify, OuterStepVerdict, flowevent.KindCompleted, "", "rest-villains", carrierSHA)
+	o.add(time.Second, 1, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", carrierSHA)
+	o.add(time.Second, 1, StageProductionVerify, OuterStepVerdict, flowevent.KindCompleted, "", "rest-villains", "")
+	if stops := deliveryStops(o.doc()); len(stops) != 1 || stops[0].Resolved {
+		t.Fatalf("an invalid start or verification resolved the stop: %+v", stops)
 	}
 }
 
@@ -310,5 +490,20 @@ func TestCarriedStopIsOneIncidentOnItsOwnFlow(t *testing.T) {
 	}
 	if f := docFlow(t, doc, 28); f.Production != ProductionStopped {
 		t.Fatal("the superseded flow's carrier stopped", f.Production, f.Progress)
+	}
+}
+
+// A stop verdict the generic rule would also list (stopped safely with an
+// uncertain diagnostic) is one delivery stop with the delivery stop's
+// resolution: a sibling module's later progress does not resolve it.
+func TestUncertainStopVerdictKeepsTheDeliveryStopResolution(t *testing.T) {
+	o := newOuterLane(t, 35)
+	o.add(time.Second, 1, StageBuild, OuterStepPlan, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	o.add(time.Second, 1, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-villains", villainsSHA)
+	o.add(time.Second, 1, StageDeploy, OuterStepVerdict, flowevent.KindStoppedSafely, "patch-uncertain", "rest-villains", villainsSHA)
+	o.add(time.Minute, 1, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", "rest-heroes", villainsSHA)
+	doc := o.doc()
+	if stops := deliveryStops(doc); len(stops) != 1 || stops[0].Resolved || doc.Incidents.Total != 1 {
+		t.Fatalf("incidents %+v", doc.Incidents)
 	}
 }

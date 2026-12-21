@@ -414,10 +414,11 @@ type FactoryIncident struct {
 	DrillRollbackFailed bool `json:"drillRollbackFailed,omitempty"`
 	// DeliveryStop marks a delivery stopped after the merge (issue #1580):
 	// a module's failed or stopped-safely outer verdict other than
-	// superseded, so the merged change is not in production. It is resolved
-	// by a retry of the module on the flow, a later merge of the flow, or a
-	// passed production verification of the same module (on any flow) whose
-	// run started after the stop, which carries the change.
+	// superseded, one per attempt, so the merged change is not in
+	// production. It is resolved only by the contract retry that restarts it
+	// (retryAfter), a strictly later merge of the flow, or a passed
+	// production verification of the same module (on any flow) whose
+	// attempt started after the stop, which carries the change.
 	DeliveryStop bool `json:"deliveryStop,omitempty"`
 }
 
@@ -2221,27 +2222,82 @@ func unblocks(e flowevent.Event) bool {
 	return false
 }
 
+// validOuter reports an outer event the progress bar would count: from the
+// delivery controller, with a valid revision and module (see progress). Only
+// such events raise, partition or resolve a delivery stop, so an event
+// without a revision can neither open nor close one.
+func validOuter(e flowevent.Event) bool {
+	return outerStage(e.Stage) && e.Component == ComponentDeliveryController && revisionPattern.MatchString(e.Attributes[AttributeRevision]) &&
+		flowevent.IsName(e.Attributes[AttributeModule])
+}
+
 // deliveryStop reports a module's delivery stopped after its merge (issue
-// #1580): an outer verdict of the delivery controller, failed or stopped
-// safely, other than superseded (neither a stop nor progress: the carrying
-// run decides). Such a merged change is not in production.
+// #1580): a valid outer verdict of the delivery controller, failed or
+// stopped safely, other than superseded (neither a stop nor progress: the
+// carrying run decides). Such a merged change is not in production.
 func deliveryStop(e flowevent.Event) bool {
-	return outerStage(e.Stage) && e.Component == ComponentDeliveryController && e.Step == OuterStepVerdict &&
-		stopKind(e.Kind) && e.Diagnostic != DiagnosticSuperseded && flowevent.IsName(e.Attributes[AttributeModule])
+	return validOuter(e) && e.Step == OuterStepVerdict && stopKind(e.Kind) && e.Diagnostic != DiagnosticSuperseded
 }
 
 // runStart reports the start of a module's delivery run: its pipeline
 // started at build, or a retry the contract names (kind retried).
 func runStart(e flowevent.Event) bool {
-	return outerStage(e.Stage) && (e.Kind == flowevent.KindRetried || (e.Stage == StageBuild && e.Step == OuterStepPipeline && e.Kind == flowevent.KindStarted))
+	return validOuter(e) && (e.Kind == flowevent.KindRetried || (e.Stage == StageBuild && e.Step == OuterStepPipeline && e.Kind == flowevent.KindStarted))
+}
+
+// deliverySegments numbers the delivery attempts of each module and
+// revision on one lane (changeKey), in the lane's order: the number grows at
+// each retry the contract names (retry: kind retried, or a pipeline started
+// at build for an attempt above all earlier events of the module and
+// revision), as the progress bar's runModule reads them. An event before
+// any retry is 0; an event that is not a valid outer event is -1. Events
+// without a run attribute (recordings from before it) share their change's
+// run key, so the segment keeps each attempt's stop, quarantine, drill and
+// start apart. A carried run shows the same events on another lane, so its
+// segments number the same there.
+func deliverySegments(lane []flowevent.Event) []int {
+	out := make([]int, len(lane))
+	seg, newest, seen := map[string]int{}, map[string]int{}, map[string]bool{}
+	for i := range lane {
+		e := &lane[i]
+		if !validOuter(*e) {
+			out[i] = -1
+			continue
+		}
+		k := changeKey(*e)
+		if seen[k] && retry(e, newest[k]) {
+			seg[k]++
+		}
+		seen[k], newest[k] = true, max(newest[k], e.Attempt)
+		out[i] = seg[k]
+	}
+	return out
+}
+
+// segmentKey names one delivery attempt of a run: its run key and segment.
+func segmentKey(e flowevent.Event, segment int) string {
+	return deliveryRunKey(e) + "/" + strconv.Itoa(segment)
 }
 
 // moduleVerification is a passed production verification of a module and
-// the start of the run that passed it.
+// the start of the attempt that passed it.
 type moduleVerification struct{ started, verified time.Time }
 
 func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncidents {
 	out := FactoryIncidents{Items: []FactoryIncident{}}
+	segments := map[string][]int{}
+	for _, k := range lanes {
+		segments[k] = deliverySegments(byLane[k])
+	}
+	// key names an outer event's attempt (run key and segment); an event
+	// that is not a valid outer event keeps its run key alone.
+	key := func(k string, i int) string {
+		e := byLane[k][i]
+		if segments[k][i] < 0 {
+			return deliveryRunKey(e)
+		}
+		return segmentKey(e, segments[k][i])
+	}
 	// The newest unblocking event of each module, across lanes.
 	unblocked := map[string]time.Time{}
 	for _, k := range lanes {
@@ -2251,70 +2307,68 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 		}
 	}
-	// The drilled runs (module, revision and run), and those of them that
-	// ended quarantined (a failed or uncertain rollback, or a run recovered
-	// as uncertain), whatever reason the quarantine carries. Keyed by run: a
-	// later run of the same revision that fails for real is no drill.
+	// The drilled attempts (module, revision, run and segment), and those of
+	// them that ended quarantined (a failed or uncertain rollback, or a run
+	// recovered as uncertain), whatever reason the quarantine carries. Keyed
+	// by attempt: a later run or retry of the same revision that fails for
+	// real is no drill.
 	drilled, drillFailed := map[string]bool{}, map[string]bool{}
 	for _, k := range lanes {
-		for _, e := range byLane[k] {
+		for i, e := range byLane[k] {
 			if drillEvent(e) {
-				drilled[deliveryRunKey(e)] = true
+				drilled[key(k, i)] = true
 			}
 		}
 	}
-	for _, k := range lanes {
-		for _, e := range byLane[k] {
-			if outerStage(e.Stage) && e.Kind == flowevent.KindQuarantined && drilled[deliveryRunKey(e)] {
-				drillFailed[deliveryRunKey(e)] = true
-			}
-		}
-	}
-	// The runs already on the andon as quarantined: their stop verdict adds
-	// no second incident. The passed production verifications of each
-	// module, across lanes, with the start of their run: one whose run
-	// started after a delivery stop carries the stopped change (the
-	// controller claims a module's runs oldest first and a newer merge
-	// supersedes the older queued ones), so it resolves the stop.
+	// The attempts already on the andon as quarantined (their stop verdict
+	// adds no second incident), and the start of each attempt.
 	quarantinedRun := map[string]bool{}
-	runStarted := map[string]time.Time{}
+	started := map[string]time.Time{}
 	for _, k := range lanes {
-		for _, e := range byLane[k] {
+		for i, e := range byLane[k] {
 			if !outerStage(e.Stage) {
 				continue
 			}
 			if e.Kind == flowevent.KindQuarantined {
-				quarantinedRun[deliveryRunKey(e)] = true
+				quarantinedRun[key(k, i)] = true
+				if drilled[key(k, i)] {
+					drillFailed[key(k, i)] = true
+				}
 			}
 			if runStart(e) {
-				if at, ok := runStarted[deliveryRunKey(e)]; !ok || e.Time.Before(at) {
-					runStarted[deliveryRunKey(e)] = e.Time
+				if at, ok := started[key(k, i)]; !ok || e.Time.Before(at) {
+					started[key(k, i)] = e.Time
 				}
 			}
 		}
 	}
-	// One incident per stopped run: its first stop verdict (a failed smoke
-	// check, not the deploy verdict of the rollback that follows), on the
-	// flow whose merge it delivers (an event with its work item) rather than
-	// on a superseded flow that shows the carrying run.
+	// One incident per stopped attempt: its first stop verdict (a failed
+	// smoke check, not the deploy verdict of the rollback that follows), on
+	// the flow whose merge it delivers (an event with its work item) rather
+	// than on a superseded flow that shows the carrying run.
 	stopOf := map[string]flowevent.Event{}
 	for _, k := range lanes {
-		for _, e := range byLane[k] {
+		for i, e := range byLane[k] {
 			if !deliveryStop(e) {
 				continue
 			}
-			r := deliveryRunKey(e)
+			r := key(k, i)
 			if c, ok := stopOf[r]; !ok || (c.WorkItem == "" && e.WorkItem != "") || ((c.WorkItem == "") == (e.WorkItem == "") && e.Time.Before(c.Time)) {
 				stopOf[r] = e
 			}
 		}
 	}
+	// The passed production verifications of each module, across lanes,
+	// with the start of their attempt: one whose attempt started after a
+	// delivery stop carries the stopped change (the controller claims a
+	// module's runs oldest first and a newer merge supersedes the older
+	// queued ones), so it resolves the stop. An attempt without a retained
+	// valid start at or before its verification never resolves one.
 	verifications := map[string][]moduleVerification{}
 	for _, k := range lanes {
-		for _, e := range byLane[k] {
-			if outerStage(e.Stage) && e.Component == ComponentDeliveryController && e.Stage == StageProductionVerify &&
-				e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted && e.Attributes[AttributeModule] != "" {
-				if at, ok := runStarted[deliveryRunKey(e)]; ok {
+		for i, e := range byLane[k] {
+			if validOuter(e) && e.Stage == StageProductionVerify && e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted {
+				if at, ok := started[key(k, i)]; ok && !at.After(e.Time) {
 					verifications[moduleKey(e)] = append(verifications[moduleKey(e)], moduleVerification{started: at, verified: e.Time})
 				}
 			}
@@ -2351,9 +2405,13 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 		}
 		for i, e := range lane {
-			// A drilled run's stop is the drill's own (labelled) signal; a
-			// quarantined run's is already on the andon.
-			stop := deliveryStop(e) && !andon(e) && !drilled[deliveryRunKey(e)] && !quarantinedRun[deliveryRunKey(e)] && stopOf[deliveryRunKey(e)].ID == e.ID
+			// A drilled attempt's stop is the drill's own (labelled) signal;
+			// a quarantined attempt's is already on the andon. Every other
+			// first stop of an attempt is a delivery stop, with the delivery
+			// stop's resolution even when the generic rule would also list
+			// it (an uncertain stopped-safely verdict).
+			r := key(k, i)
+			stop := deliveryStop(e) && !drilled[r] && !quarantinedRun[r] && stopOf[r].ID == e.ID
 			if !andon(e) && !stop {
 				continue
 			}
@@ -2373,11 +2431,8 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 				// run started after the stop, resolves it (then the merges).
 				item.DeliveryStop = true
 				at = time.Time{}
-				for _, x := range lane[i+1:] {
-					if x.Time.After(e.Time) && runStart(x) && moduleKey(x) == moduleKey(e) {
-						at = x.Time
-						break
-					}
+				if j := retryAfter(lane, segments[k], i); j >= 0 {
+					at = lane[j].Time
 				}
 				for _, v := range verifications[moduleKey(e)] {
 					if v.started.After(e.Time) && (at.IsZero() || v.verified.Before(at)) {
@@ -2386,7 +2441,9 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 				}
 			}
 			for _, m := range merges {
-				if !m.Before(e.Time) {
+				// A delivery stop follows its merge: only a strictly later
+				// merge of the flow (a new delivery) resolves it.
+				if m.After(e.Time) || (!stop && m.Equal(e.Time)) {
 					if at.IsZero() || m.Before(at) {
 						at = m
 					}
@@ -2398,7 +2455,7 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 			if outerStage(e.Stage) && flowevent.IsName(e.Attributes[AttributeModule]) {
 				item.Module = e.Attributes[AttributeModule]
-				if r := deliveryRunKey(e); drilled[r] {
+				if drilled[r] {
 					item.Drill, item.DrillRollbackFailed = !drillFailed[r], drillFailed[r]
 				}
 				if e.Kind == flowevent.KindQuarantined && e.Time.After(unblocked[moduleKey(e)]) {
@@ -2436,6 +2493,30 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 	out.Blocked = byModule(blocked)
 	out.AwaitingApproval = byModule(waiting)
 	return out
+}
+
+// retryAfter is the index of the retry that restarts the delivery stop at
+// lane[i], or -1: the first event strictly later of the same module and
+// revision that opens a newer attempt (deliverySegments: kind retried, or a
+// pipeline of a higher attempt) at the stopped stage or an earlier one, as
+// the progress bar clears a stop. Nothing else on the lane restarts it: not
+// a sibling module, another revision, a start of the same attempt, or an
+// event without a valid revision.
+func retryAfter(lane []flowevent.Event, segments []int, i int) int {
+	e := lane[i]
+	last := segments[i]
+	for j := i + 1; j < len(lane); j++ {
+		x := lane[j]
+		if segments[j] < 0 || changeKey(x) != changeKey(e) || segments[j] == last {
+			continue
+		}
+		// x opens a newer attempt: the retry itself.
+		last = segments[j]
+		if x.Time.After(e.Time) && stageMilestone[x.Stage] <= stageMilestone[e.Stage] {
+			return j
+		}
+	}
+	return -1
 }
 
 // byModule lists modules by repository and module (nil when none).
