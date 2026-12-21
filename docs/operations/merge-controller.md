@@ -166,10 +166,17 @@ or merged from a publication branch of the same repository: a replacement a
 person closed without merging can no longer continue, so the earlier pull
 request is left open (tried again after `store.SupersessionRetry`). It then
 posts one fixed comment that links the replacement, reads the pull request
-again (still open at the proven head; a head moved meanwhile stops before the
-close, as `uncertain` since the comment is posted) and closes it. The forge's
-close takes no head precondition, so this re-read narrows, but cannot remove,
-the window in which a push lands between the read and the close:
+and the replacement again (everything the first read checked: open and
+unmerged, the publication branch of the same repository at the proven head,
+base `main`, a live replacement), checks the write fence once more with no
+forge read after it, and closes the pull request. Any change seen there, or
+a freeze or stale journal at that fence, stops before the close as
+`uncertain` (the comment is posted). The write fence is bound to the intent:
+a configuration intent whose publication became `retried`, or a `retried`
+intent whose replacement changed (a newer generation published), is no
+longer live, sends nothing and is re-evaluated. The forge's close takes no
+head or base precondition, so the final re-read narrows, but cannot remove,
+the window in which a change lands between that read and the close:
 
 ```text
 ai-sdlc superseded this pull request: issue #15 was delivered again, and pull request #17 (https://github.com/<owner>/<repo>/pull/17) replaces it (reason `retried`). This pull request is closed without merging; its ai-sdlc branch is deleted next unless it changed.

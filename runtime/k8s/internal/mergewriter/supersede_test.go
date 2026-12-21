@@ -41,6 +41,14 @@ type supersedeServer struct {
 	replacement map[string]any
 	// moveAfterComment moves the head once the comment is posted.
 	moveAfterComment bool
+	// onReread runs while the pull request is read the second time (the
+	// read before the close), before it is answered.
+	onReread func(pr map[string]any)
+	reads    int
+	// replacementReads counts the replacement reads; replacementLater
+	// answers the second and later ones when set.
+	replacementReads int
+	replacementLater map[string]any
 }
 
 func (s *supersedeServer) handler(t *testing.T) http.HandlerFunc {
@@ -53,8 +61,17 @@ func (s *supersedeServer) handler(t *testing.T) http.HandlerFunc {
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/os-santiago/homedir/pulls/42":
+			s.reads++
+			if s.reads == 2 && s.onReread != nil {
+				s.onReread(s.pr)
+			}
 			json.NewEncoder(out).Encode(s.pr)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/os-santiago/homedir/pulls/43" && s.replacement != nil:
+			s.replacementReads++
+			if s.replacementReads > 1 && s.replacementLater != nil {
+				json.NewEncoder(out).Encode(s.replacementLater)
+				return
+			}
 			json.NewEncoder(out).Encode(s.replacement)
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/os-santiago/homedir/issues/42/comments":
 			if s.moveAfterComment {
@@ -268,8 +285,49 @@ func TestSupersedeFenceIsCheckedBeforeTheClose(t *testing.T) {
 	s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK}
 	w, ctx := fixture(t, s.handler(t))
 	outcome, comment, e := w.Supersede(ctx, target, "superseded", second)
-	if !errors.Is(e, ErrSupersedeUncertain) || outcome != "" || comment != 9001 || calls != 2 || len(s.calls) != 2 {
+	if !errors.Is(e, ErrSupersedeUncertain) || outcome != "" || comment != 9001 || calls != 2 || len(s.calls) != 3 || strings.HasPrefix(s.calls[len(s.calls)-1], "PATCH") {
 		t.Fatal("a refused fence before the close", outcome, comment, e, calls, s.calls)
+	}
+}
+
+// Nothing external is read between the last fence and the close (audit of
+// #1588): a freeze that activates while the pull request is read again, or
+// a base retargeted from main during that read with the head unchanged,
+// sends no close; the outcome is uncertain with the comment ID.
+func TestSupersedeTransitionsDuringThePreCloseReadSendNoClose(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(frozen *bool, pr map[string]any)
+	}{
+		{"freeze during the read", func(frozen *bool, _ map[string]any) { *frozen = true }},
+		{"base retargeted during the read", func(_ *bool, pr map[string]any) { pr["base"].(map[string]any)["ref"] = "release" }},
+		{"base repository changed during the read", func(_ *bool, pr map[string]any) {
+			pr["base"].(map[string]any)["repo"] = map[string]any{"full_name": "someone/fork"}
+		}},
+		{"head repository changed during the read", func(_ *bool, pr map[string]any) {
+			pr["head"].(map[string]any)["repo"] = map[string]any{"full_name": "someone/fork"}
+		}},
+		{"merged during the read", func(_ *bool, pr map[string]any) { pr["merged"] = true }},
+	} {
+		frozen := false
+		fence := func(context.Context) error {
+			if frozen {
+				return errors.New("frozen")
+			}
+			return nil
+		}
+		s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK}
+		s.onReread = func(pr map[string]any) { c.change(&frozen, pr) }
+		w, ctx := fixture(t, s.handler(t))
+		outcome, comment, e := w.Supersede(ctx, target, "superseded", fence)
+		if !errors.Is(e, ErrSupersedeUncertain) || outcome != "" || comment != 9001 {
+			t.Fatal(c.name, outcome, comment, e)
+		}
+		for _, call := range s.calls {
+			if strings.HasPrefix(call, "PATCH ") {
+				t.Fatal(c.name, "closed the pull request", s.calls)
+			}
+		}
 	}
 }
 
@@ -285,6 +343,26 @@ func TestSupersedeRefusesAnInvalidTarget(t *testing.T) {
 		w, ctx := fixture(t, s.handler(t))
 		if _, _, e := w.Supersede(ctx, bad, "superseded", allow); !errors.Is(e, ErrSupersedeNotSent) || len(s.calls) != 0 {
 			t.Fatal("invalid target", bad, e, s.calls)
+		}
+	}
+}
+
+// A replacement closed without a merge after the comment is caught by the
+// read before the close: no close, uncertain with the comment ID.
+func TestSupersedeRereadsTheReplacementBeforeTheClose(t *testing.T) {
+	retried := target
+	retried.Replacement = 43
+	newer := "ai-sdlc/issue-3-" + strings.Repeat("e", 32)
+	s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK,
+		replacement: replacementObject("open", false, newer), replacementLater: replacementObject("closed", false, newer)}
+	w, ctx := fixture(t, s.handler(t))
+	outcome, comment, e := w.Supersede(ctx, retried, "superseded", allow)
+	if !errors.Is(e, ErrSupersedeUncertain) || outcome != "" || comment != 9001 || s.replacementReads != 2 {
+		t.Fatal(outcome, comment, e, s.calls)
+	}
+	for _, call := range s.calls {
+		if strings.HasPrefix(call, "PATCH ") {
+			t.Fatal("closed in favour of a dead replacement", s.calls)
 		}
 	}
 }

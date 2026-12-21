@@ -291,7 +291,7 @@ func (db *DB) BeginMergeSupersession(ctx context.Context, selection MergeSelecti
  WHERE m.publication_id=(SELECT c.publication_id FROM merge_strandings c WHERE c.state='stranded'
    AND (c.retry_at IS NULL OR c.retry_at<=clock_timestamp())
    AND (c.reason='`+StrandedRetried+`' OR c.first_observed_at<=clock_timestamp()-interval '`+strconv.Itoa(int(StrandingSettle/time.Second))+` seconds')
-   AND EXISTS(SELECT 1 FROM (`+strandedPublications+`) s WHERE s.publication_id=c.publication_id AND s.pull_request=c.pull_request AND s.branch=c.branch)
+   AND EXISTS(SELECT 1 FROM (`+strandedPublications+`) s WHERE s.publication_id=c.publication_id AND s.pull_request=c.pull_request AND s.branch=c.branch AND s.reason=c.reason)
    AND NOT EXISTS(SELECT 1 FROM external_review_rounds o WHERE o.publication_id=c.publication_id AND o.state='planned')
    ORDER BY c.first_observed_at, c.publication_id LIMIT 1 FOR UPDATE SKIP LOCKED)
   AND m.state='stranded'
@@ -315,9 +315,22 @@ func (db *DB) BeginMergeSupersession(ctx context.Context, selection MergeSelecti
 	return s, found, nil
 }
 
+// replacementArg is the replacement as a query argument: NULL for none.
+func replacementArg(replacement int) any {
+	if replacement == 0 {
+		return nil
+	}
+	return replacement
+}
+
 // MergeSupersessionLive is the write fence of a supersession: the row is
 // still in a fresh intent and its publication is still stranded under
-// selection, with the same pull request and branch.
+// selection, with the same pull request and branch, for the same reason the
+// intent was begun for and, for a retried publication, with the same
+// replacement (NULL-safe: a configuration stranding has none). A
+// configuration intent whose publication became retried, or a retried one
+// whose replacement changed, is no longer live: the forge checks were made
+// for the intent's reason and replacement only.
 func (db *DB) MergeSupersessionLive(ctx context.Context, selection MergeSelection, s MergeStranding) (bool, error) {
 	args, ok := selection.args()
 	if !ok || db == nil || !s.valid() {
@@ -331,8 +344,10 @@ func (db *DB) MergeSupersessionLive(ctx context.Context, selection MergeSelectio
 	var live bool
 	err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM merge_strandings m WHERE m.publication_id=$7 AND m.pull_request=$8 AND m.branch=$9
  AND m.state='intent' AND m.started_at>clock_timestamp()-interval '`+strconv.Itoa(int(SupersessionIntentAge/time.Second))+` seconds'
- AND EXISTS(SELECT 1 FROM (`+strandedPublications+`) s WHERE s.publication_id=m.publication_id AND s.pull_request=m.pull_request AND s.branch=m.branch))`,
-		append(args, s.PublicationID, s.PullRequest, s.Branch)...).Scan(&live)
+ AND m.reason=$10
+ AND EXISTS(SELECT 1 FROM (`+strandedPublications+`) s WHERE s.publication_id=m.publication_id AND s.pull_request=m.pull_request AND s.branch=m.branch
+  AND s.reason=m.reason AND s.replacement IS NOT DISTINCT FROM $11::integer))`,
+		append(args, s.PublicationID, s.PullRequest, s.Branch, s.Reason, replacementArg(s.Replacement))...).Scan(&live)
 	if err != nil {
 		return false, ErrSupersession
 	}

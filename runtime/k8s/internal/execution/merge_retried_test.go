@@ -2,6 +2,7 @@ package execution_test
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -17,8 +18,6 @@ import (
 // fixture publication (pull request 17 for issue 3) stops at merge with
 // required-check-failed; the operator then retries the issue, which records
 // a new intake generation that publishes pull request 18.
-
-var retriedReplacementBranch = "ai-sdlc/issue-3-" + strings.Repeat("f", 32)
 
 // mergeStopped runs one merge poll whose required check concluded failed on
 // the fixture publication, and returns a stranding harness on the same
@@ -43,24 +42,34 @@ func recordRetry(t *testing.T, h *strandingHarness) {
 	h.replica(t, `UPDATE intake_heads SET generation=generation+1`)
 }
 
-// publishRetry records the retried generation's publication: a copy of the
-// fixture's generation, request and published record for the next intake
-// generation, with its own branch and pull request. Fixture-only: rows are
-// copied with foreign keys deferred to the disposable database's
-// replication role; the selection reads only the journal columns copied.
+// publishRetry records the retried generation's publication (pull request
+// 18), as publishGeneration does for the next generation.
 func publishRetry(t *testing.T, h *strandingHarness) {
 	t.Helper()
+	publishGeneration(t, h, "f", 18, 1)
+}
+
+// publishGeneration records the publication of the fixture issue's
+// generation plus later: a copy of the fixture's generation, request and
+// published record for that intake generation, with its own branch and pull
+// request (IDs from the hex digit id). Fixture-only: rows are copied with
+// foreign keys deferred to the disposable database's replication role; the
+// selection reads only the journal columns copied.
+func publishGeneration(t *testing.T, h *strandingHarness, id string, pullRequest, plus int) {
+	t.Helper()
+	execution, publication := "execution-"+strings.Repeat(id, 64), "publication-"+strings.Repeat(id, 64)
+	branch := "ai-sdlc/issue-3-" + strings.Repeat(id, 32)
 	h.replica(t, `INSERT INTO execution_requests(id,work_item_uuid,attempt,repository,authority_revision,payload_digest,payload,receipt,expires_at,state,stop_reason)
- SELECT 'execution-'||repeat('f',64),work_item_uuid,attempt+1,repository,authority_revision,payload_digest,
-  convert_to(jsonb_set(convert_from(payload,'UTF8')::jsonb,'{generation}',to_jsonb((convert_from(payload,'UTF8')::jsonb->>'generation')::bigint+1))::text,'UTF8'),
+ SELECT '`+execution+`',work_item_uuid,attempt+`+strconv.Itoa(plus)+`,repository,authority_revision,payload_digest,
+  convert_to(jsonb_set(convert_from(payload,'UTF8')::jsonb,'{generation}',to_jsonb((convert_from(payload,'UTF8')::jsonb->>'generation')::bigint+`+strconv.Itoa(plus)+`))::text,'UTF8'),
   receipt,expires_at,'stopped','aborted'
  FROM execution_requests WHERE id=(SELECT candidate_id FROM publication_requests WHERE id='`+h.f.PublicationID+`')`)
 	h.replica(t, `INSERT INTO publication_requests(id,review_id,verification_id,candidate_id,repository,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,plan_digest,commit_time,reason,proof)
- SELECT 'publication-'||repeat('f',64),'review-'||repeat('f',64),'verification-'||repeat('f',64),'execution-'||repeat('f',64),repository,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,plan_digest,commit_time,reason,proof
+ SELECT '`+publication+`','review-'||repeat('`+id+`',64),'verification-'||repeat('`+id+`',64),'`+execution+`',repository,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,plan_digest,commit_time,reason,proof
  FROM publication_requests WHERE id='`+h.f.PublicationID+`'`)
 	h.replica(t, `INSERT INTO published_records(publication_id,payload_digest,payload,receipt,proof_digest,proof,effects_digest,effects,authority_expires_at,published_at)
- SELECT 'publication-'||repeat('f',64),payload_digest,payload,receipt,proof_digest,
-  convert_to(jsonb_set(jsonb_set(jsonb_set(convert_from(proof,'UTF8')::jsonb,'{pullRequest}','18'),'{branch}',to_jsonb('`+retriedReplacementBranch+`'::text)),'{publicationID}',to_jsonb('publication-'||repeat('f',64)))::text,'UTF8'),
+ SELECT '`+publication+`',payload_digest,payload,receipt,proof_digest,
+  convert_to(jsonb_set(jsonb_set(jsonb_set(convert_from(proof,'UTF8')::jsonb,'{pullRequest}',to_jsonb(`+strconv.Itoa(pullRequest)+`)),'{branch}',to_jsonb('`+branch+`'::text)),'{publicationID}',to_jsonb('`+publication+`'::text))::text,'UTF8'),
   effects_digest,effects,authority_expires_at,published_at
  FROM published_records WHERE publication_id='`+h.f.PublicationID+`'`)
 }
@@ -293,5 +302,88 @@ func TestRetiredBranchOfAPersonClosedPullRequestIsKept(t *testing.T) {
 	deleter := &branchHarness{outcome: mergewriter.BranchDeleted}
 	if state, _ := h.runtime().RetiredBranches(context.Background(), h.f.DB, deleter); state != mergeflow.RetiredBranchIdle || deleter.writes != 0 {
 		t.Fatal("deleted the branch of a pull request a person closed", state, deleter.writes)
+	}
+	// The schema refuses a retry time without a pending deletion: with a
+	// NULL branch_state the check must fail, not pass as UNKNOWN.
+	if _, e := h.f.Admin.Pool.Exec(`UPDATE merge_strandings SET branch_retry_at=clock_timestamp() WHERE publication_id=$1`, h.f.PublicationID); e == nil {
+		t.Fatal("a retry time without a pending branch deletion was admitted")
+	}
+	for _, state := range []string{store.RetiredBranchDeleted, store.RetiredBranchAbsent, store.RetiredBranchKept} {
+		if _, e := h.f.Admin.Pool.Exec(`UPDATE merge_strandings SET comment_id=1,branch_state=$2,branch_retry_at=clock_timestamp() WHERE publication_id=$1`, h.f.PublicationID, state); e == nil {
+			t.Fatal("a retry time on a finished branch deletion was admitted", state)
+		}
+	}
+}
+
+// A configuration intent whose publication becomes retried before the
+// first write (the retry published meanwhile) is no longer live: the forge
+// checks were made for the configuration reason, without a replacement. It
+// sends nothing, returns to stranded and is then superseded as retried,
+// linking the replacement.
+func TestConfigurationIntentThatBecomesRetriedIsNotLive(t *testing.T) {
+	// A merge-stage stop is terminal, so a configuration change would strand
+	// nothing: use a publication still awaiting its merge.
+	h := newStrandingHarness(t)
+	h.review = strings.Repeat("d", 64)
+	h.step(t, false)
+	h.settle(t)
+	fenced := 0
+	h.supersede = func(ctx context.Context, fence mergewriter.SupersedeFence) (string, int64, error) {
+		recordRetry(t, h)
+		publishRetry(t, h)
+		if fence(ctx) == nil {
+			t.Error("a configuration intent stayed live after its publication became retried")
+			return mergewriter.SupersedeClosed, 1, nil
+		}
+		fenced++
+		return "", 0, mergewriter.ErrSupersedeNotSent
+	}
+	if state := h.step(t, true); state != mergeflow.StrandingSupersessionNotSent || fenced != 1 {
+		t.Fatal("configuration intent", state, fenced)
+	}
+	if reason, state, _ := h.row(t); state != "stranded" {
+		t.Fatal("the stale intent did not return to stranded", reason, state)
+	}
+	if _, e := h.f.Admin.Pool.Exec(`UPDATE merge_strandings SET retry_at=clock_timestamp()-interval '1 second'`); e != nil {
+		t.Fatal(e)
+	}
+	h.closing(t)
+	if state := h.step(t, true); state != mergeflow.StrandingSuperseded || h.target.Replacement != 18 || !strings.Contains(h.body, "pull request #18") {
+		t.Fatal("the publication was not superseded as retried", state, h.target, h.body)
+	}
+	if reason, _, _ := h.row(t); reason != store.StrandedRetried {
+		t.Fatal("reason", reason)
+	}
+}
+
+// A retried intent whose replacement changes before the first write (a
+// newer generation published pull request 19 after 18) is no longer live:
+// the replacement it checked and would link is not the current one.
+func TestRetriedIntentWhoseReplacementChangesIsNotLive(t *testing.T) {
+	h := mergeStopped(t)
+	recordRetry(t, h)
+	publishRetry(t, h)
+	fenced := 0
+	h.supersede = func(ctx context.Context, fence mergewriter.SupersedeFence) (string, int64, error) {
+		if fenced == 0 {
+			h.replica(t, `UPDATE intake_heads SET generation=generation+1`)
+			publishGeneration(t, h, "e", 19, 2)
+		}
+		if fence(ctx) == nil {
+			t.Error("a retried intent stayed live after its replacement changed")
+			return mergewriter.SupersedeClosed, 1, nil
+		}
+		fenced++
+		return "", 0, mergewriter.ErrSupersedeNotSent
+	}
+	if state := h.step(t, true); state != mergeflow.StrandingSupersessionNotSent || fenced != 1 || h.target.Replacement != 18 {
+		t.Fatal("retried intent", state, fenced, h.target)
+	}
+	if _, e := h.f.Admin.Pool.Exec(`UPDATE merge_strandings SET retry_at=clock_timestamp()-interval '1 second'`); e != nil {
+		t.Fatal(e)
+	}
+	h.closing(t)
+	if state := h.step(t, true); state != mergeflow.StrandingSuperseded || h.target.Replacement != 19 || !strings.Contains(h.body, "pull request #19") {
+		t.Fatal("not superseded for the newest replacement", state, h.target, h.body)
 	}
 }

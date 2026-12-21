@@ -77,8 +77,8 @@ func (t SupersedeTarget) valid() bool {
 // work the journal proved, so nothing is sent. A target with a replacement
 // (a retried publication) also requires that replacement to be open or
 // merged first. Otherwise, after the fence, it posts body as a comment,
-// reads the pull request again (still open at the proven head) and then
-// closes it: two writes, never retried; any failure after the first was sent is
+// reads the pull request (and the replacement) again, checks the fence once
+// more immediately before the write, and then closes it: two writes, never retried; any failure after the first was sent is
 // uncertain, and a close the forge answers as merged is reported merged
 // (merged must be explicitly false for a supersession). It returns the outcome and the comment
 // ID (0 when nothing was written). It never reopens, edits, merges or
@@ -138,24 +138,15 @@ func (w *Writer) Supersede(ctx context.Context, target SupersedeTarget, body str
 	if w.supersedeRequest(ctx, http.MethodPost, "/repos/"+w.repository+"/issues/"+strconv.Itoa(pullRequest)+"/comments", raw, http.StatusCreated, &comment) != nil || comment.ID <= 0 {
 		return "", 0, ErrSupersedeUncertain
 	}
-	// The fence is checked again before the close; the comment is already
-	// posted, so a refusal is uncertain (never retried), not not-sent.
-	if ctx.Err() != nil || fence(ctx) != nil {
-		return "", comment.ID, ErrSupersedeUncertain
-	}
-	// The head is read again immediately before the close: a head someone
-	// moved after the first read is not the proven work, so the close is not
-	// sent (uncertain: the comment is posted). The forge's close takes no
-	// head precondition, so only this re-read narrows the window.
-	var again struct {
-		State string `json:"state"`
-		Head  struct {
-			Ref string `json:"ref"`
-			SHA string `json:"sha"`
-		} `json:"head"`
-	}
-	if w.supersedeRequest(ctx, http.MethodGet, path, nil, http.StatusOK, &again) != nil || again.State != "open" || again.Head.Ref != branchName || again.Head.SHA != target.HeadSHA ||
-		ctx.Err() != nil {
+	// Before the close, everything the first read checked is read again
+	// (open, unmerged, the publication branch of the same repository at the
+	// proven head, the expected base, and a live replacement), and only then
+	// the fence: no external read sits between the last fence and the close.
+	// The comment is already posted, so any refusal is uncertain (never
+	// retried), not not-sent. The forge's close takes no head or base
+	// precondition, so the remaining window is this read to the close.
+	if !w.stillProven(ctx, path, target) || (target.Replacement > 0 && !w.replacementLive(ctx, target.Replacement)) ||
+		ctx.Err() != nil || fence(ctx) != nil || ctx.Err() != nil {
 		return "", comment.ID, ErrSupersedeUncertain
 	}
 	var closed struct {
@@ -174,6 +165,37 @@ func (w *Writer) Supersede(ctx context.Context, target SupersedeTarget, body str
 	default:
 		return "", comment.ID, ErrSupersedeUncertain
 	}
+}
+
+// stillProven reads the pull request again and reports whether it is still
+// the open, unmerged pull request the first read accepted: the same number,
+// from the target branch of the credential's repository at the proven head,
+// with the target base in the same repository.
+func (w *Writer) stillProven(ctx context.Context, path string, target SupersedeTarget) bool {
+	var pr struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+		Merged *bool  `json:"merged"`
+		Head   struct {
+			Ref  string `json:"ref"`
+			SHA  string `json:"sha"`
+			Repo *struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"head"`
+		Base struct {
+			Ref  string `json:"ref"`
+			Repo *struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"base"`
+	}
+	if w.supersedeRequest(ctx, http.MethodGet, path, nil, http.StatusOK, &pr) != nil {
+		return false
+	}
+	return pr.Number == target.PullRequest && pr.State == "open" && pr.Merged != nil && !*pr.Merged &&
+		pr.Head.Ref == target.Branch && pr.Head.SHA == target.HeadSHA && pr.Head.Repo != nil && pr.Head.Repo.FullName == w.repository &&
+		pr.Base.Ref == target.BaseRef && pr.Base.Repo != nil && pr.Base.Repo.FullName == w.repository
 }
 
 // replacementLive reports whether the replacement pull request is still

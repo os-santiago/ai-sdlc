@@ -39,6 +39,8 @@ ALTER TABLE merge_strandings ADD COLUMN branch_retry_at timestamptz;
 -- has a branch to delete; a retry time belongs to a pending deletion only.
 ALTER TABLE merge_strandings ADD CONSTRAINT merge_strandings_branch_owner
     CHECK (branch_state IS NULL OR (reason = 'retried' AND state = 'superseded' AND comment_id IS NOT NULL));
+-- IS NOT DISTINCT FROM: a retry time with a NULL branch_state must fail the
+-- check, not pass it as UNKNOWN.
 ALTER TABLE merge_strandings ADD CONSTRAINT merge_strandings_branch_retry
-    CHECK (branch_retry_at IS NULL OR branch_state = 'pending');
+    CHECK (branch_retry_at IS NULL OR branch_state IS NOT DISTINCT FROM 'pending');
 CREATE INDEX merge_strandings_branch_pending ON merge_strandings(finished_at) WHERE branch_state = 'pending';
