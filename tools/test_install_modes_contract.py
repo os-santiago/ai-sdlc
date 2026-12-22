@@ -48,6 +48,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -61,6 +62,7 @@ import install
 import install_config
 import install_options
 import install_quickstart
+import install_rotation
 import openshift_admission
 import openshift_manifests
 import openshift_up
@@ -1109,6 +1111,46 @@ class OptionRegistryTests(unittest.TestCase):
                 else:
                     self.assertIn(answer, answers)
 
+    def test_every_option_declares_its_scope(self):
+        # The registry's scopes (#1640), frozen here so a reclassification is
+        # a reviewed change: the repository-scoped options are what a rotation
+        # (install_rotation.rotation_variant) rebinds or drops.
+        for option in install_options.OPTIONS:
+            with self.subTest(flag=option.flag):
+                self.assertIn(option.scope, install_options.SCOPES)
+        self.assertEqual(set(install_options.repository_scoped()), REPOSITORY_SCOPED)
+        covered = [flag for rule in install_rotation.RULES for flag in rule.flags]
+        self.assertCountEqual(covered, install_options.repository_scoped(),
+                              'Each repository-scoped option is in exactly one install_rotation rule')
+
+    def test_every_install_field_has_one_scope(self):
+        scopes = {}
+        for option in install_options.OPTIONS:
+            field = install_options.install_field(option)
+            if field is not None:
+                scopes.setdefault(field, set()).add(option.scope)
+        self.assertEqual({field: found for field, found in scopes.items() if len(found) > 1}, {})
+
+
+# The operator's repository-scoped options (epic #1639, #1640), plus the
+# options the installer refuses without one of them: --external-review-repair
+# and --external-review-resolve-not-applicable need the reviewer logins
+# (--external-review-actor), --generation-tool-seconds the manifest's
+# tekton.tools like --generation-tool-calls, and the --dependency-overlay
+# size and wait the overlay.
+REPOSITORY_SCOPED = {
+    '--repository', '--project-manifest', '--build-bundle', '--tekton-ci-repository',
+    '--delivery', '--delivery-approval', '--delivery-approval-timeout-hours', '--delivery-registry',
+    '--delivery-registry-host', '--delivery-registry-push-secret', '--delivery-registry-insecure',
+    '--delivery-registry-egress-cidr', '--delivery-images',
+    '--vulnerability-intake', '--vulnerability-intake-login', '--vulnerability-intake-policy',
+    '--dependency-overlay', '--dependency-overlay-size', '--dependency-overlay-wait',
+    '--dependency-cache-auto', '--dependency-cache-auto-size', '--dependency-cache-auto-wait',
+    '--dependency-cache-warm-seconds', '--dependency-cache-warm-ci-seconds', '--dependency-cache-warm-required',
+    '--generation-tool-calls', '--generation-tool-seconds',
+    '--external-review-actor', '--external-review-repair', '--external-review-resolve-not-applicable',
+}
+
 
 # --- T4: defaults parity ----------------------------------------------------
 
@@ -1268,6 +1310,71 @@ class DefaultsParityTests(unittest.TestCase):
                 self.assertEqual(on[install_options.dest(option)], default.value)
                 self.assertEqual(effective(install_options.dest(option), off[install_options.dest(option)]),
                                  effective(install_options.dest(option), None))
+
+
+class RotationVariantParityTests(unittest.TestCase):
+    """T4 for a repository rotation (#1640): one desired installation, rotated
+    to an evaluation repository through each front door
+    (install_config.rotation_variant, openshift_up.rotation_variant), gives
+    install.py the same effective options, except the entry defaults the
+    registry names."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.upstream = self.directory / 'upstream.json'
+        self.upstream.write_text('{}')
+        evaluation = str(ROOT / 'tools/evaluation')
+        sys.path.insert(0, evaluation)
+        self.addCleanup(sys.path.remove, evaluation)
+        import eval_repos
+        self.eval_repos = eval_repos
+
+    def target(self, role):
+        repository = 'os-santiago/' + self.eval_repos.PREFIX + role + '-20261222a'
+        path = self.directory / (role + '.project.json')
+        path.write_text(json.dumps(self.eval_repos.fill(self.eval_repos.load_template(role), repository)))
+        return repository, path
+
+    def local(self, repository, manifest, environment):
+        """The rotated LocalInstallation; --tekton-ci, which the document
+        does not express, as a CLI flag."""
+        document = dict(LOCAL_BASE, environment=environment, projectManifest=str(MANIFEST), independentReview=True,
+                        reviewRepair=True, publication=True, merge=True, delivery=True, externalReviewRepair=True,
+                        externalReviewActors=['coderabbitai[bot]'], images=str(install.LOCAL / 'images.lock.json'))
+        path = self.directory / 'local.json'
+        path.write_text(json.dumps(install_config.rotation_variant(document, repository, manifest)))
+        return effective_options(['local', '--config', str(path), '--model-upstream', str(self.upstream),
+                                  '--github-auth', 'gh-cli', '--tekton-ci'])
+
+    def openshift(self, repository, manifest, environment):
+        spec = {'repository': MANIFEST_REPOSITORY, 'profile': 'verification', 'projectManifest': str(MANIFEST),
+                'environment': environment, 'modelUpstream': str(self.upstream), 'githubAuth': 'gh-cli',
+                'independentReview': True, 'reviewRepair': True, 'publication': True, 'merge': True,
+                'tektonCI': True, 'delivery': True, 'externalReviewRepair': {'actors': ['coderabbitai[bot]']}}
+        config = openshift_config(spec, production={'exposure': 'nodeport'})
+        variant = openshift_up.rotation_variant(config, repository, manifest)
+        self.assertEqual(variant['production'], config['production'])
+        return effective_options(openshift_up.installer_args(variant, 'local'))
+
+    def test_both_front_doors_derive_the_same_variant(self):
+        for role in ('go', 'python'):
+            for environment in ('ai-sdlc-production', 'ai-sdlc-eval'):
+                with self.subTest(role=role, environment=environment):
+                    repository, manifest = self.target(role)
+                    doors = {'local': self.local(repository, manifest, environment),
+                             'openshift up': self.openshift(repository, manifest, environment)}
+                    found, _ = DefaultsParityTests.differences(self, doors)
+                    unexplained = {key: seen for key, seen in found.items()
+                                   if not DefaultsParityTests.explained(self, key, seen)}
+                    self.assertEqual(unexplained, {}, 'The front doors rotate the same installation differently')
+                    for options in doors.values():
+                        self.assertEqual(options['repository'], repository)
+                        self.assertEqual(Path(options['project_manifest']), manifest.resolve())
+                        self.assertEqual(options['environment'], environment)
+                        for key in ('delivery', 'external_review_repair', 'external_review_actor'):
+                            self.assertIn(options[key], (None, False), key)
 
 
 # --- T5: the OpenShift DNS egress rule from one source ----------------------

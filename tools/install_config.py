@@ -145,3 +145,22 @@ def resolve(args):
         if key != 'profile' or args.command in ('plan', 'local'):
             setattr(args, key, value)
     return digest
+
+
+def rotation_variant(config, target, manifest):
+    """The LocalInstallation document of this installation re-pointed at the
+    target repository (the local overlay of install_rotation.rotation_variant,
+    issue #1640): repository and projectManifest (absolute) bound to the
+    target, the fields the rotation drops removed, every other field as given.
+    Offline; it applies nothing (`repository rotate`, #1643)."""
+    import install_rotation
+    flags = {option.local: option.flag for option in install_options.OPTIONS if option.local}
+    variant = install_rotation.rotation_variant(
+        {flags[key]: value for key, value in config.items() if key in flags}, target, manifest)
+    result = {key: value for key, value in config.items()
+              if key not in flags or flags[key] not in variant.dropped}
+    for key, flag in flags.items():
+        if install_options.BY_FLAG[flag].scope == install_options.REPOSITORY and flag in variant.options:
+            value = variant.options[flag]
+            result[key] = str(value) if isinstance(value, Path) else value
+    return result
