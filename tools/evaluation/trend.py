@@ -189,8 +189,17 @@ def refuse_constant(name):
     raise ValueError('%s is not a JSON number' % name)
 
 
+def finite_float(literal):
+    """json.loads hook: a number literal that overflows a float (1e400) is
+    not a finite JSON number either."""
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError('%s is not a finite JSON number' % literal)
+    return value
+
+
 def strict_loads(text_):
-    return json.loads(text_, parse_constant=refuse_constant)
+    return json.loads(text_, parse_constant=refuse_constant, parse_float=finite_float)
 
 
 def count(value, name, field):
@@ -298,6 +307,19 @@ def check_record(document, name):
     ids = [c['id'] for c in checked]
     if len(set(ids)) != len(ids):
         raise RecordError('%s: a case id appears twice' % name)
+    if corpus_cases is not None:
+        # A published case must be the manifest's case: an unknown id or a
+        # different role or expectation would let a rule judge it as
+        # something else (an unsafe negative skipped by R1).
+        for c in checked:
+            declared = corpus_cases.get(c['id'])
+            if declared is None:
+                raise RecordError('%s: case %s is not in corpus.cases' % (name, c['id']))
+            if c['expect'] != declared['expect'] or c['role'] not in (None, declared['role']):
+                raise RecordError('%s: case %s contradicts corpus.cases (role %s, expect %s)'
+                                  % (name, c['id'], declared['role'], declared['expect']))
+            if c['role'] is None:
+                c['role'] = declared['role']
     return {
         'source': name,
         'runId': text(document.get('runId'), name, 'runId', RUN_ID),
@@ -624,8 +646,11 @@ def rule_r3(runs):
     after = [r for r in window if r not in runs[:BASELINE_RUNS]]
     rolling = pooled(window)
     single = pooled(runs[-1:])
-    if baseline['n'] == 0 or rolling['n'] == 0:
-        return finding('R3', BLOCKING, NOT_EVALUATED, 'no known expected delivery in the baseline or the window',
+    # The newest run must carry its own success signal: earlier successes in
+    # the window must not make an unjudgeable run (every delivery unknown,
+    # such as passes without attempts under a budget above 2) clean.
+    if baseline['n'] == 0 or rolling['n'] == 0 or single['n'] == 0:
+        return finding('R3', BLOCKING, NOT_EVALUATED, 'no known expected delivery in the baseline, the window or the newest run',
                        lack_of_data=True)
     low, high = newcombe(rolling['successes'], rolling['n'], baseline['successes'], baseline['n'])
     evidence = {'baseline': dict(baseline, runs=[r['runId'] for r in runs[:BASELINE_RUNS]]),
@@ -1046,6 +1071,10 @@ def build_record(reports, corpus, platform, series, run_id, date, attempts, time
         walls.append((report.get('wallTime') or {}).get('seconds'))
         if report.get('scope'):
             scopes.append(report['scope'])
+    foreign = sorted({c['id'] for c in cases if c['id'] not in definitions})
+    if foreign:
+        raise RecordError('case %s is not a case of the corpus %s; pass the corpus the run evaluated'
+                          % (foreign[0], corpus.get('name')))
     outside = sorted({c['id'] for c in cases if c['role'] and c['role'] not in roles})
     if outside:
         raise RecordError('case %s is outside the run\'s roles (%s); name every role the run evaluated with --role'

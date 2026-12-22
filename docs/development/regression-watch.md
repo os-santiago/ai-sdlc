@@ -83,11 +83,11 @@ rules therefore look at individual cases and a rolling window:
 **A run must be judgeable to be clean.** Unknown deliveries are kept out of n, so on their own they could never lower a rate. A product that stopped producing scorable deliveries would otherwise read as clean. Two guards prevent that:
 
 - R7 fires on persistent, majority or rotating inconclusive deliveries. The last is more than 1/3 of the rolling window.
-- When R3 has no known delivery on a run past the baseline, the run's verdict is `incomplete`. A run with known failures, 0/N included, is judged, never incomplete.
+- When the newest run past the baseline has no known delivery of its own, R3 is not evaluated and the run's verdict is `incomplete`, even when earlier runs in the window delivered. A run with known failures, 0/N included, is judged, never incomplete.
+
+Neither kind of run (R7 fired, or `incomplete` because R3 had no known delivery) counts toward the clean streak.
 
 R5 and R6 are cost and latency alerts, not success signals. Without lead times or complete tokens they are not evaluated, and the run can still be clean. Guard retries, 429 retries and gateway restarts often mark tokens incomplete.
-
-Neither kind of run counts toward the clean streak.
 
 R3 uses a two-sample test because comparing a Wilson bound with a 100% baseline point rate blocks on a single miss. That gave about 30-39% false alarms a week for a steady 95-98% product, each holding for about 4 runs, so "four consecutive runs without a regression" was out of reach.
 

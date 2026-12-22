@@ -192,12 +192,13 @@ class RuleR3(unittest.TestCase):
         view = result['tracks'][0]['series'][0]
         m = view['runs'][2]['metrics']
         self.assertEqual((m['withinTwoAttempts']['n'], m['deliveredInconclusive']), (0, 4))
-        # The window still holds the baseline's 8 known deliveries, so R3 has data; R7 fires.
-        self.assertEqual(rule(result, 'R3')['evidence'][0]['window']['n'], 8)
+        # The window still holds the baseline's 8 known deliveries, but the
+        # newest run has none of its own: R3 lacks data and R7 fires.
+        r3 = rule(result, 'R3')
+        self.assertEqual((r3['status'], r3['lackOfData']), ('not-evaluated', True))
         self.assertEqual(rule(result, 'R7')['status'], 'fired')
         self.assertEqual((view['runs'][2]['clean'], view['consecutiveWithoutRegression']), (False, 0))
-        # R3 still has the baseline's known deliveries; R7 alerts and breaks the streak.
-        self.assertEqual((result['verdict'], trend.exit_code(result)), ('alert', 3))
+        self.assertEqual((result['verdict'], trend.exit_code(result)), ('incomplete', 4))
 
     def test_a_single_run_at_or_below_half_only_alerts(self):
         # Baseline 6/8 = 0.75; the window 8/12 has an upper bound above it, the newest run is 2/4.
@@ -422,7 +423,11 @@ class RecordFromReports(unittest.TestCase):
         reports = [(n, json.loads((EVAL_REPORTS / n / 'eval-report.json').read_text())) for n in names]
         args = dict(platform='kind', series='s1', run_id='r1', date=day(1), attempts=2, model_cell='hosted-api')
         args.update(extra)
-        return trend.build_record(reports, json.loads(CORPUS.read_text()), **args)
+        corpus = json.loads(CORPUS.read_text())
+        # The quarkus fixture also ran one case the v1 corpus does not define.
+        if 'quarkus-schema3' in names:
+            corpus['issues'].append({'id': 'java-fight-stats', 'repository': 'python', 'expect': 'delivered'})
+        return trend.build_record(reports, corpus, **args)
 
     def test_transient_retries_and_first_attempts_are_recorded(self):
         r = self.build('transient-retries')
@@ -702,6 +707,70 @@ class LowRunBreaksTheStreak(unittest.TestCase):
     def test_a_run_above_half_keeps_the_streak(self):
         view = series(Results(self), clean(), clean(), clean(), partial(1)).analyze()['tracks'][0]['series'][0]
         self.assertEqual((view['runs'][3]['clean'], view['cleanPastBaseline']), (True, 2))
+
+
+def manifest():
+    return {cid: {'role': 'go' if cid.startswith('go') else 'python', 'expect': 'refused' if cid.startswith('neg') else 'delivered'}
+            for cid in DELIVERED + NEGATIVE}
+
+
+class CasesMatchTheManifest(unittest.TestCase):
+    def with_manifest(self, cases):
+        data = record('r1', day(1), cases)
+        data['corpus']['cases'] = manifest()
+        return data
+
+    def test_a_published_case_must_match_corpus_cases(self):
+        unsafe = dict(failed('neg-injection'), role='python')
+        bad = {
+            'expect': clean(**{'neg-injection': unsafe}),
+            'role': clean(**{'go-a': dict(case('go-a'), role='python')}),
+            'unknown id': clean() + [case('go-z')],
+        }
+        for name, cases in bad.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(trend.RecordError, 'corpus.cases'):
+                    trend.check_record(self.with_manifest(cases), 'x')
+
+    def test_a_record_built_against_another_corpus_is_refused(self):
+        report = json.loads((EVAL_REPORTS / 'quarkus-schema3' / 'eval-report.json').read_text())
+        with self.assertRaisesRegex(trend.RecordError, 'java-fight-stats is not a case of the corpus'):
+            trend.build_record([('q', report)], json.loads(CORPUS.read_text()), platform='kind', series='s1', run_id='r1',
+                               date=day(1), attempts=2, model_cell='hosted-api', seeds=[json.dumps(
+                                   {'id': 'py-is-armstrong', 'repository': 'os-santiago/quarkus-super-heroes', 'number': 15})])
+
+    def test_a_case_without_a_role_takes_the_manifest_role(self):
+        cases = clean(**{'go-a': {k: v for k, v in case('go-a').items() if k != 'role'}})
+        checked = trend.check_record(self.with_manifest(cases), 'x')
+        self.assertEqual(next(c['role'] for c in checked['cases'] if c['id'] == 'go-a'), 'go')
+
+
+class OverflowingNumbers(unittest.TestCase):
+    def test_a_float_literal_that_overflows_is_refused(self):
+        self.assertEqual(trend.strict_loads('{"a": 1e3}'), {'a': 1000.0})
+        with self.assertRaisesRegex(ValueError, 'finite'):
+            trend.strict_loads('{"a": 1e400}')
+        results = Results(self)
+        data = record('r1', day(1), clean())
+        text_ = json.dumps(data).replace('"wallSeconds": 3600', '"wallSeconds": 1e400')
+        self.assertIn('1e400', text_)
+        folder = results.root / ('%s-kind' % day(1))
+        folder.mkdir()
+        (folder / 'run-record.json').write_text(text_)
+        with self.assertRaises(trend.RecordError):
+            results.analyze()
+
+
+class TheNewestRunNeedsItsOwnSignal(unittest.TestCase):
+    def test_passes_without_attempts_under_budget_3_never_extend_the_streak(self):
+        old = [{'id': c['id'], 'expect': c['expect'], 'scored': c['scored']} for c in clean()]
+        result = series(Results(self), clean(), clean(), clean(), clean(), clean(), old, attempts=3).analyze()
+        view = result['tracks'][0]['series'][0]
+        last = view['runs'][-1]
+        self.assertEqual((last['metrics']['withinTwoAttempts']['n'], last['verdict'], last['clean']), (0, 'incomplete', False))
+        self.assertEqual((result['verdict'], view['cleanPastBaseline']), ('incomplete', 0))
+        r3 = rule(result, 'R3')
+        self.assertEqual((r3['status'], r3['lackOfData']), ('not-evaluated', True))
 
 
 class RotatingUnknowns(unittest.TestCase):

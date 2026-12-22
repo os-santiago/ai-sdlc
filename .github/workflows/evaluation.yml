@@ -76,7 +76,7 @@ jobs:
             0) ;;
             1) echo '::warning::The regression battery trend reports a regression (R1, R2 or R3); see the job summary.' ;;
             3) echo '::warning::The regression battery trend reports alerts only; see the job summary.' ;;
-            4) echo '::warning::The regression battery trend is incomplete: the newest run did not publish every role or case, the newest series has no measured run, or R3 had no known delivery; see the job summary.' ;;
+            4) echo '::warning::The regression battery trend is incomplete: the newest run did not publish every role or case, the newest series has no measured run, or the newest run had no known delivery (R3); see the job summary.' ;;
             *) exit "$status" ;;
           esac
           cat "$RUNNER_TEMP/trend.md" >> "$GITHUB_STEP_SUMMARY"
