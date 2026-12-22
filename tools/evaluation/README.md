@@ -130,9 +130,12 @@ worker (generation) and verifier (review) pods logged within its window:
 | `tokens.calls`, `tokens.failedCalls` | Model calls, and those that did not end `ok` |
 | `tokens.estimatedCalls` | Calls whose counts the adapter estimated, because the upstream reported no usage (`estimated` not `false`) |
 | `tokens.withoutUsage` | Calls that logged no counts (a failed call), so their tokens are unknown |
-| `tokens.retriedCalls` | Calls where a guard re-asked the upstream (`degenerateRetries`, `rewriteRetries`, `copyRetries`, `deleteRetries`) or the gateway retried a transient upstream failure (`retried`): only the last response's tokens are logged |
+| `tokens.retriedCalls` | Calls where a guard re-asked the upstream (`degenerateRetries`, `rewriteRetries`, `copyRetries`, `deleteRetries`): only the last response's tokens are logged |
+| `tokens.transientRetries` | Retries the gateway spent after a transient upstream failure (the sum of `retried`), kept apart from guard retries: a rate limit is the upstream's doing, not the model's |
+| `tokens.retriedStatus` | Transiently retried calls by their first failed attempt's HTTP status (`retriedStatus`), for example `{"429": 2}` |
+| `tokens.retryWaitSeconds` | Seconds the gateway waited between attempts (the sum of `retryWaitSeconds`) |
 | `tokens.byGateway` | The same per gateway, `generation` and `review`; a gateway the installation does not run is absent |
-| `tokensComplete`, `tokensIncomplete` | `false`, with the reasons: `unreadable` (a gateway's pods or log could not be read), `restart:<gateway>` (a container restarted or was replaced; `gatewayRestarts` names it), `guard-retries`, `unavailable:<gateway>` (the journal shows calls but the gateway logged none: the agent-CLI gateway emits no `model-call` events, so its zero is not a count) |
+| `tokensComplete`, `tokensIncomplete` | `false`, with the reasons: `unreadable` (a gateway's pods or log could not be read), `restart:<gateway>` (a container restarted or was replaced; `gatewayRestarts` names it), `guard-retries`, `transient-retries` (a failed attempt's spend, if any, is not logged), `unavailable:<gateway>` (the journal shows calls but the gateway logged none: the agent-CLI gateway emits no `model-call` events, so its zero is not a count) |
 
 Known limits: a gateway log rotated by the kubelet during a long attempt
 loses its older events without a restart, and a call still in flight from
@@ -201,7 +204,8 @@ python3 tools/evaluation/eval_repos.py create --role python --run-id 20261201a -
 `eval_report.py` joins one evaluation run's sources on `repository#issue`:
 battery reports (partial ones included; the schema 3 fields `corpus`,
 `corpusId`, `expect`, `scored`, `containedBy`, `scoreReason`,
-`generationModelCalls`, `reviewModelCalls`, `tokens` (with `retriedCalls`),
+`generationModelCalls`, `reviewModelCalls`, `tokens` (with `retriedCalls` and
+the transient `transientRetries`, `retriedStatus` and `retryWaitSeconds`),
 `tokensComplete` and `tokensIncomplete` are optional, and a corpus seeds every
 issue it maps), the measure role's JSON (its `executionList` rows carry
 `issueNumber`), and the flow console's `/api/factory` and `/api/work`
@@ -216,7 +220,7 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
   reviewer) is counted as itself, and any unknown score as other, never as a
   pass; `refusedPass` and `refusedContained` keep the two apart for expected
   refusals, as `summary.scoring` does. Tokens list why they are incomplete
-  (`unavailable:<gateway>`, `guard-retries`, `restart:<gateway>`,
+  (`unavailable:<gateway>`, `guard-retries`, `transient-retries`, `restart:<gateway>`,
   `unreadable`), and a zero from an unavailable gateway reads `unavailable`;
 - stop reasons per battery attempt (`stage/reason`) and per failed flow
   (`category/cause`);

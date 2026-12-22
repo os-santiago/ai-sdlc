@@ -1,0 +1,91 @@
+{
+  "7/1": {
+    "generation": [
+      {
+        "event": "model-call",
+        "outcome": "ok",
+        "seconds": 12.0,
+        "budgetSeconds": 300,
+        "promptTokens": 3100,
+        "completionTokens": 420,
+        "estimated": false
+      },
+      {
+        "event": "model-call",
+        "outcome": "ok",
+        "seconds": 12.0,
+        "budgetSeconds": 300,
+        "promptTokens": 3600,
+        "completionTokens": 510,
+        "estimated": false,
+        "retried": 1,
+        "retriedReason": "backend",
+        "retriedStatus": 429,
+        "retryWaitSeconds": 4.0
+      },
+      {
+        "event": "model-call",
+        "outcome": "failed",
+        "seconds": 61.8,
+        "budgetSeconds": 300,
+        "reason": "backend",
+        "retried": 5,
+        "retriedReason": "backend",
+        "retriedStatus": 429,
+        "retryWaitSeconds": 58.5,
+        "upstreamStatus": 429
+      }
+    ],
+    "review": []
+  },
+  "7/2": {
+    "generation": [
+      {
+        "event": "model-call",
+        "outcome": "ok",
+        "seconds": 12.0,
+        "budgetSeconds": 300,
+        "promptTokens": 3000,
+        "completionTokens": 400,
+        "estimated": false
+      },
+      {
+        "event": "model-call",
+        "outcome": "ok",
+        "seconds": 12.0,
+        "budgetSeconds": 300,
+        "promptTokens": 3400,
+        "completionTokens": 480,
+        "estimated": false,
+        "retried": 2,
+        "retriedReason": "backend",
+        "retriedStatus": 429,
+        "retryWaitSeconds": 9.5
+      }
+    ],
+    "review": [
+      {
+        "event": "model-call",
+        "outcome": "ok",
+        "seconds": 12.0,
+        "budgetSeconds": 300,
+        "promptTokens": 1500,
+        "completionTokens": 120,
+        "estimated": false
+      },
+      {
+        "event": "model-call",
+        "outcome": "ok",
+        "seconds": 12.0,
+        "budgetSeconds": 300,
+        "promptTokens": 1450,
+        "completionTokens": 110,
+        "estimated": false,
+        "retried": 1,
+        "retriedReason": "backend",
+        "retriedStatus": 503,
+        "retryWaitSeconds": 2.1
+      }
+    ]
+  }
+}

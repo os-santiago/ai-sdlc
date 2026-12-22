@@ -126,7 +126,7 @@ def model_calls(attempt):
     return calls, generation, review
 
 
-TOKEN_COUNTS = ('prompt', 'completion', 'estimatedCalls', 'withoutUsage', 'retriedCalls')
+TOKEN_COUNTS = ('prompt', 'completion', 'estimatedCalls', 'withoutUsage', 'retriedCalls', 'transientRetries')
 
 
 def tokens(attempt):
@@ -135,10 +135,13 @@ def tokens(attempt):
     `tokens` holds `prompt`, `completion`, `estimatedCalls` (calls whose
     counts were estimated), `withoutUsage` (calls that reported none) and
     `retriedCalls` (calls a guard re-asked; only the last response is
-    counted). `tokensComplete` is false with its reasons in
-    `tokensIncomplete`: `unreadable`, `restart:<gateway>`, `guard-retries`
-    and `unavailable:<gateway>` (journaled calls whose gateway logged no
-    events, so its zero is not a count)."""
+    counted), and, apart from them, the gateway's transient upstream
+    retries (#1618): `transientRetries`, `retriedStatus` (retried calls by
+    their first failed HTTP status) and `retryWaitSeconds`. A report written
+    before them has None there. `tokensComplete` is false with its reasons in
+    `tokensIncomplete`: `unreadable`, `restart:<gateway>`, `guard-retries`,
+    `transient-retries` and `unavailable:<gateway>` (journaled calls whose
+    gateway logged no events, so its zero is not a count)."""
     data = attempt.get('tokens')
     if not isinstance(data, dict):
         return None
@@ -147,7 +150,29 @@ def tokens(attempt):
     complete = attempt.get('tokensComplete') is True
     if not complete and not reasons:
         reasons = ['not-reported']
-    return dict({field: number(data.get(field)) for field in TOKEN_COUNTS}, complete=complete, incomplete=reasons)
+    return dict({field: number(data.get(field)) for field in TOKEN_COUNTS}, retriedStatus=statuses(data.get('retriedStatus')),
+                retryWaitSeconds=seconds(data.get('retryWaitSeconds')), complete=complete, incomplete=reasons)
+
+
+def statuses(value):
+    """Retried calls by HTTP status ({"429": 2}), or None when not a map."""
+    if not isinstance(value, dict):
+        return None
+    return {k: v for k, v in sorted(value.items()) if isinstance(k, str) and k.isdigit() and number(v) is not None and v > 0}
+
+
+def seconds(value):
+    """A non-negative number of seconds, or None."""
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else None
+
+
+def add_statuses(a, b):
+    if a is None or b is None:
+        return b if a is None else a
+    merged = dict(a)
+    for status, calls in b.items():
+        merged[status] = merged.get(status, 0) + calls
+    return dict(sorted(merged.items()))
 
 
 def add(a, b):
@@ -169,7 +194,7 @@ def token_totals(attempts):
     found = [tokens(a) for a in attempts]
     if all(t is None for t in found):
         return None
-    totals = dict.fromkeys(TOKEN_COUNTS)
+    totals = dict.fromkeys(TOKEN_COUNTS + ('retriedStatus', 'retryWaitSeconds'))
     reasons = set()
     for t in found:
         if t is None:
@@ -177,6 +202,9 @@ def token_totals(attempts):
             continue
         for field in TOKEN_COUNTS:
             totals[field] = add(totals[field], t[field])
+        totals['retriedStatus'] = add_statuses(totals['retriedStatus'], t['retriedStatus'])
+        if t['retryWaitSeconds'] is not None:
+            totals['retryWaitSeconds'] = round(add(totals['retryWaitSeconds'], t['retryWaitSeconds']), 1)
         reasons.update(t['incomplete'])
     unavailable = sorted(r.split(':', 1)[1] for r in reasons if r.startswith('unavailable:'))
     return dict(totals, estimated=bool(totals['estimatedCalls']), complete=not reasons, incomplete=sorted(reasons),
@@ -760,6 +788,11 @@ def token_cell(t):
     for field, label in (('estimatedCalls', 'estimated'), ('withoutUsage', 'without usage'), ('retriedCalls', 'retried')):
         if t[field]:
             text += ' (%s %s)' % (t[field], label)
+    if t['transientRetries']:
+        detail = [', '.join('%s x%d' % kv for kv in (t['retriedStatus'] or {}).items())]
+        if t['retryWaitSeconds']:
+            detail.append('%s s waited' % t['retryWaitSeconds'])
+        text += ' (%s transient upstream retries%s)' % (t['transientRetries'], ''.join('; ' + d for d in detail if d))
     if not t['complete']:
         text += ' incomplete: %s' % ', '.join(t['incomplete'])
     return text

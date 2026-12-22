@@ -142,7 +142,8 @@ Each attempt also records:
 - **Gateway tokens:** the gateway `model-call` events of the worker (generation) and verifier (review) gateways in the attempt window:
   - prompt and completion tokens;
   - calls with estimated counts, without counts, and with guard retries;
-  - `tokensComplete=false`, with its reasons, when a log is unreadable, a gateway restarted, a guard retried, or the journal shows calls that the gateway did not log (the agent-CLI gateway logs none).
+  - apart from guard retries, the gateway's transient upstream retries (#1618): `transientRetries`, `retriedStatus` (retried calls by first failed HTTP status, for example `{"429": 2}`) and `retryWaitSeconds`, so a rate-limited upstream reads as such and not as a model that needed re-asking. The fields are additive: the report stays at `schemaVersion` 3, and `summarize.py` and `eval_report.py` show them;
+  - `tokensComplete=false`, with its reasons, when a log is unreadable, a gateway restarted, a guard retried (`guard-retries`), the gateway retried a transient failure (`transient-retries`), or the journal shows calls that the gateway did not log (the agent-CLI gateway logs none).
   - Log rotation and calls bleeding in from the previous attempt are not detected.
 - **Review calls:** `reviewModelCalls`, the review calls journaled for the issue.
 

@@ -48,6 +48,12 @@ SCENARIOS = {
     # model evidence, then contained by verification with its generation
     # tokens unavailable; #62 is delivered with one guard-retried review call.
     'run-battery-926': ['--battery', str(FIXTURES / 'run-battery-926.json')],
+    # Transient upstream retries (#1618), apart from guard retries: attempt 1
+    # has a 429 -> ok and a 429 -> failed generation call, attempt 2 a 429 ->
+    # ok generation call and a 503 -> ok review call. The tokens are what
+    # run_battery.py writes for transient-retries-gateway.json
+    # (test_run_battery checks it).
+    'transient-retries': ['--battery', str(FIXTURES / 'transient-retries-battery.json')],
     'quarkus-timeouts': ['--battery', str(FIXTURES / 'quarkus-timeouts-battery.json'),
                          '--factory', str(FIXTURES / 'quarkus-live-factory.json'),
                          '--work', str(FIXTURES / 'quarkus-live-work.json')],
@@ -441,8 +447,26 @@ class Schema3(unittest.TestCase):
         r = build(battery(entry(first, second, corpusId='py-x', expect='delivered', scored='pass'), schema=3))['rows'][0]
         self.assertEqual(r['modelCalls'], {'total': 13, 'generation': 10, 'generationSource': 'battery', 'review': 3, 'console': None})
         self.assertEqual(r['tokens'], {'prompt': 150, 'completion': 15, 'estimatedCalls': 2, 'withoutUsage': 1, 'retriedCalls': 0,
+                                       'transientRetries': None, 'retriedStatus': None, 'retryWaitSeconds': None,
                                        'estimated': True, 'complete': True, 'incomplete': [], 'unavailable': []})
         self.assertEqual((r['expected'], r['scored'], r['corpusId']), ('delivered', 'pass', 'py-x'))
+
+    def test_transient_retries_are_summed_and_shown_apart_from_guard_retries(self):
+        rate_limited = {'transientRetries': 6, 'retriedStatus': {'429': 2}, 'retryWaitSeconds': 62.5}
+        first = self.three(1, 'failure', retried=1, incomplete=['guard-retries', 'transient-retries'], expect='delivered', scored='fail')
+        first['tokens'].update(rate_limited)
+        second = self.three(1, expect='delivered', scored='pass', incomplete=['transient-retries'])
+        second['tokens'].update(transientRetries=1, retriedStatus={'503': 1, '429': 1}, retryWaitSeconds=2.1)
+        r = build(battery(entry(first, second), schema=3))['rows'][0]
+        t = r['tokens']
+        self.assertEqual((t['retriedCalls'], t['transientRetries'], t['retriedStatus'], t['retryWaitSeconds'], t['incomplete']),
+                         (1, 7, {'429': 3, '503': 1}, 64.6, ['guard-retries', 'transient-retries']))
+        self.assertEqual(eval_report.token_cell(t), '200/20 (1 retried) (7 transient upstream retries; 429 x3, 503 x1; 64.6 s waited) '
+                                                     'incomplete: guard-retries, transient-retries')
+        # A report written before #1618 has none of them, and shows none.
+        old = build(battery(entry(self.three(1, expect='delivered', scored='pass')), schema=3))['rows'][0]['tokens']
+        self.assertEqual((old['transientRetries'], old['retriedStatus'], old['retryWaitSeconds']), (None, None, None))
+        self.assertEqual(eval_report.token_cell(old), '100/10')
 
     def test_attempt_fields_serve_an_in_progress_issue(self):
         running = self.three(1, 'failure', expect='refused', scored='inconclusive')
