@@ -65,7 +65,7 @@ None.
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | 2026-11-26-evaluation-battery-35.json | `sha256:bb26a6dd4412ca5e3ea58b82c3f2a837427ff7b114ce0cd9a02e35c85207fb08` |
-| factory | battery-35-factory.json | `sha256:b1ac6ddda32d14137109d7c9e6d67f0da7fdbcc50582dfe666f8404f3fe083af` |
+| factory | battery-35-factory.json | `sha256:f72cfcd734802a4da76db081aa8eeca3396b9ba7212d8a7350e78c5c2c592385` |
 | work | battery-35-work.json | `sha256:de0975398f1f740222115dad36dbd3056fa085f06181abffd550c97a62056923` |
 | measure | battery-35-measure.json | `sha256:430bda63b5baa00f546f31d5ecf45f920021bbd685e3e0c7afd8459df39b8d90` |
 

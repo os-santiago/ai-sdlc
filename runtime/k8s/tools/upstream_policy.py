@@ -72,6 +72,17 @@ def without_sampling(request):
 # the first cause instead of a ``deadline``. A caller with a shorter window
 # (the installer's probe) passes its own minimum.
 TRANSIENT_RETRY_MIN_SECONDS = 30
+# The last-chance retry (issue #1650): a caller that passes it (the gateway's
+# real calls) may make ONE retry with less than TRANSIENT_RETRY_MIN_SECONDS
+# left, as long as at least this much remains after the wait. A paced
+# provider that stalls about 135 s and then answers 502 leaves an independent
+# review call (about 157 s) roughly 20 s: without it the call stopped with
+# time left, while a generation call (300 s) survived the same stall. The
+# retry cannot outlast the call's deadline, so it costs at most that rest,
+# and when it then fails on its own deadline the call fails with the failure
+# before it (the provider's, not a ``deadline``), so the stop names the same
+# cause either way.
+TRANSIENT_RETRY_LAST_CHANCE_SECONDS = 10
 # The retry window (issue #1634): the most seconds one call waits between its
 # attempts. A token-paced provider answers 429 with a Retry-After of 1-3 s
 # while the real wait is about 10-15 s; a fixed count of five retries spent
@@ -241,7 +252,7 @@ def retry_pause(error, retry=0):
 
 
 def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
-                   is_transient=transient, pause=retry_pause, attempts=None, window=None):
+                   is_transient=transient, pause=retry_pause, attempts=None, window=None, last_chance=None):
     """``(budget, waited)`` for retry number ``retry`` (0 for the first) of a
     transient failure, after a wait (``waited`` is the time it really took);
     the budget ends at ``deadline`` (a ``time.monotonic`` value) and is
@@ -259,9 +270,19 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     for the wait and the minimum (the window is capped by the call's budget).
     With ``attempts`` (an ``Attempts``), the wait is visible there while it
     runs (``waiting_since``) and added to its ``waited`` when it ends, so a
-    watchdog that gives up meanwhile still reads it."""
+    watchdog that gives up meanwhile still reads it.
+
+    With ``last_chance`` (seconds, below ``min_seconds``) and ``attempts``,
+    one retry of the call may run with less than ``min_seconds`` but at least
+    ``last_chance`` left after the wait (issue #1650); ``attempts.last_chance``
+    then records it, and no retry follows it."""
     if retry >= TRANSIENT_RETRIES or not honors_deadline or not is_transient(error):
         return None
+    if attempts is not None and attempts.last_chance:
+        return None
+    floor = min_seconds
+    if last_chance is not None and attempts is not None and 0 < last_chance < min_seconds:
+        floor = last_chance
     planned = pause(error, retry)
     if planned is None:
         return None
@@ -269,7 +290,7 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     window = _configured_window() if window is None else window
     spent = attempts.waited if attempts is not None else 0.0
     wait = min(wait, window - spent)
-    if wait < least or deadline - time.monotonic() < min_seconds + wait:
+    if wait < least or deadline - time.monotonic() < floor + wait:
         return None
     slept = time.monotonic()
     if attempts is not None:
@@ -282,7 +303,11 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
             attempts.waited += max(0.0, woke - slept)
             attempts.waiting_since = None
     remaining = deadline - woke
-    return (remaining if remaining >= min_seconds else None), max(0.0, woke - slept)
+    if remaining < floor:
+        return None, max(0.0, woke - slept)
+    if remaining < min_seconds:
+        attempts.last_chance = True
+    return remaining, max(0.0, woke - slept)
 
 
 class Attempts:
@@ -290,10 +315,13 @@ class Attempts:
     attempts before each retry (``failures``), the seconds waited between
     attempts (``waited``, also a last wait whose retry the remaining budget
     then refused) and the duration of the last attempt alone (``seconds``).
-    ``waiting_since`` is the start of a wait in progress, else None."""
+    ``waiting_since`` is the start of a wait in progress, else None.
+    ``last_chance`` is set once the call made its last-chance retry (issue
+    #1650, ``wait_for_retry``)."""
 
     def __init__(self):
         self.failures, self.waited, self.seconds, self.waiting_since = [], 0.0, 0.0, None
+        self.last_chance = False
 
     def waited_until(self, now):
         """``waited`` plus the part of a wait in progress elapsed by ``now``."""
@@ -306,7 +334,8 @@ class Attempts:
 
 
 def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
-                      is_transient=transient, pause=retry_pause, started=None, attempts=None, window=None):
+                      is_transient=transient, pause=retry_pause, started=None, attempts=None, window=None,
+                      last_chance=None):
     """``call(budget)`` within ``seconds``, attempted again after each
     transient failure as ``wait_for_retry`` decides, while the retry
     ``window`` (default: the installation's ``retry_window``) lasts. Returns ``(result,
@@ -314,7 +343,14 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
     ``Attempts`` as the ``attempts`` attribute. Every attempt ends at the
     original deadline (``started``, default now, plus ``seconds``): it is the
     same logical call. A caller may pass its own ``attempts`` to read the
-    progress while the call runs."""
+    progress while the call runs.
+
+    ``last_chance`` (``TRANSIENT_RETRY_LAST_CHANCE_SECONDS`` for the
+    gateway's real calls; off by default) admits the one last-chance retry
+    of ``wait_for_retry`` (issue #1650). When that retry fails with a failure
+    that is not transient (its own deadline, typically), the call fails with
+    the failure before it, so the stop keeps naming the provider's failure
+    instead of a deadline that only the shortened retry ran into."""
     deadline = (time.monotonic() if started is None else started) + seconds
     window = _configured_window() if window is None else window
     attempts, budget = attempts if attempts is not None else Attempts(), seconds
@@ -324,8 +360,18 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
             result = call(budget)
         except Exception as error:
             attempts.seconds = time.monotonic() - attempt
+            if attempts.last_chance and attempts.failures and not is_transient(error):
+                # The last-chance retry ran into its own (short) deadline or
+                # another local bound: the provider's failure before it is
+                # the call's cause.
+                cause = attempts.failures[-1]
+                try:
+                    cause.attempts = attempts
+                except AttributeError:
+                    pass
+                raise cause from error
             retry = wait_for_retry(error, attempts.retries, deadline, honors_deadline, min_seconds, is_transient,
-                                   pause, attempts, window)
+                                   pause, attempts, window, last_chance)
             if retry is not None:
                 budget, _ = retry
             if retry is None or budget is None:

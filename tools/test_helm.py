@@ -736,6 +736,23 @@ class ChartTests(unittest.TestCase):
             refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': upstream, 'retryWindowSeconds': bad}})
             self.assertNotEqual(refused.returncode, 0, bad)
 
+    def test_the_review_gateway_is_told_the_reviewer_call_window(self):
+        # #1650: the startup benchmark event names the per-call timeout calls
+        # really get; the review gateway reads the reviewer profile's window
+        # from the review configuration, and renders nothing without one.
+        upstream = {'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'm', 'cidr': '10.89.0.1/32', 'port': 18090}
+        def env(docs, deployment):
+            pod = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == deployment)['spec']['template']['spec']
+            return {e['name']: e.get('value') for e in next(c for c in pod['containers'] if c['name'] == 'model-gateway').get('env', [])}
+        review = {'enabled': True, 'configJSON': json.dumps({'profile': {'callSeconds': 170}})}
+        rendered, docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': upstream}, 'review': review})
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        self.assertEqual(env(docs, 'ai-sdlc-verifier')['AI_SDLC_MODEL_CALL_WINDOW_SECONDS'], '170')
+        absent, docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': upstream},
+                                          'review': {'enabled': True, 'configJSON': '{}'}})
+        self.assertEqual(absent.returncode, 0, absent.stderr)
+        self.assertNotIn('AI_SDLC_MODEL_CALL_WINDOW_SECONDS', env(docs, 'ai-sdlc-verifier'))
+
     def test_model_gateways_report_their_exit_reason_as_the_termination_message(self):
         # #1103: kubectl describe and the installer's rollout failure report
         # read the gateway's one-line exit reason (or an older image's last

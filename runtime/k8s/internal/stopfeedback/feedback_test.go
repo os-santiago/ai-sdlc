@@ -73,8 +73,19 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		// only once no review repair can follow it.
 		"review request changes":          {store.StopCandidate{Stage: store.StopStageReview, Attempt: 2, ReviewReason: "request-changes"}, ReviewChangesRequested},
 		"request changes on verification": {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: "request-changes"}, ""},
-		"review budget exhausted":         {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "review-budget-exhausted"}, ""},
-		"review uncertain":                {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ""},
+		// Issue #1650: every review stop without a verdict is
+		// review-stopped, a model provider's included; a withdrawn authority
+		// is not named.
+		"review budget exhausted":         {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "review-budget-exhausted"}, ReviewStopped},
+		"review uncertain":                {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ReviewStopped},
+		"review expired":                  {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "expired"}, ReviewStopped},
+		"review provider rate limited":    {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "model-provider-rate-limited"}, ReviewStopped},
+		"review provider":                 {store.StopCandidate{Stage: store.StopStageReview, Attempt: 2, ReviewReason: "model-provider"}, ReviewStopped},
+		"review request too large":        {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "model-provider-request-too-large"}, ReviewStopped},
+		"review model deadline":           {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "model-deadline"}, ReviewStopped},
+		"review revoked":                  {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "revoked"}, ""},
+		"review rejected":                 {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "rejected"}, ""},
+		"review unknown model stop":       {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "model-other"}, ""},
 		"review without reason":           {store.StopCandidate{Stage: store.StopStageReview}, ""},
 		"conflict reason on verification": {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: store.ReviewCriterionConflict}, ""},
 		"unknown stage":                   {store.StopCandidate{Stage: "publication", ReviewReason: store.ReviewCriterionConflict}, ""},
@@ -627,5 +638,63 @@ func TestSenderNamesTheModelProviderAsAGenerationStopsCause(t *testing.T) {
 		if line := ModelStopLine(stop); (line == "") != (stop == "deadline") {
 			t.Fatal("model stop cause", stop, line)
 		}
+	}
+}
+
+// Issue #1650: an independent review that stopped without a verdict posts
+// the review-stopped comment, so the issue's current stop is no longer an
+// earlier lane's generation stop. When its model provider caused the stop
+// (the review's reason names a model call stop, migration 0092), the comment
+// names the provider as the cause in the same fixed words as a generation
+// stop; any other review stop, or a failed read, leaves the cause out.
+func TestSenderPostsAReviewStopNamingTheModelProvider(t *testing.T) {
+	work := "3e8f6a4d-5b7c-4d9e-8f1a-2b3c4d5e6f70"
+	stopped := store.StopCandidate{Repository: "o/r", IssueNumber: 32, WorkItem: work, Attempt: 2, IntakeGeneration: 5,
+		Stage: store.StopStageReview, ReviewReason: "model-provider-rate-limited", StoppedAt: time.Unix(1_800_000_000, 0)}
+	for name, c := range map[string]struct {
+		reason  string
+		outcome store.StopFeedbackOutcome
+		readErr error
+		want    string
+	}{
+		"rate-limited": {reason: "model-provider-rate-limited", outcome: store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"}, want: "(`model-provider-rate-limited`)"},
+		"provider":     {reason: "model-provider", outcome: store.StopFeedbackOutcome{ModelStop: "provider"}, want: "Cause: a model call to the model provider failed or did not answer in time (`model-provider`)."},
+		"uncertain":    {reason: "uncertain"},
+		"budget":       {reason: "review-budget-exhausted"},
+		"read-failure": {reason: "model-provider", outcome: store.StopFeedbackOutcome{ModelStop: "provider"}, readErr: errors.New("denied")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := stopped
+			candidate.ReviewReason = c.reason
+			journal := &fakeJournal{candidates: []store.StopCandidate{candidate}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: c.outcome}, outcomeErr: c.readErr}
+			writer := &fakeCommenter{id: 6}
+			sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+			outcome, err := sender.Step(context.Background())
+			if err != nil || outcome != "sent" || writer.calls != 1 || journal.recorded[0].Stop != ReviewStopped || journal.recorded[0].Stage != store.StopStageReview {
+				t.Fatal(outcome, err, writer.calls, journal.recorded)
+			}
+			if !strings.Contains(writer.body, "Stop: `review-stopped`.") || !strings.Contains(writer.body, "stopped before it reached a verdict") {
+				t.Fatal(writer.body)
+			}
+			if c.want == "" {
+				if strings.Contains(writer.body, "Cause:") {
+					t.Fatalf("cause named for %s:\n%s", name, writer.body)
+				}
+				return
+			}
+			if !strings.Contains(writer.body, c.want) || len(writer.body) > admissionfeedback.MaxBody {
+				t.Fatalf("missing %q in\n%s", c.want, writer.body)
+			}
+		})
+	}
+	// The other review stops never carry a model cause.
+	row := store.StopFeedback{Repository: "o/r", IssueNumber: 32, WorkItem: work, Attempt: 2, IntakeGeneration: 5, Stage: store.StopStageReview,
+		Stop: CriterionConflict, StoppedAt: time.Unix(1_800_000_000, 0)}
+	body, err := Render(row, store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"})
+	if err != nil || strings.Contains(body, "Cause:") {
+		t.Fatal(err, body)
+	}
+	if Stage(ReviewStopped) != store.StopStageReview {
+		t.Fatal("review-stopped stage")
 	}
 }

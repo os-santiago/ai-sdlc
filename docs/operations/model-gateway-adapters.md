@@ -415,15 +415,27 @@ completions return 503. The worker checks `/readyz` before every claim, so no
 work is claimed against an unmeasured model. Adapters that do not report token
 usage are bounded by their measured tool-call latency instead.
 
-The gateway applies the derived timeout to every upstream call and serves it
-at the authenticated `GET /v1/gateway/profile` (`{"timeoutSeconds": N}`). With
+The derived timeout admits the model: the gateway serves it at the
+authenticated `GET /v1/gateway/profile` (`{"timeoutSeconds": N}`). Each real
+call runs up to the ceiling (`upstream.seconds`), never longer than the
+broker that sent it will wait (its `X-AI-SDLC-Call-Seconds`); the call's
+`model-call` event records that budget as `budgetSeconds`. With
 `AI_SDLC_MODEL_GATEWAY_PROFILE=benchmark` (rendered for the worker in upstream
 mode), the worker bounds each model call by `N + 30` seconds. It refuses to
 claim work if the profile is missing or above its own ceiling
 (`upstream.seconds + 30`, at most 600). The verifier keeps that ceiling, which
 is never below its gateway's derived timeout.
 
-The full measured profile is logged once as a `model-benchmark` JSON event:
+The full measured profile is logged once as a `model-benchmark` JSON event.
+Beside the profile, the event names the per-call timeout calls actually get
+(`enforcedSeconds`, issue #1650): the ceiling, cut to the calling profile's
+per-call window when the chart names it (`AI_SDLC_MODEL_CALL_WINDOW_SECONDS`,
+`callWindowSeconds` in the event: the executor profile's `callSeconds` for the
+worker's gateway, the reviewer profile's for the review gateway). Before it,
+the review gateway logged only the derived admission timeout (31 s in one
+installation) while its calls ran on about 157 s. The broker's own margins
+cut each call a little below `enforcedSeconds`; `budgetSeconds` in each
+`model-call` event is the exact value. The profile:
 
 ```json
 {"adapter": "openai", "model": "gemma-4-26b-a4b", "toolCall": true, "toolCallSeconds": 0.961,
@@ -614,7 +626,18 @@ again, inside the same call, when all of these hold:
   after the wait. The budget is the per-call `seconds` (the broker's
   `X-AI-SDLC-Call-Seconds`, capped by `upstream.seconds`). A shorter retry
   rarely finishes a real turn, and failing at once names the first cause
-  instead of a later `deadline`.
+  instead of a later `deadline`. One exception, real calls only: **one
+  last-chance retry** may run with less than 30 s but at least 10 s
+  (`TRANSIENT_RETRY_LAST_CHANCE_SECONDS`) left after the wait (issue #1650).
+  A paced provider was seen to stall about 135 s and then answer `502`;
+  that left an independent review call (about 157 s, from the default
+  `reviewCallSeconds` of 170) about 20 s, and the review stopped with time
+  left while a generation call (300 s) survived the same stall. The
+  last-chance retry runs to the call's original deadline, so it costs at
+  most that rest. No retry follows it, and when it fails on its own
+  deadline (or another local bound) the call fails with the provider's
+  failure before it, so the stop still names the provider, not a deadline.
+  The startup benchmark and the installer's probe keep the 30 s minimum.
 - **The wait fits.** Each wait follows the backoff ladder
   `TRANSIENT_BACKOFF_SECONDS`: 2, 5, 10, 20 and 30 s for the first to fifth
   retry and 30 s after that, each scaled by a random factor between 0.75 and
@@ -654,8 +677,10 @@ The policy lives in one module, `runtime/k8s/tools/upstream_policy.py`
 Every retry runs only to the call's original deadline: earlier attempts' time
 and the waits are spent, never added. A call whose upstream stays unreachable
 therefore fails within its budget, as soon as the next wait would leave less
-than 30 s: with a 60 s budget, for example, the 2, 5 and 10 s waits fit and
-the 20 s one does not. The retry window is thus capped by the call's budget.
+than 30 s, or, for its one last-chance retry, less than 10 s: with a 60 s
+budget, for example, the 2, 5 and 10 s waits fit, the 20 s one is the
+last-chance retry, and nothing follows it. The retry window is thus capped
+by the call's budget.
 
 A call that still fails with an upstream `429` once its window or budget is
 spent (or whose `Retry-After` asks for more than is left) is answered to the
@@ -669,6 +694,11 @@ which records the stop so that the flow console and `/api/factory` show
 `model-provider-rate-limited` and the
 [stop comment](admission-feedback.md#stop-feedback) names the model provider
 as the cause. Any other final failure keeps the generic `model-provider`.
+An independent review call that fails the same way stops the review with
+that model stop as its reason (`model-provider-rate-limited`,
+`model-provider`, ...; issue #1650, see
+[model provider stops](review-model-guard.md#model-provider-stops)) instead
+of `uncertain`.
 
 Never retried: `deadline`, `truncated`, `degenerate`, `oversized`, `invalid`,
 `upstream-status`, `unavailable`, `other`, a request the gateway refuses, and

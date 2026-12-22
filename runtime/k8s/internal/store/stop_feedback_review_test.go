@@ -17,9 +17,10 @@ func (f stopFixture) review(item, candidate, reason, cleanup string, minutes flo
 }
 
 // A review stopped on a criterion conflict (issue #1022) is a terminal stop
-// the release manager reports once it settled: no repair follows it. Any
-// other review stop, an unsettled one, one whose cleanup is not complete and
-// an external review repair child's are not reported.
+// the release manager reports once it settled: no repair follows it. A
+// withdrawn authority (revoked), a request for changes that can still be
+// repaired, an unsettled stop, one whose cleanup is not complete and an
+// external review repair child's are not reported.
 func TestStopFeedbackReportsCriterionConflictReviews(t *testing.T) {
 	f := newStopFixture(t)
 	ctx := context.Background()
@@ -34,7 +35,7 @@ func TestStopFeedbackReportsCriterionConflictReviews(t *testing.T) {
 	}
 	conflict := reviewed(40, ReviewCriterionConflict, "complete", 10)
 	changes := reviewed(41, "request-changes", "complete", 10)
-	uncertain := reviewed(42, "uncertain", "complete", 10)
+	revoked := reviewed(42, "revoked", "complete", 10)
 	unsettled := reviewed(43, ReviewCriterionConflict, "complete", 1)
 	pending := reviewed(44, ReviewCriterionConflict, "pending", 10)
 	// An external review repair child's review never reports here.
@@ -49,7 +50,7 @@ func TestStopFeedbackReportsCriterionConflictReviews(t *testing.T) {
 	if !ok || got.Stage != StopStageReview || got.ReviewReason != ReviewCriterionConflict || got.Attempt != 1 || got.IssueNumber != 40 || got.VerificationReason != "" || got.StopReason != "" {
 		t.Fatalf("criterion conflict: %+v %v", got, ok)
 	}
-	for name, item := range map[string]string{"request changes": changes, "uncertain": uncertain, "unsettled": unsettled, "cleanup pending": pending, "external child": external} {
+	for name, item := range map[string]string{"request changes": changes, "revoked": revoked, "unsettled": unsettled, "cleanup pending": pending, "external child": external} {
 		if _, ok := candidateFor(cs, item); ok {
 			t.Error(name, "reported")
 		}
@@ -185,6 +186,81 @@ func TestStopFeedbackReportsTerminalRequestChangesReviews(t *testing.T) {
 		if _, err := f.admin.Pool.Exec(`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at)
  VALUES($1,99,$2,1,1,$3,$4,clock_timestamp())`, f.repository, NewID(), pair[0], pair[1]); err == nil {
 			t.Fatal("schema admitted", pair)
+		}
+	}
+}
+
+// Issue #1650: a review that stopped without a verdict is a terminal stop
+// (one review run per verified candidate) that the release manager reports
+// as review-stopped once it settled: uncertain, expired, at its step budget
+// or at its model provider (migration 0092), whose model call stop the
+// outcome read returns so the comment can name the provider. A withdrawn
+// authority, an unsettled stop and one whose cleanup is pending are not
+// reported.
+func TestStopFeedbackReportsReviewsStoppedWithoutAVerdict(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	for issue := 60; issue <= 68; issue++ {
+		f.issue(issue, 1, true)
+	}
+	reviewed := func(issue int, reason, cleanup string, minutes float64) string {
+		item := f.workItem(issue, "running")
+		candidate := f.execution(item, 1, "candidate-captured", 0, minutes+20)
+		f.review(item, candidate, reason, cleanup, minutes)
+		return item
+	}
+	stopped := map[string]string{}
+	for i, reason := range ReviewStoppedReasons {
+		stopped[reason] = reviewed(60+i, reason, "complete", 10)
+	}
+	if len(ReviewStoppedReasons) != 7 {
+		t.Fatal("review stopped reasons", ReviewStoppedReasons)
+	}
+	unsettled := reviewed(67, "model-provider-rate-limited", "complete", 1)
+	pending := reviewed(68, "model-provider", "pending", 10)
+	cs := f.candidates()
+	for reason, item := range stopped {
+		got, ok := candidateFor(cs, item)
+		if !ok || got.Stage != StopStageReview || got.ReviewReason != reason {
+			t.Fatalf("%s: %+v %v", reason, got, ok)
+		}
+	}
+	for name, item := range map[string]string{"unsettled": unsettled, "cleanup pending": pending} {
+		if _, ok := candidateFor(cs, item); ok {
+			t.Error(name, "reported")
+		}
+	}
+	got, _ := candidateFor(cs, stopped["model-provider-rate-limited"])
+	fb := StopFeedback{Repository: got.Repository, IssueNumber: got.IssueNumber, WorkItem: got.WorkItem, Attempt: got.Attempt,
+		IntakeGeneration: got.IntakeGeneration, Stage: StopStageReview, Stop: ReviewStoppedStop, StoppedAt: got.StoppedAt}
+	wrong := fb
+	wrong.Stage = StopStageGeneration
+	if _, err := f.sender.RecordStopFeedback(ctx, wrong); err == nil {
+		t.Fatal("review-stopped recorded at generation")
+	}
+	if recorded, err := f.sender.RecordStopFeedback(ctx, fb); err != nil || !recorded {
+		t.Fatal("record", recorded, err)
+	}
+	if out, err := f.sender.ReadStopFeedbackOutcome(ctx, fb); err != nil || out != (StopFeedbackOutcome{ModelStop: "provider-rate-limited"}) {
+		t.Fatal("outcome", out, err)
+	}
+	// A stop without a model call stop reads no cause.
+	other, _ := candidateFor(cs, stopped["uncertain"])
+	plain := StopFeedback{Repository: other.Repository, IssueNumber: other.IssueNumber, WorkItem: other.WorkItem, Attempt: other.Attempt,
+		IntakeGeneration: other.IntakeGeneration, Stage: StopStageReview, Stop: ReviewStoppedStop, StoppedAt: other.StoppedAt}
+	if out, err := f.sender.ReadStopFeedbackOutcome(ctx, plain); err != nil || out != (StopFeedbackOutcome{}) {
+		t.Fatal("uncertain outcome", out, err)
+	}
+	// The schema keeps review-stopped at the review stage only.
+	if _, err := f.admin.Pool.Exec(`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at)
+ VALUES($1,99,$2,1,1,'generation','review-stopped',clock_timestamp())`, f.repository, NewID()); err == nil {
+		t.Fatal("schema admitted review-stopped at generation")
+	}
+	// The review reason check admits the model stops and nothing else new.
+	for reason, ok := range map[string]bool{"model-provider-rate-limited": true, "model-provider": true, "model-provider-request-too-large": true, "model-deadline": true, "model-other": false, "provider": false} {
+		_, err := f.admin.Pool.Exec(`UPDATE review_runs SET reason=$1 WHERE work_item_uuid=$2`, reason, stopped["uncertain"])
+		if (err == nil) != ok {
+			t.Error("reason", reason, err)
 		}
 	}
 }

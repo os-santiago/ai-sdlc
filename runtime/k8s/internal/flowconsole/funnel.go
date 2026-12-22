@@ -75,10 +75,14 @@ const (
 	StopVerificationRefused = "verification-refused"
 	StopRepairStopped       = "repair-stopped"
 	StopReviewRejected      = "review-rejected"
-	StopCriterionConflict   = "criterion-conflict"
-	StopPublicationRefused  = "publication-refused"
-	StopMergeRefused        = "merge-refused"
-	StopQuarantined         = "quarantined"
+	// StopReviewProviderStopped is a review that stopped without a verdict
+	// because its model provider failed (issue #1650): a cause in
+	// FunnelProviderStopCauses, never a rejection of the work.
+	StopReviewProviderStopped = "review-provider-stopped"
+	StopCriterionConflict     = "criterion-conflict"
+	StopPublicationRefused    = "publication-refused"
+	StopMergeRefused          = "merge-refused"
+	StopQuarantined           = "quarantined"
 	// StopRepositoryNotReady is an issue the intake holds because the
 	// repository is not ready at its base revision (issue #1339): early,
 	// before admission. A flow still held is counted as held, not stopped
@@ -108,6 +112,7 @@ var FunnelClasses = []FunnelClass{
 	{StopVerificationRefused, PhaseLate, false},
 	{StopRepairStopped, PhaseLate, false},
 	{StopReviewRejected, PhaseLate, false},
+	{StopReviewProviderStopped, PhaseLate, false},
 	{StopCriterionConflict, PhaseLate, false},
 	{StopPublicationRefused, PhaseLate, false},
 	{StopMergeRefused, PhaseLate, false},
@@ -139,6 +144,14 @@ var (
 	FunnelSatisfiedCauses   = []string{"already-satisfied"}
 	FunnelSatisfiedStations = []string{"verification"}
 )
+
+// FunnelProviderStopCauses are the review stop causes a model provider caused
+// (issue #1650): the review reasons of migration 0092 that name a provider
+// failure (store.ReviewModelStopReasons, as the generation's model-<stop>
+// diagnostic). Such a stop is review-provider-stopped, not review-rejected,
+// so a provider outage does not read as reviewer rejections in the factory
+// yield or the evaluation battery's classes.
+var FunnelProviderStopCauses = []string{"model-provider", "model-provider-rate-limited", "model-provider-request-too-large"}
 
 // FunnelAuthorDecisions are the admission decisions that stop a flow until
 // its author edits the issue (issue #1356): needs-clarification (missing or
@@ -222,6 +235,9 @@ func funnelClassOf(category, station, cause, noChange string, generationStarted 
 	case "review":
 		if cause == "criterion-conflict" {
 			return StopCriterionConflict, phase
+		}
+		if contains(FunnelProviderStopCauses, cause) {
+			return StopReviewProviderStopped, phase
 		}
 		return StopReviewRejected, phase
 	case "publication":

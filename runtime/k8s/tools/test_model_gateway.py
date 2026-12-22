@@ -906,6 +906,26 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(model_gateway.run_benchmark(self.server, 16384, 4096, pause=0), {"timeoutSeconds": 240})
         self.assertEqual(len(calls), 1)
 
+    def test_the_benchmark_event_names_the_enforced_per_call_timeout(self):
+        """Issue #1650: the review gateway's log printed only the derived
+        admission timeout (31 s) while its calls ran on about 157 s. The
+        event names the bound calls really get: the ceiling, cut to the
+        calling profile's window when the chart names it."""
+        import contextlib, io
+        for window, enforced in ((None, 300), (170, 170), (330, 300)):
+            self.server.call_window = window
+            self.scripted_profiles(31)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(model_gateway.run_benchmark(self.server, 16384, 4096, pause=0), {"timeoutSeconds": 31})
+            event = next(json.loads(line) for line in out.getvalue().splitlines() if '"model-benchmark"' in line)
+            self.assertEqual(event["profile"], {"timeoutSeconds": 31})
+            self.assertEqual(event["enforcedSeconds"], enforced, window)
+            if window is None:
+                self.assertNotIn("callWindowSeconds", event)
+            else:
+                self.assertEqual(event["callWindowSeconds"], window)
+
     def test_envelope_is_bounded(self):
         self.assertEqual(model_gateway.envelope({}), [16384, 4096])
         for bad in ({"AI_SDLC_MODEL_BENCHMARK_PROMPT_TOKENS": "1"}, {"AI_SDLC_MODEL_BENCHMARK_COMPLETION_TOKENS": "x"}):
@@ -1059,9 +1079,10 @@ class TransientRetryTests(unittest.TestCase):
         status, _, event = self.post()
         self.assertEqual((status, len(self.attempts)), (502, 1))
         self.assertNotIn("retried", event)
-        # A wait that would leave less than the minimum: not retried either.
+        # A wait that would leave less than even the last-chance minimum
+        # (issue #1650): not retried either.
         self.attempts.clear()
-        self.script((250 - model_gateway.TRANSIENT_RETRY_MIN_SECONDS - 10, self.busy(11)), (0, None))
+        self.script((250 - model_gateway.TRANSIENT_RETRY_LAST_CHANCE_SECONDS - 10, self.busy(11)), (0, None))
         status, _, event = self.post()
         self.assertEqual((status, len(self.attempts)), (502, 1))
         self.sleep.assert_not_called()
@@ -1112,17 +1133,19 @@ class TransientRetryTests(unittest.TestCase):
             self.script(*[(0.05, backend_failure())] * 40)
             status, _, event = self.post(str(budget))
             self.assertEqual((status, event["outcome"], event["reason"]), (502, "failed", "backend"), budget)
-            # Failed before the deadline, keeping the minimum after the last wait.
-            self.assertLessEqual(self.now[0] - start, budget - model_gateway.TRANSIENT_RETRY_MIN_SECONDS)
+            # Failed before the deadline, keeping the last-chance minimum
+            # after the last wait.
+            self.assertLessEqual(self.now[0] - start, budget - model_gateway.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
             self.assertEqual(event["retried"], len(self.attempts) - 1)
             self.assertEqual(event["retryWaitSeconds"], round(sum(self.waits()), 1))
             for at, seconds in self.attempts:
                 self.assertAlmostEqual(at + seconds, start + budget)
-                self.assertGreaterEqual(seconds, model_gateway.TRANSIENT_RETRY_MIN_SECONDS)
-            # 60 s: 2, 5 and 10 s fit; a 20 s wait would leave less than 30 s.
+                self.assertGreaterEqual(seconds, model_gateway.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+            # 60 s: 2, 5 and 10 s fit; the 20 s wait leaves less than 30 s,
+            # so it is the one last-chance retry (issue #1650) and the last.
             # 250 s: the 60 s retry window, not the budget, ends the call (its
             # last step cut to the window's end).
-            expected = [2, 5, 10] if budget == 60 else [2, 5, 10, 20, 23]
+            expected = [2, 5, 10, 20] if budget == 60 else [2, 5, 10, 20, 23]
             self.assertEqual(len(self.waits()), len(expected))
             for got, want in zip(self.waits(), expected):
                 self.assertAlmostEqual(got, want, places=6)
@@ -1132,7 +1155,7 @@ class TransientRetryTests(unittest.TestCase):
         minimum, so the retry is refused, but the wait, as measured, is in
         the event."""
         self.sleep.side_effect = lambda seconds: self.now.__setitem__(0, self.now[0] + seconds + 0.5)
-        minimum = model_gateway.TRANSIENT_RETRY_MIN_SECONDS + model_gateway.TRANSIENT_BACKOFF_SECONDS[0]
+        minimum = model_gateway.TRANSIENT_RETRY_LAST_CHANCE_SECONDS + model_gateway.TRANSIENT_BACKOFF_SECONDS[0]
         self.script((250 - minimum, backend_failure()), (0, None))
         status, _, event = self.post()
         self.assertEqual((status, len(self.attempts), event["reason"]), (502, 1, "backend"))
@@ -1141,7 +1164,9 @@ class TransientRetryTests(unittest.TestCase):
         # After real retries, the refused last wait is added to theirs.
         self.attempts.clear()
         self.sleep.reset_mock()
-        self.script((250 - minimum - 5.5, backend_failure()), (0, backend_failure()), (0, None))
+        # A full retry first (30 s left after its 2.5 s wait), then a wait
+        # that leaves less than the last-chance minimum once it overran.
+        self.script((250 - 2.5 - model_gateway.TRANSIENT_RETRY_MIN_SECONDS, backend_failure()), (15, backend_failure()), (0, None))
         status, _, event = self.post()
         self.assertEqual((status, len(self.attempts), event["retried"]), (502, 2, 1))
         self.assertEqual(event["retryWaitSeconds"], 2.5 + 5.5)
@@ -1255,7 +1280,7 @@ class TransientRetryTests(unittest.TestCase):
         self.paced(600)
         status, header, event = self.post_with_headers("45")
         self.assertEqual((status, header, event["upstreamStatus"]), (502, [model_gateway.RATE_LIMITED_FAILURE], 429))
-        self.assertLessEqual(event["retryWaitSeconds"], 45 - model_gateway.TRANSIENT_RETRY_MIN_SECONDS)
+        self.assertLessEqual(event["retryWaitSeconds"], 45 - model_gateway.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
         # A Retry-After past the window: not waited, and named the same way.
         self.attempts.clear()
         self.sleep.reset_mock()
@@ -1307,6 +1332,81 @@ class TransientRetryTests(unittest.TestCase):
         for raw in ("601", "-1", "1.5", "060", " 60", "60s", "\u0661", "1000", "abc"):
             with self.assertRaisesRegex(RuntimeError, "^model retry window invalid$"):
                 model_gateway.retry_window({env: raw})
+
+    # Issue #1650: the independent review's per-call budget on a paced
+    # provider. The reviewer's window (reviewCallSeconds, default 170) reaches
+    # the gateway as about 157 s; the provider stalled about 135 s and then
+    # answered 502, which left about 20 s, below the 30 s minimum.
+    REVIEW_BUDGET = "157"
+
+    def test_a_review_call_survives_a_stall_then_502_when_the_next_call_is_fast(self):
+        self.advance_on_sleep()
+        self.script((135, backend_failure(502)), (4, None))
+        status, header, event = self.post_with_headers(self.REVIEW_BUDGET)
+        self.assertEqual((status, header), (200, None))
+        self.assertEqual((event["outcome"], event["retried"], event["retriedReason"], event["retriedStatus"]), ("ok", 1, "backend", 502))
+        # The 502's first backoff step, then the one last-chance retry on what
+        # is left of the call, ending at its original deadline.
+        self.assertEqual(self.waits(), [model_gateway.TRANSIENT_BACKOFF_SECONDS[0]])
+        (start, first), (retry_start, retry_seconds) = self.attempts
+        self.assertEqual(first, 157)
+        self.assertAlmostEqual(retry_start + retry_seconds, start + 157)
+        self.assertAlmostEqual(retry_seconds, 157 - 135 - model_gateway.TRANSIENT_BACKOFF_SECONDS[0])
+        self.assertLess(retry_seconds, model_gateway.TRANSIENT_RETRY_MIN_SECONDS)
+
+    def test_a_last_chance_retry_that_runs_out_of_time_names_the_providers_failure(self):
+        self.advance_on_sleep()
+        # The retry ran into its own short deadline: the call fails with the
+        # 502 before it, a provider failure, never a deadline.
+        self.script((135, backend_failure(502)), (20, RuntimeError("completion deadline exceeded")))
+        status, header, event = self.post_with_headers(self.REVIEW_BUDGET)
+        self.assertEqual((status, header), (502, None))
+        self.assertEqual((event["outcome"], event["reason"], event["retried"], event["upstreamStatus"]), ("failed", "backend", 1, 502))
+        # A rate limit before it keeps its name for the broker
+        # (model-provider-rate-limited).
+        self.attempts.clear()
+        self.sleep.reset_mock()
+        self.script((135, self.busy()), (20, RuntimeError("completion deadline exceeded")))
+        status, header, event = self.post_with_headers(self.REVIEW_BUDGET)
+        self.assertEqual((status, header, event["upstreamStatus"]), (502, [model_gateway.RATE_LIMITED_FAILURE], 429))
+        # A real upstream answer on the last chance is reported as itself.
+        self.attempts.clear()
+        self.sleep.reset_mock()
+        self.script((135, backend_failure(502)), (1, self.busy()), (0, None))
+        status, header, event = self.post_with_headers(self.REVIEW_BUDGET)
+        self.assertEqual((status, header, event["upstreamStatus"]), (502, [model_gateway.RATE_LIMITED_FAILURE], 429))
+
+    def test_a_call_makes_at_most_one_last_chance_retry(self):
+        self.advance_on_sleep()
+        # Two fast 502s after the stall: the second is not retried, although
+        # more than the last-chance minimum is still left.
+        self.script((135, backend_failure(502)), (1, backend_failure(502)), (0, None))
+        status, _, event = self.post_with_headers(self.REVIEW_BUDGET)
+        self.assertEqual((status, len(self.attempts), event["retried"]), (502, 2, 1))
+        self.assertEqual(self.waits(), [model_gateway.TRANSIENT_BACKOFF_SECONDS[0]])
+
+    def test_the_last_chance_is_the_gateways_alone(self):
+        # The startup benchmark and the installer's probe keep the 30 s
+        # minimum: call_with_retries admits the last chance only when asked.
+        self.advance_on_sleep()
+        calls = []
+        def call(budget):
+            calls.append(budget)
+            self.now[0] += 135
+            raise backend_failure(502)
+        with self.assertRaises(Exception):
+            model_gateway.call_with_retries(call, 157, window=60)
+        self.assertEqual(len(calls), 1)
+
+    def test_the_call_window_setting_is_validated(self):
+        env = model_gateway.CALL_WINDOW_ENV
+        self.assertIsNone(model_gateway.call_window({}))
+        self.assertIsNone(model_gateway.call_window({env: ""}))
+        for raw, value in (("1", 1), ("170", 170), ("600", 600)):
+            self.assertEqual(model_gateway.call_window({env: raw}), value)
+        for raw in ("0", "601", "-1", "1.5", "0170", " 170", "170s", "\u0661", "1000", "abc"):
+            with self.assertRaisesRegex(RuntimeError, "^model call window invalid$"):
+                model_gateway.call_window({env: raw})
 
     def test_a_retry_failing_otherwise_reports_its_own_reason(self):
         degenerate = adapters.DegenerateCompletion(1)
@@ -1373,18 +1473,30 @@ class TransientRetryTests(unittest.TestCase):
         (start, _), (retry_start, retry_seconds) = self.attempts
         self.assertEqual(retry_start + retry_seconds, start + 250)
         self.assertEqual(retry_seconds, model_gateway.TRANSIENT_RETRY_MIN_SECONDS)
-        # Less than that left: fails at once as before, without a pause.
+        # Less than that left but at least the last-chance minimum: the one
+        # last-chance retry (issue #1650), also ending at the deadline.
         self.attempts.clear()
         self.sleep.reset_mock()
         self.script((250 - minimum + 0.5, backend_failure(503)), (0, None))
         status, _, event = self.post()
+        self.assertEqual((status, event.get("retried")), (200, 1))
+        (start, _), (retry_start, retry_seconds) = self.attempts
+        self.assertEqual(retry_start + retry_seconds, start + 250)
+        self.assertEqual(retry_seconds, model_gateway.TRANSIENT_RETRY_MIN_SECONDS - 0.5)
+        # Less than the last-chance minimum left: fails at once, without a pause.
+        last = model_gateway.TRANSIENT_RETRY_LAST_CHANCE_SECONDS + model_gateway.TRANSIENT_BACKOFF_SECONDS[0]
+        self.attempts.clear()
+        self.sleep.reset_mock()
+        self.script((250 - last + 0.5, backend_failure(503)), (0, None))
+        status, _, event = self.post()
         self.assertEqual((status, len(self.attempts), event["reason"]), (502, 1, "backend"))
         self.assertNotIn("retried", event)
         self.sleep.assert_not_called()
-        # A short call budget never leaves room for a retry.
+        # A call budget below the last-chance minimum and its wait never
+        # leaves room for a retry.
         self.attempts.clear()
         self.script((0, backend_failure()), (0, None))
-        status, _, event = self.post("30")
+        status, _, event = self.post(str(last - 1))
         self.assertEqual((status, len(self.attempts)), (502, 1))
 
     def test_an_adapter_that_ignores_the_deadline_is_not_retried(self):

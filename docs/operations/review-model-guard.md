@@ -316,6 +316,40 @@ A future controller must also validate unchanged candidate source, original
 resource UIDs, confirmed cleanup and current behavior evidence before creating a
 review proof and signed publication command.
 
+## Model provider stops
+
+A review call that fails at the model provider ends the review without a
+verdict, as before, but no longer as a bare `uncertain` (issue #1650). The
+broker stops the review with the model call stop it followed, the same fixed
+set a generation's model-failure exit records
+([model-failure exit](executor-failure-diagnostics.md#model-failure-exit-27)),
+prefixed `model-`: `model-provider-rate-limited` (the provider still answered
+HTTP 429 once the gateway's retry window or the call's budget was spent),
+`model-provider` (any other provider failure, or a gateway deadline),
+`model-provider-request-too-large` and `model-deadline` (migration 0092). A
+failed format re-ask or forced verdict call is named the same way. The
+verifier's log line keeps its stage (`independent review stopped safely:
+model-provider-rate-limited`, or `reask-provider` for a re-ask).
+
+Each is a safe stop, never a refusal of the work and never review feedback:
+
+- the [flow console](flow-console.md) shows the review verdict as
+  `stopped-safely` with that diagnostic, the factory reads `review-stopped`
+  with that cause, and the delivery funnel classes it
+  `review-provider-stopped`, not `review-rejected`;
+- the evaluation battery reads the reason as the stop's reason
+  (`review/model-provider-rate-limited`), so a rate-limit stop is labelled
+  an environment stop, as a generation's is;
+- the [stop comment](admission-feedback.md#stop-feedback) of the lane is
+  `review-stopped`, with a cause line naming the model provider.
+
+A broker running against a schema without migration 0092 has the reason
+refused and stops the review as `uncertain`, as before. Before it fails, a
+review call gets the gateway's
+[transient retry](model-gateway-adapters.md#transient-upstream-failures),
+including its one last-chance retry when a long provider stall leaves less
+than 30 s of the call.
+
 ## Validation and limits
 
 The real PostgreSQL/HTTP integration test covers successful two-call review,

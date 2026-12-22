@@ -325,6 +325,13 @@ spec:
                    upstream failures (issue #1634); absent, the gateway's 60. */}}
             - {name: AI_SDLC_MODEL_RETRY_WINDOW_SECONDS, value: {{ int64 $.Values.modelGateway.retryWindowSeconds | quote }}}
             {{- end }}
+            {{- with (fromJson ($.Values.review.configJSON | default "{}")).profile }}
+            {{- with .callSeconds }}
+            {{- /* The reviewer profile's per-call window, only reported in the startup
+                   benchmark event as the enforced timeout (issue #1650). */}}
+            - {name: AI_SDLC_MODEL_CALL_WINDOW_SECONDS, value: {{ int64 . | quote }}}
+            {{- end }}
+            {{- end }}
             {{- if $.Values.modelGateway.upstream.credentialSecret }}
             - {name: AI_SDLC_MODEL_UPSTREAM_CREDENTIAL_FILE, value: /var/run/ai-sdlc/model-upstream/credential}
             {{- end }}
