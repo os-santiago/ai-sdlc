@@ -534,7 +534,10 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     gateway missing the CA flag (drift) must not make it look public."""
     if (record or {}).get('modelUpstreamCA') or any(c.get('privateCA') for c in configured.values()):
         return {'status': 'skipped', 'reason': PRIVATE_CA}
-    upstreams = {(c['url'], c['model']): c for c in configured.values() if c.get('url')}
+    # Gateways that share url and model but differ on omitSamplingParameters
+    # send different requests: one probe cannot stand for both (#1603).
+    upstreams = {(c['url'], c['model'], bool(c.get('omitSamplingParameters'))): c
+                 for c in configured.values() if c.get('url')}
     if not upstreams:
         return {'status': 'skipped', 'reason': 'model-upstream-not-configured'}
     if len(upstreams) != 1:

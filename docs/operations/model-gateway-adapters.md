@@ -636,7 +636,9 @@ The policy lives in one module, `runtime/k8s/tools/upstream_policy.py`
   `Retry-After` bound, backoff and retry count, while at least 5 s of its
   30-second window remain after the wait. A connection failure is reported at
   once, so a wrong address is named without waiting. Its `seconds` excludes
-  the waits, and its result records `retries` and `retryWaitSeconds`.
+  the waits, and its result records `retries` and `retryWaitSeconds`, also
+  for a wait whose retry the window then refused, and on a watchdog
+  `timeout`.
 
 Every retry runs only to the call's original deadline: earlier attempts' time
 and the waits are spent, never added. A call whose upstream stays unreachable

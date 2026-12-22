@@ -308,16 +308,18 @@ def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=t
     """``_probe`` under one total deadline for both requests: the socket
     timeout bounds each wait, not a body dripped a byte at a time, so the
     exchange runs in a daemon thread that is abandoned (reported as a
-    timeout) at the deadline."""
+    timeout) at the deadline. The timeout keeps the retry accounting spent
+    so far, its waits excluded from seconds as in every other result."""
     limit = max(1, min(int(seconds), int(upstream.get('seconds') or seconds)))
     outcome = []
     started = clock()
-    worker = threading.Thread(target=lambda: outcome.append(_probe(upstream, credential, limit, opener, clock)),
-                              daemon=True)
+    spent = _Spent()
+    worker = threading.Thread(
+        target=lambda: outcome.append(_probe(upstream, credential, limit, opener, clock, spent)), daemon=True)
     worker.start()
     worker.join(limit + 1)
     if not outcome:
-        return _result('unavailable', 'timeout', clock() - started)
+        return _result('unavailable', 'timeout', max(clock() - started - spent.waited, 0.0), **spent.fields())
     return outcome[0]
 
 
@@ -339,18 +341,33 @@ def _pause(error, retry):
 
 
 class _Spent:
-    """The transient retries and waits of one probe (both requests)."""
+    """The transient retries and waits of one probe (both requests), read
+    live: the watchdog in probe may report them while a request or a wait
+    is still running."""
 
     def __init__(self):
-        self.retries, self.waited = 0, 0.0
+        self.calls = []
 
-    def add(self, attempts):
-        if attempts is not None:
-            self.retries += attempts.retries
-            self.waited += attempts.waited
+    def attempts(self):
+        """A new upstream_policy.Attempts, counted from now on."""
+        attempts = upstream_policy.Attempts()
+        self.calls.append(attempts)
+        return attempts
+
+    @property
+    def retries(self):
+        return sum(attempts.retries for attempts in list(self.calls))
+
+    @property
+    def waited(self):
+        now = time.monotonic()
+        return sum(attempts.waited_until(now) for attempts in list(self.calls))
 
     def fields(self):
-        return {'retries': self.retries, 'retryWaitSeconds': round(self.waited, 1)} if self.retries else {}
+        """retries and retryWaitSeconds once any wait began, even one whose
+        retry the remaining window then refused (retries 0)."""
+        retries, waited = self.retries, self.waited
+        return {'retries': retries, 'retryWaitSeconds': round(waited, 1)} if retries or waited > 0 else {}
 
 
 def _exchange(opener, request, upstream, deadline, read, spent):
@@ -367,17 +384,13 @@ def _exchange(opener, request, upstream, deadline, read, spent):
         except urllib.error.HTTPError as error:
             code = error.code if type(error.code) is int else 0
             raise _Refused(code, _error_body(error), upstream_policy.retry_after(error.headers)) from None
-    try:
-        result, attempts = upstream_policy.call_with_retries(
-            call, max(deadline - time.monotonic(), 0.001), True, PROBE_RETRY_MIN_SECONDS, _transient, _pause)
-    except Exception as error:
-        spent.add(getattr(error, 'attempts', None))
-        raise
-    spent.add(attempts)
+    result, _ = upstream_policy.call_with_retries(
+        call, max(deadline - time.monotonic(), 0.001), True, PROBE_RETRY_MIN_SECONDS, _transient, _pause,
+        attempts=spent.attempts())
     return result
 
 
-def _probe(upstream, credential, limit, opener, clock):
+def _probe(upstream, credential, limit, opener, clock, spent=None):
     """Two completion requests to upstream ({'url', 'model', 'seconds',
     'directAnswers', 'omitSamplingParameters', ...} from the reviewed
     modelGateway values) within min(seconds, the upstream's window): first
@@ -402,7 +415,7 @@ def _probe(upstream, credential, limit, opener, clock):
     request = urllib.request.Request(upstream['url'],
                                      data=json.dumps(probe_request(upstream['model'], omit)).encode(),
                                      method='POST', headers=headers)
-    started, spent = clock(), _Spent()
+    started, spent = clock(), spent if spent is not None else _Spent()
     deadline = time.monotonic() + limit
 
     def measured():
@@ -676,8 +689,9 @@ def describe(result):
     if result.get('message'):
         parts.append(result['message'])
     line = ': '.join(parts)
-    if result.get('retries'):
-        line += ' (after %d transient retries, %.1f s waited)' % (result['retries'], result.get('retryWaitSeconds', 0))
+    if result.get('retries') or result.get('retryWaitSeconds'):
+        line += ' (after %d transient retries, %.1f s waited)' % (result.get('retries', 0),
+                                                                    result.get('retryWaitSeconds', 0))
     return line
 
 
@@ -712,34 +726,59 @@ def egress_networks(upstream):
     return networks
 
 
-def egress_check(upstream, resolve=socket.getaddrinfo):
-    """Where this host resolves an https upstream's name, against the
-    private addresses the gateways' egress NetworkPolicy admits for it
-    (cidr, cidrs): None when there is nothing to compare (no listed address,
-    a literal address, or a name that does not resolve here,
-    which the probe then reports), else {'resolved': n, 'outside':
-    [address, ...]}. An address the public TCP 443 rule admits (IPv4 outside
-    PUBLIC_EGRESS_EXCEPT) is not outside. IPv6 answers count only when a
-    listed network is IPv6 (the public rule is IPv4)."""
+# The longest the egress check waits for this host's resolver: it runs before
+# the probe and its watchdog, so it has its own deadline.
+EGRESS_DNS_SECONDS = 5
+_PRIVATE_V6 = tuple(ipaddress.ip_network(n) for n in ('fc00::/7', 'fe80::/10', '::1/128', '::/128'))
+
+
+def _resolve(resolve, host, seconds=EGRESS_DNS_SECONDS):
+    """resolve(host, 443, 0, SOCK_STREAM) in a daemon thread abandoned after
+    seconds: the answers, or None when it fails or does not finish."""
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(resolve(host, 443, 0, socket.SOCK_STREAM))
+        except Exception:  # any resolver failure: nothing to compare
+            outcome.append(None)
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return outcome[0] if outcome else None
+
+
+def egress_check(upstream, resolve=socket.getaddrinfo, seconds=EGRESS_DNS_SECONDS):
+    """Where this host resolves an https upstream's name (within seconds),
+    against the addresses the gateways' egress NetworkPolicy admits for it:
+    None when there is nothing to compare (plain HTTP, a literal address, or
+    a name that does not resolve here in time, which the probe then
+    reports), else {'resolved': n, 'outside': [address, ...], 'declared':
+    bool}. Admitted are the listed networks (cidr, cidrs) and, by the public
+    TCP 443 rule, any IPv4 address outside PUBLIC_EGRESS_EXCEPT. The public
+    rule is IPv4 only, so an IPv6 answer outside the listed networks is not
+    admitted. Without a listed network (cidr "") only private, link-local
+    or loopback IPv6 answers are reported: a public dual-stack name keeps
+    its IPv4 path."""
     from urllib.parse import urlsplit
     url = upstream.get('url')
-    networks = egress_networks(upstream)
-    if not networks or not isinstance(url, str) or not url.startswith('https://'):
+    if not isinstance(url, str) or not url.startswith('https://'):
         return None
+    networks = egress_networks(upstream)
     host = urlsplit(url).hostname
     try:
         ipaddress.ip_address(host or '')
         return None  # a literal address: nothing is resolved
     except ValueError:
         pass
+    answers = _resolve(resolve, host, seconds)
     try:
-        answers = resolve(host, 443, 0, socket.SOCK_STREAM)
-        addresses = sorted({ipaddress.ip_address(answer[4][0].split('%', 1)[0]) for answer in answers},
+        addresses = sorted({ipaddress.ip_address(answer[4][0].split('%', 1)[0]) for answer in answers or ()},
                            key=lambda a: (a.version, int(a)))
-    except (OSError, UnicodeError, ValueError, IndexError, TypeError):
+    except (UnicodeError, ValueError, IndexError, TypeError, AttributeError):
         return None
-    v6 = any(n.version == 6 for n in networks)
-    addresses = [a for a in addresses if a.version == 4 or v6]
+    if not networks:
+        addresses = [a for a in addresses if a.version == 4 or any(a in n for n in _PRIVATE_V6)]
     if not addresses:
         return None
 
@@ -747,7 +786,8 @@ def egress_check(upstream, resolve=socket.getaddrinfo):
         if any(address.version == n.version and address in n for n in networks):
             return True
         return address.version == 4 and not any(address in n for n in PUBLIC_EGRESS_EXCEPT)
-    return {'resolved': len(addresses), 'outside': [str(a) for a in addresses if not admitted(a)]}
+    return {'resolved': len(addresses), 'outside': [str(a) for a in addresses if not admitted(a)],
+            'declared': bool(networks)}
 
 
 def _egress_line(check):
@@ -784,12 +824,15 @@ def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=N
     # the egress rule would leave every gateway connection dropped; one that
     # also resolves outside it makes calls stall on the dropped addresses.
     check = egress_check(upstream, resolve)
-    if check and check['outside'] and len(check['outside']) == check['resolved']:
+    # Only addresses the document declares make a full mismatch fatal; with
+    # cidr "" the host's DNS may differ from the cluster's (split DNS), so it
+    # only warns.
+    if check and check['declared'] and check['outside'] and len(check['outside']) == check['resolved']:
         raise ValueError('Model upstream unreachable from the gateways (' + EGRESS_REASON + '): ' + _egress_line(check)
                          + ', so their egress NetworkPolicy would drop every connection; ' + EGRESS_REMEDY
                          + ', or pass ' + SKIP_OPTION + ' when this host resolves the name differently from the cluster')
     if check and check['outside']:
-        base['egress'] = check
+        base['egress'] = {k: check[k] for k in ('resolved', 'outside')}
     credential = None
     if needs_credential:
         if credential_file is None:

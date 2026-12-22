@@ -801,7 +801,8 @@ class ChartTests(unittest.TestCase):
         for env in gateway_env(omitted_docs).values():
             self.assertEqual(env['AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING'], 'true')
         # The schema bounds the list.
-        for bad in (['10.89.0.11/32'] * 2, ['10.89.0.%d/32' % n for n in range(9)], [''], 'not-a-list'):
+        for bad in (['10.89.0.11/32'] * 2, ['10.89.0.%d/32' % n for n in range(9)], [''], 'not-a-list',
+                    ['8.8.8.8/32'], ['10.89.0.11'], ['2001:db8::1/128']):
             refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(https, cidrs=bad)}})
             self.assertNotEqual(refused.returncode, 0, bad)
 

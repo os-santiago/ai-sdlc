@@ -197,7 +197,7 @@ def retry_pause(error, retry=0):
 
 
 def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
-                   is_transient=transient, pause=retry_pause):
+                   is_transient=transient, pause=retry_pause, attempts=None):
     """``(budget, waited)`` for retry number ``retry`` (0 for the first) of a
     transient failure, after waiting ``pause`` seconds (``waited`` is the time
     the wait really took); the budget ends at ``deadline`` (a
@@ -207,15 +207,25 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     failure that is not transient, a caller that does not keep to the
     seconds it is given (the agent CLI runs on its own timeout), a
     Retry-After longer than a short wait, or too little budget for the wait
-    and the minimum."""
+    and the minimum. With ``attempts`` (an ``Attempts``), the wait is
+    visible there while it runs (``waiting_since``) and added to its
+    ``waited`` when it ends, so a watchdog that gives up meanwhile still
+    reads it."""
     if retry >= TRANSIENT_RETRIES or not honors_deadline or not is_transient(error):
         return None
     wait = pause(error, retry)
     if wait is None or deadline - time.monotonic() < min_seconds + wait:
         return None
     slept = time.monotonic()
-    time.sleep(wait)
-    woke = time.monotonic()
+    if attempts is not None:
+        attempts.waiting_since = slept
+    try:
+        time.sleep(wait)
+    finally:
+        woke = time.monotonic()
+        if attempts is not None:
+            attempts.waited += max(0.0, woke - slept)
+            attempts.waiting_since = None
     remaining = deadline - woke
     return (remaining if remaining >= min_seconds else None), max(0.0, woke - slept)
 
@@ -224,10 +234,16 @@ class Attempts:
     """What ``call_with_retries`` spent on one logical call: the failed
     attempts before each retry (``failures``), the seconds waited between
     attempts (``waited``, also a last wait whose retry the remaining budget
-    then refused) and the duration of the last attempt alone (``seconds``)."""
+    then refused) and the duration of the last attempt alone (``seconds``).
+    ``waiting_since`` is the start of a wait in progress, else None."""
 
     def __init__(self):
-        self.failures, self.waited, self.seconds = [], 0.0, 0.0
+        self.failures, self.waited, self.seconds, self.waiting_since = [], 0.0, 0.0, None
+
+    def waited_until(self, now):
+        """``waited`` plus the part of a wait in progress elapsed by ``now``."""
+        since = self.waiting_since
+        return self.waited + (max(0.0, now - since) if since is not None else 0.0)
 
     @property
     def retries(self):
@@ -235,15 +251,16 @@ class Attempts:
 
 
 def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
-                      is_transient=transient, pause=retry_pause, started=None):
+                      is_transient=transient, pause=retry_pause, started=None, attempts=None):
     """``call(budget)`` within ``seconds``, attempted again after each
     transient failure as ``wait_for_retry`` decides. Returns ``(result,
     attempts)``; a failure that is not retried is raised with its
     ``Attempts`` as the ``attempts`` attribute. Every attempt ends at the
     original deadline (``started``, default now, plus ``seconds``): it is the
-    same logical call."""
+    same logical call. A caller may pass its own ``attempts`` to read the
+    progress while the call runs."""
     deadline = (time.monotonic() if started is None else started) + seconds
-    attempts, budget = Attempts(), seconds
+    attempts, budget = attempts if attempts is not None else Attempts(), seconds
     while True:
         attempt = time.monotonic()
         try:
@@ -251,10 +268,9 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
         except Exception as error:
             attempts.seconds = time.monotonic() - attempt
             retry = wait_for_retry(error, attempts.retries, deadline, honors_deadline, min_seconds, is_transient,
-                                   pause)
+                                   pause, attempts)
             if retry is not None:
-                budget, slept = retry
-                attempts.waited += slept
+                budget, _ = retry
             if retry is None or budget is None:
                 try:
                     error.attempts = attempts

@@ -1571,9 +1571,11 @@
               "maxItems": 8,
               "uniqueItems": true,
               "items": {
+                "description": "A CIDR in a private range (RFC 1918 or ULA); the installer checks the exact bounds.",
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 64
+                "maxLength": 64,
+                "pattern": "^((10|192\\.168|172\\.(1[6-9]|2[0-9]|3[01]))\\.[0-9.]+/[0-9]{1,2}|f[cd][0-9a-f]{0,2}:[0-9a-f:]*/[0-9]{1,3})$"
               }
             },
             "port": {

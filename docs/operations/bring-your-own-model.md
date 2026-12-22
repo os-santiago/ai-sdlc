@@ -323,9 +323,14 @@ service CA are tracked in
   dropped by the policy, and each connection then waits out its connect
   timeout on it before trying the next address, so calls stall for tens of
   seconds or fail. Before any request the installer resolves the name from
-  its host and compares the answers with the list: when some answers fall
-  outside it, it warns (`model-upstream-egress-mismatch`) and names them;
-  when none is inside, it stops. `--skip-model-probe`
+  its host (within 5 s) and compares the answers with what the policy
+  admits: the listed networks, and public IPv4 addresses through the public
+  rule. When some answers fall outside, it warns
+  (`model-upstream-egress-mismatch`) and names them; when the document lists
+  addresses and none of the answers is admitted, it stops. An IPv6 answer
+  is admitted only by a listed IPv6 network. With `cidr` empty, private
+  answers (IPv4 or IPv6) only warn, since the host may resolve the name
+  differently from the cluster, and public IPv6 answers are not reported. `--skip-model-probe`
   (`install.skipModelProbe`) also skips this check, for a host whose DNS
   differs from the cluster's. Names are resolved through cluster DNS. The chart does not filter by name: to limit
   egress to your endpoint's name, use your cluster's own controls, such as an

@@ -3,11 +3,13 @@ prefix, a list of egress addresses, omitSamplingParameters, and the probe's
 bounded transient retry, the same policy as the gateways'."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import time
 import socket
 import threading
 import unittest
 from unittest.mock import patch
 
+import install_doctor
 import install_model_presets as presets
 import install_model_probe as probe
 import model_upstream_runtime_upgrade as upstreams
@@ -185,6 +187,37 @@ class ProbeRetryTests(unittest.TestCase):
                 self.assertEqual((result['status'], len(Paced.seen), self.waits), ('unavailable', 1, []))
                 self.assertNotIn('retries', result)
 
+    def test_a_wait_whose_retry_the_window_then_refuses_is_still_recorded(self):
+        # A 1 s Retry-After that really takes 3 s leaves under the 5 s minimum
+        # of a 7 s window: no retry, but the wait is reported, not dropped.
+        def slow(seconds):
+            self.waits.append(seconds)
+            self.offset[0] += 3
+        Paced.failures = [(429, {'Retry-After': '1'})]
+        with patch.object(probe.upstream_policy.time, 'sleep', side_effect=slow):
+            result = probe.probe(self.upstream(), seconds=7)
+        self.assertEqual((result['httpStatus'], result['retries'], result['retryWaitSeconds'], self.waits),
+                         (429, 0, 3.0, [1]))
+        self.assertEqual(len(Paced.seen), 1)
+        self.assertIn('(after 0 transient retries, 3.0 s waited)', probe.describe(result))
+
+    def test_the_watchdog_timeout_keeps_the_retry_accounting_and_excludes_the_wait(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        started = []
+
+        def blocking(seconds):
+            started.append(time.monotonic())
+            release.wait(10)  # still waiting when the watchdog gives up
+        Paced.failures = [(429, {'Retry-After': '1'})]
+        with patch.object(probe, 'PROBE_RETRY_MIN_SECONDS', 0), \
+                patch.object(probe.upstream_policy.time, 'sleep', side_effect=blocking):
+            result = probe.probe(self.upstream(), seconds=3)
+        self.assertEqual((result['status'], result['errorClass'], result['retries']), ('unavailable', 'timeout', 0))
+        self.assertTrue(started)
+        self.assertGreaterEqual(result['retryWaitSeconds'], 2.5)
+        self.assertLess(result['seconds'], 1.5)  # the wait in progress is not counted
+
     def test_omit_sampling_parameters_sends_no_temperature_on_either_request(self):
         self.assertEqual(probe.probe(self.upstream())['status'], 'reachable')
         self.assertEqual([body.get('temperature') for _, body in Paced.seen], [0, 0])
@@ -234,17 +267,58 @@ class EgressPreflightTests(unittest.TestCase):
                                                 r'--skip-model-probe'):
             probe.preflight(upstream, None, False, None, probe_fn=never, resolve=resolving('10.40.0.1'))
 
-    def test_public_answers_ipv6_without_a_listed_network_and_skips_are_not_outside(self):
-        # A public address is admitted by the public TCP 443 rule.
+    def test_public_answers_unresolved_names_and_skips_are_not_outside(self):
+        # A public IPv4 address is admitted by the public TCP 443 rule.
         self.assertNotIn('egress', self.preflight(['10.20.1.11/32'], resolving('10.20.1.11', '203.0.113.7')))
-        self.assertNotIn('egress', self.preflight(['10.20.1.11/32'], resolving('10.20.1.11', 'fd00::9')))
-        self.assertNotIn('egress', self.preflight('', resolving('10.40.0.1')))  # no list: nothing to compare
+        self.assertNotIn('egress', self.preflight('', resolving('203.0.113.7', '2001:db8::7')))  # dual-stack public
         self.assertNotIn('egress', self.preflight(['10.20.1.11/32'], resolving()))
         self.assertNotIn('egress', self.preflight(['10.20.1.11/32'], lambda *a: (_ for _ in ()).throw(OSError())))
 
         def never(*args):
             raise AssertionError('no resolution expected')
         self.assertEqual(self.preflight(['10.20.1.11/32'], never, skip=True)['result'], 'skipped')
+
+    def test_ipv6_answers_outside_the_listed_networks_are_not_admitted(self):
+        report = self.preflight(['10.20.1.11/32'], resolving('10.20.1.11', 'fd00::9'))
+        self.assertEqual(report['egress'], {'resolved': 2, 'outside': ['fd00::9']})
+        with self.assertRaisesRegex(ValueError, 'model-upstream-egress-mismatch'):
+            self.preflight(['10.20.1.11/32'], resolving('fd00::9'))
+        self.assertNotIn('egress', self.preflight(['10.20.1.11/32', 'fd00::9/128'], resolving('10.20.1.11', 'fd00::9')))
+
+    def test_https_without_cidr_warns_on_private_answers_without_stopping(self):
+        # The public rule excludes private ranges: a private answer is dropped.
+        report = self.preflight('', resolving('10.40.0.1', 'fd00::5'))
+        self.assertEqual(report['egress'], {'resolved': 2, 'outside': ['10.40.0.1', 'fd00::5']})
+        self.assertIn('Warning:', probe.egress_warning(report))
+        self.assertEqual(report['result'], 'reachable')  # split DNS is possible: no refusal
+
+    def test_the_resolution_has_its_own_deadline(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hanging(*args):
+            release.wait(10)
+            return []
+        started = time.monotonic()
+        self.assertIsNone(probe.egress_check(dict(HTTPS, cidr='10.20.1.11/32'), hanging, seconds=0.2))
+        self.assertLess(time.monotonic() - started, 2)
+
+
+class DoctorTargetTests(unittest.TestCase):
+    def test_gateways_differing_on_sampling_are_not_probed_as_one(self):
+        def never(*args):
+            raise AssertionError('no probe expected')
+        base = {'adapter': 'openai', 'url': HTTPS['url'], 'model': 'hosted-model', 'seconds': '300',
+                'directAnswers': False, 'credential': False, 'privateCA': False}
+        configured = {'ai-sdlc-worker': dict(base, omitSamplingParameters=True),
+                      'ai-sdlc-verifier': dict(base, omitSamplingParameters=False)}
+        self.assertEqual(install_doctor.host_probe(configured, None, never, None),
+                         {'status': 'skipped', 'reason': 'model-upstream-ambiguous'})
+        sent = []
+        same = {name: dict(base, omitSamplingParameters=True) for name in configured}
+        install_doctor.host_probe(same, None, lambda target, credential: sent.append(target) or {'status': 'reachable'},
+                                  None)
+        self.assertIs(sent[0]['omitSamplingParameters'], True)
 
 
 if __name__ == '__main__':
