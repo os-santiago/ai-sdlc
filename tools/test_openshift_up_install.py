@@ -3109,14 +3109,14 @@ class OptionRegistryGapTests(Base):
     def test_the_sizes_waits_quotas_and_timeout_derive_their_flags(self):
         fields = {key: value for key, (_, value) in self.GENERIC.items()}
         config = self.config(**DEMO, **fields, deliveryApproval=True,
-                             tektonCIRepositories=['OWNER/REPO', 'owner/other'])
+                             tektonCIRepositories=['owner/repo', 'owner/other'])
         for command in ('local', 'plan'):
             argv = up.installer_args(config, command)
             with self.subTest(command):
                 for key, (flag, value) in self.GENERIC.items():
                     self.assertEqual(argv[argv.index(flag) + 1], str(value), key)
                 self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == '--tekton-ci-repository'],
-                                 ['OWNER/REPO', 'owner/other'])
+                                 ['owner/repo', 'owner/other'])
         # Absent, they derive nothing: the installer keeps its defaults.
         argv = up.installer_args(self.config(**DEMO))
         for flag, _ in self.GENERIC.values():
@@ -3132,7 +3132,7 @@ class OptionRegistryGapTests(Base):
                     'dependencyCacheAutoSize': ('dependencyCacheAuto', '8Gi'),
                     'dependencyCacheAutoWait': ('dependencyCacheAuto', 1200),
                     'tektonCICandidatePods': ('tektonCI', 1), 'tektonCIFetchPods': ('tektonCI', 1),
-                    'tektonCIRepositories': ('tektonCI', ['OWNER/REPO']),
+                    'tektonCIRepositories': ('tektonCI', ['owner/repo']),
                     'tektonCIPipelinesOperatorUser': ('tektonCI', self.GENERIC['tektonCIPipelinesOperatorUser'][1])}
         self.assertEqual(set(requires), set(up.REFINES))
         for key, (feature, value) in requires.items():
@@ -3142,6 +3142,15 @@ class OptionRegistryGapTests(Base):
                    'dependencyOverlayWait': 59, 'dependencyCacheAutoWait': 3601, 'dependencyOverlaySize': '2G',
                    'dependencyCacheAutoSize': '1000Gi', 'tektonCIPipelinesOperatorUser': 'pipelines-operator',
                    'tektonCIRepositories': ['not a repository']}
+        for key, value in invalid.items():
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, 'install.' + key):
+                self.config(**DEMO, deliveryApproval=True, **{key: value})
+        # The installer's own grammars: CI cache repositories are lowercase
+        # (tekton_ci_install.REPOSITORY), the operator user may be as long as
+        # its grammar allows.
+        invalid = {'tektonCIRepositories': ['OWNER/REPO'],
+                   'tektonCIPipelinesOperatorUser': 'system:serviceaccount:' + 'n' * 63 + ':' + 's' * 254}
+        self.config(**DEMO, tektonCIPipelinesOperatorUser='system:serviceaccount:' + 'n' * 63 + ':' + 's' * 253)
         for key, value in invalid.items():
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, 'install.' + key):
                 self.config(**DEMO, deliveryApproval=True, **{key: value})

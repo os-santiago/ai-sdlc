@@ -19,6 +19,8 @@ import repository_manager_install
 # Gi only, 1-999: the canonical quantity form, which the admission policy
 # compares as a string (1024Mi would arrive as 1Gi).
 SIZE = re.compile(r'[1-9][0-9]{0,2}Gi')
+# The longest size SIZE admits (999Gi).
+SIZE_LENGTH = 5
 DEFAULT_SIZE = '8Gi'
 DEFAULT_WAIT = 1200
 # One fill run is bounded to 3600 s; a fill that outlasts the wait keeps

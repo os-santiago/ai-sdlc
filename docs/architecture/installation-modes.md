@@ -146,7 +146,9 @@ The rest of the unreachable set is legitimately kind-only or Konflux-only (`--wo
   (`inventory_remediation_install.py:49`), production role `ai_sdlc_production_platform: kind|openshift`.
   These are three vocabularies.
 
-**F4 (M): Defaults depend on the entry point.**
+**F4 (M): Defaults depend on the entry point.** **Named in step 5:** each option now has one default in
+the option registry, and the remaining entry-point differences are named, justified registry entries
+that the code derives from and T4 checks (section 6.3). No effective default changed.
 - Dependency cache warm is "off by default (`./install.sh openshift up` enables it)"
   (`install.py:1118`).
 - `admissionFeedback` is on by default whenever `publication` is set in openshift-beta and quickstart
@@ -451,7 +453,7 @@ behaviour unless its description says otherwise.
 | 2 | **Option registry** (`install_options.py`) feeding `openshift_up` `PATH_FIELDS`/`BOOLEAN_FLAGS`/`INTEGER_FLAGS`/`INSTALL_FIELDS` and `install_config` field lists. Schema `install` sections checked against it. Close F2: add `repositoryManager.{mode: external, url, credentialFile}`, `tektonCI.{candidatePods, fetchPods, repositories}`, overlay and cache sizes and waits, `deliveryApproval.timeoutHours` to openshift-beta | Closes the H gap for enterprise OpenShift. Future flags reach every surface | low | argparse generation can come later. Start with registry + test |
 | 3 | **Retire dead surfaces:** delete `runtime/k8s/deploy/kustomize/` (move hardening coverage to the chart), fix `runtime/k8s/README.md:181-195`, remove `openshift.route` (`templates/route.yaml`) or document it | Removes a false "equivalent" path and zero-digest and `:latest` manifests | low | Check Makefile `render-k8s/render-openshift` targets |
 | 4 | **Platform values overlays:** `values/base.yaml` + `platforms/{kind,openshift}.yaml`, replacing `--set openshift.enabled=true` (`install.py:1458`, `:2163`). Factor the single helm value-file assembly | The peculiar part becomes a reviewable file. T1 compares base+kind against base+openshift | low (render-identical) | T1 proves zero render diff |
-| 5 | **Unified defaults:** move warm-cache and admission-feedback defaults into the registry so `local`, quickstart and `openshift up` agree (F4) | Same desired state gives the same install | medium (behaviour change for raw `local`) | Release note |
+| 5 | **Unified defaults:** move warm-cache and admission-feedback defaults into the registry so `local`, quickstart and `openshift up` agree (F4) | Same desired state gives the same install | medium (behaviour change for raw `local`) | Done without a behaviour change: converging would alter running installations on re-run, so the differences stay as named registry entries (section 6.3) |
 | 6 | **Generic cluster targeting:** allow `--kubeconfig/--context` for every platform, add `--platform kubernetes` (no OpenShift objects, platform profile `kubernetes`), one ownership-marker format | Unlocks EKS/AKS/GKE and makes kind just a provisioner | medium | Keep the three marker readers for migration |
 | 7 | **Doctor and uninstall adapters for OpenShift** (read-only checks: gateways, CA bundle digest, routes, Tekton; uninstall = `openshift down --installation-only`) | Removes F14. #1596 diagnostics become usable where they matter | medium | Reuse `openshift up status` probes |
 | 8 | **Installation document v2** (`target` / `install` / `platform` / `production`), with v1 readers for local-install and openshift-beta; quickstart writes v2 | One schema | medium | Generated from the registry |
@@ -590,6 +592,39 @@ integer range up checks.
   unchanged (step 5 unifies them). The order of the generic switches and paths in the installer argv now
   follows the registry, which is `install.py`'s argparse order. The Nexus EULA notice in the plan is shown
   for `mode: nexus` only.
+
+### 6.3 Step 5 as implemented
+
+Each registry entry now carries `value`: the one effective default, which the installer applies when the
+option is absent. It is the argparse default where argparse has one. Otherwise the installer module
+applies it, and T3 compares the two (`test_each_option_has_one_default_the_installer_applies`).
+
+- **Derived from the registry:** `install.py`'s own defaults (`MAIN_DEFAULTS`: platform, cluster,
+  provider, image lock, repository, environment, profile); `openshift_up`'s `BOOLEAN_DEFAULTS`,
+  `ENVIRONMENT`, `GITHUB_AUTH` and warm-cache defaults; and quickstart's `DEFAULT_ENVIRONMENT` and
+  delivery-profile answers.
+- **Named differences:** a front door that defaults differently does so only through
+  `install_options.ENTRY_DEFAULTS`, which records the value, the condition and the reason. A platform does
+  so only through `PLATFORM_DEFAULTS`. T4 no longer has an allowlist. A difference that no entry explains
+  fails, and each entry is checked against what its front door derives.
+
+  | Option | Default | Differs at | Why it stays |
+  |---|---|---|---|
+  | `--admission-feedback` | off | quickstart (delivery), `openshift up`: on with publication | On a re-run, raw `local` would start commenting and require issue write on the existing publication credential |
+  | `--flow-console` | off | quickstart (delivery): on | On a re-run it would add a Deployment, a database role and console image pins |
+  | `--github-auth` | `none` | quickstart (delivery): `gh-cli` | A re-run would start reading a host credential it did not use before |
+  | `--images` | the committed lock | quickstart: the checkout's signed lock (#1123) | Computed by `checkout_images` |
+  | `--dependency-cache-warm-seconds` | off | `openshift up` with `dependencyCacheAuto`: 1800 | A re-run of `local` would request a fill and wait up to 30 minutes it did not before |
+  | `--generation-tool-seconds` | 300 | `--platform openshift` with a kata RuntimeClass: 600 | A Kata VM build_test takes 4-5 minutes (#1194) |
+
+- **Schemas:** the optional, non-path, non-switch fields of both schemas declare the registry default as
+  their JSON Schema `default` annotation (for openshift-beta, the `openshift up` entry default). The
+  openshift-beta bounds, grammars and length caps are the installer's own constants. Generation seconds,
+  steps and answer tokens use 600-1800, 24-64 and 4096-8192 instead of 1-100000. CI repositories are
+  lowercase (`tekton_ci_install.REPOSITORY`). The Pipelines operator user cap is 339, which is the longest
+  user the grammar admits, instead of 253. Values outside these limits were already refused by the
+  installer's plan. `openshift up` now refuses them earlier, before anything runs.
+- **Pinned:** `openshift_up.LOCAL_ONLY` is tested as an exact set.
 
 ---
 

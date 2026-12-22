@@ -24,9 +24,13 @@ that no longer matches anything (a step that closes a gap deletes its entry).
   exactly the schemas' properties, with the same integer bounds and grammars
   (step 2). T2 also checks that the registry declares what each surface
   reaches.
+- T3 also holds the defaults (step 5): each registry value is the one the
+  installer applies, the schemas declare the same defaults, and the bounds,
+  grammars and length caps are the installer's constants.
 - T4 defaults parity: the same desired installation yields the same
   effective options from local --config, quickstart and openshift up, except
-  DEFAULT_DIFFERENCES.
+  the entry defaults the registry names (install_options.ENTRY_DEFAULTS), each
+  of which its front door is shown to derive.
 - T5 DNS rule from one source: every producer of the OpenShift DNS egress
   rule renders the same rule, and no unregistered file produces it.
 
@@ -784,24 +788,158 @@ class OptionRegistryTests(unittest.TestCase):
                      'dependencyCacheAutoWait': (dependency_cache_auto_install.MIN_WAIT,
                                                  dependency_cache_auto_install.MAX_WAIT),
                      'tektonCICandidatePods': (1, tekton_ci_install.MAX_PODS),
-                     'tektonCIFetchPods': (1, tekton_ci_install.MAX_PODS)}
+                     'tektonCIFetchPods': (1, tekton_ci_install.MAX_PODS),
+                     'generationSeconds': (candidate_install.MIN_GENERATION_SECONDS,
+                                           candidate_install.MAX_GENERATION_SECONDS),
+                     'generationSteps': (candidate_install.MIN_GENERATION_STEPS,
+                                         candidate_install.MAX_GENERATION_STEPS),
+                     'generationAnswerTokens': (candidate_install.MIN_ANSWER_TOKENS,
+                                                candidate_install.MAX_ANSWER_TOKENS),
+                     'deliveryApprovalTimeoutHours': (install.MIN_APPROVAL_TIMEOUT_HOURS,
+                                                      install.MAX_APPROVAL_TIMEOUT_HOURS)}
+        # Every generic integer field is bounded by the installer's own constants.
+        self.assertEqual(set(installer), set(bounds))
         for field, rule in installer.items():
             self.assertEqual(bounds[field], rule, field)
+        # The LocalInstallation schema states the same bounds.
+        local_schema = json.loads((ROOT / 'spec/local-install.schema.json').read_text())
+        for option in install_options.OPTIONS:
+            if option.local and option.bounds:
+                field = local_schema['properties'][option.local]
+                self.assertEqual((field['minimum'], field['maximum']), option.bounds, option.local)
         install_schema = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())['properties']['install']
         self.assertEqual(set(openshift_up.STRING_PATTERNS), {field for field, _ in openshift_up.STRING_FLAGS})
         self.assertEqual(set(openshift_up.LIST_PATTERNS), {field for field, _ in openshift_up.LIST_FLAGS})
-        for field, pattern in openshift_up.STRING_PATTERNS.items():
-            self.assertEqual(install_schema['properties'][field]['pattern'], '^' + pattern.pattern + '$', field)
+        for field, (pattern, longest) in openshift_up.STRING_PATTERNS.items():
+            field_schema = install_schema['properties'][field]
+            self.assertEqual((field_schema['pattern'], field_schema['maxLength']), ('^' + pattern.pattern + '$', longest),
+                             field)
         for field, (pattern, most, longest) in openshift_up.LIST_PATTERNS.items():
             items = install_schema['properties'][field]
             self.assertEqual((items['items']['pattern'], items['maxItems'], items['items']['maxLength']),
                              ('^' + pattern.pattern + '$', most, longest), field)
+        # The installer's grammars, not looser ones: CI repositories are
+        # lowercase (tekton_ci_install.REPOSITORY, #1610 audit note b).
+        self.assertIs(openshift_up.LIST_PATTERNS['tektonCIRepositories'][0], tekton_ci_install.REPOSITORY)
+        self.assertIs(openshift_up.STRING_PATTERNS['tektonCIPipelinesOperatorUser'][0],
+                      tekton_ci_install.SERVICE_ACCOUNT_USER)
         # Every refinement names a generic field and a boolean feature.
         generic = {field for kind in install_options.KINDS for field, _ in install_options.generic(kind)}
         features = {field for field, _ in openshift_up.BOOLEAN_FLAGS}
         for field, feature in openshift_up.REFINES.items():
             self.assertIn(field, generic)
             self.assertIn(feature, features)
+
+    def test_each_length_cap_is_the_longest_value_its_grammar_admits(self):
+        # #1610 audit note c: a cap stricter (or looser) than the installer's
+        # grammar refuses (or admits) what the installer would not.
+        longest = {'dependencyOverlaySize': '999Gi', 'dependencyCacheAutoSize': '999Gi',
+                   'tektonCIPipelinesOperatorUser': 'system:serviceaccount:' + 'n' * 63 + ':' + 's' * 253}
+        for field, (pattern, cap) in openshift_up.STRING_PATTERNS.items():
+            with self.subTest(field=field):
+                self.assertTrue(pattern.fullmatch(longest[field]))
+                self.assertEqual(len(longest[field]), cap)
+                self.assertIsNone(pattern.fullmatch(longest[field] + 's'))
+        repository = 'o' * 100 + '/' + 'r' * 100
+        pattern, _, cap = openshift_up.LIST_PATTERNS['tektonCIRepositories']
+        self.assertTrue(pattern.fullmatch(repository))
+        self.assertEqual(len(repository), cap)
+        self.assertIsNone(pattern.fullmatch(repository + 'r'))
+
+    def test_openshift_up_refuses_what_the_installer_refuses(self):
+        base = {'repository': MANIFEST_REPOSITORY, 'profile': 'verification', 'tektonCI': True}
+        user = 'system:serviceaccount:' + 'n' * 63 + ':' + 's' * 253
+        openshift_config(dict(base, tektonCIPipelinesOperatorUser=user))
+        tekton_ci_install.ci_manifests('openshift', pipelines_operator_user=user)
+        refused = (dict(base, tektonCIRepositories=['Os-Santiago/Quarkus-Super-Heroes']),
+                   dict(base, generationSeconds=candidate_install.MIN_GENERATION_SECONDS - 1),
+                   dict(base, generationSteps=candidate_install.MAX_GENERATION_STEPS + 1),
+                   dict(base, generationAnswerTokens=candidate_install.MAX_ANSWER_TOKENS + 1))
+        for spec in refused:
+            with self.subTest(spec=spec):
+                with self.assertRaises(ValueError):
+                    openshift_config(spec)
+        with self.assertRaises(ValueError):
+            tekton_ci_install.cache_claim('Os-Santiago/Quarkus-Super-Heroes')
+
+    def test_the_local_only_fields_are_exactly_the_credentials_and_cluster_changes(self):
+        # #1610 audit note a: dropping one from LOCAL_ONLY would hand a
+        # credential path to the offline plan.
+        self.assertEqual(set(openshift_up.LOCAL_ONLY), {'timeout', 'codexAuthFile', 'modelCredentialFile',
+                                                         'repositoryManager.credentialFile',
+                                                         'configureOpenShiftPipelines'})
+
+    def test_each_option_has_one_default_the_installer_applies(self):
+        """Step 5: the registry's value of an option is what the installer
+        applies without it; a new value needs its installer counterpart here."""
+        import dependency_cache_auto_install
+        import dependency_cache_warm_install
+        import dependency_overlay_install
+        import host_resources
+        main = effective_options(['plan'])
+        installer = {flag: main[install_options.dest(install_options.BY_FLAG[flag])]
+                     for flag in ('--platform', '--cluster', '--provider', '--repository', '--environment',
+                                  '--profile')}
+        installer.update({
+            '--images': install.LOCAL / 'images.lock.json',
+            '--delivery-approval-timeout-hours': yaml.safe_load((install.CHART / 'values.yaml').read_text())
+            ['delivery']['approval']['timeoutHours'],
+            '--delivery-registry': delivery_registry.DEFAULT_MODE,
+            '--dependency-overlay-size': dependency_overlay_install.DEFAULT_SIZE,
+            '--dependency-overlay-wait': dependency_overlay_install.DEFAULT_WAIT,
+            '--dependency-cache-auto-size': dependency_cache_auto_install.DEFAULT_SIZE,
+            '--dependency-cache-auto-wait': dependency_cache_auto_install.DEFAULT_WAIT,
+            '--dependency-cache-warm-ci-seconds': dependency_cache_warm_install.DEFAULT_CI_SECONDS,
+            '--tekton-ci-pipelines-operator-user': tekton_ci_install.OPENSHIFT_PIPELINES_OPERATOR_USER,
+            '--tekton-ci-candidate-pods': tekton_ci_install.DEFAULT_PODS['candidate'],
+            '--tekton-ci-fetch-pods': tekton_ci_install.DEFAULT_PODS['fetch'],
+            '--resource-check': host_resources.resolve_mode(None),
+            '--resource-margin': host_resources.margin_percent(None),
+            '--generation-seconds': candidate_install.DEFAULT_GENERATION_SECONDS,
+            '--generation-steps': candidate_install.DEFAULT_GENERATION_STEPS,
+            '--generation-answer-tokens': candidate_install.DEFAULT_ANSWER_TOKENS,
+            '--generation-tool-seconds': candidate_install.DEFAULT_TOOL_SECONDS,
+        })
+        valued = {option.flag for option in install_options.OPTIONS
+                  if option.value is not None and option.default is None}
+        self.assertEqual(sorted(valued), sorted(installer), 'Name the installer constant of each registry value')
+        for flag, applied in installer.items():
+            value = install_options.value(flag)
+            with self.subTest(flag=flag):
+                self.assertEqual(ROOT / value if flag == '--images' else value, applied)
+        # The named platform and entry-point defaults.
+        sandbox, = install_options.PLATFORM_DEFAULTS
+        self.assertEqual((sandbox.flag, sandbox.platform, sandbox.value),
+                         ('--generation-tool-seconds', 'openshift', candidate_install.SANDBOX_TOOL_SECONDS))
+        self.assertTrue(candidate_install.vm_sandbox_runtime('openshift', 'kata'))
+        self.assertFalse(candidate_install.vm_sandbox_runtime('kind', 'kata'))
+        warm = install_options.entry_default('--dependency-cache-warm-seconds', install_options.OPENSHIFT_UP)
+        self.assertEqual(warm.value, dependency_cache_warm_install.DEFAULT_SECONDS)
+        self.assertEqual(install_quickstart.DEFAULT_ENVIRONMENT, install_options.value('--environment'))
+        self.assertEqual((openshift_up.ENVIRONMENT, openshift_up.GITHUB_AUTH),
+                         (install_options.value('--environment'), install_options.value('--github-auth')))
+
+    def test_the_schemas_declare_the_registry_defaults(self):
+        """An optional, non-path, non-switch field documents its default as
+        the schema's default: the registry value, or for openshift-beta the
+        openshift up entry default. No other field declares one."""
+        documents = {'local': json.loads((ROOT / 'spec/local-install.schema.json').read_text()),
+                     'openshift': json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())}
+        for option in install_options.OPTIONS:
+            for surface, schema in documents.items():
+                path = getattr(option, surface)
+                if not path or path.startswith(('up --', 'fixed: ')) or (surface == 'openshift'
+                                                                          and not path.startswith('install.')):
+                    continue
+                parent = schema_property(schema, path.rsplit('.', 1)[0]) if '.' in path else schema
+                field = schema_property(schema, path)
+                entry = install_options.entry_default(option.flag, install_options.OPENSHIFT_UP)
+                value = entry.value if surface == 'openshift' and entry else option.value
+                if option.kind in (install_options.PATH, install_options.FLAG) or path.rsplit('.', 1)[-1] in \
+                        parent.get('required', ()):
+                    value = None
+                with self.subTest(flag=option.flag, surface=surface):
+                    self.assertEqual(field.get('default'), value)
 
     def test_the_quickstart_answers_exist(self):
         answers = set(install_quickstart.REQUIRED) | set(install_quickstart.OPTIONAL)
@@ -822,28 +960,31 @@ class OptionRegistryTests(unittest.TestCase):
 # and front door by design (target, provisioning, the document itself).
 TARGET_OPTIONS = {'command', 'config', 'platform', 'cluster', 'kubeconfig', 'context', 'provider', 'workers',
                   'runtime_class', 'admin_group', 'admin_user', 'project_manifest', 'model_upstream', 'images'}
-# option -> why its effective default differs between front doors today.
-# Step 5 (unified defaults) deletes entries.
-DEFAULT_DIFFERENCES = {
-    'admission_feedback': 'F4: on whenever publication is on in openshift up (BOOLEAN_DEFAULTS) and quickstart '
-                          'delivery; off in raw local',
-    'flow_console': 'quickstart turns the flow console on with the delivery profile; local and openshift up keep it off',
-    'dependency_cache_warm_seconds': 'F4: openshift up warms the dependency cache with dependencyCacheAuto (#1184); '
-                                     'local keeps it off',
-    'dependency_cache_warm_ci_seconds': 'idem: the warm CI cache wait that openshift up passes with it',
-    'images': 'quickstart defaults to the signed lock of the checkout\'s own commit (#1123); local and openshift up '
-              'to the committed lock',
-}
-CHECKOUT_LOCK = '<the signed image lock of the installer checkout commit>'
+# Step 5: an option's effective default is its registry value; a front door
+# may differ only through a named install_options.ENTRY_DEFAULTS entry.
+CHECKOUT_LOCK = install_options.CHECKOUT_LOCK
+DOORS = {'local': install_options.LOCAL, 'quickstart': install_options.QUICKSTART,
+         'openshift up': install_options.OPENSHIFT_UP}
+
+
+def effective(key, value):
+    """An option's effective value: absent means its registry value (off for
+    a switch), so a door that passes the default explicitly agrees."""
+    option = install_options.BY_FLAG.get('--' + key.replace('_', '-'))
+    if value is None and option is not None:
+        value = False if option.kind == install_options.FLAG else option.value
+        if option.kind == install_options.PATH and value is not None:
+            value = ROOT / value
+    return str(Path(value).resolve()) if isinstance(value, Path) else value
 
 
 def normalised(options):
-    return {key: (str(Path(value).resolve()) if isinstance(value, Path) else value) for key, value in options.items()}
+    return {key: effective(key, value) for key, value in options.items()}
 
 
 class DefaultsParityTests(unittest.TestCase):
     """T4: one desired installation, the same effective options from each
-    front door, except DEFAULT_DIFFERENCES."""
+    front door, except where the registry names an entry default."""
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -900,8 +1041,20 @@ class DefaultsParityTests(unittest.TestCase):
                 found[key] = seen
         return found, {name: options.get('images') for name, options in values.items()}
 
+    def explained(self, key, seen):
+        """Whether the registry's entry defaults explain one difference: each
+        door has its entry default's value, or else the option's value."""
+        option = install_options.BY_FLAG.get('--' + key.replace('_', '-'))
+        if option is None:
+            return False
+        for door, observed in seen.items():
+            entry = install_options.entry_default(option.flag, DOORS[door])
+            expected = effective(key, None) if entry is None else entry.value
+            if json.dumps(observed, sort_keys=True, default=str) != json.dumps(expected, sort_keys=True, default=str):
+                return False
+        return any(install_options.entry_default(option.flag, DOORS[door]) for door in seen)
+
     def test_the_same_desired_state_has_the_same_defaults_from_every_front_door(self):
-        used = set()
         delivery, images = self.differences({'local': self.local(), 'quickstart': self.quickstart(),
                                              'openshift up': self.openshift()})
         if len({str(v) for v in images.values()}) > 1:
@@ -915,12 +1068,50 @@ class DefaultsParityTests(unittest.TestCase):
             'openshift up': self.openshift(**stations)})
         for name, found in (('delivery', delivery), ('dependency stations', dependencies)):
             with self.subTest(desired=name):
-                unexplained = {key: seen for key, seen in found.items() if key not in DEFAULT_DIFFERENCES}
-                self.assertEqual(unexplained, {}, 'Front doors disagree on these defaults: unify them (step 5) or '
-                                 'add a DEFAULT_DIFFERENCES entry with its reason')
-                used |= set(found)
-        self.assertEqual(sorted(set(DEFAULT_DIFFERENCES) - used), [],
-                         'These defaults now agree: delete their DEFAULT_DIFFERENCES entries')
+                unexplained = {key: seen for key, seen in found.items() if not self.explained(key, seen)}
+                self.assertEqual(unexplained, {}, 'Front doors disagree on these defaults: give the option one '
+                                 'value in tools/install_options.py, or name the difference in ENTRY_DEFAULTS '
+                                 'with its reason')
+        # The admission feedback, flow console, image lock and warm cache
+        # entry defaults are each observed here.
+        observed = set(delivery) | set(dependencies)
+        self.assertEqual(observed, {'admission_feedback', 'flow_console', 'images', 'dependency_cache_warm_seconds'})
+
+    def test_a_difference_the_registry_does_not_name_fails(self):
+        self.assertFalse(self.explained('timeout', {'local': '10m', 'openshift up': '20m'}))
+        self.assertFalse(self.explained('flow_console', {'local': True, 'quickstart': True}))
+        self.assertTrue(self.explained('flow_console', {'local': False, 'quickstart': True}))
+
+    def test_each_entry_default_is_what_its_front_door_derives(self):
+        """Every ENTRY_DEFAULTS entry is live: the door derives exactly that
+        value when its condition holds, and the option's value otherwise."""
+        args = install_quickstart.parser().parse_args(['--yes', '--cluster', 'ai-sdlc-eval', '--profile', 'delivery',
+                                                      '--repository', MANIFEST_REPOSITORY])
+        answers = install_quickstart.collect(args, interactive=False)
+        shadow = install_quickstart.collect(install_quickstart.parser().parse_args(
+            ['--yes', '--cluster', 'ai-sdlc-eval', '--profile', 'shadow', '--repository', MANIFEST_REPOSITORY]),
+            interactive=False)
+        for default in install_options.entry_defaults(install_options.QUICKSTART):
+            answer = install_options.BY_FLAG[default.flag].quickstart
+            with self.subTest(flag=default.flag, door='quickstart'):
+                if default.when is None:
+                    self.assertEqual(default.flag, '--images')
+                    self.assertTrue(callable(install_quickstart.checkout_images))
+                    continue
+                self.assertEqual(answers.get(answer), default.value)
+                self.assertNotIn(answer, shadow)
+        spec = {'repository': MANIFEST_REPOSITORY, 'profile': 'verification', 'projectManifest': str(MANIFEST),
+                'modelUpstream': str(self.upstream), 'githubAuth': 'gh-cli', 'independentReview': True,
+                'tektonCI': True, 'repositoryManager': {'mode': 'nexus', 'acceptTerms': True}}
+        for default in install_options.entry_defaults(install_options.OPENSHIFT_UP):
+            option = install_options.BY_FLAG[default.flag]
+            with self.subTest(flag=default.flag, door='openshift up'):
+                on = effective_options(openshift_up.installer_args(openshift_config(dict(spec, **{default.when: True})),
+                                                                   'local'))
+                off = effective_options(openshift_up.installer_args(openshift_config(spec), 'local'))
+                self.assertEqual(on[install_options.dest(option)], default.value)
+                self.assertEqual(effective(install_options.dest(option), off[install_options.dest(option)]),
+                                 effective(install_options.dest(option), None))
 
 
 # --- T5: the OpenShift DNS egress rule from one source ----------------------

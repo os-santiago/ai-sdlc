@@ -17,6 +17,8 @@ import kind_nodes
 # Gi only, 1-999: the canonical quantity form, which the admission policy
 # compares as a string (1024Mi would arrive as 1Gi).
 SIZE = re.compile(r'[1-9][0-9]{0,2}Gi')
+# The longest size SIZE admits (999Gi).
+SIZE_LENGTH = 5
 DEFAULT_SIZE = '2Gi'
 # One resolution run (900 s at most) and its wait for the CI fetch pod.
 DEFAULT_WAIT = 1200
