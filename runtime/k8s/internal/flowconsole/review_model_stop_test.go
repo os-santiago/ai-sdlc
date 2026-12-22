@@ -9,7 +9,7 @@ import (
 )
 
 // Issue #1650: an independent review stopped by its model provider is
-// recorded with the model call stop it followed (migration 0092), so the
+// recorded with the model call stop it followed (migration 0093), so the
 // console shows a model-provider* stop, not an uncertain verdict: the verdict
 // is stopped safely (never a refusal of the work), the factory reads it as
 // review-stopped with that cause, and the funnel class is

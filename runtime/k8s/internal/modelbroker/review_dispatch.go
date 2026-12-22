@@ -91,7 +91,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 				// review then stops as uncertain, as before. So does a
 				// review whose model call failed at the model provider or
 				// its deadline (issue #1650): it names that model call stop
-				// (model-provider-rate-limited, ...; migration 0092), never
+				// (model-provider-rate-limited, ...; migration 0093), never
 				// a rejection.
 				reason := "uncertain"
 				if stage == ReviewBudgetExhausted {

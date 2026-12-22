@@ -193,7 +193,7 @@ func TestStopFeedbackReportsTerminalRequestChangesReviews(t *testing.T) {
 // Issue #1650: a review that stopped without a verdict is a terminal stop
 // (one review run per verified candidate) that the release manager reports
 // as review-stopped once it settled: uncertain, expired, at its step budget
-// or at its model provider (migration 0092), whose model call stop the
+// or at its model provider (migration 0093), whose model call stop the
 // outcome read returns so the comment can name the provider. A withdrawn
 // authority, an unsettled stop and one whose cleanup is pending are not
 // reported.

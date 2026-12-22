@@ -488,7 +488,7 @@ func (r Runtime) selection() (authority.Policy, store.MergeSelection, error) {
 	if e != nil {
 		return p, store.MergeSelection{}, ErrMerge
 	}
-	return p, store.MergeSelection{AuthorityRevision: p.Revision(), IntakeConfiguration: intake.Digest(), ExecutionProfile: profile, ReviewProfile: review.Profile, ReviewConfiguration: review.Configuration, RecipeRevision: verification.CurrentRecipeRevision(p.Repository)}, nil
+	return p, store.MergeSelection{AuthorityRevision: p.Revision(), IntakeConfiguration: intake.Digest(), ExecutionProfile: profile, ReviewProfile: review.Profile, ReviewConfiguration: review.Configuration, RecipeRevision: verification.CurrentRecipeRevision(p.Repository), Repository: p.Repository}, nil
 }
 
 // PollOnce is called only by the owning component loop. Waiting for CI does not

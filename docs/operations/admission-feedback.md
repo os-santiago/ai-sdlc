@@ -567,7 +567,7 @@ journal (migration 0075; migration 0077 admits the `review` stage and its
 `criterion-conflict` stop, and only together; migration 0079 admits the
 `already-satisfied-unconfirmed` stop, at the `verification` stage only;
 migration 0086 admits the `review-changes-requested` stop, at the `review`
-stage only; migration 0092 admits the `review-stopped` stop, at the
+stage only; migration 0093 admits the `review-stopped` stop, at the
 `review` stage only) and sends it through the same states as admission
 feedback: `pending`, `intent` before the forge call, then `sent`,
 `uncertain` (final, never retried) or `superseded`. There is at most one row
@@ -656,7 +656,7 @@ Job runs first in an upgrade): against a schema without it, recording the
 new stop is refused and the feedback step fails, counted and logged, until
 the migration is applied.
 
-Migration 0092 admits the `review-stopped` stop and the review reasons of
+Migration 0093 admits the `review-stopped` stop and the review reasons of
 [model provider stops](review-model-guard.md#model-provider-stops) (issue
 #1650). It only relaxes constraints (`store.RelaxationMigrations`), and the
 release manager needs no new grant. Against a schema without it, recording

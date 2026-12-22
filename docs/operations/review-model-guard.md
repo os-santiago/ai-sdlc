@@ -326,7 +326,7 @@ set a generation's model-failure exit records
 prefixed `model-`: `model-provider-rate-limited` (the provider still answered
 HTTP 429 once the gateway's retry window or the call's budget was spent),
 `model-provider` (any other provider failure, or a gateway deadline),
-`model-provider-request-too-large` and `model-deadline` (migration 0092). A
+`model-provider-request-too-large` and `model-deadline` (migration 0093). A
 failed format re-ask or forced verdict call is named the same way. The
 verifier's log line keeps its stage (`independent review stopped safely:
 model-provider-rate-limited`, or `reask-provider` for a re-ask).
@@ -343,7 +343,7 @@ Each is a safe stop, never a refusal of the work and never review feedback:
 - the [stop comment](admission-feedback.md#stop-feedback) of the lane is
   `review-stopped`, with a cause line naming the model provider.
 
-A broker running against a schema without migration 0092 has the reason
+A broker running against a schema without migration 0093 has the reason
 refused and stops the review as `uncertain`, as before. Before it fails, a
 review call gets the gateway's
 [transient retry](model-gateway-adapters.md#transient-upstream-failures),

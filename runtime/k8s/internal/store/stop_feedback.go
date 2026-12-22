@@ -21,7 +21,7 @@ var ErrStopFeedback = errors.New("stop feedback journal denied")
 // verification stop, 0081 the module-mismatch verification stop, and 0082
 // the already-satisfied-unconfirmed-modified verification stop of the
 // modified-files evidence, 0086 the review-changes-requested review
-// stop of a terminal request for changes, and 0092 the review-stopped review
+// stop of a terminal request for changes, and 0093 the review-stopped review
 // stop of a review without a verdict). The stops are the closed set
 // internal/stopfeedback renders; the store only checks membership.
 const (
@@ -226,7 +226,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  LEFT JOIN execution_failures f ON f.request_id=r.id
  LEFT JOIN execution_repairs x ON x.child_request_id=r.id
- WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason NOT IN ('candidate-captured','authority-revoked')
+ WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason NOT IN ('candidate-captured','authority-revoked','repository-disconnected')
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND r.updated_at<=clock_timestamp()-$2::bigint*interval '1 second' AND r.updated_at>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL
@@ -332,7 +332,7 @@ func (db *DB) StopFeedbackCandidates(ctx context.Context, repository string) ([]
 // migration 0091, issue #1634; "" when there is none), so the comment can
 // name the model provider as the cause; for a review-stopped stop the model
 // call stop its review's reason names (ReviewModelStopReasons, migration
-// 0092, issue #1650; "" for any other reason).
+// 0093, issue #1650; "" for any other reason).
 type StopFeedbackOutcome struct {
 	Decision  string
 	Repair    string

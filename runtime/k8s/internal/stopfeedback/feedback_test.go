@@ -43,6 +43,7 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		"capture refused":                    {g(1, "capture-delta-build", nil, ""), GenerationStopped},
 		"captured is no stop":                {g(1, "candidate-captured", nil, ""), ""},
 		"withdrawn authority":                {g(1, "authority-revoked", nil, ""), ""},
+		"disconnected repository":            {g(1, "repository-disconnected", nil, ""), ""},
 		"verification comparison":            {v("comparison-failed"), VerificationRefused},
 		// Issue #1371: an unconfirmed already-satisfied decision, by its
 		// stop record's decision, review and evidence. Issue #1374: the
@@ -644,7 +645,7 @@ func TestSenderNamesTheModelProviderAsAGenerationStopsCause(t *testing.T) {
 // Issue #1650: an independent review that stopped without a verdict posts
 // the review-stopped comment, so the issue's current stop is no longer an
 // earlier lane's generation stop. When its model provider caused the stop
-// (the review's reason names a model call stop, migration 0092), the comment
+// (the review's reason names a model call stop, migration 0093), the comment
 // names the provider as the cause in the same fixed words as a generation
 // stop; any other review stop, or a failed read, leaves the cause out.
 func TestSenderPostsAReviewStopNamingTheModelProvider(t *testing.T) {

@@ -188,7 +188,7 @@ func (db *DB) CheckReviewClaim(ctx context.Context, c ReviewClaim) error {
 const ReviewBudgetExhausted = "review-budget-exhausted"
 
 // ReviewModelStopReasons are the stop reasons of a review whose model call
-// failed at the model provider or its deadline (migration 0092, issue
+// failed at the model provider or its deadline (migration 0093, issue
 // #1650): "model-" and the model call stop it followed (ModelStops, the
 // modelbroker.ModelFailureStage values, as the flow console names the same
 // stop of a generation). Like uncertain each is a safe stop without a

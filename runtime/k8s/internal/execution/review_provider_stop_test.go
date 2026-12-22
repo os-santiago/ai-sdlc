@@ -16,7 +16,7 @@ import (
 )
 
 // Issue #1650: a review call that fails at the model provider stops the
-// review with the model call stop it followed (migration 0092), never the
+// review with the model call stop it followed (migration 0093), never the
 // bare 'uncertain' the console read as an uncertain verdict and the funnel
 // as a rejection: the gateway's named rate limit stops it as
 // model-provider-rate-limited, any other provider failure as model-provider.

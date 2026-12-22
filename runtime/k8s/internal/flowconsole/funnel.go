@@ -146,7 +146,7 @@ var (
 )
 
 // FunnelProviderStopCauses are the review stop causes a model provider caused
-// (issue #1650): the review reasons of migration 0092 that name a provider
+// (issue #1650): the review reasons of migration 0093 that name a provider
 // failure (store.ReviewModelStopReasons, as the generation's model-<stop>
 // diagnostic). Such a stop is review-provider-stopped, not review-rejected,
 // so a provider outage does not read as reviewer rejections in the factory
