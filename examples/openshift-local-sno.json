@@ -1,0 +1,66 @@
+{
+  "apiVersion": "ai-sdlc.io/openshift-beta/v1",
+  "kind": "OpenShiftBeta",
+  "cluster": "ai-sdlc-sno",
+  "kubeconfig": "~/.kube/ai-sdlc-sno.kubeconfig",
+  "context": "admin",
+  "operators": {
+    "pipelines": {
+      "install": true,
+      "channel": "latest"
+    },
+    "sandbox": {
+      "mode": "kata",
+      "channel": "stable"
+    }
+  },
+  "storage": {
+    "storageClass": "lvms-vg1",
+    "sharedStorageClass": "nfs-rwx"
+  },
+  "configureImageRegistry": false,
+  "timeouts": {
+    "operatorSeconds": 900,
+    "kataSeconds": 3600,
+    "deleteSeconds": 900
+  },
+  "admins": {
+    "group": "ai-sdlc-admins",
+    "users": []
+  },
+  "installerIdentity": {
+    "mode": "serviceaccount",
+    "tokenSeconds": 3600
+  },
+  "operatorCredential": {
+    "tokenSeconds": 604800,
+    "clusterRole": "cluster-admin"
+  },
+  "install": {
+    "repository": "OWNER/REPO",
+    "environment": "ai-sdlc-production",
+    "profile": "verification",
+    "images": "auto",
+    "runtimeClass": "kata",
+    "independentReview": true,
+    "publication": true,
+    "merge": true,
+    "reviewRepair": true,
+    "admissionFeedback": true,
+    "githubAuth": "gh-cli",
+    "modelUpstream": "upstream.json",
+    "modelCredentialFile": "model-token.txt",
+    "projectManifest": "manifest.json",
+    "tektonCI": true,
+    "configureOpenShiftPipelines": true,
+    "delivery": true,
+    "deliveryRegistry": {
+      "mode": "internal"
+    },
+    "flowConsole": true,
+    "timeout": "20m"
+  },
+  "production": {
+    "exposure": "route"
+  }
+}
