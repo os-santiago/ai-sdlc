@@ -719,6 +719,40 @@ class StrictInput(unittest.TestCase):
             self.assertIn('KeyError', err.getvalue())
 
 
+class ReviewFollowUps(unittest.TestCase):
+    def test_a_huge_integer_is_invalid_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            body = json.dumps(record('r1', day(1), clean(), wallSeconds=1)).replace('"wallSeconds": 1', '"wallSeconds": 1' + '0' * 309)
+            (Path(directory) / 'run-record.json').write_text(body)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(trend.main(['analyze', directory]), 2)
+
+    def test_a_zero_count_stop_is_not_a_new_stop(self):
+        results = series(Results(self), clean(), clean())
+        results.add(record('r3', day(3), clean(), stops=[{'reason': 'admission/refused', 'count': 2},
+                                                          {'reason': 'execution/uncertain', 'count': 0}]))
+        self.assertEqual(rule(results.analyze(), 'R4')['status'], 'clear')
+
+    def test_a_record_without_roles_expects_every_role_of_its_corpus_cases(self):
+        corpus_cases = {c['id']: {'role': c['role'], 'expect': c['expect']} for c in clean()}
+        data = record('r1', day(1), [c for c in clean() if c['role'] == 'go'])
+        data['corpus']['cases'] = corpus_cases
+        checked = trend.check_record(data, 'x')
+        self.assertEqual(checked['roles'], ['go', 'python'])
+        results = Results(self)
+        results.add(data)
+        self.assertEqual(results.analyze()['incomplete'][0]['missing']['roles'], ['python'])
+
+    def test_a_zero_baseline_is_data_not_a_lack_of_it(self):
+        zero = clean(**{cid: case(cid, tokens=0) for cid in DELIVERED})
+        f = rule(series(Results(self), zero, zero, zero).analyze(), 'R6')
+        self.assertEqual((f['status'], f['lackOfData'], f['evidence'][0]['ratio']), ('clear', False, None))
+        f = rule(series(Results(self), zero, zero, clean()).analyze(), 'R6')
+        self.assertEqual((f['status'], f['lackOfData']), ('fired', False))
+        result = series(Results(self), zero, zero, zero).analyze()
+        self.assertEqual((result['verdict'], result['tracks'][0]['series'][0]['consecutiveWithoutRegression']), ('clear', 3))
+
+
 class LeadSources(unittest.TestCase):
     def test_r5_never_compares_console_and_battery_lead_times(self):
         battery = clean(**{cid: dict(case(cid, lead=2000), leadSource='battery') for cid in DELIVERED})

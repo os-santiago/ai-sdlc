@@ -319,7 +319,7 @@ a go-only run and a go and python run never share one:
 ```bash
 python3 tools/evaluation/trend.py record --report eval-20261229a/go/report/eval-report.json \
   --seed eval-20261229a/go/seed.jsonl --role go --role python --corpus tools/evaluation/corpus/v1/corpus.json --platform kind --series corpus-v1 \
-  --run-id 20261229a --date 2026-12-29 --attempts 2 \
+  --run-id 20261229a --date 2026-12-29 --attempts 2 --timeout-minutes 15 \
   --output docs/evidence/regression/2026-12-29-kind/run-record-go.json
 python3 tools/evaluation/trend.py analyze docs/evidence/regression --json trend.json --markdown trend.md
 ```

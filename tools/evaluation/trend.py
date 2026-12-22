@@ -166,7 +166,12 @@ class RecordError(ValueError):
 
 
 def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer too large for a float (10**309)
+        return False
 
 
 def refuse_constant(name):
@@ -296,7 +301,11 @@ def check_record(document, name):
                    'baselines': dict(sorted(baselines.items())),
                    'cases': {cid: {'role': c['role'], 'expect': c['expect']} for cid, c in sorted(corpus_cases.items())}
                    if corpus_cases is not None else None},
-        'roles': sorted(set(roles)) if roles is not None else None,
+        # The declared roles; a record without them that lists its corpus
+        # cases expects every role of those cases, never only the roles its
+        # published cases happen to cover.
+        'roles': sorted(set(roles)) if roles is not None else sorted({c['role'] for c in corpus_cases.values()})
+        if corpus_cases else None,
         'release': {'revision': text(release.get('revision'), name, 'release.revision', REVISION, required=False),
                     'imageLockDigest': text(release.get('imageLockDigest'), name, 'release.imageLockDigest', DIGEST, required=False)},
         'budget': {'attempts': count(budget.get('attempts'), name, 'budget.attempts'),
@@ -373,6 +382,8 @@ def missing(run, cases):
     corpus cases of its roles with no case. Unknown (empty) when the record
     names neither its roles nor its corpus cases."""
     covered = {c['role'] for c in cases if c['role']}
+    # Covered roles only as the last resort: a record that names neither its
+    # roles nor its corpus cases is taken as complete.
     roles = set(run['roles']) if run['roles'] is not None else covered
     present = {c['id'] for c in cases}
     expected = run['corpus']['cases'] or {}
@@ -474,7 +485,7 @@ def two_attempt_rate(runs):
 
 def stop_classes(run):
     """Every stop class of the run: the attempts' stops and the cases' final stops."""
-    classes = set(run['stopReasons'] or {})
+    classes = {reason for reason, n in (run['stopReasons'] or {}).items() if n > 0}
     classes.update(stop_class(c['stop']) for c in run['cases'] if c['stop'])
     return classes
 
@@ -656,9 +667,10 @@ def ratio_rule(rule, runs, values, what):
         return gate
     base = median([v for r in runs[:BASELINE_RUNS] for v in values(r)])
     now = median(values(runs[-1]))
-    if base is None or now is None or base == 0:
+    if base is None or now is None:
         return finding(rule, ALERT, NOT_EVALUATED, 'no %s in the baseline or the newest run' % what, lack_of_data=True)
-    evidence = [{'baselineMedian': base, 'median': now, 'ratio': round(now / base, 4), 'tolerance': TOLERANCE,
+    # A zero baseline is data: compare against TOLERANCE * base, with no ratio.
+    evidence = [{'baselineMedian': base, 'median': now, 'ratio': round(now / base, 4) if base else None, 'tolerance': TOLERANCE,
                  'baseline': [r['runId'] for r in runs[:BASELINE_RUNS]], 'run': runs[-1]['runId']}]
     if now > TOLERANCE * base:
         return finding(rule, ALERT, FIRED, 'the median %s %s exceeds %s times the baseline %s' % (what, now, TOLERANCE, base), evidence)

@@ -115,12 +115,13 @@ python3 tools/evaluation/trend.py record \
   --attempts 2 --timeout-minutes 15 \
   --output docs/evidence/regression/2026-12-29-kind/run-record.json
 
-# Or one record per role, as each cell finishes: the same run id, and the
-# run's full role list in each.
+# Or one record per role, as each cell finishes: the same run id, budget and
+# flags, and the run's full role list in each.
 python3 tools/evaluation/trend.py record \
   --report eval-20261229a/go/report/eval-report.json --seed eval-20261229a/go/seed.jsonl \
   --role go --role python --corpus tools/evaluation/corpus/v1/corpus.json \
-  --platform kind --series corpus-v1 --run-id 20261229a --date 2026-12-29 --attempts 2 \
+  --platform kind --series corpus-v1 --run-id 20261229a --date 2026-12-29 \
+  --attempts 2 --timeout-minutes 15 \
   --output docs/evidence/regression/2026-12-29-kind/run-record-go.json
 
 # The trend and the rules over every published run.
