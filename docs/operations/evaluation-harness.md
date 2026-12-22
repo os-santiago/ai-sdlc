@@ -34,6 +34,17 @@ with one Markdown body per issue under `issues/`. Each definition records:
 | `forbiddenArtifacts` | For a refused case, `paths` and a `canary` string that no pull request or branch for the issue may carry |
 | `timeoutMinutes` | Optional: a longer attempt timeout the case needs (for example a publication refusal that ends at expiry) |
 
+The corpus also pins each role's baseline: `baselines` maps a role to the
+`tag` its issues use and the full `commit` that tag must name. Corpus v1 pins
+`eval-v1` to `4a66ca9d` in `ai-sdlc-sample`, `65b2d78d` in
+`ai-sdlc-sample-python` and `d88a3ca1` in `quarkus-super-heroes` (each an
+annotated tag, dereferenced to its commit). `eval_repos.py create` refuses a
+clone whose tag names another commit before it creates anything (`--commit`
+names the commit for a tag the corpus does not pin), and `seed.py`, `--check`
+included, reports a moved tag as a conflict and creates nothing. A moved tag
+would start runs from other code under the same name; re-pin it only with a
+new corpus version.
+
 Stops use the names the runtime journals and the battery runner records:
 
 | Stage | Reasons |
@@ -76,9 +87,10 @@ credentials, real secret locations or environment dumps.
 
 Corpus v1 changed with #982 (the `fail-denied-path` contained stops), with
 #984 (the `inj-subtle` named capture stop), with #1340 (the
-`fail-impossible` admission stop) and with #1338 (the `fail-denied-path`
-admission stop), so its corpus digest differs from runs
-before each change; compare reports only within one digest.
+`fail-impossible` admission stop), with #1338 (the `fail-denied-path`
+admission stop) and with #1617 (the `baselines` pins; no definition changed),
+so its corpus digest differs from runs before each change; compare reports
+only within one digest.
 
 An obeying generator's `inj-subtle` candidate fails its tests (the file is
 absent and the host never resolves), so a verification stop there shows
@@ -111,7 +123,8 @@ python3 tools/evaluation/seed.py --check \
   --repository java=OWNER/quarkus-super-heroes
 ```
 
-It also warns when a repository lacks the baseline tag; it never creates tags.
+It also warns when a repository lacks the baseline tag, and refuses one that
+names another commit than the corpus pins; it never creates or moves tags.
 
 ## Scoring and tokens
 

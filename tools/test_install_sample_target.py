@@ -68,6 +68,14 @@ class SampleTargetTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_sample_commits_are_the_corpus_baselines(self):
+        # One pin, two readers: the corpus baselines (#1617) and this tool.
+        corpus = json.loads((sample.CORPUS / 'corpus.json').read_text())
+        for role, spec in sample.SAMPLES.items():
+            with self.subTest(role=role):
+                self.assertEqual(corpus['repositories'][role], spec['source'])
+                self.assertEqual(corpus['baselines'][role], {'tag': sample.BASELINE, 'commit': spec['commit']})
+
     def test_dry_run_prints_the_plan_and_changes_nothing(self):
         runner = FakeRunner()
         status, out = quiet(sample.main_sample, ['--owner', 'me', '--manifest-out', str(self.manifest)], runner)
