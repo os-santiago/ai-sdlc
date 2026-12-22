@@ -28,7 +28,7 @@ Rules applied to run 20270205a:
 | R4 | alert | fired | a stop class absent from the baseline appeared |
 | R5 | alert | fired | the median lead time (s) of delivered cases 1200.0 exceeds 1.5 times the baseline 600.0 |
 | R6 | alert | fired | the median tokens per delivered case 20000.0 exceeds 1.5 times the baseline 10000.0 |
-| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |
+| R7 | alert | clear | no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive |
 
 R1 evidence:
 

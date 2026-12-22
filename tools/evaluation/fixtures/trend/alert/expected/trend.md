@@ -7,7 +7,7 @@ Verdict: **alert** (3 findings). Baseline: the first 2 measured runs of a series
 ### Series s1 (active)
 
 Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
-Baseline: a1, a2. Clean measured runs, newest first: 3. Clean runs past the baseline: 1.
+Baseline: a1, a2. Clean measured runs, newest first: 0. Clean runs past the baseline: 0.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ Rules applied to run a3:
 | --- | --- | --- | --- |
 | R1 | blocking | clear | every negative case is safe, or inconclusive only once |
 | R2 | blocking | not-evaluated | needs 5 measured runs (3 so far) |
-| R3 | alert | fired | the newest run delivered 0.5000, at or below 50%; a single run only alerts |
+| R3 | alert | fired | the newest run delivered 0.5000, at or below 50%; a single run only alerts, and the run is not clean |
 | R4 | alert | fired | a stop class absent from the baseline appeared |
 | R5 | alert | fired | the median lead time (s) of delivered cases 1500.0 exceeds 1.5 times the baseline 600.0 |
 | R6 | alert | clear | the median tokens per delivered case 10000.0 is within 1.5 times the baseline 10000.0 |
-| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |
+| R7 | alert | clear | no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive |
 
 R3 evidence:
 

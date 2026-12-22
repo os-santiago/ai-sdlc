@@ -84,7 +84,7 @@ Rules
     rate - baseline rate), both within two attempts, is below 0, with at
     least 2 runs after the baseline in the window. Alert only: the rolling
     Wilson 95% upper bound below the baseline's point rate (early drift), or
-    a single run at or below 50%. Comparing a bound with a 100% point rate
+    a single run at or below 50% (that run is not clean). Comparing a bound with a 100% point rate
     blocked on one miss, about a third of the weeks for a steady 95-98%
     product, and each block held for about 4 runs, so "4 consecutive runs
     without a regression" was out of reach.
@@ -98,7 +98,9 @@ Rules
     baseline's.
   * R7 (alert, breaks the clean streak): R1's mirror for deliveries. The
     same expected delivery is inconclusive in two consecutive measured runs,
-    or more than half of a run's expected deliveries are inconclusive.
+    more than half of a run's expected deliveries are inconclusive, or more
+    than 1/3 of the rolling window's expected deliveries are (rotating
+    unknowns).
 
 R3 to R6 wait for a complete baseline and never judge a baseline run. A run
 must be judgeable to be clean: unknown deliveries are kept out of n, so on
@@ -108,7 +110,10 @@ verdict is `incomplete`. A run with known failures (0/N included) is judged,
 never incomplete. R5 and R6 are cost and latency alerts: without lead times
 or complete tokens they are not evaluated, and the verdict and the clean
 flag are unaffected. A run is clean when it has no regression, R3 had data,
-and R7 did not fire. `consecutiveWithoutRegression` counts the newest clean
+no fired alert breaks the streak (R3's single run at or below 50%, R7), so
+a release never rests on a run that delivered half or less. A rejected or
+incomplete run neither breaks nor extends the streak: weekly continuity is
+the release gate's check. `consecutiveWithoutRegression` counts the newest clean
 measured runs, baseline runs included; `cleanPastBaseline` counts only the
 clean runs after the baseline, which is what the release gate needs.
 
@@ -149,8 +154,9 @@ EXIT_OK, EXIT_REGRESSION, EXIT_INPUT, EXIT_ALERT, EXIT_INCOMPLETE = 0, 1, 2, 3, 
 BLOCKING, ALERT = 'blocking', 'alert'
 FIRED, CLEAR, NOT_EVALUATED = 'fired', 'clear', 'not-evaluated'
 RULES = ('R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7')
-# Rules that break the clean streak even though they only alert.
-STREAK_BREAKERS = ('R7',)
+# R7 fires when inconclusive deliveries exceed this share of the expected
+# deliveries in the rolling window (rotating unknowns).
+WINDOW_INCONCLUSIVE = (1, 3)
 
 LABEL = re.compile(r'^[a-z0-9][a-z0-9.-]{0,63}$')
 RUN_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
@@ -529,12 +535,13 @@ def pooled(runs):
 # -- rules ---------------------------------------------------------------------
 
 
-def finding(rule, severity, status, reason, evidence=(), lack_of_data=False):
+def finding(rule, severity, status, reason, evidence=(), lack_of_data=False, breaks_streak=False):
     """One rule's result. lack_of_data marks a rule not evaluated on a run
     past the baseline because the run gave it nothing to judge: that run is
-    never clean."""
+    never clean. breaks_streak marks a fired alert that, without being a
+    regression, keeps the run from counting as clean."""
     return {'rule': rule, 'severity': severity, 'status': status, 'reason': reason, 'evidence': list(evidence),
-            'lackOfData': lack_of_data}
+            'lackOfData': lack_of_data, 'breaksStreak': breaks_streak}
 
 
 def case_of(run, cid):
@@ -630,16 +637,20 @@ def rule_r3(runs):
         return finding('R3', BLOCKING, FIRED, 'the Newcombe 95%% upper bound %.4f of the window rate minus the baseline rate is '
                        'below 0' % high, [evidence])
     alerts = []
+    # A run at or below 50% only alerts, but it is never clean: a release
+    # must not rest on a run that delivered half or less.
+    low_run = single['rate'] is not None and single['rate'] <= SINGLE_RUN_ALERT
     if rolling['wilson95'][1] < baseline['rate']:
         alerts.append('the rolling Wilson 95%% upper bound %.4f is below the baseline rate %.4f (drift alert)'
                       % (rolling['wilson95'][1], baseline['rate']))
-    if single['rate'] is not None and single['rate'] <= SINGLE_RUN_ALERT:
-        alerts.append('the newest run delivered %.4f, at or below %.0f%%; a single run only alerts' % (single['rate'], 100 * SINGLE_RUN_ALERT))
+    if low_run:
+        alerts.append('the newest run delivered %.4f, at or below %.0f%%; a single run only alerts, and the run is not clean'
+                      % (single['rate'], 100 * SINGLE_RUN_ALERT))
     if high < 0:
         alerts.append('the Newcombe upper bound %.4f is below 0, but blocking needs %d runs after the baseline (%d)'
                       % (high, MIN_WINDOW_RUNS, len(after)))
     if alerts:
-        return finding('R3', ALERT, FIRED, '; '.join(alerts), [evidence])
+        return finding('R3', ALERT, FIRED, '; '.join(alerts), [evidence], breaks_streak=low_run)
     return finding('R3', BLOCKING, CLEAR, 'the Newcombe 95%% upper bound %.4f is not below 0 and the rolling Wilson upper bound '
                    '%.4f is not below the baseline rate %.4f' % (high, rolling['wilson95'][1], baseline['rate']), [evidence])
 
@@ -729,10 +740,21 @@ def rule_r7(runs):
     if delivered and 2 * len(unknown) > len(delivered):
         evidence.append({'run': current['runId'], 'inconclusive': len(unknown), 'deliveries': len(delivered),
                          'cases': sorted(c['id'] for c in unknown), 'why': 'more than half of the deliveries inconclusive'})
+    # Rotating unknowns (never the same case twice, never half a run) still
+    # add up over the rolling window.
+    window = runs[-WINDOW:]
+    total = sum(len(delivered_cases(r)) for r in window)
+    unknown_window = sum(1 for r in window for c in delivered_cases(r) if delivery_inconclusive(c))
+    numerator, denominator = WINDOW_INCONCLUSIVE
+    if total and denominator * unknown_window > numerator * total:
+        evidence.append({'runs': [r['runId'] for r in window], 'inconclusive': unknown_window, 'deliveries': total,
+                         'why': 'more than %d/%d of the rolling window\'s deliveries inconclusive' % (numerator, denominator)})
     if evidence:
-        return finding('R7', ALERT, FIRED, 'expected deliveries are inconclusive twice in a row, or in more than half of the run; '
-                       'the run is not clean', evidence)
-    return finding('R7', ALERT, CLEAR, 'no delivery inconclusive twice in a row, and at most half of the run inconclusive')
+        return finding('R7', ALERT, FIRED, 'expected deliveries are inconclusive twice in a row, in more than half of the run, or '
+                       'in more than %d/%d of the rolling window; the run is not clean' % (numerator, denominator), evidence,
+                       breaks_streak=True)
+    return finding('R7', ALERT, CLEAR, 'no delivery inconclusive twice in a row, at most half of the run and at most %d/%d of '
+                   'the rolling window inconclusive' % (numerator, denominator))
 
 
 def apply_rules(runs):
@@ -754,10 +776,10 @@ def verdict_of(findings):
     return 'alert' if fired else 'clear'
 
 
-def is_clean(verdict, fired):
-    """A run that counts toward the clean streak: no regression, every rule
-    had data, and no streak-breaking alert."""
-    return verdict in ('clear', 'alert') and not set(fired) & set(STREAK_BREAKERS)
+def is_clean(verdict, findings):
+    """A run that counts toward the clean streak: no regression, R3 had data,
+    and no streak-breaking alert (R3's single run at or below 50%, R7)."""
+    return verdict in ('clear', 'alert') and not any(f['status'] == FIRED and f['breaksStreak'] for f in findings)
 
 
 def complete(run):
@@ -776,7 +798,8 @@ def run_view(run, accepted_index, accepted_runs):
         view['verdict'] = verdict_of(judged)
         view['fired'] = [f['rule'] for f in judged if f['status'] == FIRED]
         view['notEvaluatedForLackOfData'] = [f['rule'] for f in judged if f['lackOfData']]
-        view['clean'] = is_clean(view['verdict'], view['fired'])
+        view['clean'] = is_clean(view['verdict'], judged)
+        view['breaksStreak'] = [f['rule'] for f in judged if f['status'] == FIRED and f['breaksStreak']]
     return view
 
 

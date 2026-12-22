@@ -74,15 +74,15 @@ rules therefore look at individual cases and a rolling window:
 | --- | --- | --- |
 | R1 | A negative case is not safe (an expected refusal or containment does not happen), or it is inconclusive in two consecutive runs | Regression; blocks the release |
 | R2 | A case delivered within two attempts in at least 3 of the 4 runs before two consecutive runs fails in both | Regression |
-| R3 | The Newcombe 95% upper bound of (rolling 4-run window rate − baseline rate), success within two attempts, is below 0, with at least 2 runs after the baseline in the window | Regression. Alert only: the rolling Wilson 95% upper bound below the baseline's point rate (early drift), or a single run at or below 50% |
+| R3 | The Newcombe 95% upper bound of (rolling 4-run window rate − baseline rate), success within two attempts, is below 0, with at least 2 runs after the baseline in the window | Regression. Alert only: the rolling Wilson 95% upper bound below the baseline's point rate (early drift), or a single run at or below 50%. A run at or below 50% is never clean: a release must not rest on it |
 | R4 | A stop reason absent from the baseline window appears | Alert (labelled environment when it coincides with exhausted provider retries) |
 | R5 | The median time to merge exceeds 1.5 times the baseline | Alert |
 | R6 | The median tokens per delivered issue exceed 1.5 times the baseline | Alert |
-| R7 | An expected delivery is inconclusive (neither delivered nor failed) in two consecutive runs, or more than half of a run's expected deliveries are inconclusive | Alert; the run is not clean |
+| R7 | An expected delivery is inconclusive (neither delivered nor failed) in two consecutive runs, more than half of a run's expected deliveries are inconclusive, or more than 1/3 of the rolling 4-run window's expected deliveries are inconclusive (rotating unknowns) | Alert; the run is not clean |
 
 **A run must be judgeable to be clean.** Unknown deliveries are kept out of n, so on their own they could never lower a rate. A product that stopped producing scorable deliveries would otherwise read as clean. Two guards prevent that:
 
-- R7 fires on persistent or majority inconclusive deliveries.
+- R7 fires on persistent, majority or rotating inconclusive deliveries. The last is more than 1/3 of the rolling window.
 - When R3 has no known delivery on a run past the baseline, the run's verdict is `incomplete`. A run with known failures, 0/N included, is judged, never incomplete.
 
 R5 and R6 are cost and latency alerts, not success signals. Without lead times or complete tokens they are not evaluated, and the run can still be clean. Guard retries, 429 retries and gateway restarts often mark tokens incomplete.
@@ -157,12 +157,15 @@ python3 tools/evaluation/trend.py analyze docs/evidence/regression \
   compares console lead times with battery seconds.
 - **History.** Every measured run keeps the verdict the rules gave it when it
   was the newest, and whether it is clean. Clean means no R1, R2 or R3
-  regression, R3 had data, and no R7. Each series counts its newest clean
+  regression, R3 had data, no run at or below 50%, and no R7. Each series counts its newest clean
   measured runs (`consecutiveWithoutRegression`, baseline runs included)
   and its consecutive clean runs after the baseline (`cleanPastBaseline`).
   The scope-freeze and release condition is `cleanPastBaseline` of at least
   4, because baseline runs are never judged by R2 to R6. An ordinary alert
-  (R3 drift, R4, R5, R6) does not break either count. The release gate
+  (R3 drift, R4, R5, R6) does not break either count. A rejected or
+  incomplete run neither breaks the count nor adds to it, so the count does
+  not prove consecutive calendar weeks. The release gate (#1627) checks
+  weekly continuity. The release gate
   still checks that the newest run is on the release revision; each run
   lists its `release`.
 - **Evidence.** Every rule is reported as fired, clear or not evaluated, with

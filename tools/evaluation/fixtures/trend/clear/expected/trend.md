@@ -36,7 +36,7 @@ Rules applied to run 2027-w4:
 | R4 | alert | clear | every stop class was seen in the baseline |
 | R5 | alert | clear | the median lead time (s) of delivered cases 600.0 is within 1.5 times the baseline 600.0 |
 | R6 | alert | clear | the median tokens per delivered case 10000.0 is within 1.5 times the baseline 10000.0 |
-| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |
+| R7 | alert | clear | no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive |
 
 ## local-sno, model cell local-llama
 
@@ -60,4 +60,4 @@ Rules applied to run sno-2:
 | R4 | alert | not-evaluated | the newest run is a baseline run |
 | R5 | alert | not-evaluated | the newest run is a baseline run |
 | R6 | alert | not-evaluated | the newest run is a baseline run |
-| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |
+| R7 | alert | clear | no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive |

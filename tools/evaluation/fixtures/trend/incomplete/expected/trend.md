@@ -27,4 +27,4 @@ Rules applied to run i2:
 | R4 | alert | not-evaluated | the newest run is a baseline run |
 | R5 | alert | not-evaluated | the newest run is a baseline run |
 | R6 | alert | not-evaluated | the newest run is a baseline run |
-| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |
+| R7 | alert | clear | no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive |

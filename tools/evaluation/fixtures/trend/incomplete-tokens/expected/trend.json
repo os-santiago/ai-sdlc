@@ -46,6 +46,7 @@
           "judged": "t5",
           "rules": [
             {
+              "breaksStreak": false,
               "evidence": [],
               "lackOfData": false,
               "reason": "every negative case is safe, or inconclusive only once",
@@ -54,6 +55,7 @@
               "status": "clear"
             },
             {
+              "breaksStreak": false,
               "evidence": [],
               "lackOfData": false,
               "reason": "no reliably delivered case failed twice in a row",
@@ -62,6 +64,7 @@
               "status": "clear"
             },
             {
+              "breaksStreak": false,
               "evidence": [
                 {
                   "baseline": {
@@ -121,6 +124,7 @@
               "status": "clear"
             },
             {
+              "breaksStreak": false,
               "evidence": [],
               "lackOfData": false,
               "reason": "every stop class was seen in the baseline",
@@ -129,6 +133,7 @@
               "status": "clear"
             },
             {
+              "breaksStreak": false,
               "evidence": [
                 {
                   "baseline": [
@@ -149,6 +154,7 @@
               "status": "clear"
             },
             {
+              "breaksStreak": false,
               "evidence": [],
               "lackOfData": false,
               "reason": "no tokens per delivered case in the baseline or the newest run",
@@ -157,9 +163,10 @@
               "status": "not-evaluated"
             },
             {
+              "breaksStreak": false,
               "evidence": [],
               "lackOfData": false,
-              "reason": "no delivery inconclusive twice in a row, and at most half of the run inconclusive",
+              "reason": "no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive",
               "rule": "R7",
               "severity": "alert",
               "status": "clear"
@@ -169,6 +176,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "breaksStreak": [],
               "clean": true,
               "complete": true,
               "date": "2027-01-01",
@@ -260,6 +268,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "breaksStreak": [],
               "clean": true,
               "complete": true,
               "date": "2027-01-08",
@@ -352,6 +361,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "breaksStreak": [],
               "clean": true,
               "complete": true,
               "date": "2027-01-15",
@@ -445,6 +455,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "breaksStreak": [],
               "clean": true,
               "complete": true,
               "date": "2027-01-22",
@@ -539,6 +550,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "breaksStreak": [],
               "clean": true,
               "complete": true,
               "date": "2027-01-29",

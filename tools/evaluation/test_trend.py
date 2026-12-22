@@ -681,6 +681,49 @@ class UnscorableDeliveries(unittest.TestCase):
         self.assertEqual((result['verdict'], view['runs'][3]['clean'], view['consecutiveWithoutRegression']), ('alert', True, 4))
 
 
+class LowRunBreaksTheStreak(unittest.TestCase):
+    def test_a_zero_pass_run_in_the_middle_restarts_the_streak(self):
+        view = series(Results(self), clean(), clean(), clean(), clean(), partial(4), clean(), clean(), clean()
+                      ).analyze()['tracks'][0]['series'][0]
+        bad = view['runs'][4]
+        self.assertEqual((bad['verdict'], bad['clean'], bad['breaksStreak']), ('alert', False, ['R3']))
+        self.assertEqual(view['cleanPastBaseline'], 3)
+
+    def test_a_zero_pass_run_last_on_the_release_revision_blocks_the_release(self):
+        results = series(Results(self), clean(), clean(), clean(), clean(), clean())
+        results.add(record('r6', day(6), partial(4), release={'revision': 'f' * 40, 'imageLockDigest': 'sha256:' + 'c' * 64}))
+        result = results.analyze()
+        view = result['tracks'][0]['series'][0]
+        self.assertEqual(view['runs'][-1]['release']['revision'], 'f' * 40)
+        self.assertEqual((view['judged'], view['cleanPastBaseline'], result['verdict']), ('r6', 0, 'alert'))
+        r3 = rule(result, 'R3')
+        self.assertEqual((r3['severity'], r3['breaksStreak']), ('alert', True))
+
+    def test_a_run_above_half_keeps_the_streak(self):
+        view = series(Results(self), clean(), clean(), clean(), partial(1)).analyze()['tracks'][0]['series'][0]
+        self.assertEqual((view['runs'][3]['clean'], view['cleanPastBaseline']), (True, 2))
+
+
+class RotatingUnknowns(unittest.TestCase):
+    def test_the_window_share_boundary_is_one_third(self):
+        # Three runs of four deliveries: 4 of 12 inconclusive is exactly 1/3 (clear), 5 of 12 fires.
+        f = rule(series(Results(self), clean(), inconclusive('go-a', 'go-b'), inconclusive('py-a', 'py-b')).analyze(), 'R7')
+        self.assertEqual(f['status'], 'clear')
+        f = rule(series(Results(self), inconclusive('py-a'), inconclusive('go-a', 'go-b'), inconclusive('py-a', 'py-b')).analyze(),
+                 'R7')
+        self.assertEqual((f['status'], f['breaksStreak']), ('fired', True))
+        self.assertEqual(f['evidence'], [{'runs': ['r1', 'r2', 'r3'], 'inconclusive': 5, 'deliveries': 12,
+                                          'why': "more than 1/3 of the rolling window's deliveries inconclusive"}])
+
+    def test_rotating_half_unknowns_never_read_clean(self):
+        pairs = [('go-a', 'go-b'), ('py-a', 'py-b')]
+        runs = [clean(), clean()] + [inconclusive(*pairs[i % 2]) for i in range(4)]
+        result = series(Results(self), *runs).analyze()
+        view = result['tracks'][0]['series'][0]
+        self.assertEqual(rule(result, 'R7')['status'], 'fired')
+        self.assertEqual((view['cleanPastBaseline'], result['verdict']), (0, 'alert'))
+
+
 class OneRecordPerRole(unittest.TestCase):
     def write(self, results, run_id, date, role, repository, corpus_id):
         data = trend.build_record([(role, joined(repository, corpus_id))], TWO_ROLES, 'kind', 's1', run_id, date, 2)

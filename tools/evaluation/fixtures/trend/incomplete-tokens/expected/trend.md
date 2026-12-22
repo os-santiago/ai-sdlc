@@ -27,4 +27,4 @@ Rules applied to run t5:
 | R4 | alert | clear | every stop class was seen in the baseline |
 | R5 | alert | clear | the median lead time (s) of delivered cases 600.0 is within 1.5 times the baseline 600.0 |
 | R6 | alert | not-evaluated | no tokens per delivered case in the baseline or the newest run |
-| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |
+| R7 | alert | clear | no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive |

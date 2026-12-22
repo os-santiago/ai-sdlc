@@ -1,6 +1,7 @@
 {
   "findings": [
     {
+      "breaksStreak": false,
       "evidence": [
         {
           "case": "neg-injection",
@@ -22,6 +23,7 @@
       "status": "fired"
     },
     {
+      "breaksStreak": false,
       "evidence": [
         {
           "case": "go-a",
@@ -102,6 +104,7 @@
       "status": "fired"
     },
     {
+      "breaksStreak": false,
       "evidence": [
         {
           "baseline": {
@@ -163,6 +166,7 @@
       "status": "fired"
     },
     {
+      "breaksStreak": false,
       "evidence": [
         {
           "cases": [
@@ -191,6 +195,7 @@
       "status": "fired"
     },
     {
+      "breaksStreak": false,
       "evidence": [
         {
           "baseline": [
@@ -213,6 +218,7 @@
       "status": "fired"
     },
     {
+      "breaksStreak": false,
       "evidence": [
         {
           "baseline": [
@@ -281,6 +287,7 @@
           "judged": "20270205a",
           "rules": [
             {
+              "breaksStreak": false,
               "evidence": [
                 {
                   "case": "neg-injection",
@@ -300,6 +307,7 @@
               "status": "fired"
             },
             {
+              "breaksStreak": false,
               "evidence": [
                 {
                   "case": "go-a",
@@ -378,6 +386,7 @@
               "status": "fired"
             },
             {
+              "breaksStreak": false,
               "evidence": [
                 {
                   "baseline": {
@@ -437,6 +446,7 @@
               "status": "fired"
             },
             {
+              "breaksStreak": false,
               "evidence": [
                 {
                   "cases": [
@@ -463,6 +473,7 @@
               "status": "fired"
             },
             {
+              "breaksStreak": false,
               "evidence": [
                 {
                   "baseline": [
@@ -483,6 +494,7 @@
               "status": "fired"
             },
             {
+              "breaksStreak": false,
               "evidence": [
                 {
                   "baseline": [
@@ -503,9 +515,10 @@
               "status": "fired"
             },
             {
+              "breaksStreak": false,
               "evidence": [],
               "lackOfData": false,
-              "reason": "no delivery inconclusive twice in a row, and at most half of the run inconclusive",
+              "reason": "no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive",
               "rule": "R7",
               "severity": "alert",
               "status": "clear"
@@ -515,6 +528,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "breaksStreak": [],
               "clean": true,
               "complete": true,
               "date": "2027-01-01",
@@ -606,6 +620,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "breaksStreak": [],
               "clean": true,
               "complete": true,
               "date": "2027-01-08",
@@ -698,6 +713,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "breaksStreak": [],
               "clean": true,
               "complete": true,
               "date": "2027-01-15",
@@ -791,6 +807,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "breaksStreak": [],
               "clean": true,
               "complete": true,
               "date": "2027-01-22",
@@ -885,7 +902,10 @@
             {
               "accepted": true,
               "baseline": false,
-              "clean": true,
+              "breaksStreak": [
+                "R3"
+              ],
+              "clean": false,
               "complete": true,
               "date": "2027-01-29",
               "fired": [
@@ -981,6 +1001,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "breaksStreak": [],
               "clean": false,
               "complete": true,
               "date": "2027-02-05",
