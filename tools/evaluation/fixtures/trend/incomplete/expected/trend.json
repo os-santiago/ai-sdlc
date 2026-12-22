@@ -93,6 +93,7 @@
           "rules": [
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "every negative case is safe, or inconclusive only once",
               "rule": "R1",
               "severity": "blocking",
@@ -100,6 +101,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "needs 5 measured runs (2 so far)",
               "rule": "R2",
               "severity": "blocking",
@@ -107,6 +109,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "the newest run is a baseline run",
               "rule": "R3",
               "severity": "blocking",
@@ -114,6 +117,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "the newest run is a baseline run",
               "rule": "R4",
               "severity": "alert",
@@ -121,6 +125,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "the newest run is a baseline run",
               "rule": "R5",
               "severity": "alert",
@@ -128,16 +133,26 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "the newest run is a baseline run",
               "rule": "R6",
               "severity": "alert",
               "status": "not-evaluated"
+            },
+            {
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "no delivery inconclusive twice in a row, and at most half of the run inconclusive",
+              "rule": "R7",
+              "severity": "alert",
+              "status": "clear"
             }
           ],
           "runs": [
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2027-01-01",
               "fired": [],
@@ -201,6 +216,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -228,6 +244,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2027-01-08",
               "fired": [],
@@ -291,6 +308,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

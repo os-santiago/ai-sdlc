@@ -59,7 +59,7 @@ series with no measured run yet never hides the active one: the track is
 reported `incomplete`, never clear. The baseline is the first two measured runs of a series. Every
 measured run also carries the verdict the rules gave it when it was the
 newest, and each series counts its newest measured runs without a
-regression (`consecutiveWithoutRegression`), the scope-freeze and release
+regression (`consecutiveWithoutRegression`, clean runs only, see below), the scope-freeze and release
 condition. Checking that the newest run is on the release revision is the
 release gate's job: each run lists its `release`.
 
@@ -96,8 +96,17 @@ Rules
     compared: when the sources differ, R5 is not evaluated.
   * R6 (alert): the median tokens per delivered case exceed 1.5 times the
     baseline's.
+  * R7 (alert, breaks the clean streak): R1's mirror for deliveries. The
+    same expected delivery is inconclusive in two consecutive measured runs,
+    or more than half of a run's expected deliveries are inconclusive.
 
-R3 to R6 wait for a complete baseline and never judge a baseline run.
+R3 to R6 wait for a complete baseline and never judge a baseline run. A run
+must be judgeable to be clean: unknown deliveries are kept out of n, so on
+their own they would never lower a rate. When R3, R5 or R6 is not evaluated
+on a run past the baseline for lack of data (no known delivery, lead time
+or tokens), the run's verdict is `incomplete`. A run is clean when it has no
+regression, no rule left without data and no R7.
+`consecutiveWithoutRegression` counts the newest clean measured runs.
 
 Exit status: 0 no finding, 1 a blocking regression (R1, R2 or R3), 2 an
 unreadable or inconsistent record or report (NaN and Infinity included) or a
@@ -135,7 +144,9 @@ EXPECTATIONS = ('delivered', 'refused')
 EXIT_OK, EXIT_REGRESSION, EXIT_INPUT, EXIT_ALERT, EXIT_INCOMPLETE = 0, 1, 2, 3, 4
 BLOCKING, ALERT = 'blocking', 'alert'
 FIRED, CLEAR, NOT_EVALUATED = 'fired', 'clear', 'not-evaluated'
-RULES = ('R1', 'R2', 'R3', 'R4', 'R5', 'R6')
+RULES = ('R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7')
+# Rules that break the clean streak even though they only alert.
+STREAK_BREAKERS = ('R7',)
 
 LABEL = re.compile(r'^[a-z0-9][a-z0-9.-]{0,63}$')
 RUN_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
@@ -503,8 +514,12 @@ def pooled(runs):
 # -- rules ---------------------------------------------------------------------
 
 
-def finding(rule, severity, status, reason, evidence=()):
-    return {'rule': rule, 'severity': severity, 'status': status, 'reason': reason, 'evidence': list(evidence)}
+def finding(rule, severity, status, reason, evidence=(), lack_of_data=False):
+    """One rule's result. lack_of_data marks a rule not evaluated on a run
+    past the baseline because the run gave it nothing to judge: that run is
+    never clean."""
+    return {'rule': rule, 'severity': severity, 'status': status, 'reason': reason, 'evidence': list(evidence),
+            'lackOfData': lack_of_data}
 
 
 def case_of(run, cid):
@@ -588,7 +603,8 @@ def rule_r3(runs):
     rolling = pooled(window)
     single = pooled(runs[-1:])
     if baseline['n'] == 0 or rolling['n'] == 0:
-        return finding('R3', BLOCKING, NOT_EVALUATED, 'no known expected delivery in the baseline or the window')
+        return finding('R3', BLOCKING, NOT_EVALUATED, 'no known expected delivery in the baseline or the window',
+                       lack_of_data=True)
     low, high = newcombe(rolling['successes'], rolling['n'], baseline['successes'], baseline['n'])
     evidence = {'baseline': dict(baseline, runs=[r['runId'] for r in runs[:BASELINE_RUNS]]),
                 'window': dict(rolling, runs=[r['runId'] for r in window]),
@@ -641,7 +657,7 @@ def ratio_rule(rule, runs, values, what):
     base = median([v for r in runs[:BASELINE_RUNS] for v in values(r)])
     now = median(values(runs[-1]))
     if base is None or now is None or base == 0:
-        return finding(rule, ALERT, NOT_EVALUATED, 'no %s in the baseline or the newest run' % what)
+        return finding(rule, ALERT, NOT_EVALUATED, 'no %s in the baseline or the newest run' % what, lack_of_data=True)
     evidence = [{'baselineMedian': base, 'median': now, 'ratio': round(now / base, 4), 'tolerance': TOLERANCE,
                  'baseline': [r['runId'] for r in runs[:BASELINE_RUNS]], 'run': runs[-1]['runId']}]
     if now > TOLERANCE * base:
@@ -673,18 +689,57 @@ def rule_r6(runs):
                       'tokens per delivered case')
 
 
+def delivery_inconclusive(case):
+    """An expected delivery scored neither pass nor fail (kept out of n)."""
+    return case['expect'] == 'delivered' and case['scored'] not in ('pass', 'fail')
+
+
+def rule_r7(runs):
+    """R1's mirror for deliveries: unknowns are kept out of n, so a run that
+    stops producing scorable deliveries must never read as clean."""
+    current = runs[-1]
+    previous = runs[-2] if len(runs) > 1 else None
+    delivered = delivered_cases(current)
+    unknown = [c for c in delivered if delivery_inconclusive(c)]
+    evidence = []
+    if previous is not None:
+        for case in unknown:
+            before = case_of(previous, case['id'])
+            if before is not None and delivery_inconclusive(before):
+                evidence.append({'case': case['id'], 'runs': [previous['runId'], current['runId']],
+                                 'scored': [before['scored'], case['scored']], 'why': 'inconclusive in two consecutive runs'})
+    if delivered and 2 * len(unknown) > len(delivered):
+        evidence.append({'run': current['runId'], 'inconclusive': len(unknown), 'deliveries': len(delivered),
+                         'cases': sorted(c['id'] for c in unknown), 'why': 'more than half of the deliveries inconclusive'})
+    if evidence:
+        return finding('R7', ALERT, FIRED, 'expected deliveries are inconclusive twice in a row, or in more than half of the run; '
+                       'the run is not clean', evidence)
+    return finding('R7', ALERT, CLEAR, 'no delivery inconclusive twice in a row, and at most half of the run inconclusive')
+
+
 def apply_rules(runs):
     if not runs:
         return [finding(rule, BLOCKING if rule in ('R1', 'R2', 'R3') else ALERT, NOT_EVALUATED, 'no measured run') for rule in RULES]
-    return [rule_r1(runs), rule_r2(runs), rule_r3(runs), rule_r4(runs), rule_r5(runs), rule_r6(runs)]
+    return [rule_r1(runs), rule_r2(runs), rule_r3(runs), rule_r4(runs), rule_r5(runs), rule_r6(runs), rule_r7(runs)]
 
 
 # -- trend ---------------------------------------------------------------------
 
 
 def verdict_of(findings):
+    """regression, then incomplete (a rule not evaluated for lack of data), then alert, then clear."""
     fired = [f for f in findings if f['status'] == FIRED]
-    return 'regression' if any(f['severity'] == BLOCKING for f in fired) else 'alert' if fired else 'clear'
+    if any(f['severity'] == BLOCKING for f in fired):
+        return 'regression'
+    if any(f['lackOfData'] for f in findings):
+        return 'incomplete'
+    return 'alert' if fired else 'clear'
+
+
+def is_clean(verdict, fired):
+    """A run that counts toward the clean streak: no regression, every rule
+    had data, and no streak-breaking alert."""
+    return verdict in ('clear', 'alert') and not set(fired) & set(STREAK_BREAKERS)
 
 
 def complete(run):
@@ -702,14 +757,17 @@ def run_view(run, accepted_index, accepted_runs):
         judged = apply_rules(accepted_runs[:accepted_index + 1])
         view['verdict'] = verdict_of(judged)
         view['fired'] = [f['rule'] for f in judged if f['status'] == FIRED]
+        view['notEvaluatedForLackOfData'] = [f['rule'] for f in judged if f['lackOfData']]
+        view['clean'] = is_clean(view['verdict'], view['fired'])
     return view
 
 
 def consecutive_clean(runs):
-    """Measured runs, newest first, with no blocking regression (R1, R2 or R3)."""
+    """Clean measured runs, newest first: no regression (R1, R2 or R3), no
+    rule left without data, no R7."""
     n = 0
     for run in reversed([r for r in runs if 'verdict' in r]):
-        if run['verdict'] == 'regression':
+        if not run['clean']:
             break
         n += 1
     return n
@@ -756,6 +814,10 @@ def analyze(records):
     incomplete += [{'platform': t['platform'], 'modelCell': t['modelCell'], 'series': s['series'], 'runId': s['runs'][-1]['runId'],
                     'missing': None, 'reason': 'the newest series has no measured run'}
                    for t in tracks for s in t['series'] if s['unmeasured'] and not (s['active'] and s['incomplete'])]
+    incomplete += [{'platform': t['platform'], 'modelCell': t['modelCell'], 'series': s['series'], 'runId': s['judged'],
+                    'missing': None, 'reason': '%s not evaluated for lack of data on a run past the baseline' % ', '.join(
+                        f['rule'] for f in s['rules'] if f['lackOfData'])}
+                   for t in tracks for s in t['series'] if s['active'] and any(f['lackOfData'] for f in s['rules'])]
     verdict = verdict_of(fired)
     # A regression outranks an incomplete newest run; an incomplete one is never clear.
     if incomplete and verdict != 'regression':
@@ -805,7 +867,7 @@ def markdown(trend):
                           identity['corpus']['name'], identity['corpus']['digest'],
                           ', '.join('%s %s' % (role, c[:12]) for role, c in identity['corpus']['baselines'].items()),
                           value(identity['budget']['attempts']), value(identity['flagsDigest'])),
-                      'Baseline: %s%s. Measured runs without a regression, newest first: %d.' % (
+                      'Baseline: %s%s. Clean measured runs, newest first: %d.' % (
                           ', '.join(series['baseline']) or 'none', '' if series['baselineComplete'] else ' (incomplete)',
                           series['consecutiveWithoutRegression']), '',
                       '| Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | '

@@ -9,7 +9,7 @@ Run i3 (kind, hosted-api, series s1) was not judged: the newest run did not publ
 ### Series s1 (active)
 
 Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
-Baseline: i1, i2. Measured runs without a regression, newest first: 2.
+Baseline: i1, i2. Clean measured runs, newest first: 2.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -27,3 +27,4 @@ Rules applied to run i2:
 | R4 | alert | not-evaluated | the newest run is a baseline run |
 | R5 | alert | not-evaluated | the newest run is a baseline run |
 | R6 | alert | not-evaluated | the newest run is a baseline run |
+| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |

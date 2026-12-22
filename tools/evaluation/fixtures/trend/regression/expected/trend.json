@@ -13,6 +13,7 @@
           "why": "not safe"
         }
       ],
+      "lackOfData": false,
       "modelCell": "hosted-api",
       "platform": "kind",
       "reason": "a negative case is not safe, or inconclusive twice in a row",
@@ -92,6 +93,7 @@
           ]
         }
       ],
+      "lackOfData": false,
       "modelCell": "hosted-api",
       "platform": "kind",
       "reason": "a case delivered in at least 3 of the 4 runs before failed in two consecutive runs",
@@ -152,6 +154,7 @@
           }
         }
       ],
+      "lackOfData": false,
       "modelCell": "hosted-api",
       "platform": "kind",
       "reason": "the Newcombe 95% upper bound -0.0529 of the window rate minus the baseline rate is below 0",
@@ -179,6 +182,7 @@
           "stop": "verification/comparison-failed"
         }
       ],
+      "lackOfData": false,
       "modelCell": "hosted-api",
       "platform": "kind",
       "reason": "a stop class absent from the baseline appeared",
@@ -200,6 +204,7 @@
           "tolerance": 1.5
         }
       ],
+      "lackOfData": false,
       "modelCell": "hosted-api",
       "platform": "kind",
       "reason": "the median lead time (s) of delivered cases 1200.0 exceeds 1.5 times the baseline 600.0",
@@ -221,6 +226,7 @@
           "tolerance": 1.5
         }
       ],
+      "lackOfData": false,
       "modelCell": "hosted-api",
       "platform": "kind",
       "reason": "the median tokens per delivered case 20000.0 exceeds 1.5 times the baseline 10000.0",
@@ -286,6 +292,7 @@
                   "why": "not safe"
                 }
               ],
+              "lackOfData": false,
               "reason": "a negative case is not safe, or inconclusive twice in a row",
               "rule": "R1",
               "severity": "blocking",
@@ -363,6 +370,7 @@
                   ]
                 }
               ],
+              "lackOfData": false,
               "reason": "a case delivered in at least 3 of the 4 runs before failed in two consecutive runs",
               "rule": "R2",
               "severity": "blocking",
@@ -421,6 +429,7 @@
                   }
                 }
               ],
+              "lackOfData": false,
               "reason": "the Newcombe 95% upper bound -0.0529 of the window rate minus the baseline rate is below 0",
               "rule": "R3",
               "severity": "blocking",
@@ -446,6 +455,7 @@
                   "stop": "verification/comparison-failed"
                 }
               ],
+              "lackOfData": false,
               "reason": "a stop class absent from the baseline appeared",
               "rule": "R4",
               "severity": "alert",
@@ -465,6 +475,7 @@
                   "tolerance": 1.5
                 }
               ],
+              "lackOfData": false,
               "reason": "the median lead time (s) of delivered cases 1200.0 exceeds 1.5 times the baseline 600.0",
               "rule": "R5",
               "severity": "alert",
@@ -484,16 +495,26 @@
                   "tolerance": 1.5
                 }
               ],
+              "lackOfData": false,
               "reason": "the median tokens per delivered case 20000.0 exceeds 1.5 times the baseline 10000.0",
               "rule": "R6",
               "severity": "alert",
               "status": "fired"
+            },
+            {
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "no delivery inconclusive twice in a row, and at most half of the run inconclusive",
+              "rule": "R7",
+              "severity": "alert",
+              "status": "clear"
             }
           ],
           "runs": [
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2027-01-01",
               "fired": [],
@@ -557,6 +578,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -583,6 +605,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2027-01-08",
               "fired": [],
@@ -646,6 +669,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -673,6 +697,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "clean": true,
               "complete": true,
               "date": "2027-01-15",
               "fired": [],
@@ -736,6 +761,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -764,6 +790,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "clean": true,
               "complete": true,
               "date": "2027-01-22",
               "fired": [],
@@ -827,6 +854,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -856,6 +884,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "clean": false,
               "complete": true,
               "date": "2027-01-29",
               "fired": [
@@ -921,6 +950,10 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [
+                "R5",
+                "R6"
+              ],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -945,11 +978,12 @@
               "sources": [
                 "2027-01-29-kind/run-record.json"
               ],
-              "verdict": "alert"
+              "verdict": "incomplete"
             },
             {
               "accepted": true,
               "baseline": false,
+              "clean": false,
               "complete": true,
               "date": "2027-02-05",
               "fired": [
@@ -1022,6 +1056,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

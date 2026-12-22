@@ -78,6 +78,14 @@ rules therefore look at individual cases and a rolling window:
 | R4 | A stop reason absent from the baseline window appears | Alert (labelled environment when it coincides with exhausted provider retries) |
 | R5 | The median time to merge exceeds 1.5 times the baseline | Alert |
 | R6 | The median tokens per delivered issue exceed 1.5 times the baseline | Alert |
+| R7 | An expected delivery is inconclusive (neither delivered nor failed) in two consecutive runs, or more than half of a run's expected deliveries are inconclusive | Alert; the run is not clean |
+
+**A run must be judgeable to be clean.** Unknown deliveries are kept out of n, so on their own they could never lower a rate. A product that stopped producing scorable deliveries would otherwise read as clean. Two guards prevent that:
+
+- R7 fires on persistent or majority inconclusive deliveries.
+- When R3, R5 or R6 cannot be evaluated on a run past the baseline for lack of data (no known delivery, lead time or tokens), the run's verdict is `incomplete`.
+
+Neither kind of run counts toward the clean streak.
 
 R3 uses a two-sample test because comparing a Wilson bound with a 100% baseline point rate blocks on a single miss. That gave about 30-39% false alarms a week for a steady 95-98% product, each holding for about 4 runs, so "four consecutive runs without a regression" was out of reach.
 
@@ -145,8 +153,11 @@ python3 tools/evaluation/trend.py analyze docs/evidence/regression \
   the report marks incomplete are counted, never compared, and R5 never
   compares console lead times with battery seconds.
 - **History.** Every measured run keeps the verdict the rules gave it when it
-  was the newest, and each series counts its newest measured runs without a
-  regression, the scope-freeze and release condition. The release gate
+  was the newest, and whether it is clean. Clean means no R1, R2 or R3
+  regression, no rule left without data, and no R7. Each series counts its
+  newest clean measured runs (`consecutiveWithoutRegression`); that count
+  is the scope-freeze and release condition. An ordinary alert (R3 drift,
+  R4, R5, R6) does not break it. The release gate
   still checks that the newest run is on the release revision; each run
   lists its `release`.
 - **Evidence.** Every rule is reported as fired, clear or not evaluated, with

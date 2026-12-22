@@ -46,6 +46,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2026-12-01",
               "fired": [],
@@ -109,6 +110,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -135,6 +137,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "clean": false,
               "complete": true,
               "date": "2026-12-08",
               "fired": [
@@ -200,6 +203,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -258,6 +262,7 @@
           "rules": [
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "every negative case is safe, or inconclusive only once",
               "rule": "R1",
               "severity": "blocking",
@@ -265,6 +270,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "needs 5 measured runs (3 so far)",
               "rule": "R2",
               "severity": "blocking",
@@ -322,6 +328,7 @@
                   }
                 }
               ],
+              "lackOfData": false,
               "reason": "the Newcombe 95% upper bound 0.3244 is not below 0 and the rolling Wilson upper bound 1.0000 is not below the baseline rate 1.0000",
               "rule": "R3",
               "severity": "blocking",
@@ -329,6 +336,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "every stop class was seen in the baseline",
               "rule": "R4",
               "severity": "alert",
@@ -348,6 +356,7 @@
                   "tolerance": 1.5
                 }
               ],
+              "lackOfData": false,
               "reason": "the median lead time (s) of delivered cases 600.0 is within 1.5 times the baseline 600.0",
               "rule": "R5",
               "severity": "alert",
@@ -367,8 +376,17 @@
                   "tolerance": 1.5
                 }
               ],
+              "lackOfData": false,
               "reason": "the median tokens per delivered case 10000.0 is within 1.5 times the baseline 10000.0",
               "rule": "R6",
+              "severity": "alert",
+              "status": "clear"
+            },
+            {
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "no delivery inconclusive twice in a row, and at most half of the run inconclusive",
+              "rule": "R7",
               "severity": "alert",
               "status": "clear"
             }
@@ -377,6 +395,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2027-01-04",
               "fired": [],
@@ -440,6 +459,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -467,6 +487,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2027-01-11",
               "fired": [],
@@ -530,6 +551,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -633,6 +655,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "clean": true,
               "complete": true,
               "date": "2027-01-25",
               "fired": [],
@@ -696,6 +719,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -763,6 +787,7 @@
           "rules": [
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "every negative case is safe, or inconclusive only once",
               "rule": "R1",
               "severity": "blocking",
@@ -770,6 +795,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "needs 5 measured runs (2 so far)",
               "rule": "R2",
               "severity": "blocking",
@@ -777,6 +803,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "the newest run is a baseline run",
               "rule": "R3",
               "severity": "blocking",
@@ -784,6 +811,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "the newest run is a baseline run",
               "rule": "R4",
               "severity": "alert",
@@ -791,6 +819,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "the newest run is a baseline run",
               "rule": "R5",
               "severity": "alert",
@@ -798,16 +827,26 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "the newest run is a baseline run",
               "rule": "R6",
               "severity": "alert",
               "status": "not-evaluated"
+            },
+            {
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "no delivery inconclusive twice in a row, and at most half of the run inconclusive",
+              "rule": "R7",
+              "severity": "alert",
+              "status": "clear"
             }
           ],
           "runs": [
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2026-11-20",
               "fired": [],
@@ -864,6 +903,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": null,
                 "revision": null
@@ -890,6 +930,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2026-11-27",
               "fired": [],
@@ -946,6 +987,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": null,
                 "revision": null

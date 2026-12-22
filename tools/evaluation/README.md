@@ -332,7 +332,10 @@ time median and 90th percentile, the median tokens per delivered case
 verdict the rules gave the run. Blocking R3 is a two-sample test (Newcombe
 hybrid score interval of window rate minus baseline rate, upper bound below
 0, with 2 runs after the baseline); the rolling Wilson bound below the
-baseline rate only alerts. An expected delivery that is neither `pass` nor
+baseline rate only alerts. R7 alerts when an expected delivery is
+inconclusive twice in a row, or when more than half of a run's deliveries
+are; such a run is not clean. Neither is a run past the baseline on which
+R3, R5 or R6 has no data (verdict `incomplete`). An expected delivery that is neither `pass` nor
 `fail` is unknown and kept out of n. The rules judge the newest measured
 (accepted and complete) run of each platform and model cell's newest series;
 each is reported fired, clear or not evaluated, with its evidence. A run

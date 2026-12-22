@@ -7,7 +7,7 @@ Verdict: **regression** (6 findings). Baseline: the first 2 measured runs of a s
 ### Series s1 (active)
 
 Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
-Baseline: 20270101a, 20270102a. Measured runs without a regression, newest first: 0.
+Baseline: 20270101a, 20270102a. Clean measured runs, newest first: 0.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -15,7 +15,7 @@ Baseline: 20270101a, 20270102a. Measured runs without a regression, newest first
 | 20270102a (baseline) | 2027-01-08 | yes | clear | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 8/8 = 100.0% [67.6%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
 | 20270103a | 2027-01-15 | yes | clear | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 12/12 = 100.0% [75.8%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
 | 20270104a | 2027-01-22 | yes | clear | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 16/16 = 100.0% [80.6%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
-| 20270129a | 2027-01-29 | yes | alert (R3, R4) | 0/4 = 0.0% [0.0%, 49.0%] | 0/4 = 0.0% [0.0%, 49.0%] | 12/16 = 75.0% [50.5%, 89.8%] | 2/2 | - / - | - | 0 | admission/refused, verification/comparison-failed |
+| 20270129a | 2027-01-29 | yes | incomplete (R3, R4) | 0/4 = 0.0% [0.0%, 49.0%] | 0/4 = 0.0% [0.0%, 49.0%] | 12/16 = 75.0% [50.5%, 89.8%] | 2/2 | - / - | - | 0 | admission/refused, verification/comparison-failed |
 | 20270205a | 2027-02-05 | yes | regression (R1, R2, R3, R4, R5, R6) | 1/4 = 25.0% [4.6%, 69.9%] | 1/4 = 25.0% [4.6%, 69.9%] | 9/16 = 56.2% [33.2%, 76.9%] | 1/2 | 1200.0 / 1200.0 | 20000.0 | 6 | admission/refused, generation/model-provider-rate-limited, verification/comparison-failed |
 
 Rules applied to run 20270205a:
@@ -28,6 +28,7 @@ Rules applied to run 20270205a:
 | R4 | alert | fired | a stop class absent from the baseline appeared |
 | R5 | alert | fired | the median lead time (s) of delivered cases 1200.0 exceeds 1.5 times the baseline 600.0 |
 | R6 | alert | fired | the median tokens per delivered case 20000.0 exceeds 1.5 times the baseline 10000.0 |
+| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |
 
 R1 evidence:
 

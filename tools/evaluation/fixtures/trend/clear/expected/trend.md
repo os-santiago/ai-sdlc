@@ -7,7 +7,7 @@ Verdict: **clear** (0 findings). Baseline: the first 2 measured runs of a series
 ### Series corpus-v0 (superseded)
 
 Corpus v1 sha256:0000000000000000000000000000000000000000000000000000000000000000, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
-Baseline: 20261201a, 20261208a. Measured runs without a regression, newest first: 0.
+Baseline: 20261201a, 20261208a. Clean measured runs, newest first: 0.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ Baseline: 20261201a, 20261208a. Measured runs without a regression, newest first
 ### Series corpus-v1 (active)
 
 Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
-Baseline: 2027-w1, 2027-w2. Measured runs without a regression, newest first: 3.
+Baseline: 2027-w1, 2027-w2. Clean measured runs, newest first: 3.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -36,13 +36,14 @@ Rules applied to run 2027-w4:
 | R4 | alert | clear | every stop class was seen in the baseline |
 | R5 | alert | clear | the median lead time (s) of delivered cases 600.0 is within 1.5 times the baseline 600.0 |
 | R6 | alert | clear | the median tokens per delivered case 10000.0 is within 1.5 times the baseline 10000.0 |
+| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |
 
 ## local-sno, model cell local-llama
 
 ### Series s1 (active)
 
 Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags -.
-Baseline: sno-1, sno-2. Measured runs without a regression, newest first: 2.
+Baseline: sno-1, sno-2. Clean measured runs, newest first: 2.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -59,3 +60,4 @@ Rules applied to run sno-2:
 | R4 | alert | not-evaluated | the newest run is a baseline run |
 | R5 | alert | not-evaluated | the newest run is a baseline run |
 | R6 | alert | not-evaluated | the newest run is a baseline run |
+| R7 | alert | clear | no delivery inconclusive twice in a row, and at most half of the run inconclusive |

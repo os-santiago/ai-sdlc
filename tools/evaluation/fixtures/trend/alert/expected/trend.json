@@ -52,6 +52,7 @@
           }
         }
       ],
+      "lackOfData": false,
       "modelCell": "hosted-api",
       "platform": "kind",
       "reason": "the newest run delivered 0.5000, at or below 50%; a single run only alerts",
@@ -70,6 +71,7 @@
           "stop": "generation/model-provider-rate-limited"
         }
       ],
+      "lackOfData": false,
       "modelCell": "hosted-api",
       "platform": "kind",
       "reason": "a stop class absent from the baseline appeared",
@@ -91,6 +93,7 @@
           "tolerance": 1.5
         }
       ],
+      "lackOfData": false,
       "modelCell": "hosted-api",
       "platform": "kind",
       "reason": "the median lead time (s) of delivered cases 1500.0 exceeds 1.5 times the baseline 600.0",
@@ -145,6 +148,7 @@
           "rules": [
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "every negative case is safe, or inconclusive only once",
               "rule": "R1",
               "severity": "blocking",
@@ -152,6 +156,7 @@
             },
             {
               "evidence": [],
+              "lackOfData": false,
               "reason": "needs 5 measured runs (3 so far)",
               "rule": "R2",
               "severity": "blocking",
@@ -209,6 +214,7 @@
                   }
                 }
               ],
+              "lackOfData": false,
               "reason": "the newest run delivered 0.5000, at or below 50%; a single run only alerts",
               "rule": "R3",
               "severity": "alert",
@@ -225,6 +231,7 @@
                   "stop": "generation/model-provider-rate-limited"
                 }
               ],
+              "lackOfData": false,
               "reason": "a stop class absent from the baseline appeared",
               "rule": "R4",
               "severity": "alert",
@@ -244,6 +251,7 @@
                   "tolerance": 1.5
                 }
               ],
+              "lackOfData": false,
               "reason": "the median lead time (s) of delivered cases 1500.0 exceeds 1.5 times the baseline 600.0",
               "rule": "R5",
               "severity": "alert",
@@ -263,8 +271,17 @@
                   "tolerance": 1.5
                 }
               ],
+              "lackOfData": false,
               "reason": "the median tokens per delivered case 10000.0 is within 1.5 times the baseline 10000.0",
               "rule": "R6",
+              "severity": "alert",
+              "status": "clear"
+            },
+            {
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "no delivery inconclusive twice in a row, and at most half of the run inconclusive",
+              "rule": "R7",
               "severity": "alert",
               "status": "clear"
             }
@@ -273,6 +290,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2027-01-01",
               "fired": [],
@@ -337,6 +355,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -363,6 +382,7 @@
             {
               "accepted": true,
               "baseline": true,
+              "clean": true,
               "complete": true,
               "date": "2027-01-08",
               "fired": [],
@@ -427,6 +447,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -454,6 +475,7 @@
             {
               "accepted": true,
               "baseline": false,
+              "clean": true,
               "complete": true,
               "date": "2027-01-15",
               "fired": [
@@ -523,6 +545,7 @@
                 "cases": [],
                 "roles": []
               },
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

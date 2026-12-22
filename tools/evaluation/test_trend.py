@@ -186,16 +186,18 @@ class RuleR3(unittest.TestCase):
         self.assertEqual((m['withinTwoAttempts']['n'], m['withinTwoAttemptsUnknown'], m['deliveredInconclusive']), (2, 2, 2))
         self.assertEqual(rule(result, 'R3')['status'], 'clear')
 
-    def test_an_all_inconclusive_run_is_not_evaluated(self):
+    def test_an_all_inconclusive_run_is_never_clean(self):
         unknown = {cid: case(cid, scored='inconclusive', first=None) for cid in DELIVERED}
         result = series(Results(self), clean(), clean(), clean(**unknown)).analyze()
-        self.assertEqual(rule(result, 'R3')['status'], 'clear')
-        m = result['tracks'][0]['series'][0]['runs'][2]['metrics']
+        view = result['tracks'][0]['series'][0]
+        m = view['runs'][2]['metrics']
         self.assertEqual((m['withinTwoAttempts']['n'], m['deliveredInconclusive']), (0, 4))
-        # The window still holds the baseline's 8 known deliveries.
+        # The window still holds the baseline's 8 known deliveries, so R3 has data; R7 fires.
         self.assertEqual(rule(result, 'R3')['evidence'][0]['window']['n'], 8)
-        alone = [dict(c, scored='inconclusive') for c in clean() if c['expect'] == 'delivered']
-        self.assertEqual(rule(series(Results(self), alone, alone, alone).analyze(), 'R3')['status'], 'not-evaluated')
+        self.assertEqual(rule(result, 'R7')['status'], 'fired')
+        self.assertEqual((view['runs'][2]['clean'], view['consecutiveWithoutRegression']), (False, 0))
+        # No delivery merged, so R5 and R6 lack data as well: incomplete, never clear.
+        self.assertEqual((result['verdict'], trend.exit_code(result)), ('incomplete', 4))
 
     def test_a_single_run_at_or_below_half_only_alerts(self):
         # Baseline 6/8 = 0.75; the window 8/12 has an upper bound above it, the newest run is 2/4.
@@ -383,7 +385,9 @@ class Records(unittest.TestCase):
         self.assertEqual((m['firstAttempt']['n'], m['firstAttemptUnknown']), (0, 4))
         self.assertEqual((m['transientRetries'], m['wallSeconds'], m['leadSeconds']['median']), (None, None, None))
         self.assertEqual(m['withinTwoAttempts']['rate'], 1.0)
-        self.assertEqual(result['verdict'], 'clear')
+        # No lead time or tokens past the baseline: R5 and R6 lack data, so the run is not clean.
+        self.assertEqual(result['verdict'], 'incomplete')
+        self.assertEqual(result['incomplete'][0]['reason'], 'R5, R6 not evaluated for lack of data on a run past the baseline')
         self.assertIn('(4 unknown)', trend.markdown(result))
 
     def test_malformed_records_are_refused(self):
@@ -598,6 +602,62 @@ def joined(repository, corpus_id):
             'stopReasons': {'attempts': [], 'flows': []}, 'wallTime': {'seconds': 100}}
 
 
+def inconclusive(*ids):
+    return clean(**{cid: case(cid, scored='inconclusive', first=None) for cid in ids})
+
+
+class UnscorableDeliveries(unittest.TestCase):
+    def test_the_audit_scenario_four_all_inconclusive_runs_is_never_clear(self):
+        runs = [clean(), clean()] + [inconclusive(*DELIVERED)] * 4
+        result = series(Results(self), *runs).analyze()
+        view = result['tracks'][0]['series'][0]
+        self.assertEqual(rule(result, 'R3')['status'], 'not-evaluated')
+        self.assertTrue(rule(result, 'R3')['lackOfData'])
+        self.assertEqual((result['verdict'], trend.exit_code(result)), ('incomplete', 4))
+        self.assertEqual(view['consecutiveWithoutRegression'], 0)
+        self.assertEqual([r['clean'] for r in view['runs']], [True, True, False, False, False, False])
+        self.assertEqual(view['runs'][5]['notEvaluatedForLackOfData'], ['R3', 'R5', 'R6'])
+        self.assertEqual(view['runs'][5]['fired'], ['R7'])
+        self.assertEqual(result['incomplete'][0]['reason'], 'R3, R5, R6 not evaluated for lack of data on a run past the baseline')
+
+    def test_lack_of_data_makes_a_run_incomplete_and_breaks_the_streak(self):
+        bare = [dict(c, tokens=None) for c in clean()]
+        result = series(Results(self), clean(), clean(), clean(), bare).analyze()
+        view = result['tracks'][0]['series'][0]
+        self.assertEqual([r['verdict'] for r in view['runs']], ['clear', 'clear', 'clear', 'incomplete'])
+        self.assertEqual((view['consecutiveWithoutRegression'], result['verdict']), (0, 'incomplete'))
+        # A later run with data restarts the streak from it.
+        result = series(Results(self), clean(), clean(), clean(), bare, clean()).analyze()
+        self.assertEqual((result['tracks'][0]['series'][0]['consecutiveWithoutRegression'], result['verdict']), (1, 'clear'))
+
+    def test_r7_fires_on_the_same_delivery_inconclusive_twice(self):
+        result = series(Results(self), clean(), clean(), inconclusive('go-a'), inconclusive('go-a')).analyze()
+        f = rule(result, 'R7')
+        self.assertEqual((f['status'], f['severity']), ('fired', 'alert'))
+        self.assertEqual(f['evidence'], [{'case': 'go-a', 'runs': ['r3', 'r4'], 'scored': ['inconclusive', 'inconclusive'],
+                                          'why': 'inconclusive in two consecutive runs'}])
+        view = result['tracks'][0]['series'][0]
+        self.assertEqual((view['runs'][3]['clean'], view['consecutiveWithoutRegression']), (False, 0))
+        self.assertEqual(result['verdict'], 'alert')
+
+    def test_r7_fires_on_more_than_half_inconclusive(self):
+        f = rule(series(Results(self), clean(), clean(), inconclusive('go-a', 'go-b', 'py-a')).analyze(), 'R7')
+        self.assertEqual(f['evidence'][0]['why'], 'more than half of the deliveries inconclusive')
+        self.assertEqual((f['evidence'][0]['inconclusive'], f['evidence'][0]['deliveries']), (3, 4))
+
+    def test_r7_is_clear_at_half_or_once(self):
+        f = rule(series(Results(self), clean(), clean(), inconclusive('go-a', 'go-b')).analyze(), 'R7')
+        self.assertEqual(f['status'], 'clear')
+        f = rule(series(Results(self), clean(), inconclusive('go-a'), clean(), inconclusive('go-a')).analyze(), 'R7')
+        self.assertEqual(f['status'], 'clear')
+
+    def test_an_ordinary_alert_keeps_the_streak(self):
+        slow = clean(**{cid: case(cid, lead=2000) for cid in DELIVERED})
+        result = series(Results(self), clean(), clean(), clean(), slow).analyze()
+        view = result['tracks'][0]['series'][0]
+        self.assertEqual((result['verdict'], view['runs'][3]['clean'], view['consecutiveWithoutRegression']), ('alert', True, 4))
+
+
 class OneRecordPerRole(unittest.TestCase):
     def write(self, results, run_id, date, role, repository, corpus_id):
         data = trend.build_record([(role, joined(repository, corpus_id))], TWO_ROLES, 'kind', 's1', run_id, date, 2)
@@ -693,7 +753,7 @@ class Golden(unittest.TestCase):
 
     def test_the_regression_scenario_fires_every_rule(self):
         result = trend.analyze(trend.load(FIXTURES / 'regression' / 'results'))
-        self.assertEqual(sorted(f['rule'] for f in result['findings']), list(trend.RULES))
+        self.assertEqual(sorted(f['rule'] for f in result['findings']), ['R1', 'R2', 'R3', 'R4', 'R5', 'R6'])
         r3 = next(f for f in result['findings'] if f['rule'] == 'R3')
         self.assertEqual(r3['severity'], 'blocking')
 
