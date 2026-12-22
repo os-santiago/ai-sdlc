@@ -43,6 +43,7 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		"capture refused":                    {g(1, "capture-delta-build", nil, ""), GenerationStopped},
 		"captured is no stop":                {g(1, "candidate-captured", nil, ""), ""},
 		"withdrawn authority":                {g(1, "authority-revoked", nil, ""), ""},
+		"disconnected repository":            {g(1, "repository-disconnected", nil, ""), ""},
 		"verification comparison":            {v("comparison-failed"), VerificationRefused},
 		// Issue #1371: an unconfirmed already-satisfied decision, by its
 		// stop record's decision, review and evidence. Issue #1374: the

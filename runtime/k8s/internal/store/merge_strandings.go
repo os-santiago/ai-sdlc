@@ -117,18 +117,21 @@ const mergeStrandingReason = `CASE WHEN e.authority_revision IS DISTINCT FROM $1
   WHEN r.configuration_digest IS DISTINCT FROM $5 THEN 'review-configuration'
   WHEN convert_from(v.payload,'UTF8')::jsonb->>'recipeRevision' IS DISTINCT FROM $6 THEN 'recipe' END`
 
-// configurationStranded selects the publications the merge loop will never
-// select under selection ($1..$6) although nothing else ends them: they meet
-// mergeSelectionBase, may still be merged (mergeStillOpen) and are the
-// issue's current generation, but not mergeSelectionMatches. Each row has
-// the publication, repository, issue, generation, pull request, branch,
-// reason and a NULL replacement.
+// configurationStranded selects the publications of the policy repository
+// ($7) the merge loop will never select under selection ($1..$6) although
+// nothing else ends them: they meet mergeSelectionBase, may still be merged
+// (mergeStillOpen) and are the issue's current generation, but not
+// mergeSelectionMatches. Each row has the publication, repository, issue,
+// generation, pull request, branch, reason and a NULL replacement. Another
+// repository's publication is never stranded here (issue #1641): after a
+// repository rotation its authority revision differs from the current one,
+// yet it is not stranded, only out of this installation's scope.
 var configurationStranded = `SELECT f.publication_id, e.repository, h.issue_number, h.generation,
   (convert_from(f.proof,'UTF8')::jsonb->>'pullRequest')::integer AS pull_request,
   convert_from(f.proof,'UTF8')::jsonb->>'branch' AS branch,
   ` + mergeStrandingReason + ` AS reason, NULL::integer AS replacement
  ` + mergeSelectionFrom + `
- WHERE ` + mergeSelectionBase + ` AND ` + mergeStillOpen
+ WHERE e.repository=$7 AND ` + mergeSelectionBase + ` AND ` + mergeStillOpen
 
 // retriedPublications selects the publications a retry left behind (issue
 // #1587): a published publication that is no longer its issue's current
@@ -139,7 +142,8 @@ var configurationStranded = `SELECT f.publication_id, e.repository, h.issue_numb
 // claimed or of unknown outcome, so closing its pull request cannot race a
 // merge or a merge reconciliation. The work item's state does not matter: a
 // merge-stage stop such as required-check-failed ends it. It reads no
-// configuration, so the supersession is the same under any selection.
+// configuration, so the supersession is the same under any selection; it is
+// bound to the policy repository ($7) only, as configurationStranded is.
 var retriedPublications = `SELECT f.publication_id, e.repository,
   (convert_from(e.payload,'UTF8')::jsonb->>'issueNumber')::integer AS issue_number,
   (convert_from(e.payload,'UTF8')::jsonb->>'generation')::bigint AS generation,
@@ -155,7 +159,7 @@ var retriedPublications = `SELECT f.publication_id, e.repository,
  FROM published_records f
  JOIN publication_requests p ON p.id=f.publication_id
  JOIN execution_requests e ON e.id=p.candidate_id
- WHERE p.state='published'
+ WHERE p.state='published' AND e.repository=$7
   AND NOT EXISTS(SELECT 1 FROM intake_heads h WHERE h.repository=e.repository
    AND h.issue_number=(convert_from(e.payload,'UTF8')::jsonb->>'issueNumber')::integer
    AND h.generation=(convert_from(e.payload,'UTF8')::jsonb->>'generation')::bigint)
@@ -163,8 +167,9 @@ var retriedPublications = `SELECT f.publication_id, e.repository,
    AND (m.state IN ('queued','claimed','merged') OR m.reason='uncertain'
     OR EXISTS(SELECT 1 FROM merge_effects x WHERE x.request_id=m.id AND x.not_sent_at IS NULL)))`
 
-// strandedPublications is every stranded publication: the configuration
-// strandings under selection ($1..$6) and the retried publications. Each row
+// strandedPublications is every stranded publication of the policy
+// repository ($7): the configuration strandings under selection ($1..$6)
+// and the retried publications. Each row
 // has the publication, repository, issue, generation, pull request, branch,
 // reason and replacement (set only for a retried one, and never its own pull
 // request).
@@ -186,6 +191,17 @@ func (selection MergeSelection) args() ([]any, bool) {
 	return args, true
 }
 
+// strandingArgs are the stranding journal's arguments: the selection
+// ($1..$6) and the policy repository ($7). A selection without a valid
+// repository selects nothing: the journal never reads every repository.
+func (selection MergeSelection) strandingArgs() ([]any, bool) {
+	args, ok := selection.args()
+	if !ok || !laneRepository.MatchString(selection.Repository) {
+		return nil, false
+	}
+	return append(args, selection.Repository), true
+}
+
 // ObserveMergeStrandings records which publications are stranded under the
 // release manager's current selection, in one transaction: it sweeps
 // supersession intents older than SupersessionIntentAge to uncertain,
@@ -196,9 +212,12 @@ func (selection MergeSelection) args() ([]any, bool) {
 // It returns the stranded publications whose reason was not reported yet
 // (newly stranded or stranded for another reason), oldest first, at most
 // maxStrandingReports, and marks them reported, so the caller reports each
-// once rather than on every poll, and a larger set over several polls.
+// once rather than on every poll, and a larger set over several polls. It
+// reads and writes only the policy repository's rows (selection.Repository):
+// another repository's records stay as they were until that repository is
+// connected again or disconnected (DisconnectRepository).
 func (db *DB) ObserveMergeStrandings(ctx context.Context, selection MergeSelection) ([]MergeStranding, error) {
-	args, ok := selection.args()
+	args, ok := selection.strandingArgs()
 	if !ok || db == nil {
 		return nil, ErrExecution
 	}
@@ -211,10 +230,10 @@ func (db *DB) ObserveMergeStrandings(ctx context.Context, selection MergeSelecti
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE merge_strandings SET state='uncertain',finished_at=clock_timestamp()
- WHERE state='intent' AND started_at<=clock_timestamp()-interval '`+strconv.Itoa(int(SupersessionIntentAge/time.Second))+` seconds'`); err != nil {
+ WHERE repository=$1 AND state='intent' AND started_at<=clock_timestamp()-interval '`+strconv.Itoa(int(SupersessionIntentAge/time.Second))+` seconds'`, selection.Repository); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM merge_strandings m WHERE m.state='stranded'
+		if _, err := tx.ExecContext(ctx, `DELETE FROM merge_strandings m WHERE m.state='stranded' AND m.repository=$7
  AND NOT EXISTS(SELECT 1 FROM (`+strandedPublications+`) s WHERE s.publication_id=m.publication_id)`, args...); err != nil {
 			return err
 		}
@@ -225,7 +244,7 @@ func (db *DB) ObserveMergeStrandings(ctx context.Context, selection MergeSelecti
 			return err
 		}
 		var err error
-		reported, err = reportStrandings(ctx, tx, maxStrandingReports)
+		reported, err = reportStrandings(ctx, tx, selection.Repository, maxStrandingReports)
 		return err
 	})
 	if err != nil {
@@ -234,14 +253,14 @@ func (db *DB) ObserveMergeStrandings(ctx context.Context, selection MergeSelecti
 	return reported, nil
 }
 
-// reportStrandings marks at most limit stranded rows whose reason was not
-// reported yet as reported, oldest first, and returns them ordered by
-// publication. A row left over is returned by a later call.
-func reportStrandings(ctx context.Context, tx *sql.Tx, limit int) ([]MergeStranding, error) {
+// reportStrandings marks at most limit stranded rows of repository whose
+// reason was not reported yet as reported, oldest first, and returns them
+// ordered by publication. A row left over is returned by a later call.
+func reportStrandings(ctx context.Context, tx *sql.Tx, repository string, limit int) ([]MergeStranding, error) {
 	rows, err := tx.QueryContext(ctx, `UPDATE merge_strandings m SET reported_reason=m.reason
- WHERE m.publication_id IN (SELECT c.publication_id FROM merge_strandings c WHERE c.state='stranded' AND c.reported_reason IS DISTINCT FROM c.reason
+ WHERE m.publication_id IN (SELECT c.publication_id FROM merge_strandings c WHERE c.state='stranded' AND c.repository=$2 AND c.reported_reason IS DISTINCT FROM c.reason
    ORDER BY c.first_observed_at, c.publication_id LIMIT $1)
- RETURNING m.publication_id,m.repository,m.issue_number,m.pull_request,m.branch,m.reason,m.state`, limit)
+ RETURNING m.publication_id,m.repository,m.issue_number,m.pull_request,m.branch,m.reason,m.state`, limit, repository)
 	if err != nil {
 		return nil, err
 	}
@@ -272,9 +291,10 @@ var ErrSupersession = errors.New("merge supersession journal denied")
 // intent, and returns it with its replacement pull request when it is
 // retried; ok is false when there is none. The caller must check
 // MergeSupersessionLive immediately before each forge request and record
-// the outcome with FinishMergeSupersession.
+// the outcome with FinishMergeSupersession. Only a publication of the policy
+// repository (selection.Repository) is ever begun.
 func (db *DB) BeginMergeSupersession(ctx context.Context, selection MergeSelection) (MergeStranding, bool, error) {
-	args, ok := selection.args()
+	args, ok := selection.strandingArgs()
 	if !ok || db == nil {
 		return MergeStranding{}, false, ErrSupersession
 	}
@@ -288,7 +308,7 @@ func (db *DB) BeginMergeSupersession(ctx context.Context, selection MergeSelecti
 			return err
 		}
 		err := tx.QueryRowContext(ctx, `UPDATE merge_strandings m SET state='intent',started_at=clock_timestamp(),retry_at=NULL
- WHERE m.publication_id=(SELECT c.publication_id FROM merge_strandings c WHERE c.state='stranded'
+ WHERE m.publication_id=(SELECT c.publication_id FROM merge_strandings c WHERE c.state='stranded' AND c.repository=$7
    AND (c.retry_at IS NULL OR c.retry_at<=clock_timestamp())
    AND (c.reason='`+StrandedRetried+`' OR c.first_observed_at<=clock_timestamp()-interval '`+strconv.Itoa(int(StrandingSettle/time.Second))+` seconds')
    AND EXISTS(SELECT 1 FROM (`+strandedPublications+`) s WHERE s.publication_id=c.publication_id AND s.pull_request=c.pull_request AND s.branch=c.branch AND s.reason=c.reason)
@@ -303,7 +323,7 @@ func (db *DB) BeginMergeSupersession(ctx context.Context, selection MergeSelecti
 		if err != nil {
 			return err
 		}
-		if !s.valid() {
+		if !s.valid() || s.Repository != selection.Repository {
 			return ErrSupersession
 		}
 		found = true
@@ -330,10 +350,11 @@ func replacementArg(replacement int) any {
 // replacement (NULL-safe: a configuration stranding has none). A
 // configuration intent whose publication became retried, or a retried one
 // whose replacement changed, is no longer live: the forge checks were made
-// for the intent's reason and replacement only.
+// for the intent's reason and replacement only. An intent of another
+// repository than the policy's (a rotation during the send) is refused.
 func (db *DB) MergeSupersessionLive(ctx context.Context, selection MergeSelection, s MergeStranding) (bool, error) {
-	args, ok := selection.args()
-	if !ok || db == nil || !s.valid() {
+	args, ok := selection.strandingArgs()
+	if !ok || db == nil || !s.valid() || s.Repository != selection.Repository {
 		return false, ErrSupersession
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -342,11 +363,11 @@ func (db *DB) MergeSupersessionLive(ctx context.Context, selection MergeSelectio
 		return false, ErrSupersession
 	}
 	var live bool
-	err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM merge_strandings m WHERE m.publication_id=$7 AND m.pull_request=$8 AND m.branch=$9
- AND m.state='intent' AND m.started_at>clock_timestamp()-interval '`+strconv.Itoa(int(SupersessionIntentAge/time.Second))+` seconds'
- AND m.reason=$10
+	err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM merge_strandings m WHERE m.publication_id=$8 AND m.pull_request=$9 AND m.branch=$10
+ AND m.repository=$7 AND m.state='intent' AND m.started_at>clock_timestamp()-interval '`+strconv.Itoa(int(SupersessionIntentAge/time.Second))+` seconds'
+ AND m.reason=$11
  AND EXISTS(SELECT 1 FROM (`+strandedPublications+`) s WHERE s.publication_id=m.publication_id AND s.pull_request=m.pull_request AND s.branch=m.branch
-  AND s.reason=m.reason AND s.replacement IS NOT DISTINCT FROM $11::integer))`,
+  AND s.reason=m.reason AND s.replacement IS NOT DISTINCT FROM $12::integer))`,
 		append(args, s.PublicationID, s.PullRequest, s.Branch, s.Reason, replacementArg(s.Replacement))...).Scan(&live)
 	if err != nil {
 		return false, ErrSupersession

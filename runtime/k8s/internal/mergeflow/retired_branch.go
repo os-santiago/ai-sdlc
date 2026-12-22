@@ -16,7 +16,7 @@ import (
 
 // RetiredBranchJournal is the branch deletion journal (*store.DB).
 type RetiredBranchJournal interface {
-	NextRetiredBranch(context.Context) (store.RetiredBranch, bool, error)
+	NextRetiredBranch(context.Context, string) (store.RetiredBranch, bool, error)
 	RetiredBranchLive(context.Context, store.RetiredBranch) (bool, error)
 	FinishRetiredBranch(context.Context, store.RetiredBranch, string) error
 	ReadPublishedRecord(context.Context, string) (store.PublishedRecord, error)
@@ -60,7 +60,7 @@ func (r Runtime) RetiredBranches(ctx context.Context, journal RetiredBranchJourn
 	if p.Freeze {
 		return RetiredBranchIdle, nil
 	}
-	b, found, e := journal.NextRetiredBranch(ctx)
+	b, found, e := journal.NextRetiredBranch(ctx, p.Repository)
 	if e != nil {
 		return "", ErrMerge
 	}
@@ -90,7 +90,9 @@ func (r Runtime) RetiredBranches(ctx context.Context, journal RetiredBranchJourn
 		if e != nil {
 			return e
 		}
-		if current.Freeze {
+		// A rotation to another repository during the send stops it: the
+		// forge client now targets that repository.
+		if current.Freeze || current.Repository != b.Repository {
 			return errRetiredBranchStale
 		}
 		live, e := journal.RetiredBranchLive(ctx, b)
