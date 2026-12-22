@@ -25,15 +25,19 @@ preserved only by the `deprecated-github-actions-runtime-2026-11-14` tag.
 
 ## Progress is measured by the regression battery
 
-Progress is the trend of the fixed regression battery, not merge volume. Read
+Progress is the trend of the fixed regression battery, not merge volume. The
+rules and thresholds are in
 [docs/development/regression-watch.md](docs/development/regression-watch.md).
 
 - Before starting work, check that it moves the battery's success rate,
   protects it, or improves the regression watch. Otherwise it waits.
-- A regression (a rate below the previous interval, or a new stop reason) gets
-  a `regression` issue and outranks features.
-- Scope stays frozen (no new integrations, demos or surfaces) until the battery
-  holds for two weekly runs. Releases meet the exit criteria in that document.
+- A regression, as defined there (rules R1 to R3: an unsafe negative case, a
+  reliably delivered case failing twice, or a rate drop beyond the window), gets
+  a `regression` issue and outranks features. Time and cost alerts (R4 to R6)
+  are investigated too.
+- Scope stays frozen (no new integrations, demos or surfaces) until four
+  consecutive weekly runs show no regression. Releases meet the release plan's
+  exit criteria plus the conditions in that document.
 - Every failed run becomes an issue, a fix or a diagnostic before the retry.
 - Each working window closes more issues than it opens.
 
