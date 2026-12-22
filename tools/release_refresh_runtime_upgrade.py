@@ -36,6 +36,7 @@ VERSION = 'ai-sdlc.release-refresh-runtime-upgrade/v1'
 def targets(source, selection, upstream, approvals, render_source, render_target, compile_build, now, browser_ca_uid):
     """Images and renewed approvals only: the installed model upstream and
     every other installation value are unchanged (closed delta)."""
+    upstream_upgrade.refuse_recorded_ca(source['values'], 'Release refresh')
     upstream = validate_upstream(upstream)
     if source['values'].get('modelGateway') != gateway_values(upstream, recorded_answer_tokens(source['values'])):
         raise ValueError('Release refresh requires the exact recorded model upstream')

@@ -217,7 +217,7 @@ _CIDR = re.compile(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}')
 
 # How a team brings its own model endpoint (the required model step).
 BYO_MODEL_GUIDE = 'docs/operations/bring-your-own-model.md'
-PATH_FIELDS = ('codexAuthFile', 'modelUpstream', 'modelCredentialFile', 'projectManifest')
+PATH_FIELDS = ('codexAuthFile', 'modelUpstream', 'modelCredentialFile', 'modelUpstreamCaFile', 'projectManifest')
 BOOLEAN_FLAGS = (('independentReview', '--independent-review'), ('publication', '--publication'), ('merge', '--merge'),
                  ('reviewRepair', '--review-repair'), ('reviewVerdictReask', '--review-verdict-reask'),
                  ('verificationRepair', '--verification-repair'), ('admissionFeedback', '--admission-feedback'),
@@ -518,6 +518,8 @@ def validate(config):
         raise ValueError('install.deliveryRegistry and install.deliveryApproval require install.delivery')
     if spec.get('modelCredentialFile') and not spec.get('modelUpstream'):
         raise ValueError('install.modelCredentialFile requires install.modelUpstream')
+    if spec.get('modelUpstreamCaFile') and not spec.get('modelUpstream'):
+        raise ValueError('install.modelUpstreamCaFile requires install.modelUpstream')
     if spec.get('productionUrl') and not spec.get('flowConsole'):
         raise ValueError('install.productionUrl requires install.flowConsole')
     if config.get('configureImageRegistry') and (registry or {}).get('mode') != 'internal':
@@ -1398,6 +1400,11 @@ def load(path, action='up'):
         default_manifest_output(resolved, path)
         if action == 'up':
             check_bootstrap_paths(resolved, path)
+    if action == 'up' and 'modelUpstreamCaFile' in resolved['install']:
+        # Validated before the operator credential bootstrap or any other
+        # effect (#1594); status and down never read it.
+        import install_model_upstream_ca
+        install_model_upstream_ca.read_bundle(resolved['install']['modelUpstreamCaFile'])
     return resolved
 
 

@@ -590,6 +590,11 @@ modelGateway:
     seconds: 300
     # Optional Secret (key "credential") with the upstream API key.
     credentialSecret: ""
+    # Optional PEM CA certificates (https:// url only): rendered as the
+    # ConfigMap <fullname>-model-upstream-ca and the gateways' ONLY trust
+    # pool for the upstream (the system store is then not used for it).
+    # The installer validates it (--model-upstream-ca-file).
+    caBundle: ""
     # Send chat_template_kwargs.enable_thinking=false (llama.cpp/vLLM only).
     directAnswers: false
     # Optional: the upstream's largest request body in bytes (32768-16777216).

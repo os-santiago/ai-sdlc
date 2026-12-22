@@ -641,7 +641,7 @@ def apply_source_credential(values, kubectl, cluster_uid, repository, installer=
     return values
 
 
-def apply_model_upstream(values, path, credential=False):
+def apply_model_upstream(values, path, credential=False, ca_bundle=None):
     """Select a reviewed OpenAI-compatible model service at installation: the
     gateways use the openai adapter against one endpoint (plain HTTP to a
     private address, or HTTPS to a DNS name), and the executor and reviewer
@@ -649,7 +649,10 @@ def apply_model_upstream(values, path, credential=False):
     like the model-upstream runtime upgrade's. credential (an explicit
     --model-credential-file) wires the installer-owned bearer Secret; a
     document may also name that Secret to keep the one an earlier
-    installation created. Any other Secret name is refused."""
+    installation created. Any other Secret name is refused. ca_bundle (an
+    explicit --model-upstream-ca-file, install_model_upstream_ca.read_bundle)
+    becomes the gateways' only trust pool for an https:// upstream (#1594);
+    with plain HTTP it is refused."""
     import model_upstream_runtime_upgrade as upstreams
     with Path(path).open('rb') as source:
         raw = source.read(4097)
@@ -693,4 +696,9 @@ def apply_model_upstream(values, path, credential=False):
     # The benchmark's answer envelope follows the answer bound, so the derived
     # per-call timeout covers the longest answer the profile admits.
     values['modelGateway'] = upstreams.gateway_values(upstream, config['profile']['maxTokens'])
+    if ca_bundle is not None:
+        if not upstream['url'].startswith('https://'):
+            raise ValueError('--model-upstream-ca-file requires an https:// model upstream: a CA bundle only narrows '
+                             'HTTPS trust (see docs/operations/bring-your-own-model.md#private-ca-internal-endpoints)')
+        values['modelGateway']['upstream']['caBundle'] = ca_bundle['pem']
     return values

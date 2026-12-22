@@ -13,7 +13,10 @@ configured model?":
   reads it), so an endpoint that rejects the request shape or never proposes
   the read_file call first is refused at install instead of at rollout.
   Only a credential the operator passed to this process (--model-credential-file)
-  is sent; a credential that exists only in the cluster is never read.
+  is sent; a credential that exists only in the cluster is never read. With
+  a private CA bundle (``caBundle`` in the reviewed values,
+  --model-upstream-ca-file) the bundle is the probe's only trust pool, as it
+  is the gateways'.
 - ``gateway_states``: the model gateway containers' state in pod status (the
   termination message the gateway writes when its startup benchmark fails,
   or, from an older image, its last log lines through FallbackToLogsOnError).
@@ -35,6 +38,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+import install_model_upstream_ca
 
 REASON = 'model-upstream-unavailable'
 BENCHMARK_REASON = 'model-benchmark-failed'
@@ -90,9 +95,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _opener():
-    # Like the gateway: no proxy and no redirects, system TLS trust.
-    return urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
+def _opener(upstream=None):
+    # Like the gateway: no proxy and no redirects; system TLS trust, or only
+    # the installation's private CA bundle when it declares one (#1594).
+    handlers = [_NoRedirect(), urllib.request.ProxyHandler({})]
+    bundle = (upstream or {}).get('caBundle')
+    if bundle:
+        handlers.append(urllib.request.HTTPSHandler(context=install_model_upstream_ca.tls_context(bundle)))
+    return urllib.request.build_opener(*handlers)
 
 
 # (prefix kept, secret replaced): a bearer or basic scheme, a key=value or
@@ -299,7 +309,7 @@ def _probe(upstream, credential, limit, opener, clock):
                                      method='POST', headers=headers)
     started = clock()
     try:
-        with (opener or _opener()).open(request, timeout=limit) as response:
+        with (opener or _opener(upstream)).open(request, timeout=limit) as response:
             status = response.status
             body = response.read(BODY_LIMIT + 1)
     except urllib.error.HTTPError as error:
@@ -335,7 +345,7 @@ def _shape(upstream, headers, credential, left, opener, clock, started):
                                                                    bool(upstream.get('directAnswers')))).encode(),
                                      method='POST', headers=headers)
     try:
-        with (opener or _opener()).open(request, timeout=left) as response:
+        with (opener or _opener(upstream)).open(request, timeout=left) as response:
             status = response.status
             media = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
             if media == 'text/event-stream':
@@ -513,8 +523,9 @@ HINTS = {
 }
 CLASS_HINTS = {
     'name-resolution': 'this host cannot resolve the name: when only the cluster can, pass ' + SKIP_OPTION,
-    'tls': 'the certificate must be valid for the name and chain to a public CA in the system trust store '
-           '(a private CA is not supported)',
+    'tls': 'the certificate must be valid for the name and chain to a public CA in the system trust store; for '
+           'an endpoint whose certificate comes from a private (internal) CA, pass its CA certificates with '
+           + install_model_upstream_ca.OPTION,
     'timeout': 'no answer within the probe window: check the address, firewalls and that the model is loaded',
     'connection-refused': 'nothing listens at that address and port',
     'invalid-response': 'the answer is not an OpenAI Chat Completions response with a choices list',
@@ -528,8 +539,16 @@ CLASS_HINTS = {
 }
 
 
-def hint(result):
+# The tls remedy when the installation declares a private CA bundle.
+PRIVATE_CA_TLS_HINT = ('the certificate must be valid for the name and chain to a CA in '
+                       + install_model_upstream_ca.OPTION + ', which is the only trust pool for this endpoint: '
+                       'include the CA that issued the server certificate (its root or its issuing intermediate)')
+
+
+def hint(result, private_ca=False):
     """One remedy for a failed probe result, or None."""
+    if private_ca and result.get('errorClass') == 'tls':
+        return PRIVATE_CA_TLS_HINT
     status = result.get('httpStatus')
     if result.get('errorClass') == 'http-status' and status in HINTS:
         return HINTS[status]
@@ -572,7 +591,7 @@ def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=N
         credential = read_credential(credential_file)
     result = (probe_fn or probe)(upstream, credential)
     if result['status'] != 'reachable':
-        remedy = hint(result)
+        remedy = hint(result, private_ca=bool(upstream.get('caBundle')))
         raise ValueError('Model upstream unavailable (' + REASON + '): ' + describe(result)
                          + ('; likely cause: ' + remedy + ' (' + GUIDE + ')' if remedy else '')
                          + '; the model gateways would fail their startup benchmark and the rollout would time out. '
@@ -585,6 +604,9 @@ def plan_report(gateway_values, skip):
     """What local will check, without any network access."""
     upstream, needs_credential = target(gateway_values)
     report = {'url': upstream.get('url'), 'model': upstream.get('model')}
+    if upstream.get('caBundle'):
+        # The probe and the gateways trust only this bundle (#1594).
+        report['caBundle'] = install_model_upstream_ca.report(upstream['caBundle'])
     if skip:
         return dict(report, probe='skipped', reason='probe-skipped-by-operator')
     report.update(probe='before-chart', seconds=min(PROBE_SECONDS, int(upstream.get('seconds') or PROBE_SECONDS)))
