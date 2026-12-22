@@ -895,7 +895,8 @@ level.
 
 ## The profile
 
-Set `openshift.enabled: true` in the chart values. Then:
+Set `openshift.enabled: true` in the chart values. The installer does so with the
+OpenShift platform values overlay, `runtime/k8s/deploy/local/platforms/openshift.yaml`. Then:
 
 - The chart binds the `system:openshift:scc:nonroot-v2` ClusterRole, which
   grants nothing else, to two kinds of subject:
@@ -1035,8 +1036,8 @@ refuses to switch back to `ai-sdlc-offline` implicitly). An
 `runtimeClass` instead, so `./install.sh local --config FILE --platform
 openshift --kubeconfig ... --context ...` keeps it on every run; the file
 leaves out `platform`, which accepts only `kind` and `konflux`, and a
-conflicting `--runtime-class` is refused. It renders the chart with
-`openshift.enabled=true`.
+conflicting `--runtime-class` is refused. It renders the chart with the
+OpenShift platform values overlay (`runtime/k8s/deploy/local/platforms/openshift.yaml`).
 
 The model endpoint must be reachable from the cluster's pods, either at a
 literal private address or over HTTPS on a public DNS name on 443

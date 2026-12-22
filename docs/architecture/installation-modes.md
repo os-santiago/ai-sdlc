@@ -67,7 +67,7 @@ low risk and behaviour-preserving.
 |---|---|---|---|---|
 | E1 | `./install.sh` (`install.sh:1-33`) | Bootstraps a checkout, then `exec python3 tools/install.py` | env `AI_SDLC_INSTALL_REF`, `AI_SDLC_SOURCE_DIR` | `tools/install.py:984-1052` dispatches the subcommands |
 | E2 | `install.sh plan \| local [--platform kind]` | `plan` validates the options and prints a preview (a `helm template` of the runtime chart with the same value files) and returns before touching any cluster (`install.py:1623`, `:1698`). Only `local` creates the kind cluster (`runtime/k8s/deploy/local/kind.yaml`, `install.py:1774`), installs the gVisor runtime (`deploy/local/offline-runtime/*`, `install.py:1935`), then runs `helm upgrade --install` of the runtime chart with `deploy/local/values.yaml` + `profiles/<profile>.json` + the image lock + generated values (`install.py:2155-2165`). Optionally (`local`): Tekton CI, vulnerability intake, repository manager, dependency proxy, delivery, console | CLI flags (about 100, `install.py:1055-1149`) or `--config` = `spec/local-install.schema.json` (`tools/install_config.py`) | `install.py:_main` |
-| E3 | `install.sh plan \| local --platform openshift` | The same chart with `--set openshift.enabled=true` (`install.py:1458`, `:2163`) on an existing cluster (`openshift_install.connect`, `install.py:1751-1753`). The Tekton CI catalog is rewritten for OpenShift (`tekton_ci_install.openshift_ci_files`, `:749-828`) | CLI flags only: `install_config.py:47` refuses `platform: openshift` | `install.py` + `tools/openshift_install.py` |
+| E3 | `install.sh plan \| local --platform openshift` | The same chart with `--set openshift.enabled=true` (`install.py:1458`, `:2163`; since step 4 the overlay `deploy/local/platforms/openshift.yaml`) on an existing cluster (`openshift_install.connect`, `install.py:1751-1753`). The Tekton CI catalog is rewritten for OpenShift (`tekton_ci_install.openshift_ci_files`, `:749-828`) | CLI flags only: `install_config.py:47` refuses `platform: openshift` | `install.py` + `tools/openshift_install.py` |
 | E4 | `install.sh plan \| local --platform konflux` | The frozen Saferus supply-chain runtime | CLI or local-install config (`konflux`) | `install.py` + `konflux_runtime_install`, `build_runtime_install` |
 | E5 | `install.sh openshift up\|down\|status\|bridge-sync\|credentials` | OLM Subscriptions (Pipelines, sandboxed containers, KataConfig or a crun class), admin Group, installer ServiceAccount and roles, console Route prerequisites, production base image seed. Then it runs **E3** with derived flags, then the Ansible production role (`openshift_up.py:1-60`, `up()` `:3866`) | `spec/openshift-beta.schema.json` (`examples/openshift-beta.json`), hand-mapped to flags in `installer_args` (`openshift_up.py:1524-1588`) | `tools/openshift_up.py` (4958 lines), `openshift_installer_identity.py`, `openshift_bridge_egress.py`, `openshift_operator_credential.py` |
 | E6 | `install.sh quickstart` | Writes quickstart.json, install.json (local-install format) and a manifest copy, then runs plan, local and doctor. **kind only** | `quickstart.json` (a third schema) plus flags | `tools/install_quickstart.py:1-25` |
@@ -191,7 +191,9 @@ idioms and seven files.
 `install.py:1456-1458` and `:2159-2163` each assemble the same `-f` list, followed by
 `--set openshift.enabled=true`. The base values file says "Committed desired state for a local kind
 installation" (`runtime/k8s/deploy/local/values.yaml:1`) but is also used for OpenShift. The peculiar
-part has no file of its own to review.
+part has no file of its own to review. **Resolved in step 4:** `install.chart_value_files` assembles the
+one `-f` list, with the platform values overlay `runtime/k8s/deploy/local/platforms/<platform>.yaml`
+in place of the `--set` (section 6.3).
 
 **F8 (L): A dead OpenShift knob.** `openshift.route` (an admission-controller Route,
 `templates/route.yaml:1-21`) is never set by the installer or by `openshift up`. It coexists with
@@ -523,8 +525,8 @@ behaviour unless its description says otherwise.
 registry and the platform overlays exist. Every allowlist entry carries a one-line reason, and an entry
 that no longer matches anything fails, so each later step deletes the entries it resolves.
 
-- **T1** renders the runtime chart through the installer's own `install.py plan`: its value files, its
-  `--set openshift.enabled=true` and its preview values. The OpenShift side uses the flags that
+- **T1** renders the runtime chart through the installer's own `install.py plan`: its value files
+  (since step 4 the platform overlay replaces its `--set openshift.enabled=true`) and its preview values. The OpenShift side uses the flags that
   `openshift_up.installer_args` derives from an openshift-beta configuration. The kind side uses the same
   flags without the OpenShift-only ones (`KIND_EQUIVALENT`). The four scenarios are maintenance, delivery,
   delivery with the console Route, and the dependency stations. Differences are compared per object and
@@ -590,6 +592,35 @@ integer range up checks.
   unchanged (step 5 unifies them). The order of the generic switches and paths in the installer argv now
   follows the registry, which is `install.py`'s argparse order. The Nexus EULA notice in the plan is shown
   for `mode: nexus` only.
+
+### 6.3 Step 4 as implemented
+
+- **Overlays:** `runtime/k8s/deploy/local/platforms/{kind,konflux,openshift}.yaml`, one per `--platform`
+  choice, next to `values.yaml` and `profiles/`. Only `openshift.yaml` sets a value
+  (`openshift.enabled: true`). `kind.yaml` and `konflux.yaml` are empty on purpose, since kind and Konflux
+  run the chart defaults. The base keeps its path, `deploy/local/values.yaml`. Moving it to
+  `deploy/values/base.yaml` (section 4.2) is a rename that can follow without a render change.
+- **One value-file list:** `install.chart_value_files(platform, profile, images)` returns the base, the
+  profile, the platform overlay and the image lock, in that order; generated values follow them. Every
+  path that renders or installs the runtime chart uses it: `install.py plan` (the preview) and `local`,
+  so quickstart and `openshift up`, which run `install.py`, use it too, as do the kind verification
+  installers (`verify_publication_install`, `verify_review_install`). The Konflux prepared configuration
+  merges the overlay into its recorded `localValues`. The overlay is empty there, so its request digest
+  is unchanged. No installer path sets `openshift.enabled` outside the overlay.
+- **Render-identical:** every T1 scenario, kind and OpenShift, every profile on kind and OpenShift, and
+  the Konflux maintenance plan render byte-identical `helm template` output before and after.
+- **Recorded installations:** `helm get values` returns the same supplied values for
+  `-f platforms/openshift.yaml` as for `--set openshift.enabled=true`, and the empty kind and Konflux
+  overlays add nothing. The upgrade and preparation tools re-render from those values alone
+  (`bootstrap_prepare`, `runtime_upgrade_pause`, `initial_activation`). A release installed with the old
+  `--set` therefore re-renders identically, and upgrading it with the overlay records the same values.
+- **Tests:** `PlatformOverlayTests` in `tools/test_install_modes_contract.py` checks:
+  - one overlay per platform choice, with exactly the reviewed values;
+  - no profile or image lock sets an overlay key;
+  - no installer source sets `openshift.enabled` in code;
+  - plan and local pass the shared list, and no `--set`;
+  - the regression: for every scenario, the old `--set` recorded-values shape equals the new one, and
+    rendering it alone equals the installer's render.
 
 ---
 

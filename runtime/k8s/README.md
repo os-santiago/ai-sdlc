@@ -186,7 +186,7 @@ without a cluster:
 ```bash
 helm lint deploy/helm/ai-sdlc-k8s-runtime
 helm template deploy/helm/ai-sdlc-k8s-runtime
-helm template deploy/helm/ai-sdlc-k8s-runtime --set openshift.enabled=true
+helm template deploy/helm/ai-sdlc-k8s-runtime -f deploy/local/platforms/openshift.yaml
 ```
 
 `make helm-lint` wraps the first two. The installer's own rendering is

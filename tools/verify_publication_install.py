@@ -64,7 +64,7 @@ def main():
         public['authority']['policyJSON']=json.dumps(policy)
         with tempfile.NamedTemporaryFile(mode='w',suffix='.json') as file:
             json.dump(public,file);file.flush()
-            run([binaries['helm'],'upgrade','--install','ai-sdlc',install.CHART,'--kubeconfig',kubeconfig,'--namespace','ai-sdlc-runtime','-f',install.LOCAL/'values.yaml','-f',install.LOCAL/'profiles/verification.json','-f',lockpath,'-f',file.name,'--wait=legacy','--wait-for-jobs','--timeout','8m'])
+            run([binaries['helm'],'upgrade','--install','ai-sdlc',install.CHART,'--kubeconfig',kubeconfig,'--namespace','ai-sdlc-runtime',*install.chart_value_files('kind','verification',lockpath),'-f',file.name,'--wait=legacy','--wait-for-jobs','--timeout','8m'])
         expected='t' if enabled or args.merge else 'f'
         if args.merge:
             require(db("SELECT has_column_privilege('aisdlc_release_manager','merge_requests','state','UPDATE')")==('t' if enabled else 'f'),'Merge grant mismatch')

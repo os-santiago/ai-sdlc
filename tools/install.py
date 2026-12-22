@@ -59,6 +59,9 @@ import console_route_options
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
 CHART = ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime'
+# Platform values overlays: the only per-platform chart values, one file per
+# --platform (docs/architecture/installation-modes.md#42-one-rendering-path).
+PLATFORMS = LOCAL / 'platforms'
 COMPONENT_NAMES = {'intake': 'intake', 'admissionController': 'admission-controller',
                    'orchestrator': 'orchestrator', 'worker': 'worker',
                    'releaseManager': 'release-manager', 'relay': 'relay'}
@@ -1460,10 +1463,9 @@ def _main(argv, stack):
     if args.command == 'tools':
         print(json.dumps(binaries, indent=2))
         return 0
+    # The preview renders the same value files, platform overlay included, as local does.
     helm_args = [binaries['helm'], 'template', 'ai-sdlc', CHART, '--namespace', NAMESPACE,
-                 '-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
-                 # The preview renders the OpenShift profile as local does.
-                 *(['--set', 'openshift.enabled=true'] if args.platform == 'openshift' else [])]
+                 *chart_value_files(args.platform, args.profile, args.images)]
     execution_values = None
     if args.profile in ('candidate', 'verification'):
         import candidate_install
@@ -2166,12 +2168,10 @@ def _main(argv, stack):
         with explained_rollout(kubectl), gateway_fail_fast(kubectl, binaries['helm']):
             run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
                  '--kubeconfig', kubeconfig, '--kube-context', kube_context,
-                 '--namespace', NAMESPACE, '-f', LOCAL / 'values.yaml',
-                 '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
+                 '--namespace', NAMESPACE, *chart_value_files(args.platform, args.profile, args.images),
                  # Poll readiness during recovery rather than failing immediately
                  # on a Deployment's stale ProgressDeadlineExceeded condition.
-                 '-f', values.name, *(['--set', 'openshift.enabled=true'] if openshift else []),
-                 '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
+                 '-f', values.name, '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
     with explained_rollout(kubectl):
         run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
                        '--timeout', args.timeout])
@@ -2524,6 +2524,27 @@ def previous_repository_manager(state):
         return False
     return isinstance(report, dict) and isinstance(report.get('repositoryManager'), dict) \
         and 'mode' in report['repositoryManager']
+
+
+def chart_value_files(platform, profile, images):
+    """The committed `-f` value files of every runtime chart render and install,
+    in Helm precedence order: the shared base, the profile, the platform values
+    overlay and the image lock. Generated values follow them.
+
+    The overlay (runtime/k8s/deploy/local/platforms/<platform>.yaml) is the
+    only per-platform input. It replaces `--set openshift.enabled=true` and
+    records the same supplied value, so `helm get values` of a release
+    installed with either form re-renders identically (#1597 step 4)."""
+    return ['-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (profile + '.json'),
+            '-f', platform_overlay(platform), '-f', images]
+
+
+def platform_overlay(platform):
+    """The committed platform values overlay of an installer --platform."""
+    overlay = PLATFORMS / (platform + '.yaml')
+    if not overlay.is_file():
+        raise ValueError('No platform values overlay for ' + platform + ': ' + str(overlay))
+    return overlay
 
 
 def main(argv=None):
