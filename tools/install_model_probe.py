@@ -84,9 +84,10 @@ CREDENTIAL_OPTION = '--model-credential-file (OpenShift: install.modelCredential
 DOCS = 'docs/operations/model-gateway-adapters.md#model-upstream-availability'
 # The least of the probe window that must remain after a transient retry's
 # wait (the gateways keep 30 s of a real call's budget): a paced upstream's
-# 429 with a short Retry-After is retried inside the window, a long one is
-# not. Statuses, Retry-After bounds, the backoff ladder and the retry count
-# are the gateway's (upstream_policy).
+# 429 is retried inside the window, with its Retry-After as the least wait; a
+# Retry-After longer than what is left is not waited. Statuses, the backoff
+# ladder and the retry window are the gateway's (upstream_policy, issue
+# #1634).
 PROBE_RETRY_MIN_SECONDS = 5
 
 
@@ -373,8 +374,9 @@ class _Spent:
 def _exchange(opener, request, upstream, deadline, read, spent):
     """``read(response)`` of one request with the gateway's transient retry
     (upstream_policy): an HTTP 429, 502, 503, 504 or 529 answer is sent again
-    after its short Retry-After or the jittered backoff while at least
-    PROBE_RETRY_MIN_SECONDS of the window remain after the wait. A
+    after the jittered backoff, never less than its Retry-After, within the
+    gateway's retry window and while at least PROBE_RETRY_MIN_SECONDS of the
+    probe window remain after the wait. A
     connection-level failure is not retried: at install a wrong address or
     name must be named at once. Raises _Refused for an HTTP error answer."""
     def call(budget):

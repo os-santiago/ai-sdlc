@@ -801,6 +801,21 @@ class TokenTests(unittest.TestCase):
         totals = run_battery.aggregate_tokens(noisy)
         self.assertEqual((totals['transientRetries'], totals['retriedStatus'], totals['retryWaitSeconds']), (1, {}, 0.0))
 
+    def test_the_transient_bound_is_the_gateways(self):
+        # A call retried over the gateway's retry window (issue #1634) may
+        # retry past the five of the earlier fixed count: up to the
+        # gateway's own bound, which the runner keeps.
+        import importlib.util
+        path = Path(__file__).resolve().parents[2] / 'runtime' / 'k8s' / 'tools' / 'upstream_policy.py'
+        spec = importlib.util.spec_from_file_location('upstream_policy_for_battery', path)
+        policy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(policy)
+        self.assertEqual(run_battery.TRANSIENT_RETRIES_MAX, policy.TRANSIENT_RETRIES)
+        events = [{'event': 'model-call', 'outcome': 'ok', 'retried': value, 'retriedReason': 'backend', 'retriedStatus': 429,
+                   'retryWaitSeconds': 60.0} for value in (7, policy.TRANSIENT_RETRIES, policy.TRANSIENT_RETRIES + 1)]
+        totals = run_battery.aggregate_tokens(events)
+        self.assertEqual((totals['transientRetries'], totals['retriedStatus']), (7 + policy.TRANSIENT_RETRIES, {'429': 2}))
+
     def test_the_transient_retries_fixture_is_what_the_runner_writes(self):
         # fixtures/eval-report/transient-retries-battery.json (a golden
         # eval_report scenario) holds the tokens of its gateway events.

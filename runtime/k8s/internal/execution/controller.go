@@ -603,7 +603,10 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 				noChange = &d
 			}
 		}
-		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange)
+		// A worker the controller stopped after a failed model call keeps
+		// that call's stop with the observation (issue #1634), so the stop
+		// comment and the flow console can name the model provider.
+		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange, modelStopOf(modelStop))
 		if modelStop != nil && !recorded {
 			return record, modelStop
 		}

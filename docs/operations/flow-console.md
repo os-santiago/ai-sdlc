@@ -358,7 +358,15 @@ tooltips and the *Definitions* panel).
   10, issue #1327) reads `generation-stopped` with cause
   `generation-no-change` instead of `worker-exit-10`
   ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)); a
-  verification repair that did reads `repair-no-change`. When the stop
+  verification repair that did reads `repair-no-change`. A generation the
+  controller stopped after a model call failed
+  ([model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27))
+  reads the model call stop recorded with it (migration 0091, issue #1634)
+  instead of `worker-exit-27`: `model-provider-rate-limited` when the model
+  provider kept answering HTTP 429 past the gateway's retry window,
+  `model-provider`, `model-provider-request-too-large` or `model-deadline`;
+  an observation without one (an older worker, or a role provisioned before
+  the column grant) keeps `worker-exit-27`. When the stop
   recorded its operator-only [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
   (migration 0076, issue #1331), the flow carries `noChange` (`cause`, one of
   `step-or-call-budget-exhausted`, `baseline-tests-pass`, `writes-refused-by-policy-or-scope`,
@@ -1098,7 +1106,7 @@ ids it has not published before.
 | `execution_requests` | `waiting` (queued), `stale-wait`, `retried` (attempt > 1), `completed` (candidate captured), `stopped-safely` (stop reason, or `worker-exit-<code>` with an observed exit code; `repair-no-change` for a verification repair child that exited 10, SCC's no-change code, and `generation-no-change` for an initial generation, attempt 1, that exited 10: [no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)), `blocked` (`lease-lapsed`). A refused candidate capture (migration 0059) shows its stop reason `capture-<reason>` instead of `uncertain`, even after a step-budget exit: `repair-no-change` for a repair whose net tree is unchanged (`capture-repair-unchanged-tree`), `failed` for a refusal of the exported work (`capture-export-size`, `capture-external-review-declaration`, `capture-external-review-scope`, `capture-delta-build`), and `stopped-safely` for every other reason ([capture stops](executor-failure-diagnostics.md#candidate-capture-stops)) |
 | `execution_lifecycles` | `started` (claim), lifecycle `phase` on stops, `quarantined` (`cleanup-uncertain`), `degraded` (`cleanup-retried`) |
 | `execution_effects` | `progressed` for each acknowledged effect, with its duration |
-| `execution_failures` | the exit code of a stop (`worker-exit-22`, `worker-exit-25`), and on a `generation-no-change` stop the attributes `noChange` and `noChangeCounts`, its [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic) (columns `no_change_cause` and `no_change_counts`, migration 0076; a console role provisioned before their grant reads the stop without them) |
+| `execution_failures` | the exit code of a stop (`worker-exit-22`, `worker-exit-25`), and on a `generation-no-change` stop the attributes `noChange` and `noChangeCounts`, its [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic) (columns `no_change_cause` and `no_change_counts`, migration 0076; a console role provisioned before their grant reads the stop without them), and on a model-failure exit 27 its model call stop, as the diagnostic `model-<stop>` (column `model_stop`, migration 0091) |
 | `execution_candidates` | `changes` and `modelCalls` of the candidate, and `trace`, the counts of its [generation step trace](generation-step-trace.md) when it has one (column `generation_trace`, migration 0056) |
 | `execution_models`, `model_calls` | generator model calls: `progressed` with latency, `degraded` for a non-200 status or an `ambiguous` or `stopped` call |
 | `verification_requests`, `verification_effects` | verification `waiting`, `started`, `progressed`, `completed`, `failed` (`comparison-failed`, `rejected`) or `stopped-safely` (`expired`, `revoked`, `uncertain`), `quarantined` (`cleanup-uncertain`) |
@@ -1640,6 +1648,18 @@ ready.
   `findings` attributes; `/api/factory` stays `ai-sdlc.flow-factory/v1` and
   only gains the optional `flows[].reviewFindings`, so the eval-report
   fixtures are unchanged.
+- **Migration `0091_model_stop_diagnostic.sql`** adds the nullable
+  `model_stop` column to `execution_failures` (issue #1634): the model call
+  stop a [model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27)
+  followed, from a fixed set. It adds no table, role or policy. Role
+  provisioning extends the worker's column insert grant and grants the
+  console and the release manager the column. The configuration upgrade
+  fence admits a source without it by its own reviewed list
+  (`store.ModelStopDiagnosticMigrations`). A console whose role predates the
+  grant reads every stop as before (`worker-exit-27`). The event contract
+  stays v3 and `/api/factory` stays `ai-sdlc.flow-factory/v1`: only the
+  diagnostic and cause of such a stop change, to `model-<stop>`, so the
+  eval-report fixtures are unchanged.
 - **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the
   `/api/snapshot` document is `ai-sdlc.flow-snapshot/v2`; v1 fixtures still
   replay.

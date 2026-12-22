@@ -97,7 +97,9 @@ GUARD_RETRIES = ('degenerateRetries', 'rewriteRetries', 'copyRetries', 'deleteRe
 # limit is the upstream's doing, a guard retry the model's. A failed attempt's
 # tokens, if the upstream spent any, are not logged either.
 TRANSIENT_RETRY = 'retried'
-TRANSIENT_RETRIES_MAX = 16
+# upstream_policy.TRANSIENT_RETRIES: since the retry window (issue #1634) a
+# call may retry more than the five times of the earlier fixed count.
+TRANSIENT_RETRIES_MAX = 32
 RETRY_WAIT_MAX = 3600
 
 

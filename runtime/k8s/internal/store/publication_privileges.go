@@ -58,7 +58,9 @@ var stopFeedbackSenderPrivileges = []string{
 	`GRANT SELECT ON stop_feedback TO aisdlc_release_manager`,
 	`GRANT INSERT(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at) ON stop_feedback TO aisdlc_release_manager`,
 	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON stop_feedback TO aisdlc_release_manager`,
-	`GRANT SELECT(request_id,exit_code) ON execution_failures TO aisdlc_release_manager`,
+	// The model call stop of a model-failure exit (migration 0091) names the
+	// model provider as a generation stop's cause (issue #1634).
+	`GRANT SELECT(request_id,exit_code,model_stop) ON execution_failures TO aisdlc_release_manager`,
 	// A lane planned after the stop (a relabel) makes the stop stale.
 	`GRANT SELECT(created_at) ON work_items TO aisdlc_release_manager`,
 	// A refused verification's decide reason and already-satisfied detail

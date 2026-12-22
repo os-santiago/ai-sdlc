@@ -715,6 +715,27 @@ class ChartTests(unittest.TestCase):
             refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(upstream, maxRequestBytes=bad)}})
             self.assertNotEqual(refused.returncode, 0, bad)
 
+    def test_the_retry_window_reaches_both_gateways_and_is_bounded(self):
+        # #1634: one chart setting for every installation mode; both
+        # adapter gateways get it, the agent-cli gateway (no upstream retry)
+        # does not, and absent it the gateway keeps its own 60 s.
+        upstream = {'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'm', 'cidr': '10.89.0.1/32', 'port': 18090}
+        review = {'enabled': True, 'configJSON': '{}'}
+        def env(docs, deployment):
+            pod = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == deployment)['spec']['template']['spec']
+            return {e['name']: e.get('value') for e in next(c for c in pod['containers'] if c['name'] == 'model-gateway').get('env', [])}
+        for values, expected in (({}, '60'), ({'retryWindowSeconds': 0}, '0'), ({'retryWindowSeconds': 180}, '180')):
+            rendered, docs = self.sandbox_docs({'modelGateway': dict(values, adapter='openai', upstream=upstream), 'review': review})
+            self.assertEqual(rendered.returncode, 0, rendered.stderr)
+            for deployment in ('ai-sdlc-worker', 'ai-sdlc-verifier'):
+                self.assertEqual(env(docs, deployment)['AI_SDLC_MODEL_RETRY_WINDOW_SECONDS'], expected, values)
+        cli, _ = self.sandbox_docs({'review': review})
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertNotIn('AI_SDLC_MODEL_RETRY_WINDOW_SECONDS', cli.stdout)
+        for bad in (-1, 601, '60', 1.5):
+            refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': upstream, 'retryWindowSeconds': bad}})
+            self.assertNotEqual(refused.returncode, 0, bad)
+
     def test_model_gateways_report_their_exit_reason_as_the_termination_message(self):
         # #1103: kubectl describe and the installer's rollout failure report
         # read the gateway's one-line exit reason (or an older image's last

@@ -571,3 +571,61 @@ func TestSenderBodyExcludesPrivateFailureData(t *testing.T) {
 		}
 	}
 }
+
+// Issue #1634: a generation stopped after a model call failed at the model
+// provider names the provider as the cause, in fixed words, from the model
+// call stop recorded with the model-failure exit. A rate limit is named
+// apart; a stop that is not the provider's (deadline), an unknown value or a
+// failed read leaves the cause out, and the comment is still sent.
+func TestSenderNamesTheModelProviderAsAGenerationStopsCause(t *testing.T) {
+	work := "2d7e5f3c-4a6b-4c8d-9e0f-1a2b3c4d5e6f"
+	stopped := store.StopCandidate{Repository: "o/r", IssueNumber: 31, WorkItem: work, Attempt: 1, IntakeGeneration: 4,
+		Stage: store.StopStageGeneration, StopReason: "uncertain", ExitCode: code(candidate.ModelFailureExitCode), StoppedAt: time.Unix(1_800_000_000, 0)}
+	for name, c := range map[string]struct {
+		outcome store.StopFeedbackOutcome
+		readErr error
+		want    string
+	}{
+		"rate-limited": {outcome: store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"}, want: "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) for longer than the installation's retry window"},
+		"provider":     {outcome: store.StopFeedbackOutcome{ModelStop: "provider"}, want: "Cause: a model call to the model provider failed or did not answer in time (`model-provider`)."},
+		"too-large":    {outcome: store.StopFeedbackOutcome{ModelStop: "provider-request-too-large"}, want: "`model-provider-request-too-large`"},
+		"deadline":     {outcome: store.StopFeedbackOutcome{ModelStop: "deadline"}},
+		"unknown":      {outcome: store.StopFeedbackOutcome{ModelStop: "provider-exploded"}},
+		"none":         {},
+		"read-failure": {outcome: store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"}, readErr: errors.New("denied")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			journal := &fakeJournal{candidates: []store.StopCandidate{stopped}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: c.outcome}, outcomeErr: c.readErr}
+			writer := &fakeCommenter{id: 5}
+			sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+			outcome, err := sender.Step(context.Background())
+			if err != nil || outcome != "sent" || writer.calls != 1 || journal.recorded[0].Stop != GenerationStopped {
+				t.Fatal(outcome, err, writer.calls, journal.recorded)
+			}
+			if !strings.Contains(writer.body, "Stop: `generation-stopped`.") {
+				t.Fatal(writer.body)
+			}
+			if c.want == "" {
+				if strings.Contains(writer.body, "Cause:") {
+					t.Fatalf("cause named for %s:\n%s", name, writer.body)
+				}
+				return
+			}
+			if !strings.Contains(writer.body, c.want) || len(writer.body) > admissionfeedback.MaxBody {
+				t.Fatalf("missing %q in\n%s", c.want, writer.body)
+			}
+		})
+	}
+	// Only the generation-stopped template carries the cause.
+	row := store.StopFeedback{Repository: "o/r", IssueNumber: 31, WorkItem: work, Attempt: 1, IntakeGeneration: 4, Stage: store.StopStageGeneration,
+		Stop: GenerationNoChange, StoppedAt: time.Unix(1_800_000_000, 0)}
+	body, err := Render(row, store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"})
+	if err != nil || strings.Contains(body, "Cause:") {
+		t.Fatal(err, body)
+	}
+	for _, stop := range store.ModelStops {
+		if line := ModelStopLine(stop); (line == "") != (stop == "deadline") {
+			t.Fatal("model stop cause", stop, line)
+		}
+	}
+}

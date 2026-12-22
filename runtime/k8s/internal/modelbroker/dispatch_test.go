@@ -151,7 +151,7 @@ func TestBrokerConcurrentDeliveryInvokesAndPublishesOnce(t *testing.T) {
 }
 
 func TestBrokerProviderFailuresNeverRetryOrPublish(t *testing.T) {
-	for _, kind := range []string{"status", "too-large", "redirect", "oversized", "headers", "broken", "invalid-json", "invalid-utf8", "wrong-role"} {
+	for _, kind := range []string{"status", "too-large", "rate-limited", "redirect", "oversized", "headers", "broken", "invalid-json", "invalid-utf8", "wrong-role"} {
 		t.Run(kind, func(t *testing.T) {
 			var calls, published, redirected atomic.Int32
 			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { redirected.Add(1) }))
@@ -167,6 +167,12 @@ func TestBrokerProviderFailuresNeverRetryOrPublish(t *testing.T) {
 					// The gateway: the request does not fit the upstream (#1015).
 					w.WriteHeader(413)
 					w.Write([]byte(`{"error":{"message":"upstream request too large"}}`))
+				case "rate-limited":
+					// The gateway: the upstream still answered 429 once its
+					// retry window was spent (#1634).
+					w.Header().Set(ModelFailureHeader, RateLimitedFailure)
+					w.WriteHeader(502)
+					w.Write([]byte(`{"error":{"message":"completion backend unavailable"}}`))
 				case "redirect":
 					w.Header().Set("Location", target.URL+"/credential-trap")
 					w.WriteHeader(307)
@@ -196,6 +202,9 @@ func TestBrokerProviderFailuresNeverRetryOrPublish(t *testing.T) {
 			stage := "provider"
 			if kind == "too-large" {
 				stage = "provider-request-too-large"
+			}
+			if kind == "rate-limited" {
+				stage = "provider-rate-limited"
 			}
 			if !errors.Is(err, ErrUncertain) || !result.DispatchAttempted || result.HandoffConfirmed || result.FailureStage != stage || !ModelFailureStage(result.FailureStage) {
 				t.Fatalf("failure: %+v %v", result, err)
