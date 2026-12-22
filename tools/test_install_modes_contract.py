@@ -18,6 +18,12 @@ that no longer matches anything (a step that closes a gap deletes its entry).
   section (openshift_up.installer_args) and quickstart, or is named in that
   surface's UNREACHABLE allowlist. The fixtures set every (nested) schema
   property and are valid documents of their schemas.
+- T3 registry = installer and schemas: the option registry
+  (tools/install_options.py) lists exactly install.py's options with their
+  kind and default, and its LocalInstallation and openshift-beta fields are
+  exactly the schemas' properties, with the same integer bounds and grammars
+  (step 2). T2 also checks that the registry declares what each surface
+  reaches.
 - T4 defaults parity: the same desired installation yields the same
   effective options from local --config, quickstart and openshift up, except
   DEFAULT_DIFFERENCES.
@@ -45,9 +51,11 @@ from unittest.mock import patch
 
 import yaml
 
+import candidate_install
 import delivery_registry
 import install
 import install_config
+import install_options
 import install_quickstart
 import openshift_admission
 import openshift_manifests
@@ -466,7 +474,20 @@ OPENSHIFT_INSTALL = {
     'productionUrl': 'https://production.example.com/', 'timeout': '20m',
     'repositoryManager': {'mode': 'nexus', 'acceptTerms': True, 'egressCIDRs': ['203.0.113.0/24']},
     'dependencyProxy': 'maven', 'externalReviewRepair': {'actors': ['coderabbitai'], 'resolveNotApplicable': True},
-    'dependencyCacheWarm': {'enabled': True, 'seconds': 600, 'ciSeconds': 600, 'required': True}}
+    'dependencyCacheWarm': {'enabled': True, 'seconds': 600, 'ciSeconds': 600, 'required': True},
+    'deliveryApprovalTimeoutHours': 48, 'deliveryImages': 'delivery-images.json', 'consoleImages': 'console-images.json',
+    'tektonCIPipelinesOperatorUser': 'system:serviceaccount:openshift-operators:openshift-pipelines-operator',
+    'tektonCIRepositories': [MANIFEST_REPOSITORY, 'os-santiago/ai-sdlc'], 'tektonCICandidatePods': 2,
+    'tektonCIFetchPods': 2, 'dependencyOverlaySize': '4Gi', 'dependencyOverlayWait': 1500,
+    'dependencyCacheAutoSize': '16Gi', 'dependencyCacheAutoWait': 1800}
+# The second configuration uses an existing repository manager (mode
+# external); the dependency overlay does not take its credential yet.
+OPENSHIFT_INSTALL_EXTERNAL = {
+    key: value for key, value in OPENSHIFT_INSTALL.items()
+    if key not in ('dependencyOverlay', 'dependencyOverlaySize', 'dependencyOverlayWait')}
+OPENSHIFT_INSTALL_EXTERNAL['repositoryManager'] = {
+    'mode': 'external', 'url': 'https://nexus.example.com/repository/maven-public/',
+    'credentialFile': 'repository-manager.txt', 'egressCIDRs': ['10.20.0.0/24']}
 OPENSHIFT_ROUTE = dict(ROUTE, cookieSecret='ai-sdlc-flow-console-proxy', host='console.apps.example.com',
                        apiServerCIDRs=['10.0.0.1/32'], cookieExpireHours=8)
 OPENSHIFT_STORAGE = {'storageClass': 'lvms-vg1', 'sharedStorageClass': 'nfs-rwx'}
@@ -476,7 +497,8 @@ def openshift_configurations():
     common = dict(console={'route': dict(OPENSHIFT_ROUTE)}, storage=dict(OPENSHIFT_STORAGE),
                   admins={'group': 'ai-sdlc-admins', 'users': []})
     administrator = openshift_config(copy.deepcopy(OPENSHIFT_INSTALL), installerIdentity={'mode': 'kubeconfig'}, **common)
-    service_account = openshift_config(copy.deepcopy(OPENSHIFT_INSTALL), installerIdentity={'mode': 'serviceaccount'}, **common)
+    service_account = openshift_config(copy.deepcopy(OPENSHIFT_INSTALL_EXTERNAL), installerIdentity={'mode': 'serviceaccount'},
+                                       **common)
     # Set by up --refresh-model-credential after validation, never in the file.
     service_account['refreshModelCredential'] = True
     return administrator, service_account
@@ -513,7 +535,6 @@ KIND_PROVISIONING = 'kind cluster provisioning or the host model bridge (F12; st
 LOCAL_NO_OPENSHIFT = 'LocalInstallation v1 refuses platform openshift (F1; step 8, installation document v2)'
 LOCAL_GAP = 'GAP F1: LocalInstallation v1 holds 25 fields (step 8, installation document v2)'
 LOCAL_CREDENTIAL = 'credential paths stay CLI flags in LocalInstallation; openshift-beta records them (F3; step 8)'
-OPENSHIFT_GAP = 'GAP F2: openshift-beta cannot express it, with no platform reason (step 2, option registry)'
 QUICKSTART_SUBSET = 'quickstart is a guided first install on kind with a fixed delivery bundle (step 8 makes it write v2)'
 QUICKSTART_NOT_KIND = 'quickstart installs on kind only; an OpenShift option does not apply'
 QUICKSTART_ADVANCED = 'GAP: quickstart offers no way to enable it; edit install.json or use local (step 8)'
@@ -527,7 +548,8 @@ OPENSHIFT_OPTIONS = ('--kubeconfig', '--context', '--admin-group', '--admin-user
                      '--console-route', '--console-route-group', '--console-route-proxy-image',
                      '--console-route-cookie-secret', '--console-route-host', '--console-route-oauth-cidr',
                      '--console-route-api-cidr', '--console-route-cookie-expire-hours')
-# Options none of the surfaces below expresses yet (F2 on OpenShift).
+# Feature options only the OpenShift beta install section expresses (F2 closed
+# there by step 2; LocalInstallation and quickstart follow in step 8).
 FEATURE_GAPS = ('--repository-manager-url', '--tekton-ci-candidate-pods', '--tekton-ci-fetch-pods',
                 '--tekton-ci-repository', '--dependency-overlay-size', '--dependency-overlay-wait',
                 '--dependency-cache-auto-size', '--dependency-cache-auto-wait', '--delivery-approval-timeout-hours',
@@ -565,9 +587,6 @@ UNREACHABLE = {
         '--config': DOCUMENT, '--configure-host': HOST, '--refresh-github-credential': ROTATION,
         **dict.fromkeys(KONFLUX_OPTIONS, KONFLUX),
         **dict.fromkeys(KIND_OPTIONS, KIND_PROVISIONING),
-        '--tekton-ci-pipelines-operator-user': OPENSHIFT_GAP + '; an OpenShift-only option',
-        '--repository-manager-credential-file': OPENSHIFT_GAP + ' (with --repository-manager-url)',
-        **dict.fromkeys(FEATURE_GAPS, OPENSHIFT_GAP),
     },
     'quickstart (install.json + cli_options)': {
         '--config': DOCUMENT, '--configure-host': HOST,
@@ -636,13 +655,25 @@ class OptionReachabilityTests(unittest.TestCase):
                 self.assertEqual(sorted(set(allowlist) - options), [],
                                  'install.py no longer has these options: delete the entries')
 
+    def test_the_option_registry_declares_what_each_surface_reaches(self):
+        # tools/install_options.py is the source of truth: a surface that
+        # starts or stops reaching an option changes its registry entry.
+        declared = {'LocalInstallation (install_config)': 'local',
+                    'openshift-beta install (openshift_up.installer_args)': 'openshift',
+                    'quickstart (install.json + cli_options)': 'quickstart'}
+        for surface, reached in self.surfaces().items():
+            with self.subTest(surface=surface):
+                self.assertEqual(sorted(option.flag for option in install_options.OPTIONS
+                                        if getattr(option, declared[surface])), sorted(reached))
+
     def test_the_fixtures_cover_every_field_of_each_surface(self):
         # Otherwise a new config field, nested ones included, would not be
         # exercised by the test above.
         local = json.loads((ROOT / 'spec/local-install.schema.json').read_text())
         self.assertEqual(fixture_fields(LOCAL_DOCUMENTS, local), schema_fields(local))
         beta = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())['properties']
-        self.assertEqual(fixture_fields([OPENSHIFT_INSTALL], beta['install']), schema_fields(beta['install']))
+        self.assertEqual(fixture_fields([OPENSHIFT_INSTALL, OPENSHIFT_INSTALL_EXTERNAL], beta['install']),
+                         schema_fields(beta['install']))
         route = beta['console']['properties']['route']
         self.assertEqual(fixture_fields([OPENSHIFT_ROUTE], route),
                          schema_fields(route) - {'prepare', 'members'})   # up's own Route preparation, not installer options
@@ -653,9 +684,10 @@ class OptionReachabilityTests(unittest.TestCase):
 
     def test_a_fixture_missing_a_nested_field_is_caught(self):
         install_schema = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())['properties']['install']
-        fixture = copy.deepcopy(OPENSHIFT_INSTALL)
-        del fixture['dependencyCacheWarm']['enabled']
-        self.assertEqual(schema_fields(install_schema) - fixture_fields([fixture], install_schema),
+        fixture, external = copy.deepcopy(OPENSHIFT_INSTALL), copy.deepcopy(OPENSHIFT_INSTALL_EXTERNAL)
+        for document in (fixture, external):
+            del document['dependencyCacheWarm']['enabled']
+        self.assertEqual(schema_fields(install_schema) - fixture_fields([fixture, external], install_schema),
                          {'dependencyCacheWarm.enabled'})
         # A free-form map (no declared properties) contributes only its key.
         self.assertIn('tektonCINodeSelector', fixture_fields([fixture], install_schema))
@@ -676,6 +708,112 @@ class OptionReachabilityTests(unittest.TestCase):
             config = {key: value for key, value in config.items() if key != 'refreshModelCredential'}
             with self.subTest(installerIdentity=config['installerIdentity']['mode']):
                 jsonschema.Draft202012Validator(beta).validate(config)
+
+
+# --- T3: registry = installer and schemas ---------------------------------
+
+def option_kind(action):
+    """The registry kind of an argparse action."""
+    if isinstance(action, argparse._StoreTrueAction):
+        return install_options.FLAG
+    if isinstance(action, argparse._AppendAction):
+        return install_options.LIST
+    if action.choices is not None:
+        return install_options.CHOICE
+    return {int: install_options.INT, Path: install_options.PATH, None: install_options.STR}[action.type]
+
+
+def schema_property(schema, path):
+    """The schema of a dotted property path, or None."""
+    for key in path.split('.'):
+        schema = schema.get('properties', {}).get(key)
+        if schema is None:
+            return None
+    return schema
+
+
+class OptionRegistryTests(unittest.TestCase):
+    """T3: tools/install_options.py is the source of truth for the options."""
+
+    def test_the_registry_lists_every_installer_option_with_its_kind_and_default(self):
+        actions = installer_options()
+        self.assertEqual(sorted(install_options.BY_FLAG), sorted(actions),
+                         'Add the option to tools/install_options.py (or delete its entry)')
+        for flag, action in actions.items():
+            option = install_options.BY_FLAG[flag]
+            with self.subTest(flag=flag):
+                self.assertEqual(option.kind, option_kind(action))
+                self.assertEqual(option.default, action.default)
+                self.assertEqual(install_options.dest(option), action.dest)
+
+    def test_the_local_installation_fields_are_the_registry_fields(self):
+        schema = json.loads((ROOT / 'spec/local-install.schema.json').read_text())
+        self.assertEqual(set(schema['properties']) - {'apiVersion', 'kind'}, set(install_options.local_fields()))
+        self.assertEqual(set(install_config.FIELDS), set(schema['properties']) - {'apiVersion', 'kind'})
+        self.assertEqual(set(install_config.REQUIRED), set(schema['required']) - {'apiVersion', 'kind'})
+
+    def test_the_openshift_fields_are_the_registry_fields(self):
+        schema = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())
+        install_schema = schema['properties']['install']
+        self.assertEqual(set(install_schema['properties']), install_options.install_fields())
+        self.assertEqual(openshift_up.INSTALL_FIELDS, install_options.install_fields())
+        for option in install_options.OPTIONS:
+            path = option.openshift
+            if path is None or path.startswith(('up --', 'fixed: ')):
+                continue
+            with self.subTest(flag=option.flag):
+                self.assertIsNotNone(schema_property(schema, path), path + ' is not an openshift-beta property')
+        expected = {install_options.FLAG: 'boolean', install_options.INT: 'integer', install_options.STR: 'string',
+                    install_options.PATH: 'string', install_options.LIST: 'array'}
+        for option in install_options.OPTIONS:
+            if not option.generic:
+                continue
+            field = schema_property(schema, option.openshift)
+            with self.subTest(flag=option.flag):
+                self.assertEqual(field.get('type'), expected[option.kind])
+                if option.kind == install_options.INT:
+                    self.assertEqual((field['minimum'], field['maximum']), option.bounds)
+
+    def test_the_generic_fields_carry_the_installer_rules(self):
+        import dependency_cache_auto_install
+        import dependency_overlay_install
+        bounds = install_options.integer_bounds()
+        installer = {'generationToolCalls': (candidate_install.MIN_TOOL_CALLS, candidate_install.MAX_TOOL_CALLS),
+                     'generationToolSeconds': (candidate_install.MIN_TOOL_SECONDS, candidate_install.MAX_TOOL_SECONDS),
+                     'dependencyOverlayWait': (dependency_overlay_install.MIN_WAIT, dependency_overlay_install.MAX_WAIT),
+                     'dependencyCacheAutoWait': (dependency_cache_auto_install.MIN_WAIT,
+                                                 dependency_cache_auto_install.MAX_WAIT),
+                     'tektonCICandidatePods': (1, tekton_ci_install.MAX_PODS),
+                     'tektonCIFetchPods': (1, tekton_ci_install.MAX_PODS)}
+        for field, rule in installer.items():
+            self.assertEqual(bounds[field], rule, field)
+        install_schema = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())['properties']['install']
+        self.assertEqual(set(openshift_up.STRING_PATTERNS), {field for field, _ in openshift_up.STRING_FLAGS})
+        self.assertEqual(set(openshift_up.LIST_PATTERNS), {field for field, _ in openshift_up.LIST_FLAGS})
+        for field, pattern in openshift_up.STRING_PATTERNS.items():
+            self.assertEqual(install_schema['properties'][field]['pattern'], '^' + pattern.pattern + '$', field)
+        for field, (pattern, most, longest) in openshift_up.LIST_PATTERNS.items():
+            items = install_schema['properties'][field]
+            self.assertEqual((items['items']['pattern'], items['maxItems'], items['items']['maxLength']),
+                             ('^' + pattern.pattern + '$', most, longest), field)
+        # Every refinement names a generic field and a boolean feature.
+        generic = {field for kind in install_options.KINDS for field, _ in install_options.generic(kind)}
+        features = {field for field, _ in openshift_up.BOOLEAN_FLAGS}
+        for field, feature in openshift_up.REFINES.items():
+            self.assertIn(field, generic)
+            self.assertIn(feature, features)
+
+    def test_the_quickstart_answers_exist(self):
+        answers = set(install_quickstart.REQUIRED) | set(install_quickstart.OPTIONAL)
+        for option in install_options.OPTIONS:
+            answer = option.quickstart
+            if answer is None or answer.startswith('fixed: '):
+                continue
+            with self.subTest(flag=option.flag):
+                if answer == install_options.DELIVERY_BUNDLE:
+                    self.assertIn(option.local, install_quickstart.PROFILES['delivery'])
+                else:
+                    self.assertIn(answer, answers)
 
 
 # --- T4: defaults parity ----------------------------------------------------

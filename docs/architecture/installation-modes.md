@@ -116,6 +116,8 @@ cost or confusing behaviour. **L** = cosmetic.
   (`tools/test_openshift_up_install.py:634`), not against the installer's options.
 
 **F2 (H): Installer options that `openshift-beta.json` cannot express, with no platform reason.**
+Resolved on OpenShift by step 2 (section 6.2); the LocalInstallation and quickstart gaps remain until
+step 8.
 Computed by diffing the `add_argument` flags in `install.py` with the flags `openshift_up.py` can emit.
 Missing, among others:
 - `--repository-manager-url` and `--repository-manager-credential-file`: an existing enterprise
@@ -551,6 +553,43 @@ that no longer matches anything fails, so each later step deletes the entries it
 T1 and the Helm producer of T5 need `helm`. The installer workflow sets
 `AI_SDLC_INSTALL_MODES_REQUIRE_RENDER=1`, so a missing `helm` fails there instead of skipping. The
 inventory-remediation and ansible workflows run T5 when the demo stack or the production role changes.
+
+### 6.2 Step 2 as implemented
+
+`tools/install_options.py` is the option registry, as data. Each entry holds one `install.py` option:
+its flag, kind (`flag`, `int`, `str`, `path`, `choice`, `list`) and argparse default, and how each
+surface expresses it. That is its LocalInstallation field, its openshift-beta path, and its quickstart
+answer. For `openshift up` it also records whether the flag is derived mechanically from one `install`
+field (`generic`), whether it goes to `local` only and never to the offline plan (`local_only`), and the
+integer range up checks.
+
+- **Derived from the registry:** `install_config`'s field-to-option mapping, its optional fields and
+  its non-string fields; `openshift_up`'s `PATH_FIELDS`, `BOOLEAN_FLAGS`, `INTEGER_FLAGS`,
+  `STRING_FLAGS`, `LIST_FLAGS`, `INTEGER_BOUNDS`, `INSTALL_FIELDS` and `LOCAL_ONLY`. A new generic
+  `install` field therefore needs only a registry entry plus its schema property. The nested objects
+  (`repositoryManager`, `deliveryRegistry`, `externalReviewRepair`, `dependencyCacheWarm`,
+  `vulnerabilityIntake`) keep their hand-written translation, and the registry names the path of each of
+  their options.
+- **Checked against the registry (T3):** `install.py`'s parser (the same flags, kinds, defaults and
+  destinations); both schemas' properties; the integer bounds, size and user grammars against the
+  installer modules' constants; and the quickstart answers. T2 also requires that the registry declares
+  exactly what each surface reaches.
+- **Not generated yet:** argparse (with its help texts) and the JSON schemas. This is the smallest step
+  that makes the registry authoritative: a drift in either direction fails a test. Generating them can
+  follow without changing the registry's shape.
+- **F2 closed on OpenShift:** every installer option without a platform reason is now an openshift-beta
+  field. `repositoryManager` takes `mode: external` with `url`, `credentialFile` (local only) and
+  `egressCIDRs`. The flat fields are `tektonCICandidatePods`, `tektonCIFetchPods`,
+  `tektonCIRepositories`, `tektonCIPipelinesOperatorUser`, `dependencyOverlaySize`,
+  `dependencyOverlayWait`, `dependencyCacheAutoSize`, `dependencyCacheAutoWait`,
+  `deliveryApprovalTimeoutHours`, `deliveryImages` and `consoleImages`. They are flat because
+  `tektonCI`, `dependencyOverlay`, `dependencyCacheAuto` and `deliveryApproval` are already booleans in
+  v1; the v2 document (step 8) can nest them. Each one requires the feature it refines (`REFINES`), and
+  is checked before anything runs. The installer's offline plan then validates the derived flags.
+- **Behaviour:** existing configurations derive the same flags with the same values, and defaults are
+  unchanged (step 5 unifies them). The order of the generic switches and paths in the installer argv now
+  follows the registry, which is `install.py`'s argparse order. The Nexus EULA notice in the plan is shown
+  for `mode: nexus` only.
 
 ---
 

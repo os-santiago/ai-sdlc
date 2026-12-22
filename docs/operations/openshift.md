@@ -209,8 +209,23 @@ each is omitted from the installer's argv when absent:
   `acceptTerms` must be `true`. It accepts the Sonatype Nexus Repository
   Community Edition EULA and its mandatory usage telemetry on your behalf,
   and the plan repeats that. The optional `egressCIDRs` passes
-  `--repository-manager-egress-cidr` (public networks only). An external
-  manager (`--repository-manager-url`) is not part of the file yet.
+  `--repository-manager-egress-cidr` (public networks only).
+- `repositoryManager` with `"mode": "external"` uses an existing Nexus or
+  Artifactory Maven group instead of the in-cluster manager:
+  `{"mode": "external", "url": "https://nexus.example.com/repository/maven-public/",
+  "credentialFile": "nexus-credential.txt", "egressCIDRs": ["10.20.0.0/24"]}`.
+  `url` passes `--repository-manager-url` (an `https://` URL ending in `/`,
+  without credentials, query or fragment). The optional `credentialFile`
+  passes `--repository-manager-credential-file` to `local` only, never to
+  the offline plan. It names a file with one `username:password` line,
+  relative to this file, that the installer stores in the installer-owned
+  Secret `ai-sdlc-repository-manager-credential`. `egressCIDRs` passes
+  `--repository-manager-egress-cidr` with the manager's networks; private
+  networks are allowed here. It is required with `credentialFile` and with
+  `dependencyCacheAuto`. `acceptTerms` applies to `nexus` only. The
+  dependency overlay does not take the credential yet, so `dependencyOverlay`
+  with `credentialFile` is refused, as the installer refuses it
+  ([repository-manager.md](repository-manager.md)).
 - `dependencyProxy` (`maven`, `npm` or `maven,npm`), `dependencyOverlay` and
   `dependencyCacheAuto` pass the flags of the same names
   ([dependency-cache.md](dependency-cache.md)). The overlay and the automated
@@ -264,12 +279,40 @@ each is omitted from the installer's argv when absent:
   `merge` and `independentReview`.
 - `verificationDependencyMaintenance` requires the verification profile and
   `independentReview`.
+- Sizes, waits, quotas and pins keep the installer's defaults when absent.
+  Each requires the feature it refines, and its range is checked before
+  anything runs:
+  - `dependencyOverlaySize` (`1Gi`-`999Gi`, default `2Gi`) and
+    `dependencyOverlayWait` (60-1800 seconds, default 1200) require
+    `dependencyOverlay`. They pass `--dependency-overlay-size` and
+    `--dependency-overlay-wait`.
+  - `dependencyCacheAutoSize` (default `8Gi`) and `dependencyCacheAutoWait`
+    (60-3600, default 1200) require `dependencyCacheAuto`. They pass
+    `--dependency-cache-auto-size` and `--dependency-cache-auto-wait`.
+  - `tektonCICandidatePods` and `tektonCIFetchPods` (1-32, default 1) pass
+    the Tekton CI pod quotas `--tekton-ci-candidate-pods` and
+    `--tekton-ci-fetch-pods`.
+  - `tektonCIRepositories` lists the repositories (`owner/name`, 1-32) that
+    get their own Tekton CI Maven cache (`--tekton-ci-repository`, default:
+    `repository`). With `generationToolCalls` it must include `repository`.
+  - `tektonCIPipelinesOperatorUser` passes
+    `--tekton-ci-pipelines-operator-user` for an OpenShift Pipelines operator
+    installed under another service account (default
+    `system:serviceaccount:openshift-operators:openshift-pipelines-operator`).
+  - The Tekton CI fields require `tektonCI`.
+  - `deliveryApprovalTimeoutHours` (1-168, default 24) requires
+    `deliveryApproval` and passes `--delivery-approval-timeout-hours`.
+  - `deliveryImages` (requires `delivery`) and `consoleImages` (requires
+    `flowConsole`) name reviewed image pin files, relative to this file. They
+    pass `--delivery-images` and `--console-images`, and by default the pins
+    beside the image lock are used.
 - The kind evaluation's `--workers` has no field: OpenShift brings its own
   nodes, and the installer refuses `--workers` outside kind.
 
 The file (`spec/openshift-beta.schema.json`) holds no secret. It names the
 kubeconfig, the model upstream document, the model credential file, the Codex
-authentication file and the project manifest by path only. Relative paths
+authentication file, the repository manager credential file and the project
+manifest by path only. Relative paths
 resolve against the file's directory. `install.timeout` uses the installer's
 grammar, seconds or minutes (`20m`). A kubeconfig that references
 certificate, key or token files by relative path is refused: the installer
