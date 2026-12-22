@@ -194,7 +194,7 @@ class BackupChartTests(unittest.TestCase):
                                                         'readOnlyRootFilesystem': True})
         self.assertNotIn('hostNetwork', pod)
         # OpenShift restricted-v2 assigns the UID and fsGroup: the chart sets none.
-        documents = self.render({'backup': {'enabled': True}, 'openshift': {'enabled': True, 'route': {'enabled': False, 'host': ''}}})
+        documents = self.render({'backup': {'enabled': True}, 'openshift': {'enabled': True}})
         openshift = backup_pod(documents)
         self.assertEqual(openshift['securityContext'], {'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}})
         self.assertEqual(openshift['containers'][0]['securityContext'], container['securityContext'])

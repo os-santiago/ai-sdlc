@@ -75,6 +75,31 @@ class ChartTests(unittest.TestCase):
             else: values['authority']['policyJSON']=json.dumps({'repository':'os-santiago/homedir'})
             self.assertNotEqual(self.render_build(values).returncode,0,fault)
 
+    def test_released_openshift_route_value_still_renders_unchanged(self):
+        # deploy/local/values.yaml of every release up to v0.2.0-beta.1 carried this
+        # fragment; Helm keeps it as a supplied value and the upgrade tools re-render
+        # recorded installations with the current chart (#1597 step 3).
+        released = {'openshift': {'route': {'enabled': False}}}
+        profile = ['-f', str(ROOT / 'runtime/k8s/deploy/local/profiles/verification.json'),
+                   '--set-string', 'verifier.digest=sha256:'+'a'*64]
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as file:
+            json.dump(released, file); file.flush()
+            for openshift in ('false', 'true'):
+                with self.subTest(openshift=openshift):
+                    platform = ['--set', 'openshift.enabled='+openshift]
+                    baseline = self.render(*profile, *platform)
+                    recorded = self.render(*profile, '-f', file.name, *platform)
+                    self.assertEqual(baseline.returncode, 0, baseline.stderr)
+                    self.assertEqual(recorded.returncode, 0, recorded.stderr)
+                    self.assertEqual(recorded.stdout, baseline.stdout)
+                    self.assertNotIn('route.openshift.io', recorded.stdout)
+            host = self.render(*profile, '-f', file.name, '--set', 'openshift.route.host=admission.example.test')
+            self.assertEqual(host.returncode, 0, host.stderr)
+            self.assertNotIn('admission.example.test', host.stdout)
+        refused = self.render(*profile, '--set', 'openshift.route.enabled=true')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('/openshift/route/enabled', refused.stderr)
+
     def test_verifier_effective_namespace_and_required_egress_without_global_policy(self):
         result = self.render('-f', str(ROOT / 'runtime/k8s/deploy/local/profiles/verification.json'),
                              '--set-string', 'verifier.digest=sha256:'+'a'*64,
@@ -329,7 +354,7 @@ class ChartTests(unittest.TestCase):
         review = {'review': {'enabled': True, 'configJSON': '{}'}}
         counts = {}
         for openshift in (False, True):
-            result, docs = self.sandbox_docs(dict(review, openshift={'enabled': openshift, 'route': {'enabled': False, 'host': ''}}))
+            result, docs = self.sandbox_docs(dict(review, openshift={'enabled': openshift}))
             self.assertEqual(result.returncode, 0, result.stderr)
             counts[openshift] = {d['metadata']['name']: d['spec']['hard']['configmaps'] for d in docs if d['kind'] == 'ResourceQuota' and 'configmaps' in d['spec']['hard']}
         self.assertEqual(counts[False], {'executor-bounds': '8', 'verifier-bounds': '4', 'reviewer-bounds': '4'})
@@ -338,7 +363,7 @@ class ChartTests(unittest.TestCase):
         project = {'requests.cpu': '1500m', 'requests.memory': '3Gi', 'limits.cpu': '6', 'limits.memory': '6Gi'}
         for values in ({'project': {'verifierQuota': project}}, {'sandbox': {'podOverhead': {'cpu': '100m', 'memory': '50Mi'}}}):
             with self.subTest(values=values):
-                result, docs = self.sandbox_docs(dict(values, openshift={'enabled': True, 'route': {'enabled': False, 'host': ''}}))
+                result, docs = self.sandbox_docs(dict(values, openshift={'enabled': True}))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 hard = next(d['spec']['hard'] for d in docs if d['kind'] == 'ResourceQuota' and d['metadata']['name'] == 'verifier-bounds')
                 self.assertEqual(hard['configmaps'], '7')

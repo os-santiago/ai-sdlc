@@ -30,7 +30,8 @@ that core in five places:
    - Kustomize platform overlays for the demo stack;
    - Jinja templates plus per-platform task files in the Ansible production role.
 
-   A legacy Kustomize runtime tree is also still documented as an "equivalent" surface.
+   A legacy Kustomize runtime tree was also documented as an "equivalent" surface (resolved in step 3:
+   deleted).
 3. **Provisioning mixed into installation.** On kind, `install.py local` creates the cluster, sizes the
    nodes, installs the gVisor runtime into the nodes and creates the RWX class. On OpenShift, the
    matching prerequisites (OLM operators, KataConfig) live in `openshift up`. Nothing presents a single
@@ -81,7 +82,7 @@ low risk and behaviour-preserving.
 | E15 | `deploy/inventory-remediation/install.sh plan\|apply\|status\|uninstall --platform kubernetes\|openshift` (demo stack) | Kustomize: lightwell-sim, Ortelius (pinned chart rendered into a base), trigger, seed | flags (`inventory_remediation_install.py:964-1000`) | `tools/inventory_remediation_install.py`, which resolves kubectl via `./install.sh tools` |
 | E16 | `tools/vulnerability_intake_install.py` (standalone, and from E2/E3 with `--vulnerability-intake`) | Static YAML in `runtime/k8s/deploy/vulnerability-intake/` + generated ConfigMaps and NetworkPolicies, rewritten for OpenShift (`:80-96`) | flags | same |
 | E17 | Helm charts | `ai-sdlc-k8s-runtime` (the product). `ai-sdlc-registry` (zot; used by managed_registry/supply_chain/Konflux). `ai-sdlc-konflux-local` | values | `helm` via install.py |
-| E18 | Kustomize `runtime/k8s/deploy/kustomize/{base,overlays/development,production,openshift}` | A legacy parallel rendering of the runtime. No installer uses it. Only `test_workload_hardening.py:34` renders it | none | `make render-k8s/render-openshift`; README calls it "equivalent" (`runtime/k8s/README.md:181-195`) and "legacy, not the supported installation path" (`:245-247`) |
+| E18 | **Removed in step 3.** Kustomize `runtime/k8s/deploy/kustomize/{base,overlays/development,production,openshift}` | A legacy parallel rendering of the runtime. No installer uses it. Only `test_workload_hardening.py:34` renders it | none | `make render-k8s/render-openshift`; README calls it "equivalent" (`runtime/k8s/README.md:181-195`) and "legacy, not the supported installation path" (`:245-247`) |
 | E19 | Tekton CI catalog `runtime/k8s/deploy/tekton-ci/` | Raw YAML. On kind: plus the upstream Tekton release (`upstream.lock.json`). On OpenShift: text-rewritten (`tekton_ci_install.py:688-828`) | installer flags | `tools/tekton_ci_install.py` |
 | E20 | CRC / OpenShift Local | No dedicated path: E3 with the crun RuntimeClass (`docs/beta-testing.md:52`, `docs/capabilities.md:30`) | — | E3 |
 | E21 | **PR #1595** `deploy/local-sno/install.sh up\|status\|verify\|down` | libvirt network, VM, agent-based installer, LVMS operator + LVMCluster, NFS share + nfs-subdir provisioner (Python dicts) | flags + `deploy/local-sno/versions.lock.json` | `tools/local_sno.py` (1452 lines) |
@@ -153,7 +154,10 @@ The same desired state therefore yields different installations depending on whi
 
 ### 2.2 Rendering
 
-**F5 (H): A legacy runtime rendering is still presented as equivalent.**
+**F5 (H): A legacy runtime rendering is still presented as equivalent.** **Resolved in step 3:** the
+tree and the Makefile `render-k8s`/`render-openshift` targets are deleted, `runtime/k8s/README.md` names
+the Helm chart as the one surface, and the hardening test covers the chart renderings only (the chart was
+already in it). No installer, workflow, release asset, Ansible role or demo stack referenced the tree.
 - `runtime/k8s/deploy/kustomize/` (base and 3 overlays) duplicates the runtime with an older component
   model.
 - `overlays/production/kustomization.yaml` pins all-zero digests, and `overlays/openshift` swaps images
@@ -189,7 +193,12 @@ part has no file of its own to review.
 
 **F8 (L): A dead OpenShift knob.** `openshift.route` (an admission-controller Route,
 `templates/route.yaml:1-21`) is never set by the installer or by `openshift up`. It coexists with
-`console.route`, which is the real exposure.
+`console.route`, which is the real exposure. **Resolved in step 3:** `templates/route.yaml` and the value
+are deleted. Releases up to v0.2.0-beta.1 wrote `openshift.route.enabled: false` in
+`deploy/local/values.yaml`, which Helm keeps as a supplied value and the upgrade tools re-render with the
+current chart. The schema therefore keeps `openshift.route` as a deprecated, optional, ignored key whose
+`enabled` must be `false`, and `tools/test_helm.py` renders the released fragment to prove the output is
+unchanged. No release ever enabled it, and `runtime/k8s/README.md` records the removal.
 
 ### 2.3 Platform concerns re-implemented per mode
 
@@ -307,14 +316,14 @@ Separate artifacts are legitimate. Separate lock *formats* (`ai-sdlc.local-sno-l
 
 | Concern | (a) shared base | (b) legitimate per-platform | (c) accidental divergence to fix |
 |---|---|---|---|
-| Runtime workloads (chart templates) | **a**: one chart | `openshift.enabled` branches: SCC RoleBindings `nonroot-v2` (`openshift.yaml`), service-CA, oauth-proxy | the switch is `--set` instead of a values overlay (F7); legacy Kustomize tree (F5); dead `openshift.route` (F8) |
+| Runtime workloads (chart templates) | **a**: one chart | `openshift.enabled` branches: SCC RoleBindings `nonroot-v2` (`openshift.yaml`), service-CA, oauth-proxy | the switch is `--set` instead of a values overlay (F7); legacy Kustomize tree (F5, resolved); dead `openshift.route` (F8, resolved) |
 | Values and profiles | **a**: `profiles/*.json`, image lock | — | "kind" base file reused for OpenShift (F7) |
 | DNS egress | — | **b**: peer and port differ | four implementations (F6) |
 | Pod identities (SCC vs fixed UID) | — | **b** | chart conditionals vs text rewriting (F6) |
 | Sandbox / RuntimeClass | the selection reaches chart and CI | **b**: `ai-sdlc-offline` (gVisor) vs `kata`/`crun` | gVisor install on kind lives in `install` (provisioning, F12); CEL string replacement (F6) |
 | Storage classes | **a**: `--storage-class` | **b**: class names; the kind RWX class is created by provisioning | `--shared-storage` (create) vs `--shared-storage-class` (consume) mixed in one CLI (F3/F12); production role hardcodes `standard` (F15); demo stack ignores it (F16) |
 | Network policies (component egress) | **a**: chart | DNS (above), OpenShift ingress policy-group labels for Routes | intake and CI rewritten by regex (F6) |
-| Images and locks | **a**: runtime image lock | upstream Tekton on kind only (OLM on OpenShift) | split lock formats (F18); zot digest duplicated, PostgreSQL pinned in Ansible (F15); Kustomize zero digests and `:latest` (F5) |
+| Images and locks | **a**: runtime image lock | upstream Tekton on kind only (OLM on OpenShift) | split lock formats (F18); zot digest duplicated, PostgreSQL pinned in Ansible (F15); Kustomize zero digests and `:latest` (F5, resolved) |
 | Model upstream + credential | **a**: gateway path | — | intake triage grammar and Secret (F9); runtime-upgrade second writer (F9) |
 | Model CA bundle (#1596) | **a**: chart value + installer flag | — | does not reach intake triage; doctor on kind only (F14) |
 | Model bridge allowlist | — | **b**: host bridge vs public TLS front end | two pipelines, no shared interface (F10) |
@@ -392,7 +401,7 @@ Helm for everything ai-sdlc owns:
   It must take `--kubeconfig/--context`, `--platform kind|openshift|kubernetes`, the storage class and
   the same ownership annotation, and read its DNS and identity fragments from the same platform profile
   (generated `platform/<p>/dns.yaml`).
-- Delete `runtime/k8s/deploy/kustomize/` and fix the README.
+- Delete `runtime/k8s/deploy/kustomize/` and fix the README (done in step 3).
 
 ### 4.3 Thin platform adapters in the installer
 
@@ -504,7 +513,7 @@ behaviour unless its description says otherwise.
   reason fails.
 - **T9: New chart value rule.** Any new key in `values.schema.json` must be settable through the
   registry, or be marked `derived` with the function that sets it. This prevents chart-only knobs such
-  as `openshift.route`.
+  as the removed `openshift.route`.
 
 ### 6.1 Step 1 as implemented
 
@@ -623,8 +632,8 @@ Non-blocking:
   `spec/openshift-beta.schema.json`.
 - Platform rewrites: `tools/openshift_manifests.py`, `tools/tekton_ci_install.py:688-828`,
   `tools/vulnerability_intake_install.py:80-126`.
-- Chart: `runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/{values.yaml:397-414, templates/_helpers.tpl:126-133, templates/openshift.yaml, templates/route.yaml}`.
-- Legacy Kustomize: `runtime/k8s/deploy/kustomize/**`, `runtime/k8s/README.md:181-247`.
+- Chart: `runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/{values.yaml:397-414, templates/_helpers.tpl:126-133, templates/openshift.yaml}` (`templates/route.yaml` removed in step 3).
+- Legacy Kustomize: `runtime/k8s/deploy/kustomize/**` (removed in step 3).
 - Production role: `deploy/ansible/local-evaluation/roles/production/{defaults/main.yml:21,67,137-142, tasks/main.yml:18-63, templates/*.j2, files/*.sh}`.
 - Demo stack: `deploy/inventory-remediation/**`, `tools/inventory_remediation_install.py:49-52,964-1000`.
 - Cluster targeting: `tools/openshift_install.py:18-35`.
