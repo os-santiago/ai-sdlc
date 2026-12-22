@@ -362,6 +362,16 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      `failedToInstall` for 120 seconds stops the wait at once, with the
      remedy. This mode requires `install.runtimeClass: kata`.
 
+     The operator's CSV reaches `Succeeded` shortly before its validating
+     webhook serves, so a KataConfig create that the API server refuses
+     because it cannot call the webhook (`failed calling webhook`) is retried
+     for up to 300 seconds; any refusal names the object and shows kubectl's
+     error. On single-node OpenShift (one control-plane node, which the
+     rollout selects), the rollout reboots the only control-plane node and
+     the API server is unreachable for several minutes: up reports the outage
+     and keeps waiting through it within `timeouts.kataSeconds`, instead of
+     failing on the first unreachable read.
+
      The OpenShift sandboxed containers 1.13 KataConfig accepts
      `kataConfigPoolSelector` changing after creation (its admission webhook
      checks creation only, and the operator adds or removes the `kata-oc`

@@ -5983,5 +5983,152 @@ class TransientReadRetryTests(unittest.TestCase):
         self.assertEqual(cluster.deadlines, [], 'the deadline is released')
 
 
+# kubectl's stderr when the API server cannot call the sandboxed containers
+# operator's webhook (its CSV Succeeded, its controller-manager not serving).
+WEBHOOK_DOWN = ('Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling '
+                'webhook "vkataconfig.kb.io": failed to call webhook: Post "https://webhook-service.openshift-sandboxed-'
+                'containers-operator.svc:443/validate-kataconfiguration-openshift-io-v1-kataconfig?timeout=10s": no '
+                'endpoints available for service "webhook-service"\n')
+API_DOWN = 'The connection to the server api.example.net:6443 was refused - did you specify the right host or port?\n'
+SINGLE_NODE = (('sno-0', SCHEDULABLE_MASTER),)
+
+
+class WebhookFake(FakeCluster):
+    """The KataConfig create fails with create_failures (stderr, one per
+    attempt, the last one repeated when sticky) before it succeeds."""
+
+    def __init__(self, failures, sticky=False, **kwargs):
+        super().__init__(**kwargs)
+        self.failures, self.sticky, self.kata_attempts = list(failures), sticky, 0
+
+    def __call__(self, command, **kwargs):
+        argv = [str(c) for c in command]
+        if argv[0] == 'kubectl' and argv[7:8] == ['create'] and 'input' in kwargs \
+                and json.loads(kwargs['input'])['kind'] == 'KataConfig':
+            self.kata_attempts += 1
+            if self.failures:
+                stderr = self.failures[0] if self.sticky else self.failures.pop(0)
+                self.calls.append(argv)
+                return completed('', 1, stderr)
+        return super().__call__(command, **kwargs)
+
+
+class RebootFake(FakeCluster):
+    """The KataConfig rollout reboots the node(s): every kubectl call is
+    refused for outage_seconds after the KataConfig is created."""
+
+    def __init__(self, outage_seconds, **kwargs):
+        super().__init__(**kwargs)
+        self.outage_seconds, self.outage_until, self.refused = outage_seconds, None, 0
+
+    def __call__(self, command, **kwargs):
+        argv = [str(c) for c in command]
+        if self.outage_until is not None and self.now < self.outage_until and argv[0] == 'kubectl':
+            self.refused += 1
+            self.calls.append(argv)
+            return completed('', 1, API_DOWN)
+        result = super().__call__(command, **kwargs)
+        if (argv[0] == 'kubectl' and argv[7:8] == ['create'] and self.outage_until is None
+                and json.loads(kwargs['input'])['kind'] == 'KataConfig' and result.returncode == 0):
+            self.outage_until = self.now + self.outage_seconds
+        return result
+
+
+class SingleNodeKataTests(Base):
+    """#1605: the first up on a fresh cluster with sandbox.mode kata creates
+    the KataConfig as soon as the operator's CSV Succeeded, before its
+    webhook serves (D1), and on single-node OpenShift the rollout reboots the
+    only control-plane node, so the API server is down for minutes (D2)."""
+
+    def up(self, fake):
+        path = self.write(install={'deliveryRegistry': {'mode': 'zot'}})
+        return self.main(['up', '--config', str(path)], fake)
+
+    def test_a_create_refused_while_the_webhook_does_not_serve_is_retried(self):
+        fake = WebhookFake([WEBHOOK_DOWN, WEBHOOK_DOWN])
+        code, out = self.up(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.kata_attempts, 3)
+        self.assertIsNotNone(fake.find(up.KATA_CONFIG, 'cluster-kataconfig'))
+        self.assertEqual(json.loads(out)['sandbox']['kataConfig']['action'], 'created')
+        self.assertIn('admission webhook not serving yet, retrying the create of KataConfig cluster-kataconfig', self.stderr)
+        self.assertIn('no endpoints available for service "webhook-service"', self.stderr)
+
+    def test_a_webhook_that_never_serves_fails_within_the_bound_with_kubectl_stderr(self):
+        fake = WebhookFake([WEBHOOK_DOWN], sticky=True)
+        with self.assertRaises(ValueError) as caught:
+            self.up(fake)
+        message = str(caught.exception)
+        self.assertIn('Cannot create KataConfig cluster-kataconfig (kubectl exit 1)', message)
+        self.assertIn('failed calling webhook "vkataconfig.kb.io"', message)
+        self.assertLessEqual(fake.kata_attempts, up.WEBHOOK_UNAVAILABLE_SECONDS // up.POLL_SECONDS + 1)
+        self.assertGreater(fake.kata_attempts, 1)
+
+    def test_a_webhook_denial_is_not_retried_and_shows_its_reason(self):
+        denied = ('Error from server (Forbidden): error when creating "STDIN": admission webhook "vkataconfig.kb.io" '
+                  'denied the request: KataConfig cluster-kataconfig already exists\n')
+        fake = WebhookFake([denied], sticky=True)
+        with self.assertRaisesRegex(ValueError, r'Cannot create KataConfig cluster-kataconfig \(kubectl exit 1\): .*'
+                                                r'denied the request: KataConfig cluster-kataconfig already exists'):
+            self.up(fake)
+        self.assertEqual(fake.kata_attempts, 1)
+
+    def test_create_keeps_secret_stderr_structural(self):
+        fake = FakeCluster()
+        fake.create_errors['Secret'] = ('The Secret "s" is invalid: data.token: Invalid value: "c2VjcmV0": bad\n'
+                                        'Error from server (Invalid): error when creating "STDIN"\n')
+        cluster = up.Cluster(up.load(self.write()), {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock)
+        with self.assertRaises(ValueError) as caught:
+            cluster.create({'kind': 'Secret', 'metadata': {'name': 's', 'namespace': 'n'}, 'data': {'token': 'c2VjcmV0'}})
+        self.assertNotIn('c2VjcmV0', str(caught.exception))
+        self.assertIn('Cannot create Secret n/s (kubectl exit 1): Error from server (Invalid) (detail withheld)',
+                      str(caught.exception))
+
+    def test_single_node_up_waits_through_the_reboot_outage(self):
+        fake = RebootFake(600, nodes=SINGLE_NODE)
+        code, out = self.up(fake)
+        self.assertEqual(code, 0)
+        self.assertGreater(fake.refused, 0)
+        self.assertGreaterEqual(fake.now, 600, 'the wait outlasted the outage')
+        self.assertGreater(600, up.READ_RETRY_SECONDS, 'longer than one read may retry')
+        self.assertEqual(json.loads(out)['sandbox']['runtimeClass'], 'RuntimeClass kata present; installed on sno-0')
+        self.assertIn('reboots the only control-plane node', self.stderr)
+        self.assertIn('the API server is back after', self.stderr)
+
+    def test_single_node_outage_longer_than_kata_seconds_times_out(self):
+        fake = RebootFake(10 ** 6, nodes=SINGLE_NODE)
+        with self.assertRaisesRegex(ValueError, r'Timed out after 3600 s waiting for the kata runtime.*API server '
+                                                r'unavailable for \d+ s .*was refused'):
+            self.up(fake)
+        self.assertLess(fake.now, up.DEFAULT_TIMEOUTS['kataSeconds'] + up.READ_RETRY_SECONDS + 2 * up.POLL_SECONDS)
+
+    def test_a_cluster_with_several_control_plane_nodes_still_fails_on_an_outage(self):
+        # The reboots go one node at a time there: an unreachable API server
+        # is a failure, as before.
+        for nodes in (COMPACT_NODES, MIXED_NODES):
+            with self.subTest(len(nodes)):
+                fake = RebootFake(600, nodes=nodes)
+                with self.assertRaisesRegex(ValueError, 'Cannot read .*was refused'):
+                    self.up(fake)
+                self.assertNotIn('reboots the only control-plane node', self.stderr)
+
+    def test_reboots_api_server(self):
+        master = node('m', *SCHEDULABLE_MASTER)
+        worker = node('w', 'worker')
+        selector = {'matchExpressions': [{'key': 'node-role.kubernetes.io/master', 'operator': 'DoesNotExist'}]}
+        self.assertTrue(up.reboots_api_server([master], None))
+        self.assertTrue(up.reboots_api_server([master, worker], {'matchLabels': {'node-role.kubernetes.io/worker': ''}}))
+        self.assertFalse(up.reboots_api_server([master, worker], selector))
+        self.assertFalse(up.reboots_api_server([node('m%d' % i, *SCHEDULABLE_MASTER) for i in range(3)], None))
+        self.assertFalse(up.reboots_api_server([worker], None))
+
+    def test_the_plan_states_the_webhook_retry_and_the_single_node_wait(self):
+        code, out = self.main(['up', '--config', str(self.write()), '--plan'])
+        self.assertEqual(code, 0)
+        step = next(s for s in json.loads(out)['steps'] if s['step'] == 'kataconfig')
+        self.assertIn('single-node', step['note'])
+        self.assertIn('%d s' % up.WEBHOOK_UNAVAILABLE_SECONDS, step['webhook'])
+
+
 if __name__ == '__main__':
     unittest.main()

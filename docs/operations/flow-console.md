@@ -1323,10 +1323,33 @@ To expose it further, add explicit `console.accessFrom` peers (for example an
 authenticating proxy's namespace) and put authentication in front of it. The
 console itself has no login: anyone who reaches it can read the timeline.
 
+The port-forward reaches the console container itself, on port 8091, so it
+needs no login also when `console.route` is set: the Route and its
+oauth-proxy sit in front of port 8443 only, and the console port never
+answers 401. If a request through the forward returns
+`401 {"error": {"message": "authentication required"}}`, it did not reach
+the console: another process on your workstation already listens on that
+local port (for example a local model service), and `kubectl port-forward`
+reports `address already in use`. Choose a free local port, and check
+that kubectl prints `Forwarding from 127.0.0.1:<port> -> 8091`.
+
 On OpenShift, `console.route` exposes it through a Route behind the
 OpenShift oauth-proxy sidecar, restricted to one group, and `./install.sh
 console` then prints the Route URL
-([openshift.md](openshift.md#flow-console-route)).
+([openshift.md](openshift.md#flow-console-route)). Only members of
+`console.route.group` (default `ai-sdlc-console`) and cluster administrators
+pass the proxy; anyone else who logs in gets 403. `./install.sh openshift up`
+creates that group with no members unless `console.route.members` lists
+them, so nobody can sign in through the Route until a cluster administrator
+adds a user:
+
+```bash
+oc adm groups add-users ai-sdlc-console <user>
+```
+
+The access review runs at login only: a user who got 403 before being added
+signs in again, and a removed user keeps access until the session
+cookie expires (`console.route.cookieExpireHours`).
 
 ## Development and demo mode
 
