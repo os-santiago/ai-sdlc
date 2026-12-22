@@ -139,6 +139,7 @@ class Schema(Base):
         minimal['cluster'] = {'name': 'ai-sdlc-eval-t'}
         del minimal['model']['credentialFile']
         self.assert_valid(minimal)
+        self.assert_valid(sample(model={'upstream': 'upstream.json', 'caFile': 'certs/upstream-ca.pem', 'cell': 'hosted-api'}))
         self.assert_valid(sample(release={'revision': REVISION, 'imagesRun': 46447049629, 'tag': 'v0.1.0-alpha.1'},
                                  install={'flags': {'timeout': '25m', 'generation-steps': 32, 'admission-feedback': True},
                                           'roleFlags': {'java': {'tekton-ci': False}}}))
@@ -158,6 +159,8 @@ class Schema(Base):
             (sample(model={'upstream': 'u.json', 'cell': 'Hosted'}), r'\$\.model\.cell'),
             (sample(model={'cell': 'hosted-api'}), 'upstream is required'),
             (sample(model={'upstream': 'u\n.json', 'cell': 'x'}), r'\$\.model\.upstream: does not match'),
+            (sample(model={'upstream': 'u.json', 'caFile': 'ca\n.pem', 'cell': 'x'}), r'\$\.model\.caFile: does not match'),
+            (sample(model={'upstream': 'u.json', 'caFile': 1, 'cell': 'x'}), r'\$\.model\.caFile'),
             # Only ai-sdlc-eval-* clusters are recreated; never another workflow's cluster.
             (sample(cluster={'name': 'ai-sdlc-quarkus'}), r'\$\.cluster\.name: does not match'),
             (sample(cluster={'name': 'ai-sdlc-eval-' + 'x' * 24}), r'\$\.cluster\.name'),
@@ -290,6 +293,33 @@ class Resolve(Base):
         with self.assertRaisesRegex(kit.KitError, 'java cell needs shared storage'):
             self.plan(sample(install={'roleFlags': {'java': {'shared-storage': False}}}))
 
+    def test_ca_file_renders_the_reserved_installer_flag_against_the_config_dir(self):
+        # The configuration sits in a subdirectory: caFile resolves against it,
+        # not against the working directory.
+        (self.tmp / 'conf' / 'certs').mkdir(parents=True)
+        (self.tmp / 'conf' / 'certs' / 'upstream-ca.pem').write_text('not read by the kit')
+        config = sample(model={'upstream': '../upstream.json', 'caFile': 'certs/upstream-ca.pem', 'cell': 'hosted-api'},
+                        release={'revision': REVISION, 'imagesLock': '../images/images.lock.json'})
+        (self.tmp / 'conf' / 'eval.json').write_text(json.dumps(config))
+        plan = kit.resolve(config, self.tmp / 'conf' / 'eval.json', self.environ, head=REVISION)
+        ca = str(self.tmp / 'conf' / 'certs' / 'upstream-ca.pem')
+        self.assertEqual(plan['config']['model']['caFile'], ca)
+        for phase in (1, 6):
+            self.assertEqual(plan['phases'][phase]['vars']['ai_sdlc_install_flags']['model-upstream-ca-file'], ca)
+        for cell in plan['cells']:
+            installer = cell['installer']
+            self.assertEqual(installer[installer.index('--model-upstream-ca-file') + 1], ca)
+        self.assertNotIn('model-credential-file', plan['phases'][1]['vars']['ai_sdlc_install_flags'])
+        # Without caFile, no flag.
+        self.assertNotIn('--model-upstream-ca-file', self.plan()['cells'][0]['installer'])
+        self.assertIn('model-upstream-ca-file', kit.RESERVED_FLAGS)
+        with self.assertRaisesRegex(kit.KitError, 'dedicated fields'):
+            self.plan(sample(install={'flags': {'model-upstream-ca-file': 'x.pem'}}))
+
+    def test_a_missing_ca_file_is_refused(self):
+        with self.assertRaisesRegex(kit.KitError, 'model.caFile .*nope.pem is not a file'):
+            self.plan(sample(model={'upstream': 'upstream.json', 'caFile': 'nope.pem', 'cell': 'hosted-api'}))
+
     def test_missing_files_are_refused_without_reading_them(self):
         (self.tmp / 'credential').unlink()
         with self.assertRaisesRegex(kit.KitError, 'model.credentialFile .* is not a file'):
@@ -323,6 +353,15 @@ class Check(Base):
         self.assertFalse((self.tmp / 'out').exists())
         self.assertFalse(venv.exists())
         self.assertFalse((self.tmp / 'ansible.jsonl').exists())
+
+    def test_check_renders_the_ca_file_flag(self):
+        (self.tmp / 'upstream-ca.pem').write_text('not read by the kit')
+        config = self.write(sample(model={'upstream': 'upstream.json', 'caFile': 'upstream-ca.pem', 'cell': 'hosted-api'}))
+        self.assertEqual(self.main('--config', str(config), '--check'), 0, self.err)
+        self.assertIn('--model-upstream-ca-file %s' % (self.tmp / 'upstream-ca.pem'), self.out)
+        self.assertIn(', CA file %s' % (self.tmp / 'upstream-ca.pem'), self.out)
+        self.assertNotIn('not read by the kit', self.out)
+        self.assertFalse((self.tmp / 'out').exists())
 
     def test_check_refuses_an_invalid_config(self):
         self.assertEqual(self.main('--config', str(self.write(sample(cluster={'name': 'ai-sdlc-quarkus'}))), '--check'), 1)

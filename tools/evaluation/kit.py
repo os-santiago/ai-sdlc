@@ -72,7 +72,7 @@ BASE_FLAGS = {
 ROLE_FLAGS = {'java': {'tekton-ci': True, 'dependency-proxy': 'maven'}}
 # Set by the kit from dedicated fields; never from install.flags.
 RESERVED_FLAGS = ('cluster', 'provider', 'repository', 'project-manifest', 'images', 'model-upstream',
-                  'model-credential-file', 'workers')
+                  'model-credential-file', 'model-upstream-ca-file', 'workers')
 # Catalog modules whose Maven dependencies fill a Java cell's Tekton cache.
 JAVA_FILL_MODULES = ['rest-villains']
 JSON_KEYWORDS = {'$schema', '$id', 'title', 'description', '$defs', 'type', 'const', 'enum', 'pattern', 'minimum',
@@ -262,6 +262,8 @@ def install_flags(config, role, images_lock):
                   'workers': config['cluster']['workers']})
     if config['model'].get('credentialFile'):
         flags['model-credential-file'] = config['model']['credentialFile']
+    if config['model'].get('caFile'):
+        flags['model-upstream-ca-file'] = config['model']['caFile']
     return flags
 
 
@@ -282,12 +284,14 @@ def resolve(config, config_path, environ=None, head=None):
     config['cluster'] = dict(CLUSTER_DEFAULTS, **config['cluster'])
     config['output'] = absolute(config['output'])
     config['model']['upstream'] = absolute(config['model']['upstream'])
-    if config['model'].get('credentialFile'):
-        config['model']['credentialFile'] = absolute(config['model']['credentialFile'])
+    for key in ('credentialFile', 'caFile'):
+        if config['model'].get(key):
+            config['model'][key] = absolute(config['model'][key])
     release = config['release']
     output = Path(config['output'])
     for label, value in (('model.upstream', config['model']['upstream']),
                          ('model.credentialFile', config['model'].get('credentialFile')),
+                         ('model.caFile', config['model'].get('caFile')),
                          ('release.imagesLock', absolute(release['imagesLock']) if 'imagesLock' in release else None)):
         # Existence only: the kit never reads a credential file.
         if value is not None and not os.path.isfile(value):
@@ -619,9 +623,10 @@ def render_plan(plan, status, ansible_note, config_path, digest, recreate=None):
                                % (plan['phases'][0]['vars']['ai_sdlc_source_worktree'], plan['head'] or 'unknown')),
              'images:   %s' % ('release lock %s (its image tag must be the revision)' % images['lock'] if images['mode'] == 'release-lock'
                                else 'containers run %s -> %s' % (images['run'] or '(push run of the revision on main)', images['lock'])),
-             'model:    cell %s, upstream %s%s' % (config['model']['cell'], config['model']['upstream'],
-                                                   ', credential file %s' % config['model']['credentialFile']
-                                                   if config['model'].get('credentialFile') else ''),
+             'model:    cell %s, upstream %s%s%s' % (config['model']['cell'], config['model']['upstream'],
+                                                     ', credential file %s' % config['model']['credentialFile']
+                                                     if config['model'].get('credentialFile') else '',
+                                                     ', CA file %s' % config['model']['caFile'] if config['model'].get('caFile') else ''),
              'cluster:  %s (%s, %d workers), recreated for every cell; host allowlist %s'
              % (config['cluster']['name'], config['cluster']['provider'], config['cluster']['workers'],
                 'on' if config['cluster'].get('hostAllowlist', {}).get('enabled') else 'off'),
