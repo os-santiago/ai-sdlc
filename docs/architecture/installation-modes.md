@@ -662,6 +662,38 @@ applies it, and T3 compares the two (`test_each_option_has_one_default_the_insta
   installer's plan. `openshift up` now refuses them earlier, before anything runs.
 - **Pinned:** `openshift_up.LOCAL_ONLY` is tested as an exact set.
 
+### 6.5 Option scope and the rotation variant (#1640)
+
+Each registry entry declares a `scope`: `installation` for what the installation is (cluster, profile,
+environment, stations, credentials, budgets), or `repository` for what binds it to the repository it
+serves. A repository rotation (epic #1639) keeps every `installation` option and rebinds or drops the
+`repository` ones.
+
+- **Shared base:** `install_rotation.rotation_variant(options, target, manifest)` works on registry
+  flags. It loads the target's project manifest with `project_install.load`, so the manifest must belong
+  to the target. It then binds `--repository` and `--project-manifest` to the target, and sets
+  `--tekton-ci-repository` to the target alone when it is configured. Every other `repository` option
+  is kept or dropped by one rule in `install_rotation.RULES`, using the installer's own manifest checks:
+  - delivery options need a `delivery` section (`project_install.has_delivery`);
+  - the dependency overlay needs `verification.dependencies.overlayPath`;
+  - the cache fill and its warm run need `verification.dependencies` and `tekton.modules`;
+  - generator tools need `tekton.tools`;
+  - the vulnerability intake and external review repair are always dropped.
+
+  A build bundle is refused. The derivation applies nothing; the audited rebind is `repository rotate`
+  (#1643).
+- **Thin overlays:** `install_config.rotation_variant(config, target, manifest)` returns the
+  LocalInstallation document, and `openshift_up.rotation_variant(config, target, manifest)` returns the
+  openshift-beta configuration. The OpenShift overlay changes only the `install` section and removes
+  each dropped top-level field whole. It never touches `production.*`, and it does not re-run up's
+  production-role cross-checks, because a rotation never runs that role. Its result is the input of
+  `installer_args`.
+- **Tests:** T3 requires a scope on every entry and freezes the `repository` set. It also requires one
+  scope per top-level `install` field, and that each `repository` option is in exactly one rotation rule.
+  `RotationVariantParityTests` (T4) rotates one installation through both front doors and compares the
+  effective installer options. `tools/test_install_rotation.py` covers the go and python evaluation
+  variants.
+
 ---
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
