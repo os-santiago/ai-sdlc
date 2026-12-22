@@ -1,4 +1,9 @@
 ---
+- name: Check cluster ownership
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: platform-ownership
+
 - name: Read the seeded issues
   ansible.builtin.include_role:
     name: evaluation
@@ -59,7 +64,8 @@
           '--measure', ai_sdlc_measure_output_dir + '/report-' + ai_sdlc_measure_stamp + '.json']
          + (['--factory', ai_sdlc_eval_report_dir + '/factory.json', '--work', ai_sdlc_eval_report_dir + '/work.json']
             if ai_sdlc_eval_console_stat.results | selectattr('stat.exists') | list | length == 2
-            else ['--fetch-console', '--kubectl', ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig])
+            else ['--fetch-console', '--kubectl', ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig,
+                  '--context', ai_sdlc_kube_context])
          + (ai_sdlc_eval_issues | ai_sdlc_seeded_args(ai_sdlc_eval_repository))
          + ['--output', ai_sdlc_eval_report_dir] }}
     chdir: "{{ ai_sdlc_run_dir }}"

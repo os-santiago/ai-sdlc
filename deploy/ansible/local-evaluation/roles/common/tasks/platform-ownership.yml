@@ -1,0 +1,12 @@
+---
+# The ownership check of ai_sdlc_platform: the kind marker (ownership.yml)
+# or the OpenShift installation record, which also binds kubectl to its
+# recorded context (openshift-ownership.yml). Roles that act on an installed
+# cluster (battery, measure, report) include this.
+- name: Check kind cluster ownership
+  ansible.builtin.include_tasks: ownership.yml
+  when: ai_sdlc_platform == 'kind'
+
+- name: Check OpenShift cluster ownership and bind the recorded context
+  ansible.builtin.include_tasks: openshift-ownership.yml
+  when: ai_sdlc_platform == 'openshift'

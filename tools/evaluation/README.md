@@ -55,7 +55,9 @@ repository, so an installation serving several repositories does not mix
 issues that share a number.
 
 It needs an authenticated `gh` CLI that can label issues as the installation's
-authorized actor, and a kubeconfig for the installation. It reads the
+authorized actor, and a kubeconfig for the installation (`--context` selects
+one of its contexts, for example the one an OpenShift installation recorded;
+default: the current context). It reads the
 runtime's database with `psql` through `kubectl exec`, and the worker and
 verifier logs. It writes nothing to the cluster.
 
@@ -271,8 +273,9 @@ python3 tools/evaluation/eval_report.py --battery battery.json --measure report.
 `report.json` stands for the measure role's `report-<UTC time>.json`.
 `--fetch-console` reads `/api/factory` and `/api/work` through the API
 server's service proxy (`kubectl get --raw .../services/ai-sdlc-flow-console:8091/proxy/...`),
-falling back to a port-forward, and saves them next to the report so it can
-be rebuilt with `--factory` and `--work`. It writes nothing to the cluster.
+falling back to a port-forward, with the kubeconfig's `--context` when given,
+and saves them next to the report so it can be rebuilt with `--factory` and
+`--work`. It writes nothing to the cluster.
 The same inputs give byte-identical output; the golden files under
 `fixtures/eval-report/expected` are rebuilt with
 `AI_SDLC_UPDATE_EVAL_REPORT=1`, and the console documents they join are

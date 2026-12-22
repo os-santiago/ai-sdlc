@@ -865,15 +865,17 @@ def render(report):
 
 
 def fetch_console(kubectl, kubeconfig, path, namespace=NAMESPACE, run=subprocess.run, popen=subprocess.Popen,
-                  urlopen=urllib.request.urlopen):
+                  urlopen=urllib.request.urlopen, context=None):
     """GET a flow-console API document (`/api/factory` or `/api/work`) as bytes.
 
     It reads through the API server's service proxy first; when that fails
     (for example RBAC without services/proxy), it port-forwards to the
-    service on a free local port. Read-only either way."""
+    service on a free local port. Read-only either way. context, when given,
+    is the kubeconfig context to use (an OpenShift installation's recorded
+    one) instead of the current context."""
     if path not in ('/api/factory', '/api/work'):
         raise ValueError('only /api/factory and /api/work are fetched')
-    base = [kubectl, '--kubeconfig', str(kubeconfig)]
+    base = [kubectl, '--kubeconfig', str(kubeconfig)] + (['--context', context] if context else [])
     raw = '/api/v1/namespaces/%s/services/%s:%d/proxy%s' % (namespace, SERVICE, PORT, path)
     try:
         return run(base + ['get', '--raw', raw], check=True, capture_output=True, timeout=FETCH_TIMEOUT).stdout
@@ -939,6 +941,7 @@ def main(argv=None, fetch=fetch_console):
                         help='Read /api/factory and /api/work through kubectl and save them in the output directory')
     parser.add_argument('--kubectl', default='kubectl')
     parser.add_argument('--kubeconfig', type=Path)
+    parser.add_argument('--context', help='kubeconfig context for --fetch-console (default: its current context)')
     parser.add_argument('--namespace', default=NAMESPACE)
     parser.add_argument('--seeded', type=parse_seeded, action='append', default=[], metavar='OWNER/NAME#ISSUE[=EXPECT]',
                         help='An issue seeded for the evaluation, triggered or not, optionally with its expectation, '
@@ -961,7 +964,7 @@ def main(argv=None, fetch=fetch_console):
                 target = args.output / (name + '.json')
                 if target.exists():
                     raise ValueError('%s exists; fetch into a new --output directory' % target)
-                target.write_bytes(fetch(args.kubectl, args.kubeconfig, path, args.namespace))
+                target.write_bytes(fetch(args.kubectl, args.kubeconfig, path, args.namespace, context=args.context))
                 setattr(args, name, target)
         def load(path):
             document, digest = read_json(path)

@@ -17,7 +17,8 @@ attempt also records the components' own safe stop lines (for example
 `worker-exit ... workerExitCode=23`). The runner stops early, with the reason
 `runtime-blocked`, when a verification cleanup or an execution cleanup that will not complete blocks all later work.
 The runner reads the runtime's database and logs through `kubectl` with the
-installation's kubeconfig; it writes nothing to the cluster.
+installation's kubeconfig (and `--context`, the context an OpenShift
+installation recorded); it writes nothing to the cluster.
 
 The report names its evaluation cell (the repository and a short model-path
 label such as `local-llama` or `agent-cli`) and, when given, the installation
@@ -109,8 +110,8 @@ def run(args, retry=True, **kwargs):
 
 
 class Runtime:
-    def __init__(self, kubectl, kubeconfig, namespace='ai-sdlc-runtime', repository=None):
-        self.base = [kubectl, '--kubeconfig', str(kubeconfig), '-n', namespace]
+    def __init__(self, kubectl, kubeconfig, namespace='ai-sdlc-runtime', repository=None, context=None):
+        self.base = [kubectl, '--kubeconfig', str(kubeconfig)] + (['--context', context] if context else []) + ['-n', namespace]
         if repository is not None and not REPOSITORY.match(repository):
             raise ValueError('repository must be OWNER/NAME')
         self.repository = repository
@@ -792,6 +793,7 @@ def main(argv=None):
     parser.add_argument('--issues', required=True, help='Comma-separated issue numbers')
     parser.add_argument('--kubectl', required=True)
     parser.add_argument('--kubeconfig', type=Path, required=True)
+    parser.add_argument('--context', help='kubeconfig context (default: its current context)')
     parser.add_argument('--attempts', type=int, default=2)
     parser.add_argument('--timeout-minutes', type=int, default=15)
     parser.add_argument('--output', type=Path, required=True)
@@ -808,7 +810,8 @@ def main(argv=None):
     if not REPOSITORY.match(args.repository):
         parser.error('--repository must be OWNER/NAME')
     issues = [int(n) for n in args.issues.split(',')]
-    runtime, github = Runtime(args.kubectl, args.kubeconfig, repository=args.repository), GitHub(args.repository)
+    runtime = Runtime(args.kubectl, args.kubeconfig, repository=args.repository, context=args.context)
+    github = GitHub(args.repository)
     definitions = {}
     corpus = None
     if args.corpus:

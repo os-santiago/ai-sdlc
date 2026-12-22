@@ -12,7 +12,7 @@
 - name: Check cluster ownership
   ansible.builtin.include_role:
     name: common
-    tasks_from: ownership
+    tasks_from: platform-ownership
 
 - name: Read the seeded issues
   ansible.builtin.include_role:
@@ -59,7 +59,7 @@
     argv: >-
       {{ ['python3', 'tools/evaluation/run_battery.py', '--repository', ai_sdlc_eval_repository,
           '--issues', ai_sdlc_eval_issues | map(attribute='number') | map('string') | join(','),
-          '--kubectl', ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig,
+          '--kubectl', ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_kube_context,
           '--attempts', ai_sdlc_eval_attempts | string, '--timeout-minutes', ai_sdlc_eval_timeout_minutes | string,
           '--settle-minutes', ai_sdlc_eval_settle_minutes | string, '--corpus', ai_sdlc_eval_corpus,
           '--cell-model-path', ai_sdlc_eval_cell, '--image-lock', ai_sdlc_images_lock, '--output', ai_sdlc_eval_battery]

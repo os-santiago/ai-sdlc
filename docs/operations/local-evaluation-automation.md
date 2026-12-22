@@ -87,6 +87,7 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | --- | --- | --- |
 | `ai_sdlc_cluster` | required | kind cluster name |
 | `ai_sdlc_provider` | `podman` | `podman` or `docker` |
+| `ai_sdlc_platform` | `kind` | Platform of the installed cluster the battery, measure and report roles act on: `kind` checks the ownership marker `<state>/<cluster>/ownership.json`; `openshift` checks the installation record `<state>/<cluster>/openshift-ownership.json` (cluster, platform, recorded context and `kube-system` UID) and binds kubectl, `run_battery.py` and `eval_report.py` to its recorded context. `cluster.yml` and the caches stay kind-only |
 | `ai_sdlc_revision` | empty | Full main commit. `images.yml` requires it. Every playbook checks that the checkout is at this commit |
 | `ai_sdlc_source_dir` | this checkout | Repository whose installer and tools run |
 | `ai_sdlc_source_checkout`, `ai_sdlc_source_worktree` | `false`, `<work dir>/source` | Run the tools from a separate worktree detached at `ai_sdlc_revision`, so the checkout running the playbooks is never switched. Refused when the worktree has local changes |
