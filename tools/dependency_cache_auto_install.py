@@ -30,6 +30,23 @@ MIN_WAIT, MAX_WAIT = 60, 3600
 MAX_MODULES = 8
 
 
+def manifest_refusal(project_manifest):
+    """Why a project manifest cannot be filled with --dependency-cache-auto,
+    or None: it needs verification.dependencies and 1 to MAX_MODULES
+    tekton.modules (also what a repository rotation, tools/install_rotation.py,
+    keeps the option for)."""
+    manifest = project_manifest if isinstance(project_manifest, dict) else {}
+    verification = manifest.get('verification')
+    dependencies = verification.get('dependencies') if isinstance(verification, dict) else None
+    if not isinstance(dependencies, dict):
+        return '--dependency-cache-auto requires --project-manifest with verification.dependencies'
+    tekton = manifest.get('tekton')
+    modules = tekton.get('modules') if isinstance(tekton, dict) else None
+    if not isinstance(modules, dict) or not 1 <= len(modules) <= MAX_MODULES:
+        return '--dependency-cache-auto fills the manifest\'s tekton.modules: it requires 1 to %d of them' % MAX_MODULES
+    return None
+
+
 def parse(args, project_manifest, repository_manager):
     """The validated options, or None without --dependency-cache-auto."""
     size, wait = getattr(args, 'dependency_cache_auto_size', None), getattr(args, 'dependency_cache_auto_wait', None)
@@ -52,14 +69,9 @@ def parse(args, project_manifest, repository_manager):
         # whose networks --repository-manager-egress-cidr pins.
         raise ValueError('--dependency-cache-auto fills only through a repository manager whose egress is pinned: it requires '
                          '--repository-manager nexus, or --repository-manager-url with --repository-manager-egress-cidr')
-    verification = (project_manifest or {}).get('verification')
-    dependencies = verification.get('dependencies') if isinstance(verification, dict) else None
-    if not isinstance(dependencies, dict):
-        raise ValueError('--dependency-cache-auto requires --project-manifest with verification.dependencies')
-    tekton = (project_manifest or {}).get('tekton')
-    modules = tekton.get('modules') if isinstance(tekton, dict) else None
-    if not isinstance(modules, dict) or not 1 <= len(modules) <= MAX_MODULES:
-        raise ValueError('--dependency-cache-auto fills the manifest\'s tekton.modules: it requires 1 to %d of them' % MAX_MODULES)
+    reason = manifest_refusal(project_manifest)
+    if reason:
+        raise ValueError(reason)
     size = DEFAULT_SIZE if size is None else size
     if not isinstance(size, str) or not SIZE.fullmatch(size):
         raise ValueError('--dependency-cache-auto-size takes 1Gi to 999Gi, for example 8Gi')
