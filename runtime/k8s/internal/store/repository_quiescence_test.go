@@ -87,6 +87,8 @@ func (f quiescenceFixture) remove() {
 		`DELETE FROM outbox WHERE aggregate_id='{item}' OR left(aggregate_id,length('{repo}')+1)='{repo}#' OR (jsonb_typeof(payload)='object' AND payload->>'repository'='{repo}')`,
 		`DELETE FROM authorized_outbox WHERE receipt->>'repository'='{repo}'`,
 		`DELETE FROM verification_handoffs WHERE candidate_id='{gen}'`,
+		`DELETE FROM execution_lifecycles WHERE request_id='{gen}'`,
+		`DELETE FROM publication_handoffs WHERE review_id IN (SELECT id FROM review_runs WHERE candidate_id='{gen}')`,
 		`DELETE FROM verification_requests WHERE candidate_id='{gen}'`,
 		`DELETE FROM review_runs WHERE candidate_id='{gen}'`,
 		`DELETE FROM external_review_replies WHERE publication_id='{pub}'`,
@@ -238,6 +240,27 @@ var quiescenceClasses = []struct {
  VALUES('{repo}',7,clock_timestamp(),'baseline-red','intent',clock_timestamp())`}, RepositoryQuiescence{FeedbackIntents: 1}, false},
 	{"sent verification handoff without request", []string{`INSERT INTO verification_handoffs(candidate_id,command_id,payload_digest,state)
  VALUES('{gen}','verification-{hex:vh}','{hex:vh}','sent')`}, RepositoryQuiescence{VerificationHandoffs: 1}, false},
+	{"pending stop feedback", []string{`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at)
+ VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp())`}, RepositoryQuiescence{FeedbackIntents: 1}, false},
+	{"captured candidate without verification handoff", []string{`INSERT INTO execution_lifecycles(request_id,claim_token,claim_until,binding_digest,source_digest,source_bytes,namespace,pod_name,config_name,phase,cleanup_state)
+ VALUES('{gen}',gen_random_uuid(),clock_timestamp(),'{hex:lkb}','{hex:lks}',1,'ai-sdlc-executions','executor-'||gen_random_uuid()::text||'-1','assignment-'||left('{hex:lkc}',32),'candidate-captured','complete')`}, RepositoryQuiescence{PendingHandoffs: 1}, false},
+	{"passed verification without review", []string{`INSERT INTO verification_requests(id,candidate_id,payload_digest,payload,receipt,expires_at,state,cleanup_state,proof,claim_token,claim_until)
+ VALUES('verification-{hex:pv}','{gen}','{hex:pv}',{payload},{payload},clock_timestamp()+interval '1 hour','passed','complete',{payload},gen_random_uuid(),clock_timestamp())`},
+		RepositoryQuiescence{PendingHandoffs: 1}, false},
+	{"passed review without publication handoff", []string{`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,cleanup_state,proof,claim_token,claim_until)
+ VALUES('review-{hex:pr}','verification-{hex:pr}','{gen}','{item}','{hex:a}','{hex:b}','{hex:c}','{hex:d}',clock_timestamp()+interval '1 hour','passed','complete',{payload},gen_random_uuid(),clock_timestamp())`},
+		RepositoryQuiescence{PendingHandoffs: 1}, false},
+	{"publication handoff without request", []string{`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,cleanup_state,proof,claim_token,claim_until)
+ VALUES('review-{hex:ph}','verification-{hex:ph}','{gen}','{item}','{hex:a}','{hex:b}','{hex:c}','{hex:d}',clock_timestamp()+interval '1 hour','passed','complete',{payload},gen_random_uuid(),clock_timestamp())`,
+		`INSERT INTO publication_handoffs(review_id,command_id,payload_digest) VALUES('review-{hex:ph}','publication-{hex:ph}','{hex:ph}')`},
+		RepositoryQuiescence{PendingHandoffs: 1}, false},
+	{"generation cleanup pending", []string{`INSERT INTO execution_lifecycles(request_id,claim_token,claim_until,binding_digest,source_digest,source_bytes,namespace,pod_name,config_name,phase,cleanup_state)
+ VALUES('{gen}',gen_random_uuid(),clock_timestamp(),'{hex:lpb}','{hex:lps}',1,'ai-sdlc-executions','executor-'||gen_random_uuid()::text||'-1','assignment-'||left('{hex:lpc}',32),'candidate-captured','pending')`}, RepositoryQuiescence{Cleanups: 1}, false},
+	{"verification cleanup pending", []string{`INSERT INTO verification_requests(id,candidate_id,payload_digest,payload,receipt,expires_at,state,reason)
+ VALUES('verification-{hex:vc}','{gen}','{hex:vc}',{payload},{payload},clock_timestamp()+interval '1 hour','failed','rejected')`}, RepositoryQuiescence{Cleanups: 1}, false},
+	{"review cleanup pending", []string{`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,reason)
+ VALUES('review-{hex:rc}','verification-{hex:rc}','{gen}','{item}','{hex:a}','{hex:b}','{hex:c}','{hex:d}',clock_timestamp()+interval '1 hour','failed','rejected')`},
+		RepositoryQuiescence{Cleanups: 1}, false},
 	{"publication awaiting merge", []string{`UPDATE publication_requests SET state='published',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp()+interval '1 minute',plan_digest='{hex:plan}',commit_time=clock_timestamp(),proof={payload} WHERE id='{pub}'`},
 		RepositoryQuiescence{AwaitingMerge: 1}, true},
 }
@@ -274,6 +297,14 @@ func TestRepositoryQuiescenceCountsEachClass(t *testing.T) {
 			}
 			if !q.Busy() || q.Quiescent(true) {
 				t.Fatal("work in flight is parked as awaiting merge")
+			}
+			if c.name == "passed review without publication handoff" {
+				// Only a running work item's review is handed on: the
+				// disconnect fails the work item, which ends it.
+				if result, err := admin.DisconnectRepository(ctx, quiescenceConnection(f.repository)); err != nil || result.WorkItems != 1 {
+					t.Fatal("a disconnect did not end a pending review handoff", result, err)
+				}
+				return
 			}
 			before := f.snapshot()
 			_, err := admin.DisconnectRepository(ctx, quiescenceConnection(f.repository))
@@ -322,7 +353,9 @@ func TestRepositoryQuiescenceIgnoresEndedWork(t *testing.T) {
 		`INSERT INTO merge_strandings(publication_id,repository,issue_number,generation,pull_request,branch,reason) VALUES('{pub}','{repo}',7,1,70,'ai-sdlc/issue-7-`+strings.Repeat("c", 32)+`','authority')`,
 		`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5)`,
-		`INSERT INTO readiness_feedback(repository,issue_number,held_since,cause) VALUES('{repo}',8,clock_timestamp(),'baseline-red')`,
+		`INSERT INTO readiness_feedback(repository,issue_number,held_since,cause,state,finished_at) VALUES('{repo}',8,clock_timestamp(),'baseline-red','superseded',clock_timestamp())`,
+		`INSERT INTO execution_lifecycles(request_id,claim_token,claim_until,binding_digest,source_digest,source_bytes,namespace,pod_name,config_name,phase,cleanup_state)
+ VALUES('{gen}',gen_random_uuid(),clock_timestamp(),'{hex:leb}','{hex:les}',1,'ai-sdlc-executions','executor-'||gen_random_uuid()::text||'-1','assignment-'||left('{hex:lec}',32),'candidate-captured','complete')`,
 		`INSERT INTO verification_handoffs(candidate_id,command_id,payload_digest,state) VALUES('{gen}','verification-{hex:vx}','{hex:vx}','sent')`,
 		`UPDATE execution_requests SET expires_at=clock_timestamp()-interval '1 second' WHERE id='{gen}'`,
 		`UPDATE publication_requests SET state='published',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp()+interval '1 minute',plan_digest='{hex:plan}',commit_time=clock_timestamp(),proof={payload} WHERE id='{pub}'`,
@@ -330,6 +363,15 @@ func TestRepositoryQuiescenceIgnoresEndedWork(t *testing.T) {
 	)
 	if q := g.inspect(); q != (RepositoryQuiescence{}) {
 		t.Fatal("ended work is counted", q.Summary())
+	}
+	// A captured candidate of an expired generation can no longer be handed
+	// on.
+	e := newQuiescenceFixture(t, admin)
+	e.seed(`INSERT INTO execution_lifecycles(request_id,claim_token,claim_until,binding_digest,source_digest,source_bytes,namespace,pod_name,config_name,phase,cleanup_state)
+ VALUES('{gen}',gen_random_uuid(),clock_timestamp(),'{hex:xb}','{hex:xs}',1,'ai-sdlc-executions','executor-'||gen_random_uuid()::text||'-1','assignment-'||left('{hex:xc}',32),'candidate-captured','complete')`,
+		`UPDATE execution_requests SET expires_at=clock_timestamp()-interval '1 second' WHERE id='{gen}'`)
+	if q := e.inspect(); q != (RepositoryQuiescence{}) {
+		t.Fatal("an expired captured candidate is counted", q.Summary())
 	}
 }
 
@@ -471,7 +513,7 @@ func TestRepositoryQuiescenceSummaryNamesEveryClass(t *testing.T) {
 			t.Fatal("busy", c.name)
 		}
 	}
-	if len(classes) != 18 {
+	if len(classes) != 20 {
 		t.Fatal("class count", len(classes))
 	}
 }

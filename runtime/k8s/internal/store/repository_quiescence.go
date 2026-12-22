@@ -57,12 +57,20 @@ type RepositoryQuiescence struct {
 	ExternalReviewRounds int `json:"externalReviewRounds"`
 	// External review replies or resolutions in intent (possibly mid-send).
 	ExternalReviewReplies int `json:"externalReviewReplies"`
-	// Stop, admission and readiness feedback comments in intent (possibly
-	// mid-send).
+	// Stop, admission and readiness feedback comments pending (the sender
+	// can still post them) or in intent (possibly mid-send).
 	FeedbackIntents int `json:"feedbackIntents"`
 	// Verification handoffs sent with no verification request yet, while
 	// the generation is unexpired: a request can still appear.
 	VerificationHandoffs int `json:"verificationHandoffs"`
+	// Unexpired results a stage reconciler can still hand on: a captured
+	// candidate with no verification handoff, a passed verification with no
+	// review, a passed review of a running work item with no publication
+	// handoff, and a publication handoff with no publication request yet.
+	PendingHandoffs int `json:"pendingHandoffs"`
+	// Ended generations, verifications and reviews whose pods and
+	// configuration are still to be cleaned up (cleanup pending).
+	Cleanups int `json:"cleanups"`
 	// Work items with an open publication awaiting merge.
 	AwaitingMerge int `json:"awaitingMerge"`
 }
@@ -84,7 +92,7 @@ func (q *RepositoryQuiescence) classes() []struct {
 		{"retiredBranchDeletions", &q.RetiredBranchDeletions}, {"uncertainEffects", &q.UncertainEffects},
 		{"externalReviewRounds", &q.ExternalReviewRounds}, {"externalReviewReplies", &q.ExternalReviewReplies},
 		{"feedbackIntents", &q.FeedbackIntents}, {"verificationHandoffs", &q.VerificationHandoffs},
-		{"awaitingMerge", &q.AwaitingMerge},
+		{"pendingHandoffs", &q.PendingHandoffs}, {"cleanups", &q.Cleanups}, {"awaitingMerge", &q.AwaitingMerge},
 	}
 }
 
@@ -138,8 +146,8 @@ var ErrRepositoryQuiescence = errors.New("repository quiescence inspection refus
 // writer (a handoff, a claim, an intent) either committed before the
 // check, which then sees it, or waits for the disconnect to commit.
 var repositoryQuiescenceTables = []string{
-	"outbox", "authorized_outbox", "plans", "work_items", "execution_requests", "verification_requests",
-	"verification_handoffs", "review_runs", "publication_requests", "merge_requests", "merge_effects",
+	"outbox", "authorized_outbox", "plans", "work_items", "execution_requests", "execution_lifecycles", "verification_requests",
+	"verification_handoffs", "review_runs", "publication_handoffs", "publication_requests", "merge_requests", "merge_effects",
 	"publication_effects", "delivery_runs", "build_requests", "provenance_requests", "promotion_requests",
 	"deployment_requests", "terminal_requests", "merge_strandings", "external_review_rounds",
 	"external_review_replies", "stop_feedback", "admission_feedback", "readiness_feedback",
@@ -178,11 +186,25 @@ SELECT
   + (SELECT count(*) FROM public.publication_effects f WHERE f.request_id IN (SELECT id FROM pub) AND f.completed_at IS NULL AND f.not_sent_at IS NULL),
  (SELECT count(*) FROM public.external_review_rounds x WHERE x.publication_id IN (SELECT id FROM pub) AND x.state='planned'),
  (SELECT count(*) FROM public.external_review_replies x WHERE x.publication_id IN (SELECT id FROM pub) AND (x.state='intent' OR x.resolve_state='intent')),
- (SELECT count(*) FROM public.stop_feedback s WHERE s.repository=$1 AND s.state='intent')
-  + (SELECT count(*) FROM public.admission_feedback s WHERE s.repository=$1 AND s.state='intent')
-  + (SELECT count(*) FROM public.readiness_feedback s WHERE s.repository=$1 AND s.state='intent'),
+ (SELECT count(*) FROM public.stop_feedback s WHERE s.repository=$1 AND s.state IN ('pending','intent'))
+  + (SELECT count(*) FROM public.admission_feedback s WHERE s.repository=$1 AND s.state IN ('pending','intent'))
+  + (SELECT count(*) FROM public.readiness_feedback s WHERE s.repository=$1 AND s.state IN ('pending','intent')),
  (SELECT count(*) FROM public.verification_handoffs h JOIN gen ON gen.id=h.candidate_id
    WHERE h.state='sent' AND gen.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM public.verification_requests v WHERE v.candidate_id=h.candidate_id)),
+ (SELECT count(*) FROM public.execution_lifecycles l JOIN gen ON gen.id=l.request_id
+   WHERE l.phase='candidate-captured' AND l.cleanup_state='complete' AND gen.expires_at>clock_timestamp()
+    AND NOT EXISTS(SELECT 1 FROM public.verification_handoffs h WHERE h.candidate_id=l.request_id))
+  + (SELECT count(*) FROM public.verification_requests v WHERE v.candidate_id IN (SELECT id FROM gen)
+   AND v.state='passed' AND v.cleanup_state='complete' AND v.expires_at>clock_timestamp()
+   AND NOT EXISTS(SELECT 1 FROM public.review_runs r WHERE r.verification_id=v.id))
+  + (SELECT count(*) FROM public.review_runs r JOIN public.work_items w ON w.uuid=r.work_item_uuid WHERE r.candidate_id IN (SELECT id FROM gen)
+   AND r.state='passed' AND r.cleanup_state='complete' AND r.expires_at>clock_timestamp() AND w.status='running'
+   AND NOT EXISTS(SELECT 1 FROM public.publication_handoffs p WHERE p.review_id=r.id))
+  + (SELECT count(*) FROM public.publication_handoffs p JOIN public.review_runs r ON r.id=p.review_id WHERE r.candidate_id IN (SELECT id FROM gen)
+   AND r.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM public.publication_requests q WHERE q.review_id=p.review_id)),
+ (SELECT count(*) FROM public.execution_lifecycles l JOIN gen ON gen.id=l.request_id WHERE gen.state='stopped' AND l.cleanup_state='pending')
+  + (SELECT count(*) FROM public.verification_requests v WHERE v.candidate_id IN (SELECT id FROM gen) AND v.state IN ('passed','failed') AND v.cleanup_state='pending')
+  + (SELECT count(*) FROM public.review_runs r WHERE r.candidate_id IN (SELECT id FROM gen) AND r.state IN ('passed','failed') AND r.cleanup_state='pending'),
  (SELECT count(DISTINCT g.work_item_uuid) FROM public.publication_requests p JOIN gen g ON g.id=p.candidate_id JOIN public.work_items w ON w.uuid=g.work_item_uuid
    WHERE p.state='published' AND w.status='running'
     AND NOT EXISTS(SELECT 1 FROM public.merge_strandings s WHERE s.publication_id=p.id AND s.state IN ('superseded','merged'))

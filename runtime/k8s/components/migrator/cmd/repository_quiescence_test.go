@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"strings"
@@ -35,9 +36,19 @@ func TestRepositoryQuiescenceAgainstRealDatabase(t *testing.T) {
 	if connection == "" {
 		t.Skip("requires disposable PostgreSQL")
 	}
+	// The disposable database is migrated here; the inspection itself never
+	// migrates and runs read-only.
+	db, err := store.Open(context.Background(), connection)
+	if err != nil {
+		t.Fatal("fixture unavailable")
+	}
+	defer db.Close()
+	if err = db.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	raw, _ := json.Marshal(map[string]string{"databaseURL": connection, "repository": "quiescence/report-" + strings.ReplaceAll(store.NewID(), "-", "")[:8]})
 	var output bytes.Buffer
-	if err := inspectRepositoryQuiescence(bytes.NewReader(raw), &output); err != nil {
+	if err = inspectRepositoryQuiescence(bytes.NewReader(raw), &output); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(output.String(), "local-ci-only") || strings.Contains(output.String(), "postgres://") {
@@ -53,7 +64,7 @@ func TestRepositoryQuiescenceAgainstRealDatabase(t *testing.T) {
 	var shape struct {
 		Counts map[string]int `json:"counts"`
 	}
-	if err := json.Unmarshal(output.Bytes(), &shape); err != nil || len(shape.Counts) != 18 {
-		t.Fatal("the report does not hold exactly the 18 class counts", output.String())
+	if err := json.Unmarshal(output.Bytes(), &shape); err != nil || len(shape.Counts) != 20 {
+		t.Fatal("the report does not hold exactly the 20 class counts", output.String())
 	}
 }

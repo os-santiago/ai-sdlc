@@ -104,6 +104,18 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(source, values())
         self.assertLessEqual(h.clock.now, 12)
 
+    def test_quiescent_report_after_the_deadline_is_a_timeout(self):
+        h = Harness([report()])
+        slow = h.inspect
+
+        def inspect():
+            h.clock.now += 2
+            return slow()
+        h.inspect = inspect
+        with self.assertRaisesRegex(drain.DrainTimeout, 'with work in flight: none$'):
+            h.run(timeout=1)
+        self.assertEqual(h.applied[-1], values())
+
     def test_already_paused_intake_is_never_applied(self):
         h = Harness([report()])
         self.assertFalse(h.run(source=values(intake_paused=True))['pausedByDrain'])

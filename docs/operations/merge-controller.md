@@ -270,8 +270,10 @@ refuses on it, so they never disagree about what "busy" means:
 | `uncertainEffects` | merge and publication effects begun and neither acknowledged nor known unsent |
 | `externalReviewRounds` | external review rounds still `planned` |
 | `externalReviewReplies` | external review replies or resolutions in `intent` |
-| `feedbackIntents` | stop, admission and readiness feedback comments in `intent` |
+| `feedbackIntents` | stop, admission and readiness feedback comments `pending` (the sender can still post them) or in `intent` |
 | `verificationHandoffs` | verification handoffs `sent` with no verification request yet, while the generation is unexpired (a request can still appear) |
+| `pendingHandoffs` | unexpired results a stage reconciler can still hand on: a captured candidate with no verification handoff, a passed verification with no review, a passed review of a running work item with no publication handoff, a publication handoff with no publication request yet |
+| `cleanups` | ended generations, verifications and reviews whose pods and configuration are still to be cleaned up (`pending`) |
 | `awaitingMerge` | work items with an open publication that has not merged and was not superseded (separate class) |
 
 Every class but `awaitingMerge` is work in flight. The report holds counts

@@ -43,7 +43,7 @@ VERSION = 'ai-sdlc.repository-drain/v1'
 CLASSES = ('outbox', 'authorizedOutbox', 'executions', 'verifications', 'reviews', 'publications', 'merges',
            'deliveryRuns', 'deliveryRequests', 'terminalRequests', 'strandingIntents', 'retiredBranchDeletions',
            'uncertainEffects', 'externalReviewRounds', 'externalReviewReplies', 'feedbackIntents',
-           'verificationHandoffs', 'awaitingMerge')
+           'verificationHandoffs', 'pendingHandoffs', 'cleanups', 'awaitingMerge')
 AWAITING_MERGE = 'awaitingMerge'
 
 MAX_TIMEOUT_SECONDS = 3600
@@ -121,7 +121,9 @@ def drain(values, apply, inspect, repository, park_awaiting_merge=False, timeout
                 report, available = None, False  # the inspection is unavailable for now; keep polling
             if available:
                 last = counts_of(report, repository)
-                if not blocking(last, park_awaiting_merge):
+                # A report that arrives after the deadline is a timeout, not
+                # a success: the drain is bounded by its own clock.
+                if not blocking(last, park_awaiting_merge) and clock() <= deadline:
                     return {'version': VERSION, 'repository': repository, 'quiescent': True, 'intakePaused': True,
                             'parkedAwaitingMerge': last[AWAITING_MERGE] if park_awaiting_merge else 0,
                             'pausedByDrain': paused_here}
