@@ -260,7 +260,12 @@ recorded by every battery or by none; `--model-alias` and `--release` only
 name a field no battery records. A flow still in progress is never dropped, and a
 console flow or execution outside the evaluation set is listed as its own
 row. The evaluation set is the `--seeded` issues plus every battery issue
-(or, with neither, every joined issue).
+(or, with neither, every joined issue). `--repository OWNER/NAME` (which
+`report.yml` always passes) scopes a cluster shared with other repositories:
+their console flows, work lanes and measured executions are dropped and
+counted under `scope` (present, with a line under Sources, only when
+something was dropped, so a single-repository cell reports byte-identically);
+the batteries and seeds must be that repository's.
 
 ```bash
 python3 tools/evaluation/eval_report.py --battery battery.json --measure report.json \

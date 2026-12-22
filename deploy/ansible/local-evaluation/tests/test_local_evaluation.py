@@ -230,6 +230,22 @@ class BatteryState(unittest.TestCase):
             self.assertEqual(filters.battery_state(text), 'corrupt', text)
 
 
+class FirstAttemptStart(unittest.TestCase):
+    def test_earliest_start_across_finished_and_partial_reports(self):
+        finished = json.dumps({'issues': [{'issue': 1, 'attempts': [{'startedAt': '2026-12-01T03:00:00Z'}]},
+                                          {'issue': 2, 'attempts': [{'startedAt': '2026-12-01T02:00:00Z'}]}],
+                               'summary': {}})
+        partial = json.dumps({'issues': [], 'inProgress': [{'issue': 1, 'startedAt': '2026-12-01T01:00:00Z'}]})
+        self.assertEqual(filters.first_attempt_start([finished]), '2026-12-01T02:00:00Z')
+        self.assertEqual(filters.first_attempt_start([finished, partial]), '2026-12-01T01:00:00Z')
+
+    def test_unreadable_reports_and_malformed_starts_are_skipped(self):
+        odd = json.dumps({'issues': [{'attempts': [{'startedAt': '2026-12-01 00:00'}, {'startedAt': 5}, 'x']}, 'x'],
+                          'inProgress': {'startedAt': '2026-11-01T00:00:00Z'}})
+        self.assertEqual(filters.first_attempt_start(['{"iss', '', '[]', odd]), '')
+        self.assertEqual(filters.first_attempt_start([]), '')
+
+
 class AllowlistRole(unittest.TestCase):
     """Runs the allowlist role against a temporary file, never /etc."""
 

@@ -51,7 +51,22 @@ SCENARIOS = {
     'quarkus-timeouts': ['--battery', str(FIXTURES / 'quarkus-timeouts-battery.json'),
                          '--factory', str(FIXTURES / 'quarkus-live-factory.json'),
                          '--work', str(FIXTURES / 'quarkus-live-work.json')],
+    # Battery 35 measured on a cluster that also serves a live repository
+    # (#1619): its documents plus quarkus-live's flow and lane for
+    # os-santiago/quarkus-super-heroes#14 and a hand-written execution of it.
+    # --repository drops all three; the issue rows are battery-35's.
+    'battery-35-shared': ['--battery', str(EVIDENCE / '2026-11-26-evaluation-battery-35.json'),
+                          '--measure', str(FIXTURES / 'battery-35-shared-measure.json'),
+                          '--factory', str(FIXTURES / 'battery-35-shared-factory.json'),
+                          '--work', str(FIXTURES / 'battery-35-shared-work.json'),
+                          '--repository', 'os-santiago/ai-sdlc-sample'],
 }
+# A single-repository cell (a disposable kind cluster) reports byte-identically
+# with --repository: report.yml always passes it.
+SCOPED = {name: SCENARIOS[name] + ['--repository', repository] for name, repository in (
+    ('battery-35', 'os-santiago/ai-sdlc-sample'), ('battery-29-partial', 'os-santiago/ai-sdlc-sample'),
+    ('quarkus-schema3', 'os-santiago/quarkus-super-heroes'), ('run-battery-926', 'os-santiago/ai-sdlc-sample-python'),
+    ('quarkus-timeouts', 'os-santiago/quarkus-super-heroes'))}
 
 REPO = 'o/r'
 
@@ -123,9 +138,9 @@ def rows(report):
 class Golden(unittest.TestCase):
     """Byte-identical output from the fixtures; AI_SDLC_UPDATE_EVAL_REPORT=1 rewrites the expected files."""
 
-    def run_scenario(self, name, output):
+    def run_scenario(self, name, output, scenarios=SCENARIOS):
         with mock.patch('sys.stdout', new_callable=io.StringIO):
-            self.assertEqual(eval_report.main(SCENARIOS[name] + ['--output', str(output)]), 0)
+            self.assertEqual(eval_report.main(scenarios[name] + ['--output', str(output)]), 0)
         return {f: (output / f).read_bytes() for f in ('eval-report.json', 'eval-report.md')}
 
     def test_scenarios_match_their_expected_files(self):
@@ -140,6 +155,34 @@ class Golden(unittest.TestCase):
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_bytes(data)
                     self.assertEqual(data, path.read_bytes(), '%s/%s differs from the expected file' % (name, filename))
+
+    def test_a_single_repository_cell_is_byte_identical_with_its_repository_scope(self):
+        for name in SCOPED:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                got = self.run_scenario(name, Path(tmp), SCOPED)
+                for filename, data in got.items():
+                    self.assertEqual(data, (EXPECTED / name / filename).read_bytes(), '%s/%s differs' % (name, filename))
+
+    def test_the_shared_cluster_drops_the_foreign_repository(self):
+        scoped = json.loads((EXPECTED / 'battery-35-shared' / 'eval-report.json').read_text())
+        self.assertEqual(scoped['scope'], {'repository': 'os-santiago/ai-sdlc-sample',
+                                           'dropped': {'factoryFlows': 1, 'workLanes': 1, 'measureExecutions': 1}})
+        self.assertNotIn('quarkus', json.dumps(scoped['rows']))
+        self.assertIn('Scoped to os-santiago/ai-sdlc-sample: dropped 1 factory flows, 1 work lanes and 1 measured executions',
+                      (EXPECTED / 'battery-35-shared' / 'eval-report.md').read_text())
+        # Its rows, denominator and funnel are battery-35's own.
+        alone = json.loads((EXPECTED / 'battery-35' / 'eval-report.json').read_text())
+        for field in ('rows', 'denominator', 'funnel', 'stopReasons', 'wallTime', 'cell', 'unjoined'):
+            self.assertEqual(scoped[field], alone[field], field)
+        self.assertNotIn('scope', alone)
+        # Without the scope the foreign flow is listed outside the evaluation.
+        with tempfile.TemporaryDirectory() as tmp:
+            unscoped = SCENARIOS['battery-35-shared'][:-2]
+            with mock.patch('sys.stdout', new_callable=io.StringIO):
+                eval_report.main(unscoped + ['--output', tmp])
+            report = json.loads(Path(tmp, 'eval-report.json').read_text())
+        self.assertNotIn('scope', report)
+        self.assertEqual([r['key'] for r in report['rows'] if not r['inEvaluation']], ['os-santiago/quarkus-super-heroes#14'])
 
     def test_the_json_is_published_last(self):
         # report.yml treats eval-report.json as the mark of a complete report.
@@ -610,6 +653,28 @@ class Errors(unittest.TestCase):
             build(battery(entry(attempt(1))), battery(entry(attempt(2)), repository='o/other'))
         # The same repository in another case is one repository.
         self.assertEqual(len(build(battery(entry(attempt(1))), battery(entry(attempt(2)), repository='O/R'))['rows']), 2)
+
+    def test_a_repository_scope_must_be_the_cells(self):
+        with self.assertRaisesRegex(ValueError, "is not the batteries' repository"):
+            build(battery(entry(attempt(1))), repository='o/other')
+        with self.assertRaisesRegex(ValueError, 'outside --repository'):
+            build(seeded=[('x/y#1', None)], repository='o/r')
+        for bad in ('o', 'o/r#1', 'o/r/s'):
+            with self.subTest(bad), mock.patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit):
+                eval_report.main(['--repository', bad, '--output', '/nonexistent'])
+
+    def test_a_repository_scope_drops_only_other_repositories(self):
+        report = build(battery(entry(attempt(1))), repository='O/R',
+                       factory=factory(flow(1), flow(2, repository='x/y', outcome='in-progress'), dict(flow(3), repository='')),
+                       work=work(**{'o/r#1': {'activeMs': 1}, 'x/y#2': {'activeMs': 1}, 'work-item/abc': {'activeMs': 1}}),
+                       measure=measure({'repository': REPO, 'issueNumber': 1}, {'repository': 'x/y', 'issueNumber': 2},
+                                       {'repository': 'x/y'}, {'state': 'stopped'}))
+        self.assertEqual(list(rows(report)), ['o/r#1'])
+        self.assertEqual(report['scope'], {'repository': 'O/R', 'dropped': {'factoryFlows': 1, 'workLanes': 1, 'measureExecutions': 2}})
+        # Entries naming no repository are still counted as not joinable, never dropped.
+        self.assertEqual(report['unjoined'], {'factoryFlows': 1, 'workLanes': 1, 'measureExecutions': 1})
+        # The console's listing bound still compares its own counts.
+        self.assertEqual(report['sources'][1]['flowsListed'], 3)
 
     def test_unknown_documents_are_refused(self):
         with self.assertRaisesRegex(ValueError, 'battery schema 4'):
