@@ -199,7 +199,7 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 		if e != nil {
 			return e
 		}
-		if current.Freeze {
+		if current.Freeze || now.Repository != s.Repository {
 			return errStrandingStale
 		}
 		live, e := journal.MergeSupersessionLive(ctx, now, s)

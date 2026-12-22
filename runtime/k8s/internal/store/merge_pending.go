@@ -14,6 +14,14 @@ type MergeSelection struct {
 	// upgrade that changed the rules) can never pass the proof check, so
 	// selecting it would block every later publication.
 	RecipeRevision string
+	// Repository is the signed policy's repository (issue #1641). The merge
+	// loop's own selection is already bound to it through the authority
+	// revision; the stranding journal (ObserveMergeStrandings,
+	// BeginMergeSupersession, MergeSupersessionLive) and the retired branch
+	// journal read only this repository's rows, so after a repository
+	// rotation another repository's publications are never observed,
+	// superseded or written to with this repository's forge client.
+	Repository string
 }
 
 // MaxMergeRotation bounds the publications a caller may park in one

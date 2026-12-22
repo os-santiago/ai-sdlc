@@ -138,7 +138,7 @@ func Stage(stop string) string { return templates[stop].stage }
 func Classify(c store.StopCandidate) string {
 	switch c.Stage {
 	case store.StopStageGeneration:
-		if c.StopReason == "" || c.StopReason == "candidate-captured" || c.StopReason == "authority-revoked" {
+		if c.StopReason == "" || c.StopReason == "candidate-captured" || c.StopReason == "authority-revoked" || c.StopReason == store.RepositoryDisconnectedStop {
 			return ""
 		}
 		noChange := c.ExitCode != nil && *c.ExitCode == candidate.NoChangeExitCode
