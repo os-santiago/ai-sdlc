@@ -1565,6 +1565,17 @@
               "type": "string",
               "maxLength": 64
             },
+            "cidrs": {
+              "description": "Optional further egress CIDRs of an https:// upstream whose name resolves to several private addresses (load-balanced DNS): every entry, with cidr, is rendered into the worker and verifier gateways' egress NetworkPolicy on port. The installer writes it from a list-valued cidr in the upstream document. See docs/operations/bring-your-own-model.md#private-ca-internal-endpoints.",
+              "type": "array",
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
             "port": {
               "type": "integer",
               "minimum": 1,
@@ -1582,6 +1593,10 @@
               "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"
             },
             "directAnswers": {
+              "type": "boolean"
+            },
+            "omitSamplingParameters": {
+              "description": "Optional: never send sampling parameters (temperature) upstream, for models that refuse them. The installer's probe, the gateways' startup benchmark and every call honour it alike. See docs/operations/bring-your-own-model.md.",
               "type": "boolean"
             },
             "caBundle": {

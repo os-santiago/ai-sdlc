@@ -12,6 +12,12 @@ configured model?":
   ``directAnswers``; a non-SSE answer is read as bounded JSON, as the gateway
   reads it), so an endpoint that rejects the request shape or never proposes
   the read_file call first is refused at install instead of at rollout.
+  Both omit temperature when the document sets omitSamplingParameters, and
+  a transient refusal (429, 502, 503, 504, 529) is retried with the
+  gateway's own policy (runtime/k8s/tools/upstream_policy.py), its waits
+  excluded from the reported seconds (#1603, #1604). Before any request,
+  an https name is resolved and compared with the document's egress
+  addresses (egress_check).
   Only a credential the operator passed to this process (--model-credential-file)
   is sent; a credential that exists only in the cluster is never read. With
   a private CA bundle (``caBundle`` in the reviewed values,
@@ -28,7 +34,10 @@ response content beyond a sanitized, truncated upstream error message, and
 never a credential, header or Secret value.
 """
 import http.client
+import importlib.util
+import ipaddress
 import json
+from pathlib import Path
 import re
 import secrets
 import socket
@@ -40,6 +49,20 @@ import urllib.error
 import urllib.request
 
 import install_model_upstream_ca
+
+
+def _load_policy():
+    """The gateway's own upstream policy (runtime/k8s/tools/upstream_policy.py):
+    one source for the endpoint path rule, the sampling parameters an
+    installation may omit and the transient retry (#1603, #1604)."""
+    path = Path(__file__).resolve().parents[1] / 'runtime/k8s/tools/upstream_policy.py'
+    spec = importlib.util.spec_from_file_location('ai_sdlc_upstream_policy', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+upstream_policy = _load_policy()
 
 REASON = 'model-upstream-unavailable'
 BENCHMARK_REASON = 'model-benchmark-failed'
@@ -59,14 +82,26 @@ SKIP_FLAG = '--skip-model-probe'
 SKIP_OPTION = SKIP_FLAG + ' (OpenShift: install.skipModelProbe)'
 CREDENTIAL_OPTION = '--model-credential-file (OpenShift: install.modelCredentialFile)'
 DOCS = 'docs/operations/model-gateway-adapters.md#model-upstream-availability'
+# The least of the probe window that must remain after a transient retry's
+# wait (the gateways keep 30 s of a real call's budget): a paced upstream's
+# 429 with a short Retry-After is retried inside the window, a long one is
+# not. Statuses, Retry-After bounds, the backoff ladder and the retry count
+# are the gateway's (upstream_policy).
+PROBE_RETRY_MIN_SECONDS = 5
 
 
-def probe_request(model):
+def _sampling(request, omit_sampling):
+    """request without the sampling parameters when the installation omits
+    them (omitSamplingParameters), exactly as the gateway's adapter sends it."""
+    return upstream_policy.without_sampling(request) if omit_sampling else request
+
+
+def probe_request(model, omit_sampling=False):
     """The gateway benchmark's minimal latency probe (model_benchmark.latency_probe),
     non-streaming, for the configured model."""
-    return {'model': model, 'messages': [{'role': 'user', 'content': 'Run ' + secrets.token_hex(16)
-                                          + '. Reply with the single word OK.'}],
-            'max_tokens': 1, 'temperature': 0, 'stream': False}
+    return _sampling({'model': model, 'messages': [{'role': 'user', 'content': 'Run ' + secrets.token_hex(16)
+                                                    + '. Reply with the single word OK.'}],
+                      'max_tokens': 1, 'temperature': 0, 'stream': False}, omit_sampling)
 
 
 # The benchmark's single tool (model_benchmark.TOOLS / TOOL_PROBE).
@@ -75,11 +110,12 @@ READ_TOOL = {'type': 'function', 'function': {
     'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']}}}
 
 
-def shape_request(model, direct_answers=False):
+def shape_request(model, direct_answers=False, omit_sampling=False):
     """The gateway benchmark's first call (model_benchmark.TOOL_PROBE) as the
     openai adapter sends it (model_adapters.OpenAIAdapter.backend): streamed
-    with usage, the read_file tool, and for directAnswers the chat template
-    kwargs."""
+    with usage, the read_file tool, for directAnswers the chat template
+    kwargs, and without temperature when the installation omits sampling
+    parameters."""
     request = {'model': model,
                'messages': [{'role': 'system', 'content': 'You are a coding agent. Use the provided tools.'},
                             {'role': 'user', 'content': 'Read the file README.md using the read_file tool.'}],
@@ -87,7 +123,7 @@ def shape_request(model, direct_answers=False):
                'stream': True, 'stream_options': {'include_usage': True}}
     if direct_answers:
         request['chat_template_kwargs'] = {'enable_thinking': False}
-    return request
+    return _sampling(request, omit_sampling)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -246,7 +282,7 @@ def _error_body(error):
         error.close()
 
 
-def _refusal(code, body, credential, started, clock):
+def _refusal(code, body, credential, seconds, spent):
     """A refused probe request, classified the same way for either of the two
     (a model that requires max_completion_tokens refuses max_tokens on the
     first, non-streamed request already): a 400 naming stream or
@@ -254,20 +290,18 @@ def _refusal(code, body, credential, started, clock):
     parameter-unsupported, a 400 declining tool calling ('"auto" tool choice
     requires --enable-auto-tool-choice', vLLM without the flag) is
     tool-calls-unsupported, and anything else a plain http-status. All carry
-    httpStatus and the upstream's sanitized message."""
+    httpStatus and the upstream's sanitized message, and the transient
+    retries spent before it (spent)."""
     text = body.decode('utf-8', 'replace').lower()
     message = upstream_message(body, credential)
+    retried = spent.fields()
     if code == 400 and re.search(r'\bstream', text):
-        return _result('unavailable', 'streaming-unsupported', clock() - started,
-                       httpStatus=code, message=message)
+        return _result('unavailable', 'streaming-unsupported', seconds, httpStatus=code, message=message, **retried)
     if code == 400 and re.search(r'\bmax_tokens\b', text):
-        return _result('unavailable', 'parameter-unsupported', clock() - started,
-                       httpStatus=code, message=message)
+        return _result('unavailable', 'parameter-unsupported', seconds, httpStatus=code, message=message, **retried)
     if code == 400 and re.search(r'\btool[ _-]?choice\b|auto-tool-choice', text):
-        return _result('unavailable', 'tool-calls-unsupported', clock() - started,
-                       httpStatus=code, message=message)
-    return _result('unavailable', 'http-status', clock() - started,
-                   httpStatus=code, message=message)
+        return _result('unavailable', 'tool-calls-unsupported', seconds, httpStatus=code, message=message, **retried)
+    return _result('unavailable', 'http-status', seconds, httpStatus=code, message=message, **retried)
 
 
 def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=time.monotonic):
@@ -287,12 +321,71 @@ def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=t
     return outcome[0]
 
 
+class _Refused(Exception):
+    """An HTTP error answer, its bounded body already read and the response
+    closed, so a transient one can be retried without leaking it."""
+
+    def __init__(self, code, body, after):
+        super().__init__('upstream refused')
+        self.code, self.body, self.after = code, body, after
+
+
+def _transient(error):
+    return isinstance(error, _Refused) and error.code in upstream_policy.TRANSIENT_STATUSES
+
+
+def _pause(error, retry):
+    return upstream_policy.pause_seconds(error.code, error.after, retry)
+
+
+class _Spent:
+    """The transient retries and waits of one probe (both requests)."""
+
+    def __init__(self):
+        self.retries, self.waited = 0, 0.0
+
+    def add(self, attempts):
+        if attempts is not None:
+            self.retries += attempts.retries
+            self.waited += attempts.waited
+
+    def fields(self):
+        return {'retries': self.retries, 'retryWaitSeconds': round(self.waited, 1)} if self.retries else {}
+
+
+def _exchange(opener, request, upstream, deadline, read, spent):
+    """``read(response)`` of one request with the gateway's transient retry
+    (upstream_policy): an HTTP 429, 502, 503, 504 or 529 answer is sent again
+    after its short Retry-After or the jittered backoff while at least
+    PROBE_RETRY_MIN_SECONDS of the window remain after the wait. A
+    connection-level failure is not retried: at install a wrong address or
+    name must be named at once. Raises _Refused for an HTTP error answer."""
+    def call(budget):
+        try:
+            with (opener or _opener(upstream)).open(request, timeout=budget) as response:
+                return read(response)
+        except urllib.error.HTTPError as error:
+            code = error.code if type(error.code) is int else 0
+            raise _Refused(code, _error_body(error), upstream_policy.retry_after(error.headers)) from None
+    try:
+        result, attempts = upstream_policy.call_with_retries(
+            call, max(deadline - time.monotonic(), 0.001), True, PROBE_RETRY_MIN_SECONDS, _transient, _pause)
+    except Exception as error:
+        spent.add(getattr(error, 'attempts', None))
+        raise
+    spent.add(attempts)
+    return result
+
+
 def _probe(upstream, credential, limit, opener, clock):
     """Two completion requests to upstream ({'url', 'model', 'seconds',
-    'directAnswers', ...} from the reviewed modelGateway values) within
-    min(seconds, the upstream's window): first the benchmark's minimal latency
-    call (probe_request), then its first tool call as the gateway streams it
-    (shape_request). A refusal of either request gets the same 400
+    'directAnswers', 'omitSamplingParameters', ...} from the reviewed
+    modelGateway values) within min(seconds, the upstream's window): first
+    the benchmark's minimal latency call (probe_request), then its first tool
+    call as the gateway streams it (shape_request). A transient refusal of
+    either (429, 502, 503, 504, 529) is retried as the gateway retries it
+    (_exchange); the waits are reported (retries, retryWaitSeconds) and never
+    counted in seconds. A refusal of either request gets the same 400
     classification (_refusal): a model that requires max_completion_tokens
     rejects the first request's max_tokens: 1 and is reported
     parameter-unsupported, not a bare http-status. Returns {'status':
@@ -305,70 +398,80 @@ def _probe(upstream, credential, limit, opener, clock):
     headers = {'Content-Type': 'application/json'}
     if credential:
         headers['Authorization'] = 'Bearer ' + credential
-    request = urllib.request.Request(upstream['url'], data=json.dumps(probe_request(upstream['model'])).encode(),
+    omit = bool(upstream.get('omitSamplingParameters'))
+    request = urllib.request.Request(upstream['url'],
+                                     data=json.dumps(probe_request(upstream['model'], omit)).encode(),
                                      method='POST', headers=headers)
-    started = clock()
+    started, spent = clock(), _Spent()
+    deadline = time.monotonic() + limit
+
+    def measured():
+        return max(clock() - started - spent.waited, 0.0)
+
+    def read(response):
+        return response.status, response.read(BODY_LIMIT + 1)
     try:
-        with (opener or _opener(upstream)).open(request, timeout=limit) as response:
-            status = response.status
-            body = response.read(BODY_LIMIT + 1)
-    except urllib.error.HTTPError as error:
-        return _refusal(error.code, _error_body(error), credential, started, clock)
+        status, body = _exchange(opener, request, upstream, deadline, read, spent)
+    except _Refused as refused:
+        return _refusal(refused.code, refused.body, credential, measured(), spent)
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
-        return _result('unavailable', _connection_class(error), clock() - started)
+        return _result('unavailable', _connection_class(error), measured(), **spent.fields())
     except Exception:  # never let the worker thread die into a false timeout
-        return _result('unavailable', 'invalid-response', clock() - started)
-    elapsed = clock() - started
+        return _result('unavailable', 'invalid-response', measured(), **spent.fields())
     if status != 200:
-        return _result('unavailable', 'http-status', elapsed, httpStatus=status)
+        return _result('unavailable', 'http-status', measured(), httpStatus=status, **spent.fields())
     try:
         answer = json.loads(body[:BODY_LIMIT])
     except ValueError:
         answer = None
     if not isinstance(answer, dict) or not isinstance(answer.get('choices'), list) or not answer['choices']:
-        return _result('unavailable', 'invalid-response', elapsed, httpStatus=status)
+        return _result('unavailable', 'invalid-response', measured(), httpStatus=status, **spent.fields())
     # Reachable: the second request is the gateway's first benchmark call, in
     # the window the first request left (#1306).
-    return _shape(upstream, headers, credential, max(limit - elapsed, 1), opener, clock, started)
+    return _shape(upstream, headers, credential, deadline, opener, measured, spent)
 
 
-def _shape(upstream, headers, credential, left, opener, clock, started):
+def _shape(upstream, headers, credential, deadline, opener, measured, spent):
     """The probe's second request: the benchmark's tool call streamed
-    (shape_request), read inside the window the reachability request left. A
-    non-SSE 200 is read as bounded JSON, the same fallback the gateway applies
-    (model_adapters._read_completion). Same result contract as _probe: a
-    refusal is classified by _refusal like the first request's, and a 200
-    whose first proposed tool call is not read_file (as the benchmark
-    requires) is tool-calls-unsupported."""
+    (shape_request), read inside the window the reachability request left
+    (until deadline). A non-SSE 200 is read as bounded JSON, the same
+    fallback the gateway applies (model_adapters._read_completion). Same
+    result contract as _probe: a refusal is classified by _refusal like the
+    first request's, and a 200 whose first proposed tool call is not
+    read_file (as the benchmark requires) is tool-calls-unsupported."""
     request = urllib.request.Request(upstream['url'],
                                      data=json.dumps(shape_request(upstream['model'],
-                                                                   bool(upstream.get('directAnswers')))).encode(),
+                                                                   bool(upstream.get('directAnswers')),
+                                                                   bool(upstream.get('omitSamplingParameters')))).encode(),
                                      method='POST', headers=headers)
+
+    def read(response):
+        media = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+        if media == 'text/event-stream':
+            return (response.status,) + _read_stream(response, credential)
+        return (response.status,) + _json_answer(response.read(BODY_LIMIT + 1))
     try:
-        with (opener or _opener(upstream)).open(request, timeout=left) as response:
-            status = response.status
-            media = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
-            if media == 'text/event-stream':
-                names, problem = _read_stream(response, credential)
-            else:
-                names, problem = _json_answer(response.read(BODY_LIMIT + 1))
-    except urllib.error.HTTPError as error:
-        return _refusal(error.code, _error_body(error), credential, started, clock)
+        status, names, problem = _exchange(opener, request, upstream, max(deadline, time.monotonic() + 1), read,
+                                           spent)
+    except _Refused as refused:
+        return _refusal(refused.code, refused.body, credential, measured(), spent)
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
-        return _result('unavailable', _connection_class(error), clock() - started)
+        return _result('unavailable', _connection_class(error), measured(), **spent.fields())
     except Exception:  # never let the worker thread die into a false timeout
-        return _result('unavailable', 'invalid-response', clock() - started)
-    elapsed = clock() - started
+        return _result('unavailable', 'invalid-response', measured(), **spent.fields())
+    elapsed = measured()
     if status != 200:
-        return _result('unavailable', 'http-status', elapsed, httpStatus=status)
+        return _result('unavailable', 'http-status', elapsed, httpStatus=status, **spent.fields())
     if problem is not None:
-        return _result('unavailable', 'invalid-response', elapsed, httpStatus=status, message=problem)
+        return _result('unavailable', 'invalid-response', elapsed, httpStatus=status, message=problem,
+                       **spent.fields())
     if names.get(0) != 'read_file':
         first = names.get(0) or next((names[key] for key in sorted(names)), None)
         detail = ('the answer proposed no tool call' if not first else
                   'the first proposed tool call was ' + sanitize(first, credential, 40) + ', not read_file')
-        return _result('unavailable', 'tool-calls-unsupported', elapsed, httpStatus=status, message=detail)
-    return _result('reachable', None, elapsed, httpStatus=status)
+        return _result('unavailable', 'tool-calls-unsupported', elapsed, httpStatus=status, message=detail,
+                       **spent.fields())
+    return _result('reachable', None, elapsed, httpStatus=status, **spent.fields())
 
 
 def _json_answer(body):
@@ -476,12 +579,18 @@ _FQDN = re.compile(r'(?=.{4,253}\Z)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z](
 _PRIVATE = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')
 
 
+def completions_path(path):
+    """Whether path is a reviewed completions path: any clean path ending in
+    /chat/completions (/v1/chat/completions, or under a provider's prefix
+    such as /oai/v1/chat/completions), the gateway's own rule (#1603)."""
+    return upstream_policy.endpoint_path(path, upstream_policy.COMPLETIONS_SUFFIX)
+
+
 def safe_target(url):
     """The reviewed endpoint forms (model_upstream_runtime_upgrade.validate_upstream):
     HTTPS to one lowercase fully qualified DNS name on 443, or plain HTTP to a
-    literal private address; always the fixed completions path, no userinfo,
-    query or fragment."""
-    import ipaddress
+    literal private address; always a completions path (completions_path), no
+    userinfo, query or fragment."""
     from urllib.parse import urlsplit
     if not isinstance(url, str) or len(url) > 512 or any(ord(c) < 0x21 for c in url):
         return False
@@ -490,7 +599,7 @@ def safe_target(url):
         port = parts.port
     except ValueError:
         return False
-    if (parts.path != '/v1/chat/completions' or parts.query or parts.fragment or parts.username
+    if (not completions_path(parts.path) or parts.query or parts.fragment or parts.username
             or parts.password or '?' in url or '#' in url):
         return False
     if url.startswith('https://'):
@@ -513,13 +622,15 @@ HINTS = {
          'accepts as "Authorization: Bearer <token>"',
     403: 'the credential is valid but not allowed this model or endpoint: check the key\'s project, model access '
          'and any source-address allowlist',
-    404: 'the model name or the endpoint path is unknown to the upstream: check "model" and that the service serves '
-         '/v1/chat/completions',
+    404: 'the model name or the endpoint path is unknown to the upstream: check "model" and that the URL is the '
+         'service\'s full Chat Completions path (for example /v1/chat/completions, or under its prefix such as '
+         '/oai/v1/chat/completions)',
     400: 'the upstream refused the request shape: check "model" and that it accepts OpenAI Chat Completions with '
-         'max_tokens',
+         'max_tokens; a model that refuses temperature needs "omitSamplingParameters": true in the upstream document',
     413: 'a proxy in front of the upstream refuses even this small request: raise its body limit (the gateways '
          'send up to 144 KiB, or declare a lower limit of at least 32 KiB as maxRequestBytes)',
-    429: 'the upstream is rate limiting or out of quota: raise the quota or retry later',
+    429: 'the upstream is rate limiting or out of quota (the probe already retried inside its window, honouring '
+         'Retry-After, as the gateways do): raise the quota or retry later',
 }
 CLASS_HINTS = {
     'name-resolution': 'this host cannot resolve the name: when only the cluster can, pass ' + SKIP_OPTION,
@@ -564,7 +675,10 @@ def describe(result):
         parts.append('HTTP %d' % result['httpStatus'])
     if result.get('message'):
         parts.append(result['message'])
-    return ': '.join(parts)
+    line = ': '.join(parts)
+    if result.get('retries'):
+        line += ' (after %d transient retries, %.1f s waited)' % (result['retries'], result.get('retryWaitSeconds', 0))
+    return line
 
 
 def target(gateway_values):
@@ -574,7 +688,90 @@ def target(gateway_values):
     return upstream, bool(upstream.get('credentialSecret'))
 
 
-def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=None):
+EGRESS_REASON = 'model-upstream-egress-mismatch'
+# The chart's public TCP 443 rule (templates/execution.yaml,
+# verification.yaml): IPv4 0.0.0.0/0 except these networks. An https
+# upstream with no cidr reaches only addresses outside them.
+PUBLIC_EGRESS_EXCEPT = tuple(ipaddress.ip_network(n) for n in (
+    '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
+    '192.168.0.0/16', '224.0.0.0/4', '240.0.0.0/4'))
+# The most outside addresses a warning or refusal names.
+EGRESS_SHOWN = 8
+
+
+def egress_networks(upstream):
+    """The networks the gateways' egress rule opens for the upstream: its
+    cidr and every entry of cidrs (#1603), both validated by the installer."""
+    values = ([upstream['cidr']] if upstream.get('cidr') else []) + list(upstream.get('cidrs') or [])
+    networks = []
+    for value in values:
+        try:
+            networks.append(ipaddress.ip_network(value, strict=False))
+        except (TypeError, ValueError):
+            continue
+    return networks
+
+
+def egress_check(upstream, resolve=socket.getaddrinfo):
+    """Where this host resolves an https upstream's name, against the
+    private addresses the gateways' egress NetworkPolicy admits for it
+    (cidr, cidrs): None when there is nothing to compare (no listed address,
+    a literal address, or a name that does not resolve here,
+    which the probe then reports), else {'resolved': n, 'outside':
+    [address, ...]}. An address the public TCP 443 rule admits (IPv4 outside
+    PUBLIC_EGRESS_EXCEPT) is not outside. IPv6 answers count only when a
+    listed network is IPv6 (the public rule is IPv4)."""
+    from urllib.parse import urlsplit
+    url = upstream.get('url')
+    networks = egress_networks(upstream)
+    if not networks or not isinstance(url, str) or not url.startswith('https://'):
+        return None
+    host = urlsplit(url).hostname
+    try:
+        ipaddress.ip_address(host or '')
+        return None  # a literal address: nothing is resolved
+    except ValueError:
+        pass
+    try:
+        answers = resolve(host, 443, 0, socket.SOCK_STREAM)
+        addresses = sorted({ipaddress.ip_address(answer[4][0].split('%', 1)[0]) for answer in answers},
+                           key=lambda a: (a.version, int(a)))
+    except (OSError, UnicodeError, ValueError, IndexError, TypeError):
+        return None
+    v6 = any(n.version == 6 for n in networks)
+    addresses = [a for a in addresses if a.version == 4 or v6]
+    if not addresses:
+        return None
+
+    def admitted(address):
+        if any(address.version == n.version and address in n for n in networks):
+            return True
+        return address.version == 4 and not any(address in n for n in PUBLIC_EGRESS_EXCEPT)
+    return {'resolved': len(addresses), 'outside': [str(a) for a in addresses if not admitted(a)]}
+
+
+def _egress_line(check):
+    outside = check['outside']
+    shown = ', '.join(outside[:EGRESS_SHOWN]) + (', ...' if len(outside) > EGRESS_SHOWN else '')
+    return ('the upstream name resolves from this host to %d address(es), %d outside the gateways\' egress rule (%s)'
+            % (check['resolved'], len(outside), shown))
+
+
+EGRESS_REMEDY = ('list every address the name resolves to in the upstream document\'s "cidr" (a list of up to 8 '
+                 'private addresses or networks; see docs/operations/bring-your-own-model.md#private-ca-internal-endpoints)')
+
+
+def egress_warning(report):
+    """The warning line for a preflight report whose upstream name also
+    resolves outside the egress rule, or None."""
+    check = report.get('egress')
+    if not check or not check.get('outside'):
+        return None
+    return ('Warning: ' + _egress_line(check) + ' (' + EGRESS_REASON + '): the gateways\' connections to those '
+            'are dropped and each waits out its connect timeout before the next address; ' + EGRESS_REMEDY)
+
+
+def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=None, resolve=socket.getaddrinfo):
     """The installer's check before any cluster effect. Returns the public
     report for installation.json; raises ValueError naming REASON when the
     upstream does not answer. credential_file is the operator's
@@ -583,6 +780,16 @@ def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=N
     base = {'url': upstream.get('url'), 'model': upstream.get('model')}
     if skip:
         return dict(base, result='skipped', reason='probe-skipped-by-operator')
+    # Before any request (#1603): an https name that resolves only outside
+    # the egress rule would leave every gateway connection dropped; one that
+    # also resolves outside it makes calls stall on the dropped addresses.
+    check = egress_check(upstream, resolve)
+    if check and check['outside'] and len(check['outside']) == check['resolved']:
+        raise ValueError('Model upstream unreachable from the gateways (' + EGRESS_REASON + '): ' + _egress_line(check)
+                         + ', so their egress NetworkPolicy would drop every connection; ' + EGRESS_REMEDY
+                         + ', or pass ' + SKIP_OPTION + ' when this host resolves the name differently from the cluster')
+    if check and check['outside']:
+        base['egress'] = check
     credential = None
     if needs_credential:
         if credential_file is None:
@@ -597,7 +804,8 @@ def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=N
                          + '; the model gateways would fail their startup benchmark and the rollout would time out. '
                          'Fix the upstream or select another model (' + DOCS + '), or pass ' + SKIP_OPTION
                          + ' when this host cannot reach an upstream the cluster can')
-    return dict(base, result='reachable', **{k: result[k] for k in ('httpStatus', 'seconds') if k in result})
+    return dict(base, result='reachable', **{k: result[k] for k in ('httpStatus', 'seconds', 'retries', 'retryWaitSeconds')
+                                             if k in result})
 
 
 def plan_report(gateway_values, skip):

@@ -487,6 +487,8 @@ def gateway_configuration(deployments):
                                 'model': env.get('AI_SDLC_MODEL_UPSTREAM_MODEL'),
                                 'seconds': env.get('AI_SDLC_MODEL_UPSTREAM_SECONDS'),
                                 'directAnswers': env.get('AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS') == 'true',
+                                # omitSamplingParameters (#1603): the host probe sends what the gateways send.
+                                'omitSamplingParameters': env.get(OMIT_SAMPLING_ENV) == 'true',
                                 'credential': CREDENTIAL_FILE_ENV in env,
                                 # A private CA bundle (#1594) the doctor does not read.
                                 'privateCA': PRIVATE_CA_ENV in env}
@@ -494,6 +496,7 @@ def gateway_configuration(deployments):
 
 
 PRIVATE_CA_ENV = 'AI_SDLC_MODEL_UPSTREAM_CA_FILE'
+OMIT_SAMPLING_ENV = 'AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING'
 PRIVATE_CA = 'model-upstream-private-ca'
 TARGET_MISMATCH = 'model-upstream-target-mismatch'
 TARGET_UNSAFE = 'model-upstream-target-unsafe'
@@ -541,6 +544,9 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     target = {'url': upstream['url'], 'model': upstream['model'],
               'seconds': int(seconds) if isinstance(seconds, str) and seconds.isdigit() else None,
               'directAnswers': bool(upstream.get('directAnswers'))}
+    if upstream.get('omitSamplingParameters'):
+        # The gateways never send temperature (#1603): neither does the probe.
+        target['omitSamplingParameters'] = True
     if not install_model_probe.safe_target(target['url']):
         return {'status': 'skipped', 'reason': TARGET_UNSAFE}
     credential = None

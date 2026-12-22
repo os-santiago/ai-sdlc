@@ -1713,9 +1713,10 @@ def _main(argv, stack):
         model_probe_report = install_model_probe.preflight(model_gateway, args.model_credential_file,
                                                            bool(args.skip_model_probe),
                                                            candidate_install.read_upstream_credential)
-        warning = install_model_probe.credential_warning(model_probe_report)
-        if warning:
-            print(warning, file=sys.stderr)
+        for warning in (install_model_probe.credential_warning(model_probe_report),
+                        install_model_probe.egress_warning(model_probe_report)):
+            if warning:
+                print(warning, file=sys.stderr)
         print(json.dumps({'modelUpstreamProbe': model_probe_report}), file=sys.stderr, flush=True)
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / args.cluster
     # ai-sdlc/ itself is private too (mkdir applies mode only to the leaf), so
