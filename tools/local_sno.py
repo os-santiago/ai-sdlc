@@ -1091,10 +1091,11 @@ class LocalSno:
         private temporary file): it never overwrites, refreshes or deletes a
         file in a user's home, because it cannot prove that a file there is
         still the one it wrote (an inode, a digest or a marker the user can
-        copy do not identify a file generation). An existing copy local-sno
-        created is reused (the kubeconfig does not change during the
-        cluster's life); any other existing file is refused. `down` lists the
-        copy for the user to delete."""
+        copy do not identify a file generation). When the path local-sno once
+        created exists again, it is left untouched and reported as unverified:
+        the user confirms it is this cluster's kubeconfig before using or
+        removing it. Any other existing file is refused. `down` lists the path
+        with the same advice."""
         if not user:
             return self.cfg.kubeconfig
         try:
@@ -1110,8 +1111,9 @@ class LocalSno:
         if os.path.lexists(target):
             if recorded.get(str(target)) == user:
                 self.log(f"{target}: local-sno created a copy at this path earlier; it is left as is and NOT "
-                         "verified (it may have been changed or replaced since): check it is this cluster's "
-                         "kubeconfig before using it, or remove it for a fresh copy")
+                         "verified (it may have been changed or replaced since): confirm it is this cluster's "
+                         "kubeconfig before using it or removing it (only then, to get a fresh copy); "
+                         "otherwise leave it")
                 return target
             raise SnoError(f"{target} exists and was not created by local-sno; it is left in place")
         if self.host.dry_run:

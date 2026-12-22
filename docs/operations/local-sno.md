@@ -237,8 +237,9 @@ kubeconfig:
   - A rerun leaves the file at the path where local-sno once created it, and
     the fragment names that path. The kubeconfig does not change during the
     cluster's life. local-sno does not verify the file again: it reports
-    that path as unverified. Check that the file is still this cluster's
-    kubeconfig before you use it. Remove it if you want a fresh copy.
+    that path as unverified. Before you use the file or remove it (for
+    example, to get a fresh copy), confirm that it is still this cluster's
+    kubeconfig. Otherwise, leave it alone.
   - Any other existing file at that path is refused.
   - `down` lists the path. Remove the file only after you confirm that it is
     still this cluster's (now obsolete) kubeconfig.

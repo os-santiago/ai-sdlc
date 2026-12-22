@@ -1065,7 +1065,12 @@ class HandoffTest(unittest.TestCase):
             self.assertIn("not verified", notes[0])
             self.assertIn("if it is still this cluster's kubeconfig", notes[0])
             self.assertNotIn("delete it yourself", notes[0])
-            self.assertTrue(any("NOT verified" in line and "0600" not in line for line in host.lines))
+            reuse = [line for line in host.lines if "NOT verified" in line]
+            self.assertEqual(len(reuse), 1)
+            self.assertNotIn("0600", reuse[0])
+            # Both use and removal require confirming the file first.
+            self.assertIn("confirm it is this cluster's kubeconfig before using it or removing it", reuse[0])
+            self.assertNotIn("or remove it for", reuse[0])
             for _, action in steps:
                 action()
             self.assertEqual(target.read_text(), "the user's own edit\n")
