@@ -36,6 +36,16 @@
           ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_openshift_record.context,
           '--request-timeout=30s'] }}
 
+# An extra var outranks set_fact: an ai_sdlc_kube_context given with -e
+# would send the tools to another context than the one checked below.
+- name: Refuse a kube context other than the recorded one
+  ansible.builtin.assert:
+    that: ai_sdlc_kube_context == ai_sdlc_openshift_record.context
+    fail_msg: >-
+      ai_sdlc_kube_context {{ ai_sdlc_kube_context }} is not the context {{ ai_sdlc_openshift_record.context }} the
+      OpenShift installation record of {{ ai_sdlc_cluster }} names; do not set it on OpenShift.
+    quiet: true
+
 - name: Read the live cluster identity
   ansible.builtin.command:
     argv: "{{ ai_sdlc_kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'] }}"

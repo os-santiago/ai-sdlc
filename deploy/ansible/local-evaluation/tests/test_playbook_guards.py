@@ -831,22 +831,34 @@ class PlaybookGuards(unittest.TestCase):
         self.assertTrue([c for c in self.calls if c['tool'] == 'kubectl' and c['stdin']], 'the measurement ran')
 
     def test_openshift_evaluation_refuses_a_mismatched_or_missing_record(self):
-        cases = (('run.yml', dict(clusterUID='uid-9'), {}, 'is not the cluster its OpenShift installation record names'),
-                 ('report.yml', dict(clusterUID='uid-9'), {}, 'is not the cluster its OpenShift installation record names'),
-                 ('report.yml', dict(platform='kind'), {}, 'is not the OpenShift installation of'),
-                 ('report.yml', dict(cluster='other'), {}, 'is not the OpenShift installation of'),
-                 ('report.yml', {}, dict(ai_sdlc_expected_cluster_uid='uid-9'), 'the one this evaluation run recorded'))
-        for playbook, record, variables, message in cases:
-            with self.subTest(playbook=playbook, record=record, variables=variables):
+        missing = lambda: (self.state / 'openshift-ownership.json').unlink()
+        cases = (('run.yml', dict(clusterUID='uid-9'), {}, None, 'is not the cluster its OpenShift installation record names'),
+                 ('report.yml', dict(clusterUID='uid-9'), {}, None, 'is not the cluster its OpenShift installation record names'),
+                 ('run.yml', {}, {}, missing, 'is not the OpenShift installation of'),
+                 ('report.yml', {}, {}, missing, 'is not the OpenShift installation of'),
+                 ('run.yml', dict(platform='kind'), {}, None, 'is not the OpenShift installation of'),
+                 ('report.yml', dict(platform='kind'), {}, None, 'is not the OpenShift installation of'),
+                 ('report.yml', dict(cluster='other'), {}, None, 'is not the OpenShift installation of'),
+                 ('report.yml', {}, dict(ai_sdlc_expected_cluster_uid='uid-9'), None, 'the one this evaluation run recorded'),
+                 # An extra var outranks the recorded context's set_fact: refused, never used.
+                 ('run.yml', {}, dict(ai_sdlc_kube_context='other-ctx'), None, 'is not the context admin/api-x:6443'),
+                 ('report.yml', {}, dict(ai_sdlc_kube_context='other-ctx'), None, 'is not the context admin/api-x:6443'))
+        for playbook, record, variables, prepare, message in cases:
+            with self.subTest(playbook=playbook, record=record, variables=variables, missing=bool(prepare)):
+                # A fresh fixture per case: the previous one is removed first.
+                self.doCleanups()
                 self.setUp()
                 self.eval_source()
                 self.seed_record()
                 self.openshift_record(**record)
+                if prepare:
+                    prepare()
                 self.scenario['tables'] = []
                 self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
                 self.assert_failed(playbook, message, **self.eval_vars(ai_sdlc_platform='openshift', **variables))
                 self.assertEqual(self.eval_calls('run_battery') + self.eval_calls('eval_report'), [])
                 self.assertEqual([c for c in self.calls if c['tool'] == 'kubectl' and c['stdin']], [], 'no measurement')
+                self.assertNotIn('other-ctx', self.kubectl_contexts())
 
     def test_kind_evaluation_ignores_an_openshift_record_and_refuses_an_unknown_platform(self):
         self.eval_source()
