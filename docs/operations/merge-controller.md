@@ -231,6 +231,46 @@ requests are still open (it lists them with the operator's `gh` credential,
 read-only), unless `--accept-stranding` acknowledges that they will be
 stranded; see [OpenShift](openshift.md#upgrading-with-published-pull-requests).
 
+### Repository scope
+
+The stranding journal reads and writes only the signed policy's repository
+(issue #1641). An audited repository rotation (epic #1639) keeps the database,
+so publications, stranded records and pending branch deletions of another
+repository stay in `merge_strandings` while the installation serves a
+different one. Their authority revision differs from the current one, but they
+are not stranded: they are out of scope. The observation, the supersession
+(`intent`, the write fence and its outcome), the report and the branch
+deletion select only rows whose generation, or record, belongs to the policy
+repository. Rows of every other repository are left as they were: they are
+not recorded, reported, swept, removed, superseded or deleted, and the forge
+client, which targets the policy repository, never receives one of their pull
+request numbers or branches. A selection without a valid repository reads
+nothing. Both write fences (supersession and branch deletion) also stop when
+the policy's repository changed during the send.
+
+When an installation stops serving a repository for good,
+`store.DisconnectRepository` ends that repository's work in one maintenance
+transaction (the migrator's database owner, under the same advisory lock as
+migrations and upgrade fences):
+
+- every work item of the repository that is not `completed` or `failed`
+  becomes `failed`;
+- every queued generation stops with reason `repository-disconnected`;
+- its `stranded` records are dropped, and its supersession intents older than
+  `store.SupersessionIntentAge` are recorded `uncertain`, as an observation
+  would. Finished supersessions and their branch deletions stay as history.
+
+It refuses with `store.ErrRepositoryBusy`, and changes nothing, while the
+repository still has work in flight: a claimed generation, verification,
+review, publication, merge or delivery; a queued stage after generation; or a
+fresh supersession intent. Drain the repository first. Every connection
+change is one row in `repository_connections` (migration 0092): the
+repository, `connected` or `disconnected`, the authority revision, project
+manifest digest and intake configuration digest it names, the actor, the
+reason and the time. The table is append-only for every role, the owner
+included (a trigger refuses any update or delete). Row security is forced
+and no component role has a policy or grant on it.
+
 ## Waiting for the gate
 
 A publication whose gate is not ready holds no lease and queues no request; the

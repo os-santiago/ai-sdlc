@@ -213,7 +213,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  LEFT JOIN execution_failures f ON f.request_id=r.id
  LEFT JOIN execution_repairs x ON x.child_request_id=r.id
- WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason NOT IN ('candidate-captured','authority-revoked')
+ WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason NOT IN ('candidate-captured','authority-revoked','repository-disconnected')
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND r.updated_at<=clock_timestamp()-$2::bigint*interval '1 second' AND r.updated_at>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL

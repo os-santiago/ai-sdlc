@@ -56,9 +56,12 @@ func (b RetiredBranch) valid() bool {
 // waiting for a retry; ok is false when there is none. Nothing is claimed:
 // the deletion is conditional on the proven head, so sending it twice can
 // never delete anything else, and a restarted release manager may send it
-// again.
-func (db *DB) NextRetiredBranch(ctx context.Context) (RetiredBranch, bool, error) {
-	if db == nil {
+// again. Only a branch of repository, the policy repository, is returned
+// (issue #1641): the release manager's forge client is bound to that
+// repository, so another repository's pending deletion waits until that
+// repository is connected again.
+func (db *DB) NextRetiredBranch(ctx context.Context, repository string) (RetiredBranch, bool, error) {
+	if db == nil || !laneRepository.MatchString(repository) {
 		return RetiredBranch{}, false, ErrRetiredBranch
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -68,20 +71,20 @@ func (db *DB) NextRetiredBranch(ctx context.Context) (RetiredBranch, bool, error
 	}
 	var b RetiredBranch
 	err := db.Pool.QueryRowContext(ctx, `SELECT publication_id,repository,issue_number,pull_request,branch FROM merge_strandings
- WHERE branch_state='pending' AND state='superseded' AND reason='`+StrandedRetried+`'
+ WHERE repository=$1 AND branch_state='pending' AND state='superseded' AND reason='`+StrandedRetried+`'
   AND (branch_retry_at IS NULL OR branch_retry_at<=clock_timestamp())
- ORDER BY finished_at, publication_id LIMIT 1`).Scan(&b.PublicationID, &b.Repository, &b.Issue, &b.PullRequest, &b.Branch)
+ ORDER BY finished_at, publication_id LIMIT 1`, repository).Scan(&b.PublicationID, &b.Repository, &b.Issue, &b.PullRequest, &b.Branch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RetiredBranch{}, false, nil
 	}
-	if err != nil || !b.valid() {
+	if err != nil || !b.valid() || b.Repository != repository {
 		return RetiredBranch{}, false, ErrRetiredBranch
 	}
 	return b, true, nil
 }
 
 // RetiredBranchLive is the write fence of a branch deletion: the deletion
-// is still pending for the same pull request and branch.
+// is still pending for the same repository, pull request and branch.
 func (db *DB) RetiredBranchLive(ctx context.Context, b RetiredBranch) (bool, error) {
 	if db == nil || !b.valid() {
 		return false, ErrRetiredBranch
@@ -92,8 +95,8 @@ func (db *DB) RetiredBranchLive(ctx context.Context, b RetiredBranch) (bool, err
 		return false, ErrRetiredBranch
 	}
 	var live bool
-	err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM merge_strandings WHERE publication_id=$1 AND pull_request=$2 AND branch=$3
- AND branch_state='pending' AND state='superseded' AND reason='`+StrandedRetried+`')`, b.PublicationID, b.PullRequest, b.Branch).Scan(&live)
+	err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM merge_strandings WHERE publication_id=$1 AND pull_request=$2 AND branch=$3 AND repository=$4
+ AND branch_state='pending' AND state='superseded' AND reason='`+StrandedRetried+`')`, b.PublicationID, b.PullRequest, b.Branch, b.Repository).Scan(&live)
 	if err != nil {
 		return false, ErrRetiredBranch
 	}
