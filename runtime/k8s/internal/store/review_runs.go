@@ -192,7 +192,9 @@ const ReviewBudgetExhausted = "review-budget-exhausted"
 // #1650): "model-" and the model call stop it followed (ModelStops, the
 // modelbroker.ModelFailureStage values, as the flow console names the same
 // stop of a generation). Like uncertain each is a safe stop without a
-// verdict, never a refusal of the work.
+// verdict, never a refusal of the work. The review broker does not produce
+// model-deadline today (modelbroker providerStop never names "deadline");
+// the migration admits it with the rest of the fixed set.
 var ReviewModelStopReasons = []string{"model-provider", "model-provider-request-too-large", "model-provider-rate-limited", "model-deadline"}
 
 // ReviewModelStopReason is the review stop reason of the model call stop

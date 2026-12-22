@@ -426,7 +426,9 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 
 // providerStop names a failed provider call's model call stop
 // (store.ModelStops): provider-request-too-large, provider-rate-limited, or
-// provider for any other provider failure.
+// provider for any other provider failure. It never names "deadline": the
+// review stop reason model-deadline (migration 0093) is admitted for the
+// whole fixed set, but no review provider call produces it today.
 func providerStop(err error) string {
 	switch {
 	case errors.Is(err, ErrUpstreamRequestTooLarge):

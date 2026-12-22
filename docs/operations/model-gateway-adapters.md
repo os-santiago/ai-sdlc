@@ -626,17 +626,23 @@ again, inside the same call, when all of these hold:
   after the wait. The budget is the per-call `seconds` (the broker's
   `X-AI-SDLC-Call-Seconds`, capped by `upstream.seconds`). A shorter retry
   rarely finishes a real turn, and failing at once names the first cause
-  instead of a later `deadline`. One exception, real calls only: **one
-  last-chance retry** may run with less than 30 s but at least 10 s
+  instead of a later `deadline`. One exception, every real gateway call
+  (generation and review alike) only: **one last-chance retry** may run with less than 30 s but at least 10 s
   (`TRANSIENT_RETRY_LAST_CHANCE_SECONDS`) left after the wait (issue #1650).
   A paced provider was seen to stall about 135 s and then answer `502`;
   that left an independent review call (about 157 s, from the default
   `reviewCallSeconds` of 170) about 20 s, and the review stopped with time
   left while a generation call (300 s) survived the same stall. The
   last-chance retry runs to the call's original deadline, so it costs at
-  most that rest. No retry follows it, and when it fails on its own
-  deadline (or another local bound) the call fails with the provider's
-  failure before it, so the stop still names the provider, not a deadline.
+  most that rest. No retry follows it. When it fails on its own deadline
+  the call fails with the provider's failure before it (a `502`, or a `429`
+  that stays `upstream-rate-limited`), so the stop still names the
+  provider, not a deadline. Any other failure of the last-chance retry is a
+  real answer and is reported as itself, with its own class and guard
+  counters: a request the upstream cannot take is
+  `upstream-request-too-large` (HTTP 413), another upstream status keeps
+  its `upstreamStatus`, and a truncated, degenerate or oversized answer
+  keeps its reason.
   The startup benchmark and the installer's probe keep the 30 s minimum.
 - **The wait fits.** Each wait follows the backoff ladder
   `TRANSIENT_BACKOFF_SECONDS`: 2, 5, 10, 20 and 30 s for the first to fifth
