@@ -53,6 +53,7 @@
       "properties": {
         "upstream": {"description": "Model upstream document (./install.sh --model-upstream).", "$ref": "#/$defs/path"},
         "credentialFile": {"description": "Optional credential file (./install.sh --model-credential-file). Read by the installer only.", "$ref": "#/$defs/path"},
+        "caFile": {"description": "Optional PEM bundle of the CA certificates that sign an https:// model upstream served under a private CA (./install.sh --model-upstream-ca-file). Read by the installer only.", "$ref": "#/$defs/path"},
         "cell": {"description": "Model label of the evaluation cell, for example hosted-api or local-llama.", "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"}
       }
     },

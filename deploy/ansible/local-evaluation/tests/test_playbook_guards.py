@@ -901,6 +901,42 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(unreadable, [str(self.cell / 'battery-corrupt-20261201T040000Z-y.json'),
                                       str(self.cell / 'battery-partial-20261201T030000Z-x.json')])
 
+    def measured_since(self):
+        query = next(c['argv'] for c in self.calls if c['tool'] == 'kubectl' and c['stdin'])
+        return next(a.split('=', 1)[1] for a in query if a.startswith('since='))
+
+    def test_report_measures_from_the_first_attempt_and_scopes_to_the_repository(self):
+        # A persistent cluster: records before the cell's first attempt and
+        # flows of other repositories are not this cell's.
+        self.eval_source()
+        self.seed_record()
+        self.scenario['tables'] = []
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        (self.cell / 'battery.json').write_text(json.dumps({'issues': [
+            {'issue': 10, 'attempts': [{'startedAt': '2026-12-01T05:00:00Z'}]}], 'summary': {}}))
+        (self.cell / 'battery-partial-20261201T040000Z.json').write_text(json.dumps({'issues': [
+            {'issue': 10, 'attempts': [{'startedAt': '2026-12-01T03:00:00Z'}]}],
+            'inProgress': [{'issue': 11, 'startedAt': '2026-12-01T02:00:00Z'}]}))
+        (self.cell / 'battery-corrupt-20261201T010000Z-x.json').write_text('{"issues": [{"attempts": [{"startedAt": "2026-11-30T00:00:00Z"')
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(self.measured_since(), '2026-12-01T02:00:00Z')
+        argv = self.eval_calls('eval_report')[0]
+        self.assertEqual(argv[argv.index('--repository') + 1], self.EVAL_REPOSITORY)
+
+    def test_report_keeps_an_explicit_measure_start_and_counts_all_without_attempts(self):
+        self.eval_source()
+        self.seed_record()
+        self.scenario['tables'] = []
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(self.measured_since(), '1970-01-01T00:00:00Z')
+        (self.cell / 'battery.json').write_text(json.dumps({'issues': [
+            {'issue': 10, 'attempts': [{'startedAt': '2026-12-01T05:00:00Z'}]}], 'summary': {}}))
+        shutil.rmtree(self.cell / 'report')
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars(ai_sdlc_measure_since='2026-11-01T00:00:00Z')), 0,
+                         self.output[-3000:])
+        self.assertEqual(self.measured_since(), '2026-11-01T00:00:00Z')
+
     def test_report_rebuilds_from_saved_console_documents(self):
         self.eval_source()
         self.seed_record()

@@ -278,6 +278,9 @@
         "estimatedCalls": 0,
         "withoutUsage": 0,
         "retriedCalls": 0,
+        "transientRetries": null,
+        "retriedStatus": null,
+        "retryWaitSeconds": null,
         "estimated": false,
         "complete": false,
         "incomplete": [
@@ -374,6 +377,9 @@
         "estimatedCalls": 1,
         "withoutUsage": 0,
         "retriedCalls": 1,
+        "transientRetries": null,
+        "retriedStatus": null,
+        "retryWaitSeconds": null,
         "estimated": true,
         "complete": false,
         "incomplete": [

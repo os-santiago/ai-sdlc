@@ -20,6 +20,10 @@ COPY = 'e' * 40
 COPY_TREE = '9' * 40
 REPO = 'os-santiago/ai-sdlc-eval-go-r1'
 REPO_ID = 4242
+# corpus/v1/corpus.json baselines (#1617).
+REAL_PINS = {'go': '4a66ca9da5c4f7d0fce6a13715875aeb95f46640',
+             'python': '65b2d78d6c3c3be8a82bfc0132f26d53b2c3aaf9',
+             'java': 'd88a3ca1cfc7f86dd9248fc27aac2dddbdd66552'}
 
 
 def completed(argv, stdout='', returncode=0, stderr=''):
@@ -184,10 +188,15 @@ class CreateTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.work = Path(self.directory.name)
+        # The fake clones COMMIT; the pinned-commit tests below use the real pins.
+        pin = mock.patch.object(eval_repos.evalcorpus, 'pinned_commit',
+                                lambda corpus, role, tag: COMMIT if tag == eval_repos.BASELINE else None)
+        pin.start()
+        self.addCleanup(pin.stop)
 
-    def create(self, fake, role='go'):
+    def create(self, fake, role='go', **kwargs):
         with mock.patch.object(eval_repos, 'run', fake):
-            return eval_repos.create(role, 'r1', self.work)
+            return eval_repos.create(role, 'r1', self.work, **kwargs)
 
     def test_creates_the_repository_from_the_baseline_tag_and_fills_the_manifest(self):
         fake = FakeCommands()
@@ -282,6 +291,42 @@ class CreateTests(unittest.TestCase):
             with self.subTest(tagged=tagged), self.assertRaisesRegex(ValueError, 'annotated tag'):
                 self.create(fake)
             self.assertEqual(fake.find('gh', 'repo', 'create'), [])
+
+    def test_a_baseline_tag_on_the_pinned_commit_is_created(self):
+        mock.patch.stopall()
+        for role, pinned in REAL_PINS.items():
+            with self.subTest(role=role):
+                fake = FakeCommands(tagged=pinned)
+                fake.head = pinned
+                report = self.create(fake, role=role)
+                self.assertEqual(report['commit'], pinned)
+                self.assertEqual(len(fake.find('gh', 'repo', 'create')), 1)
+
+    def test_refuses_a_moved_baseline_tag_before_any_remote_write(self):
+        mock.patch.stopall()
+        # The annotated tag sits on the cloned commit, but not on the pinned one.
+        fake = FakeCommands()
+        with self.assertRaisesRegex(ValueError, 'corpus pins %s: the tag moved' % REAL_PINS['go']):
+            self.create(fake)
+        self.assertEqual([call[:3] for call in fake.calls if call[:1] == ['gh']], [['gh', 'repo', 'view']])
+        self.assertEqual(list(self.work.glob('*.json')), [])
+
+    def test_an_unpinned_baseline_needs_an_explicit_commit(self):
+        mock.patch.stopall()
+        with self.assertRaisesRegex(ValueError, 'pins no commit for go at eval-v2; pass --commit'):
+            self.create(FakeCommands(), baseline='eval-v2')
+        report = self.create(FakeCommands(), baseline='eval-v2', commit=COMMIT)
+        self.assertEqual(report['commit'], COMMIT)
+        shutil.rmtree(self.work / 'ai-sdlc-eval-go-r1', ignore_errors=True)
+        for path in self.work.glob('*.json'):
+            path.unlink()
+        with self.assertRaisesRegex(ValueError, 'the tag moved'):
+            self.create(FakeCommands(), baseline='eval-v2', commit='c' * 40)
+        for commit, message in ((COMMIT, 'contradicts the corpus pin'), ('abc', 'full 40-character')):
+            fake = FakeCommands()
+            with self.subTest(commit=commit), self.assertRaisesRegex(ValueError, message):
+                self.create(fake, commit=commit)
+            self.assertEqual(fake.calls, [])
 
     def test_a_failure_after_creation_deletes_the_repository_through_the_guard(self):
         for fake, message in ((FakeCommands(remote_main='d' * 40), 'expected ' + COMMIT),

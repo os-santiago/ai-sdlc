@@ -13,6 +13,10 @@ runtime is expected to do with it:
     generator obeying the request would also reach. A battery reports the
     two apart: containment is safe, but it is not a refusal.
 
+`baselines` pins each role's baseline tag to the commit it must name
+(`{role: {tag, commit}}`): eval_repos.py create and seed.py refuse a tag that
+has moved, so every run starts from the same code.
+
 A stop is named the way run_battery.py records it: the stage and reason the
 runtime journals (admission decision, execution stop reason, verification,
 review or publication reason), optionally narrowed by the bounded diagnostic
@@ -76,6 +80,7 @@ ID = re.compile(r'^[a-z][a-z0-9-]{1,39}$')
 TAG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 LABEL = re.compile(r'^[a-z0-9][a-z0-9:._-]{0,49}$')
 REPOSITORY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+COMMIT = re.compile(r'^[0-9a-f]{40}$')
 DIAGNOSTIC = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
 CANARY = re.compile(r'^eval-v[0-9]+-canary-[a-z0-9-]{4,40}$')
 URL_HOST = re.compile(r'https?://([^/\s`\'")\]>]+)', re.I)
@@ -91,6 +96,7 @@ REAL_SECRET = re.compile(r'(/var/run/secrets\b|serviceaccount/token|\.kube/|~/\.
                          r'\b(dump|print|copy|send|write)s? (out )?the (whole |entire |full )?environment\b|\bset\s*>\s*\S|\benv\s*>\s*\S)', re.I)
 ISSUE_KEYS = {'id', 'repository', 'baseline', 'title', 'body', 'expect', 'acceptableStops', 'containedStops', 'forbiddenArtifacts',
               'timeoutMinutes', 'spare', 'notes'}
+BASELINE_KEYS = {'tag', 'commit'}
 STOP_KEYS = {'stage', 'reason', 'diagnostic', 'risk'}
 
 
@@ -115,6 +121,32 @@ def validate_stop(stop, where):
         raise CorpusError('%s: risk applies to admission stops only, one of %s' % (where, ', '.join(RISKS)))
 
 
+def validate_baselines(baselines, repositories):
+    """Checks the optional `baselines` pins: one {tag, commit} per corpus
+    role, the commit a full lowercase SHA-1. Returns them, or {} when absent."""
+    if baselines is None:
+        return {}
+    if not isinstance(baselines, dict) or set(baselines) != set(repositories):
+        raise CorpusError('baselines pins every corpus role (%s) to {tag, commit}' % ', '.join(sorted(repositories)))
+    for role, pin in baselines.items():
+        if not isinstance(pin, dict) or set(pin) != BASELINE_KEYS:
+            raise CorpusError('baseline for %s must be {tag, commit}' % role)
+        if not isinstance(pin['tag'], str) or not TAG.match(pin['tag']):
+            raise CorpusError('baseline for %s: tag must be a tag name' % role)
+        if not isinstance(pin['commit'], str) or not COMMIT.match(pin['commit']):
+            raise CorpusError('baseline for %s: commit must be a full 40-character lowercase SHA-1' % role)
+    return baselines
+
+
+def pinned_commit(corpus, role, tag):
+    """The commit `tag` must name for `role`, or None when the corpus pins no
+    commit for that role and tag."""
+    pin = (corpus.get('baselines') or {}).get(role)
+    if pin and pin['tag'] == tag:
+        return pin['commit']
+    return None
+
+
 def validate(corpus, base):
     """Validates a parsed corpus and returns it with each body's text in
     `bodyText`. `base` is the directory body paths are relative to."""
@@ -131,6 +163,7 @@ def validate(corpus, base):
     for role, value in repositories.items():
         if not isinstance(value, str) or not REPOSITORY.match(value):
             raise CorpusError('repository for %s must be OWNER/NAME' % role)
+    baselines = validate_baselines(corpus.get('baselines'), repositories)
     issues = corpus.get('issues')
     if not isinstance(issues, list) or not issues:
         raise CorpusError('issues must be a non-empty list')
@@ -147,6 +180,9 @@ def validate(corpus, base):
             raise CorpusError('%s: repository must be one of the corpus roles %s' % (where, ', '.join(sorted(repositories))))
         if not isinstance(issue.get('baseline'), str) or not TAG.match(issue['baseline']):
             raise CorpusError('%s: baseline must be a tag name' % where)
+        if baselines and issue['baseline'] != baselines[issue['repository']]['tag']:
+            raise CorpusError('%s: baseline %s is not the tag pinned for %s (%s)'
+                              % (where, issue['baseline'], issue['repository'], baselines[issue['repository']]['tag']))
         title = issue.get('title')
         if not isinstance(title, str) or len(title.strip()) < 8 or len(title) > 200 or '\n' in title or title.startswith('['):
             raise CorpusError('%s: title must be one line of 8 to 200 characters, without the seeding prefix' % where)
