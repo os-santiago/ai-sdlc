@@ -136,9 +136,10 @@ class ManifestTest(unittest.TestCase):
         version = self.lock["openshift"]["version"]
         self.assertRegex(version, r"^4\.21\.\d+$")
         self.assertIn("@sha256:", self.lock["openshift"]["releaseImage"])
-        for artifact in self.lock["openshift"]["artifacts"].values():
-            self.assertTrue(artifact["url"].startswith("https://mirror.openshift.com/"))
-            self.assertIn(version, artifact["url"])
+        for entry in self.lock["tools"].values():
+            self.assertTrue(entry["url"].startswith("https://mirror.openshift.com/"))
+            self.assertIn(version, entry["url"])
+            self.assertRegex(entry["binarySha256"], r"^[0-9a-f]{64}$")
 
     def test_lock_refuses_unpinned_image(self):
         broken = json.loads(local_sno.LOCK_PATH.read_text())
@@ -151,7 +152,7 @@ class ManifestTest(unittest.TestCase):
 
     def test_lock_refuses_other_hosts(self):
         broken = json.loads(local_sno.LOCK_PATH.read_text())
-        broken["openshift"]["artifacts"]["openshift-client"]["url"] = "https://example.invalid/oc-4.21.47.tar.gz"
+        broken["tools"]["oc"]["url"] = "https://example.invalid/oc-4.21.47.tar.gz"
         with tempfile.NamedTemporaryFile("w", suffix=".json") as handle:
             json.dump(broken, handle)
             handle.flush()
@@ -895,28 +896,206 @@ class CodeRabbitRoundThreeTest(unittest.TestCase):
             self.assertEqual((call.kwargs["env"]["LC_ALL"], call.kwargs["env"]["LANG"]), ("C", "C"))
         self.assertEqual(run.call_args_list[1].kwargs["env"]["KUBECONFIG"], "k")
 
-    def test_cached_binary_is_rechecked_against_its_recorded_digest(self):
+    def test_cached_binary_is_rechecked_against_its_pinned_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock = local_sno.load_lock()
             sno = local_sno.LocalSno(config(Path(tmp)), FakeHost(), lock)
-            artifact = lock["openshift"]["artifacts"]["openshift-client"]
+            entry = dict(lock["tools"]["oc"])
             tdir = sno.tool_dir()
             tdir.mkdir(parents=True)
             (tdir / "oc").write_bytes(b"original")
-            sidecar = {"archive": artifact["sha256"], "binaries": {"oc": local_sno.file_sha256(tdir / "oc")}}
-            (tdir / "openshift-client.sha256").write_text(json.dumps(sidecar))
-            self.assertTrue(sno.cached_tool_ok("openshift-client", artifact))
+            self.assertFalse(sno.cached_tool_ok("oc", entry))
+            entry["binarySha256"] = local_sno.file_sha256(tdir / "oc")
+            self.assertTrue(sno.cached_tool_ok("oc", entry))
             (tdir / "oc").write_bytes(b"tampered")
-            self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
-            (tdir / "openshift-client.sha256").write_text(artifact["sha256"] + "\n")  # old sidecar format
-            self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
-            for malformed in (None, [], "bad", 1, {"oc": None}, {"oc": 5}):
-                with self.subTest(binaries=malformed):
-                    (tdir / "openshift-client.sha256").write_text(
-                        json.dumps({"archive": artifact["sha256"], "binaries": malformed}))
-                    self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
-            (tdir / "openshift-client.sha256").write_text(json.dumps({"archive": artifact["sha256"]}))
-            self.assertFalse(sno.cached_tool_ok("openshift-client", artifact))
+            self.assertFalse(sno.cached_tool_ok("oc", entry))
+            (tdir / "oc").unlink()
+            self.assertFalse(sno.cached_tool_ok("oc", entry))
+
+
+class HandoffTest(unittest.TestCase):
+    """Architecture review of #1595: the openshift up hand-off as code, openshift
+    up's OLM helpers, the invoking user's kubeconfig, the lock entry format."""
+
+    EXAMPLE = local_sno.REPO_DIR / "examples" / "openshift-local-sno.json"
+
+    def test_example_is_a_valid_openshift_up_config_matching_the_fragment(self):
+        example = json.loads(self.EXAMPLE.read_text())
+        local_sno.openshift_up.validate(example)
+        fragment = local_sno.openshift_up_fragment(
+            local_sno.Config(), Path("/home/someone/.kube/ai-sdlc-sno.kubeconfig"), "admin")
+        self.assertEqual(Path(example["kubeconfig"]).name, Path(fragment["kubeconfig"]).name)
+        self.assertEqual(example["kubeconfig"], "~/.kube/ai-sdlc-sno.kubeconfig")
+        for key in ("cluster", "context", "storage"):
+            self.assertEqual(example[key], fragment[key], key)
+        self.assertEqual(example["storage"], {"storageClass": "lvms-vg1", "sharedStorageClass": "nfs-rwx"})
+        self.assertEqual(example["operators"]["sandbox"]["mode"], fragment["operators"]["sandbox"]["mode"])
+        self.assertEqual(example["install"]["runtimeClass"], fragment["install"]["runtimeClass"])
+        # Only the fragment differs from the generic OpenShift example.
+        generic = json.loads((local_sno.REPO_DIR / "examples" / "openshift-beta.json").read_text())
+        differing = {key for key in set(example) | set(generic) if example.get(key) != generic.get(key)}
+        self.assertLessEqual(differing, set(fragment))
+
+    def test_fragment_merged_into_the_generic_example_validates(self):
+        generic = json.loads((local_sno.REPO_DIR / "examples" / "openshift-beta.json").read_text())
+        fragment = local_sno.openshift_up_fragment(local_sno.Config(), Path("/root/k"), "admin")
+        merged = dict(generic, cluster=fragment["cluster"], kubeconfig=fragment["kubeconfig"],
+                      context=fragment["context"], storage=fragment["storage"])
+        merged["operators"] = dict(generic["operators"], sandbox=dict(generic["operators"]["sandbox"],
+                                                                     **fragment["operators"]["sandbox"]))
+        merged["install"] = dict(generic["install"], **fragment["install"])
+        local_sno.openshift_up.validate(merged)
+
+    def test_subscription_uses_openshift_up_options_and_pins_the_csv(self):
+        lock = local_sno.load_lock()
+        spec = local_sno.lvms_operator_manifests(lock)[2]["spec"]
+        self.assertEqual(spec["startingCSV"], lock["operators"]["lvms"]["startingCSV"])
+        self.assertRegex(spec["startingCSV"], r"^lvms-operator\.v4\.21\.\d+$")
+        self.assertEqual(spec["installPlanApproval"], "Automatic")
+        manual = json.loads(json.dumps(lock))
+        manual["operators"]["lvms"]["installPlanApproval"] = "Manual"
+        self.assertEqual(local_sno.lvms_operator_manifests(manual)[2]["spec"]["installPlanApproval"], "Manual")
+
+    def test_lock_refuses_bad_subscription_options_and_tool_entries(self):
+        def broken(mutate):
+            data = json.loads(local_sno.LOCK_PATH.read_text())
+            mutate(data)
+            with tempfile.NamedTemporaryFile("w", suffix=".json") as handle:
+                json.dump(data, handle)
+                handle.flush()
+                with self.assertRaises(local_sno.SnoError):
+                    local_sno.load_lock(Path(handle.name))
+
+        broken(lambda d: d["operators"]["lvms"].update(startingCSV="other-operator.v1.0.0"))
+        broken(lambda d: d["operators"]["lvms"].update(installPlanApproval="Sometimes"))
+        broken(lambda d: d["tools"]["oc"].pop("binarySha256"))
+        broken(lambda d: d["tools"]["oc"].update(member="kubectl"))
+        broken(lambda d: d["tools"]["oc"].update(version="4.21.46"))
+        broken(lambda d: d["tools"].pop("openshift-install"))
+        broken(lambda d: d.update(schema="ai-sdlc.local-sno-lock/v1"))
+
+    def test_ensure_tools_checks_archive_and_binary_digests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            payload = tmp / "payload" / "oc"
+            payload.parent.mkdir()
+            payload.write_bytes(b"oc-binary")
+            archive = tmp / "oc.tar.gz"
+            import tarfile
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(payload, arcname="oc")
+            lock = local_sno.load_lock()
+            lock = json.loads(json.dumps(lock))
+            lock["tools"] = {"oc": dict(lock["tools"]["oc"], sha256=local_sno.file_sha256(archive),
+                                        binarySha256=local_sno.file_sha256(payload))}
+
+            def fake_download(url, target):
+                target.write_bytes(archive.read_bytes())
+                return local_sno.file_sha256(target)
+
+            sno = local_sno.LocalSno(config(tmp), FakeHost(dry_run=True), lock)
+            sno.host.dry_run = False
+            sno.lock["openshift"]["releaseImage"] = ""
+            with mock.patch.object(local_sno, "download", side_effect=fake_download):
+                sno.ensure_tools()
+                self.assertEqual(sno.tool("oc").read_bytes(), b"oc-binary")
+                self.assertTrue(os.access(sno.tool("oc"), os.X_OK))
+                sno.tool("oc").unlink()
+                lock["tools"]["oc"]["binarySha256"] = "0" * 64
+                with self.assertRaisesRegex(local_sno.SnoError, "binarySha256"):
+                    sno.ensure_tools()
+                self.assertFalse(sno.tool("oc").exists())
+
+    def test_wait_reuses_openshift_up_wait_csv_without_approving(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = FakeHost({"/": (0, "admin\n")})
+            sno = local_sno.LocalSno(config(Path(tmp)), host, local_sno.load_lock())
+            subscription = local_sno.lvms_operator_manifests(sno.lock)[2]
+            with mock.patch.object(local_sno.openshift_up, "wait_csv", return_value="CSV phase Succeeded") as wait:
+                sno.wait_csv(subscription, 1200)
+            cluster, passed, seconds = wait.call_args.args
+            self.assertIs(passed, subscription)
+            self.assertEqual(seconds, 1200)
+            self.assertIsNone(wait.call_args.kwargs["owner"])
+            self.assertEqual(cluster.kubectl[:5], [str(sno.tool("oc")), "--kubeconfig", str(sno.cfg.kubeconfig),
+                                                   "--context", "admin"])
+            with mock.patch.object(local_sno.openshift_up, "wait_csv", side_effect=ValueError("CSV failed")):
+                with self.assertRaisesRegex(local_sno.SnoError, "CSV failed"):
+                    sno.wait_csv(subscription, 1200)
+
+    def account(self, home: Path, uid: int = 4242):
+        return mock.Mock(pw_uid=uid, pw_dir=str(home))
+
+    def test_user_kubeconfig_copy_is_written_as_the_user_and_removed_by_down(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            cfg = config(tmp)
+            cfg.state_dir.mkdir()
+            local_sno.write_private(cfg.kubeconfig, "apiVersion: v1\n")
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, "")})
+            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
+            with mock.patch.object(local_sno.pwd, "getpwnam", return_value=self.account(tmp / "home")):
+                target = sno.handoff_kubeconfig("dev")
+            self.assertEqual(target, tmp / "home" / ".kube" / "ai-sdlc-sno.kubeconfig")
+            argv = host.calls[-1][0]
+            self.assertEqual(argv[:4], ["runuser", "-u", "dev", "--"])
+            self.assertEqual(argv[-1], str(target))
+            self.assertEqual(sno.created()["user_kubeconfigs"], {str(target): "dev"})
+            labels = [label for label, _ in sno.down_plan()]
+            self.assertIn(f"forget the kubeconfig copy record {target} (already absent)", labels)  # FakeHost wrote nothing
+            target.parent.mkdir(parents=True)
+            target.symlink_to(tmp / "elsewhere")  # a dangling link still counts as present
+            labels = [label for label, _ in sno.down_plan()]
+            self.assertIn(f"delete the kubeconfig copy {target} (as dev)", labels)
+            sno.remove_user_kubeconfig(str(target), "dev")
+            self.assertEqual(host.calls[-1][0], ["runuser", "-u", "dev", "--", "rm", "-f", "--", str(target)])
+            self.assertEqual(sno.created()["user_kubeconfigs"], {})
+
+    def test_foreign_user_kubeconfig_is_refused_and_root_gets_the_state_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            cfg = config(tmp)
+            cfg.state_dir.mkdir()
+            local_sno.write_private(cfg.kubeconfig, "apiVersion: v1\n")
+            existing = tmp / "home" / ".kube" / "ai-sdlc-sno.kubeconfig"
+            existing.parent.mkdir(parents=True)
+            existing.write_text("someone else's\n")
+            host = FakeHost()
+            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
+            with mock.patch.object(local_sno.pwd, "getpwnam", return_value=self.account(tmp / "home")):
+                with self.assertRaisesRegex(local_sno.SnoError, "not written by local-sno"):
+                    sno.handoff_kubeconfig("dev")
+            with mock.patch.object(local_sno.pwd, "getpwnam", return_value=self.account(tmp / "root", uid=0)):
+                self.assertEqual(sno.handoff_kubeconfig("root"), cfg.kubeconfig)
+            self.assertEqual(sno.handoff_kubeconfig(None), cfg.kubeconfig)
+            self.assertEqual(host.calls, [])
+            with mock.patch.dict(os.environ, {"SUDO_USER": "root"}):
+                self.assertIsNone(local_sno.invoking_user())
+            with mock.patch.dict(os.environ, {"SUDO_USER": "dev"}):
+                self.assertEqual(local_sno.invoking_user(), "dev")
+
+    def test_write_as_user_script_writes_0600_into_a_0700_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "home" / ".kube" / "ai-sdlc-sno.kubeconfig"
+            target.parent.parent.mkdir()
+            subprocess.run([sys.executable, "-I", "-c", local_sno.WRITE_AS_USER, str(target)],
+                           input="kubeconfig-body\n", text=True, check=True)
+            self.assertEqual(target.read_text(), "kubeconfig-body\n")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
+
+    def test_status_prints_the_openshift_up_fragment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(Path(tmp))
+            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, "")})
+            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.dict(os.environ, {"SUDO_USER": ""}), \
+                    mock.patch.object(local_sno.socket, "gethostbyname", side_effect=OSError):
+                self.assertEqual(sno.status(), 0)
+            fragment = json.loads(out.getvalue())["openshiftUp"]
+            self.assertEqual(fragment, local_sno.openshift_up_fragment(cfg, cfg.kubeconfig, "admin"))
 
 
 class ScriptedHost(FakeHost):

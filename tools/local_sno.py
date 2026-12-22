@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Local Single Node OpenShift (SNO) on a libvirt/KVM workstation, as code (#1593).
 
-    deploy/local-sno/install.sh up|status|verify|down [--plan] [options]
+    deploy/local-sno/install.sh up|status|verify|handoff|down [--plan] [options]
 
 `up` downloads the pinned OpenShift client and installer (SHA-256 verified),
 creates a dedicated libvirt NAT network with DNS records for the cluster, a
@@ -9,6 +9,11 @@ host NFS export scoped to that network, builds the agent-based installer ISO
 and boots one VM from it, waits for the installation, then installs LVM
 Storage (default RWO class) and an NFS subdir provisioner (RWX class).
 Every step checks the current state first, so `up` can be rerun.
+
+`status` and `handoff` print the configuration fragment of
+`./install.sh openshift up` for this cluster (kubeconfig, context, storage
+classes, sandbox); `handoff` also writes a 0600 kubeconfig copy for the sudo
+caller. Installing ai-sdlc is then the same `openshift up` as on any cluster.
 
 `down` removes only what `up` created: objects carry an ownership marker
 (libvirt metadata, a marker file, a state file) and anything without it is
@@ -19,7 +24,9 @@ installer's 0700 working directory, never printed or logged; the kubeconfig
 and kubeadmin password are kept 0600 in the state directory and never
 printed. Installer output lines mentioning a password are redacted.
 
-Standard library only. docs/operations/local-sno.md explains every choice.
+Standard library only; the OLM helpers and the hand-off schema come from the
+repository's tools/openshift_up.py. docs/operations/local-sno.md explains every
+choice.
 """
 from __future__ import annotations
 
@@ -30,6 +37,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import pwd
 import queue
 import re
 import shutil
@@ -45,6 +53,12 @@ from pathlib import Path
 from typing import Callable, Sequence
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
+
+# The installer's OpenShift path (`./install.sh openshift up`) owns the OLM
+# helpers and the configuration schema the hand-off fragment must satisfy;
+# local-sno reuses them. `python3 -I` leaves the script directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import openshift_up  # noqa: E402
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 LOCK_PATH = REPO_DIR / "deploy" / "local-sno" / "versions.lock.json"
@@ -305,16 +319,34 @@ def render_exports(cfg: Config) -> str:
 
 
 def load_lock(path: Path = LOCK_PATH) -> dict:
+    """The pins. `tools` entries use the entry shape of tools/install-tools.lock.json
+    (version, url, sha256 of the archive, member, binarySha256 of the extracted
+    binary); `operators.lvms` uses openshift up's Subscription options
+    (installPlanApproval, startingCSV) and is validated by openshift up's own
+    rule; `images` maps names to digest references like the
+    deploy/inventory-remediation lock."""
     lock = json.loads(path.read_text())
-    if lock.get("schema") != "ai-sdlc.local-sno-lock/v1":
+    if lock.get("schema") != "ai-sdlc.local-sno-lock/v2":
         raise SnoError(f"{path}: unexpected lock schema")
-    for name, artifact in lock["openshift"]["artifacts"].items():
-        if not artifact["url"].startswith("https://mirror.openshift.com/"):
+    version = lock["openshift"]["version"]
+    if set(lock["tools"]) != {"openshift-install", "oc"}:
+        raise SnoError(f"{path}: tools must pin exactly openshift-install and oc")
+    for name, entry in lock["tools"].items():
+        if set(entry) != {"version", "url", "sha256", "member", "binarySha256"}:
+            raise SnoError(f"{name}: a tool entry has version, url, sha256, member and binarySha256")
+        if not entry["url"].startswith("https://mirror.openshift.com/"):
             raise SnoError(f"{name}: only mirror.openshift.com artifacts are allowed")
-        if not re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"]):
+        if not all(re.fullmatch(r"[0-9a-f]{64}", entry[key]) for key in ("sha256", "binarySha256")):
             raise SnoError(f"{name}: missing SHA-256")
-        if lock["openshift"]["version"] not in artifact["url"]:
+        if entry["version"] != version or f"/{version}/" not in entry["url"]:
             raise SnoError(f"{name}: URL does not match the pinned version")
+        if entry["member"] != name:
+            raise SnoError(f"{name}: the archive member must be the binary itself")
+    lvms = lock["operators"]["lvms"]
+    try:
+        openshift_up._subscription_options(lvms, "operators.lvms", lvms["package"])
+    except ValueError as error:
+        raise SnoError(f"{path}: {error}") from None
     for name, image in lock["images"].items():
         if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", image):
             raise SnoError(f"image {name} must be pinned by digest")
@@ -324,6 +356,7 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
 FIREWALL_SCOPES = (("runtime", []), ("permanent", ["--permanent"]))
 NFS_NAMESPACE = "ai-sdlc-nfs-provisioner"
 NFS_STORAGECLASS = "nfs-rwx"
+LVMS_STORAGECLASS = "lvms-vg1"
 NFS_PROVISIONER = "ai-sdlc.local/nfs-subdir"
 LVMS_NAMESPACE = "openshift-storage"
 
@@ -338,8 +371,9 @@ def lvms_operator_manifests(lock: dict) -> list[dict]:
          "spec": {"targetNamespaces": [LVMS_NAMESPACE]}},
         {"apiVersion": "operators.coreos.com/v1alpha1", "kind": "Subscription",
          "metadata": {"name": "lvms", "namespace": LVMS_NAMESPACE},
+         # openshift up's own options: installPlanApproval (Automatic by default) and startingCSV.
          "spec": {"name": op["package"], "channel": op["channel"], "source": op["source"],
-                  "sourceNamespace": "openshift-marketplace", "installPlanApproval": "Automatic"}},
+                  "sourceNamespace": "openshift-marketplace", **openshift_up.subscription_options(op)}},
     ]
 
 
@@ -581,57 +615,47 @@ class LocalSno:
         return self.tool_dir() / name
 
     def ensure_tools(self) -> None:
+        """Download each pinned tool archive, check its SHA-256, extract the one
+        member and check the binary's pinned SHA-256 (as tools/install.py does
+        for install-tools.lock.json). A cached binary is reused only while it
+        still has the pinned digest."""
         tdir = self.tool_dir()
-        for name, artifact in self.lock["openshift"]["artifacts"].items():
-            if self.cached_tool_ok(name, artifact):
+        for name, entry in self.lock["tools"].items():
+            if self.cached_tool_ok(name, entry):
                 continue
             if self.host.dry_run:
-                self.log(f"PLAN: download {artifact['url']} and verify sha256 {artifact['sha256']}")
+                self.log(f"PLAN: download {entry['url']} and verify sha256 {entry['sha256']}")
                 continue
             tdir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=tdir) as tmp:
                 archive = Path(tmp) / "archive.tar.gz"
-                self.log(f"downloading {artifact['url']}")
-                digest = download(artifact["url"], archive)
-                if digest != artifact["sha256"]:
-                    raise SnoError(f"{name}: SHA-256 mismatch (got {digest}, pinned {artifact['sha256']})")
-                binaries: dict[str, str] = {}
+                self.log(f"downloading {entry['url']}")
+                digest = download(entry["url"], archive)
+                if digest != entry["sha256"]:
+                    raise SnoError(f"{name}: SHA-256 mismatch (got {digest}, pinned {entry['sha256']})")
+                extracted = Path(tmp) / name
                 with tarfile.open(archive) as tar:
-                    for binary in artifact["binaries"]:
-                        member = tar.getmember(binary)
-                        if not member.isfile():
-                            raise SnoError(f"{name}: {binary} is not a regular file in the archive")
-                        source = tar.extractfile(member)
-                        target = tdir / binary
-                        with open(target.with_suffix(".tmp"), "wb") as out:
-                            shutil.copyfileobj(source, out)
-                        os.chmod(target.with_suffix(".tmp"), 0o755)
-                        os.replace(target.with_suffix(".tmp"), target)
-                        binaries[binary] = file_sha256(target)
-                (tdir / f"{name}.sha256").write_text(json.dumps(
-                    {"archive": artifact["sha256"], "binaries": binaries}, indent=2) + "\n")
+                    member = tar.getmember(entry["member"])
+                    if not member.isfile():
+                        raise SnoError(f"{name}: {entry['member']} is not a regular file in the archive")
+                    with tar.extractfile(member) as source, open(extracted, "wb") as out:
+                        shutil.copyfileobj(source, out)
+                if file_sha256(extracted) != entry["binarySha256"]:
+                    raise SnoError(f"{name}: the extracted binary does not match the pinned binarySha256")
+                os.chmod(extracted, 0o755)
+                os.replace(extracted, self.tool(name))
         if not self.host.dry_run:
             out = self.host.probe([str(self.tool("openshift-install")), "version"]).stdout
             if self.lock["openshift"]["releaseImage"] not in out:
                 raise SnoError("openshift-install does not embed the pinned release image")
 
-    def cached_tool_ok(self, name: str, artifact: dict) -> bool:
-        """Reuse a cached tool only when the sidecar names the pinned archive and
-        every extracted binary still has the digest recorded at extraction."""
-        try:
-            sidecar = json.loads((self.tool_dir() / f"{name}.sha256").read_text())
-        except (OSError, ValueError):
+    def cached_tool_ok(self, name: str, entry: dict) -> bool:
+        path = self.tool(name)
+        if not path.is_file():
             return False
-        if not isinstance(sidecar, dict) or sidecar.get("archive") != artifact["sha256"]:
+        if file_sha256(path) != entry["binarySha256"]:
+            self.log(f"cached {name} does not match its pinned binarySha256; downloading again")
             return False
-        recorded = sidecar.get("binaries")
-        if not isinstance(recorded, dict):
-            return False
-        for binary in artifact["binaries"]:
-            path = self.tool_dir() / binary
-            if not path.is_file() or recorded.get(binary) != file_sha256(path):
-                self.log(f"cached {binary} does not match its recorded digest; downloading again")
-                return False
         return True
 
     def oc(self, *args: str, input_text: str | None = None, check: bool = True, mutate: bool = True,
@@ -1001,15 +1025,14 @@ class LocalSno:
         raise SnoError(f"timed out waiting for {what}")
 
     def ensure_storage(self) -> None:
-        self.apply(lvms_operator_manifests(self.lock))
-
-        def csv_ready() -> bool:
-            out = self.oc("get", "csv", "-n", LVMS_NAMESPACE, "-o",
-                          "jsonpath={range .items[*]}{.metadata.name}={.status.phase}{\"\\n\"}{end}",
-                          check=False, mutate=False).stdout
-            return any(line.startswith("lvms-operator") and line.endswith("=Succeeded") for line in out.splitlines())
-
-        self.wait_for("LVM Storage operator", csv_ready, 1200)
+        manifests = lvms_operator_manifests(self.lock)
+        self.apply(manifests)
+        subscription = manifests[2]
+        if subscription["spec"]["installPlanApproval"] == "Manual":
+            self.log("operators.lvms.installPlanApproval is Manual: approve the first InstallPlan of "
+                     f"{LVMS_NAMESPACE}/lvms yourself (local-sno never approves an InstallPlan); the wait prints "
+                     "the command")
+        self.wait_csv(subscription, 1200)
         self.wait_for("LVMCluster API", lambda: self.oc("get", "crd", "lvmclusters.lvm.topolvm.io",
                                                          check=False, mutate=False).returncode == 0, 300)
         self.apply([lvms_cluster_manifest()])
@@ -1019,6 +1042,83 @@ class LocalSno:
         self.wait_for("NFS provisioner rollout", lambda: self.oc(
             "get", "deployment", "nfs-provisioner", "-n", NFS_NAMESPACE, "-o", "jsonpath={.status.availableReplicas}",
             check=False, mutate=False).stdout.strip() == "1", 600)
+
+    def kube_context(self) -> str:
+        """The current context of the installer's kubeconfig (a local read)."""
+        result = self.host.probe([str(self.tool("oc")), "config", "current-context",
+                                  "--kubeconfig", str(self.cfg.kubeconfig)])
+        context = result.stdout.strip()
+        if result.returncode != 0 or not context:
+            raise SnoError(f"cannot read the current context of {self.cfg.kubeconfig}")
+        return context
+
+    def wait_csv(self, subscription: dict, seconds: int) -> None:
+        """openshift up's Subscription wait (ResolutionFailed, a Failed CSV, a
+        pending InstallPlan with its approve command, a pending upgrade). The
+        Subscription is not one openshift up created, so nothing is approved."""
+        def sleep(interval: float) -> None:
+            check_memory("waiting for the LVM Storage operator")
+            time.sleep(interval)
+
+        cluster = openshift_up.Cluster({"kubeconfig": str(self.cfg.kubeconfig), "context": self.kube_context()},
+                                       {"kubectl": str(self.tool("oc"))}, sleep=sleep)
+        report: dict = {}
+        try:
+            detail = openshift_up.wait_csv(cluster, subscription, seconds, owner=None, report=report)
+        except ValueError as error:
+            raise SnoError(str(error)) from None
+        self.log(f"ready: LVM Storage operator ({detail})")
+
+    # ---- hand-off to ./install.sh openshift up
+    def handoff_kubeconfig(self, user: str | None) -> Path:
+        """The kubeconfig `openshift up` reads. Without a user it is the 0600
+        root copy in the state directory. With one (the sudo caller by default)
+        a 0600 copy owned by that user goes to ~user/.kube/: it is written by a
+        process running as that user (runuser), so a link planted in the user's
+        home can only redirect the write to files the user can already write,
+        and `down` deletes it the same way. It is recorded for `down`."""
+        if not user:
+            return self.cfg.kubeconfig
+        try:
+            account = pwd.getpwnam(user)
+        except KeyError:
+            raise SnoError(f"no such user: {user}") from None
+        if account.pw_uid == 0:
+            return self.cfg.kubeconfig
+        target = Path(account.pw_dir) / ".kube" / f"{self.cfg.name}-sno.kubeconfig"
+        if not self.cfg.kubeconfig.exists():
+            raise SnoError(f"{self.cfg.kubeconfig} does not exist yet; run up first")
+        recorded = self.created().get("user_kubeconfigs", {})
+        if os.path.lexists(target) and recorded.get(str(target)) != user:
+            raise SnoError(f"{target} exists and was not written by local-sno; it is left in place")
+        if self.host.dry_run:
+            self.log(f"PLAN: write a 0600 copy of the kubeconfig to {target} as {user}")
+            return target
+        # Recorded first: an interrupted write still leaves a record for down.
+        self.record("user_kubeconfigs", dict(recorded, **{str(target): user}))
+        self.host.run(["runuser", "-u", user, "--", sys.executable, "-I", "-c", WRITE_AS_USER, str(target)],
+                      input_text=self.cfg.kubeconfig.read_text())
+        return target
+
+    def remove_user_kubeconfig(self, target: str, user: str) -> None:
+        self.host.run(["runuser", "-u", user, "--", "rm", "-f", "--", target])
+        self.forget_user_kubeconfig(target)
+
+    def forget_user_kubeconfig(self, target: str) -> None:
+        recorded = dict(self.created().get("user_kubeconfigs", {}))
+        recorded.pop(target, None)
+        self.record("user_kubeconfigs", recorded)
+
+    def openshift_up_fragment(self, kubeconfig: Path, context: str) -> dict:
+        return openshift_up_fragment(self.cfg, kubeconfig, context)
+
+    def handoff(self, user: str | None) -> int:
+        """Write the invoking user's kubeconfig copy (host files only, the VM and
+        the cluster are not changed) and print the openshift up fragment."""
+        kubeconfig = self.handoff_kubeconfig(user)
+        context = "admin" if self.host.dry_run else self.kube_context()
+        print(json.dumps(self.openshift_up_fragment(kubeconfig, context), indent=2))
+        return 0
 
     # ---- commands
     def up(self, wait: bool = True) -> None:
@@ -1042,6 +1142,11 @@ class LocalSno:
         self.log(f"cluster ready: https://api.{self.cfg.cluster_domain}:6443 "
                  f"console https://console-openshift-console.apps.{self.cfg.cluster_domain}")
         self.log(f"KUBECONFIG={self.cfg.kubeconfig} (kubeadmin password file: {self.cfg.kubeadmin_password})")
+        user = invoking_user()
+        if user:
+            self.log(f"kubeconfig copy for {user}: {self.handoff_kubeconfig(user)} (0600)")
+        self.log("install ai-sdlc with `./install.sh openshift up --config FILE`; `install.sh handoff` prints the "
+                 "fragment that config needs (examples/openshift-local-sno.json is a complete one)")
 
     def status(self) -> int:
         cfg = self.cfg
@@ -1084,6 +1189,21 @@ class LocalSno:
                             "console": f"https://console-openshift-console.apps.{cfg.cluster_domain}",
                             "kubeconfig": str(cfg.kubeconfig), "kubeadmin_password_file": str(cfg.kubeadmin_password),
                             "ssh": f"ssh -i {cfg.ssh_key} core@{cfg.node_ip}"}
+        # The configuration fragment of `./install.sh openshift up` for this
+        # cluster (status writes nothing: `handoff` writes the user's copy).
+        user = invoking_user()
+        kubeconfig = cfg.kubeconfig
+        recorded = self.created().get("user_kubeconfigs", {})
+        copies = [path for path, owner in recorded.items() if owner == user] if user else []
+        if copies:
+            kubeconfig = Path(copies[0])
+        context = None
+        if cfg.kubeconfig.exists() and self.tool("oc").exists():
+            try:
+                context = self.kube_context()
+            except SnoError:
+                context = None
+        report["openshiftUp"] = self.openshift_up_fragment(kubeconfig, context or "admin")
         print(json.dumps(report, indent=2))
         return 0
 
@@ -1206,6 +1326,13 @@ class LocalSno:
         for path, key in ((cfg.kubeconfig, "kubeconfig"), (cfg.kubeadmin_password, "kubeadmin_password")):
             if path.exists() and state.get(key):
                 steps.append((f"delete {path}", self.retiring(lambda p=path: p.unlink(), key)))
+        for target, user in sorted(state.get("user_kubeconfigs", {}).items()):
+            if os.path.lexists(target):
+                steps.append((f"delete the kubeconfig copy {target} (as {user})",
+                              lambda t=target, u=user: self.remove_user_kubeconfig(t, u)))
+            else:
+                steps.append((f"forget the kubeconfig copy record {target} (already absent)",
+                              lambda t=target: self.forget_user_kubeconfig(t)))
         for path in (cfg.ssh_key, Path(str(cfg.ssh_key) + ".pub")):
             if path.exists() and str(path) in state.get("files", []):  # a reused key is never recorded
                 steps.append((f"delete {path}", self.retiring(lambda p=path: p.unlink(), file=path)))
@@ -1365,6 +1492,46 @@ def exported_within(listing: str, share: Path) -> list[str]:
     return found
 
 
+# Runs as the target user (runuser): reads the kubeconfig from stdin and writes
+# it 0600 into ~/.kube (created 0700) through a temporary file and a rename.
+WRITE_AS_USER = (
+    "import os, sys, tempfile\n"
+    "target = sys.argv[1]\n"
+    "directory = os.path.dirname(target)\n"
+    "os.makedirs(directory, mode=0o700, exist_ok=True)\n"
+    "fd, tmp = tempfile.mkstemp(dir=directory, prefix='.ai-sdlc-sno-')\n"
+    "try:\n"
+    "    with os.fdopen(fd, 'w') as out:\n"
+    "        out.write(sys.stdin.read())\n"
+    "    os.chmod(tmp, 0o600)\n"
+    "    os.replace(tmp, target)\n"
+    "except BaseException:\n"
+    "    os.unlink(tmp)\n"
+    "    raise\n")
+
+
+def invoking_user() -> str | None:
+    """The user behind sudo (SUDO_USER), or None when run directly as root."""
+    user = os.environ.get("SUDO_USER")
+    return user if user and user != "root" else None
+
+
+def openshift_up_fragment(cfg: Config, kubeconfig: Path, context: str) -> dict:
+    """What differs in an `./install.sh openshift up` configuration for this
+    cluster: the rest is the same as on any OpenShift cluster. The node runs
+    KVM with nested virtualization (host-passthrough CPU), so the sandbox is
+    Kata; on a single node openshift up gives the KataConfig no pool selector
+    (the operator installs on the master pool)."""
+    return {
+        "cluster": f"{cfg.name}-sno",
+        "kubeconfig": str(kubeconfig),
+        "context": context,
+        "storage": {"storageClass": LVMS_STORAGECLASS, "sharedStorageClass": NFS_STORAGECLASS},
+        "operators": {"sandbox": {"mode": "kata"}},
+        "install": {"runtimeClass": "kata"},
+    }
+
+
 def write_private(path: Path, content: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as handle:
@@ -1406,10 +1573,12 @@ def download(url: str, target: Path) -> str:
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     defaults = Config()
     parser = argparse.ArgumentParser(prog="deploy/local-sno/install.sh", description=__doc__.split("\n\n")[0])
-    parser.add_argument("command", choices=["up", "status", "verify", "down"])
+    parser.add_argument("command", choices=["up", "status", "verify", "down", "handoff"])
     parser.add_argument("--plan", action="store_true", help="print what would change and change nothing")
     parser.add_argument("--no-wait", action="store_true", help="up: return after the VM boots")
     parser.add_argument("--confirm", help="down: the VM name, for non-interactive confirmation")
+    parser.add_argument("--user", default=None,
+                        help="handoff: write the kubeconfig copy for this user (default: the sudo caller)")
     parser.add_argument("--pull-secret", type=Path, default=os.environ.get("LOCAL_SNO_PULL_SECRET"),
                         help="pull secret file (read, never printed); env LOCAL_SNO_PULL_SECRET")
     parser.add_argument("--probe-url", default="https://models.corp.redhat.com/oai/v1/models",
@@ -1442,6 +1611,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return sno.status()
         if args.command == "verify":
             return sno.verify(args.probe_url)
+        if args.command == "handoff":
+            return sno.handoff(args.user or invoking_user())
         return sno.down(plan=args.plan, confirm=args.confirm)
     except SnoError as error:
         print(f"local-sno: {error}", file=sys.stderr)

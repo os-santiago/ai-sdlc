@@ -1,10 +1,10 @@
 name: local-sno
 on:
   pull_request:
-    paths: ['deploy/local-sno/**', 'tools/local_sno.py', 'tools/test_local_sno.py', '.github/workflows/local-sno.yml']
+    paths: ['deploy/local-sno/**', 'tools/local_sno.py', 'tools/test_local_sno.py', 'tools/openshift_up.py', 'examples/openshift-local-sno.json', '.github/workflows/local-sno.yml']
   push:
     branches: [main]
-    paths: ['deploy/local-sno/**', 'tools/local_sno.py', 'tools/test_local_sno.py', '.github/workflows/local-sno.yml']
+    paths: ['deploy/local-sno/**', 'tools/local_sno.py', 'tools/test_local_sno.py', 'tools/openshift_up.py', 'examples/openshift-local-sno.json', '.github/workflows/local-sno.yml']
 permissions:
   contents: read
 concurrency:
@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Rendering, ownership refusal, plan mode and credential handling (standard library only)
+      - name: Rendering, ownership refusal, plan mode, credential handling and the openshift up hand-off
         run: /usr/bin/python3 -I -m unittest discover -s tools -p test_local_sno.py -v
       - name: Wrapper and module load with an isolated interpreter
         run: |

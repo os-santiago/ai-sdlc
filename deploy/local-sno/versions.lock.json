@@ -1,27 +1,33 @@
 {
-  "schema": "ai-sdlc.local-sno-lock/v1",
+  "schema": "ai-sdlc.local-sno-lock/v2",
   "openshift": {
     "version": "4.21.47",
     "channel": "latest-4.21 (fast-4.21); 4.21.48 was candidate-only when pinned",
-    "releaseImage": "quay.io/openshift-release-dev/ocp-release@sha256:728f19790058a74509409389cdc8522843dc360f03e82dac60c2c8bb2d97ecc5",
-    "artifacts": {
-      "openshift-install": {
-        "url": "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/4.21.47/openshift-install-linux-4.21.47.tar.gz",
-        "sha256": "6ef3fe6c9a2660fb0a905c34982ed4fc0382c048a281d392aac17c308cd335f7",
-        "binaries": ["openshift-install"]
-      },
-      "openshift-client": {
-        "url": "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/4.21.47/openshift-client-linux-4.21.47.tar.gz",
-        "sha256": "19ab92f22cb0a24a80d7cfcfb625140da1d07f60b0c85cdbef633e4926c0cb92",
-        "binaries": ["oc"]
-      }
+    "releaseImage": "quay.io/openshift-release-dev/ocp-release@sha256:728f19790058a74509409389cdc8522843dc360f03e82dac60c2c8bb2d97ecc5"
+  },
+  "tools": {
+    "openshift-install": {
+      "version": "4.21.47",
+      "url": "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/4.21.47/openshift-install-linux-4.21.47.tar.gz",
+      "sha256": "6ef3fe6c9a2660fb0a905c34982ed4fc0382c048a281d392aac17c308cd335f7",
+      "member": "openshift-install",
+      "binarySha256": "76a69f3fa372bf9ce50153223b30772baa563b0dc335593ff6cc226a5954df68"
+    },
+    "oc": {
+      "version": "4.21.47",
+      "url": "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/4.21.47/openshift-client-linux-4.21.47.tar.gz",
+      "sha256": "19ab92f22cb0a24a80d7cfcfb625140da1d07f60b0c85cdbef633e4926c0cb92",
+      "member": "oc",
+      "binarySha256": "c7bad2a01ea82ccb0528655a750eacfa9ec99042ac645d27ac3af6e8c3902196"
     }
   },
   "operators": {
     "lvms": {
       "package": "lvms-operator",
       "channel": "stable-4.21",
-      "source": "redhat-operators"
+      "source": "redhat-operators",
+      "installPlanApproval": "Automatic",
+      "startingCSV": "lvms-operator.v4.21.2"
     }
   },
   "images": {

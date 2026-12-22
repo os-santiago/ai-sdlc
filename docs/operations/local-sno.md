@@ -13,12 +13,20 @@ sudo deploy/local-sno/install.sh up --plan --pull-secret ~/Downloads/pull-secret
 sudo deploy/local-sno/install.sh up --pull-secret ~/Downloads/pull-secret.txt          # 60-90 min
 sudo deploy/local-sno/install.sh status                                                # JSON summary
 sudo deploy/local-sno/install.sh verify                                                # acceptance checks
+sudo deploy/local-sno/install.sh handoff                                               # kubeconfig copy + openshift up fragment
 sudo deploy/local-sno/install.sh down --plan                                           # what down removes
 sudo deploy/local-sno/install.sh down                                                  # asks for the VM name
 ```
 
-The script is `tools/local_sno.py` (Python standard library only); its unit
-tests are `tools/test_local_sno.py` and run in the `local-sno` workflow.
+The script is `tools/local_sno.py` (Python standard library only; it imports
+`tools/openshift_up.py` for the OLM helpers and the configuration schema of
+the hand-off); its unit tests are `tools/test_local_sno.py` and run in the
+`local-sno` workflow.
+
+This is cluster provisioning only. ai-sdlc is installed on the SNO with the
+same `./install.sh openshift up` as on any OpenShift cluster; only the
+configuration fragment described in
+[Installing ai-sdlc on the SNO](#installing-ai-sdlc-on-the-sno) differs.
 
 ## Prerequisites
 
@@ -47,10 +55,11 @@ refused rather than reused.
 
 1. **Pinned tools.** Downloads `openshift-install` and `oc` for the version in
    `deploy/local-sno/versions.lock.json` from `mirror.openshift.com`, verifies
-   the SHA-256 against the lock, and checks that the installer embeds the
-   pinned release image digest. The SHA-256 of each extracted binary is kept
-   next to it and re-checked whenever the cache is reused; a mismatch
-   downloads and verifies the archive again. Binaries are cached under
+   the archive's SHA-256 and the extracted binary's `binarySha256` against the
+   lock (the entry format of `tools/install-tools.lock.json`), and checks that
+   the installer embeds the pinned release image digest. A cached binary is
+   reused only while it still has the pinned `binarySha256`; otherwise the
+   archive is downloaded and verified again. Binaries are cached under
    `/root/.cache/ai-sdlc/local-sno/<version>/`.
 2. **Network.** Defines and autostarts the libvirt NAT network `ai-sdlc-sno`
    (bridge `virbr-aisdlc`, `192.168.150.0/24`) with:
@@ -92,7 +101,8 @@ refused rather than reused.
 7. **Clean-up of installer credentials.** Ejects and deletes the ISO and
    deletes the installer directory: both embed the pull secret.
 8. **Storage.** Installs the LVM Storage operator (`lvms-operator`,
-   `stable-4.21`, `redhat-operators`) and an `LVMCluster` on the second disk
+   `stable-4.21`, `redhat-operators`, `startingCSV` pinned in the lock, for
+   example `lvms-operator.v4.21.2`) and an `LVMCluster` on the second disk
    (`/dev/disk/by-id/virtio-aisdlc-lvms`, thin pool, xfs). Its class
    `lvms-vg1` is the **default RWO** StorageClass. Then the
    nfs-subdir-external-provisioner (image pinned by digest) in
@@ -101,6 +111,25 @@ refused rather than reused.
    after the unique PV (no `pathPattern`), so claims never share a directory.
 
 `--no-wait` returns after the VM starts; rerun `up` to resume at the wait.
+
+### Operator subscription (OLM)
+
+`operators.lvms` in the lock takes the same Subscription options as
+`openshift up`'s `operators.*`: `installPlanApproval` (`Automatic` or
+`Manual`) and `startingCSV`, checked by `openshift up`'s own rule (the CSV must
+belong to `lvms-operator`). The wait is `openshift up`'s `wait_csv`: it stops on
+`ResolutionFailed` or a `Failed` CSV, prints a pending InstallPlan with the
+exact approve command, and reports a pending upgrade. local-sno never approves
+an InstallPlan (openshift up approves only Subscriptions it created, and this
+one it did not create).
+
+The lock pins `startingCSV`, so a new cluster always starts from the same LVMS
+build. The default approval is `Automatic`, the same as `openshift up`'s
+default: OLM then applies later `stable-4.21` z-stream updates of LVMS. To
+freeze LVMS at the pinned CSV, set `installPlanApproval` to `Manual` before
+`up`. Then approve the first InstallPlan yourself while `up` waits. `up`
+prints the `oc patch installplan ...` command. Approve later upgrades in the
+same way.
 
 ### Storage choice
 
@@ -142,12 +171,77 @@ if that happens.
   console: `https://console-openshift-console.apps.ai-sdlc.sno.lab`.
 - `export KUBECONFIG=/root/.config/ai-sdlc/local-sno/kubeconfig` and use the
   cached `oc` (`/root/.cache/ai-sdlc/local-sno/<version>/oc`).
+- Under `sudo`, the caller's 0600 copy: `~/.kube/ai-sdlc-sno.kubeconfig`
+  ([kubeconfig for the operator user](#kubeconfig-for-the-operator-user)).
 - `kubeadmin` password file: `/root/.config/ai-sdlc/local-sno/kubeadmin-password`.
 - Node shell for debugging: `ssh -i /root/.config/ai-sdlc/local-sno/id_ed25519 core@192.168.150.10`.
 - The network autostarts with libvirt; the VM does not. After a host reboot,
   rerun `up` (it only starts the existing VM and re-checks every step).
 - `status` prints VM and network state, DNS answers, cluster version,
-  operators that are not Available or are Degraded, and StorageClasses.
+  operators that are not Available or are Degraded, StorageClasses, and the
+  `openshift up` configuration fragment (`openshiftUp`).
+
+## Installing ai-sdlc on the SNO
+
+`./install.sh openshift up` is the same path as on any OpenShift cluster. Only
+this fragment of its configuration is specific to the SNO:
+
+```json
+{
+  "cluster": "ai-sdlc-sno",
+  "kubeconfig": "~/.kube/ai-sdlc-sno.kubeconfig",
+  "context": "admin",
+  "storage": {"storageClass": "lvms-vg1", "sharedStorageClass": "nfs-rwx"},
+  "operators": {"sandbox": {"mode": "kata"}},
+  "install": {"runtimeClass": "kata"}
+}
+```
+
+- `examples/openshift-local-sno.json` is a complete configuration:
+  `examples/openshift-beta.json` with this fragment applied. A unit test
+  validates it with `openshift up`'s own validator. The test also checks that
+  it differs from the generic example only in these keys.
+- `status` prints the fragment as `openshiftUp`. `handoff` prints it too and
+  writes the kubeconfig copy that the fragment names.
+- **Sandbox.** The node has `/dev/kvm` (the VM has a `host-passthrough` CPU
+  and the host has nested KVM). So the fragment selects Kata
+  (`operators.sandbox.mode: kata`, `install.runtimeClass: kata`). On a single
+  node, `openshift up` gives the KataConfig no pool selector, and the
+  operator installs Kata on the `master` pool. The rollout reboots the only
+  node, so the API is down for a few minutes. Kata has not yet been
+  exercised on this SNO. If it cannot be installed, use
+  `"mode": "crun", "acknowledgeNoKernelSandbox": true` with a non-kata
+  `runtimeClass`, on a throwaway cluster only, as the
+  [OpenShift guide](openshift.md) says.
+
+### Kubeconfig for the operator user
+
+`up` writes the installer's kubeconfig to
+`/root/.config/ai-sdlc/local-sno/kubeconfig` (0600, root). `openshift up`
+normally runs as the operator's own user. There are two ways to give it the
+kubeconfig:
+
+- **Recommended.** When run under `sudo`, `up` and `handoff` also write a
+  0600 copy to `~/.kube/ai-sdlc-sno.kubeconfig`, owned by the `sudo` caller
+  (`handoff --user NAME` names a user explicitly). The copy is written by a
+  process running as that user (`runuser`), through a temporary file and a
+  rename. So a link planted in that home can redirect the write only to files
+  the user could already write. An existing file that local-sno did not write
+  is refused. `down` deletes the copy in the same way. `handoff` changes only
+  this host file. It never touches the VM or the cluster.
+- **Alternative.** Run `sudo ./install.sh openshift up --config ...` with
+  `"kubeconfig": "/root/.config/ai-sdlc/local-sno/kubeconfig"`. Everything
+  that `openshift up` writes then belongs to root (its state goes to root's
+  home, and `gh` and the model credentials are read from root's
+  environment). That is why the copy is preferred.
+
+Least privilege: the kubeconfig carries the installer's `system:admin`
+client certificate (cluster-admin), and the copy is readable only by its
+owner. `openshift up` needs cluster-admin only for its bootstrap tier.
+With `installerIdentity.mode: serviceaccount` (the example's setting), it
+mints a short-lived token for a dedicated installer ServiceAccount and uses
+that token for the rest of the install. Delete the copy (`down` does it)
+when the cluster is no longer used from that account.
 
 ## Verify
 
@@ -173,6 +267,7 @@ objects `up` created:
   a rule that existed before is kept;
 - the exports file and the NFS directory (marker checked) with all RWX data;
 - `nfs-server` is disabled only if `up` enabled it and no other export remains;
+- the user kubeconfig copies `up`/`handoff` wrote (deleted as their user);
 - the kubeconfig, kubeadmin password, SSH key and installer directory when the
   state file records that `up` created them (a pre-existing SSH key is reused
   and kept), and the state file.
@@ -204,7 +299,8 @@ change, so a changed `--subnet` cannot make them act on other objects.
 `--name`, `--base-domain`, `--network`, `--bridge`, `--subnet`, `--node-ip`,
 `--node-mac`, `--vm`, `--vcpus`, `--memory-mib`, `--disk-gib`,
 `--lvms-disk-gib`, `--pull-secret` (or `LOCAL_SNO_PULL_SECRET`), `--probe-url`,
-`--no-wait`, `--plan` (`up` and `down` only; refused elsewhere), `--confirm`.
+`--no-wait`, `--plan` (`up` and `down` only; refused elsewhere), `--confirm`,
+`--user` (`handoff`).
 Use the same values for every command. The DHCP pool is `.100`-`.199` of a
 `/24` (derived inside smaller subnets, at least `/28`); the node IP must be
 outside it.
@@ -212,7 +308,19 @@ outside it.
 ## Upgrading the pinned version
 
 Update `deploy/local-sno/versions.lock.json` with the version, the release
-image digest from `release.txt`, and the `sha256sum.txt` values of the two
-tarballs from `https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/<version>/`.
+image digest from `release.txt`, the `sha256sum.txt` values of the two
+tarballs from `https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/<version>/`,
+and the `binarySha256` of `openshift-install` and `oc` inside them
+(`sha256sum` of the extracted files). Set `operators.lvms.startingCSV` to the
+head of the LVMS channel
+(`oc get packagemanifest lvms-operator -n openshift-marketplace`).
+
+The lock reuses existing entry formats. Each `tools` entry has the shape of an
+entry in `tools/install-tools.lock.json`. `operators.lvms` uses
+`openshift up`'s Subscription option names. `images` maps names to digest
+references, as `deploy/inventory-remediation/versions.lock.json` does. Only
+the top-level grouping is specific to local-sno. A single tool lock cannot
+hold a release image digest or an OLM pin, so the grouping keeps the whole
+cluster pin in one file next to its deployment.
 Prefer the head of `stable-4.21`/`fast-4.21`; `candidate` builds are not GA.
 An existing cluster is upgraded with `oc adm upgrade`, not by rerunning `up`.
