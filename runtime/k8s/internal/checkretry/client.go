@@ -48,6 +48,12 @@ var (
 	// or 409 without a permission or rate limit cause), such as a re-run
 	// of a workflow run that has not completed.
 	ErrRefused = errors.New("forge refused the infrastructure retry call")
+	// ErrNotRetryable: the forge answered that the workflow run cannot be
+	// re-run at all (HTTP 403 "This workflow run cannot be retried"), as it
+	// does for a dynamic run such as CodeQL default setup (issue #1502) or
+	// a run too old to re-run. Waiting never changes it, so it is not
+	// transient and never a permission diagnostic.
+	ErrNotRetryable = errors.New("forge cannot re-run the workflow run")
 	// ErrUnavailable: any other failed or unexpected forge response.
 	ErrUnavailable = errors.New("infrastructure retry forge call unavailable")
 )
@@ -72,9 +78,16 @@ const (
 //
 // Current is the current attempt of each of those workflow runs as GitHub
 // reports it: once it is newer than the attempt the failed jobs ran on, a
-// re-run of the run has started (Advanced). A classification returned with
+// re-run of the run has started (NotAdvanced). A classification returned with
 // an error carries only CompletedAt (zero when the failed runs were not
 // listed).
+//
+// ChecksSHA256 is the checks digest of the gate snapshot the failed runs
+// were listed from (mergegate.Client.FailedRuns), set by the caller that
+// listed them; Classify never sets it. The merge controller decides on a
+// classification only when it equals the digest of the observation it
+// decides on (issue #1589): otherwise the runs it read are not that
+// observation's evidence.
 type Classification struct {
 	Signature     string
 	Cause         string
@@ -82,32 +95,27 @@ type Classification struct {
 	Current       []mergegate.RunAttempt
 	RunsCompleted bool
 	CompletedAt   time.Time
+	ChecksSHA256  string
 }
 
-// Advanced reports whether a re-run of a recorded workflow run has started:
-// GitHub's current attempt of any recorded run is newer than the recorded
-// one, or the current attempt of a recorded run is unknown. While it is
-// false, no re-run of the recorded runs was sent or accepted, so sending the
-// re-run is not a second one.
-func (c Classification) Advanced(recorded []mergegate.RunAttempt) bool {
-	if len(recorded) == 0 {
-		return true
-	}
+// NotAdvanced returns, in record order, the recorded workflow run attempts
+// whose re-run has not started: GitHub still reports each one's current
+// attempt (Current) equal to the recorded one. Sending the re-run of those
+// is not a second one. A recorded run whose current attempt is newer (its
+// re-run started) or unknown (it is no longer among the classification's
+// failed workflow runs, such as an accepted re-run that already passed) is
+// never returned. Progress is judged per workflow run: when the forge
+// accepted the re-run of one recorded run and refused the next one
+// transiently (Client.Rerun stops at the first refusal), the refused run
+// stays pending here while the accepted one is never sent again.
+func (c Classification) NotAdvanced(recorded []mergegate.RunAttempt) []mergegate.RunAttempt {
+	out := []mergegate.RunAttempt{}
 	for _, r := range recorded {
-		known := false
-		for _, current := range c.Current {
-			if current.RunID == r.RunID {
-				known = true
-				if current.Attempt != r.Attempt {
-					return true
-				}
-			}
-		}
-		if !known {
-			return true
+		if slices.Contains(c.Current, r) && !slices.Contains(out, r) {
+			out = append(out, r)
 		}
 	}
-	return false
+	return out
 }
 
 // Infrastructure reports whether every failed required run failed on
@@ -387,7 +395,8 @@ func (c *Client) request(ctx context.Context, method, suffix string) (*http.Requ
 // 401 and a 403 naming a missing permission are ErrPermission; 429, and a
 // 403 of the primary or secondary rate limit (an exhausted
 // X-RateLimit-Remaining, a Retry-After header or a rate limit message), are
-// ErrRateLimited; any other 403, and 409, are ErrRefused; the rest is
+// ErrRateLimited; a 403 of a run that cannot be re-run ("cannot be
+// retried") is ErrNotRetryable; any other 403, and 409, are ErrRefused; the rest is
 // ErrUnavailable. It reads at most 4 KiB of the body for the message, which
 // is only matched, never returned or logged.
 func refusal(response *http.Response) error {
@@ -413,6 +422,8 @@ func refusal(response *http.Response) error {
 		return ErrRateLimited
 	case strings.Contains(message, "not accessible by") || strings.Contains(message, "must have admin rights") || strings.Contains(message, "permission"):
 		return ErrPermission
+	case strings.Contains(message, "cannot be retried"):
+		return ErrNotRetryable
 	}
 	return ErrRefused
 }

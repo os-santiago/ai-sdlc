@@ -36,6 +36,25 @@ const MergeRequiredCheckFailed = "required-check-failed"
 // the merge controller observes the re-run.
 const MergeRequiredCheckInfraRetry = "required-check-infra-retry"
 
+// MergeNonRequiredCheckInfraFailure is the failure reason of a merge
+// request recorded by RefuseNonRequiredMerge (issue #1502): under the
+// manifest's strictChecks the head was held only by checks that are not
+// required and failed for good (mergegate.Observation.NonRequiredCheckFailed),
+// every one of them on infrastructure (checkretry signatures), and the
+// failure could not be cleared by the head's one re-run: the forge cannot
+// re-run the workflow run (CodeQL default setup), the credential lacks the
+// Actions write permission, or the re-run failed again. Terminal for the
+// publication, like every reason other than MergeNotSent and
+// MergeRequiredCheckInfraRetry, so the issue's lane is freed at once.
+const MergeNonRequiredCheckInfraFailure = "non-required-check-infra-failure"
+
+// MergeNonRequiredCheckFailed is the failure reason of a merge request
+// recorded by RefuseNonRequiredMerge when such a check failed without an
+// infrastructure signature (a real finding of the candidate) and stayed
+// failed for the merge controller's bounded wait
+// (mergeflow.NonRequiredCheckFailedWindow). Terminal for the publication.
+const MergeNonRequiredCheckFailed = "non-required-check-failed"
+
 // MaxInfraRetriesPerHead bounds the infrastructure re-runs the journal
 // admits for one pull request head (RecordInfraRetry).
 const MaxInfraRetriesPerHead = 1
@@ -137,8 +156,44 @@ func (j *MergeJournal) RefuseMerge(ctx context.Context, r MergeRequest) error {
 	return j.insertMerge(ctx, r, MergeRequiredCheckFailed)
 }
 
+// RefuseNonRequiredMerge records a merge request that stopped before it was
+// queued because, under strictChecks, its gate observed a head held only by
+// checks that are not required and failed for good
+// (mergegate.Observation.NonRequiredCheckFailed, issue #1502), with reason
+// MergeNonRequiredCheckInfraFailure or MergeNonRequiredCheckFailed. Like
+// RefuseMerge it is inserted failed in one transaction, never claimable,
+// sends nothing and ends the publication. Any other reason is refused.
+func (j *MergeJournal) RefuseNonRequiredMerge(ctx context.Context, r MergeRequest, reason string) error {
+	if reason != MergeNonRequiredCheckInfraFailure && reason != MergeNonRequiredCheckFailed {
+		return ErrExecution
+	}
+	return j.insertMerge(ctx, r, reason)
+}
+
+// refusalGateKind binds a refusal's reason to the kind of terminal gate its
+// signed command binds: a failed required check for MergeRequiredCheckFailed,
+// a head held only by failed checks that are not required for the
+// non-required reasons, either for the infrastructure re-run record.
+func refusalGateKind(gate []byte, reason string) bool {
+	var observed mergegate.Observation
+	if authority.DecodeStrict(gate, &observed) != nil {
+		return false
+	}
+	switch reason {
+	case MergeRequiredCheckFailed:
+		return observed.RequiredCheckFailed && !observed.NonRequiredCheckFailed
+	case MergeNonRequiredCheckInfraFailure, MergeNonRequiredCheckFailed:
+		return observed.NonRequiredCheckFailed && !observed.RequiredCheckFailed
+	case MergeRequiredCheckInfraRetry:
+		return observed.RequiredCheckFailed != observed.NonRequiredCheckFailed
+	}
+	return false
+}
+
 // RecordInfraRetry records, before the forge call, the one re-run of the
-// failed required jobs of the head the signed command binds (issue #1358).
+// failed jobs of the head the signed command binds (issue #1358): of the
+// failed required checks, or (issue #1502) of the failed checks that are not
+// required when nothing else holds the head under strictChecks.
 // The command binds the same terminal gate observation as a refusal and is
 // inserted failed with MergeRequiredCheckInfraRetry in one transaction, so it
 // is never claimable and sends nothing. At most MaxInfraRetriesPerHead such
@@ -256,7 +311,7 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, reason s
 		return ErrExecution
 	}
 	policy, e := j.currentGateAuthority(r.Payload, r.Receipt, r.Gate, time.Now(), refusal)
-	if e != nil || !validInfraRetryRuns(r.Gate, reason == MergeRequiredCheckInfraRetry) {
+	if e != nil || !validInfraRetryRuns(r.Gate, reason == MergeRequiredCheckInfraRetry) || (refusal && !refusalGateKind(r.Gate, reason)) {
 		return ErrExecution
 	}
 	archived, _ := json.Marshal(policy)
