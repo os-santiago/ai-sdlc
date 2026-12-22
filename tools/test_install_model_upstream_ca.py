@@ -26,6 +26,9 @@ import install_model_probe as probe
 import install_model_upstream_ca as ca
 import openshift_up as up
 import test_openshift_up_install as openshift_tests
+import test_model_upstream_runtime_upgrade as switch_tests
+import test_release_refresh_runtime_upgrade as refresh_tests
+import vulnerability_intake_install as intake
 from test_install_model_probe import Stub
 
 HTTPS_UPSTREAM = {'adapter': 'openai', 'url': 'https://models.internal.example/v1/chat/completions',
@@ -558,6 +561,53 @@ class OpenShiftUpValidationTests(openshift_tests.Base):
                 patch.object(up, 'cluster_tools', side_effect=AssertionError('tools acquired')), \
                 self.assertRaisesRegex(ValueError, 'is not a CA certificate'):
             up.main(['up', '--config', str(path)], runner=lambda *a, **k: self.fail('cluster call'))
+
+
+PEM_FIXTURE = '-----BEGIN CERTIFICATE-----\nTUlJQ0FBQUE=\n-----END CERTIFICATE-----\n'
+
+
+class RuntimeUpgradeTests(unittest.TestCase):
+    """Runtime upgrades never carry a bundle: an installation that recorded
+    one is refused by name, so its trust is never dropped silently."""
+
+    def test_the_model_upstream_switch_refuses_a_recorded_bundle(self):
+        harness = switch_tests.Targets(methodName='run_targets')
+        source = harness.source()
+        source['values']['modelGateway'] = {'adapter': 'openai',
+                                            'upstream': dict(HTTPS_UPSTREAM, caBundle=PEM_FIXTURE)}
+        with self.assertRaisesRegex(ValueError, r'\AThe model upstream switch does not carry the recorded private '
+                                    r'CA bundle .*--model-upstream-ca-file'):
+            harness.run_targets(source)
+        # Without a bundle the switch is unchanged (it runs from agent-cli).
+        self.assertIn('modelGateway', harness.run_targets()['active']['values'])
+
+    def test_release_refresh_refuses_a_recorded_bundle_by_name(self):
+        source = refresh_tests.installed()
+        source['values']['modelGateway']['upstream']['caBundle'] = PEM_FIXTURE
+        with self.assertRaisesRegex(ValueError, r'\ARelease refresh does not carry the recorded private CA bundle'):
+            refresh_tests.run_targets(source)
+        self.assertEqual(refresh_tests.run_targets()['active']['values']['modelGateway'],
+                         refresh_tests.installed()['values']['modelGateway'])
+
+
+class VulnerabilityIntakeTests(unittest.TestCase):
+    """The intake's model triage trusts only the system store: a private CA
+    is refused explicitly instead of failing at TLS."""
+    UPSTREAM = {'adapter': 'openai', 'url': 'https://10.20.30.40/v1/chat/completions', 'model': 'm',
+                'cidr': '10.20.30.40/32', 'port': 443, 'seconds': 300}
+
+    def test_the_renderer_refuses_the_ca_option_before_rendering(self):
+        err = io.StringIO()
+        with patch.object(intake, 'render', side_effect=AssertionError('rendered')), contextlib.redirect_stderr(err):
+            code = intake.main(['render', '--repository', 'o/r', '--model-upstream-ca-file', '/ca.pem'])
+        self.assertNotEqual(code, 0)
+        self.assertIn('does not support a private CA bundle', err.getvalue())
+
+    def test_an_upstream_document_naming_a_bundle_is_refused(self):
+        for key in ('caBundle', 'caFile'):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'does not support a private CA bundle'):
+                intake.validate_cluster_upstream(dict(self.UPSTREAM, **{key: 'x'}))
+        self.assertEqual(intake.validate_cluster_upstream(self.UPSTREAM)['cidr'], '10.20.30.40/32')
 
 
 class OpenShiftConfigurationTests(unittest.TestCase):

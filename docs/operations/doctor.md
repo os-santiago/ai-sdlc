@@ -178,7 +178,11 @@ If the installation recorded a
 probe is skipped with `model-upstream-private-ca` before the credential file
 is read: the doctor does not
 read the bundle, so a host probe would not test the gateways' trust. Their
-startup benchmark checks the endpoint from the cluster.
+startup benchmark checks the endpoint from the cluster. The doctor inspects
+kind installations only: on OpenShift, where a private CA endpoint is the
+usual case, it reports `platform-not-supported` and none of the
+`model-upstream` checks run. Use `./install.sh status` and the gateways'
+termination messages there.
 
 The probe target comes from the live Deployment, which anyone able to patch it
 could redirect. The doctor therefore probes only the reviewed endpoint forms

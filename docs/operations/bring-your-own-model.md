@@ -255,10 +255,21 @@ termination message is `model upstream CA bundle unavailable`.
 skips its host probe with `model-upstream-private-ca`, and the gateways'
 startup benchmark checks the endpoint from the cluster.
 
-Not covered: the model-upstream runtime switch and release refresh upgrades
-(`tools/*runtime_upgrade.py`) do not carry a bundle. A release refresh of an
-installation with a bundle is refused, because its recorded model upstream
-differs; rerun `up` instead. In-cluster Services signed by the OpenShift
+Not covered:
+
+- The model-upstream runtime switch and the release refresh upgrades
+  (`tools/*runtime_upgrade.py`) do not carry a bundle. Both refuse an
+  installation that recorded one, naming the bundle, instead of dropping
+  it; rerun `up` (or `local`) instead.
+- The vulnerability intake's optional model triage
+  ([vulnerability intake](../architecture/vulnerability-intake.md),
+  `triage-method=model`) trusts only the system store. Its renderer refuses
+  `--model-upstream-ca-file` and an upstream document that names a bundle.
+  `./install.sh` installs the intake with deterministic triage, which calls
+  no model, so the bundle does not apply there.
+- `./install.sh doctor` inspects kind installations only. On OpenShift it
+  reports `platform-not-supported`, so its model-upstream check, including
+  the `model-upstream-private-ca` skip, does not run there. In-cluster Services signed by the OpenShift
 service CA are tracked in
 [#1305](https://github.com/os-santiago/ai-sdlc/issues/1305).
 
