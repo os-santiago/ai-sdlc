@@ -217,6 +217,10 @@ logs the failing step as `METHOD path returned HTTP status`, never a body.
   default, on public addresses.
 - Configure the external manager the same way: a release-only proxy of
   Maven Central behind a group, and a read-only account for ai-sdlc.
+- On OpenShift, `./install.sh openshift up` takes the same choice from
+  `install.repositoryManager` with `"mode": "external"`, `url`, and the
+  optional `credentialFile` and `egressCIDRs`
+  ([openshift.md](openshift.md#quick-start-one-command)).
 
 ## Consumer contract
 

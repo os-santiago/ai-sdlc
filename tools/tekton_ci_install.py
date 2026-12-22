@@ -683,6 +683,8 @@ _LABEL_VALUE = re.compile(r'(?:[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?')
 _RUNTIME_CLASS = re.compile(r'[a-z0-9]([-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')
 _SERVICE_ACCOUNT_USER = re.compile(r'system:serviceaccount:[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?:'
                                    r'[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?')
+# The OpenShift service account user grammar (system:serviceaccount:NAMESPACE:NAME).
+SERVICE_ACCOUNT_USER = _SERVICE_ACCOUNT_USER
 
 
 def _replace(text, old, new, expected, what):

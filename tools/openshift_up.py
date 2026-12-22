@@ -85,15 +85,17 @@ import tempfile
 import threading
 import time
 
-import candidate_install
 import console_route_options
 import delivery_registry
+import dependency_cache_auto_install
 import dependency_cache_warm_install as dependency_cache_warm
+import dependency_overlay_install
 import dependency_proxy_install
 import functools
 import github_client
 import install
 import install_console
+import install_options
 import openshift_bridge_egress as bridge_egress
 import openshift_console_route_dns as route_dns
 import openshift_console_route_prerequisites as route_prerequisites
@@ -222,37 +224,42 @@ _CIDR = re.compile(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}')
 
 # How a team brings its own model endpoint (the required model step).
 BYO_MODEL_GUIDE = 'docs/operations/bring-your-own-model.md'
-PATH_FIELDS = ('codexAuthFile', 'modelUpstream', 'modelCredentialFile', 'modelUpstreamCaFile', 'projectManifest')
-BOOLEAN_FLAGS = (('independentReview', '--independent-review'), ('publication', '--publication'), ('merge', '--merge'),
-                 ('reviewRepair', '--review-repair'), ('reviewVerdictReask', '--review-verdict-reask'),
-                 ('verificationRepair', '--verification-repair'), ('admissionFeedback', '--admission-feedback'),
-                 ('ciFailureRepair', '--ci-failure-repair'),
-                 ('skipModelProbe', '--skip-model-probe'), ('tektonCI', '--tekton-ci'), ('delivery', '--delivery'),
-                 ('deliveryApproval', '--delivery-approval'), ('flowConsole', '--flow-console'),
-                 ('dependencyOverlay', '--dependency-overlay'), ('dependencyCacheAuto', '--dependency-cache-auto'),
-                 ('verificationDependencyMaintenance', '--verification-dependency-maintenance'))
+# The install fields openshift up translates mechanically, by kind, derived
+# from the option registry (tools/install_options.py, generic entries).
+PATH_FIELDS = tuple(field for field, _ in install_options.generic(install_options.PATH))
+BOOLEAN_FLAGS = install_options.generic(install_options.FLAG)
 # Boolean fields whose default is not off. install.admissionFeedback is on
 # whenever install.publication is (docs/operations/admission-feedback.md#openshift-beta-and-quickstart-defaults):
 # a newcomer's issue that admission blocks gets a comment naming the fix
 # instead of waiting silently. false opts out.
 BOOLEAN_DEFAULTS = {'admissionFeedback': lambda spec: spec.get('publication') is True}
-INTEGER_FLAGS = (('generationSeconds', '--generation-seconds'), ('generationSteps', '--generation-steps'),
-                 ('generationAnswerTokens', '--generation-answer-tokens'),
-                 ('generationToolCalls', '--generation-tool-calls'), ('generationToolSeconds', '--generation-tool-seconds'))
-# Integer fields whose installer range is narrower than 1-100000.
-INTEGER_BOUNDS = {'generationToolCalls': (candidate_install.MIN_TOOL_CALLS, candidate_install.MAX_TOOL_CALLS),
-                  'generationToolSeconds': (candidate_install.MIN_TOOL_SECONDS, candidate_install.MAX_TOOL_SECONDS)}
+INTEGER_FLAGS = install_options.generic(install_options.INT)
+STRING_FLAGS = install_options.generic(install_options.STR)
+LIST_FLAGS = install_options.generic(install_options.LIST)
+# The range up checks for each integer field; the installer's plan then
+# checks the real rules.
+INTEGER_BOUNDS = install_options.integer_bounds()
+# The grammar up checks for each generic string and list entry, the
+# installer's own (the list entries: (pattern, most entries, longest entry)).
+STRING_PATTERNS = {'dependencyOverlaySize': dependency_overlay_install.SIZE,
+                   'dependencyCacheAutoSize': dependency_cache_auto_install.SIZE,
+                   'tektonCIPipelinesOperatorUser': tekton_ci_install.SERVICE_ACCOUNT_USER}
+LIST_PATTERNS = {'tektonCIRepositories': (_REPOSITORY, 32, 201)}
+# Generic fields that only refine another feature: field -> the boolean
+# install field it requires.
+REFINES = {'dependencyOverlaySize': 'dependencyOverlay', 'dependencyOverlayWait': 'dependencyOverlay',
+           'dependencyCacheAutoSize': 'dependencyCacheAuto', 'dependencyCacheAutoWait': 'dependencyCacheAuto',
+           'deliveryApprovalTimeoutHours': 'deliveryApproval', 'deliveryImages': 'delivery',
+           'consoleImages': 'flowConsole', 'tektonCIPipelinesOperatorUser': 'tektonCI',
+           'tektonCIRepositories': 'tektonCI', 'tektonCICandidatePods': 'tektonCI', 'tektonCIFetchPods': 'tektonCI'}
 # install.dependencyProxy: the installer's --dependency-proxy values.
 DEPENDENCY_PROXY = tuple(','.join(e) for e in (('maven',), ('npm',), dependency_proxy_install.ECOSYSTEMS))
-REPOSITORY_MANAGER_MODES = ('nexus',)
+REPOSITORY_MANAGER_MODES = ('nexus', 'external')
 MAX_REPOSITORY_MANAGER_CIDRS = 32
 MAX_EXTERNAL_REVIEW_ACTORS = 8
-INSTALL_FIELDS = ({'repository', 'environment', 'profile', 'images', 'runtimeClass', 'githubAuth', 'tektonCINodeSelector',
-                   'configureOpenShiftPipelines', 'deliveryRegistry', 'vulnerabilityIntake', 'productionUrl', 'timeout',
-                   'repositoryManager', 'dependencyProxy', 'externalReviewRepair', 'dependencyCacheWarm'}
-                  | set(PATH_FIELDS) | {k for k, _ in BOOLEAN_FLAGS} | {k for k, _ in INTEGER_FLAGS})
-# Flags `./install.sh plan` refuses: credentials and cluster changes belong to local.
-LOCAL_ONLY = ('codexAuthFile', 'modelCredentialFile', 'configureOpenShiftPipelines', 'timeout')
+INSTALL_FIELDS = install_options.install_fields()
+# Fields `./install.sh plan` never gets: credentials and cluster changes belong to local.
+LOCAL_ONLY = install_options.local_only()
 # console.route fields -> the installer's --console-route-* flags
 # (tools/console_route_options.py); each is checked against the chart schema.
 CONSOLE_ROUTE_FIELDS = (('group', '--console-route-group', 'group'),
@@ -457,7 +464,17 @@ def validate(config):
     _bool(spec.get('configureOpenShiftPipelines', False), 'install.configureOpenShiftPipelines')
     for key, _ in INTEGER_FLAGS:
         if key in spec:
-            _integer(spec[key], 'install.' + key, *INTEGER_BOUNDS.get(key, (1, 100000)))
+            _integer(spec[key], 'install.' + key, *INTEGER_BOUNDS[key])
+    for key, _ in STRING_FLAGS:
+        if key in spec:
+            _string(spec[key], 'install.' + key, STRING_PATTERNS[key], 253)
+    for key, _ in LIST_FLAGS:
+        if key in spec:
+            pattern, most, longest = LIST_PATTERNS[key]
+            _string_list(spec[key], 'install.' + key, pattern, 1, most, longest)
+    for key, feature in REFINES.items():
+        if key in spec and spec.get(feature) is not True:
+            raise ValueError('install.' + key + ' requires install.' + feature)
     selector = spec.get('tektonCINodeSelector', {})
     if not isinstance(selector, dict) or not all(isinstance(k, str) and isinstance(v, str) and k and '=' not in k
                                                  for k, v in selector.items()):
@@ -622,21 +639,7 @@ def validate_dependencies_and_repairs(spec, tekton):
     then checks what needs the project manifest's content."""
     manager = spec.get('repositoryManager')
     if 'repositoryManager' in spec:
-        _fields(manager, 'install.repositoryManager', ('mode', 'acceptTerms'), ('egressCIDRs',))
-        if manager['mode'] not in REPOSITORY_MANAGER_MODES:
-            raise ValueError('install.repositoryManager.mode must be nexus')
-        if manager['acceptTerms'] is not True:
-            raise ValueError('install.repositoryManager mode nexus runs Sonatype Nexus Repository Community Edition, whose '
-                             'EULA and mandatory usage telemetry provisioning would accept: review them and set '
-                             'install.repositoryManager.acceptTerms to true')
-        if 'egressCIDRs' in manager:
-            _string_list(manager['egressCIDRs'], 'install.repositoryManager.egressCIDRs', _CIDR, 1,
-                         MAX_REPOSITORY_MANAGER_CIDRS, 18)
-            try:
-                repository_manager_install.egress_cidrs(manager['egressCIDRs'])
-            except ValueError:
-                raise ValueError('install.repositoryManager.egressCIDRs must be distinct public IPv4 networks '
-                                 '(the upstream\'s addresses), never private, loopback or link-local') from None
+        validate_repository_manager(manager)
     if 'dependencyProxy' in spec and spec['dependencyProxy'] not in DEPENDENCY_PROXY:
         raise ValueError('install.dependencyProxy must be one of ' + ', '.join(DEPENDENCY_PROXY))
     review = spec.get('externalReviewRepair')
@@ -655,6 +658,13 @@ def validate_dependencies_and_repairs(spec, tekton):
         if spec.get(key) and not (verification and tekton and spec.get('projectManifest') and manager):
             raise ValueError('install.' + key + ' requires install.profile verification, install.tektonCI, '
                              'install.projectManifest and install.repositoryManager')
+    external = manager is not None and manager['mode'] == 'external'
+    if spec.get('dependencyOverlay') and external and 'credentialFile' in manager:
+        raise ValueError('install.dependencyOverlay reads the repository manager anonymously: '
+                         'install.repositoryManager.credentialFile is not supported with it yet')
+    if spec.get('dependencyCacheAuto') and external and not manager.get('egressCIDRs'):
+        raise ValueError('install.dependencyCacheAuto fills only through a repository manager whose egress is pinned: '
+                         'with mode external it requires install.repositoryManager.egressCIDRs')
     if 'dependencyCacheWarm' in spec:
         warm = spec['dependencyCacheWarm']
         _fields(warm, 'install.dependencyCacheWarm', (), ('enabled', 'seconds', 'required', 'ciSeconds'))
@@ -684,6 +694,46 @@ def validate_dependencies_and_repairs(spec, tekton):
         raise ValueError('install.generationToolCalls requires install.tektonCI and install.projectManifest')
     if 'generationToolSeconds' in spec and 'generationToolCalls' not in spec:
         raise ValueError('install.generationToolSeconds requires install.generationToolCalls')
+    if 'generationToolCalls' in spec and 'tektonCIRepositories' in spec and \
+            spec['repository'].lower() not in [r.lower() for r in spec['tektonCIRepositories']]:
+        raise ValueError('install.generationToolCalls builds with the repository\'s Tekton CI Maven cache: include '
+                         'install.repository in install.tektonCIRepositories')
+
+
+def validate_repository_manager(manager):
+    """install.repositoryManager: the in-cluster Nexus (mode nexus, with
+    acceptTerms) or an existing Nexus or Artifactory Maven group (mode
+    external, with url and an optional credentialFile), the installer's
+    --repository-manager nexus or --repository-manager-url."""
+    where = 'install.repositoryManager'
+    if not isinstance(manager, dict) or manager.get('mode') not in REPOSITORY_MANAGER_MODES:
+        raise ValueError(where + '.mode must be nexus or external')
+    if manager['mode'] == 'nexus':
+        _fields(manager, where + ' (nexus)', ('mode', 'acceptTerms'), ('egressCIDRs',))
+        if manager['acceptTerms'] is not True:
+            raise ValueError('install.repositoryManager mode nexus runs Sonatype Nexus Repository Community Edition, whose '
+                             'EULA and mandatory usage telemetry provisioning would accept: review them and set '
+                             'install.repositoryManager.acceptTerms to true')
+    else:
+        _fields(manager, where + ' (external)', ('mode', 'url'), ('credentialFile', 'egressCIDRs'))
+        if not repository_manager_install.valid_url(manager['url']):
+            raise ValueError(where + '.url must be an https:// URL of a Maven group, without credentials, query or '
+                             'fragment, whose path ends in / (for example https://nexus.example.com/repository/maven-public/)')
+        if 'credentialFile' in manager:
+            _string(manager['credentialFile'], where + '.credentialFile')
+            if 'egressCIDRs' not in manager:
+                raise ValueError(where + '.credentialFile requires ' + where + '.egressCIDRs: the dependency stage '
+                                 'that reads the credential may reach only the manager\'s networks')
+    if 'egressCIDRs' in manager:
+        nexus = manager['mode'] == 'nexus'
+        _string_list(manager['egressCIDRs'], where + '.egressCIDRs', _CIDR, 1, MAX_REPOSITORY_MANAGER_CIDRS, 18)
+        try:
+            repository_manager_install.egress_cidrs(manager['egressCIDRs'], public=nexus)
+        except ValueError:
+            raise ValueError(where + '.egressCIDRs must be distinct public IPv4 networks (the upstream\'s addresses), '
+                             'never private, loopback or link-local' if nexus else
+                             where + '.egressCIDRs must be distinct IPv4 networks of the manager, never loopback, '
+                             'link-local or multicast') from None
 
 
 def _chart_check(rule, value, where, maximum):
@@ -977,6 +1027,7 @@ def check_bootstrap_paths(config, path):
     named = {'the configuration file': str(path.resolve()), 'kubeconfig': config['kubeconfig'],
              'production.bootstrap.routeCAFile': bootstrap.get('routeCAFile')}
     named.update({'install.' + key: config['install'].get(key) for key in PATH_FIELDS if key != 'projectManifest'})
+    named['install.repositoryManager.credentialFile'] = config['install'].get('repositoryManager', {}).get('credentialFile')
     if config['install'].get('images', 'auto') != 'auto':
         named['install.images'] = config['install']['images']
     for name, value in named.items():
@@ -1392,6 +1443,9 @@ def load(path, action='up'):
             resolved['install'][key] = str(resolve(config['install'][key]))
     if 'policy' in config['install'].get('vulnerabilityIntake', {}):
         resolved['install']['vulnerabilityIntake']['policy'] = str(resolve(config['install']['vulnerabilityIntake']['policy']))
+    if 'credentialFile' in config['install'].get('repositoryManager', {}):
+        resolved['install']['repositoryManager']['credentialFile'] = str(
+            resolve(config['install']['repositoryManager']['credentialFile']))
     if config['install'].get('images', 'auto') != 'auto':
         resolved['install']['images'] = str(resolve(config['install']['images']))
     if 'routeCAFile' in config.get('production', {}).get('bootstrap', {}):
@@ -1419,6 +1473,8 @@ def local_files(config):
     names.update({key: config['install'][key] for key in PATH_FIELDS if key in config['install']})
     if config['install'].get('images', 'auto') != 'auto':
         names['images'] = config['install']['images']
+    if 'credentialFile' in config['install'].get('repositoryManager', {}):
+        names['repositoryManager.credentialFile'] = config['install']['repositoryManager']['credentialFile']
     return {key: {'path': value, 'exists': Path(value).is_file()} for key, value in names.items()}
 
 
@@ -1505,14 +1561,20 @@ def warm_options(spec):
             'ciSeconds': warm.get('ciSeconds', dependency_cache_warm.DEFAULT_CI_SECONDS)}
 
 
-def dependency_and_repair_args(spec):
-    """--repository-manager, --dependency-proxy, --external-review-repair and
-    --dependency-cache-warm-* with their options; the boolean and integer
-    fields are in BOOLEAN_FLAGS and INTEGER_FLAGS."""
+def dependency_and_repair_args(spec, skip=()):
+    """--repository-manager (or --repository-manager-url), --dependency-proxy,
+    --external-review-repair and --dependency-cache-warm-* with their
+    options; the generic fields are in BOOLEAN_FLAGS, INTEGER_FLAGS,
+    STRING_FLAGS and LIST_FLAGS."""
     argv = []
     manager = spec.get('repositoryManager')
     if manager is not None:
-        argv += ['--repository-manager', manager['mode'], '--repository-manager-accept-terms']
+        if manager['mode'] == 'nexus':
+            argv += ['--repository-manager', manager['mode'], '--repository-manager-accept-terms']
+        else:
+            argv += ['--repository-manager-url', manager['url']]
+            if 'credentialFile' in manager and 'repositoryManager.credentialFile' not in skip:
+                argv += ['--repository-manager-credential-file', manager['credentialFile']]
         for cidr in manager.get('egressCIDRs', []):
             argv += ['--repository-manager-egress-cidr', cidr]
     if 'dependencyProxy' in spec:
@@ -1559,6 +1621,12 @@ def installer_args(config, command='local'):
     for key, flag in INTEGER_FLAGS:
         if key in spec:
             argv += [flag, str(spec[key])]
+    for key, flag in STRING_FLAGS:
+        if key in spec:
+            argv += [flag, spec[key]]
+    for key, flag in LIST_FLAGS:
+        for value in spec.get(key, []):
+            argv += [flag, value]
     for label, value in sorted(spec.get('tektonCINodeSelector', {}).items()):
         argv += ['--tekton-ci-node-selector', label + '=' + value]
     if admin_group(config):
@@ -1587,7 +1655,7 @@ def installer_args(config, command='local'):
         argv += ['--vulnerability-intake', '--vulnerability-intake-login', spec['vulnerabilityIntake']['login']]
         if 'policy' in spec['vulnerabilityIntake']:
             argv += ['--vulnerability-intake-policy', spec['vulnerabilityIntake']['policy']]
-    argv += dependency_and_repair_args(spec)
+    argv += dependency_and_repair_args(spec, skip)
     if 'productionUrl' in spec:
         argv += ['--production-url', spec['productionUrl']]
     if 'timeout' in spec and 'timeout' not in skip:
@@ -1792,7 +1860,7 @@ def plan_up(config):
             str(production_manifest_variant(config)) + ': the variant of install.projectManifest with the seeded base, '
             'written by production-seed before this step; the offline validation reads a temporary variant with the '
             'digest the existing variant names, or a placeholder digest before the first seed')
-    if 'repositoryManager' in config['install']:
+    if config['install'].get('repositoryManager', {}).get('mode') == 'nexus':
         installer_step['notice'] = REPOSITORY_MANAGER_NOTICE
     warm = warm_options(config['install'])
     if warm is not None:

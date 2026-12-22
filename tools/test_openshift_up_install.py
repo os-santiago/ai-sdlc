@@ -2769,8 +2769,8 @@ class DemoOptionsTests(Base):
     def test_schema_and_loader_agree_on_the_nested_fields(self):
         install_schema = json.loads(up.SCHEMA.read_text())['properties']['install']['properties']
         manager = install_schema['repositoryManager']
-        self.assertEqual(set(manager['properties']), {'mode', 'acceptTerms', 'egressCIDRs'})
-        self.assertEqual(set(manager['required']), {'mode', 'acceptTerms'})
+        self.assertEqual(set(manager['properties']), {'mode', 'acceptTerms', 'url', 'credentialFile', 'egressCIDRs'})
+        self.assertEqual(set(manager['required']), {'mode'})
         self.assertEqual(tuple(manager['properties']['mode']['enum']), up.REPOSITORY_MANAGER_MODES)
         self.assertEqual(manager['properties']['egressCIDRs']['maxItems'], up.MAX_REPOSITORY_MANAGER_CIDRS)
         self.assertEqual(tuple(install_schema['dependencyProxy']['enum']), up.DEPENDENCY_PROXY)
@@ -3020,6 +3020,180 @@ class DemoOptionsTests(Base):
         if shutil.which(helm):
             self.assertTrue(rendered, 'the pinned helm rendered the chart')
             self.assertIn('ai-sdlc-dependencies', rendered[0])
+
+
+class OptionRegistryGapTests(Base):
+    """Epic #1597 step 2: the installer options openshift-beta could not
+    express (F2) and now derives from the option registry: an external
+    repository manager, Tekton CI pod quotas and caches, dependency overlay
+    and cache sizes and waits, the delivery approval timeout, the delivery and
+    console image pins and the Pipelines operator user."""
+
+    EXTERNAL = {'mode': 'external', 'url': 'https://nexus.example.com/repository/maven-public/',
+                'credentialFile': 'nexus.txt', 'egressCIDRs': ['10.20.0.0/24']}
+
+    def config(self, **install_fields):
+        return up.load(self.write(install=install_fields))
+
+    def test_an_external_repository_manager_derives_the_url_and_a_local_only_credential(self):
+        (self.dir / 'nexus.txt').write_text('placeholder\n')
+        config = self.config(repositoryManager=dict(self.EXTERNAL), dependencyCacheAuto=True)
+        self.assertEqual(config['install']['repositoryManager']['credentialFile'], str((self.dir / 'nexus.txt').resolve()))
+        local, plan = up.installer_args(config, 'local'), up.installer_args(config, 'plan')
+        for argv in (local, plan):
+            self.assertEqual(argv[argv.index('--repository-manager-url') + 1], self.EXTERNAL['url'])
+            self.assertEqual(argv[argv.index('--repository-manager-egress-cidr') + 1], '10.20.0.0/24')
+            self.assertNotIn('--repository-manager', argv)
+            self.assertNotIn('--repository-manager-accept-terms', argv)
+        # A credential, like the model's: local reads it, the offline plan never does.
+        self.assertEqual(local[local.index('--repository-manager-credential-file') + 1],
+                         config['install']['repositoryManager']['credentialFile'])
+        self.assertNotIn('--repository-manager-credential-file', plan)
+        self.assertTrue(up.local_files(config)['repositoryManager.credentialFile']['exists'])
+        # The Nexus EULA notice belongs to mode nexus only.
+        self.assertNotIn('notice', up.plan_up(config)['steps'][-1])
+
+    def test_the_repository_manager_modes_take_only_their_own_fields(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        nexus = {'mode': 'nexus', 'acceptTerms': True}
+        cases = {
+            'nexus with a url': dict(nexus, url=self.EXTERNAL['url']),
+            'nexus with a credential': dict(nexus, credentialFile='nexus.txt'),
+            'nexus without the terms': {'mode': 'nexus'},
+            'external with the terms': dict(self.EXTERNAL, acceptTerms=True),
+            'external without a url': {'mode': 'external'},
+            'a credential without egress': {key: value for key, value in self.EXTERNAL.items() if key != 'egressCIDRs'},
+            'an unknown mode': {'mode': 'artifactory', 'url': self.EXTERNAL['url']},
+        }
+        for name, manager in cases.items():
+            config = json.loads(EXAMPLE.read_text())
+            config['install']['repositoryManager'] = manager
+            with self.subTest(name):
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(config, schema)
+                with self.assertRaises(ValueError):
+                    up.validate(config)
+        for url in ('http://nexus.example.com/maven/', 'https://user:pass@nexus.example.com/maven/',
+                    'https://nexus.example.com/maven'):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, 'repositoryManager.url'):
+                self.config(repositoryManager=dict(self.EXTERNAL, url=url))
+        # An external manager may be on a private network; the in-cluster
+        # manager's upstream never is.
+        self.config(repositoryManager=dict(self.EXTERNAL))
+        with self.assertRaisesRegex(ValueError, 'public IPv4'):
+            self.config(repositoryManager=dict(nexus, egressCIDRs=['10.20.0.0/24']))
+        with self.assertRaisesRegex(ValueError, 'never loopback'):
+            self.config(repositoryManager=dict(self.EXTERNAL, egressCIDRs=['127.0.0.0/8']))
+
+    def test_the_installer_rules_for_an_external_manager_are_checked_before_anything_runs(self):
+        with self.assertRaisesRegex(ValueError, 'dependencyOverlay reads the repository manager anonymously'):
+            self.config(repositoryManager=dict(self.EXTERNAL), dependencyOverlay=True)
+        unpinned = {'mode': 'external', 'url': self.EXTERNAL['url']}
+        with self.assertRaisesRegex(ValueError, 'egress is pinned'):
+            self.config(repositoryManager=unpinned, dependencyCacheAuto=True)
+        # Without a credential the overlay reads it anonymously, as the installer allows.
+        argv = up.installer_args(self.config(repositoryManager=unpinned, dependencyOverlay=True))
+        self.assertIn('--dependency-overlay', argv)
+
+    GENERIC = {'deliveryApprovalTimeoutHours': ('--delivery-approval-timeout-hours', 48),
+               'tektonCICandidatePods': ('--tekton-ci-candidate-pods', 2),
+               'tektonCIFetchPods': ('--tekton-ci-fetch-pods', 3),
+               'dependencyOverlaySize': ('--dependency-overlay-size', '4Gi'),
+               'dependencyOverlayWait': ('--dependency-overlay-wait', 1500),
+               'dependencyCacheAutoSize': ('--dependency-cache-auto-size', '16Gi'),
+               'dependencyCacheAutoWait': ('--dependency-cache-auto-wait', 1800),
+               'tektonCIPipelinesOperatorUser': ('--tekton-ci-pipelines-operator-user',
+                                                 'system:serviceaccount:pipelines:pipelines-operator')}
+
+    def test_the_sizes_waits_quotas_and_timeout_derive_their_flags(self):
+        fields = {key: value for key, (_, value) in self.GENERIC.items()}
+        config = self.config(**DEMO, **fields, deliveryApproval=True,
+                             tektonCIRepositories=['OWNER/REPO', 'owner/other'])
+        for command in ('local', 'plan'):
+            argv = up.installer_args(config, command)
+            with self.subTest(command):
+                for key, (flag, value) in self.GENERIC.items():
+                    self.assertEqual(argv[argv.index(flag) + 1], str(value), key)
+                self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == '--tekton-ci-repository'],
+                                 ['OWNER/REPO', 'owner/other'])
+        # Absent, they derive nothing: the installer keeps its defaults.
+        argv = up.installer_args(self.config(**DEMO))
+        for flag, _ in self.GENERIC.values():
+            self.assertNotIn(flag, argv)
+        self.assertNotIn('--tekton-ci-repository', argv)
+
+    def test_each_refinement_requires_its_feature_and_bounds(self):
+        requires = {'deliveryApprovalTimeoutHours': ('deliveryApproval', 24),
+                    'deliveryImages': ('delivery', 'delivery-images.json'),
+                    'consoleImages': ('flowConsole', 'console-images.json'),
+                    'dependencyOverlaySize': ('dependencyOverlay', '2Gi'),
+                    'dependencyOverlayWait': ('dependencyOverlay', 1200),
+                    'dependencyCacheAutoSize': ('dependencyCacheAuto', '8Gi'),
+                    'dependencyCacheAutoWait': ('dependencyCacheAuto', 1200),
+                    'tektonCICandidatePods': ('tektonCI', 1), 'tektonCIFetchPods': ('tektonCI', 1),
+                    'tektonCIRepositories': ('tektonCI', ['OWNER/REPO']),
+                    'tektonCIPipelinesOperatorUser': ('tektonCI', self.GENERIC['tektonCIPipelinesOperatorUser'][1])}
+        self.assertEqual(set(requires), set(up.REFINES))
+        for key, (feature, value) in requires.items():
+            with self.subTest(key), self.assertRaisesRegex(ValueError, 'install.' + key + ' requires install.' + feature):
+                self.config(**{feature: False, key: value})
+        invalid = {'deliveryApprovalTimeoutHours': 169, 'tektonCICandidatePods': 33, 'tektonCIFetchPods': 0,
+                   'dependencyOverlayWait': 59, 'dependencyCacheAutoWait': 3601, 'dependencyOverlaySize': '2G',
+                   'dependencyCacheAutoSize': '1000Gi', 'tektonCIPipelinesOperatorUser': 'pipelines-operator',
+                   'tektonCIRepositories': ['not a repository']}
+        for key, value in invalid.items():
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, 'install.' + key):
+                self.config(**DEMO, deliveryApproval=True, **{key: value})
+
+    def test_generator_tools_need_the_repository_among_the_ci_caches(self):
+        with self.assertRaisesRegex(ValueError, 'include install.repository in install.tektonCIRepositories'):
+            self.config(**DEMO, tektonCIRepositories=['owner/other'])
+        self.config(**DEMO, tektonCIRepositories=['owner/repo', 'owner/other'])
+
+    def test_the_real_installer_plan_accepts_the_new_flags(self):
+        """Offline ./install.sh plan --platform openshift with an external
+        manager, the sizes, waits, quotas, CI caches and operator user: the
+        installer's own validation of each derived option."""
+        manifest = json.loads((install.ROOT / 'runtime/k8s/internal/execution/testdata/generator-tools-project.json').read_text())
+        manifest['verification']['dependencies']['overlayPath'] = '/overlay'
+        (self.dir / 'demo-manifest.json').write_text(json.dumps(manifest))
+        (self.dir / 'demo-upstream.json').write_text(json.dumps(
+            {'adapter': 'openai', 'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'local-model',
+             'cidr': '10.89.0.1/32', 'port': 18090, 'seconds': 300, 'directAnswers': True, 'callSeconds': 600,
+             'reviewCallSeconds': 170, 'credentialSecret': ''}))
+        fields = {key: value for key, (_, value) in self.GENERIC.items() if key != 'deliveryApprovalTimeoutHours'}
+        demo = {'apiVersion': up.API_VERSION, 'kind': up.KIND, 'cluster': 'ai-sdlc-beta', 'kubeconfig': 'kubeconfig',
+                'context': 'admin', 'operators': {'sandbox': {'mode': 'existing'}},
+                'install': dict(DEMO, **fields, repository=manifest['repository'], profile='verification',
+                                images=str(install.LOCAL / 'images.lock.json'), tektonCI=True,
+                                projectManifest='demo-manifest.json', modelUpstream='demo-upstream.json',
+                                independentReview=True, publication=True, merge=True, githubAuth='gh-cli',
+                                tektonCIRepositories=[manifest['repository'], 'owner/other'],
+                                repositoryManager={'mode': 'external', 'url': self.EXTERNAL['url'],
+                                                   'egressCIDRs': ['10.20.0.0/24']})}
+        path = self.dir / 'demo.json'
+        path.write_text(json.dumps(demo))
+        out = io.StringIO()
+        with patch.object(install, 'tools', return_value={'helm': 'helm'}), \
+                patch.object(install, 'run', return_value=completed()), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(install.main(up.installer_args(up.load(path), 'plan')), 0)
+        plan = json.loads(out.getvalue())
+        self.assertEqual(plan['repositoryManager']['mode'], 'external')
+        self.assertEqual(plan['repositoryManager']['url'], self.EXTERNAL['url'])
+        for key, size, wait in (('dependencyOverlay', '4Gi', 1500), ('dependencyCacheAuto', '16Gi', 1800)):
+            self.assertEqual((plan[key]['storageSize'], plan[key]['waitSeconds']), (size, wait), key)
+        self.assertEqual(plan['tektonCI']['pipelinesOperatorUser'], self.GENERIC['tektonCIPipelinesOperatorUser'][1])
+        self.assertEqual(plan['tektonCI']['podQuotas'], {'candidate': 2, 'fetch': 3})
+
+    def test_the_image_pins_are_paths_relative_to_the_configuration(self):
+        config = self.config(deliveryImages='pins/delivery-images.json', consoleImages='pins/console-images.json')
+        for key, flag in (('deliveryImages', '--delivery-images'), ('consoleImages', '--console-images')):
+            self.assertEqual(config['install'][key], str((self.dir / 'pins' / (flag[2:] + '.json')).resolve()))
+            argv = up.installer_args(config, 'plan')
+            self.assertEqual(argv[argv.index(flag) + 1], config['install'][key])
+            self.assertFalse(up.local_files(config)[key]['exists'])
 
 
 class DispatchTests(unittest.TestCase):
