@@ -67,7 +67,7 @@ low risk and behaviour-preserving.
 |---|---|---|---|---|
 | E1 | `./install.sh` (`install.sh:1-33`) | Bootstraps a checkout, then `exec python3 tools/install.py` | env `AI_SDLC_INSTALL_REF`, `AI_SDLC_SOURCE_DIR` | `tools/install.py:984-1052` dispatches the subcommands |
 | E2 | `install.sh plan \| local [--platform kind]` | `plan` validates the options and prints a preview (a `helm template` of the runtime chart with the same value files) and returns before touching any cluster (`install.py:1623`, `:1698`). Only `local` creates the kind cluster (`runtime/k8s/deploy/local/kind.yaml`, `install.py:1774`), installs the gVisor runtime (`deploy/local/offline-runtime/*`, `install.py:1935`), then runs `helm upgrade --install` of the runtime chart with `deploy/local/values.yaml` + `profiles/<profile>.json` + the image lock + generated values (`install.py:2155-2165`). Optionally (`local`): Tekton CI, vulnerability intake, repository manager, dependency proxy, delivery, console | CLI flags (about 100, `install.py:1055-1149`) or `--config` = `spec/local-install.schema.json` (`tools/install_config.py`) | `install.py:_main` |
-| E3 | `install.sh plan \| local --platform openshift` | The same chart with `--set openshift.enabled=true` (`install.py:1458`, `:2163`) on an existing cluster (`openshift_install.connect`, `install.py:1751-1753`). The Tekton CI catalog is rewritten for OpenShift (`tekton_ci_install.openshift_ci_files`, `:749-828`) | CLI flags only: `install_config.py:47` refuses `platform: openshift` | `install.py` + `tools/openshift_install.py` |
+| E3 | `install.sh plan \| local --platform openshift` | The same chart and value files, plus the platform values overlay `deploy/local/platforms/openshift.yaml` (until step 4, `--set openshift.enabled=true`), on an existing cluster (`openshift_install.connect`, `install.py:1751-1753`). The Tekton CI catalog is rewritten for OpenShift (`tekton_ci_install.openshift_ci_files`, `:749-828`) | CLI flags only: `install_config.py:47` refuses `platform: openshift` | `install.py` + `tools/openshift_install.py` |
 | E4 | `install.sh plan \| local --platform konflux` | The frozen Saferus supply-chain runtime | CLI or local-install config (`konflux`) | `install.py` + `konflux_runtime_install`, `build_runtime_install` |
 | E5 | `install.sh openshift up\|down\|status\|bridge-sync\|credentials` | OLM Subscriptions (Pipelines, sandboxed containers, KataConfig or a crun class), admin Group, installer ServiceAccount and roles, console Route prerequisites, production base image seed. Then it runs **E3** with derived flags, then the Ansible production role (`openshift_up.py:1-60`, `up()` `:3866`) | `spec/openshift-beta.schema.json` (`examples/openshift-beta.json`), hand-mapped to flags in `installer_args` (`openshift_up.py:1524-1588`) | `tools/openshift_up.py` (4958 lines), `openshift_installer_identity.py`, `openshift_bridge_egress.py`, `openshift_operator_credential.py` |
 | E6 | `install.sh quickstart` | Writes quickstart.json, install.json (local-install format) and a manifest copy, then runs plan, local and doctor. **kind only** | `quickstart.json` (a third schema) plus flags | `tools/install_quickstart.py:1-25` |
@@ -148,7 +148,7 @@ The rest of the unreachable set is legitimately kind-only or Konflux-only (`--wo
 
 **F4 (M): Defaults depend on the entry point.** **Named in step 5:** each option now has one default in
 the option registry, and the remaining entry-point differences are named, justified registry entries
-that the code derives from and T4 checks (section 6.3). No effective default changed.
+that the code derives from and T4 checks (section 6.4). No effective default changed.
 - Dependency cache warm is "off by default (`./install.sh openshift up` enables it)"
   (`install.py:1118`).
 - `admissionFeedback` is on by default whenever `publication` is set in openshift-beta and quickstart
@@ -193,7 +193,9 @@ idioms and seven files.
 `install.py:1456-1458` and `:2159-2163` each assemble the same `-f` list, followed by
 `--set openshift.enabled=true`. The base values file says "Committed desired state for a local kind
 installation" (`runtime/k8s/deploy/local/values.yaml:1`) but is also used for OpenShift. The peculiar
-part has no file of its own to review.
+part has no file of its own to review. **Resolved in step 4:** `install.chart_value_files` assembles the
+one `-f` list, with the platform values overlay `runtime/k8s/deploy/local/platforms/<platform>.yaml`
+in place of the `--set` (section 6.3).
 
 **F8 (L): A dead OpenShift knob.** `openshift.route` (an admission-controller Route,
 `templates/route.yaml:1-21`) is never set by the installer or by `openshift up`. It coexists with
@@ -320,8 +322,8 @@ Separate artifacts are legitimate. Separate lock *formats* (`ai-sdlc.local-sno-l
 
 | Concern | (a) shared base | (b) legitimate per-platform | (c) accidental divergence to fix |
 |---|---|---|---|
-| Runtime workloads (chart templates) | **a**: one chart | `openshift.enabled` branches: SCC RoleBindings `nonroot-v2` (`openshift.yaml`), service-CA, oauth-proxy | the switch is `--set` instead of a values overlay (F7); legacy Kustomize tree (F5, resolved); dead `openshift.route` (F8, resolved) |
-| Values and profiles | **a**: `profiles/*.json`, image lock | — | "kind" base file reused for OpenShift (F7) |
+| Runtime workloads (chart templates) | **a**: one chart | `openshift.enabled` branches: SCC RoleBindings `nonroot-v2` (`openshift.yaml`), service-CA, oauth-proxy | the switch is `--set` instead of a values overlay (F7, resolved); legacy Kustomize tree (F5, resolved); dead `openshift.route` (F8, resolved) |
+| Values and profiles | **a**: `profiles/*.json`, image lock | — | "kind" base file reused for OpenShift (F7, resolved: shared base plus `platforms/<platform>.yaml`) |
 | DNS egress | — | **b**: peer and port differ | four implementations (F6) |
 | Pod identities (SCC vs fixed UID) | — | **b** | chart conditionals vs text rewriting (F6) |
 | Sandbox / RuntimeClass | the selection reaches chart and CI | **b**: `ai-sdlc-offline` (gVisor) vs `kata`/`crun` | gVisor install on kind lives in `install` (provisioning, F12); CEL string replacement (F6) |
@@ -453,7 +455,7 @@ behaviour unless its description says otherwise.
 | 2 | **Option registry** (`install_options.py`) feeding `openshift_up` `PATH_FIELDS`/`BOOLEAN_FLAGS`/`INTEGER_FLAGS`/`INSTALL_FIELDS` and `install_config` field lists. Schema `install` sections checked against it. Close F2: add `repositoryManager.{mode: external, url, credentialFile}`, `tektonCI.{candidatePods, fetchPods, repositories}`, overlay and cache sizes and waits, `deliveryApproval.timeoutHours` to openshift-beta | Closes the H gap for enterprise OpenShift. Future flags reach every surface | low | argparse generation can come later. Start with registry + test |
 | 3 | **Retire dead surfaces:** delete `runtime/k8s/deploy/kustomize/` (move hardening coverage to the chart), fix `runtime/k8s/README.md:181-195`, remove `openshift.route` (`templates/route.yaml`) or document it | Removes a false "equivalent" path and zero-digest and `:latest` manifests | low | Check Makefile `render-k8s/render-openshift` targets |
 | 4 | **Platform values overlays:** `values/base.yaml` + `platforms/{kind,openshift}.yaml`, replacing `--set openshift.enabled=true` (`install.py:1458`, `:2163`). Factor the single helm value-file assembly | The peculiar part becomes a reviewable file. T1 compares base+kind against base+openshift | low (render-identical) | T1 proves zero render diff |
-| 5 | **Unified defaults:** move warm-cache and admission-feedback defaults into the registry so `local`, quickstart and `openshift up` agree (F4) | Same desired state gives the same install | medium (behaviour change for raw `local`) | Done without a behaviour change: converging would alter running installations on re-run, so the differences stay as named registry entries (section 6.3) |
+| 5 | **Unified defaults:** move warm-cache and admission-feedback defaults into the registry so `local`, quickstart and `openshift up` agree (F4) | Same desired state gives the same install | low (no behaviour change) | Done without a behaviour change: converging would alter running installations on re-run, so the differences stay as named registry entries (section 6.4) |
 | 6 | **Generic cluster targeting:** allow `--kubeconfig/--context` for every platform, add `--platform kubernetes` (no OpenShift objects, platform profile `kubernetes`), one ownership-marker format | Unlocks EKS/AKS/GKE and makes kind just a provisioner | medium | Keep the three marker readers for migration |
 | 7 | **Doctor and uninstall adapters for OpenShift** (read-only checks: gateways, CA bundle digest, routes, Tekton; uninstall = `openshift down --installation-only`) | Removes F14. #1596 diagnostics become usable where they matter | medium | Reuse `openshift up status` probes |
 | 8 | **Installation document v2** (`target` / `install` / `platform` / `production`), with v1 readers for local-install and openshift-beta; quickstart writes v2 | One schema | medium | Generated from the registry |
@@ -525,8 +527,8 @@ behaviour unless its description says otherwise.
 registry and the platform overlays exist. Every allowlist entry carries a one-line reason, and an entry
 that no longer matches anything fails, so each later step deletes the entries it resolves.
 
-- **T1** renders the runtime chart through the installer's own `install.py plan`: its value files, its
-  `--set openshift.enabled=true` and its preview values. The OpenShift side uses the flags that
+- **T1** renders the runtime chart through the installer's own `install.py plan`: its value files
+  (since step 4 the platform overlay replaces its `--set openshift.enabled=true`) and its preview values. The OpenShift side uses the flags that
   `openshift_up.installer_args` derives from an openshift-beta configuration. The kind side uses the same
   flags without the OpenShift-only ones (`KIND_EQUIVALENT`). The four scenarios are maintenance, delivery,
   delivery with the console Route, and the dependency stations. Differences are compared per object and
@@ -546,8 +548,8 @@ that no longer matches anything fails, so each later step deletes the entries it
   Today's gaps are named per surface in `UNREACHABLE`.
 - **T4** captures the effective option namespace of `install.py` for one desired installation, through
   `local --config`, quickstart (`collect`, `installation`, `cli_options`) and `openshift up`
-  (`installer_args`). The differences in `DEFAULT_DIFFERENCES` are admission feedback, the flow console,
-  the warm cache and its CI wait, and the image lock.
+  (`installer_args`). Since step 5 the only accepted differences are the named entries in
+  `install_options.ENTRY_DEFAULTS` (section 6.4); there is no test-side allowlist.
 - **T5** extracts the rule from each producer as data and requires them to agree, together with the
   constants of `openshift_admission`. It also scans the repository (tests and prose excluded) for any
   other file that names the OpenShift DNS peer.
@@ -593,7 +595,41 @@ integer range up checks.
   follows the registry, which is `install.py`'s argparse order. The Nexus EULA notice in the plan is shown
   for `mode: nexus` only.
 
-### 6.3 Step 5 as implemented
+### 6.3 Step 4 as implemented
+
+- **Overlays:** `runtime/k8s/deploy/local/platforms/{kind,konflux,openshift}.yaml`, one per `--platform`
+  choice, next to `values.yaml` and `profiles/`. Only `openshift.yaml` sets a value
+  (`openshift.enabled: true`). `kind.yaml` and `konflux.yaml` are empty on purpose, since kind and Konflux
+  run the chart defaults. The base keeps its path, `deploy/local/values.yaml`. Moving it to
+  `deploy/values/base.yaml` (section 4.2) is a rename that can follow without a render change. The
+  other keys section 4.2 plans for the overlay (DNS peer, identity mode, console exposure) are deferred
+  to step 11: today they are chart conditionals on `openshift.enabled` and generated values, and they move
+  into the overlay with the shared platform profile.
+- **One value-file list:** `install.chart_value_files(platform, profile, images)` returns the base, the
+  profile, the platform overlay and the image lock, in that order; generated values follow them. Every
+  path that renders or installs the runtime chart uses it: `install.py plan` (the preview) and `local`,
+  so quickstart and `openshift up`, which run `install.py`, use it too, as do the kind verification
+  installers (`verify_publication_install`, `verify_review_install`). The Konflux prepared configuration
+  merges the overlay into its recorded `localValues`. The overlay is empty there, so its request digest
+  is unchanged. No installer path sets `openshift.enabled` outside the overlay, and
+  `install.generated_values` refuses generated values (the plan preview, local's values) that set an
+  overlay key.
+- **Render-identical:** every T1 scenario, kind and OpenShift, every profile on kind and OpenShift, and
+  the Konflux maintenance plan render byte-identical `helm template` output before and after.
+- **Recorded installations:** `helm get values` returns the same supplied values for
+  `-f platforms/openshift.yaml` as for `--set openshift.enabled=true`, and the empty kind and Konflux
+  overlays add nothing. The upgrade and preparation tools re-render from those values alone
+  (`bootstrap_prepare`, `runtime_upgrade_pause`, `initial_activation`). A release installed with the old
+  `--set` therefore re-renders identically, and upgrading it with the overlay records the same values.
+- **Tests:** `PlatformOverlayTests` in `tools/test_install_modes_contract.py` checks:
+  - one overlay per platform choice, with exactly the reviewed values;
+  - no profile, image lock or generated `local` value sets an overlay key;
+  - no installer source sets `openshift.enabled` in code;
+  - plan and local pass the shared list, and no `--set`;
+  - the regression: for every scenario, the old `--set` recorded-values shape equals the new one, and
+    rendering it alone equals the installer's render.
+
+### 6.4 Step 5 as implemented
 
 Each registry entry now carries `value`: the one effective default, which the installer applies when the
 option is absent. It is the argparse default where argparse has one. Otherwise the installer module

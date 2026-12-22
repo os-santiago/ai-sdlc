@@ -107,7 +107,7 @@ class LocalApiCidrTests(unittest.TestCase):
         # In the installer, the placeholder is used only by the plan preview,
         # and local takes its route values from local_values.
         source = (ROOT / 'tools/install.py').read_text()
-        preview_end = source.index('json.dump(preview_values, preview)')
+        preview_end = source.index('json.dump(generated_values(args.platform, preview_values), preview)')
         self.assertEqual(source.find('PREVIEW_API_CIDR', preview_end), -1)
         self.assertIn("public_values['console'].update(console_route_options.local_values(", source[preview_end:])
 

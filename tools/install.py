@@ -60,6 +60,9 @@ import console_route_options
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
 CHART = ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime'
+# Platform values overlays: the only per-platform chart values, one file per
+# --platform (docs/architecture/installation-modes.md#42-one-rendering-path).
+PLATFORMS = LOCAL / 'platforms'
 # --delivery-approval-timeout-hours: the inclusive range (the option
 # registry's bounds, which openshift up and its schema check too).
 MIN_APPROVAL_TIMEOUT_HOURS, MAX_APPROVAL_TIMEOUT_HOURS = 1, 168
@@ -1470,10 +1473,9 @@ def _main(argv, stack):
     if args.command == 'tools':
         print(json.dumps(binaries, indent=2))
         return 0
+    # The preview renders the same value files, platform overlay included, as local does.
     helm_args = [binaries['helm'], 'template', 'ai-sdlc', CHART, '--namespace', NAMESPACE,
-                 '-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
-                 # The preview renders the OpenShift profile as local does.
-                 *(['--set', 'openshift.enabled=true'] if args.platform == 'openshift' else [])]
+                 *chart_value_files(args.platform, args.profile, args.images)]
     execution_values = None
     if args.profile in ('candidate', 'verification'):
         import candidate_install
@@ -1599,7 +1601,7 @@ def _main(argv, stack):
                 preview_values['console'].update(console_route_options.chart_values(
                     console_route, None if preview_values.get('candidate', {}).get('apiServerCIDRs')
                     else [console_route_options.PREVIEW_API_CIDR]))
-            json.dump(preview_values, preview); preview.flush()
+            json.dump(generated_values(args.platform, preview_values), preview); preview.flush()
             run(helm_args + ['-f', preview.name], stdout=subprocess.DEVNULL)
     tekton_plan = None
     if args.tekton_ci:
@@ -2171,17 +2173,15 @@ def _main(argv, stack):
     # This temporary Helm input contains public verification keys only. Helm
     # owns workloads and the policy ConfigMap; private data stays in Secrets.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
-        json.dump(public_values, values)
+        json.dump(generated_values(args.platform, public_values), values)
         values.flush()
         with explained_rollout(kubectl), gateway_fail_fast(kubectl, binaries['helm']):
             run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
                  '--kubeconfig', kubeconfig, '--kube-context', kube_context,
-                 '--namespace', NAMESPACE, '-f', LOCAL / 'values.yaml',
-                 '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
+                 '--namespace', NAMESPACE, *chart_value_files(args.platform, args.profile, args.images),
                  # Poll readiness during recovery rather than failing immediately
                  # on a Deployment's stale ProgressDeadlineExceeded condition.
-                 '-f', values.name, *(['--set', 'openshift.enabled=true'] if openshift else []),
-                 '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
+                 '-f', values.name, '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
     with explained_rollout(kubectl):
         run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
                        '--timeout', args.timeout])
@@ -2534,6 +2534,44 @@ def previous_repository_manager(state):
         return False
     return isinstance(report, dict) and isinstance(report.get('repositoryManager'), dict) \
         and 'mode' in report['repositoryManager']
+
+
+def chart_value_files(platform, profile, images):
+    """The committed `-f` value files of every runtime chart render and install,
+    in Helm precedence order: the shared base, the profile, the platform values
+    overlay and the image lock. Generated values follow them.
+
+    The overlay (runtime/k8s/deploy/local/platforms/<platform>.yaml) is the
+    only per-platform input. It replaces `--set openshift.enabled=true` and
+    records the same supplied value, so `helm get values` of a release
+    installed with either form re-renders identically (#1597 step 4)."""
+    return ['-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (profile + '.json'),
+            '-f', platform_overlay(platform), '-f', images]
+
+
+def generated_values(platform, values):
+    """values, refused if they set a key of the platform values overlay. The
+    generated values follow the overlay, so such a key would silently override
+    the platform's own value."""
+    clash = sorted(set(platform_overlay_keys(platform)) & set(values))
+    if clash:
+        raise ValueError('Generated chart values must not set platform overlay keys: ' + ', '.join(clash))
+    return values
+
+
+def platform_overlay_keys(platform):
+    """The top-level keys of a platform values overlay, read without a YAML
+    library (the installer uses the standard library only): the unindented
+    `key:` lines. A test checks they equal the YAML parser's keys."""
+    return [match.group(1) for match in re.finditer(r'^([A-Za-z_][A-Za-z0-9_-]*):', platform_overlay(platform).read_text(), re.M)]
+
+
+def platform_overlay(platform):
+    """The committed platform values overlay of an installer --platform."""
+    overlay = PLATFORMS / (platform + '.yaml')
+    if not overlay.is_file():
+        raise ValueError('No platform values overlay for ' + platform + ': ' + str(overlay))
+    return overlay
 
 
 def main(argv=None):

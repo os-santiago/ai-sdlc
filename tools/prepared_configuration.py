@@ -342,7 +342,10 @@ def install_prepared(args,state,binaries,provider,execution_values):
             chart_digest.update(str(path.relative_to(install.CHART)).encode()+b'\0'+path.read_bytes()+b'\0')
     request={'chartSHA256':chart_digest.hexdigest(),'images':lock,'bundle':bundle,'foundation':foundation,'trust':approved,
         'repository':args.repository,'environment':args.environment,
-        'localValues':yaml.safe_load((install.LOCAL/'values.yaml').read_text()),
+        # The base values with the platform values overlay (konflux: empty,
+        # so the request and its digest are those of the base alone).
+        'localValues':merge_values(yaml.safe_load((install.LOCAL/'values.yaml').read_text()),
+            yaml.safe_load(install.platform_overlay(args.platform).read_text()) or {}),
         'profile':json.loads((install.LOCAL/'profiles/verification.json').read_text()),
         'execution':execution_values,'release':release}
     kubectl=[binaries['kubectl'],'--kubeconfig',str(state/'kubeconfig'),'--context','kind-'+args.cluster,'--request-timeout=10s']

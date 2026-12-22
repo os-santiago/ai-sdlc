@@ -194,7 +194,8 @@ def kind_equivalent(argv):
 
 def render_plan(argv):
     """The documents of the chart preview install.py plan renders for argv,
-    with the installer's own value files, --set and preview values."""
+    with the installer's own value files (platform overlay included) and
+    preview values."""
     rendered = []
 
     def run(command, **kwargs):
@@ -425,6 +426,161 @@ class RenderEquivalenceTests(unittest.TestCase):
         self.assertTrue(dropped)
         self.assertLessEqual({a for a in dropped if a.startswith('--')}, set(KIND_EQUIVALENT))
         self.assertLessEqual(set(KIND_EQUIVALENT), set(installer_options()))
+
+
+# --- Platform values overlays (step 4) --------------------------------------
+
+def plan_helm_input(argv, render=False):
+    """(helm template argv, {value file: its parsed content}, rendered output
+    or None) of install.py plan for argv, read while the preview's temporary
+    value file still exists."""
+    captured = []
+
+    def run(command, **kwargs):
+        command = [str(part) for part in command]
+        if command[1:2] == ['template']:
+            files = [command[i + 1] for i, item in enumerate(command) if item == '-f']
+            captured.append((command, {f: yaml.safe_load(Path(f).read_text()) or {} for f in files},
+                             helm_template(*command[6:]) if render else None))
+        return subprocess.CompletedProcess(command, 0, '')
+
+    with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
+            patch('builtins.print'):
+        install.main(list(argv))
+    if len(captured) != 1:
+        raise AssertionError('install.py plan rendered the chart %d times' % len(captured))
+    return captured[0]
+
+
+def supplied_values(argv, files, sets=()):
+    """The user-supplied values Helm records for a release (helm get values):
+    the -f files coalesced in order, then each --set (dotted path=value)."""
+    import prepared_configuration
+    layers = [files[argv[i + 1]] for i, item in enumerate(argv) if item == '-f']
+    for assignment in sets:
+        path, value = assignment.split('=', 1)
+        layer = yaml.safe_load(value)
+        for key in reversed(path.split('.')):
+            layer = {key: layer}
+        layers.append(layer)
+    return prepared_configuration.merge_values(*layers)
+
+
+def helm_template(*args):
+    result = subprocess.run([HELM, 'template', 'ai-sdlc', str(install.CHART), '--namespace', install.NAMESPACE,
+                             *[str(a) for a in args]], capture_output=True, text=True, timeout=300)
+    if result.returncode:
+        raise AssertionError('helm template failed:\n' + result.stderr)
+    return result.stdout
+
+
+def platform_scenarios():
+    """(name, platform, plan argv) for every T1 scenario, kind and OpenShift."""
+    for name, config in RENDER_SCENARIOS.items():
+        openshift_argv = openshift_up.installer_args(config(), 'plan')
+        yield name, 'kind', kind_equivalent(openshift_argv)
+        yield name, 'openshift', openshift_argv
+    yield 'saferus maintenance', 'konflux', ['plan', '--platform', 'konflux', '--profile', 'maintenance',
+                                             '--repository', 'os-santiago/saferus', '--environment', 'ai-sdlc-production']
+
+
+class PlatformOverlayTests(unittest.TestCase):
+    """Step 4: per-platform chart values come from one committed overlay per
+    --platform, passed with -f on every path, never from an ad-hoc --set."""
+
+    def overlays(self):
+        return {path.stem: yaml.safe_load(path.read_text()) for path in sorted(install.PLATFORMS.glob('*.yaml'))}
+
+    def test_every_installer_platform_has_exactly_one_overlay(self):
+        self.assertEqual(set(self.overlays()), set(installer_options()['--platform'].choices))
+        self.assertEqual(sorted(p.name for p in install.PLATFORMS.iterdir()),
+                         sorted(p + '.yaml' for p in installer_options()['--platform'].choices))
+        with self.assertRaisesRegex(ValueError, 'No platform values overlay'):
+            install.chart_value_files('kubernetes', 'maintenance', install.LOCAL / 'images.lock.json')
+
+    def test_the_overlays_set_only_reviewed_platform_values(self):
+        # kind and Konflux run the chart defaults. They stay empty, so the
+        # supplied values `helm get values` records for them are unchanged,
+        # and so is the prepared configuration's request digest. A new
+        # OpenShift value is reviewed here and in T1's allowlist.
+        self.assertEqual(self.overlays(), {'kind': {}, 'konflux': {}, 'openshift': {'openshift': {'enabled': True}}})
+
+    def test_no_profile_or_image_lock_sets_an_overlay_key(self):
+        # The overlay precedes the profile and the lock: a key both set would
+        # make its effective value depend on the -f order.
+        keys = set().union(*(self.overlays().values()))
+        for path in sorted((install.LOCAL / 'profiles').glob('*.json')) + [install.LOCAL / 'images.lock.json']:
+            with self.subTest(path=path.name):
+                self.assertFalse(keys & set(json.loads(path.read_text())), path)
+        # The generated values (plan's preview, local's public values) follow
+        # the overlay: install.generated_values refuses one that sets an
+        # overlay key, by key, on both paths.
+        for platform, overlay in self.overlays().items():
+            self.assertEqual(install.platform_overlay_keys(platform), list(overlay), platform)
+        self.assertEqual(install.generated_values('kind', {'openshift': {'enabled': True}}), {'openshift': {'enabled': True}})
+        with self.assertRaisesRegex(ValueError, 'must not set platform overlay keys: openshift'):
+            install.generated_values('openshift', {'runtime': {}, 'openshift': {'enabled': False}})
+        source = (ROOT / 'tools/install.py').read_text()
+        self.assertEqual(re.findall(r'json\.dump\((?:generated_values\(args\.platform, )?(\w+)', source).count('public_values'), 1)
+        self.assertIn('json.dump(generated_values(args.platform, public_values), values)', source)
+        self.assertIn('json.dump(generated_values(args.platform, preview_values), preview)', source)
+        for name, platform, argv in platform_scenarios():
+            with self.subTest(scenario=name, platform=platform):
+                command, files, _ = plan_helm_input(argv)
+                preview = command[len(command) - 1 - command[::-1].index('-f') + 1]
+                self.assertFalse(keys & set(files[preview]), preview)
+
+    def test_no_installer_path_sets_a_platform_value_outside_the_overlay(self):
+        offenders = []
+        for path in sorted((ROOT / 'tools').glob('*.py')) + [ROOT / 'install.sh']:
+            if path.name.startswith('test_'):
+                continue
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                # A --set argument, or a values dict built in code.
+                if re.search(r"['\"]openshift\.enabled=|['\"]openshift['\"]\s*:\s*\{\s*['\"]enabled", line):
+                    offenders.append('%s:%d' % (path.relative_to(ROOT), number))
+        self.assertEqual(offenders, [], 'Set per-platform chart values in runtime/k8s/deploy/local/platforms/<platform>.yaml')
+
+    def test_plan_passes_the_platform_overlay_and_no_set(self):
+        for name, platform, argv in platform_scenarios():
+            with self.subTest(scenario=name, platform=platform):
+                command, _, _ = plan_helm_input(argv)
+                self.assertFalse([a for a in command if a.startswith('--set')], command)
+                files = [command[i + 1] for i, item in enumerate(command) if item == '-f']
+                self.assertEqual(files[:4], [str(a) for a in install.chart_value_files(
+                    platform, effective_options(argv)['profile'], effective_options(argv)['images'])[1::2]])
+
+    def test_local_installs_with_the_same_value_files_as_plan(self):
+        # local needs a cluster, so its Helm call is checked in the source:
+        # the plan preview (rendered above) and the install share one list.
+        source = (ROOT / 'tools/install.py').read_text()
+        files = '*chart_value_files(args.platform, args.profile, args.images)'
+        self.assertEqual(source.count(files), 2)
+        start = source.index("[binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART")
+        self.assertIn(files, source[start:source.index("'--wait=legacy'", start)])
+        start = source.index("[binaries['helm'], 'template', 'ai-sdlc', CHART")
+        self.assertIn(files, source[start:source.index(']', source.index(files, start))])
+
+    def test_releases_installed_with_the_set_flag_re_render_identically(self):
+        # Releases up to this step were installed with `--set
+        # openshift.enabled=true` after the value files. The upgrade and
+        # preparation tools (bootstrap_prepare, runtime_upgrade_pause,
+        # initial_activation, ...) re-render a release from `helm get values`.
+        # The recorded values of the old form equal those of the overlay, and
+        # rendering them alone equals the installer's own render.
+        require_helm(self)
+        for name, platform, argv in platform_scenarios():
+            with self.subTest(scenario=name, platform=platform):
+                command, files, rendered = plan_helm_input(argv, render=True)
+                self.assertEqual(command[4:6], ['--namespace', install.NAMESPACE])
+                overlay = command.index(str(install.platform_overlay(platform)))
+                old_command = command[:overlay - 1] + command[overlay + 1:]
+                old = supplied_values(old_command, files, ['openshift.enabled=true'] if platform == 'openshift' else [])
+                self.assertEqual(supplied_values(command, files), old)
+                with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as recorded:
+                    json.dump(old, recorded)
+                    recorded.flush()
+                    self.assertEqual(helm_template('-f', recorded.name), rendered)
 
 
 # --- T2: option reachability ------------------------------------------------
