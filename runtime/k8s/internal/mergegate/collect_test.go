@@ -278,7 +278,7 @@ func fixtureAPIFor(t *testing.T, mode string, expected Expected, parents map[str
 				runs[0]["head_sha"] = strings.Repeat("e", 40)
 			case "failed-optional":
 				runs = append(runs, map[string]any{"id": 10, "name": "optional", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "failure"})
-			case "optional-failed-for-good", "optional-failed-status-failed", "optional-failed-required-pending", "optional-failed-required-failed", "optional-failed-other-pending", "optional-failed-rerun-pending", "optional-failed-newer-cancelled", "optional-failed-other-passed", "optional-failed-rotating":
+			case "optional-failed-for-good", "optional-failed-status-failed", "optional-failed-required-pending", "optional-failed-required-failed", "optional-failed-other-pending", "optional-failed-rerun-pending", "optional-failed-newer-cancelled", "optional-failed-other-passed", "optional-failed-rotating", "optional-failed-two-suites":
 				// Issue #1502: CodeQL default setup's analysis job failed
 				// (not required); its neutral summary check and a skipped
 				// check pass.
@@ -299,6 +299,10 @@ func fixtureAPIFor(t *testing.T, mode string, expected Expected, parents map[str
 					runs = append(runs, map[string]any{"id": 13, "name": "Analyze (java-kotlin)", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "cancelled", "completed_at": "2026-12-03T10:09:00Z"})
 				case "optional-failed-other-passed":
 					runs = append(runs, map[string]any{"id": 13, "name": "Analyze (java-kotlin)", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "success", "completed_at": "2026-12-03T10:09:00Z"})
+				case "optional-failed-two-suites":
+					// Two suites report the same check name and both
+					// failed for good (issue #1589 review).
+					runs = append(runs, map[string]any{"id": 13, "name": "Analyze (java-kotlin)", "head_sha": expected.HeadSHA, "app": map[string]any{"id": 15368}, "status": "completed", "conclusion": "timed_out", "completed_at": "2026-12-03T10:04:00Z"})
 				case "optional-failed-rotating":
 					// From the third read on (after one Collect), the
 					// failed run is replaced on the same head by a newly
@@ -623,6 +627,50 @@ func TestAuthenticatedGateTellsANonRequiredFailureForGood(t *testing.T) {
 			// later neutral summary).
 			if checks != r.ChecksSHA256 || !r.FailedAt.Equal(at) {
 				t.Fatal("listing not bound to the observation", checks, r.ChecksSHA256, r.FailedAt)
+			}
+		})
+	}
+}
+
+// Issue #1589 review: one check name reported by two check suites that both
+// failed for good lists the failed run of each suite, newest first, so the
+// classification judges, and the re-run covers, every failure of the
+// check. Listing only the newest let its passing re-run leave the other
+// suite's failure behind: a pass and a failure of one name, which the gate
+// neither passes nor judges failed, a wait without a stop deadline.
+// Required and non-required checks list alike.
+func TestFailedRunListingsNameEverySuitesFailure(t *testing.T) {
+	required := PilotPolicy().Required[0]
+	for _, tc := range []struct {
+		mode string
+		list func(*Client) ([]FailedRun, string, error)
+		want []FailedRun
+	}{
+		{"both-suites-failed", func(c *Client) ([]FailedRun, string, error) {
+			return c.FailedRuns(context.Background(), fixtureExpected(), PilotPolicy())
+		}, []FailedRun{
+			{Context: required.Context, AppID: required.AppID, ID: 40, CompletedAt: time.Date(2026, 12, 3, 10, 5, 0, 0, time.UTC)},
+			{Context: required.Context, AppID: required.AppID, ID: 1, CompletedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)},
+		}},
+		{"optional-failed-two-suites", func(c *Client) ([]FailedRun, string, error) {
+			return c.FailedNonRequiredRuns(context.Background(), fixtureExpected(), PilotPolicy())
+		}, []FailedRun{
+			{Context: "Analyze (java-kotlin)", AppID: 15368, ID: 13, CompletedAt: time.Date(2026, 12, 3, 10, 4, 0, 0, time.UTC)},
+			{Context: "Analyze (java-kotlin)", AppID: 15368, ID: 10, CompletedAt: time.Date(2026, 12, 3, 10, 1, 0, 0, time.UTC)},
+		}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			c, _ := fixtureAPI(t, tc.mode)
+			r, e := c.Collect(context.Background(), fixtureExpected(), PilotPolicy())
+			if e != nil || r.RequiredCheckFailed == r.NonRequiredCheckFailed || !r.FailedAt.Equal(tc.want[0].CompletedAt) {
+				t.Fatal("observation", r, e)
+			}
+			failed, checks, err := tc.list(c)
+			if err != nil || !slices.Equal(failed, tc.want) {
+				t.Fatal("failed runs", failed, err)
+			}
+			if checks != r.ChecksSHA256 {
+				t.Fatal("listing not bound to the observation", checks, r.ChecksSHA256)
 			}
 		})
 	}

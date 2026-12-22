@@ -2,6 +2,7 @@ package mergegate
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"time"
 
@@ -77,8 +78,8 @@ func (c *Client) FailedChecks(ctx context.Context, e Expected, p Policy) ([]cifa
 	return out, nil
 }
 
-// FailedRun names the newest run of one required check that failed for
-// good on the expected head: the check's context and app, the run's ID (for
+// FailedRun names one failed run of a required check that failed for good
+// on the expected head: the check's context and app, the run's ID (for
 // GitHub Actions also the job's ID) and its completion time.
 type FailedRun struct {
 	Context     string
@@ -87,11 +88,12 @@ type FailedRun struct {
 	CompletedAt time.Time
 }
 
-// FailedRuns lists, in policy order, the newest run of every required check
-// of the reviewed policy that failed for good on the expected head
-// (requiredFailed), for the infrastructure re-run classification
-// (internal/checkretry, issue #1358), with the checks digest of the one
-// snapshot they were taken from (Observation.ChecksSHA256): a caller binds
+// FailedRuns lists, in policy order, every failed run (failingRuns) of every
+// required check of the reviewed policy that failed for good on the
+// expected head (requiredFailed), for the infrastructure re-run
+// classification (internal/checkretry, issue #1358), with the checks
+// digest of the one snapshot they were taken from
+// (Observation.ChecksSHA256): a caller binds
 // the classification to the observation it decides on by that digest, so a
 // failed run replaced while the logs were read is never decided on with an
 // earlier observation. Like FailedChecks it reads only the pull request, the
@@ -110,11 +112,11 @@ func (c *Client) FailedRuns(ctx context.Context, e Expected, p Policy) ([]Failed
 	}
 	out := []FailedRun{}
 	for _, f := range failed {
-		at, err := time.Parse(time.RFC3339, f.newest.CompletedAt)
+		runs, err := listFailedRuns(f.required.Context, f.failing)
 		if err != nil {
 			return nil, "", ErrGate
 		}
-		out = append(out, FailedRun{Context: f.required.Context, AppID: f.required.AppID, ID: f.newest.ID, CompletedAt: at.UTC()})
+		out = append(out, runs...)
 	}
 	if c.Current(ctx, e) != nil || ctx.Err() != nil {
 		return nil, "", ErrGate
@@ -125,6 +127,7 @@ func (c *Client) FailedRuns(ctx context.Context, e Expected, p Policy) ([]Failed
 type failedRequiredRun struct {
 	required RequiredCheck
 	newest   checkRun
+	failing  []checkRun
 }
 
 // failedRequired returns, in policy order, each required check that failed
@@ -158,7 +161,7 @@ func (c *Client) failedRequired(ctx context.Context, e Expected, p Policy, statu
 		if len(group) == 0 || group[0].App.ID != expected.AppID || !requiredFailed(group) {
 			continue
 		}
-		out = append(out, failedRequiredRun{required: expected, newest: newestRun(group)})
+		out = append(out, failedRequiredRun{required: expected, newest: newestRun(group), failing: failingRuns(group)})
 	}
 	if len(out) == 0 {
 		return nil, "", ErrGate
@@ -166,11 +169,12 @@ func (c *Client) failedRequired(ctx context.Context, e Expected, p Policy, statu
 	return out, digest, nil
 }
 
-// FailedNonRequiredRuns lists, sorted by check name, the newest run of
-// every check that is not required and failed for good on the expected
-// head (the gate's Observation.NonRequiredCheckFailed, issue #1502), for the
-// infrastructure classification of a strictChecks wait, with the checks
-// digest of the one snapshot they were taken from, as FailedRuns does. The
+// FailedNonRequiredRuns lists, sorted by check name, every failed run
+// (failingRuns) of every check that is not required and failed for good on
+// the expected head (the gate's Observation.NonRequiredCheckFailed, issue
+// #1502), for the infrastructure classification of a strictChecks wait,
+// with the checks digest of the one snapshot they were taken from, as
+// FailedRuns does. The
 // runs, the judgement and the digest all come from that one read of the
 // check runs and commit statuses: it is refused unless that snapshot is in
 // the state the gate reports as NonRequiredCheckFailed (every required check
@@ -199,17 +203,57 @@ func (c *Client) FailedNonRequiredRuns(ctx context.Context, e Expected, p Policy
 	}
 	out := []FailedRun{}
 	for _, name := range failed {
-		newest := newestRun(s.names[name])
-		at, err := time.Parse(time.RFC3339, newest.CompletedAt)
+		runs, err := listFailedRuns(name, failingRuns(s.names[name]))
 		if err != nil {
 			return nil, "", ErrGate
 		}
-		out = append(out, FailedRun{Context: name, AppID: newest.App.ID, ID: newest.ID, CompletedAt: at.UTC()})
+		out = append(out, runs...)
 	}
 	if c.Current(ctx, e) != nil || ctx.Err() != nil {
 		return nil, "", ErrGate
 	}
 	return out, s.digest, nil
+}
+
+// failingRuns are the runs of a group requiredFailed judged failed for good
+// that concluded as a failure (concludedFailure), newest first (by
+// completion time, then ID). The forge's latest filter keeps one run per
+// check suite, so two suites (two workflows with the same job name, or one
+// workflow fired by two events) each contribute their run: classifying and
+// re-running only the newest would let its passing re-run leave the other
+// suite's failure behind, a group with a pass and a failure that the gate
+// neither passes nor judges failed, so the publication would wait without
+// a stop deadline (issue #1589 review).
+func failingRuns(group []checkRun) []checkRun {
+	out := []checkRun{}
+	for _, r := range group {
+		if concludedFailure[r.Conclusion] {
+			out = append(out, r)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, _ := time.Parse(time.RFC3339, out[i].CompletedAt)
+		b, _ := time.Parse(time.RFC3339, out[j].CompletedAt)
+		return a.After(b) || (a.Equal(b) && out[i].ID > out[j].ID)
+	})
+	return out
+}
+
+// listFailedRuns names a check's failing runs; a run without a readable
+// completion time is refused.
+func listFailedRuns(name string, runs []checkRun) ([]FailedRun, error) {
+	out := []FailedRun{}
+	for _, r := range runs {
+		at, err := time.Parse(time.RFC3339, r.CompletedAt)
+		if err != nil {
+			return nil, ErrGate
+		}
+		out = append(out, FailedRun{Context: name, AppID: r.App.ID, ID: r.ID, CompletedAt: at.UTC()})
+	}
+	if len(out) == 0 {
+		return nil, ErrGate
+	}
+	return out, nil
 }
 
 // newestRun is the run requiredFailed judged: the newest by completion time,

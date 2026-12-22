@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -357,9 +358,36 @@ func TestClassifyCachesCompletedJobs(t *testing.T) {
 	if err != nil || !got.RunsCompleted || len(f.calls) != 1 || f.calls[0] != "GET /repos/"+fixtureRepository+"/actions/runs/901" {
 		t.Fatal(got, err, f.calls)
 	}
-	recorded := []mergegate.RunAttempt{{RunID: 901, Attempt: 1}}
-	if !got.Advanced(recorded) || got.Advanced([]mergegate.RunAttempt{{RunID: 901, Attempt: 2}}) || !got.Advanced([]mergegate.RunAttempt{{RunID: 5, Attempt: 1}}) {
-		t.Fatal("advanced", got.Current)
+	advanced := []mergegate.RunAttempt{{RunID: 901, Attempt: 1}}
+	current := mergegate.RunAttempt{RunID: 901, Attempt: 2}
+	if len(got.NotAdvanced(advanced)) != 0 || !slices.Equal(got.NotAdvanced([]mergegate.RunAttempt{current}), []mergegate.RunAttempt{current}) || len(got.NotAdvanced([]mergegate.RunAttempt{{RunID: 5, Attempt: 1}})) != 0 {
+		t.Fatal("not advanced", got.Current)
+	}
+}
+
+// Progress is judged per workflow run (issue #1589 review): of two recorded
+// runs, one whose re-run was accepted (a newer attempt, or no longer failed
+// at all) is never pending again, while the other, whose re-run the forge
+// refused, stays pending on its recorded attempt.
+func TestNotAdvancedIsPerWorkflowRun(t *testing.T) {
+	a, b := mergegate.RunAttempt{RunID: 901, Attempt: 1}, mergegate.RunAttempt{RunID: 902, Attempt: 1}
+	recorded := []mergegate.RunAttempt{a, b}
+	for name, c := range map[string]struct {
+		current []mergegate.RunAttempt
+		want    []mergegate.RunAttempt
+	}{
+		"none sent":           {[]mergegate.RunAttempt{a, b}, recorded},
+		"first accepted":      {[]mergegate.RunAttempt{{RunID: 901, Attempt: 2}, b}, []mergegate.RunAttempt{b}},
+		"first passed":        {[]mergegate.RunAttempt{b}, []mergegate.RunAttempt{b}},
+		"both accepted":       {[]mergegate.RunAttempt{{RunID: 901, Attempt: 2}, {RunID: 902, Attempt: 2}}, []mergegate.RunAttempt{}},
+		"nothing failing now": {[]mergegate.RunAttempt{}, []mergegate.RunAttempt{}},
+	} {
+		if got := (Classification{Current: c.current}).NotAdvanced(recorded); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+	if got := (Classification{Current: []mergegate.RunAttempt{a}}).NotAdvanced(nil); len(got) != 0 {
+		t.Error("nothing recorded is pending", got)
 	}
 }
 

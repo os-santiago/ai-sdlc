@@ -910,17 +910,20 @@ func (r Runtime) requiredInfraStep(ctx context.Context, j *store.MergeJournal, p
 		// outcome so platform noise stays visible.
 		rep.report("infra-retry-exhausted", cls.Signature, "")
 		return refuse()
-	case registering && cls.RunsCompleted && !cls.Advanced(retry.Runs):
-		// Recorded, but GitHub reports no newer attempt of the recorded
-		// runs: the re-run was not sent (a restart between the record and
-		// the call) or was refused transiently. Sending it now is the
-		// head's one re-run, not a second, and only of the recorded runs,
-		// never of a workflow run that failed since. If an earlier call was
-		// accepted but its response lost, its re-run is queued or in
-		// progress: GitHub refuses to re-run such a run (a transient
-		// refusal here), and its newer attempt shows on a later poll.
+	case registering && cls.RunsCompleted && len(cls.NotAdvanced(retry.Runs)) > 0:
+		// Recorded, but GitHub reports no newer attempt of some recorded
+		// runs: their re-run was not sent (a restart between the record
+		// and the call) or was refused transiently, possibly after the
+		// forge accepted another recorded run's (issue #1589). Sending it
+		// now is the head's one re-run, not a second, and only of the
+		// recorded runs still on their recorded attempt, never of one
+		// whose re-run started or of a workflow run that failed since. If
+		// an earlier call was accepted but its response lost, its re-run is
+		// queued or in progress: GitHub refuses to re-run such a run (a
+		// transient refusal here), and its newer attempt shows on a later
+		// poll.
 		resend := cls
-		resend.Runs = retry.Runs
+		resend.Runs = cls.NotAdvanced(retry.Runs)
 		return r.rerun(ctx, rep, resend, observed, refuse)
 	case registering:
 		// The re-run has started or is about to show.
@@ -1044,9 +1047,11 @@ func (r Runtime) nonRequiredStep(ctx context.Context, j *store.MergeJournal, pub
 	case retried && cls.After(retry.Runs):
 		rep.report("infra-retry-exhausted", cls.Signature, "")
 		return infraFailure()
-	case registering && cls.RunsCompleted && !cls.Advanced(retry.Runs):
+	case registering && cls.RunsCompleted && len(cls.NotAdvanced(retry.Runs)) > 0:
+		// As for a required check: only the recorded runs whose re-run
+		// has not started.
 		resend := cls
-		resend.Runs = retry.Runs
+		resend.Runs = cls.NotAdvanced(retry.Runs)
 		return r.rerun(ctx, rep, resend, observed, infraFailure)
 	case registering:
 		rep.report("rerun-pending", cls.Signature, "")

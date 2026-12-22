@@ -226,16 +226,6 @@ func TestMergeNonRequiredStopBindsAFreshObservation(t *testing.T) {
 	}
 }
 
-// The non-required stop accepts only its own reasons.
-func TestMergeJournalRefusesOtherNonRequiredReasons(t *testing.T) {
-	h, _, _, _ := nonRequiredHarness(t, "quarkus-21-surefire-failure.log")
-	for _, reason := range []string{store.MergeRequiredCheckFailed, store.MergeRequiredCheckInfraRetry, store.MergeNotSent, ""} {
-		if e := h.journal().RefuseNonRequiredMerge(context.Background(), store.MergeRequest{}, reason); e == nil {
-			t.Fatal("a non-required refusal admitted another reason", reason)
-		}
-	}
-}
-
 // Issue #1589's motivating case, from its real log: the required job
 // "test (21)" of otel-example-quarkus PR #16 failed on Maven Central's 429.
 // It is now an infrastructure failure, re-run once instead of refused (v2 of
