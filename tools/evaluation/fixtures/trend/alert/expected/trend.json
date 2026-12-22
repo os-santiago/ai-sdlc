@@ -91,6 +91,7 @@
       "status": "fired"
     }
   ],
+  "incomplete": [],
   "parameters": {
     "baselineRuns": 2,
     "history": 4,
@@ -112,6 +113,7 @@
             "a2"
           ],
           "baselineComplete": true,
+          "consecutiveWithoutRegression": 3,
           "identity": {
             "budget": {
               "attempts": 2,
@@ -122,11 +124,13 @@
                 "go": "4a66ca9da5c4f7d0fce6a13715875aeb95f46640",
                 "python": "65b2d78d6c3c3be8a82bfc0132f26d53b2c3aaf9"
               },
+              "cases": null,
               "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "name": "v1"
             },
             "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
           },
+          "incomplete": null,
           "judged": "a3",
           "rules": [
             {
@@ -138,7 +142,7 @@
             },
             {
               "evidence": [],
-              "reason": "needs 5 accepted runs (3 so far)",
+              "reason": "needs 5 measured runs (3 so far)",
               "rule": "R2",
               "severity": "blocking",
               "status": "not-evaluated"
@@ -251,8 +255,19 @@
             {
               "accepted": true,
               "baseline": true,
+              "complete": true,
               "date": "2027-01-01",
+              "fired": [],
               "metrics": {
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 0.75,
+                  "successes": 3,
+                  "wilson95": [
+                    0.3006,
+                    0.9544
+                  ]
+                },
                 "firstAttempt": {
                   "n": 4,
                   "rate": 0.75,
@@ -288,7 +303,7 @@
                 },
                 "transientRetries": 0,
                 "wallSeconds": 3600,
-                "withinBudget": {
+                "withinTwoAttempts": {
                   "n": 4,
                   "rate": 0.75,
                   "successes": 3,
@@ -296,13 +311,18 @@
                     0.3006,
                     0.9544
                   ]
-                }
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
               },
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
               },
-              "rollingWithinBudget": {
+              "rollingWithinTwoAttempts": {
                 "n": 4,
                 "rate": 0.75,
                 "runs": [
@@ -318,13 +338,25 @@
               "scope": null,
               "sources": [
                 "2027-01-01-kind/run-record.json"
-              ]
+              ],
+              "verdict": "clear"
             },
             {
               "accepted": true,
               "baseline": true,
+              "complete": true,
               "date": "2027-01-08",
+              "fired": [],
               "metrics": {
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 0.75,
+                  "successes": 3,
+                  "wilson95": [
+                    0.3006,
+                    0.9544
+                  ]
+                },
                 "firstAttempt": {
                   "n": 4,
                   "rate": 0.75,
@@ -360,7 +392,7 @@
                 },
                 "transientRetries": 0,
                 "wallSeconds": 3600,
-                "withinBudget": {
+                "withinTwoAttempts": {
                   "n": 4,
                   "rate": 0.75,
                   "successes": 3,
@@ -368,13 +400,18 @@
                     0.3006,
                     0.9544
                   ]
-                }
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
               },
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
               },
-              "rollingWithinBudget": {
+              "rollingWithinTwoAttempts": {
                 "n": 8,
                 "rate": 0.75,
                 "runs": [
@@ -391,13 +428,29 @@
               "scope": null,
               "sources": [
                 "2027-01-08-kind/run-record.json"
-              ]
+              ],
+              "verdict": "clear"
             },
             {
               "accepted": true,
               "baseline": false,
+              "complete": true,
               "date": "2027-01-15",
+              "fired": [
+                "R3",
+                "R4",
+                "R5"
+              ],
               "metrics": {
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 0.5,
+                  "successes": 2,
+                  "wilson95": [
+                    0.15,
+                    0.85
+                  ]
+                },
                 "firstAttempt": {
                   "n": 4,
                   "rate": 0.5,
@@ -434,7 +487,7 @@
                 },
                 "transientRetries": 3,
                 "wallSeconds": 3600,
-                "withinBudget": {
+                "withinTwoAttempts": {
                   "n": 4,
                   "rate": 0.5,
                   "successes": 2,
@@ -442,13 +495,18 @@
                     0.15,
                     0.85
                   ]
-                }
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
               },
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
               },
-              "rollingWithinBudget": {
+              "rollingWithinTwoAttempts": {
                 "n": 12,
                 "rate": 0.6667,
                 "runs": [
@@ -466,7 +524,8 @@
               "scope": null,
               "sources": [
                 "2027-01-15-kind/run-record.json"
-              ]
+              ],
+              "verdict": "alert"
             }
           ],
           "series": "s1"

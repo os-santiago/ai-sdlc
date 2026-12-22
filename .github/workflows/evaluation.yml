@@ -59,9 +59,10 @@ jobs:
             cat "$RUNNER_TEMP/summary.md"
           } >> "$GITHUB_STEP_SUMMARY"
       # The regression trend over the published run records (#1623). An
-      # unreadable or inconsistent record fails the job. A regression (exit 1)
-      # or an alert (exit 3) is reported, not failed: it describes the battery,
-      # not this change, and the release gate reads it from the trend.
+      # unreadable or inconsistent record fails the job. A regression (exit 1),
+      # alerts (exit 3) or an incomplete newest run (exit 4) are reported, not
+      # failed: they describe the battery, not this change, and the release
+      # gate reads them from the trend.
       - name: Regression battery trend
         run: |
           if [ ! -d docs/evidence/regression ]; then
@@ -75,6 +76,7 @@ jobs:
             0) ;;
             1) echo '::warning::The regression battery trend reports a regression (R1, R2 or R3); see the job summary.' ;;
             3) echo '::warning::The regression battery trend reports alerts only; see the job summary.' ;;
+            4) echo '::warning::The newest regression battery run is incomplete and was not judged; see the job summary.' ;;
             *) exit "$status" ;;
           esac
           cat "$RUNNER_TEMP/trend.md" >> "$GITHUB_STEP_SUMMARY"

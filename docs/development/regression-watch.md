@@ -92,10 +92,12 @@ records, needs no network, and gives byte-identical output for the same
 records:
 
 ```bash
-# One run record per run (or one per role) from the joined reports.
+# One run record per run (or one per role) from the joined reports. The seed
+# output names the corpus id of an issue that never ran.
 python3 tools/evaluation/trend.py record \
   --report eval-20261229a/go/report/eval-report.json \
   --report eval-20261229a/python/report/eval-report.json \
+  --seed eval-20261229a/go/seed.jsonl --seed eval-20261229a/python/seed.jsonl \
   --corpus tools/evaluation/corpus/v1/corpus.json \
   --platform kind --series corpus-v1 --run-id 20261229a --date 2026-12-29 \
   --attempts 2 --timeout-minutes 15 \
@@ -111,17 +113,30 @@ python3 tools/evaluation/trend.py analyze docs/evidence/regression \
   installer flags digest; the tool refuses a record that changes any of them
   under the same series id. A new series id starts a new baseline, and only
   the newest series of each platform and model cell is judged.
-- **Which run is judged.** The rules judge the newest accepted run. A run
-  recorded with `accepted: false` (an environment failure, for example) is
-  listed and never measured. R3 to R6 wait for the baseline and never judge a
-  baseline run. R2 needs three earlier runs before the two failures.
+- **Which run is judged.** The rules judge the newest measured run: accepted
+  and complete. A run recorded with `accepted: false` (an environment
+  failure, for example) is listed and never measured. A run that did not
+  publish every role it declares, or every corpus case of its roles, is
+  listed with what is missing and never measured; when it is the newest run,
+  the verdict is `incomplete`, never clear. R3 to R6 wait for the baseline
+  and never judge a baseline run. R2 needs three earlier runs before the two
+  failures.
+- **Within two attempts.** A case counts when it merged with at most two
+  attempts, whatever the budget. Token totals the report marks incomplete
+  are counted, never compared.
+- **History.** Every measured run keeps the verdict the rules gave it when it
+  was the newest, and each series counts its newest measured runs without a
+  regression, the scope-freeze and release condition. The release gate
+  still checks that the newest run is on the release revision; each run
+  lists its `release`.
 - **Evidence.** Every rule is reported as fired, clear or not evaluated, with
   the runs, cases and numbers behind it.
-- **Exit status.** 0 when no rule fired, 1 on a regression (R1, R2 or R3), 3
-  when only alerts fired, 2 on an unreadable or inconsistent record. The
-  `evaluation` workflow runs it on every change to
-  `docs/evidence/regression/**` and fails only on exit 2: a regression or an
-  alert is shown in the job summary, and the release gate reads the trend.
+- **Exit status.** 0 when no rule fired (rules not yet evaluated are listed
+  as such), 1 on a regression (R1, R2 or R3), 3 when only alerts fired, 4
+  when the newest run is incomplete and nothing blocks, 2 on an unreadable or
+  inconsistent record. The `evaluation` workflow runs it on every change to
+  `docs/evidence/regression/**` and fails only on exit 2: the other results
+  are shown in the job summary, and the release gate reads the trend.
 
 ## How the battery steers work
 
