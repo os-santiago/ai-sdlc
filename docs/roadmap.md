@@ -82,6 +82,9 @@ bespoke intervention.
 **Accepted when** an external team can reproduce the published results in under
 a day.
 
+The same kit runs the weekly regression battery that gates every release; see
+[regression watch](development/regression-watch.md).
+
 ## M5: Platform portability (v1)
 
 - Replace kind-specific mechanisms with cluster equivalents:

@@ -23,6 +23,24 @@ preserved only by the `deprecated-github-actions-runtime-2026-11-14` tag.
   escalation paths.
 - Validate the changed Go and deployment surface before requesting review.
 
+## Progress is measured by the regression battery
+
+Progress is the trend of the fixed regression battery, not merge volume. The
+rules and thresholds are in
+[docs/development/regression-watch.md](docs/development/regression-watch.md).
+
+- Before starting work, check that it moves the battery's success rate,
+  protects it, or improves the regression watch. Otherwise it waits.
+- A regression, as defined there (rules R1 to R3: an unsafe negative case, a
+  reliably delivered case failing twice, or a rate drop beyond the window), gets
+  a `regression` issue and outranks features. Time and cost alerts (R4 to R6)
+  are investigated too.
+- Scope stays frozen (no new integrations, demos or surfaces) until four
+  consecutive weekly runs show no regression. Releases meet the release plan's
+  exit criteria plus the conditions in that document.
+- Every failed run becomes an issue, a fix or a diagnostic before the retry.
+- Each working window closes more issues than it opens.
+
 ## Testing expectations
 
 These rules come from repeated review findings in this repository. They apply to changed behavior. A typo or wording fix needs none of them.

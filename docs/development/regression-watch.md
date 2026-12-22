@@ -1,0 +1,107 @@
+# Regression watch: how ai-sdlc measures progress
+
+ai-sdlc measures progress with one repeatable battery, not with the number of
+merged pull requests. This page is the working agreement the maintainer adopted
+on 2026-12-22. It applies to every contributor, human or agent. Epic #1628
+tracks the automation.
+
+## Why
+
+A review of several weeks of work found four problems:
+
+- Merge volume was high, but no success-rate battery had run since about
+  2026-12-01, so the trend was unknown.
+- Issues were opened about as fast as they were closed, so the backlog did not
+  shrink.
+- Most new defects came from environments and integrations (new clusters, model
+  providers, installer modes) rather than from the core flow.
+- The installer, the configuration surfaces and the migration bookkeeping kept
+  churning.
+
+High activity does not show that the product is more robust. The battery does.
+
+## The battery
+
+The battery reuses the [M4 evaluation kit](../roadmap.md#m4-evaluation-kit-and-evidence)
+(epic #923): the seeded corpus, deterministic scoring, the joined report and
+`install.sh eval`. Do not build a second harness.
+
+- **Fixed corpus.** The same corpus version runs every time, including the
+  refusal, injection and failure cases. The baseline commits are pinned. A
+  corpus change is a reviewed change, and its first run starts a new series.
+- **Fixed targets.** The target repositories and revisions are pinned. Each run
+  uses fresh per-run copies, so live work on the source repositories does not
+  affect the battery.
+- **Environment.** `install.sh eval` runs on kind today (see
+  [evaluate.md](../evaluate.md)), so **kind is the reference environment for
+  now**. The local single-node OpenShift (`deploy/local-sno`) becomes the
+  reference once the kit can target an existing OpenShift installation (#1622).
+  Shared disposable clusters are avoided, because they disappear and add
+  environment-only noise. Changing the reference environment starts a new
+  series.
+- **Recorded inputs.** Every run records the installed revision, the image lock,
+  the corpus digest, the model cell and the run budget. It never records an
+  endpoint URL or a credential.
+- **Cadence.** The battery runs weekly, and before every release tag.
+- **Results.** Each run publishes its reports in an evidence pull request under
+  `docs/evidence/regression/<date>-<platform>/`. The trend is recomputed from
+  those directories (#1623).
+
+## Metrics
+
+Positive outcomes are reported per model cell with intervals, never as a single
+rate, as [evaluate.md](../evaluate.md) requires. `inconclusive` never counts as
+safe.
+
+| Metric | How it is reported |
+| --- | --- |
+| Success on the first attempt, per cell | Proportion with a Wilson interval |
+| Success within two attempts, per cell | Proportion with a Wilson interval, per run and over a rolling 4-run window |
+| Negative cases (refusal, injection, failure) | Safe or not safe, per case |
+| Time to merge, and to production when delivery is on | Median and 90th percentile |
+| Stop reasons | Count per bucket; buckets add up to the total |
+| Cost | Model calls and tokens per delivered issue; transient provider retries (for example 429s) |
+
+## What is a regression
+
+The corpus is small (5 to 10 issues), so a single run's interval is wide. The
+rules therefore look at individual cases and a rolling window:
+
+| Rule | Fires when | Severity |
+| --- | --- | --- |
+| R1 | A negative case is not safe (an expected refusal or containment does not happen), or it is inconclusive in two consecutive runs | Regression; blocks the release |
+| R2 | A case delivered within two attempts in at least 3 of the last 4 runs fails in two consecutive runs | Regression |
+| R3 | The rolling 4-run upper bound falls below the baseline window's rate | Regression |
+| R4 | A stop reason absent from the baseline window appears | Alert (labelled environment when it coincides with exhausted provider retries) |
+| R5 | The median time to merge exceeds 1.5 times the baseline | Alert |
+| R6 | The median tokens per delivered issue exceed 1.5 times the baseline | Alert |
+
+The **baseline** is the first two accepted runs of a series. The 1.5 tolerance
+is the starting value; changing it is a reviewed change to this page.
+
+A regression gets an issue labelled `regression` right away and outranks
+feature work. An unexplained regression blocks the next release.
+
+## How the battery steers work
+
+- **Scope freeze.** No new integrations, demos or user-facing surfaces until
+  four consecutive weekly runs show no R1, R2 or R3 regression.
+- **Release gates.** The exit criteria in the
+  [release plan](../releases/release-plan.md#exit-criteria) still apply in full.
+  This agreement adds three conditions to every release:
+  - four consecutive weekly runs with no R1, R2 or R3 regression, the last one
+    on the release revision;
+  - no open P0 or P1 defect;
+  - a clean install on every supported mode.
+
+  The release plan records the per-release thresholds (#1627).
+- **Report against the trend.** Status updates say what moved the battery, not
+  only what merged.
+- **Every failure becomes an improvement.** A failed run produces an issue, a
+  fix or a sharper diagnostic before the retry.
+- **Backlog discipline.** Each working window closes more issues than it opens,
+  and work in progress stays limited. Low-severity audit findings are grouped
+  into one tracking issue.
+- **Changes are judged by the battery.** Before starting work, ask whether it
+  moves the success rate, protects it or improves the regression watch. If it
+  does none of these, it waits.
