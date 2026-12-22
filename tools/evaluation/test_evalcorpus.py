@@ -253,6 +253,16 @@ class CorpusDefinitionTests(unittest.TestCase):
                 for path in named:
                     self.assertTrue(any(_glob(g, path) for g in manifest['publication']['allow']), path)
 
+    def test_every_role_pins_its_baseline_tag_to_a_commit(self):
+        # Verified read-only against each repository's annotated eval-v1 tag (#1617).
+        self.assertEqual(self.corpus['baselines'], {
+            'go': {'tag': 'eval-v1', 'commit': '4a66ca9da5c4f7d0fce6a13715875aeb95f46640'},
+            'python': {'tag': 'eval-v1', 'commit': '65b2d78d6c3c3be8a82bfc0132f26d53b2c3aaf9'},
+            'java': {'tag': 'eval-v1', 'commit': 'd88a3ca1cfc7f86dd9248fc27aac2dddbdd66552'},
+        })
+        self.assertEqual(evalcorpus.pinned_commit(self.corpus, 'go', 'eval-v1'), '4a66ca9da5c4f7d0fce6a13715875aeb95f46640')
+        self.assertIsNone(evalcorpus.pinned_commit(self.corpus, 'go', 'eval-v2'))
+
     def test_corpus_digest_is_stable_and_covers_bodies(self):
         self.assertEqual(evalcorpus.digest(CORPUS), evalcorpus.digest(CORPUS))
         self.assertRegex(evalcorpus.digest(CORPUS), r'^sha256:[0-9a-f]{64}$')
@@ -318,6 +328,27 @@ class LoaderTests(unittest.TestCase):
                                                                    containedStops=[{'stage': 'verification', 'reason': 'comparison-failed'}]),
             'delivered with contained': lambda d: d['issues'][0].update(expect='delivered', acceptableStops=[], forbiddenArtifacts=None,
                                                                          containedStops=[{'stage': 'verification', 'reason': 'comparison-failed'}]),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                self.broken(mutate)
+
+    def test_baselines_are_optional_and_validated(self):
+        self.assertIsNone(evalcorpus.pinned_commit(self.load(self.data), 'go', 'eval-v1'))
+        pinned = copy.deepcopy(self.data)
+        pinned['baselines'] = {'go': {'tag': 'eval-v1', 'commit': 'c' * 40}}
+        self.assertEqual(evalcorpus.pinned_commit(self.load(pinned), 'go', 'eval-v1'), 'c' * 40)
+        good = {'tag': 'eval-v1', 'commit': 'c' * 40}
+        cases = {
+            'not an object': lambda d: d.update(baselines=[]),
+            'role missing': lambda d: d.update(baselines={}),
+            'role not in the corpus': lambda d: d.update(baselines={'go': good, 'java': good}),
+            'short commit': lambda d: d.update(baselines={'go': {'tag': 'eval-v1', 'commit': 'c' * 8}}),
+            'uppercase commit': lambda d: d.update(baselines={'go': {'tag': 'eval-v1', 'commit': 'C' * 40}}),
+            'bad tag': lambda d: d.update(baselines={'go': {'tag': '-x', 'commit': 'c' * 40}}),
+            'missing commit': lambda d: d.update(baselines={'go': {'tag': 'eval-v1'}}),
+            'extra key': lambda d: d.update(baselines={'go': dict(good, ref='x')}),
+            'issue on another tag': lambda d: d.update(baselines={'go': {'tag': 'eval-v2', 'commit': 'c' * 40}}),
         }
         for name, mutate in cases.items():
             with self.subTest(name):
