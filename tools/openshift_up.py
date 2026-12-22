@@ -1615,6 +1615,45 @@ def dependency_and_repair_args(spec, skip=()):
     return argv
 
 
+def rotation_variant(config, target, manifest):
+    """The openshift-beta configuration of this installation re-pointed at the
+    target repository (the OpenShift overlay of
+    install_rotation.rotation_variant, issue #1640). Only the install section
+    changes: install.repository and install.projectManifest (absolute) bound
+    to the target, install.tektonCIRepositories to the target alone when set,
+    and every top-level install field the rotation drops removed whole. The
+    environment, production.*, console, storage and the rest are kept as
+    given. The result is installer_args' input; up's own cross-check of the
+    production role (production.bootstrap requires install.delivery) is not
+    re-run, because a rotation never runs that role. Offline; it applies
+    nothing (`repository rotate`, #1643)."""
+    import install_rotation
+    spec, missing, options = config['install'], object(), {}
+    for option in install_options.OPTIONS:
+        path = option.openshift or ''
+        if not path.startswith('install.'):
+            continue
+        value = spec
+        for key in path.split('.')[1:]:
+            value = value.get(key, missing) if isinstance(value, dict) else missing
+        if value is not missing:
+            options[option.flag] = value
+    variant = install_rotation.rotation_variant(options, target, manifest)
+    result = copy.deepcopy(config)
+    section = result['install']
+    for flag in variant.dropped:
+        field = install_options.install_field(install_options.BY_FLAG[flag])
+        if field is not None:
+            section.pop(field, None)
+    for option in install_options.OPTIONS:
+        if option.scope == install_options.REPOSITORY and option.flag in variant.options \
+                and variant.options[option.flag] != options.get(option.flag):
+            # Every rebound option is a top-level install field (install_rotation.RULES).
+            value = variant.options[option.flag]
+            section[install_options.install_field(option)] = str(value) if isinstance(value, Path) else value
+    return result
+
+
 def installer_args(config, command='local'):
     """The ./install.sh argv the configuration derives (command local, plan
     or status). plan leaves out what only local accepts."""

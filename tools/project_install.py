@@ -97,6 +97,11 @@ def bind(policy, compiled):
     return values
 
 
+def has_delivery(manifest):
+    """Whether a project manifest has the delivery section --delivery needs."""
+    return isinstance(manifest, dict) and isinstance(manifest.get('delivery'), dict)
+
+
 def delivery_scope(manifest, environment, registry=None):
     """The delivery section an installation enables with --delivery.
 
@@ -105,9 +110,9 @@ def delivery_scope(manifest, environment, registry=None):
     without one and a namespace other than the authority environment: the
     runtime delivers only to the environment its policy is bound to.
     """
-    delivery = manifest.get('delivery') if isinstance(manifest, dict) else None
-    if not isinstance(delivery, dict):
+    if not has_delivery(manifest):
         raise ValueError('--delivery requires --project-manifest with a delivery section')
+    delivery = manifest['delivery']
     if delivery.get('namespace') != environment:
         raise ValueError('The project manifest delivery.namespace must equal the authority environment ('
                          + environment + ')')
