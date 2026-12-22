@@ -839,6 +839,9 @@ class PlaybookGuards(unittest.TestCase):
                  ('run.yml', dict(platform='kind'), {}, None, 'is not the OpenShift installation of'),
                  ('report.yml', dict(platform='kind'), {}, None, 'is not the OpenShift installation of'),
                  ('report.yml', dict(cluster='other'), {}, None, 'is not the OpenShift installation of'),
+                 # A record from before the installer refused such names: named as such, not as missing.
+                 ('run.yml', dict(context='equipo a'), {}, None, 'which is not a supported context name'),
+                 ('report.yml', dict(context='team+admin'), {}, None, 'which is not a supported context name'),
                  ('report.yml', {}, dict(ai_sdlc_expected_cluster_uid='uid-9'), None, 'the one this evaluation run recorded'),
                  # An extra var outranks the recorded context's set_fact: refused, never used.
                  ('run.yml', {}, dict(ai_sdlc_kube_context='other-ctx'), None, 'is not the context admin/api-x:6443'),
@@ -859,6 +862,31 @@ class PlaybookGuards(unittest.TestCase):
                 self.assertEqual(self.eval_calls('run_battery') + self.eval_calls('eval_report'), [])
                 self.assertEqual([c for c in self.calls if c['tool'] == 'kubectl' and c['stdin']], [], 'no measurement')
                 self.assertNotIn('other-ctx', self.kubectl_contexts())
+
+    def test_tools_before_context_run_on_kind_and_are_refused_on_openshift(self):
+        # The worktree flow runs these playbooks with the tools of an older
+        # revision, whose parsers lack --context (CodeRabbit on #1633).
+        for platform in ('kind', 'openshift'):
+            with self.subTest(platform=platform):
+                self.doCleanups()
+                self.setUp()
+                self.eval_source()
+                self.seed_record()
+                self.scenario['oldEvalTools'] = ['run_battery', 'eval_report']
+                self.scenario['tables'] = []
+                self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+                if platform == 'openshift':
+                    self.openshift_record()
+                    for playbook in ('run.yml', 'report.yml'):
+                        self.assert_failed(playbook, 'has no --context option', **self.eval_vars(ai_sdlc_platform='openshift'))
+                    self.assertEqual(self.eval_calls('run_battery') + self.eval_calls('eval_report'), [])
+                    continue
+                self.assertEqual(self.run_playbook('run.yml', **self.eval_vars()), 0, self.output[-3000:])
+                self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+                battery, report = self.eval_calls('run_battery')[0], self.eval_calls('eval_report')[0]
+                self.assertIn('--fetch-console', report)
+                self.assertNotIn('--context', battery + report)
+                self.assertEqual(battery[battery.index('--kubeconfig') + 1], str(self.state / 'kubeconfig'))
 
     def test_kind_evaluation_ignores_an_openshift_record_and_refuses_an_unknown_platform(self):
         self.eval_source()
@@ -883,6 +911,7 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(len(measured), 1)
         self.assertEqual(argv[argv.index('--measure') + 1], str(measured[0]))
         self.assertIn('--fetch-console', argv)
+        self.assertEqual(argv[argv.index('--context') + 1], 'kind-' + CLUSTER)
         expect = {d['id']: d['expect'] for d in json.loads(
             (self.source / 'tools/evaluation/corpus/v1/corpus.json').read_text())['issues']}
         seeded = [argv[i + 1] for i, a in enumerate(argv) if a == '--seeded']

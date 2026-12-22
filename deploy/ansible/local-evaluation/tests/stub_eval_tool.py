@@ -76,6 +76,14 @@ def eval_report():
 
 
 def main():
+    # The playbooks ask run_battery.py and eval_report.py for --context
+    # (common/tasks/tool-context.yml); the scenario's oldEvalTools answers
+    # as a revision before it. Not logged: it is not a run.
+    if ARGS == ['--help']:
+        old = TOOL in scenario().get('oldEvalTools', [])
+        print('usage: %s.py [-h] --kubeconfig KUBECONFIG%s' % (TOOL, '' if old else ' [--context CONTEXT]'))
+        print('  --kubeconfig KUBECONFIG' + ('' if old else '\n  --context CONTEXT     kubeconfig context'))
+        return
     with open(os.environ['STUB_EVAL_LOG'], 'a') as log:
         log.write(json.dumps({'tool': TOOL, 'argv': ARGS}) + '\n')
     {'eval_repos': eval_repos, 'seed': seed, 'run_battery': run_battery, 'eval_report': eval_report}[TOOL]()

@@ -21,11 +21,23 @@
     that:
       - ai_sdlc_openshift_record.cluster | default('') == ai_sdlc_cluster
       - ai_sdlc_openshift_record.platform | default('') == 'openshift'
-      - ai_sdlc_openshift_record.context | default('') is match('^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,252}$')
       - ai_sdlc_openshift_record.clusterUID | default('') != ''
     fail_msg: >-
       {{ ai_sdlc_state_dir }}/openshift-ownership.json is missing or is not the OpenShift installation of
       {{ ai_sdlc_cluster }}; install it with ./install.sh local --platform openshift (or openshift up) first.
+    quiet: true
+
+# The installer refuses other names (tools/openshift_install.py CONTEXT_NAME);
+# a record written before it did is named as such, not as missing.
+- name: Require a supported context name in the OpenShift installation record
+  ansible.builtin.assert:
+    that: ai_sdlc_openshift_record.context | default('') is match('^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,252}$')
+    fail_msg: >-
+      The OpenShift installation record of {{ ai_sdlc_cluster }} names the context
+      {{ ai_sdlc_openshift_record.context | default('') | to_json }}, which is not a supported context name (letters,
+      digits and _.:/@-, starting with a letter or digit), so the evaluation cannot bind it. It was recorded before
+      the installer refused such names: rename the kubeconfig context (kubectl config rename-context) and record the
+      installation again under the new name.
     quiet: true
 
 - name: Bind kubectl to the recorded context
