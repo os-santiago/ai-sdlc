@@ -25,6 +25,10 @@ Start here:
 - [Strategic principles](architecture/strategic-principles.md): the five
   architectural commitments every component and change is judged against, and
   the [principles audit and development plan](architecture/principles-audit-2026-11-24.md).
+- [Installation modes](architecture/installation-modes.md): how kind, OpenShift,
+  quickstart and the side stacks share one installer base, where they diverge
+  today, the migration plan of epic #1597 and the contract tests that keep the
+  modes coherent.
 - [Capability matrix](capabilities.md): what is generic, project-specific or not
   yet proven.
 - [Roadmap](roadmap.md): the path to an adoptable v1.
