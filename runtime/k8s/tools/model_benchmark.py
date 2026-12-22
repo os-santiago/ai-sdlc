@@ -29,10 +29,20 @@ cannot propose a valid tool call, fails the benchmark: the gateway exits and
 never reports ready (fail closed, visible as a restarting container).
 Adapters that do not report token usage (an agent CLI) are bounded by their
 measured tool-call latency instead.
+
+Every probe call goes through the same bounded transient retry as the
+gateway's real calls (``upstream_policy.call_with_retries``, issue #1604): a
+paced upstream's 429 with a short Retry-After, or a passing 502/503/504, is
+attempted again inside the probe's budget instead of failing the whole
+attempt. Only the attempt that answered is timed: the failed attempts and
+the waits between them never enter a rate or the latency. The profile
+records them (``transientRetries``, ``retryWaitSeconds``).
 """
 import math
 import secrets
 import time
+
+from upstream_policy import call_with_retries
 
 MIN_SECONDS = 30
 TOOLS = [{"type": "function", "function": {
@@ -70,6 +80,7 @@ class BenchmarkFailed(RuntimeError):
     """``upstream`` is set only for "model unavailable": the bounded class of
     the upstream failure (``upstream_class``), never its content."""
     upstream = None
+    retries = 0
 
 
 def upstream_class(error):
@@ -90,21 +101,51 @@ def upstream_class(error):
 def _unavailable(error):
     failure = BenchmarkFailed("model unavailable")
     failure.upstream = upstream_class(error)
+    # The transient retries the failing call spent before giving up.
+    attempts = getattr(error, "attempts", None)
+    failure.retries = attempts.retries if attempts is not None else 0
     return failure
 
 
-def _timed(adapter, request, seconds, probe=False):
-    started = time.monotonic()
-    completion = adapter.complete(request, seconds, probe)
-    return completion, max(time.monotonic() - started, 1e-3)
+class _Spent:
+    """The transient retries and waits of one benchmark run."""
+
+    def __init__(self):
+        self.retries, self.waited = 0, 0.0
+
+    def add(self, attempts):
+        if attempts is not None:
+            self.retries += attempts.retries
+            self.waited += attempts.waited
+
+    def record(self, profile):
+        if self.retries or self.waited:
+            profile["transientRetries"] = self.retries
+            profile["retryWaitSeconds"] = round(self.waited, 1)
+
+
+def _timed(adapter, request, seconds, probe=False, spent=None):
+    """One probe call with the gateway's transient retry, and the duration
+    of the attempt that answered alone (retry waits excluded)."""
+    try:
+        completion, attempts = call_with_retries(lambda budget: adapter.complete(request, budget, probe), seconds,
+                                                 getattr(adapter, "honors_deadline", False))
+    except Exception as error:
+        if spent is not None:
+            spent.add(getattr(error, "attempts", None))
+        raise
+    if spent is not None:
+        spent.add(attempts)
+    return completion, max(attempts.seconds, 1e-3)
 
 
 def benchmark(adapter, ceiling, prompt_tokens=16384, completion_tokens=4096, safety=1.5, overhead=5):
     """Returns the published profile or raises BenchmarkFailed."""
     if not MIN_SECONDS <= ceiling <= 570 or prompt_tokens < 1 or completion_tokens < 1 or safety < 1:
         raise BenchmarkFailed("invalid benchmark envelope")
+    spent = _Spent()
     try:
-        tool, tool_seconds = _timed(adapter, TOOL_PROBE, ceiling)
+        tool, tool_seconds = _timed(adapter, TOOL_PROBE, ceiling, spent=spent)
     except Exception as error:
         raise _unavailable(error) from None
     calls = tool.message.get("tool_calls") or []
@@ -120,14 +161,14 @@ def benchmark(adapter, ceiling, prompt_tokens=16384, completion_tokens=4096, saf
     else:
         try:
             # The smallest of three samples is the fixed per-call latency.
-            latency = min([tool_seconds] + [_timed(adapter, latency_probe(), ceiling, True)[1] for _ in range(2)])
+            latency = min([tool_seconds] + [_timed(adapter, latency_probe(), ceiling, True, spent)[1] for _ in range(2)])
             # The slower of two uncached prefill runs.
             rates, raw_rates = [], []
             for _ in range(2):
-                prefill, prefill_seconds = _timed(adapter, prefill_probe(), ceiling, True)
+                prefill, prefill_seconds = _timed(adapter, prefill_probe(), ceiling, True, spent)
                 rates.append(prefill.prompt_tokens / _net(prefill_seconds, latency))
                 raw_rates.append(prefill.prompt_tokens / prefill_seconds)
-            generation, generation_seconds = _timed(adapter, GENERATION_PROBE, ceiling, True)
+            generation, generation_seconds = _timed(adapter, GENERATION_PROBE, ceiling, True, spent)
         except Exception as error:
             raise _unavailable(error) from None
         prefill_rate = min(rates)
@@ -148,6 +189,7 @@ def benchmark(adapter, ceiling, prompt_tokens=16384, completion_tokens=4096, saf
                         "promptTokensPerSecond": round(prefill_rate, 1),
                         "completionTokensPerSecond": round(generation_rate, 1)})
     timeout = max(MIN_SECONDS, timeout)
+    spent.record(profile)
     profile["derivedSeconds"] = timeout
     if timeout > ceiling:
         raise BenchmarkFailed("model too slow for the installation ceiling (%ds > %ds)" % (timeout, ceiling))

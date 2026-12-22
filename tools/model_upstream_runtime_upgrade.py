@@ -51,7 +51,15 @@ UPSTREAM_KEYS = {'adapter', 'url', 'model', 'cidr', 'port', 'seconds', 'directAn
                  'reviewCallSeconds', 'credentialSecret'}
 # Optional keys: maxRequestBytes declares the upstream's largest request body
 # (issue #1015); without it the gateways keep their own 144 KiB ceiling.
-OPTIONAL_UPSTREAM_KEYS = {'maxRequestBytes'}
+# omitSamplingParameters (issue #1603) never sends temperature (the probe, the
+# startup benchmark and every call alike), for models that refuse it.
+OPTIONAL_UPSTREAM_KEYS = {'maxRequestBytes', 'omitSamplingParameters'}
+# An HTTPS upstream behind load-balanced DNS (several A records, #1603): cidr
+# may list up to MAX_CIDRS private addresses or small networks (IPv4 /24 or
+# narrower, IPv6 /120 or narrower), each rendered into the gateways' egress
+# NetworkPolicy.
+MAX_CIDRS = 8
+MIN_PREFIX = {4: 24, 6: 120}
 MAX_REQUEST_BYTES = (32 * 1024, 16 * 1024 * 1024)
 # The chart's per-call ceiling (the broker adds 30 s, bounded at 600).
 UPSTREAM_SECONDS = (30, 570)
@@ -65,7 +73,9 @@ HTTPS_PORT = 443
 # The guide a team follows to bring its own endpoint; named in every refusal.
 GUIDE = 'docs/operations/bring-your-own-model.md'
 HTTPS_ERROR = ('HTTPS model upstream must name one lowercase fully qualified DNS host on port 443 '
-               '(no IP literal, no other port), with cidr "" or one private address (see ' + GUIDE + ')')
+               '(no IP literal, no other port), with cidr "", one private address, or a list of up to %d distinct '
+               'private addresses or networks (IPv4 /24 or narrower, IPv6 /120 or narrower) (see %s)'
+               % (MAX_CIDRS, GUIDE))
 # Field names quoted in a refusal: a name of another shape is not echoed.
 _FIELD_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,63}\Z')
 # Nor is a name longer than this with a digit in it (no field name has one).
@@ -73,23 +83,46 @@ _ECHO_DIGIT_LENGTH = 16
 _CREDENTIAL_LIKE = re.compile(r'(?i)key|token|secret|password|auth|bearer')
 
 
+def cidr_list(value):
+    """The document's cidr as a list: [] for "", [cidr] for one string, the
+    list itself for a list (cidr is a string or a list of strings)."""
+    cidr = value['cidr']
+    if isinstance(cidr, str):
+        return [cidr] if cidr else []
+    return list(cidr)
+
+
 def https_upstream(parts, value):
     """The HTTPS form (#918): one fully qualified DNS name on port 443, trusted
     through cluster DNS and verified by TLS against the gateway's system trust
-    store. Egress uses the chart's existing public TCP 443 rule (cidr empty)
-    or, for a name that resolves to a private address, exactly that one
-    address on 443."""
+    store (or the installation's private CA bundle). Egress uses the chart's
+    existing public TCP 443 rule (cidr empty) or, for a name that resolves to
+    private addresses, exactly those on 443: one address, or a list of up to
+    MAX_CIDRS distinct private addresses or small networks for a name behind
+    load-balanced DNS (#1603)."""
     host = parts.hostname or ''
     if (not FQDN.fullmatch(host) or parts.netloc not in (host, host + ':443')
             or type(value['port']) is not int or value['port'] != HTTPS_PORT):
         raise ValueError(HTTPS_ERROR)
-    if value['cidr'] == '':
-        return
-    try:
-        network = ipaddress.ip_network(value['cidr'], strict=True)
-    except ValueError:
-        raise ValueError(HTTPS_ERROR) from None
-    if network.num_addresses != 1 or not any(network.version == n.version and network.subnet_of(n) for n in PRIVATE):
+    if isinstance(value['cidr'], list) and not value['cidr']:
+        raise ValueError(HTTPS_ERROR)
+    networks = []
+    for cidr in cidr_list(value):
+        try:
+            network = ipaddress.ip_network(cidr, strict=True)
+        except ValueError:
+            raise ValueError(HTTPS_ERROR) from None
+        # A list entry (new in #1603) is in canonical CIDR form, as the
+        # NetworkPolicy ipBlock requires it.
+        if isinstance(value['cidr'], list) and (str(network) != cidr or network.prefixlen < MIN_PREFIX[network.version]):
+            raise ValueError(HTTPS_ERROR)
+        if not any(network.version == n.version and network.subnet_of(n) for n in PRIVATE):
+            raise ValueError(HTTPS_ERROR)
+        if any(network.version == other.version and network.overlaps(other) for other in networks):
+            raise ValueError(HTTPS_ERROR)
+        networks.append(network)
+    if isinstance(value['cidr'], str) and networks and networks[0].num_addresses != 1:
+        # The single-string form keeps its reviewed meaning: one address.
         raise ValueError(HTTPS_ERROR)
 
 
@@ -158,8 +191,13 @@ def validate_upstream(value):
     problem = _document_error(value)
     if problem:
         raise ValueError('Exact reviewed model upstream document required: ' + problem + ' (see ' + GUIDE + ')')
-    if not isinstance(value['url'], str) or not isinstance(value['cidr'], str) or len(value['url']) > 512:
-        raise ValueError('Model upstream URL and CIDR must be bounded strings (see ' + GUIDE + ')')
+    cidr = value['cidr']
+    if (not isinstance(value['url'], str) or len(value['url']) > 512
+            or not (isinstance(cidr, str) or (isinstance(cidr, list) and len(cidr) <= MAX_CIDRS
+                                              and all(isinstance(c, str) and c for c in cidr)))
+            or any(len(c) > 64 for c in cidr_list(value))):
+        raise ValueError('Model upstream URL must be a bounded string and cidr a string or a list of up to %d '
+                         'non-empty strings (see %s)' % (MAX_CIDRS, GUIDE))
     # urlsplit silently removes tab, CR and LF; the chart and the gateway
     # would receive the raw string, so no control character or space passes.
     if any(ord(c) < 0x21 for c in value['url']):
@@ -167,30 +205,37 @@ def validate_upstream(value):
     parts = urlsplit(value['url'])
     if parts.scheme == 'https':
         # The literal lowercase prefix: the chart selects the egress by it.
-        if (not value['url'].startswith('https://') or parts.path != '/v1/chat/completions' or parts.query
-                or parts.fragment or parts.username or parts.password or '?' in value['url'] or '#' in value['url']):
+        if (not value['url'].startswith('https://') or not install_model_probe.completions_path(parts.path)
+                or parts.query or parts.fragment or parts.username or parts.password or '?' in value['url']
+                or '#' in value['url']):
             raise ValueError('Model upstream URL must be a fixed HTTPS completions endpoint: '
-                             'https://HOST/v1/chat/completions, with no query, fragment or credentials. A provider '
-                             'whose endpoint has another path (Azure OpenAI deployments, Google Gemini or Vertex AI) '
-                             'needs an OpenAI-compatible proxy in front of it (see ' + GUIDE + ')')
+                             'https://HOST/PATH/chat/completions (for example /v1/chat/completions, or a provider\'s '
+                             'prefix such as /oai/v1/chat/completions), with no query, fragment or credentials. A '
+                             'provider whose endpoint needs a query or another path (Azure OpenAI deployments, Google '
+                             'Gemini or Vertex AI) needs an OpenAI-compatible proxy in front of it (see ' + GUIDE + ')')
         https_upstream(parts, value)
         host = network = None
     else:
-        if (parts.scheme != 'http' or parts.path != '/v1/chat/completions' or parts.query or parts.fragment
-                or parts.username or parts.password or parts.port != value['port']):
+        if (parts.scheme != 'http' or not install_model_probe.completions_path(parts.path) or parts.query
+                or parts.fragment or parts.username or parts.password or parts.port != value['port']):
             raise ValueError('Model upstream URL must be a fixed private HTTP completions endpoint: '
-                             'http://PRIVATE-ADDRESS:PORT/v1/chat/completions, with the port equal to "port" '
-                             '(see ' + GUIDE + ')')
+                             'http://PRIVATE-ADDRESS:PORT/PATH/chat/completions (for example /v1/chat/completions), '
+                             'with the port equal to "port" (see ' + GUIDE + ')')
         try:
             host = ipaddress.ip_address(parts.hostname)
-            network = ipaddress.ip_network(value['cidr'], strict=True)
+            # Plain HTTP names one literal address: its one cidr (a string,
+            # or a list holding only it).
+            [only] = cidr_list(value)
+            network = ipaddress.ip_network(only, strict=True)
         except (TypeError, ValueError):
-            raise ValueError('Literal model upstream address and CIDR required (plain HTTP never names a DNS host; '
+            raise ValueError('Literal model upstream address and one CIDR required (plain HTTP never names a DNS host; '
                              'use https; see ' + GUIDE + ')') from None
     problem = _settings_error(value, host, network)
     if problem:
         raise ValueError('Model upstream must be one reviewed host with bounded settings: ' + problem
                          + ' (see ' + GUIDE + ')')
+    if 'omitSamplingParameters' in value and type(value['omitSamplingParameters']) is not bool:
+        raise ValueError('Model upstream omitSamplingParameters must be true or false (see ' + GUIDE + ')')
     if 'maxRequestBytes' in value and (type(value['maxRequestBytes']) is not int
                                        or not MAX_REQUEST_BYTES[0] <= value['maxRequestBytes'] <= MAX_REQUEST_BYTES[1]):
         raise ValueError('Model upstream maxRequestBytes must be an integer from %d to %d (see %s)'
@@ -207,11 +252,19 @@ def gateway_values(upstream, answer_tokens=candidate_install.DEFAULT_ANSWER_TOKE
     if (type(answer_tokens) is not int
             or not candidate_install.MIN_ANSWER_TOKENS <= answer_tokens <= candidate_install.MAX_ANSWER_TOKENS):
         raise ValueError('Generator answer-token bound must be an integer from 4096 to 8192')
-    values = {'url': upstream['url'], 'model': upstream['model'], 'cidr': upstream['cidr'],
+    # One cidr string renders as before; a list (#1603) renders as cidrs
+    # beside an empty cidr, every entry in the gateways' egress rule.
+    cidrs = cidr_list(upstream)
+    single = isinstance(upstream['cidr'], str) or len(cidrs) == 1
+    values = {'url': upstream['url'], 'model': upstream['model'], 'cidr': cidrs[0] if single and cidrs else '',
               'port': upstream['port'], 'seconds': upstream['seconds'],
               'credentialSecret': upstream['credentialSecret'], 'directAnswers': upstream['directAnswers']}
+    if not single:
+        values['cidrs'] = cidrs
     if 'maxRequestBytes' in upstream:
         values['maxRequestBytes'] = upstream['maxRequestBytes']
+    if upstream.get('omitSamplingParameters'):
+        values['omitSamplingParameters'] = True
     return {'adapter': upstream['adapter'],
             'upstream': values,
             'benchmark': {'promptTokens': 16384, 'completionTokens': answer_tokens},

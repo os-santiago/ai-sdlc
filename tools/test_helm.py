@@ -756,6 +756,56 @@ class ChartTests(unittest.TestCase):
         for rule in egress(kept_docs).values():
             self.assertIn({'to': [{'ipBlock': {'cidr': '10.89.0.1/32'}}], 'ports': [{'protocol': 'TCP', 'port': 18090}]}, rule)
 
+    def test_a_hosted_upstream_opens_every_listed_address_and_may_omit_sampling(self):
+        # #1603: an HTTPS name behind load-balanced DNS lists every address;
+        # one shared helper renders them into both gateway egress policies.
+        https = {'url': 'https://models.example.com/oai/v1/chat/completions', 'model': 'm', 'cidr': '', 'port': 443,
+                 'cidrs': ['10.89.0.11/32', '10.89.0.12/32', '10.89.1.0/24']}
+        review = {'enabled': True, 'configJSON': '{}'}
+
+        def egress(docs):
+            return {d['metadata']['name']: d['spec']['egress'] for d in docs if d['kind'] == 'NetworkPolicy'
+                    and d['metadata']['name'] in ('ai-sdlc-controller-egress', 'ai-sdlc-verifier-egress')}
+
+        def gateway_env(docs):
+            env = {}
+            for name in ('ai-sdlc-worker', 'ai-sdlc-verifier'):
+                pod = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == name)
+                container = next(c for c in pod['spec']['template']['spec']['containers'] if c['name'] == 'model-gateway')
+                env[name] = {e['name']: e.get('value') for e in container.get('env', [])}
+            return env
+        _, cli_docs = self.sandbox_docs({'review': review})
+        baseline = egress(cli_docs)
+        rendered, docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': https}, 'review': review})
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        rule = {'to': [{'ipBlock': {'cidr': c}} for c in https['cidrs']], 'ports': [{'protocol': 'TCP', 'port': 443}]}
+        rules = egress(docs)
+        self.assertEqual(set(rules), {'ai-sdlc-controller-egress', 'ai-sdlc-verifier-egress'})
+        for name, egress_rules in rules.items():
+            self.assertEqual([r for r in egress_rules if r not in baseline[name]], [rule], name)
+        # cidr and cidrs together: cidr first, a repeated entry once.
+        both, both_docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(
+            https, cidr='10.89.0.12/32')}, 'review': review})
+        self.assertEqual(both.returncode, 0, both.stderr)
+        expected = {'to': [{'ipBlock': {'cidr': c}} for c in ('10.89.0.12/32', '10.89.0.11/32', '10.89.1.0/24')],
+                    'ports': [{'protocol': 'TCP', 'port': 443}]}
+        for name, egress_rules in egress(both_docs).items():
+            self.assertEqual([r for r in egress_rules if r not in baseline[name]], [expected], name)
+        # The sampling switch renders only when set, on both gateways.
+        for env in gateway_env(docs).values():
+            self.assertNotIn('AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING', env)
+            self.assertEqual(env['AI_SDLC_MODEL_UPSTREAM_URL'], https['url'])
+        omitted, omitted_docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(
+            https, omitSamplingParameters=True)}, 'review': review})
+        self.assertEqual(omitted.returncode, 0, omitted.stderr)
+        for env in gateway_env(omitted_docs).values():
+            self.assertEqual(env['AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING'], 'true')
+        # The schema bounds the list.
+        for bad in (['10.89.0.11/32'] * 2, ['10.89.0.%d/32' % n for n in range(9)], [''], 'not-a-list',
+                    ['8.8.8.8/32'], ['10.89.0.11'], ['2001:db8::1/128']):
+            refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(https, cidrs=bad)}})
+            self.assertNotEqual(refused.returncode, 0, bad)
+
     def test_a_private_ca_bundle_reaches_only_the_model_gateways_read_only(self):
         # #1594: the bundle renders one ConfigMap, mounted read-only into the
         # two model-gateway containers only, with its digest on both pod

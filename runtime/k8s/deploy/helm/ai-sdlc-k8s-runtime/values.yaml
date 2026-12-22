@@ -576,7 +576,8 @@ release:
 # They benchmark the model at startup and stay unready until it passes.
 modelGateway:
   # agent-cli: a local agent CLI as the completion model (Codex CLI wrapper).
-  # openai: any OpenAI-compatible /v1/chat/completions endpoint.
+  # openai: any OpenAI-compatible Chat Completions endpoint (a path ending in
+  # /chat/completions, such as /v1/chat/completions or /oai/v1/chat/completions).
   # anthropic: the Anthropic Messages API (/v1/messages); needs credentialSecret.
   adapter: agent-cli
   upstream:
@@ -584,6 +585,9 @@ modelGateway:
     model: ""
     # Required for plain HTTP; optional for an https:// URL (see above).
     cidr: ""
+    # Optional further CIDRs of an https:// URL whose name resolves to several
+    # private addresses (load-balanced DNS); each is opened like cidr.
+    # cidrs: ["10.0.0.11/32", "10.0.0.12/32"]
     port: 8080
     # Installation ceiling for one upstream call; the startup benchmark derives
     # the actual timeout and refuses to become ready above this ceiling.
@@ -597,6 +601,8 @@ modelGateway:
     caBundle: ""
     # Send chat_template_kwargs.enable_thinking=false (llama.cpp/vLLM only).
     directAnswers: false
+    # Optional: never send temperature (for models that refuse it).
+    # omitSamplingParameters: true
     # Optional: the upstream's largest request body in bytes (32768-16777216).
     # Unset, the gateways send at most 144 KiB (the 128 KiB mailbox request
     # plus bounded framing); set, they compact earlier tool results to fit.

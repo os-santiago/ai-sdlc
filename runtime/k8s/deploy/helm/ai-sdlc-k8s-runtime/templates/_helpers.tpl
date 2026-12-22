@@ -295,3 +295,29 @@ cluster's default class). Call with (list $ .ownStorageClass).
 {{- $root := index . 0 -}}
 {{- index . 1 | default ($root.Values.storage).storageClass | default "" -}}
 {{- end -}}
+
+{{/*
+modelUpstreamEgress renders the model gateways' egress rule to their upstream,
+the same for the worker (execution.yaml) and verifier (verification.yaml)
+pods in every installation mode: one rule to modelGateway.upstream.cidr and
+every modelGateway.upstream.cidrs entry (an HTTPS name behind load-balanced
+DNS, #1603) on modelGateway.upstream.port. An HTTPS upstream with neither
+uses the public TCP 443 rule; plain HTTP requires an address. Nothing for the
+agent-cli adapter.
+*/}}
+{{- define "ai-sdlc-k8s-runtime.modelUpstreamEgress" -}}
+{{- $gateway := .Values.modelGateway -}}
+{{- $upstream := $gateway.upstream -}}
+{{- if ne $gateway.adapter "agent-cli" -}}
+{{- $cidrs := list -}}
+{{- with $upstream.cidr -}}{{- $cidrs = append $cidrs . -}}{{- end -}}
+{{- range ($upstream.cidrs | default list) -}}{{- if not (has . $cidrs) -}}{{- $cidrs = append $cidrs . -}}{{- end -}}{{- end -}}
+{{- if and (not $cidrs) (not (hasPrefix "https://" $upstream.url)) -}}
+{{- fail "modelGateway.upstream.cidr is required" -}}
+{{- end -}}
+{{- if $cidrs -}}
+- to: [{{ range $i, $cidr := $cidrs }}{{ if $i }}, {{ end }}{ipBlock: {cidr: {{ $cidr | quote }}}}{{ end }}]
+  ports: [{protocol: TCP, port: {{ required "modelGateway.upstream.port is required" $upstream.port }}}]
+{{- end -}}
+{{- end -}}
+{{- end -}}

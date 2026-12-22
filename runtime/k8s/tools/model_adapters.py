@@ -72,6 +72,10 @@ from urllib.parse import urlsplit
 
 from codexcli_openai_wrapper import (MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_UPSTREAM_REQUEST_BYTES,
                                      UpstreamRequestTooLarge, assistant_message, encoded_size, validate_request)
+# Retry-After is read once, by the shared upstream policy (also the startup
+# benchmark's and the installer probe's); its names stay importable here.
+from upstream_policy import (COMPLETIONS_SUFFIX, MESSAGES_SUFFIX, RETRY_AFTER_DIGITS,  # noqa: F401
+                             RETRY_AFTER_MAX, RETRY_AFTER_TOO_LONG, SAMPLING_PARAMETERS, endpoint_path, retry_after)
 
 # The worker/verifier broker allows the gateway timeout + 30 s (bounded at 600).
 UPSTREAM_SECONDS_MAX = 570
@@ -95,6 +99,9 @@ CA_BLOCK = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CE
 # (MAX_UPSTREAM_REQUEST_BYTES); a larger declaration is bounded by it. Below
 # the minimum the system prompt and tool definitions alone may not fit.
 UPSTREAM_MAX_REQUEST_ENV = "AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES"
+# The installation's omitSamplingParameters (issue #1603; optional, default
+# false): "true" never sends upstream_policy.SAMPLING_PARAMETERS.
+OMIT_SAMPLING_ENV = "AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING"
 UPSTREAM_MAX_REQUEST_MIN = 32 * 1024
 UPSTREAM_MAX_REQUEST_MAX = 16 * 1024 * 1024
 # One more attempt after an upstream refusal on size, with the body compacted
@@ -1165,11 +1172,14 @@ def validate_parameters(request, names):
     raise ValueError("invalid tool choice")
 
 
-def fixed_url(url, path):
+def fixed_url(url, suffix):
     """One installation URL: https anywhere, or plain http only to a literal
-    private address (a local bridge), never a hostname DNS could redirect."""
+    private address (a local bridge), never a hostname DNS could redirect.
+    Its path is any clean path ending in the adapter's ``suffix``
+    (``upstream_policy.endpoint_path``), so a provider serving under a
+    prefix such as ``/oai/v1/chat/completions`` is accepted (#1603)."""
     parts = urlsplit(url or "")
-    if (not url or len(url) > 512 or parts.path != path or parts.query or parts.fragment
+    if (not url or len(url) > 512 or not endpoint_path(parts.path, suffix) or parts.query or parts.fragment
             or parts.username or parts.password or parts.scheme not in ("http", "https") or not parts.hostname):
         raise RuntimeError("model upstream unavailable")
     if parts.scheme == "http":
@@ -1439,38 +1449,6 @@ def _exchange(url, payload, headers, seconds, read, context=None):
     return result
 
 
-# The longest upstream Retry-After kept (seconds); the gateway bounds its own
-# wait. A digit value past it is still reported, as ``RETRY_AFTER_TOO_LONG``,
-# so the gateway refuses the retry instead of falling back to a short jitter.
-# ``RETRY_AFTER_DIGITS`` bounds the ``int()`` conversion far under Python's
-# own digit limit, which a hostile upstream could otherwise trip inside the
-# HTTPError handler.
-RETRY_AFTER_MAX = 600
-RETRY_AFTER_DIGITS = 3
-RETRY_AFTER_TOO_LONG = RETRY_AFTER_MAX + 1
-
-
-def retry_after(headers):
-    """An upstream ``Retry-After`` in whole seconds (0-600), or ``None`` when
-    absent, repeated or not a plain number (an HTTP date is not honoured). A
-    digit value past the bound reports as ``RETRY_AFTER_TOO_LONG``: present,
-    but asking for more than the gateway waits."""
-    try:
-        values = headers.get_all("Retry-After") or [] if headers is not None else []
-    except AttributeError:
-        return None
-    if len(values) != 1:
-        return None
-    value = values[0].strip()
-    if not value.isascii() or not value.isdigit():
-        return None
-    value = value.lstrip("0") or "0"  # leading zeros never widen the value
-    if len(value) > RETRY_AFTER_DIGITS:
-        return RETRY_AFTER_TOO_LONG
-    seconds = int(value)
-    return seconds if seconds <= RETRY_AFTER_MAX else RETRY_AFTER_TOO_LONG
-
-
 def _read_body(response, deadline):
     body = b""
     while len(body) <= MAX_RESPONSE_BYTES and not deadline.expired.is_set():
@@ -1700,8 +1678,12 @@ class Adapter:
     name = ""
 
     def __init__(self, url="", model="", seconds=300, credential="", direct_answers=False, rewrite_guard=True,
-                 upstream_limit=MAX_UPSTREAM_REQUEST_BYTES, tls_context=None):
+                 upstream_limit=MAX_UPSTREAM_REQUEST_BYTES, tls_context=None, omit_sampling=False):
         self.url, self.model, self.seconds, self.credential = url, model, seconds, credential
+        # The installation's omitSamplingParameters (#1603): the request's
+        # SAMPLING_PARAMETERS are never sent upstream, for real calls and the
+        # startup benchmark alike.
+        self.omit_sampling = omit_sampling
         # The installation's private CA trust (upstream_tls_context), or None.
         self.tls_context = tls_context
         self.direct_answers, self.rewrite_guard = direct_answers, rewrite_guard
@@ -1846,9 +1828,11 @@ class AgentCLIAdapter(Adapter):
 
 
 class OpenAIAdapter(Adapter):
-    """OpenAI-compatible Chat Completions (``/v1/chat/completions``)."""
+    """OpenAI-compatible Chat Completions (``/v1/chat/completions``, or the
+    same under a path prefix)."""
     name = "openai"
     path = "/v1/chat/completions"
+    path_suffix = COMPLETIONS_SUFFIX
     reports_usage = True
 
     def backend(self, request, messages, tools, names, tokens, seconds):
@@ -1870,7 +1854,7 @@ class OpenAIAdapter(Adapter):
         if tools:
             payload["tools"] = tools
         for key in ("temperature", "tool_choice"):
-            if key in request:
+            if key in request and not (self.omit_sampling and key in SAMPLING_PARAMETERS):
                 payload[key] = request[key]
         headers = {"Authorization": "Bearer " + self.credential} if self.credential else {}
         deadline = time.monotonic() + seconds
@@ -1916,9 +1900,11 @@ class OpenAIAdapter(Adapter):
 
 
 class AnthropicAdapter(Adapter):
-    """Anthropic Messages API (``/v1/messages``)."""
+    """Anthropic Messages API (``/v1/messages``, or the same under a path
+    prefix)."""
     name = "anthropic"
     path = "/v1/messages"
+    path_suffix = MESSAGES_SUFFIX
     version = "2023-06-01"
     reports_usage = True
 
@@ -1978,8 +1964,13 @@ class AnthropicAdapter(Adapter):
             payload["temperature"] = min(float(request["temperature"]), 1.0)
         return payload
 
+    def sampling(self, payload):
+        """``payload`` without the sampling parameters when the installation
+        omits them."""
+        return {k: v for k, v in payload.items() if k not in SAMPLING_PARAMETERS} if self.omit_sampling else payload
+
     def backend(self, request, messages, tools, names, tokens, seconds):
-        payload = dict(self.translate(messages, tools, request), model=self.model, max_tokens=tokens)
+        payload = dict(self.sampling(self.translate(messages, tools, request)), model=self.model, max_tokens=tokens)
         # translate builds fresh blocks, so fitting may compact them in place.
         results = [(block, "content") for turn in payload["messages"] for block in turn["content"]
                    if block.get("type") == "tool_result"]
@@ -2027,7 +2018,7 @@ def adapter_from_environ(environ=os.environ):
         raise RuntimeError("model gateway rewrite guard invalid")
     if cls is AgentCLIAdapter:
         return cls(seconds=int(seconds), rewrite_guard=guard == "true")
-    url = fixed_url(environ.get("AI_SDLC_MODEL_UPSTREAM_URL", ""), cls.path)
+    url = fixed_url(environ.get("AI_SDLC_MODEL_UPSTREAM_URL", ""), cls.path_suffix)
     model = environ.get("AI_SDLC_MODEL_UPSTREAM_MODEL", "")
     if not MODEL_ALIAS.fullmatch(model):
         raise RuntimeError("model upstream unavailable")
@@ -2037,13 +2028,16 @@ def adapter_from_environ(environ=os.environ):
     direct = environ.get("AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS", "false")
     if direct not in ("true", "false"):
         raise RuntimeError("model upstream unavailable")
+    omit = environ.get(OMIT_SAMPLING_ENV, "false")
+    if omit not in ("true", "false"):
+        raise RuntimeError("model upstream sampling setting invalid")
     # A private CA bundle only ever narrows HTTPS trust: with plain HTTP it
     # would protect nothing, so that combination refuses to start.
     ca_file = environ.get(UPSTREAM_CA_ENV, "")
     if ca_file and urlsplit(url).scheme != "https":
         raise RuntimeError("model upstream CA bundle unavailable")
     return cls(url, model, int(seconds), credential, direct == "true", guard == "true", upstream_limit(environ),
-               upstream_tls_context(ca_file))
+               upstream_tls_context(ca_file), omit == "true")
 
 
 def upstream_limit(environ=os.environ):

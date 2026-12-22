@@ -11,8 +11,8 @@ AI service.
 | `modelGateway.adapter` | Backend | Typical services |
 |---|---|---|
 | `agent-cli` (default) | A local agent CLI acting only as a completion model | Codex CLI (`codex_gateway.py`) |
-| `openai` | `POST /v1/chat/completions` | llama.cpp, vLLM, Ollama, LM Studio, LiteLLM, hosted OpenAI-compatible APIs |
-| `anthropic` | `POST /v1/messages` (Messages API) | Anthropic API or a compatible proxy |
+| `openai` | `POST .../chat/completions` (`/v1/chat/completions`, or under a prefix such as `/oai/v1/chat/completions`) | llama.cpp, vLLM, Ollama, LM Studio, LiteLLM, hosted OpenAI-compatible APIs |
+| `anthropic` | `POST .../messages` (Messages API, `/v1/messages` or under a prefix) | Anthropic API or a compatible proxy |
 
 Adapters never execute tools. They receive only validated messages and tool
 schemas, and their answers are normalized by the shared contract: unknown
@@ -21,7 +21,10 @@ blocks fail closed, and so do truncated answers (`finish_reason: length`,
 `stop_reason: max_tokens`). Inline `<think>` blocks are removed. One total
 deadline covers each upstream call, including a slowly dripped body. Sampling controls
 (`temperature`, `tool_choice`) are typed and bounded before any backend sees
-them.
+them. An installation whose model refuses `temperature` sets
+`omitSamplingParameters` (`AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING=true`): the
+adapters then never send it, for real calls and the startup benchmark alike,
+and the installer's probe omits it too (`upstream_policy.SAMPLING_PARAMETERS`).
 
 Proposed `edit_file` patches also get their hunk counts recomputed from the
 hunk bodies (see [Edit-patch hunk counts](#edit-patch-hunk-counts)).
@@ -200,11 +203,15 @@ from the host on request. See [Installation doctor](doctor.md#model-upstream).
 
 | Form | `url` | `cidr` | `port` | Egress opened |
 |---|---|---|---|---|
-| Private HTTP | `http://<literal RFC 1918/ULA address>:<port>/v1/chat/completions` | that address as `/32` (or `/128`) | the URL's port | that address and port only |
-| HTTPS (#918) | `https://<fully qualified DNS name>/v1/chat/completions` (`:443` optional) | `""`, or one RFC 1918/ULA address as `/32` (or `/128`) | `443` | `""`: none added, the chart's existing public TCP 443 rule applies; an address: that address on 443 |
+| Private HTTP | `http://<literal RFC 1918/ULA address>:<port>/PATH/chat/completions` | that address as `/32` (or `/128`) | the URL's port | that address and port only |
+| HTTPS (#918) | `https://<fully qualified DNS name>/PATH/chat/completions` (`:443` optional) | `""`, one RFC 1918/ULA address as `/32` (or `/128`), or a list of up to 8 distinct private addresses or networks (IPv4 `/24` or narrower, IPv6 `/120` or narrower, canonical form; #1603) | `443` | `""`: none added, the chart's existing public TCP 443 rule applies; addresses: each on 443 (`modelGateway.upstream.cidrs` for a list) |
 
-Both forms refuse credentials in the URL, a query string, a fragment and any
-other path. Plain HTTP to a DNS name is refused, because nothing would
+`PATH` is empty or up to 8 segments of letters, digits and `. _ ~ -` (no
+empty, `.` or `..` segment, no percent-encoding), so `/v1/chat/completions`
+and a provider's `/oai/v1/chat/completions` are both accepted
+(`upstream_policy.endpoint_path`, the one rule of the installer, its probe
+and the gateways). Both forms refuse credentials in the URL, a query string,
+a fragment and any path that does not end in `/chat/completions`. Plain HTTP to a DNS name is refused, because nothing would
 authenticate the host that DNS returns. The HTTPS host must be a lowercase
 fully qualified name (at least two labels and an alphabetic top-level label; not
 an IP literal), and only port 443 is accepted, so the public egress rule
@@ -249,8 +256,14 @@ service. TLS still authenticates the host, so a wrong answer fails closed
 instead of receiving the token. With `cidr` empty, the upstream must resolve to a
 public address: the public 443 rule excludes private, loopback, link-local and
 CGNAT ranges. A name that resolves to a private address (for example an internal
-gateway with a certificate from a public CA) needs that one address in `cidr`.
-A private CA is not supported: the gateway image trusts only the system CAs.
+gateway with a certificate from a public CA) needs that address in `cidr`, and
+a name behind load-balanced DNS needs every address it resolves to, as a list:
+an address the egress policy drops makes each connection wait out its connect
+timeout before the next address. The installer's preflight resolves the name
+from its host and warns about answers outside the list
+(`model-upstream-egress-mismatch`), or stops when none is inside. A private
+CA is declared with `--model-upstream-ca-file`
+([Private CA](bring-your-own-model.md#private-ca-internal-endpoints)).
 
 To publish the local agent-CLI model service this way for a remote cluster
 (the `remote-bridge` preset, Caddy with ACME or a tunnel), see
@@ -606,6 +619,26 @@ these hold:
   (at least 50 s at the lowest jitter) when the budget allows it.
 - **The adapter keeps to its deadline.** The `agent-cli` adapter runs on its
   own fixed timeout, so it is never retried.
+
+The policy lives in one module, `runtime/k8s/tools/upstream_policy.py`
+(`call_with_retries`), shared by three callers (#1604):
+
+- **Real calls**, as described here.
+- **The startup benchmark.** Each of its probe calls is retried the same way,
+  so one paced `429` no longer fails a whole benchmark attempt (and five such
+  attempts no longer crash-loop the gateway). Only the attempt that answered
+  is timed: failed attempts and waits never enter a rate or the latency, so
+  they cannot inflate the derived timeout. The profile records them as
+  `transientRetries` and `retryWaitSeconds`; a failed attempt's
+  `model-benchmark-failed` event records `transientRetries`.
+- **The installer's preflight probe**, which loads the module from the
+  checkout. It retries an HTTP 429, 502, 503, 504 or 529 answer with the same
+  `Retry-After` bound, backoff and retry count, while at least 5 s of its
+  30-second window remain after the wait. A connection failure is reported at
+  once, so a wrong address is named without waiting. Its `seconds` excludes
+  the waits, and its result records `retries` and `retryWaitSeconds`, also
+  for a wait whose retry the window then refused, and on a watchdog
+  `timeout`.
 
 Every retry runs only to the call's original deadline: earlier attempts' time
 and the waits are spent, never added. A call whose upstream stays unreachable
