@@ -733,6 +733,8 @@ class Fetch(unittest.TestCase):
         self.assertEqual(eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=popen), b'{"version":1}')
         self.assertEqual(run.call_args.args[0], ['kubectl', '--kubeconfig', 'kc', 'get', '--raw', self.RAW])
         popen.assert_not_called()
+        eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=popen, context='admin/api-x:6443')
+        self.assertEqual(run.call_args.args[0], ['kubectl', '--kubeconfig', 'kc', '--context', 'admin/api-x:6443', 'get', '--raw', self.RAW])
 
     def forward(self, line):
         process = mock.Mock()
@@ -811,16 +813,21 @@ class Fetch(unittest.TestCase):
         documents = {'/api/factory': json.dumps(factory(flow(1))[2]).encode(), '/api/work': json.dumps(work()[2]).encode()}
         calls = []
 
-        def fetch(kubectl, kubeconfig, path, namespace):
-            calls.append((kubectl, str(kubeconfig), path, namespace))
+        def fetch(kubectl, kubeconfig, path, namespace, context):
+            calls.append((kubectl, str(kubeconfig), path, namespace, context))
             return documents[path]
 
         with tempfile.TemporaryDirectory() as output, mock.patch('sys.stdout', new_callable=io.StringIO):
             self.assertEqual(eval_report.main(['--fetch-console', '--kubeconfig', 'kc', '--output', output], fetch=fetch), 0)
             self.assertEqual(Path(output, 'factory.json').read_bytes(), documents['/api/factory'])
             report = json.loads(Path(output, 'eval-report.json').read_text())
-        self.assertEqual(calls, [('kubectl', 'kc', '/api/factory', 'ai-sdlc-runtime'), ('kubectl', 'kc', '/api/work', 'ai-sdlc-runtime')])
+        self.assertEqual(calls, [('kubectl', 'kc', '/api/factory', 'ai-sdlc-runtime', None),
+                                 ('kubectl', 'kc', '/api/work', 'ai-sdlc-runtime', None)])
         self.assertEqual(report['denominator']['delivered'], 1)
+        calls.clear()
+        with tempfile.TemporaryDirectory() as output, mock.patch('sys.stdout', new_callable=io.StringIO):
+            eval_report.main(['--fetch-console', '--kubeconfig', 'kc', '--context', 'admin/api-x:6443', '--output', output], fetch=fetch)
+        self.assertEqual({c[4] for c in calls}, {'admin/api-x:6443'})
 
     def test_fetch_needs_a_kubeconfig_and_no_saved_documents(self):
         for argv in (['--fetch-console'], ['--fetch-console', '--kubeconfig', 'kc', '--factory', 'f.json']):

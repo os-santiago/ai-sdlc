@@ -192,6 +192,18 @@ class MainTests(unittest.TestCase):
         self.assertEqual(report['stopped'], 'runtime-blocked')
         self.assertEqual(report['summary']['issues'], 0)
 
+    def test_context_binds_every_kubectl_call(self):
+        self.assertEqual(run_battery.Runtime('k', 'c').base, ['k', '--kubeconfig', 'c', '-n', 'ai-sdlc-runtime'])
+        self.assertEqual(run_battery.Runtime('k', 'c', context='admin/api-x:6443').base,
+                         ['k', '--kubeconfig', 'c', '--context', 'admin/api-x:6443', '-n', 'ai-sdlc-runtime'])
+        for extra, context in (([], None), (['--context', 'admin/api-x:6443'], 'admin/api-x:6443')):
+            with self.subTest(context), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch('run_battery.Runtime', return_value=FakeRuntime([state()], blocked=True)) as runtime, \
+                    mock.patch('run_battery.GitHub', return_value=FakeGitHub()):
+                run_battery.main(['--repository', 'o/r', '--issues', '4', '--kubectl', 'k', '--kubeconfig', 'c', *extra,
+                                  '--output', str(Path(directory) / 'r.json')])
+            self.assertEqual(runtime.call_args.kwargs['context'], context)
+
     def test_an_interrupted_report_write_keeps_the_previous_report(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'report.json'

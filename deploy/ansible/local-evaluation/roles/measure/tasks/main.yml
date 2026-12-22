@@ -2,7 +2,7 @@
 - name: Check cluster ownership
   ansible.builtin.include_role:
     name: common
-    tasks_from: ownership
+    tasks_from: platform-ownership
 
 - name: Validate the measurement inputs
   ansible.builtin.assert:

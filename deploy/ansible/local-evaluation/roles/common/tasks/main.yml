@@ -4,11 +4,12 @@
     that:
       - ai_sdlc_cluster is match('^[a-z0-9]([-a-z0-9]{0,48}[a-z0-9])?$')
       - ai_sdlc_provider in ['podman', 'docker']
+      - ai_sdlc_platform in ['kind', 'openshift']
       - ai_sdlc_revision == '' or ai_sdlc_revision is match('^[0-9a-f]{40}$')
       - ai_sdlc_state_root is abs
       - ai_sdlc_state_root | basename == 'ai-sdlc'
     fail_msg: >-
-      Set ai_sdlc_cluster (kind name), ai_sdlc_provider (podman or docker), an absolute ai_sdlc_state_root ending
+      Set ai_sdlc_cluster (kind name), ai_sdlc_provider (podman or docker), ai_sdlc_platform (kind or openshift), an absolute ai_sdlc_state_root ending
       in /ai-sdlc (the installer's layout: XDG_STATE_HOME/ai-sdlc) and, if used, a full ai_sdlc_revision.
     quiet: true
 
