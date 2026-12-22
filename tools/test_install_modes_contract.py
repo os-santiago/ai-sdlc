@@ -1,0 +1,922 @@
+"""Installation-mode contract tests (epic #1597, step 1).
+
+Every installation mode shares one base of manifests, configuration and code;
+only what is peculiar to a platform is customised
+(docs/architecture/installation-modes.md). These tests freeze today's
+coherence so the later migration steps are mechanical. Each per-platform or
+per-entry-point difference that exists today is an explicit allowlist entry
+with a one-line reason; an unexpected difference fails, and so does an entry
+that no longer matches anything (a step that closes a gap deletes its entry).
+
+- T1 render equivalence: the runtime chart rendered from the values the
+  installer itself assembles (install.py plan, through openshift_up's mapping
+  for OpenShift) differs between kind and OpenShift only in RENDER_FIELDS and
+  the OPENSHIFT_ONLY_OBJECTS / KIND_ONLY_OBJECTS, and the OpenShift rendering
+  pins a pod identity only where OPENSHIFT_PINNED_IDENTITIES says why.
+- T2 option reachability: every install.py option is reachable from the
+  LocalInstallation document (install_config), the OpenShift beta install
+  section (openshift_up.installer_args) and quickstart, or is named in that
+  surface's UNREACHABLE allowlist. The fixtures set every (nested) schema
+  property and are valid documents of their schemas.
+- T4 defaults parity: the same desired installation yields the same
+  effective options from local --config, quickstart and openshift up, except
+  DEFAULT_DIFFERENCES.
+- T5 DNS rule from one source: every producer of the OpenShift DNS egress
+  rule renders the same rule, and no unregistered file produces it.
+
+T1 and the Helm producer of T5 need helm (AI_SDLC_TEST_HELM, the pinned helm
+of ./install.sh tools, else helm on PATH); without it they skip, unless
+AI_SDLC_INSTALL_MODES_REQUIRE_RENDER=1 (set by the installer workflow) turns
+the skip into a failure.
+"""
+import argparse
+import copy
+import functools
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+import delivery_registry
+import install
+import install_config
+import install_quickstart
+import openshift_admission
+import openshift_manifests
+import openshift_up
+import tekton_ci_install
+import vulnerability_intake_install
+
+ROOT = install.ROOT
+HELM = os.environ.get('AI_SDLC_TEST_HELM') or shutil.which('helm')
+REQUIRE_RENDER = os.environ.get('AI_SDLC_INSTALL_MODES_REQUIRE_RENDER') == '1'
+MANIFEST = ROOT / 'examples/quarkus-super-heroes-rest-villains.project.json'
+MANIFEST_REPOSITORY = 'os-santiago/quarkus-super-heroes'
+
+
+def require_helm(test):
+    if HELM:
+        return
+    if REQUIRE_RENDER:
+        test.fail('helm is required: set AI_SDLC_TEST_HELM (./install.sh tools) or put helm on PATH')
+    test.skipTest('helm not installed (AI_SDLC_INSTALL_MODES_REQUIRE_RENDER=1 makes this a failure)')
+
+
+class _Parsed(Exception):
+    """Raised from inside install.py once its options are final."""
+
+    def __init__(self, value):
+        super().__init__('captured')
+        self.value = value
+
+
+@functools.lru_cache(maxsize=None)
+def installer_parser():
+    """install.py's own argparse parser, captured as _main builds it."""
+    real = argparse.ArgumentParser.parse_args
+
+    def capture(parser, *args, **kwargs):
+        if any('--repository-manager-url' in action.option_strings for action in parser._actions):
+            raise _Parsed(parser)
+        return real(parser, *args, **kwargs)
+
+    with patch.object(argparse.ArgumentParser, 'parse_args', capture):
+        try:
+            install.main(['plan'])
+        except _Parsed as parsed:
+            return parsed.value
+    raise AssertionError('install.py did not build its option parser')
+
+
+def installer_options():
+    """--flag -> argparse action, for every install.py option."""
+    return {action.option_strings[-1]: action for action in installer_parser()._actions
+            if action.option_strings and action.dest != 'help'}
+
+
+def effective_options(argv):
+    """The option namespace install.py works with for argv: after --config
+    (install_config.resolve) and its own defaults, before any check that
+    reads a file other than the project manifest or touches a cluster."""
+    def stop(args):
+        raise _Parsed(copy.copy(args))
+
+    with patch.object(install.openshift_install, 'validate_options', side_effect=stop):
+        try:
+            install.main(list(argv))
+        except _Parsed as parsed:
+            return vars(parsed.value)
+    raise AssertionError('install.py returned before its options were final')
+
+
+# --- T1: render equivalence -------------------------------------------------
+
+def openshift_config(install_section, **top):
+    """A minimal valid OpenShift beta configuration around an install section."""
+    config = {'apiVersion': openshift_up.API_VERSION, 'kind': openshift_up.KIND, 'cluster': 'ai-sdlc-beta',
+              'kubeconfig': '/nonexistent/kubeconfig', 'context': 'admin', 'install': install_section}
+    config.update(top)
+    openshift_up.validate(config)
+    return config
+
+
+DELIVERY = {'repository': MANIFEST_REPOSITORY, 'profile': 'verification', 'projectManifest': str(MANIFEST),
+            'independentReview': True, 'publication': True, 'merge': True, 'reviewRepair': True,
+            'tektonCI': True, 'delivery': True, 'flowConsole': True, 'githubAuth': 'gh-cli'}
+ROUTE = {'group': 'ai-sdlc-console', 'proxyImage': 'registry.redhat.io/openshift4/ose-oauth-proxy@sha256:' + 'd' * 64,
+         'oauthCIDRs': ['203.0.113.10/32']}
+
+# name -> OpenShift beta configuration. The OpenShift side renders what
+# installer_args(config, 'plan') derives; the kind side the same options
+# without the OpenShift-only ones (KIND_EQUIVALENT). The delivery registry
+# modes are a user choice, not a platform peculiarity, and are covered by
+# test_delivery_registry_install.
+RENDER_SCENARIOS = {
+    'maintenance': lambda: openshift_config({'repository': 'os-santiago/ai-sdlc', 'profile': 'maintenance'}),
+    'delivery': lambda: openshift_config(dict(DELIVERY), storage={'storageClass': 'standard-csi'}),
+    'delivery, console route, shared storage class': lambda: openshift_config(
+        dict(DELIVERY), console={'route': dict(ROUTE)}, storage={'sharedStorageClass': 'nfs-rwx'}),
+    'dependencies': lambda: openshift_config(dict(
+        DELIVERY, repositoryManager={'mode': 'nexus', 'acceptTerms': True}, dependencyProxy='maven',
+        dependencyCacheAuto=True)),
+}
+
+# OpenShift-only installer options that installer_args can emit, with what
+# the kind installation does instead. They are left out of the kind side.
+# flag -> (number of values it takes, reason)
+KIND_EQUIVALENT = {
+    '--kubeconfig': (1, 'kind installs reach the cluster through the kubeconfig kind writes (F11, step 6)'),
+    '--context': (1, 'idem: the kind-<cluster> context of that kubeconfig (F11, step 6)'),
+    '--runtime-class': (1, 'kind provisions and always uses ai-sdlc-offline (F12, step 9)'),
+    '--admin-group': (1, 'OpenShift Group exemption of the CI admission policies; kind has no Groups'),
+    '--admin-user': (1, 'the OpenShift installer service account exemption (F13, step 14)'),
+    '--tekton-ci-node-selector': (1, 'OpenShift node labels for the CI run template; kind places CI pods itself'),
+    '--shared-storage-class': (1, 'kind creates its RWX class with --shared-storage (provisioning, F12)'),
+    '--console-route': (0, 'the flow console Route needs OpenShift; kind uses ./install.sh console port-forward'),
+    '--console-route-group': (1, 'idem'), '--console-route-proxy-image': (1, 'idem'),
+    '--console-route-cookie-secret': (1, 'idem'), '--console-route-host': (1, 'idem'),
+    '--console-route-oauth-cidr': (1, 'idem'), '--console-route-api-cidr': (1, 'idem'),
+    '--console-route-cookie-expire-hours': (1, 'idem'),
+}
+
+
+def kind_equivalent(argv):
+    result, index = [], 0
+    while index < len(argv):
+        item = argv[index]
+        if item in KIND_EQUIVALENT:
+            index += 1 + KIND_EQUIVALENT[item][0]
+            continue
+        result.append('kind' if index and argv[index - 1] == '--platform' else item)
+        index += 1
+    return result
+
+
+def render_plan(argv):
+    """The documents of the chart preview install.py plan renders for argv,
+    with the installer's own value files, --set and preview values."""
+    rendered = []
+
+    def run(command, **kwargs):
+        command = [str(part) for part in command]
+        if command[1:2] == ['template']:
+            result = subprocess.run([HELM] + command[1:], capture_output=True, text=True, timeout=300)
+            if result.returncode:
+                raise AssertionError('helm template failed for %s:\n%s' % (argv, result.stderr))
+            rendered.append(result.stdout)
+        return subprocess.CompletedProcess(command, 0, '')
+
+    with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
+            patch('builtins.print'):
+        install.main(list(argv))
+    if len(rendered) != 1:
+        raise AssertionError('install.py plan rendered the chart %d times' % len(rendered))
+    return [d for d in yaml.safe_load_all(rendered[0]) if d]
+
+
+def flatten(value, path, out):
+    """Leaf paths of a document. Lists of named items are keyed by name, and
+    JSON held in a string is expanded, so a difference names its field. An
+    empty dict or list is a leaf of its own: `- {}` in an egress list allows
+    all traffic, and must differ from an absent rule or an absent field."""
+    if isinstance(value, (dict, list)) and not value:
+        out[path] = '<empty %s>' % type(value).__name__
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            flatten(item, path + '.' + str(key), out)
+    elif isinstance(value, list):
+        named = value and all(isinstance(i, dict) and 'name' in i for i in value)
+        for index, item in enumerate(value):
+            flatten(item, path + '[' + (str(item['name']) if named else str(index)) + ']', out)
+    elif isinstance(value, str) and value[:1] in '{[':
+        try:
+            flatten(json.loads(value), path + '<json>', out)
+        except ValueError:
+            out[path] = value
+    else:
+        out[path] = value
+    return out
+
+
+def objects(documents):
+    return {(d['kind'], d['metadata'].get('namespace', ''), d['metadata']['name']): flatten(d, '', {})
+            for d in documents}
+
+
+def render_differences(kind_documents, openshift_documents):
+    """(kind, name, path) field differences, and objects only one side renders."""
+    kind, openshift = objects(kind_documents), objects(openshift_documents)
+    fields = []
+    for key in sorted(set(kind) & set(openshift)):
+        for path in sorted(set(kind[key]) | set(openshift[key])):
+            if kind[key].get(path, '<absent>') != openshift[key].get(path, '<absent>'):
+                fields.append((key[0], key[2], path))
+    return fields, sorted(set(openshift) - set(kind)), sorted(set(kind) - set(openshift))
+
+
+# The DNS rule is every policy's first egress rule: its two ports and its
+# one peer (the kube-system namespace label, plus the OpenShift pod label).
+DNS_PATH = (r'\.spec\.egress\[0\]\.(ports\[[01]\]\.port|to\[0\]\.namespaceSelector\.matchLabels\.kubernetes\.io/metadata\.name'
+            r'|to\[0\]\.podSelector\.matchLabels\.dns\.operator\.openshift\.io/daemonset-dns)')
+# (object kind, object name, field path) regular expressions -> why the
+# OpenShift rendering differs there. Each entry must match a difference.
+RENDER_FIELDS = (
+    ('ConfigMap', 'ai-sdlc-config', r'\.data\.AI_SDLC_PLATFORM',
+     'the components read the platform (openshift.enabled) from AI_SDLC_PLATFORM'),
+    ('Deployment', r'ai-sdlc-.*', r'\.spec\.template\.metadata\.annotations\.checksum/config',
+     'rollout checksum of ai-sdlc-config, which differs by AI_SDLC_PLATFORM'),
+    ('NetworkPolicy', r'.*', DNS_PATH,
+     'DNS egress: openshift-dns pods on 5353 instead of kube-dns on 53 (F6; T5 keeps the rule single-sourced)'),
+    ('Deployment', r'.*', r'\.spec\.template\.spec\.securityContext\.(runAsUser|runAsGroup|fsGroup)',
+     'restricted-v2 assigns pod identities from the namespace range; kind pins fixed UIDs (F6)'),
+    ('Namespace', r'ai-sdlc-(executors|verifiers|reviewers|dependencies)', r'\.metadata\.annotations\.helm\.sh/resource-policy',
+     'openshift down deletes these namespaces after the release, since the installer identity is bound inside (#1262)'),
+    ('ResourceQuota', r'.*-bounds', r'\.spec\.hard\.configmaps',
+     'OpenShift injects three CA ConfigMaps into every namespace (configMapQuota helper)'),
+    ('Deployment', 'ai-sdlc-flow-console', r'\.spec\.template\.spec\.containers\[flow-console\]\.env\[AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL\]\..*',
+     'the production link is derived from the kind node port; on OpenShift from the production Route (production_url_source)'),
+    # --console-route (OpenShift only; kind reaches the console with ./install.sh console).
+    ('Deployment', 'ai-sdlc-flow-console',
+     r'\.spec\.template\.spec\.(containers\[oauth-proxy\]\..*|volumes\[proxy-(api-access|cookie|tls)\]\..*|serviceAccountName)',
+     'console Route: the oauth-proxy sidecar, its token, cookie and service-ca volumes and its service account'),
+    ('Service', 'ai-sdlc-flow-console',
+     r'\.(spec\.ports\[https\]\..*|metadata\.annotations\.service\.beta\.openshift\.io/serving-cert-secret-name)',
+     'console Route: the proxy HTTPS port with its service-ca serving certificate'),
+    ('NetworkPolicy', 'ai-sdlc-flow-console',
+     r'\.spec\.(egress\[[23]\]\.(ports\[\d+\]\.(port|protocol)|to\[\d+\]\.ipBlock\.cidr)|ingress\[0\]\.(from\[\d+\]\.namespaceSelector\.matchLabels\..*|ports\[0\]\.(port|protocol)))',
+     'console Route: proxy egress to the OAuth server and API CIDRs, ingress from the OpenShift router policy group'),
+    ('NetworkPolicy', 'ai-sdlc-flow-console', r'\.spec\.ingress',
+     'console Route: kind renders an empty ingress list (deny all; ./install.sh console port-forwards), so the '
+     'OpenShift router rule above replaces an empty container'),
+)
+# (object kind, namespace, name) regular expressions -> why only OpenShift
+# (or only kind) renders the object.
+OPENSHIFT_ONLY_OBJECTS = (
+    ('RoleBinding', r'.*', 'ai-sdlc-scc-nonroot-v2',
+     'binds the nonroot-v2 SCC for the images that need a fixed non-root UID (templates/openshift.yaml)'),
+    ('Route', 'ai-sdlc-runtime', 'ai-sdlc-flow-console', 'console Route (--console-route)'),
+    ('ServiceAccount', 'ai-sdlc-runtime', 'ai-sdlc-flow-console', 'console Route: the oauth-proxy identity'),
+    ('Role|RoleBinding', 'ai-sdlc-runtime', 'ai-sdlc-flow-console-viewer',
+     'console Route: members of --console-route-group may view the console (oauth-proxy SAR)'),
+)
+KIND_ONLY_OBJECTS = ()
+# (object kind, object name, field path) regular expressions -> why the
+# OpenShift rendering pins a pod identity instead of letting restricted-v2
+# assign one from the namespace range. Each entry must match a pin.
+OPENSHIFT_PINNED_IDENTITIES = (
+    ('StatefulSet', 'ai-sdlc-postgres', r'\.spec\.template\.spec\.securityContext\.(runAsUser|runAsGroup)',
+     'the PostgreSQL image owns its data directory as uid/gid 70; admitted by the nonroot-v2 SCC binding '
+     '(templates/openshift.yaml)'),
+    ('Deployment', 'ai-sdlc-(worker|verifier)',
+     r'\.spec\.template\.spec\.containers\[model-gateway\]\.securityContext\.(runAsUser|runAsGroup)',
+     'the model-gateway sidecar runs as uid 1000 in both modes (deployment.yaml, verification.yaml); admitted by '
+     'nonroot-v2; step 11 moves the pin into the platform profile'),
+    ('Deployment', 'ai-sdlc-verifier', r'\.spec\.template\.spec\.securityContext\.(runAsUser|runAsGroup)',
+     'GAP: verification.yaml pins the verifier pod to uid 1000 in both modes, unlike the other release-namespace '
+     'Deployments (runAsNonRoot only); admitted by nonroot-v2; step 11 routes it through the platform profile'),
+)
+
+
+def matches(entry, *values):
+    return all(re.fullmatch(pattern, value) for pattern, value in zip(entry, values))
+
+
+def explain(fields, openshift_only, kind_only):
+    """(unexplained differences, allowlist entries used)."""
+    unexplained, used = [], set()
+    for kind, object_name, path in fields:
+        entry = next((e for e in RENDER_FIELDS if matches(e, kind, object_name, path)), None)
+        if entry is None:
+            unexplained.append('%s/%s %s' % (kind, object_name, path))
+        used.add(entry)
+    for side, allowlist, keys in (('OpenShift', OPENSHIFT_ONLY_OBJECTS, openshift_only),
+                                  ('kind', KIND_ONLY_OBJECTS, kind_only)):
+        for key in keys:
+            entry = next((e for e in allowlist if matches(e, *key)), None)
+            if entry is None:
+                unexplained.append('only %s renders %s %s/%s' % (side, key[0], key[1], key[2]))
+            used.add(entry)
+    return unexplained, used - {None}
+
+
+@functools.lru_cache(maxsize=None)
+def scenario_renders(name):
+    """(kind documents, OpenShift documents) of a render scenario."""
+    openshift_argv = openshift_up.installer_args(RENDER_SCENARIOS[name](), 'plan')
+    return render_plan(kind_equivalent(openshift_argv)), render_plan(openshift_argv)
+
+
+@functools.lru_cache(maxsize=None)
+def scenario_differences(name):
+    return render_differences(*scenario_renders(name))
+
+
+class RenderEquivalenceTests(unittest.TestCase):
+    """T1: kind and OpenShift render the same chart, except the allowlist."""
+
+    def test_kind_and_openshift_render_differ_only_in_reviewed_fields_and_objects(self):
+        require_helm(self)
+        used = set()
+        for name in RENDER_SCENARIOS:
+            unexplained, matched = explain(*scenario_differences(name))
+            used |= matched
+            with self.subTest(scenario=name):
+                self.assertEqual(unexplained, [], 'Unreviewed kind/OpenShift render differences: route each '
+                                 'through the platform profile, or add a RENDER_FIELDS or *_ONLY_OBJECTS entry '
+                                 'with its reason (docs/architecture/installation-modes.md#6-contract-tests-that-keep-modes-coherent)')
+        stale = [e for e in RENDER_FIELDS + OPENSHIFT_ONLY_OBJECTS + KIND_ONLY_OBJECTS if e not in used]
+        self.assertEqual(stale, [], 'Allowlist entries no longer needed: delete them')
+
+    def test_an_unreviewed_difference_fails(self):
+        def documents(platform, extra=None):
+            config = {'kind': 'ConfigMap', 'metadata': {'name': 'ai-sdlc-config'}, 'data': {'A': '1'}}
+            if platform == 'openshift':
+                config['data']['AI_SDLC_PLATFORM'] = 'openshift'
+            return [config] + ([extra] if extra else [])
+
+        route = {'kind': 'Route', 'metadata': {'namespace': 'ai-sdlc-runtime', 'name': 'ai-sdlc-flow-console'}}
+        self.assertEqual(explain(*render_differences(documents('kind'), documents('openshift', route)))[0], [])
+        stray = documents('openshift', {'kind': 'Secret', 'metadata': {'namespace': 'x', 'name': 'y'}})
+        stray[0]['data']['A'] = '2'
+        self.assertEqual(explain(*render_differences(documents('kind'), stray))[0],
+                         ['ConfigMap/ai-sdlc-config .data.A', 'only OpenShift renders Secret x/y'])
+
+    def test_an_added_empty_rule_or_field_is_a_difference(self):
+        # `- {}` appended to an egress list allows all traffic; an empty
+        # container must not be indistinguishable from an absent one.
+        def policy(egress, **spec):
+            return [{'kind': 'NetworkPolicy', 'metadata': {'namespace': 'ai-sdlc-runtime', 'name': 'p'},
+                     'spec': dict(spec, egress=egress)}]
+
+        rule = {'to': [{'ipBlock': {'cidr': '203.0.113.0/24'}}]}
+        self.assertEqual(explain(*render_differences(policy([rule]), policy([rule, {}])))[0],
+                         ['NetworkPolicy/p .spec.egress[1]'])
+        self.assertEqual(explain(*render_differences(policy([rule]), policy([rule], ingress=[])))[0],
+                         ['NetworkPolicy/p .spec.ingress'])
+        self.assertEqual(explain(*render_differences(policy([rule]), policy([rule], podSelector={})))[0],
+                         ['NetworkPolicy/p .spec.podSelector'])
+        self.assertEqual(flatten({'a': {}, 'b': [], 'c': [{}]}, '', {}),
+                         {'.a': '<empty dict>', '.b': '<empty list>', '.c[0]': '<empty dict>'})
+
+    def test_the_openshift_render_pins_only_reviewed_pod_identities(self):
+        # A template that pins runAsUser/runAsGroup identically in both modes,
+        # bypassing the platform profile, renders no kind/OpenShift difference;
+        # on OpenShift restricted-v2 must assign it, so name every pin here.
+        require_helm(self)
+        used, unexplained = set(), []
+        for name in RENDER_SCENARIOS:
+            for document in scenario_renders(name)[1]:
+                for path in flatten(document, '', {}):
+                    if not re.search(r'\.securityContext\.(runAsUser|runAsGroup)$', path):
+                        continue
+                    key = (document['kind'], document['metadata']['name'], path)
+                    entry = next((e for e in OPENSHIFT_PINNED_IDENTITIES if matches(e, *key)), None)
+                    if entry is None:
+                        unexplained.append('%s/%s %s' % key)
+                    used.add(entry)
+        self.assertEqual(sorted(set(unexplained)), [], 'The OpenShift render pins these pod identities: route '
+                         'them through the platform profile, or add an OPENSHIFT_PINNED_IDENTITIES entry with its reason')
+        self.assertEqual([e for e in OPENSHIFT_PINNED_IDENTITIES if e not in used], [],
+                         'Pinned identity entries no longer needed: delete them')
+
+    def test_the_kind_side_drops_only_reviewed_openshift_options(self):
+        argv = openshift_up.installer_args(RENDER_SCENARIOS['delivery, console route, shared storage class'](), 'plan')
+        dropped = set(argv) - set(kind_equivalent(argv))
+        self.assertTrue(dropped)
+        self.assertLessEqual({a for a in dropped if a.startswith('--')}, set(KIND_EQUIVALENT))
+        self.assertLessEqual(set(KIND_EQUIVALENT), set(installer_options()))
+
+
+# --- T2: option reachability ------------------------------------------------
+
+def _flags(argv):
+    return {item for item in argv if item.startswith('--')}
+
+
+def local_config_options(document):
+    """The install.py options a LocalInstallation document sets (install_config)."""
+    flags = {action.dest: flag for flag, action in installer_options().items()}
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'install.json'
+        path.write_text(json.dumps(document))
+        values, _ = install_config.load(path)
+    return {flags[key] for key in values}
+
+
+LOCAL_BASE = {'apiVersion': 'ai-sdlc.io/local-install/v1', 'kind': 'LocalInstallation', 'cluster': 'ai-sdlc',
+              'provider': 'docker', 'repository': MANIFEST_REPOSITORY, 'environment': 'ai-sdlc-production',
+              'profile': 'verification', 'images': 'images.lock.json'}
+# Every LocalInstallation field, over the two documents the schema allows.
+LOCAL_DOCUMENTS = (
+    dict(LOCAL_BASE, platform='kind', projectManifest=str(MANIFEST), independentReview=True, reviewRepair=True,
+         reviewVerdictReask=True, externalReviewRepair=True, externalReviewActors=['coderabbitai'],
+         externalReviewResolveNotApplicable=True, ciFailureRepair=True, publication=True, merge=True, delivery=True,
+         runtimeClass='ai-sdlc-offline', generationSeconds=900, generationSteps=32, generationAnswerTokens=6000),
+    dict(LOCAL_BASE, repository='os-santiago/saferus', platform='konflux', buildBundle='bundle.json',
+         independentReview=True, publication=True, merge=True),
+)
+
+# Every field of the OpenShift beta install section, console.route and
+# storage. The first configuration keeps the administrator kubeconfig
+# (configureOpenShiftPipelines is passed through); the second uses the
+# installer service account (--admin-user) and up --refresh-model-credential.
+OPENSHIFT_INSTALL = {
+    'repository': MANIFEST_REPOSITORY, 'environment': 'ai-sdlc-production', 'profile': 'verification',
+    'images': 'images.lock.json', 'runtimeClass': 'kata', 'githubAuth': 'gh-cli',
+    'independentReview': True, 'publication': True, 'merge': True, 'reviewRepair': True, 'reviewVerdictReask': True,
+    'verificationRepair': True, 'admissionFeedback': True, 'ciFailureRepair': True, 'skipModelProbe': True,
+    'tektonCI': True, 'delivery': True, 'deliveryApproval': True, 'flowConsole': True, 'dependencyOverlay': True,
+    'dependencyCacheAuto': True, 'verificationDependencyMaintenance': True,
+    'codexAuthFile': 'codex.json', 'modelUpstream': 'upstream.json', 'modelCredentialFile': 'token.txt', 'modelUpstreamCaFile': 'ca.pem',
+    'projectManifest': str(MANIFEST),
+    'generationSeconds': 900, 'generationSteps': 32, 'generationAnswerTokens': 6000, 'generationToolCalls': 2,
+    'generationToolSeconds': 300, 'tektonCINodeSelector': {'node-role.kubernetes.io/worker': ''},
+    'configureOpenShiftPipelines': True,
+    'deliveryRegistry': {'mode': 'external', 'host': 'registry.example.com', 'pushSecret': 'push',
+                         'egressCIDRs': ['203.0.113.0/24'], 'insecure': True},
+    'vulnerabilityIntake': {'login': 'intake-bot', 'policy': 'policy.json'},
+    'productionUrl': 'https://production.example.com/', 'timeout': '20m',
+    'repositoryManager': {'mode': 'nexus', 'acceptTerms': True, 'egressCIDRs': ['203.0.113.0/24']},
+    'dependencyProxy': 'maven', 'externalReviewRepair': {'actors': ['coderabbitai'], 'resolveNotApplicable': True},
+    'dependencyCacheWarm': {'enabled': True, 'seconds': 600, 'ciSeconds': 600, 'required': True}}
+OPENSHIFT_ROUTE = dict(ROUTE, cookieSecret='ai-sdlc-flow-console-proxy', host='console.apps.example.com',
+                       apiServerCIDRs=['10.0.0.1/32'], cookieExpireHours=8)
+OPENSHIFT_STORAGE = {'storageClass': 'lvms-vg1', 'sharedStorageClass': 'nfs-rwx'}
+
+
+def openshift_configurations():
+    common = dict(console={'route': dict(OPENSHIFT_ROUTE)}, storage=dict(OPENSHIFT_STORAGE),
+                  admins={'group': 'ai-sdlc-admins', 'users': []})
+    administrator = openshift_config(copy.deepcopy(OPENSHIFT_INSTALL), installerIdentity={'mode': 'kubeconfig'}, **common)
+    service_account = openshift_config(copy.deepcopy(OPENSHIFT_INSTALL), installerIdentity={'mode': 'serviceaccount'}, **common)
+    # Set by up --refresh-model-credential after validation, never in the file.
+    service_account['refreshModelCredential'] = True
+    return administrator, service_account
+
+
+def openshift_options():
+    return set().union(*(_flags(openshift_up.installer_args(config, 'local')) for config in openshift_configurations()))
+
+
+QUICKSTART_ANSWERS = {
+    'apiVersion': install_quickstart.API_VERSION, 'kind': install_quickstart.KIND, 'cluster': 'ai-sdlc-eval',
+    'repository': MANIFEST_REPOSITORY, 'profile': 'delivery', 'provider': 'docker', 'githubAuth': 'gh-cli',
+    'images': '/fixture/images.lock.json', 'modelUpstream': '/fixture/upstream.json',
+    'modelCredentialFile': '/fixture/token.txt', 'bridgeConfig': '/fixture/bridge.json',
+    'projectManifest': str(MANIFEST), 'flowConsole': True, 'admissionFeedback': True, 'skipModelProbe': True,
+    'workers': 2, 'timeout': '20m'}
+
+
+def quickstart_options():
+    """What quickstart passes to local: its install.json plus cli_options."""
+    answers = install_quickstart.validate(dict(QUICKSTART_ANSWERS))
+    files = {key: Path(answers[key]) for key in install_quickstart.PATHS if answers.get(key)}
+    document = install_quickstart.installation(answers, files, MANIFEST)
+    document['projectManifest'] = str(MANIFEST)
+    return local_config_options(document) | _flags(install_quickstart.cli_options(answers, files, 'local'))
+
+
+# Reasons shared by several surfaces.
+DOCUMENT = 'the configuration document itself (--config)'
+HOST = 'the host subcommand (inotify sysctl), not an installation option'
+ROTATION = 'a one-off credential rotation, never recorded as desired state'
+KONFLUX = 'the frozen Konflux/Saferus prepared path (E4), outside the installation modes of #1597'
+KIND_PROVISIONING = 'kind cluster provisioning or the host model bridge (F12; step 9 moves it to cluster kind up)'
+LOCAL_NO_OPENSHIFT = 'LocalInstallation v1 refuses platform openshift (F1; step 8, installation document v2)'
+LOCAL_GAP = 'GAP F1: LocalInstallation v1 holds 25 fields (step 8, installation document v2)'
+LOCAL_CREDENTIAL = 'credential paths stay CLI flags in LocalInstallation; openshift-beta records them (F3; step 8)'
+OPENSHIFT_GAP = 'GAP F2: openshift-beta cannot express it, with no platform reason (step 2, option registry)'
+QUICKSTART_SUBSET = 'quickstart is a guided first install on kind with a fixed delivery bundle (step 8 makes it write v2)'
+QUICKSTART_NOT_KIND = 'quickstart installs on kind only; an OpenShift option does not apply'
+QUICKSTART_ADVANCED = 'GAP: quickstart offers no way to enable it; edit install.json or use local (step 8)'
+
+KONFLUX_OPTIONS = ('--build-bundle', '--configure-prepared', '--provenance-trust', '--build-images', '--release-target',
+                   '--browser-profile', '--release-images')
+KIND_OPTIONS = ('--provider', '--workers', '--node-pids-limit', '--node-memory', '--node-cpus', '--shared-storage',
+                '--resource-check', '--resource-margin', '--bridge-config')
+OPENSHIFT_OPTIONS = ('--kubeconfig', '--context', '--admin-group', '--admin-user', '--tekton-ci-node-selector',
+                     '--tekton-ci-pipelines-operator-user', '--configure-openshift-pipelines', '--shared-storage-class',
+                     '--console-route', '--console-route-group', '--console-route-proxy-image',
+                     '--console-route-cookie-secret', '--console-route-host', '--console-route-oauth-cidr',
+                     '--console-route-api-cidr', '--console-route-cookie-expire-hours')
+# Options none of the surfaces below expresses yet (F2 on OpenShift).
+FEATURE_GAPS = ('--repository-manager-url', '--tekton-ci-candidate-pods', '--tekton-ci-fetch-pods',
+                '--tekton-ci-repository', '--dependency-overlay-size', '--dependency-overlay-wait',
+                '--dependency-cache-auto-size', '--dependency-cache-auto-wait', '--delivery-approval-timeout-hours',
+                '--delivery-images', '--console-images')
+# Feature options the OpenShift beta install section reaches and the
+# LocalInstallation document does not.
+LOCAL_FEATURE_GAPS = ('--admission-feedback', '--delivery-approval', '--delivery-registry',
+                      '--delivery-registry-egress-cidr', '--delivery-registry-host', '--delivery-registry-insecure',
+                      '--delivery-registry-push-secret', '--dependency-cache-auto', '--dependency-cache-warm-ci-seconds',
+                      '--dependency-cache-warm-required', '--dependency-cache-warm-seconds', '--dependency-overlay',
+                      '--dependency-proxy', '--flow-console', '--generation-tool-calls', '--generation-tool-seconds',
+                      '--github-auth', '--model-upstream', '--model-upstream-ca-file', '--production-url', '--repository-manager',
+                      '--repository-manager-accept-terms', '--repository-manager-egress-cidr', '--skip-model-probe',
+                      '--storage-class', '--tekton-ci', '--timeout', '--verification-dependency-maintenance',
+                      '--verification-repair', '--vulnerability-intake', '--vulnerability-intake-login',
+                      '--vulnerability-intake-policy')
+
+# surface -> {option: why it is not reachable from that surface today}.
+# A later step that closes a gap deletes the entry; an entry for an option
+# the surface reaches, or that install.py no longer has, fails.
+UNREACHABLE = {
+    'LocalInstallation (install_config)': {
+        '--config': DOCUMENT, '--configure-host': HOST,
+        '--refresh-github-credential': ROTATION, '--refresh-model-credential': ROTATION,
+        **dict.fromkeys(set(KONFLUX_OPTIONS) - {'--build-bundle'}, KONFLUX),
+        '--bridge-config': KIND_PROVISIONING, '--node-pids-limit': KIND_PROVISIONING, '--node-memory': KIND_PROVISIONING,
+        '--node-cpus': KIND_PROVISIONING, '--workers': KIND_PROVISIONING, '--shared-storage': KIND_PROVISIONING,
+        '--resource-check': KIND_PROVISIONING, '--resource-margin': KIND_PROVISIONING,
+        **dict.fromkeys(OPENSHIFT_OPTIONS, LOCAL_NO_OPENSHIFT),
+        '--codex-auth-file': LOCAL_CREDENTIAL, '--model-credential-file': LOCAL_CREDENTIAL,
+        '--repository-manager-credential-file': LOCAL_CREDENTIAL,
+        **dict.fromkeys(FEATURE_GAPS + LOCAL_FEATURE_GAPS, LOCAL_GAP),
+    },
+    'openshift-beta install (openshift_up.installer_args)': {
+        '--config': DOCUMENT, '--configure-host': HOST, '--refresh-github-credential': ROTATION,
+        **dict.fromkeys(KONFLUX_OPTIONS, KONFLUX),
+        **dict.fromkeys(KIND_OPTIONS, KIND_PROVISIONING),
+        '--tekton-ci-pipelines-operator-user': OPENSHIFT_GAP + '; an OpenShift-only option',
+        '--repository-manager-credential-file': OPENSHIFT_GAP + ' (with --repository-manager-url)',
+        **dict.fromkeys(FEATURE_GAPS, OPENSHIFT_GAP),
+    },
+    'quickstart (install.json + cli_options)': {
+        '--config': DOCUMENT, '--configure-host': HOST,
+        '--refresh-github-credential': ROTATION, '--refresh-model-credential': ROTATION,
+        **dict.fromkeys(KONFLUX_OPTIONS, KONFLUX),
+        '--node-pids-limit': KIND_PROVISIONING, '--node-memory': KIND_PROVISIONING, '--node-cpus': KIND_PROVISIONING,
+        '--shared-storage': KIND_PROVISIONING, '--resource-check': KIND_PROVISIONING,
+        '--resource-margin': KIND_PROVISIONING,
+        '--platform': 'quickstart always installs on kind, the installer default',
+        **dict.fromkeys(OPENSHIFT_OPTIONS + ('--runtime-class',), QUICKSTART_NOT_KIND),
+        '--codex-auth-file': QUICKSTART_SUBSET + '; it takes a model upstream instead',
+        '--generation-seconds': QUICKSTART_SUBSET, '--generation-steps': QUICKSTART_SUBSET,
+        '--generation-answer-tokens': QUICKSTART_SUBSET, '--review-verdict-reask': QUICKSTART_SUBSET,
+        '--external-review-repair': QUICKSTART_SUBSET, '--external-review-actor': QUICKSTART_SUBSET,
+        '--external-review-resolve-not-applicable': QUICKSTART_SUBSET, '--ci-failure-repair': QUICKSTART_SUBSET,
+        **dict.fromkeys(FEATURE_GAPS + tuple(set(LOCAL_FEATURE_GAPS) - {
+            '--admission-feedback', '--flow-console', '--github-auth', '--model-upstream', '--skip-model-probe',
+            '--timeout'}) + ('--delivery', '--repository-manager-credential-file'), QUICKSTART_ADVANCED),
+    },
+}
+
+
+def schema_fields(schema, prefix=''):
+    """Dotted paths of every property a JSON schema object declares, into
+    nested objects that declare properties of their own."""
+    fields = set()
+    for key, item in schema.get('properties', {}).items():
+        fields.add(prefix + key)
+        if isinstance(item, dict) and 'properties' in item:
+            fields |= schema_fields(item, prefix + key + '.')
+    return fields
+
+
+def fixture_fields(documents, schema, prefix=''):
+    """The same dotted paths, as set by the fixture documents."""
+    fields = set()
+    properties = schema.get('properties', {})
+    for document in documents:
+        for key, value in document.items():
+            fields.add(prefix + key)
+            if isinstance(value, dict) and 'properties' in properties.get(key, {}):
+                fields |= fixture_fields([value], properties[key], prefix + key + '.')
+    return fields
+
+
+class OptionReachabilityTests(unittest.TestCase):
+    """T2: every installer option is reachable from every config surface,
+    or named in that surface's UNREACHABLE allowlist."""
+
+    def surfaces(self):
+        return {'LocalInstallation (install_config)': set().union(*map(local_config_options, LOCAL_DOCUMENTS)),
+                'openshift-beta install (openshift_up.installer_args)': openshift_options(),
+                'quickstart (install.json + cli_options)': quickstart_options()}
+
+    def test_every_installer_option_is_reachable_or_named_as_a_gap(self):
+        options = set(installer_options())
+        for surface, reached in self.surfaces().items():
+            allowlist = UNREACHABLE[surface]
+            with self.subTest(surface=surface):
+                self.assertLessEqual(reached, options, 'The surface emits options install.py does not have')
+                self.assertEqual(sorted(options - reached - set(allowlist)), [],
+                                 'Installer options this surface cannot reach: map them, or name each gap in '
+                                 'UNREACHABLE with its reason (docs/architecture/installation-modes.md)')
+                self.assertEqual(sorted(set(allowlist) & reached), [],
+                                 'Now reachable: delete these UNREACHABLE entries')
+                self.assertEqual(sorted(set(allowlist) - options), [],
+                                 'install.py no longer has these options: delete the entries')
+
+    def test_the_fixtures_cover_every_field_of_each_surface(self):
+        # Otherwise a new config field, nested ones included, would not be
+        # exercised by the test above.
+        local = json.loads((ROOT / 'spec/local-install.schema.json').read_text())
+        self.assertEqual(fixture_fields(LOCAL_DOCUMENTS, local), schema_fields(local))
+        beta = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())['properties']
+        self.assertEqual(fixture_fields([OPENSHIFT_INSTALL], beta['install']), schema_fields(beta['install']))
+        route = beta['console']['properties']['route']
+        self.assertEqual(fixture_fields([OPENSHIFT_ROUTE], route),
+                         schema_fields(route) - {'prepare', 'members'})   # up's own Route preparation, not installer options
+        self.assertEqual(fixture_fields([OPENSHIFT_STORAGE], beta['storage']), schema_fields(beta['storage']))
+        self.assertEqual(set(QUICKSTART_ANSWERS) | {'release', 'allowReleaseMismatch', 'resolvedRevision', 'recorded',
+                                                    'modelPreset', 'modelUrl', 'generateManifest'},
+                         set(install_quickstart.REQUIRED) | set(install_quickstart.OPTIONAL))
+
+    def test_a_fixture_missing_a_nested_field_is_caught(self):
+        install_schema = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())['properties']['install']
+        fixture = copy.deepcopy(OPENSHIFT_INSTALL)
+        del fixture['dependencyCacheWarm']['enabled']
+        self.assertEqual(schema_fields(install_schema) - fixture_fields([fixture], install_schema),
+                         {'dependencyCacheWarm.enabled'})
+        # A free-form map (no declared properties) contributes only its key.
+        self.assertIn('tektonCINodeSelector', fixture_fields([fixture], install_schema))
+        self.assertNotIn('tektonCINodeSelector.node-role.kubernetes.io/worker', fixture_fields([fixture], install_schema))
+
+    def test_the_fixtures_are_valid_documents_of_their_schemas(self):
+        # Field names alone do not prove the fixtures exercise valid values.
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
+        local = json.loads((ROOT / 'spec/local-install.schema.json').read_text())
+        for document in LOCAL_DOCUMENTS:
+            with self.subTest(document=document['platform']):
+                jsonschema.Draft202012Validator(local).validate(document)
+        beta = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())
+        for config in openshift_configurations():
+            config = {key: value for key, value in config.items() if key != 'refreshModelCredential'}
+            with self.subTest(installerIdentity=config['installerIdentity']['mode']):
+                jsonschema.Draft202012Validator(beta).validate(config)
+
+
+# --- T4: defaults parity ----------------------------------------------------
+
+# Where the installation goes, not what it does: these differ by platform
+# and front door by design (target, provisioning, the document itself).
+TARGET_OPTIONS = {'command', 'config', 'platform', 'cluster', 'kubeconfig', 'context', 'provider', 'workers',
+                  'runtime_class', 'admin_group', 'admin_user', 'project_manifest', 'model_upstream', 'images'}
+# option -> why its effective default differs between front doors today.
+# Step 5 (unified defaults) deletes entries.
+DEFAULT_DIFFERENCES = {
+    'admission_feedback': 'F4: on whenever publication is on in openshift up (BOOLEAN_DEFAULTS) and quickstart '
+                          'delivery; off in raw local',
+    'flow_console': 'quickstart turns the flow console on with the delivery profile; local and openshift up keep it off',
+    'dependency_cache_warm_seconds': 'F4: openshift up warms the dependency cache with dependencyCacheAuto (#1184); '
+                                     'local keeps it off',
+    'dependency_cache_warm_ci_seconds': 'idem: the warm CI cache wait that openshift up passes with it',
+    'images': 'quickstart defaults to the signed lock of the checkout\'s own commit (#1123); local and openshift up '
+              'to the committed lock',
+}
+CHECKOUT_LOCK = '<the signed image lock of the installer checkout commit>'
+
+
+def normalised(options):
+    return {key: (str(Path(value).resolve()) if isinstance(value, Path) else value) for key, value in options.items()}
+
+
+class DefaultsParityTests(unittest.TestCase):
+    """T4: one desired installation, the same effective options from each
+    front door, except DEFAULT_DIFFERENCES."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.upstream = self.directory / 'upstream.json'
+        self.upstream.write_text('{}')
+        shutil.copy(MANIFEST, self.directory / MANIFEST.name)
+
+    def local(self, extra=()):
+        """./install.sh local --config with the LocalInstallation fields of the
+        desired state; the rest of it as CLI flags."""
+        document = dict(LOCAL_BASE, provider='auto', projectManifest=MANIFEST.name, independentReview=True,
+                        reviewRepair=True, publication=True, merge=True,
+                        images=str(install.LOCAL / 'images.lock.json'))
+        path = self.directory / 'local.json'
+        path.write_text(json.dumps(document))
+        return effective_options(['local', '--config', str(path), '--model-upstream', str(self.upstream),
+                                  '--github-auth', 'gh-cli', *extra])
+
+    def quickstart(self):
+        """The local argv quickstart derives (collect, installation,
+        cli_options), as main runs it."""
+        args = install_quickstart.parser().parse_args([
+            '--yes', '--cluster', 'ai-sdlc-eval', '--profile', 'delivery', '--repository', MANIFEST_REPOSITORY,
+            '--project-manifest', str(MANIFEST), '--model-upstream', str(self.upstream)])
+        answers = install_quickstart.collect(args, interactive=False)
+        files = {key: Path(answers[key]) for key in install_quickstart.PATHS if answers.get(key)}
+        checkout = install_quickstart.checkout_images(answers)
+        # materialize resolves the checkout's signed lock over the network;
+        # the committed lock stands in for it here.
+        files.setdefault('images', install.LOCAL / 'images.lock.json')
+        path = self.directory / 'install.json'
+        path.write_text(json.dumps(install_quickstart.installation(answers, files, self.directory / MANIFEST.name)))
+        options = effective_options(['local', '--config', str(path)]
+                                    + install_quickstart.cli_options(answers, files, 'local'))
+        if checkout:
+            options['images'] = CHECKOUT_LOCK
+        return options
+
+    def openshift(self, **extra):
+        spec = {'repository': MANIFEST_REPOSITORY, 'profile': 'verification', 'projectManifest': str(MANIFEST),
+                'modelUpstream': str(self.upstream), 'githubAuth': 'gh-cli', 'independentReview': True,
+                'reviewRepair': True, 'publication': True, 'merge': True, **extra}
+        return effective_options(openshift_up.installer_args(openshift_config(spec), 'local'))
+
+    def differences(self, doors):
+        values = {name: normalised(options) for name, options in doors.items()}
+        keys = set().union(*values.values()) - TARGET_OPTIONS
+        found = {}
+        for key in sorted(keys):
+            seen = {name: options.get(key) for name, options in values.items()}
+            if len({json.dumps(v, sort_keys=True, default=str) for v in seen.values()}) > 1:
+                found[key] = seen
+        return found, {name: options.get('images') for name, options in values.items()}
+
+    def test_the_same_desired_state_has_the_same_defaults_from_every_front_door(self):
+        used = set()
+        delivery, images = self.differences({'local': self.local(), 'quickstart': self.quickstart(),
+                                             'openshift up': self.openshift()})
+        if len({str(v) for v in images.values()}) > 1:
+            delivery['images'] = images
+        # The dependency stations: quickstart does not offer them (T2).
+        stations = dict(tektonCI=True, repositoryManager={'mode': 'nexus', 'acceptTerms': True},
+                        dependencyCacheAuto=True)
+        dependencies, _ = self.differences({
+            'local': self.local(['--tekton-ci', '--repository-manager', 'nexus', '--repository-manager-accept-terms',
+                                 '--dependency-cache-auto']),
+            'openshift up': self.openshift(**stations)})
+        for name, found in (('delivery', delivery), ('dependency stations', dependencies)):
+            with self.subTest(desired=name):
+                unexplained = {key: seen for key, seen in found.items() if key not in DEFAULT_DIFFERENCES}
+                self.assertEqual(unexplained, {}, 'Front doors disagree on these defaults: unify them (step 5) or '
+                                 'add a DEFAULT_DIFFERENCES entry with its reason')
+                used |= set(found)
+        self.assertEqual(sorted(set(DEFAULT_DIFFERENCES) - used), [],
+                         'These defaults now agree: delete their DEFAULT_DIFFERENCES entries')
+
+
+# --- T5: the OpenShift DNS egress rule from one source ----------------------
+
+def dns_rules(documents):
+    """The OpenShift DNS egress rules of the NetworkPolicies in documents."""
+    rules = []
+    for document in documents:
+        if document and document.get('kind') == 'NetworkPolicy':
+            rules += [rule for rule in document['spec'].get('egress', []) if 'openshift-dns' in json.dumps(rule)]
+    return rules
+
+
+def text_documents(text):
+    return [d for d in yaml.safe_load_all(text) if d]
+
+
+def helm_rules():
+    return dns_rules(render_plan(openshift_up.installer_args(RENDER_SCENARIOS['maintenance'](), 'plan')))
+
+
+def tekton_ci_rules():
+    files = {name: (tekton_ci_install.CI_DIR / name).read_text() for name in tekton_ci_install.CI_FILES}
+    return dns_rules(text_documents(tekton_ci_install.openshift_ci_files(files)['network-policy.yaml']))
+
+
+def vulnerability_intake_rules():
+    texts = dict(vulnerability_intake_install.static_manifests('openshift'))
+    return dns_rules(text_documents(texts['network-policy.yaml']))
+
+
+def delivery_registry_rules():
+    selection = delivery_registry.select('internal', platform='openshift', namespace='ai-sdlc-production')
+    return [rule for rule in delivery_registry.network_policy(selection, openshift=True) if 'openshift-dns' in json.dumps(rule)]
+
+
+def ortelius_rules():
+    return dns_rules(text_documents((ROOT / 'deploy/inventory-remediation/ortelius/platform/openshift/dns.yaml').read_text()))
+
+
+def remediation_trigger_rules():
+    kustomization = yaml.safe_load((ROOT / 'deploy/inventory-remediation/trigger/openshift/kustomization.yaml').read_text())
+    operations = [op for patch_ in kustomization['patches'] for op in yaml.safe_load(patch_['patch'])]
+    return [op['value'] for op in operations if op['op'] == 'replace' and 'openshift-dns' in json.dumps(op['value'])]
+
+
+def production_role_rules():
+    """The route-exposure branch of the production role's module policy
+    template (the Jinja conditional lines are not YAML; the branch is)."""
+    text = (ROOT / 'deploy/ansible/local-evaluation/roles/production/templates/module.yaml.j2').read_text()
+    branches = [m.group(1) for m in re.finditer(r"\{% if ai_sdlc_production_exposure == 'route' %\}\n(.*?)\{% else %\}",
+                                                text, re.S) if 'openshift-dns' in m.group(1)]
+    rules = [rule for branch in branches for rule in yaml.safe_load(textwrap.dedent(branch))]
+    return [rule for rule in rules if 'openshift-dns' in json.dumps(rule)]
+
+
+# file -> (producer of the rule as data, how it produces it). Each must
+# render the same rule; step 11 collapses them into the platform profile.
+DNS_PRODUCERS = {
+    'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/templates/_helpers.tpl':
+        (helm_rules, 'Helm helper openshiftDNSEgress, rendered through the installer plan'),
+    'tools/openshift_manifests.py':
+        (tekton_ci_rules, 'regex rewrite of the committed kind rule (Tekton CI catalog, openshift_ci_files)'),
+    'tools/vulnerability_intake_install.py':
+        (vulnerability_intake_rules, 'the same regex rewrite, for the vulnerability intake (static_manifests)'),
+    'tools/delivery_registry.py':
+        (delivery_registry_rules, 'Python dict for the delivery push Task egress (network_policy)'),
+    'deploy/inventory-remediation/ortelius/platform/openshift/dns.yaml':
+        (ortelius_rules, 'demo stack Kustomize platform file (Ortelius)'),
+    'deploy/inventory-remediation/trigger/openshift/kustomization.yaml':
+        (remediation_trigger_rules, 'demo stack Kustomize JSON patch (remediation trigger)'),
+    'deploy/ansible/local-evaluation/roles/production/templates/module.yaml.j2':
+        (production_role_rules, 'Ansible production role Jinja template'),
+}
+# Files that name the OpenShift DNS peer without producing a rule.
+DNS_REFERENCES = {
+    'tools/openshift_admission.py': 'the restricted-v2 emulation that checks rendered rules (OPENSHIFT_DNS_*)',
+    'tools/tekton_ci_install.py': 'docstring and plan summary; the rule comes from openshift_manifests',
+    'deploy/inventory-remediation/ortelius/platform/openshift/kustomization.yaml': 'comment naming dns.yaml',
+    'runtime/k8s/deploy/kustomize/base/network-policy.yaml': 'comment in the legacy Kustomize tree (step 3 deletes it)',
+}
+DNS_SIGNATURE = re.compile(r'openshift-dns|daemonset-dns')
+# Tests and prose may name the peer freely.
+DNS_SCAN_EXCLUDED = re.compile(r'(^|/)(test_[^/]*\.py|tests/.*|docs/.*|[^/]*\.md)$')
+
+
+def repository_files():
+    try:
+        listed = subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-z'], capture_output=True, check=True,
+                                timeout=60).stdout.decode().split('\0')
+    except (OSError, subprocess.SubprocessError):
+        listed = [str(p.relative_to(ROOT)) for p in ROOT.rglob('*')
+                  if p.is_file() and not {'.git', 'node_modules'} & set(p.relative_to(ROOT).parts)]
+    return [name for name in listed if name and not DNS_SCAN_EXCLUDED.search(name)]
+
+
+class DnsRuleSingleSourceTests(unittest.TestCase):
+    """T5: a characterisation of the four (today seven) places that produce
+    the OpenShift DNS egress rule. They must agree, and a new copy fails."""
+
+    def test_every_producer_renders_the_same_rule(self):
+        rules = {}
+        for path, (producer, _) in DNS_PRODUCERS.items():
+            if producer is helm_rules and not HELM:
+                # The other producers are still compared; required in CI.
+                self.assertFalse(REQUIRE_RENDER, 'helm is required to render the chart\'s DNS rule')
+                continue
+            produced = producer()
+            with self.subTest(producer=path):
+                self.assertTrue(produced, path + ' no longer produces the OpenShift DNS rule: update DNS_PRODUCERS')
+            for rule in produced:
+                rules.setdefault(json.dumps(rule, sort_keys=True), []).append(path)
+        self.assertEqual(len(rules), 1, 'The OpenShift DNS egress rule differs between producers:\n'
+                         + '\n'.join('%s <- %s' % (rule, sorted(set(paths))) for rule, paths in rules.items()))
+        rule = json.loads(next(iter(rules)))
+        # The admission emulation checks the same peer and port.
+        self.assertEqual(rule['to'][0]['namespaceSelector']['matchLabels']['kubernetes.io/metadata.name'],
+                         openshift_admission.OPENSHIFT_DNS_NAMESPACE)
+        self.assertEqual({p['port'] for p in rule['ports']}, {openshift_admission.OPENSHIFT_DNS_PORT})
+        self.assertEqual((openshift_manifests.OPENSHIFT_DNS_NAMESPACE, openshift_manifests.OPENSHIFT_DNS_PORT),
+                         (openshift_admission.OPENSHIFT_DNS_NAMESPACE, openshift_admission.OPENSHIFT_DNS_PORT))
+
+    def test_no_unregistered_file_produces_the_rule(self):
+        found = set()
+        for name in repository_files():
+            try:
+                text = (ROOT / name).read_text()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if DNS_SIGNATURE.search(text):
+                found.add(name)
+        registered = set(DNS_PRODUCERS) | set(DNS_REFERENCES)
+        self.assertEqual(sorted(found - registered), [], 'New files name the OpenShift DNS peer: take the rule from '
+                         'an existing producer (step 11: the platform profile) or, if it only refers to it, add a '
+                         'DNS_REFERENCES entry with its reason')
+        self.assertEqual(sorted(registered - found), [],
+                         'Registered files no longer name the OpenShift DNS peer: delete their entries')
