@@ -65,7 +65,7 @@ low risk and behaviour-preserving.
 | # | Entry point | What it renders or applies | Config it reads | Code path |
 |---|---|---|---|---|
 | E1 | `./install.sh` (`install.sh:1-33`) | Bootstraps a checkout, then `exec python3 tools/install.py` | env `AI_SDLC_INSTALL_REF`, `AI_SDLC_SOURCE_DIR` | `tools/install.py:984-1052` dispatches the subcommands |
-| E2 | `install.sh plan \| local [--platform kind]` | Creates the kind cluster (`runtime/k8s/deploy/local/kind.yaml`, `install.py:1774`), installs the gVisor runtime (`deploy/local/offline-runtime/*`, `install.py:1935`), then runs `helm upgrade --install` of the runtime chart with `deploy/local/values.yaml` + `profiles/<profile>.json` + the image lock + generated values (`install.py:2155-2165`). Optionally: Tekton CI, vulnerability intake, repository manager, dependency proxy, delivery, console | CLI flags (about 100, `install.py:1055-1149`) or `--config` = `spec/local-install.schema.json` (`tools/install_config.py`) | `install.py:_main` |
+| E2 | `install.sh plan \| local [--platform kind]` | `plan` validates the options and prints a preview (a `helm template` of the runtime chart with the same value files) and returns before touching any cluster (`install.py:1623`, `:1698`). Only `local` creates the kind cluster (`runtime/k8s/deploy/local/kind.yaml`, `install.py:1774`), installs the gVisor runtime (`deploy/local/offline-runtime/*`, `install.py:1935`), then runs `helm upgrade --install` of the runtime chart with `deploy/local/values.yaml` + `profiles/<profile>.json` + the image lock + generated values (`install.py:2155-2165`). Optionally (`local`): Tekton CI, vulnerability intake, repository manager, dependency proxy, delivery, console | CLI flags (about 100, `install.py:1055-1149`) or `--config` = `spec/local-install.schema.json` (`tools/install_config.py`) | `install.py:_main` |
 | E3 | `install.sh plan \| local --platform openshift` | The same chart with `--set openshift.enabled=true` (`install.py:1458`, `:2163`) on an existing cluster (`openshift_install.connect`, `install.py:1751-1753`). The Tekton CI catalog is rewritten for OpenShift (`tekton_ci_install.openshift_ci_files`, `:749-828`) | CLI flags only: `install_config.py:47` refuses `platform: openshift` | `install.py` + `tools/openshift_install.py` |
 | E4 | `install.sh plan \| local --platform konflux` | The frozen Saferus supply-chain runtime | CLI or local-install config (`konflux`) | `install.py` + `konflux_runtime_install`, `build_runtime_install` |
 | E5 | `install.sh openshift up\|down\|status\|bridge-sync\|credentials` | OLM Subscriptions (Pipelines, sandboxed containers, KataConfig or a crun class), admin Group, installer ServiceAccount and roles, console Route prerequisites, production base image seed. Then it runs **E3** with derived flags, then the Ansible production role (`openshift_up.py:1-60`, `up()` `:3866`) | `spec/openshift-beta.schema.json` (`examples/openshift-beta.json`), hand-mapped to flags in `installer_args` (`openshift_up.py:1524-1588`) | `tools/openshift_up.py` (4958 lines), `openshift_installer_identity.py`, `openshift_bridge_egress.py`, `openshift_operator_credential.py` |
@@ -348,7 +348,7 @@ Separate artifacts are legitimate. Separate lock *formats* (`ai-sdlc.local-sno-l
 - **One config document** `ai-sdlc.io/install/v2`, `kind: Installation`:
   ```yaml
   target:            # which cluster; produced by provisioning or written by hand
-    platform: kind | openshift | kubernetes
+    platform: kind | openshift | kubernetes | konflux   # konflux: the frozen E4 path, kept as is
     kubeconfig: ./kubeconfig   # every platform, kind included
     context: admin
     storage: {storageClass: lvms-vg1, sharedStorageClass: nfs-rwx}
@@ -367,7 +367,9 @@ Separate artifacts are legitimate. Separate lock *formats* (`ai-sdlc.local-sno-l
   ```
   - `openshift-beta.json` becomes `platform: openshift` of the same document. Keep a v1 reader that
     converts during a deprecation window.
-  - `local-install.json` v1 converts to `target.platform: kind`.
+  - `local-install.json` v1 converts to `target.platform` with its own `platform` value: `kind` (the default)
+    stays `kind`, and `konflux` (for example `examples/saferus-konflux-frozen.local-install.json`) stays
+    `konflux`, so a converted document never changes its destination.
   - quickstart writes this document.
 
 ### 4.2 One rendering path
@@ -467,8 +469,14 @@ behaviour unless its description says otherwise.
     - `AI_SDLC_PLATFORM` env;
     - the delivery registry `internal` mode objects;
     - ingress policy-group selectors.
-  - Any other difference fails. A new template that forgets the platform profile, or a platform-only
-    feature added by accident, shows up as an unexplained diff.
+  - Any other difference fails. A new template that forgets the platform profile, or an unintended
+    platform-only feature, shows up as an unexplained diff.
+  - Empty containers are compared as values, so an OpenShift-only `- {}` rule (allow all) or an empty
+    `ingress: []` differs from an absent one.
+  - Limit: a diff cannot see a template that hard-codes the same value in both modes. A template that
+    pins `runAsUser` identically on kind and OpenShift, bypassing the platform profile, renders no
+    difference. A dedicated check covers that case: every `runAsUser`/`runAsGroup` in the OpenShift
+    rendering must be a reviewed pin (`OPENSHIFT_PINNED_IDENTITIES`).
 - **T2: Option reachability.**
   - For every option in the registry: if it is valid on platform P and is not marked
     `provisioning`/`credential-rotation`/`host`, it must be expressible in the installation document for
@@ -509,15 +517,20 @@ that no longer matches anything fails, so each later step deletes the entries it
   `openshift_up.installer_args` derives from an openshift-beta configuration. The kind side uses the same
   flags without the OpenShift-only ones (`KIND_EQUIVALENT`). The four scenarios are maintenance, delivery,
   delivery with the console Route, and the dependency stations. Differences are compared per object and
-  per field (`RENDER_FIELDS`, `OPENSHIFT_ONLY_OBJECTS`).
+  per field (`RENDER_FIELDS`, `OPENSHIFT_ONLY_OBJECTS`); an empty dict or list counts as a field value.
+  The OpenShift rendering may pin `runAsUser`/`runAsGroup` only where `OPENSHIFT_PINNED_IDENTITIES` names
+  the reason: PostgreSQL (uid 70), the model-gateway sidecar and, as a named gap, the verifier pod.
 - **T2** reads the options from `install.py`'s own parser and compares them with what each surface can
   emit:
   - `install_config` for every LocalInstallation field;
   - `installer_args` for every openshift-beta `install`, `console.route` and `storage` field;
   - quickstart's `install.json` plus `cli_options`.
 
-  The fixtures are checked against the schemas, so a new field is exercised. Today's gaps are named per
-  surface in `UNREACHABLE`.
+  The fixtures must set every property each schema declares, nested object properties included (for
+  example `dependencyCacheWarm.enabled` or `repositoryManager.egressCIDRs`), so a new field is exercised.
+  The fixtures are also validated against the JSON schemas with `jsonschema`, which
+  `tools/quality-requirements.txt` installs in the installer workflow; without it, that one test skips.
+  Today's gaps are named per surface in `UNREACHABLE`.
 - **T4** captures the effective option namespace of `install.py` for one desired installation, through
   `local --config`, quickstart (`collect`, `installation`, `cli_options`) and `openshift up`
   (`installer_args`). The differences in `DEFAULT_DIFFERENCES` are admission feedback, the flow console,

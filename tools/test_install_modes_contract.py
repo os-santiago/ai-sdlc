@@ -11,11 +11,13 @@ that no longer matches anything (a step that closes a gap deletes its entry).
 - T1 render equivalence: the runtime chart rendered from the values the
   installer itself assembles (install.py plan, through openshift_up's mapping
   for OpenShift) differs between kind and OpenShift only in RENDER_FIELDS and
-  the OPENSHIFT_ONLY_OBJECTS / KIND_ONLY_OBJECTS.
+  the OPENSHIFT_ONLY_OBJECTS / KIND_ONLY_OBJECTS, and the OpenShift rendering
+  pins a pod identity only where OPENSHIFT_PINNED_IDENTITIES says why.
 - T2 option reachability: every install.py option is reachable from the
   LocalInstallation document (install_config), the OpenShift beta install
   section (openshift_up.installer_args) and quickstart, or is named in that
-  surface's UNREACHABLE allowlist.
+  surface's UNREACHABLE allowlist. The fixtures set every (nested) schema
+  property and are valid documents of their schemas.
 - T4 defaults parity: the same desired installation yields the same
   effective options from local --config, quickstart and openshift up, except
   DEFAULT_DIFFERENCES.
@@ -202,8 +204,12 @@ def render_plan(argv):
 
 def flatten(value, path, out):
     """Leaf paths of a document. Lists of named items are keyed by name, and
-    JSON held in a string is expanded, so a difference names its field."""
-    if isinstance(value, dict):
+    JSON held in a string is expanded, so a difference names its field. An
+    empty dict or list is a leaf of its own: `- {}` in an egress list allows
+    all traffic, and must differ from an absent rule or an absent field."""
+    if isinstance(value, (dict, list)) and not value:
+        out[path] = '<empty %s>' % type(value).__name__
+    elif isinstance(value, dict):
         for key, item in value.items():
             flatten(item, path + '.' + str(key), out)
     elif isinstance(value, list):
@@ -267,6 +273,9 @@ RENDER_FIELDS = (
     ('NetworkPolicy', 'ai-sdlc-flow-console',
      r'\.spec\.(egress\[[23]\]\.(ports\[\d+\]\.(port|protocol)|to\[\d+\]\.ipBlock\.cidr)|ingress\[0\]\.(from\[\d+\]\.namespaceSelector\.matchLabels\..*|ports\[0\]\.(port|protocol)))',
      'console Route: proxy egress to the OAuth server and API CIDRs, ingress from the OpenShift router policy group'),
+    ('NetworkPolicy', 'ai-sdlc-flow-console', r'\.spec\.ingress',
+     'console Route: kind renders an empty ingress list (deny all; ./install.sh console port-forwards), so the '
+     'OpenShift router rule above replaces an empty container'),
 )
 # (object kind, namespace, name) regular expressions -> why only OpenShift
 # (or only kind) renders the object.
@@ -279,6 +288,21 @@ OPENSHIFT_ONLY_OBJECTS = (
      'console Route: members of --console-route-group may view the console (oauth-proxy SAR)'),
 )
 KIND_ONLY_OBJECTS = ()
+# (object kind, object name, field path) regular expressions -> why the
+# OpenShift rendering pins a pod identity instead of letting restricted-v2
+# assign one from the namespace range. Each entry must match a pin.
+OPENSHIFT_PINNED_IDENTITIES = (
+    ('StatefulSet', 'ai-sdlc-postgres', r'\.spec\.template\.spec\.securityContext\.(runAsUser|runAsGroup)',
+     'the PostgreSQL image owns its data directory as uid/gid 70; admitted by the nonroot-v2 SCC binding '
+     '(templates/openshift.yaml)'),
+    ('Deployment', 'ai-sdlc-(worker|verifier)',
+     r'\.spec\.template\.spec\.containers\[model-gateway\]\.securityContext\.(runAsUser|runAsGroup)',
+     'the model-gateway sidecar runs as uid 1000 in both modes (deployment.yaml, verification.yaml); admitted by '
+     'nonroot-v2; step 11 moves the pin into the platform profile'),
+    ('Deployment', 'ai-sdlc-verifier', r'\.spec\.template\.spec\.securityContext\.(runAsUser|runAsGroup)',
+     'GAP: verification.yaml pins the verifier pod to uid 1000 in both modes, unlike the other release-namespace '
+     'Deployments (runAsNonRoot only); admitted by nonroot-v2; step 11 routes it through the platform profile'),
+)
 
 
 def matches(entry, *values):
@@ -304,11 +328,15 @@ def explain(fields, openshift_only, kind_only):
 
 
 @functools.lru_cache(maxsize=None)
+def scenario_renders(name):
+    """(kind documents, OpenShift documents) of a render scenario."""
+    openshift_argv = openshift_up.installer_args(RENDER_SCENARIOS[name](), 'plan')
+    return render_plan(kind_equivalent(openshift_argv)), render_plan(openshift_argv)
+
+
+@functools.lru_cache(maxsize=None)
 def scenario_differences(name):
-    config = RENDER_SCENARIOS[name]()
-    openshift_argv = openshift_up.installer_args(config, 'plan')
-    kind_argv = kind_equivalent(openshift_argv)
-    return render_differences(render_plan(kind_argv), render_plan(openshift_argv))
+    return render_differences(*scenario_renders(name))
 
 
 class RenderEquivalenceTests(unittest.TestCase):
@@ -340,6 +368,44 @@ class RenderEquivalenceTests(unittest.TestCase):
         stray[0]['data']['A'] = '2'
         self.assertEqual(explain(*render_differences(documents('kind'), stray))[0],
                          ['ConfigMap/ai-sdlc-config .data.A', 'only OpenShift renders Secret x/y'])
+
+    def test_an_added_empty_rule_or_field_is_a_difference(self):
+        # `- {}` appended to an egress list allows all traffic; an empty
+        # container must not be indistinguishable from an absent one.
+        def policy(egress, **spec):
+            return [{'kind': 'NetworkPolicy', 'metadata': {'namespace': 'ai-sdlc-runtime', 'name': 'p'},
+                     'spec': dict(spec, egress=egress)}]
+
+        rule = {'to': [{'ipBlock': {'cidr': '203.0.113.0/24'}}]}
+        self.assertEqual(explain(*render_differences(policy([rule]), policy([rule, {}])))[0],
+                         ['NetworkPolicy/p .spec.egress[1]'])
+        self.assertEqual(explain(*render_differences(policy([rule]), policy([rule], ingress=[])))[0],
+                         ['NetworkPolicy/p .spec.ingress'])
+        self.assertEqual(explain(*render_differences(policy([rule]), policy([rule], podSelector={})))[0],
+                         ['NetworkPolicy/p .spec.podSelector'])
+        self.assertEqual(flatten({'a': {}, 'b': [], 'c': [{}]}, '', {}),
+                         {'.a': '<empty dict>', '.b': '<empty list>', '.c[0]': '<empty dict>'})
+
+    def test_the_openshift_render_pins_only_reviewed_pod_identities(self):
+        # A template that pins runAsUser/runAsGroup identically in both modes,
+        # bypassing the platform profile, renders no kind/OpenShift difference;
+        # on OpenShift restricted-v2 must assign it, so name every pin here.
+        require_helm(self)
+        used, unexplained = set(), []
+        for name in RENDER_SCENARIOS:
+            for document in scenario_renders(name)[1]:
+                for path in flatten(document, '', {}):
+                    if not re.search(r'\.securityContext\.(runAsUser|runAsGroup)$', path):
+                        continue
+                    key = (document['kind'], document['metadata']['name'], path)
+                    entry = next((e for e in OPENSHIFT_PINNED_IDENTITIES if matches(e, *key)), None)
+                    if entry is None:
+                        unexplained.append('%s/%s %s' % key)
+                    used.add(entry)
+        self.assertEqual(sorted(set(unexplained)), [], 'The OpenShift render pins these pod identities: route '
+                         'them through the platform profile, or add an OPENSHIFT_PINNED_IDENTITIES entry with its reason')
+        self.assertEqual([e for e in OPENSHIFT_PINNED_IDENTITIES if e not in used], [],
+                         'Pinned identity entries no longer needed: delete them')
 
     def test_the_kind_side_drops_only_reviewed_openshift_options(self):
         argv = openshift_up.installer_args(RENDER_SCENARIOS['delivery, console route, shared storage class'](), 'plan')
@@ -524,6 +590,29 @@ UNREACHABLE = {
 }
 
 
+def schema_fields(schema, prefix=''):
+    """Dotted paths of every property a JSON schema object declares, into
+    nested objects that declare properties of their own."""
+    fields = set()
+    for key, item in schema.get('properties', {}).items():
+        fields.add(prefix + key)
+        if isinstance(item, dict) and 'properties' in item:
+            fields |= schema_fields(item, prefix + key + '.')
+    return fields
+
+
+def fixture_fields(documents, schema, prefix=''):
+    """The same dotted paths, as set by the fixture documents."""
+    fields = set()
+    properties = schema.get('properties', {})
+    for document in documents:
+        for key, value in document.items():
+            fields.add(prefix + key)
+            if isinstance(value, dict) and 'properties' in properties.get(key, {}):
+                fields |= fixture_fields([value], properties[key], prefix + key + '.')
+    return fields
+
+
 class OptionReachabilityTests(unittest.TestCase):
     """T2: every installer option is reachable from every config surface,
     or named in that surface's UNREACHABLE allowlist."""
@@ -548,17 +637,45 @@ class OptionReachabilityTests(unittest.TestCase):
                                  'install.py no longer has these options: delete the entries')
 
     def test_the_fixtures_cover_every_field_of_each_surface(self):
-        # Otherwise a new config field would not be exercised by the test above.
+        # Otherwise a new config field, nested ones included, would not be
+        # exercised by the test above.
         local = json.loads((ROOT / 'spec/local-install.schema.json').read_text())
-        self.assertEqual(set().union(*LOCAL_DOCUMENTS), set(local['properties']))
+        self.assertEqual(fixture_fields(LOCAL_DOCUMENTS, local), schema_fields(local))
         beta = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())['properties']
-        self.assertEqual(set(OPENSHIFT_INSTALL), set(beta['install']['properties']))
-        self.assertEqual(set(OPENSHIFT_ROUTE), set(beta['console']['properties']['route']['properties'])
-                         - {'prepare', 'members'})   # up's own Route preparation, not installer options
-        self.assertEqual(set(OPENSHIFT_STORAGE), set(beta['storage']['properties']))
+        self.assertEqual(fixture_fields([OPENSHIFT_INSTALL], beta['install']), schema_fields(beta['install']))
+        route = beta['console']['properties']['route']
+        self.assertEqual(fixture_fields([OPENSHIFT_ROUTE], route),
+                         schema_fields(route) - {'prepare', 'members'})   # up's own Route preparation, not installer options
+        self.assertEqual(fixture_fields([OPENSHIFT_STORAGE], beta['storage']), schema_fields(beta['storage']))
         self.assertEqual(set(QUICKSTART_ANSWERS) | {'release', 'allowReleaseMismatch', 'resolvedRevision', 'recorded',
                                                     'modelPreset', 'modelUrl', 'generateManifest'},
                          set(install_quickstart.REQUIRED) | set(install_quickstart.OPTIONAL))
+
+    def test_a_fixture_missing_a_nested_field_is_caught(self):
+        install_schema = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())['properties']['install']
+        fixture = copy.deepcopy(OPENSHIFT_INSTALL)
+        del fixture['dependencyCacheWarm']['enabled']
+        self.assertEqual(schema_fields(install_schema) - fixture_fields([fixture], install_schema),
+                         {'dependencyCacheWarm.enabled'})
+        # A free-form map (no declared properties) contributes only its key.
+        self.assertIn('tektonCINodeSelector', fixture_fields([fixture], install_schema))
+        self.assertNotIn('tektonCINodeSelector.node-role.kubernetes.io/worker', fixture_fields([fixture], install_schema))
+
+    def test_the_fixtures_are_valid_documents_of_their_schemas(self):
+        # Field names alone do not prove the fixtures exercise valid values.
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
+        local = json.loads((ROOT / 'spec/local-install.schema.json').read_text())
+        for document in LOCAL_DOCUMENTS:
+            with self.subTest(document=document['platform']):
+                jsonschema.Draft202012Validator(local).validate(document)
+        beta = json.loads((ROOT / 'spec/openshift-beta.schema.json').read_text())
+        for config in openshift_configurations():
+            config = {key: value for key, value in config.items() if key != 'refreshModelCredential'}
+            with self.subTest(installerIdentity=config['installerIdentity']['mode']):
+                jsonschema.Draft202012Validator(beta).validate(config)
 
 
 # --- T4: defaults parity ----------------------------------------------------
