@@ -23,7 +23,11 @@ the wall time and the evaluation cell (release, image lock digest and model
 alias).
 
 Nothing is dropped: a flow still in progress, or a console flow or execution
-outside the evaluation set, is listed as its own row. The output depends only
+outside the evaluation set, is listed as its own row. Only `--repository`
+drops: the console flows, work lanes and measured executions of every other
+repository, counted under `scope` (present only when it dropped any), so a
+cluster that keeps serving other repositories can be measured without their
+flows in the report. The output depends only
 on the inputs, so the same inputs give byte-identical files. Pure standard
 library; `--fetch-console` reads `/api/factory` and `/api/work` through
 `kubectl` (the API server's service proxy first, then a port-forward) and
@@ -437,12 +441,16 @@ def current(factory, battery):
         return False
 
 
-def build(batteries, measure=None, factory=None, work=None, seeded=(), model_alias=None, release=None, unreadable=()):
+def build(batteries, measure=None, factory=None, work=None, seeded=(), model_alias=None, release=None, unreadable=(),
+          repository=None):
     """The report from parsed inputs.
 
     batteries is a list of (name, digest, report); measure, factory and work
     are (name, digest, document) or None; seeded is a list of (key, expect),
-    expect being None when the seed does not say."""
+    expect being None when the seed does not say. repository, when given,
+    scopes the console and measure entries to that repository (compared
+    case-insensitively): those of any other repository are dropped and
+    counted, never listed."""
     cell = {'modelAlias': None, 'release': None, 'lockDigest': None, 'corpus': None}
     recorded = {field: [] for field in cell}
     trials, sources, corpus_seeds = [], [], []
@@ -450,6 +458,18 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
                     and isinstance(report.get('repository'), str)}
     if len(repositories) > 1:
         raise ValueError('battery reports from different repositories (%s); report one cell at a time' % ', '.join(sorted(repositories)))
+    scope = repository.lower() if repository is not None else None
+    if scope is not None:
+        if repositories and repositories != {scope}:
+            raise ValueError('--repository %s is not the batteries\' repository %s' % (repository, ', '.join(sorted(repositories))))
+        for key, _ in seeded:
+            if KEY.match(key).group(1).lower() != scope:
+                raise ValueError('--seeded %s is outside --repository %s' % (key, repository))
+    dropped = {'factoryFlows': 0, 'workLanes': 0, 'measureExecutions': 0}
+
+    def foreign(name):
+        """An entry that names a repository other than the scope."""
+        return scope is not None and isinstance(name, str) and name != '' and name.lower() != scope
     for name, digest, report in batteries:
         check_battery(report, name)
         installation = report.get('installation') if isinstance(report.get('installation'), dict) else {}
@@ -516,6 +536,9 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
                         'flows': (document.get('yield') or {}).get('flows'), 'flowsListed': len(flows)})
         seen = {}
         for flow in flows:
+            if foreign(flow.get('repository')):
+                dropped['factoryFlows'] += 1
+                continue
             key = key_of(flow.get('repository'), flow.get('issue'))
             if key is None:
                 unjoined['factoryFlows'] += 1
@@ -530,6 +553,9 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
         sources.append({'kind': 'work', 'name': name, 'sha256': digest})
         seen = {}
         for lane, split in sorted((document.get('lanes') or {}).items()):
+            if KEY.match(lane) and foreign(KEY.match(lane).group(1)):
+                dropped['workLanes'] += 1
+                continue
             if not KEY.match(lane) or not isinstance(split, dict):
                 unjoined['workLanes'] += 1
                 continue
@@ -544,6 +570,9 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
                         'observedAt': document.get('observedAt')})
         grouped = {}
         for execution in document.get('executionList') or []:
+            if foreign(execution.get('repository')):
+                dropped['measureExecutions'] += 1
+                continue
             key = key_of(execution.get('repository'), number(execution.get('issueNumber')))
             if key is None:
                 unjoined['measureExecutions'] += 1
@@ -623,6 +652,10 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
         'unjoined': unjoined,
         'sources': sources,
     }
+    # Only when something was dropped, so a cell that serves one repository
+    # (a disposable kind cluster) reports byte-identically with or without it.
+    if any(dropped.values()):
+        report['scope'] = {'repository': repository, 'dropped': dropped}
     # A resumed run: an interrupted battery's report joined with the battery
     # that ran again. Each row is scored by its latest run, so its attempts
     # alone would hide the earlier runs' attempts; the rows count every run.
@@ -882,6 +915,10 @@ def markdown(report):
     lines += ['| %s | %s | `%s` |' % (src['kind'], cell(src['name']), src['sha256']) for src in report['sources']]
     lines += ['', 'Not joinable on repository#issue: %d factory flows, %d work lanes, %d measured executions.' % (
         u['factoryFlows'], u['workLanes'], u['measureExecutions'])]
+    if report.get('scope'):
+        x = report['scope']['dropped']
+        lines.append('Scoped to %s: dropped %d factory flows, %d work lanes and %d measured executions of other repositories.' % (
+            cell(report['scope']['repository']), x['factoryFlows'], x['workLanes'], x['measureExecutions']))
     for src in report['sources']:
         if src['kind'] == 'factory' and isinstance(src['flows'], int) and src['flowsListed'] < src['flows']:
             lines.append('The factory listed only its newest %d of %d flows; older flows are missing here.' % (src['flowsListed'], src['flows']))
@@ -945,6 +982,12 @@ def fetch_console(kubectl, kubeconfig, path, namespace=NAMESPACE, run=subprocess
 # -- command line -------------------------------------------------------------------
 
 
+def repository_name(value):
+    if not KEY.match((value or '') + '#1'):
+        raise argparse.ArgumentTypeError('expected OWNER/NAME, got %r' % value)
+    return value
+
+
 def alias(value):
     if not MODEL_ALIAS.match(value):
         raise argparse.ArgumentTypeError('expected a short lowercase label such as local-llama or agent-cli')
@@ -981,6 +1024,9 @@ def main(argv=None, fetch=fetch_console):
     parser.add_argument('--unreadable-battery', type=Path, action='append', default=[],
                         help='A battery report that cannot be read (for example cut by an interrupted write): named in '
                              'the report, which is then marked resumed (repeatable)')
+    parser.add_argument('--repository', type=repository_name, metavar='OWNER/NAME',
+                        help='Drop the console flows, work lanes and measured executions of every other repository '
+                             '(a cluster shared with live flows); must be the batteries\' and the seeds\' repository')
     parser.add_argument('--output', type=Path, required=True, help='Directory for eval-report.json and eval-report.md')
     args = parser.parse_args(argv)
     if args.fetch_console and (args.factory or args.work):
@@ -1002,7 +1048,7 @@ def main(argv=None, fetch=fetch_console):
         batteries = [load(p) for p in args.battery]
         loaded = {name: load(getattr(args, name)) if getattr(args, name) else None for name in ('measure', 'factory', 'work')}
         report = build(batteries, seeded=args.seeded, model_alias=args.model_alias, release=args.release,
-                       unreadable=[p.name for p in args.unreadable_battery], **loaded)
+                       unreadable=[p.name for p in args.unreadable_battery], repository=args.repository, **loaded)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     text, md = render(report)

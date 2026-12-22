@@ -61,7 +61,7 @@
             if ai_sdlc_eval_console_stat.results | selectattr('stat.exists') | list | length == 2
             else ['--fetch-console', '--kubectl', ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig])
          + (ai_sdlc_eval_issues | ai_sdlc_seeded_args(ai_sdlc_eval_repository))
-         + ['--output', ai_sdlc_eval_report_dir] }}
+         + ['--repository', ai_sdlc_eval_repository, '--output', ai_sdlc_eval_report_dir] }}
     chdir: "{{ ai_sdlc_run_dir }}"
   environment: "{{ ai_sdlc_environment }}"
   changed_when: true
