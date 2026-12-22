@@ -328,7 +328,8 @@ class ClusterUnsentRetryTests(unittest.TestCase):
         cluster = openshift_up.Cluster(config, {'kubectl': 'kubectl'}, sleep=sleep, clock=lambda: now[0])
         cluster.deadlines.append(108)
         with mock.patch.object(install.subprocess, 'run', side_effect=[result(1, err=DNS)] * 6) as sub, \
-                redirect_stderr(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+                redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, r'^Cannot create Pod \(kubectl exit 1\): '
+                                                                        r'.*server misbehaving'):
             cluster.create({'kind': 'Pod'})
         # 100+2 and 102+5 fit before 108; 107+10 does not.
         self.assertEqual((sub.call_count, sleeps), (3, [2, 5]))
@@ -339,6 +340,6 @@ class ClusterUnsentRetryTests(unittest.TestCase):
         self.assertIs(other.deadlines, cluster.deadlines)
         now[0], sleeps[:] = 104, []
         with mock.patch.object(install.subprocess, 'run', side_effect=[result(1, err=DNS)] * 6) as sub, \
-                redirect_stderr(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+                redirect_stderr(io.StringIO()), self.assertRaises(ValueError):
             other.create({'kind': 'Pod'})
         self.assertEqual((sub.call_count, sleeps), (2, [2]))
