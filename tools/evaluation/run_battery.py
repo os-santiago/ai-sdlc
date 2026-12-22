@@ -40,9 +40,10 @@ Schema 3 adds, all additively:
     and verifier (review) gateways in the attempt window: prompt and
     completion tokens, how many calls carried estimated counts, none, or
     guard retries, and `tokensComplete=false` (with `tokensIncomplete`
-    reasons) when a log is unreadable, a gateway restarted, a guard retried
-    or the gateway logged no calls the journal shows; and the review model
-    calls journaled for the issue.
+    reasons) when a log is unreadable, a gateway restarted, a guard retried,
+    the gateway retried a transient upstream failure (`transientRetries`,
+    `retriedStatus`, `retryWaitSeconds`) or the gateway logged no calls the
+    journal shows; and the review model calls journaled for the issue.
 """
 import argparse
 from collections import Counter
@@ -85,11 +86,19 @@ REPAIR_FORWARDED = 'forwarded'
 # generation, the verifier's serves independent review.
 GATEWAYS = (('generation', 'worker'), ('review', 'verifier'))
 GATEWAY_CONTAINER = 'model-gateway'
-# model-call fields set when a guard re-asked the upstream (model_adapters.py),
-# or when the gateway attempted the call again after a transient upstream
-# failure (`retried`, model_gateway.py): only the last response's tokens are
-# logged.
-GUARD_RETRIES = ('degenerateRetries', 'rewriteRetries', 'copyRetries', 'deleteRetries', 'retried')
+# model-call fields set when a guard re-asked the upstream (model_adapters.py):
+# only the last response's tokens are logged.
+GUARD_RETRIES = ('degenerateRetries', 'rewriteRetries', 'copyRetries', 'deleteRetries')
+# The gateway's transient upstream retry fields (model_gateway.py log_call,
+# upstream_policy.py): how many times one call was attempted again after a
+# transient failure (`retried`, 1 to TRANSIENT_RETRIES), the first failed
+# attempt's HTTP status (`retriedStatus`) and the seconds waited between
+# attempts (`retryWaitSeconds`). Kept apart from the guard retries: a rate
+# limit is the upstream's doing, a guard retry the model's. A failed attempt's
+# tokens, if the upstream spent any, are not logged either.
+TRANSIENT_RETRY = 'retried'
+TRANSIENT_RETRIES_MAX = 16
+RETRY_WAIT_MAX = 3600
 
 
 RETRY_DELAYS = (5, 15, 45)
@@ -430,16 +439,30 @@ def aggregate_tokens(events):
     """Token totals of model-call events. A call that reported no counts (a
     failed call, or an adapter without usage) is counted in `withoutUsage`;
     a call whose counts were estimated, not reported by the upstream, in
-    `estimatedCalls`."""
-    totals = {'calls': 0, 'prompt': 0, 'completion': 0, 'estimatedCalls': 0, 'withoutUsage': 0, 'failedCalls': 0, 'retriedCalls': 0}
+    `estimatedCalls`. `retriedCalls` counts calls a guard re-asked;
+    `transientRetries` sums the gateway's retries after a transient upstream
+    failure, `retriedStatus` counts the retried calls by their first failed
+    attempt's HTTP status (for example {"429": 2}) and `retryWaitSeconds`
+    sums the seconds waited between attempts."""
+    totals = {'calls': 0, 'prompt': 0, 'completion': 0, 'estimatedCalls': 0, 'withoutUsage': 0, 'failedCalls': 0, 'retriedCalls': 0,
+              'transientRetries': 0, 'retriedStatus': {}, 'retryWaitSeconds': 0.0}
     for event in events:
         totals['calls'] += 1
         if event.get('outcome') != 'ok':
             totals['failedCalls'] += 1
         if any(type(event.get(key)) is int and event[key] > 0 for key in GUARD_RETRIES):
-            # A guard (or a transient-failure retry) re-asked the upstream; the event counts only
-            # the last response, so the earlier tokens are missing.
+            # A guard re-asked the upstream; the event counts only the last
+            # response, so the earlier tokens are missing.
             totals['retriedCalls'] += 1
+        retried = event.get(TRANSIENT_RETRY)
+        if type(retried) is int and 0 < retried <= TRANSIENT_RETRIES_MAX:
+            totals['transientRetries'] += retried
+            status = event.get('retriedStatus')
+            if type(status) is int and 100 <= status <= 599:
+                totals['retriedStatus'][str(status)] = totals['retriedStatus'].get(str(status), 0) + 1
+        wait = event.get('retryWaitSeconds')
+        if type(wait) in (int, float) and 0 < wait <= RETRY_WAIT_MAX:
+            totals['retryWaitSeconds'] = round(totals['retryWaitSeconds'] + wait, 1)
         prompt, completion = count(event.get('promptTokens')), count(event.get('completionTokens'))
         if prompt is None or completion is None:
             totals['withoutUsage'] += 1
@@ -449,7 +472,24 @@ def aggregate_tokens(events):
         if event.get('estimated') is not False:
             # A count without an explicit estimated=false is not trusted as exact.
             totals['estimatedCalls'] += 1
+    totals['retriedStatus'] = dict(sorted(totals['retriedStatus'].items()))
     return totals
+
+
+def merge_tokens(totals):
+    """The sum of aggregate_tokens results (one per gateway)."""
+    total = aggregate_tokens([])
+    for part in totals:
+        for key in total:
+            if key == 'retriedStatus':
+                for status, calls in part[key].items():
+                    total[key][status] = total[key].get(status, 0) + calls
+            elif key == 'retryWaitSeconds':
+                total[key] = round(total[key] + part[key], 1)
+            else:
+                total[key] += part[key]
+    total['retriedStatus'] = dict(sorted(total['retriedStatus'].items()))
+    return total
 
 
 def changed(before, after, name):
@@ -466,7 +506,9 @@ def collect_tokens(runtime, before, since, until, start=None):
     and why they are incomplete: `unreadable` when a gateway's containers or
     a log could not be read, `restart:<gateway>` when a container restarted
     or was replaced (its earlier log is gone), `guard-retries` when a guard
-    re-asked the upstream (earlier responses are not logged)."""
+    re-asked the upstream (earlier responses are not logged), and
+    `transient-retries` when the gateway attempted a call again after a
+    transient upstream failure (a failed attempt's spend is not logged)."""
     after = gateway_snapshot(runtime)
     complete, restarted = before is not None and after is not None, []
     by_gateway = {}
@@ -492,14 +534,13 @@ def collect_tokens(runtime, before, since, until, start=None):
     for name, _ in GATEWAYS:
         if final is not None and name not in restarted and ((after or {}).get(name) or (final or {}).get(name)) and changed(after, final, name):
             restarted.append(name)
-    total = aggregate_tokens([])
-    for totals in by_gateway.values():
-        for key in total:
-            total[key] += totals[key]
+    total = merge_tokens(by_gateway.values())
     total['byGateway'] = by_gateway
     incomplete = ([] if complete else ['unreadable']) + ['restart:' + name for name in restarted]
     if total['retriedCalls']:
         incomplete.append('guard-retries')
+    if total['transientRetries']:
+        incomplete.append('transient-retries')
     return total, incomplete, restarted
 
 
