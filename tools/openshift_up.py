@@ -2031,7 +2031,8 @@ class Cluster:
         and never past the innermost wait's deadline: the API server rejected
         the request, so nothing was created and a retry cannot duplicate it."""
         meta = item.get('metadata') or {}
-        what = item.get('kind', 'object') + ' ' + '/'.join(filter(None, (meta.get('namespace'), meta.get('name'))))
+        what = ' '.join(filter(None, (item.get('kind', 'object'),
+                                      '/'.join(filter(None, (meta.get('namespace'), meta.get('name')))))))
         safe = item.get('kind') != 'Secret'
         limit = min([self.clock() + WEBHOOK_UNAVAILABLE_SECONDS] + self.deadlines)
         while True:
