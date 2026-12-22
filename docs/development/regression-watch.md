@@ -49,8 +49,9 @@ The battery reuses the [M4 evaluation kit](../roadmap.md#m4-evaluation-kit-and-e
 
 ## Metrics
 
-Positive outcomes are reported per model cell, never as a pooled rate (see the
-honesty rule in [evaluate.md](../evaluate.md)).
+Positive outcomes are reported per model cell with intervals, never as a single
+rate, as [evaluate.md](../evaluate.md) requires. `inconclusive` never counts as
+safe.
 
 | Metric | How it is reported |
 | --- | --- |
