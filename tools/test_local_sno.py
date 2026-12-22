@@ -1058,7 +1058,14 @@ class HandoffTest(unittest.TestCase):
             # down never deletes it: no step, a kept note naming it.
             steps = sno.down_plan()
             self.assertFalse(any(str(target) in label for label, _ in steps))
-            self.assertTrue(any(str(target) in note and "delete it yourself" in note for note in sno.kept))
+            notes = [note for note in sno.kept if str(target) in note]
+            self.assertEqual(len(notes), 1)
+            # Only the historical creation is known: no ownership, credential or
+            # unconditional deletion claim about what is there now.
+            self.assertIn("not verified", notes[0])
+            self.assertIn("if it is still this cluster's kubeconfig", notes[0])
+            self.assertNotIn("delete it yourself", notes[0])
+            self.assertTrue(any("NOT verified" in line and "0600" not in line for line in host.lines))
             for _, action in steps:
                 action()
             self.assertEqual(target.read_text(), "the user's own edit\n")

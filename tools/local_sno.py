@@ -1109,8 +1109,9 @@ class LocalSno:
         recorded = self.created().get("user_kubeconfigs", {})
         if os.path.lexists(target):
             if recorded.get(str(target)) == user:
-                self.log(f"{target} exists (created earlier by local-sno); it is left as is, delete it for a "
-                         "fresh copy")
+                self.log(f"{target}: local-sno created a copy at this path earlier; it is left as is and NOT "
+                         "verified (it may have been changed or replaced since): check it is this cluster's "
+                         "kubeconfig before using it, or remove it for a fresh copy")
                 return target
             raise SnoError(f"{target} exists and was not created by local-sno; it is left in place")
         if self.host.dry_run:
@@ -1123,8 +1124,9 @@ class LocalSno:
         if result.returncode != 0:
             raise SnoError(f"creating {target} as {user} failed ({result.returncode}); nothing was written there")
         # Recorded only after the no-clobber creation succeeded: the record
-        # lets a rerun reuse the copy and `down` name it, never delete it.
+        # lets a rerun reuse the path and `down` name it, never delete it.
         self.record("user_kubeconfigs", dict(recorded, **{str(target): user}))
+        self.log(f"created {target} (0600, owned by {user})")
         return target
 
     def openshift_up_fragment(self, kubeconfig: Path, context: str) -> dict:
@@ -1163,7 +1165,7 @@ class LocalSno:
         user = invoking_user()
         if user:
             try:
-                self.log(f"kubeconfig copy for {user}: {self.handoff_kubeconfig(user)} (0600)")
+                self.log(f"kubeconfig copy for {user}: {self.handoff_kubeconfig(user)}")
             except SnoError as error:
                 self.log(f"WARNING: no kubeconfig copy for {user}: {error}")
         self.log("install ai-sdlc with `./install.sh openshift up --config FILE`; `install.sh handoff` prints the "
@@ -1351,8 +1353,9 @@ class LocalSno:
             if os.path.lexists(target):
                 # Never deleted: local-sno cannot prove a file in a user's home is
                 # still the one it created (handoff_kubeconfig).
-                self.kept.append(f"{target} (kubeconfig copy for {user}; it holds the cluster-admin credential of "
-                                 "this cluster, delete it yourself)")
+                self.kept.append(f"{target} (local-sno once created a kubeconfig copy for {user} at this path; not "
+                                 "verified since: if it is still this cluster's kubeconfig, remove it yourself; "
+                                 "otherwise leave it)")
         for path in (cfg.ssh_key, Path(str(cfg.ssh_key) + ".pub")):
             if path.exists() and str(path) in state.get("files", []):  # a reused key is never recorded
                 steps.append((f"delete {path}", self.retiring(lambda p=path: p.unlink(), file=path)))

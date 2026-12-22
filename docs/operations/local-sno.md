@@ -173,7 +173,7 @@ if that happens.
   console: `https://console-openshift-console.apps.ai-sdlc.sno.lab`.
 - `export KUBECONFIG=/root/.config/ai-sdlc/local-sno/kubeconfig` and use the
   cached `oc` (`/root/.cache/ai-sdlc/local-sno/<version>/oc`).
-- Under `sudo`, the caller's 0600 copy: `~/.kube/ai-sdlc-sno.kubeconfig`
+- Under `sudo`, the copy created for the caller (0600 when created): `~/.kube/ai-sdlc-sno.kubeconfig`
   ([kubeconfig for the operator user](#kubeconfig-for-the-operator-user)).
 - `kubeadmin` password file: `/root/.config/ai-sdlc/local-sno/kubeadmin-password`.
 - Node shell for debugging: `ssh -i /root/.config/ai-sdlc/local-sno/id_ed25519 core@192.168.150.10`.
@@ -234,10 +234,14 @@ kubeconfig:
   local-sno never overwrites, refreshes or deletes a file in a user's home.
   It cannot prove that a file there is still the one it created: an inode
   can be reused, and a digest or marker can be copied. Instead:
-  - A rerun reuses the copy that local-sno created. The kubeconfig does not
-    change during the cluster's life.
+  - A rerun leaves the file at the path where local-sno once created it, and
+    the fragment names that path. The kubeconfig does not change during the
+    cluster's life. local-sno does not verify the file again: it reports
+    that path as unverified. Check that the file is still this cluster's
+    kubeconfig before you use it. Remove it if you want a fresh copy.
   - Any other existing file at that path is refused.
-  - `down` lists the copy for you to delete.
+  - `down` lists the path. Remove the file only after you confirm that it is
+    still this cluster's (now obsolete) kubeconfig.
 
   `handoff` changes only this host file. It never touches the VM or the
   cluster.
@@ -248,7 +252,7 @@ kubeconfig:
   environment). That is why the copy is preferred.
 
 Least privilege: the kubeconfig carries the installer's `system:admin`
-client certificate (cluster-admin), and the copy is readable only by its
+client certificate (cluster-admin), and the copy is created readable only by its
 owner. `openshift up` needs cluster-admin only for its bootstrap tier.
 With `installerIdentity.mode: serviceaccount` (the example's setting), it
 mints a short-lived token for a dedicated installer ServiceAccount and uses
@@ -284,8 +288,9 @@ objects `up` created:
   and kept), and the state file.
 
 The verified binary cache is kept, and so are the user kubeconfig copies
-that `up` and `handoff` created. `down` lists each copy, and you delete it
-yourself (see
+that `up` and `handoff` created. `down` lists each path as unverified;
+remove the file only after you confirm it is still this cluster's kubeconfig
+(see
 [kubeconfig for the operator user](#kubeconfig-for-the-operator-user)). Objects with the same names but without the
 ownership marker are refused, never removed. Absence is never inferred from a
 failed lookup: if listing libvirt domains or networks, the domain state, or the
