@@ -400,7 +400,6 @@ openshift:
   # 1000), and the transports accept only the exact annotations, MCS level and
   # default pull secret that OpenShift admission adds to a compiled pod.
   enabled: false
-  route: {enabled: false, host: ""}
 # Storage of every PersistentVolumeClaim the platform creates
 # (docs/operations/storage.md). storageClass is the class of each claim whose
 # own storageClass above is empty: the database, the dependency proxy and

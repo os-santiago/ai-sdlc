@@ -329,7 +329,7 @@ class ChartTests(unittest.TestCase):
         review = {'review': {'enabled': True, 'configJSON': '{}'}}
         counts = {}
         for openshift in (False, True):
-            result, docs = self.sandbox_docs(dict(review, openshift={'enabled': openshift, 'route': {'enabled': False, 'host': ''}}))
+            result, docs = self.sandbox_docs(dict(review, openshift={'enabled': openshift}))
             self.assertEqual(result.returncode, 0, result.stderr)
             counts[openshift] = {d['metadata']['name']: d['spec']['hard']['configmaps'] for d in docs if d['kind'] == 'ResourceQuota' and 'configmaps' in d['spec']['hard']}
         self.assertEqual(counts[False], {'executor-bounds': '8', 'verifier-bounds': '4', 'reviewer-bounds': '4'})
@@ -338,7 +338,7 @@ class ChartTests(unittest.TestCase):
         project = {'requests.cpu': '1500m', 'requests.memory': '3Gi', 'limits.cpu': '6', 'limits.memory': '6Gi'}
         for values in ({'project': {'verifierQuota': project}}, {'sandbox': {'podOverhead': {'cpu': '100m', 'memory': '50Mi'}}}):
             with self.subTest(values=values):
-                result, docs = self.sandbox_docs(dict(values, openshift={'enabled': True, 'route': {'enabled': False, 'host': ''}}))
+                result, docs = self.sandbox_docs(dict(values, openshift={'enabled': True}))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 hard = next(d['spec']['hard'] for d in docs if d['kind'] == 'ResourceQuota' and d['metadata']['name'] == 'verifier-bounds')
                 self.assertEqual(hard['configmaps'], '7')

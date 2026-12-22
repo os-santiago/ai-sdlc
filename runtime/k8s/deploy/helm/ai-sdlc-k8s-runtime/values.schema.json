@@ -1044,31 +1044,16 @@
       ]
     },
     "openshift": {
+      "description": "OpenShift admission profile. openshift.route (an admission-controller Route) was removed: no installer set it; the flow console is exposed with console.route.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": "boolean"
-        },
-        "route": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
-            "host": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "enabled",
-            "host"
-          ]
         }
       },
       "required": [
-        "route"
+        "enabled"
       ]
     },
     "storage": {

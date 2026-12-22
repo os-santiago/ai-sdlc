@@ -125,9 +125,6 @@ upgrade tools compare the re-render with the recorded documents). The
 installer sets 5 for new candidate and verification installations, and every
 upgrade carries the recorded value forward unchanged. To adopt it on an
 existing installation, set the value in a deliberate configuration change.
-The kustomize base (`runtime/k8s/deploy/kustomize/base`) keeps the kubelet
-default; add `timeoutSeconds: 5` to its readiness probes with an overlay patch
-if you deploy from it.
 
 RuntimeClass admission adds the class's `overhead.podFixed` as the pod's
 `spec.overhead` and merges the class's `scheduling` nodeSelector and

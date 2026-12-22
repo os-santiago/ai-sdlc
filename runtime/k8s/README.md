@@ -178,26 +178,28 @@ than treating superuser-only SQL tests as proof of isolation. See
 
 ## Deploy
 
-Three equivalent surfaces, pick one:
+One surface: the Helm chart `deploy/helm/ai-sdlc-k8s-runtime`, on every
+platform. `./install.sh local` (kind and `--platform openshift`) and
+`./install.sh openshift up` render and apply it with the committed values in
+`deploy/local/`; see [installation](../../docs/installation.md) and
+[OpenShift](../../docs/operations/openshift.md). To inspect a rendering
+without a cluster:
 
 ```bash
-# Generic Kubernetes (Kustomize)
-kustomize build deploy/kustomize/overlays/development
-kustomize build deploy/kustomize/overlays/production
-
-# OpenShift (Kustomize) — adds Route + ImageStream/BuildConfig, swaps
-# image refs to the internal registry
-kustomize build deploy/kustomize/overlays/openshift
-
-# Helm (either platform; OpenShift Route is capability-gated)
 helm lint deploy/helm/ai-sdlc-k8s-runtime
 helm template deploy/helm/ai-sdlc-k8s-runtime
-helm template deploy/helm/ai-sdlc-k8s-runtime \
-  --set openshift.route.enabled=true --api-versions route.openshift.io/v1
+helm template deploy/helm/ai-sdlc-k8s-runtime --set openshift.enabled=true
 ```
 
-`make render-k8s`, `make render-openshift` and `make helm-lint` wrap the
-above. `make containers` builds all thirteen project images locally with Podman. The
+`make helm-lint` wraps the first two. The installer's own rendering is
+`./install.sh plan`. The legacy Kustomize tree (`deploy/kustomize/`) and the
+chart's unused admission-controller Route value (`openshift.route`) were
+removed (#1597): no installer used them. A values file that still sets
+`openshift.route` is rejected by the chart schema (additional property
+`route` under `/openshift`); delete the key. The flow console's OpenShift
+exposure is `console.route` ([flow console Route](../../docs/operations/openshift.md#flow-console-route)).
+
+`make containers` builds all thirteen project images locally with Podman. The
 `model-mailbox` image is a hidden prerequisite, tested in disposable Pods; the
 installer does not activate it. See the [transport boundary](../../docs/security/offline-model-mailbox.md).
 
@@ -233,18 +235,23 @@ Every service requires its dedicated `DATABASE_URL`, signing Secret and
 trusted authority policy before becoming ready. The default
 Helm local profile installs a PostgreSQL StatefulSet; the generic default
 uses a [CloudNativePG](https://cloudnative-pg.io/) `Cluster`, rendered
-from `deploy/kustomize/base/postgres-cluster.yaml` / Helm's
-`postgres.cloudNativePG` values — see
-[deploy/kustomize/base/README.md](deploy/kustomize/base/README.md)
-"Durable state" for the one-time operator install.
+from the chart's `postgres.cloudNativePG` values. Install the CloudNativePG
+operator cluster-wide first (one time, outside the chart). Its generated
+Secret (`postgres.databaseURLSecret`, default `ai-sdlc-postgres-app`, key
+`uri`) holds the connection string; to use another PostgreSQL, point that
+Secret at your instance. No application code is CloudNativePG-specific.
 
-See [deploy/kustomize/base/README.md](deploy/kustomize/base/README.md) for
-the GitOps promotion model (immutable image digests, no runtime mutation)
-and the security posture (Pod Security `restricted`, default-deny
-`NetworkPolicy`, dropped capabilities, read-only root filesystem,
-non-root images). Those legacy Kustomize assets do not provision the new
-component identities; they are rendering references, not the supported
-installation path. OpenShift deployment is not validated by rendering alone. `worker` is the one component image that is not
+### Security posture
+
+Images are pinned by digest in the runtime image lock
+(`deploy/local/images.lock.json`); promotion is a
+reviewed digest change and rollback is a Git revert, never a runtime
+mutation. The chart's namespace enforces the Pod Security `restricted`
+profile, NetworkPolicies (`networkPolicy.enabled`, on by default) restrict
+each component's ingress and egress, and every container runs non-root with
+`allowPrivilegeEscalation: false`, `capabilities: {drop: [ALL]}` and a
+read-only root filesystem (`tools/test_workload_hardening.py`).
+OpenShift deployment is not validated by rendering alone. `worker` is the one component image that is not
 distroless (it needs a Node runtime for `scc` and a `git` binary for
 `internal/checkout` — see `components/worker/Containerfile`); the other
 six images are distroless/static.
@@ -253,9 +260,9 @@ six images are distroless/static.
 
 - **Providing a GitHub Actions runtime.** That implementation was removed and
   is preserved only by `deprecated-github-actions-runtime-2026-11-14`.
-- **A GitHub webhook adapter.** `admission-controller`'s Route (OpenShift
-  overlay) exists, but translating a GitHub webhook payload into
-  `spec/normalized-event.schema.json` is separate, reviewable follow-up.
+- **A GitHub webhook adapter.** Translating a GitHub webhook payload into
+  `spec/normalized-event.schema.json` is separate, reviewable follow-up; the
+  chart does not expose the admission controller outside the cluster.
 - **A dashboard.** The runtime exposes component and deployment surfaces but
   does not ship a dashboard.
 

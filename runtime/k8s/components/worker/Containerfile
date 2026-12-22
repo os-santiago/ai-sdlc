@@ -57,9 +57,9 @@ RUN git init -q /opt/scc \
 # restricted SCC still applies cleanly: no root-owned writes are needed
 # anywhere this image reads from, and the pod sets runAsNonRoot/
 # allowPrivilegeEscalation:false/capabilities:drop:[ALL] exactly like the
-# distroless components (see deploy/kustomize/base/README.md "Security
-# posture"). HOME and TMPDIR are both set under /workspaces (the same
-# emptyDir volume AI_SDLC_WORKSPACE_DIR lives on) so SCCConfig's
+# distroless components (see runtime/k8s/README.md "Security posture").
+# HOME and TMPDIR are both set under /workspaces (the same emptyDir volume
+# AI_SDLC_WORKSPACE_DIR lives on) so SCCConfig's
 # $HOME/.sc-agent/config.json write, npm/node's own cache writes, and
 # SCCEngine.Invoke's os.MkdirTemp("", "ai-sdlc-attempt-*") call (which
 # defaults to /tmp — part of the read-only root filesystem, confirmed by

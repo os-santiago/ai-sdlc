@@ -862,7 +862,6 @@ DNS_REFERENCES = {
     'tools/openshift_admission.py': 'the restricted-v2 emulation that checks rendered rules (OPENSHIFT_DNS_*)',
     'tools/tekton_ci_install.py': 'docstring and plan summary; the rule comes from openshift_manifests',
     'deploy/inventory-remediation/ortelius/platform/openshift/kustomization.yaml': 'comment naming dns.yaml',
-    'runtime/k8s/deploy/kustomize/base/network-policy.yaml': 'comment in the legacy Kustomize tree (step 3 deletes it)',
 }
 DNS_SIGNATURE = re.compile(r'openshift-dns|daemonset-dns')
 # Tests and prose may name the peer freely.
