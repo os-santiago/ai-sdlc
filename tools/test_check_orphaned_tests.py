@@ -85,6 +85,10 @@ FILES = {
     'tools/test_manual.py': CASE,  # allowlisted
     'tools/test_module.py': CASE,  # PYTHONPATH=tools -m unittest test_module
     'tools/test_dotted.py': CASE,  # -m unittest tools.test_dotted
+    'tools/test_isolated.py': CASE,  # -I -m unittest tools.test_isolated: cwd is not on sys.path
+    'tools/test_script_comment.py': CASE + '\n# unittest.main()\n',  # only a comment calls it
+    'tools/test_script_selected.py': MAIN,  # python3 tools/test_script_selected.py -k one
+    'tools/test_after_setup.py': CASE,  # after an assignment with a substitution
     'tools/test_script.py': MAIN,  # python3 tools/test_script.py
     'tools/test_script_no_main.py': CASE,  # a script run that runs no tests
     'tools/test_partial.py': CASE,  # -k only
@@ -114,7 +118,13 @@ WORKFLOWS = {
                   python3 -m unittest discover -s tools -p 'test_cov*.py' -v
                   python3 -m unittest discover tools "test_pattern_*.py"
                   PYTHONPATH=tools python3 -m unittest test_module
-                  python3 -I -m unittest -v tools.test_dotted
+                  python3 -m unittest -v tools.test_dotted
+                  python3 -I -m unittest tools.test_isolated
+                  python3 tools/test_script_comment.py
+                  python3 tools/test_script_selected.py -k one
+                  IMAGE="$(echo image)"
+                  export IMAGE
+                  python3 -m unittest discover -s tools -p test_after_setup.py
                   python3 tools/test_script.py
                   python3 tools/test_script_no_main.py
                   python3 -m unittest discover -s tools -p test_partial.py -k one
@@ -213,6 +223,9 @@ class FixtureRepository(unittest.TestCase):
             ('tools/test_orphan.py', 'runs only in .github/workflows/push-only.yml, which no pull request '
                                      'changing this file triggers'),
             ('tools/test_named_case.py', 'runs in no workflow'),
+            ('tools/test_isolated.py', 'runs in no workflow'),
+            ('tools/test_script_comment.py', 'runs in no workflow'),
+            ('tools/test_script_selected.py', 'runs in no workflow'),
             ('tools/test_partial.py', 'runs in no workflow'),
             ('tools/test_script_no_main.py', 'runs in no workflow'),
         ]))
@@ -255,6 +268,13 @@ class FailsClosed(unittest.TestCase):
         'outside the repository': 'python3 -m unittest discover -s ../elsewhere',
         'unknown wrapper': 'nice -n 5 python3 -m unittest discover -s tools',
         'script word': 'bash -c "python3 -m unittest discover -s tools"',
+        'branch': 'if false; then\n  python3 -m unittest discover -s tools -p test_orphan.py\nfi',
+        'after exit': 'exit 0\npython3 -m unittest discover -s tools -p test_orphan.py',
+        'after a condition': 'false && python3 -m unittest discover -s tools -p test_orphan.py\necho done',
+        'after or': 'true || python3 -m unittest discover -s tools -p test_orphan.py',
+        'env changes directory': 'env -C empty python3 -m unittest discover -s tools -p test_orphan.py',
+        'other top-level directory': 'python3 -m unittest discover -s tools -t . -p test_orphan.py',
+        'unquoted glob': 'python3 -m unittest discover -s tools -p test_*.py',
     }
 
     def test_each_unreadable_run_is_reported(self):
@@ -268,6 +288,18 @@ class FailsClosed(unittest.TestCase):
                     messages = [finding.message for finding in guard.check(root, {})]
                 self.assertTrue(any(message.startswith('job unit: cannot read a test run') for message in messages),
                                 messages)
+
+    def test_a_load_tests_hook_is_reported(self):
+        workflow = ('name: x\non: pull_request\njobs:\n  unit:\n    runs-on: ubuntu-latest\n'
+                    '    steps:\n      - run: python3 -m unittest discover -s tools\n')
+        for files in ({'tools/sub/__init__.py': 'def load_tests(loader, tests, pattern):\n'
+                                                '    return loader.suiteClass()\n',
+                       'tools/sub/test_x.py': CASE},
+                      {'tools/test_x.py': CASE + '\n\ndef load_tests(loader, tests, pattern):\n    return tests\n'}):
+            with self.subTest(files=sorted(files)), tempfile.TemporaryDirectory() as root:
+                fixture(root, files, {'x.yml': workflow})
+                messages = [finding.message for finding in guard.check(root, {})]
+                self.assertTrue(any('defines load_tests' in message for message in messages), messages)
 
     def test_an_expression_working_directory_is_reported(self):
         workflow = textwrap.dedent('''
@@ -286,12 +318,16 @@ class FailsClosed(unittest.TestCase):
         self.assertTrue(any('working directory is an expression' in message for message in messages), messages)
 
     def test_an_unreadable_paths_filter_is_reported(self):
-        workflow = 'name: x\non:\n  pull_request:\n    paths: [docs/**\njobs:\n  a:\n    steps:\n      - run: "true"\n'
-        with tempfile.TemporaryDirectory() as root:
-            fixture(root, {}, {'x.yml': workflow})
-            messages = [finding.message for finding in guard.check(root, {})]
-        self.assertTrue(any(message.startswith('cannot read the pull_request trigger') for message in messages),
-                        messages)
+        for on in ('  pull_request:\n    paths: [docs/**\n',  # unclosed flow sequence
+                   "  pull_request: {paths: ['docs/**']}\n",  # a flow mapping the decoder does not read
+                   "  pull_request:\n    paths: 'docs/**'\n",  # a scalar, not a list
+                   "  pull_request:\n    paths: ['?docs/**']\n"):  # ? with nothing before it
+            with self.subTest(on=on), tempfile.TemporaryDirectory() as root:
+                workflow = 'name: x\non:\n%sjobs:\n  a:\n    steps:\n      - run: "true"\n' % on
+                fixture(root, {}, {'x.yml': workflow})
+                messages = [finding.message for finding in guard.check(root, {})]
+                self.assertTrue(any(message.startswith('cannot read the pull_request trigger')
+                                    for message in messages), messages)
 
 
 class GlobFilters(unittest.TestCase):
@@ -305,8 +341,12 @@ class GlobFilters(unittest.TestCase):
             ('runtime/k8s/tools/**', 'runtime/k8s/tools/test_x.py', True),
             ('**/test_*.py', 'test_top.py', True),
             ('**/test_*.py', 'a/b/test_x.py', True),
-            ('tools/test_?.py', 'tools/test_a.py', True),
-            ('tools/test_?.py', 'tools/test_ab.py', False),
+            # GitHub: ? makes the preceding character optional, + repeats it.
+            ('tools/test_?.py', 'tools/test.py', True),
+            ('tools/test_?.py', 'tools/test_.py', True),
+            ('tools/test_?.py', 'tools/test_a.py', False),
+            ('tools/test_[0-9]+.py', 'tools/test_12.py', True),
+            ('tools/test_[0-9]+.py', 'tools/test_.py', False),
             ('tools/test_[ab].py', 'tools/test_b.py', True),
             ('tools/install*', 'tools/install_images.py', True),
             ('tools/test.py', 'tools/testxpy', False),

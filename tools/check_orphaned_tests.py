@@ -9,31 +9,41 @@ regression in them would have merged green. This guard lists every
 runs on a pull request.
 
 A file counts as run when a workflow that a pull request changing that file
-triggers (its ``pull_request`` paths / paths-ignore filters, GitHub glob
-syntax) has a step whose ``run:`` script invokes it in one of these forms:
+triggers (its ``pull_request`` paths / paths-ignore filters, GitHub filter
+pattern syntax: ``*``, ``**``, ``[...]``, ``?`` and ``+`` quantifying the
+preceding character, ``!`` negation) has a step whose ``run:`` script
+invokes it in one of these forms:
 
 * ``python3 -m unittest discover [-s DIR] [-p PATTERN] [-t TOP]`` (or the
   positional ``discover DIR PATTERN TOP``), matched the way unittest
   discovers: the file name against the pattern (``fnmatch``, default
   ``test*.py``) in the start directory, and in subdirectories only when they
-  are packages (hold ``__init__.py``);
+  are packages (hold ``__init__.py``); a package or module defining the
+  ``load_tests`` hook decides its own tests and is refused;
 * ``python3 -m unittest NAME ...`` where NAME is a module (``tools.test_x``,
   or ``test_x`` with ``PYTHONPATH=tools`` set on the command) or a file path,
-  and nothing narrower (``test_x.Case`` runs part of the file);
-* ``python3 path/test_x.py`` when the file calls ``unittest.main(``.
+  and nothing narrower (``test_x.Case`` runs part of the file); ``-I``/``-P``
+  drop the working directory and ``-I``/``-E`` PYTHONPATH from the search;
+* ``python3 path/test_x.py`` with no argument but output flags, when the
+  file calls ``unittest.main()`` under ``if __name__ == '__main__':``.
 
 Directories resolve against the step's working directory (step
 ``working-directory``, then the job's and the workflow's
 ``defaults.run.working-directory``). An invocation with ``-k`` (a subset of
-the tests) runs part of a file and counts for nothing.
+the tests) runs part of a file and counts for nothing. A run counts only
+where every successful run of the script reaches it (certain_commands):
+not in a branch or loop, not after ``exit`` or behind ``cond &&`` / ``||``.
 
 How text is read: each step's YAML is decoded and its shell script split
 into commands and words by tools/ci_text.py, as the other CI lints do
 (#1516). The check fails closed: a command that mentions unittest or a
 test file and that this scan cannot read with certainty (an expression or
-variable in a directory or pattern, an unclosed quote, a ``cd`` earlier in
-the script, an unknown unittest option, a node the YAML decoder cannot
-decode, an unreadable trigger filter) is itself a finding, so an
+variable in a directory or pattern, an unquoted glob the shell would
+expand, an unclosed quote, a ``cd`` earlier in the script or a wrapper that
+changes the directory, a top-level directory other than the start
+directory, a run the script may skip, an unknown unittest option, a node
+the YAML decoder cannot decode, an unreadable trigger filter) is itself a
+finding, so an
 invocation is never silently ignored.
 
 Not modelled (documented limits): job- and step-level ``if:`` conditions
@@ -47,6 +57,7 @@ is itself a finding, so the list cannot rot.
 Standard library only; no network access. Exit status 1 lists every finding.
 """
 import argparse
+import ast
 from collections import namedtuple
 import fnmatch
 import os
@@ -130,14 +141,69 @@ def discovered(root, start, pattern):
     pending = [base]
     while pending:
         directory = pending.pop()
+        no_load_tests(root, directory / '__init__.py')
         for entry in sorted(directory.iterdir()):
             if entry.is_dir():
                 if (entry / '__init__.py').is_file():
                     pending.append(entry)
             elif (entry.is_file() and entry.name != '__init__.py' and VALID_MODULE_NAME.match(entry.name)
                   and fnmatch.fnmatchcase(entry.name, pattern)):
+                no_load_tests(root, entry)
                 found.append(entry.relative_to(root).as_posix())
     return sorted(found)
+
+
+def no_load_tests(root, path):
+    """Refuse a package or module that defines the load_tests hook at
+    module level (a def, class, assignment or import binding the name): it
+    decides which tests load, so the file list proves nothing. A string or
+    comment that mentions the name does not define it. A file that does not
+    parse, or a star import, is refused too (fail closed)."""
+    if not path.is_file():
+        return
+    relative = Path(path).relative_to(root).as_posix()
+    text = path.read_text(errors='replace')
+    if 'load_tests' not in text:
+        return
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        raise Unreadable('%s does not parse and mentions load_tests' % relative)
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names = [node.id]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [alias.asname or alias.name for alias in node.names]
+        elif isinstance(node, ast.Global):
+            names = node.names
+        if 'load_tests' in names or '*' in names:
+            raise Unreadable('%s defines load_tests' % relative)
+
+
+def runs_unittest_main(path):
+    """Whether the script calls unittest.main() under `if __name__ ==
+    '__main__':` at module level (a comment or docstring does not count)."""
+    try:
+        tree = ast.parse(path.read_text(errors='replace'))
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        test = getattr(node, 'test', None)
+        if not (isinstance(node, ast.If) and isinstance(test, ast.Compare) and len(test.ops) == 1
+                and isinstance(test.ops[0], ast.Eq) and isinstance(test.left, ast.Name)
+                and test.left.id == '__name__' and isinstance(test.comparators[0], ast.Constant)
+                and test.comparators[0].value == '__main__'):
+            continue
+        for statement in node.body:
+            call = getattr(statement, 'value', None)
+            if (isinstance(statement, ast.Expr) and isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute) and call.func.attr == 'main'
+                    and isinstance(call.func.value, ast.Name) and call.func.value.id == 'unittest'):
+                return True
+    return False
 
 
 def parse_discover(args):
@@ -176,15 +242,15 @@ def parse_discover(args):
     return values['start'], values['pattern'], values['top']
 
 
-def module_file(root, name, search):
+def module_file(root, name, search, cwd):
     """The repository file the unittest name loads in full, or None."""
     if name.endswith('.py') or '/' in name:
-        # unittest turns an existing file path into a module name.
-        for directory in search[:1]:
-            path = relative_dir(directory, name)
-            if (Path(root) / path).is_file():
-                return path
-        return None
+        # unittest turns a file path into a module name relative to the
+        # working directory, then imports it: cwd must be on sys.path.
+        if cwd not in search:
+            return None
+        path = relative_dir(cwd, name)
+        return path if (Path(root) / path).is_file() else None
     parts = name.split('.')
     for directory in search:
         path = PurePosixPath(directory) if directory else PurePosixPath('.')
@@ -196,8 +262,15 @@ def module_file(root, name, search):
 
 
 def python_args(words):
-    """The words after the Python interpreter, or None when the command is
-    not a Python interpreter run (after env/sudo/timeout wrappers)."""
+    """(interpreter options, words after them), or None when the command is
+    not a Python interpreter run (after env/sudo/timeout wrappers). A
+    wrapper option that changes the directory (env -C, sudo -D) is
+    refused: the scan would resolve paths against the wrong one."""
+    for word in words:
+        if word in ('-C', '--chdir', '-D') or word.startswith(('--chdir=', '--chroot')):
+            raise Unreadable('a wrapper changes the working directory')
+        if PYTHON.match(word.rsplit('/', 1)[-1]):
+            break
     words = ci_text.command_words(words) or []
     if words and words[0].rsplit('/', 1)[-1] == 'timeout':
         index = 1
@@ -206,17 +279,18 @@ def python_args(words):
         words = words[index + 1:]  # the duration
     if not words or not PYTHON.match(words[0].rsplit('/', 1)[-1]):
         return None
-    index = 1
+    index, options = 1, set()
     while index < len(words) and words[index].startswith('-') and words[index] != '-m':
         if words[index] in PYTHON_VALUED:
             index += 2
         elif words[index] in PYTHON_FLAGS:
+            options.add(words[index])
             index += 1
         elif words[index] == '-c' or words[index] == '-':
-            return []
+            return options, []
         else:
             raise Unreadable('unknown interpreter option %r' % words[index])
-    return words[index:]
+    return options, words[index:]
 
 
 def pythonpath(words):
@@ -232,8 +306,8 @@ def pythonpath(words):
 
 def command_invocations(root, words, cwd):
     """[(kind, files)] the command runs in full."""
-    args = python_args(words)
-    if args is None:
+    interpreter = python_args(words)
+    if interpreter is None:
         named = ci_text.command_words(words) or []
         if named and named[0] in TEXT_COMMANDS:
             return []  # it only prints the text
@@ -246,6 +320,7 @@ def command_invocations(root, words, cwd):
                     and re.search(r'python', later):
                 raise Unreadable('a test run this scan cannot read: %r' % ' '.join(named))
         return []
+    options, args = interpreter
     if not args:
         return []
     if args[0] == '-m':
@@ -263,10 +338,15 @@ def command_invocations(root, words, cwd):
             start, pattern, top = parsed
             start = relative_dir(cwd, literal(start, 'start directory'))
             literal(pattern, 'pattern')
-            if top is not None:
-                literal(top, 'top-level directory')
+            # Another top-level directory changes the module names and needs
+            # the start directory importable from it: not modelled.
+            if top is not None and relative_dir(cwd, literal(top, 'top-level directory')) != start:
+                raise Unreadable('a top-level directory other than the start directory')
             return [('discover', discovered(root, start, pattern))]
-        search = [cwd] + [relative_dir(cwd, part) for part in pythonpath(words)]
+        # -I implies -P (no working directory on sys.path) and -E (PYTHONPATH ignored).
+        search = [] if options & {'-I', '-P'} else [cwd]
+        if not options & {'-I', '-E'}:
+            search += [relative_dir(cwd, part) for part in pythonpath(words)]
         files = []
         for word in rest:
             if word in UNITTEST_FLAGS:
@@ -275,7 +355,7 @@ def command_invocations(root, words, cwd):
                 return []
             if word.startswith('-'):
                 raise Unreadable('unknown unittest option %r' % word)
-            path = module_file(root, literal(word, 'test name'), search)
+            path = module_file(root, literal(word, 'test name'), search, cwd)
             if path is None:
                 # test_x.Case.test_y: a part of a file, or a name this scan cannot place.
                 continue
@@ -284,7 +364,10 @@ def command_invocations(root, words, cwd):
     script = literal(args[0], 'script')
     path = relative_dir(cwd, script)
     target = Path(root) / path
-    if TEST_FILE.search(path) and target.is_file() and 'unittest.main(' in target.read_text(errors='replace'):
+    # Any argument but an output flag may select tests (-k, a class name).
+    if any(word not in UNITTEST_FLAGS for word in args[1:]):
+        return []
+    if TEST_FILE.search(path) and target.is_file() and runs_unittest_main(target):
         return [('script', [path])]
     return []
 
@@ -303,6 +386,7 @@ def script_invocations(root, script, cwd):
     """[(line offset, kind, files)] of one run: script."""
     found = []
     parsed = ci_text.shell_script(script)
+    certain = certain_commands(script)
     moved = False
     for command in parsed.commands:
         line = script[:command.offset].count('\n')
@@ -316,13 +400,62 @@ def script_invocations(root, script, cwd):
             continue
         if not MENTION.search(' '.join(command.words)):
             continue
+        invocations = command_invocations(root, command.words, cwd or '')
+        if not invocations:
+            continue
         if moved:
             raise Unreadable('a test run after cd: its directory is not certain')
         if cwd is None:
             raise Unreadable('the working directory is an expression')
-        for kind, files in command_invocations(root, command.words, cwd):
+        if command.offset not in certain:
+            raise Unreadable('a test run the script may skip (a branch, after exit, ||)')
+        unquoted_glob(command.text)
+        for kind, files in invocations:
             found.append((line, kind, files))
     return found
+
+
+def certain_commands(script):
+    """Offsets of the commands of the script that run whenever the step
+    succeeds (the runner runs `bash -e`), by an allowlist that fails
+    closed: every earlier top-level list is plain (no reserved word, group
+    or background) and runs no barrier (exit, exec, return, ...:
+    ci_text._barrier); the command opens its own plain list, or is in the
+    script's last list joined by `&&` only (a failure before it then fails
+    the step). `cond && run`, a branch, a loop or a run after `||` earns
+    nothing. A substitution in an earlier list is allowed: under -e it can
+    only fail the step, never skip a later list."""
+    lists, readable = ci_text.shell_lists(script)
+    certain = set()
+    if not readable:
+        return certain
+    for index, item in enumerate(lists):
+        if not item.plain:
+            break
+        commands = [command for pipeline in item.pipelines for command in pipeline]
+        last = index == len(lists) - 1 and set(item.operators) <= {'&&'}
+        for position, pipeline in enumerate(item.pipelines):
+            if position == 0 or last:
+                certain.update(command.offset for command in pipeline)
+        if any(ci_text._barrier(command.words) for command in commands):
+            break
+    return certain
+
+
+def unquoted_glob(text):
+    """Refuse a word with a glob character outside quotes: Bash expands it
+    against the working directory before Python sees it."""
+    lexer = shlex.shlex(text, posix=False)
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    try:
+        words = list(lexer)
+    except ValueError:
+        raise Unreadable('unreadable quoting in %r' % text.strip())
+    for word in words:
+        bare = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", '', word)
+        if re.search(r'[*?\[]', bare):
+            raise Unreadable('unquoted glob %r: the shell expands it' % word)
 
 
 def flow_list(raw):
@@ -342,7 +475,9 @@ def flow_list(raw):
 
 
 def glob_regex(pattern):
-    """GitHub's filter glob: * (not /), ** (any), ? (one, not /), [...] classes."""
+    """GitHub's filter pattern: * (not /), ** (any), [...] one character,
+    and ? / + making the preceding character optional / repeated. Raises
+    Unreadable for a ? or + with no single character before it."""
     out, index = [], 0
     while index < len(pattern):
         char = pattern[index]
@@ -355,8 +490,10 @@ def glob_regex(pattern):
         elif char == '*':
             out.append('[^/]*')
             index += 1
-        elif char == '?':
-            out.append('[^/]')
+        elif char in '?+':
+            if not out or out[-1] in ('(?:.*/)?', '.*', '[^/]*') or out[-1].endswith(('?', '+')):
+                raise Unreadable('filter pattern %r: %s without a character before it' % (pattern, char))
+            out[-1] = '(?:%s)%s' % (out[-1], char)
             index += 1
         elif char == '[':
             end = pattern.find(']', index + 1)
@@ -402,6 +539,8 @@ def pull_request_filter(lines):
     for event in events:
         if event.key not in ('pull_request', 'pull_request_target'):
             continue
+        if event.value is None or event.value.strip() not in ('', '~', 'null'):
+            raise Unreadable('unreadable %s trigger value' % event.key)
         filters = {'paths': None, 'paths-ignore': None}
         for child in nodes:
             if child.path != ('on', event.key) or child.key not in filters:
@@ -410,11 +549,15 @@ def pull_request_filter(lines):
                 items = flow_list(child.raw)
                 if items is None:
                     raise Unreadable('unreadable %s filter' % child.key)
+            elif child.value:
+                raise Unreadable('unreadable %s filter' % child.key)
             else:
                 items = [item.value for item in nodes
                          if item.path == ('on', event.key, child.key, '-') and item.key is None]
                 if any(item is None for item in items):
                     raise Unreadable('unreadable %s filter' % child.key)
+            for item in items:
+                glob_regex(item[1:] if item.startswith('!') else item)
             filters[child.key] = items
         return True, filters['paths'], filters['paths-ignore']
     return False, None, None
