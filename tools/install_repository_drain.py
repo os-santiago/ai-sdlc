@@ -1,0 +1,143 @@
+"""Drain one repository before an audited rotation (issue #1642, epic #1639).
+
+A rotation keeps the database, so the departing repository's work must end
+before the installation is rebound: signed messages still in flight for the
+old repository fail closed after the rebind. The drain pauses issue intake
+(the shared chart's ``runtime.intakePaused``, every other stage keeps
+running so in-flight work can finish) and polls the migrator's
+``inspect-repository-quiescence`` report until the repository is quiescent,
+within a bounded timeout.
+
+Quiescent means no work in flight in any class of
+``store.RepositoryQuiescence`` (runtime/k8s/internal/store/
+repository_quiescence.go), the same definition ``store.DisconnectRepository``
+refuses on. Publications awaiting merge are a separate class: they block the
+drain unless the operator parks them explicitly (``park_awaiting_merge``).
+Parking writes nothing: the publications stay open, scoped to their
+repository (#1641), and resume when the installation serves it again; the
+result records how many were parked.
+
+A drain that times out, or fails, changes nothing: when it paused the intake
+itself it restores the original values before it raises, and it never parks.
+A drain that succeeds leaves the intake paused for the rebind.
+
+This module is the shared base for every install mode. It takes the
+installation's chart values and two callables a front door provides (thin
+per-platform overlays, wired by ``repository rotate``, #1643):
+
+- ``apply(values)`` upgrades the runtime release to those chart values and
+  returns once the upgrade is observed;
+- ``inspect()`` runs ``inspect-repository-quiescence`` with the database
+  connection on private stdin and returns its decoded report.
+
+Refusals name counts only, never a payload, identifier or connection.
+"""
+import copy
+import time
+
+REPORT_VERSION = 'ai-sdlc.repository-quiescence/v1'
+VERSION = 'ai-sdlc.repository-drain/v1'
+
+# store.RepositoryQuiescence's JSON names in report order, awaitingMerge
+# last (test_install_repository_drain reads them from the Go source).
+CLASSES = ('outbox', 'authorizedOutbox', 'executions', 'verifications', 'reviews', 'publications', 'merges',
+           'deliveryRuns', 'deliveryRequests', 'terminalRequests', 'strandingIntents', 'retiredBranchDeletions',
+           'uncertainEffects', 'externalReviewRounds', 'externalReviewReplies', 'feedbackIntents',
+           'verificationHandoffs', 'awaitingMerge')
+AWAITING_MERGE = 'awaitingMerge'
+
+MAX_TIMEOUT_SECONDS = 3600
+DEFAULT_TIMEOUT_SECONDS = 900
+DEFAULT_INTERVAL_SECONDS = 5
+
+
+class DrainTimeout(ValueError):
+    """The repository did not become quiescent in time; nothing changed."""
+
+
+def counts_of(report, repository):
+    """The counts of a well-formed report for repository, or ValueError."""
+    if (not isinstance(report, dict) or set(report) != {'version', 'repository', 'counts', 'busy', 'quiescent'}
+            or report['version'] != REPORT_VERSION or report['repository'] != repository
+            or not isinstance(report['counts'], dict) or list(report['counts']) != list(CLASSES)
+            or any(type(value) is not int or value < 0 for value in report['counts'].values())
+            or type(report['busy']) is not bool or type(report['quiescent']) is not bool):
+        raise ValueError('Invalid repository quiescence report')
+    counts = dict(report['counts'])
+    busy = any(counts[name] for name in CLASSES if name != AWAITING_MERGE)
+    if report['busy'] != busy or report['quiescent'] != (not busy and counts[AWAITING_MERGE] == 0):
+        raise ValueError('Inconsistent repository quiescence report')
+    return counts
+
+
+def blocking(counts, park_awaiting_merge):
+    """Names of the classes that keep the drain waiting, in report order."""
+    return [name for name in CLASSES if counts[name] and not (park_awaiting_merge and name == AWAITING_MERGE)]
+
+
+def summary(counts, names=CLASSES):
+    parts = ['%s=%d' % (name, counts[name]) for name in names if counts[name]]
+    return ' '.join(parts) or 'none'
+
+
+def drain_values(values):
+    """The chart values with issue intake paused and nothing else changed.
+
+    The whole runtime must be running: a paused runtime runs no stage, so
+    its in-flight work could never end.
+    """
+    runtime = values.get('runtime') if isinstance(values, dict) else None
+    if not isinstance(runtime, dict) or runtime.get('paused') is not False or type(runtime.get('intakePaused')) is not bool:
+        raise ValueError('Repository drain requires a running runtime with an explicit intake setting')
+    result = copy.deepcopy(values)
+    result['runtime']['intakePaused'] = True
+    return result
+
+
+def drain(values, apply, inspect, repository, park_awaiting_merge=False, timeout=DEFAULT_TIMEOUT_SECONDS,
+          interval=DEFAULT_INTERVAL_SECONDS, clock=time.monotonic, sleep=time.sleep):
+    """Pause intake and wait until repository is quiescent.
+
+    Returns the drain record. Raises DrainTimeout (naming the counts that
+    still block) when the deadline passes first, and re-raises a refused
+    report; either way the original values are restored first when this
+    drain paused the intake.
+    """
+    if (type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT_SECONDS
+            or type(interval) not in (int, float) or not 0 < interval <= 60 or type(park_awaiting_merge) is not bool):
+        raise ValueError('Invalid repository drain bounds')
+    target = drain_values(values)
+    original = copy.deepcopy(values)
+    paused_here = values['runtime']['intakePaused'] is False
+    deadline = clock() + timeout
+    try:
+        if paused_here:
+            apply(target)
+        last = None
+        while True:
+            try:
+                report, available = inspect(), True
+            except ValueError:
+                report, available = None, False  # the inspection is unavailable for now; keep polling
+            if available:
+                last = counts_of(report, repository)
+                if not blocking(last, park_awaiting_merge):
+                    return {'version': VERSION, 'repository': repository, 'quiescent': True, 'intakePaused': True,
+                            'parkedAwaitingMerge': last[AWAITING_MERGE] if park_awaiting_merge else 0,
+                            'pausedByDrain': paused_here}
+            if clock() >= deadline:
+                break
+            sleep(min(interval, max(0, deadline - clock())))
+        if last is None:
+            message = 'Repository drain timed out: the quiescence inspection was unavailable'
+        else:
+            message = 'Repository drain timed out with work in flight: ' + summary(last, blocking(last, park_awaiting_merge))
+        raise DrainTimeout(message)
+    except BaseException as failure:
+        if paused_here:
+            try:
+                apply(original)
+            except Exception:
+                cause = str(failure) if isinstance(failure, DrainTimeout) else 'Repository drain failed'
+                raise ValueError(cause + '; restoring the original intake setting failed, so the intake stays paused') from None
+        raise
