@@ -1585,9 +1585,9 @@
       return;
     }
     chip.hidden = false;
-    if (f.outcome === 'delivered') { chip.className = 'chip delivered'; chip.textContent = t('fx.out.delivered'); }
-    else if (f.outcome === 'failed') { chip.className = 'chip failed'; chip.textContent = t('fx.out.failed'); }
-    else { chip.className = 'chip ' + (f.state === 'blocked' ? 'blocked' : 'inflight'); chip.textContent = t('fx.out.inprogress'); }
+    const [outcomeClass, outcomeLabel] = PROGRESS.outcome(f, t);
+    chip.className = 'chip ' + outcomeClass;
+    chip.textContent = outcomeLabel;
     badge.textContent = PROGRESS.badge(f, t);
     badge.hidden = !badge.textContent;
     $('fv-summary').textContent = PROGRESS.summary(f, t);

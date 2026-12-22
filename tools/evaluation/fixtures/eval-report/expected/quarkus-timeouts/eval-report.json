@@ -500,7 +500,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:dc39aa47c7d6a6d33896be766bfbac8ea4497c1c2a8b3e050795fb7bb83186b8",
+      "sha256": "sha256:093d268516dafe839e391e2794ea46388a8efbe0d9123f570394e11d4dfd0fec",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,
