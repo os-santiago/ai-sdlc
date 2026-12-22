@@ -1151,6 +1151,49 @@ class HandoffTest(unittest.TestCase):
                     mock.patch.object(local_sno.openshift_up.Cluster, "get", return_value=pinned):
                 sno.wait_csv(subscription, 60)
 
+    def test_handoff_cluster_name_passes_openshift_up_rules_before_provisioning(self):
+        self.assertEqual(local_sno.Config().handoff_cluster, "ai-sdlc-sno")
+        longest = "a" * 32
+        local_sno.Config(name=longest).validate()
+        local_sno.openshift_up.validate(dict(json.loads(self.EXAMPLE.read_text()),
+                                             cluster=local_sno.Config(name=longest).handoff_cluster))
+        for name in ("a" * 33, "1cluster"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(local_sno.SnoError, "openshift up cluster"):
+                    local_sno.Config(name=name).validate()
+                with self.assertRaises(ValueError):
+                    local_sno.openshift_up.validate(dict(json.loads(self.EXAMPLE.read_text()),
+                                                         cluster=local_sno.Config(name=name).handoff_cluster))
+        # main() validates before any command runs: nothing is provisioned.
+        with mock.patch.object(local_sno.LocalSno, "up") as up, redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(local_sno.main(["up", "--name", "a" * 33]), 1)
+        up.assert_not_called()
+
+    def test_status_warns_that_a_recorded_copy_is_unverified_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sno, host, target = self.user_setup(Path(tmp))
+            sno.handoff_kubeconfig("dev")
+            target.unlink()
+            target.write_text("the user's replacement\n")
+            state_before = sno.cfg.state_file.read_bytes()
+            calls = len(host.runuser)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), contextlib.redirect_stderr(err), \
+                    mock.patch.dict(os.environ, {"SUDO_USER": "dev"}), \
+                    mock.patch.object(local_sno.socket, "gethostbyname", side_effect=OSError):
+                self.assertEqual(sno.status(), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["openshiftUp"]["kubeconfig"], str(target))
+            self.assertEqual(report["openshiftUpKubeconfig"]["verified"], False)
+            self.assertIn("NOT verified", report["openshiftUpKubeconfig"]["warning"])
+            self.assertIn("confirm it is this cluster's kubeconfig before using it or removing it",
+                          report["openshiftUpKubeconfig"]["warning"])
+            self.assertIn("NOT verified", err.getvalue())
+            self.assertEqual(sno.cfg.state_file.read_bytes(), state_before)
+            self.assertEqual(len(host.runuser), calls)
+            self.assertEqual(target.read_text(), "the user's replacement\n")
+
     def test_status_prints_the_openshift_up_fragment(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config(Path(tmp))

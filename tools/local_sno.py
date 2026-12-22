@@ -100,6 +100,12 @@ class Config:
     firewalld_zone: str = "libvirt"
 
     @property
+    def handoff_cluster(self) -> str:
+        """The `cluster` of the openshift up configuration (also the name of
+        the user's kubeconfig copy)."""
+        return f"{self.name}-sno"
+
+    @property
     def cluster_domain(self) -> str:
         return f"{self.name}.{self.base_domain}"
 
@@ -168,6 +174,13 @@ class Config:
         for label, value in (("cluster name", self.name), ("hostname", self.hostname)):
             if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", value):
                 raise SnoError(f"{label} {value!r} is not a DNS label")
+        # The hand-off identifier must pass openshift up's own rule (install.py:
+        # a lower-case letter first, at most 36 characters) before anything is
+        # provisioned under this name.
+        if not openshift_up.install.CLUSTER_NAME.fullmatch(self.handoff_cluster):
+            raise SnoError(f"cluster name {self.name!r} gives the openshift up cluster {self.handoff_cluster!r}, "
+                           "which must start with a lower-case letter and have at most 36 lower-case letters, "
+                           "digits or hyphens (a name of at most 32 characters)")
         if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", self.base_domain):
             raise SnoError(f"base domain {self.base_domain!r} is not a DNS name")
         if len(self.bridge) > 15:
@@ -1104,7 +1117,7 @@ class LocalSno:
             raise SnoError(f"no such user: {user}") from None
         if account.pw_uid == 0:
             return self.cfg.kubeconfig
-        target = Path(account.pw_dir) / ".kube" / f"{self.cfg.name}-sno.kubeconfig"
+        target = Path(account.pw_dir) / ".kube" / f"{self.cfg.handoff_cluster}.kubeconfig"
         if not self.cfg.kubeconfig.exists():
             raise SnoError(f"{self.cfg.kubeconfig} does not exist yet; run up first")
         recorded = self.created().get("user_kubeconfigs", {})
@@ -1222,6 +1235,12 @@ class LocalSno:
         copies = [path for path, owner in recorded.items() if user and owner == user and os.path.lexists(path)]
         if copies:
             kubeconfig = Path(copies[0])
+            # Only the creation is known (handoff_kubeconfig): say so, read-only.
+            warning = (f"{kubeconfig}: local-sno created a copy at this path earlier; it is NOT verified (it may have "
+                       "been changed or replaced since): confirm it is this cluster's kubeconfig before using it or "
+                       "removing it; otherwise leave it")
+            report["openshiftUpKubeconfig"] = {"path": str(kubeconfig), "verified": False, "warning": warning}
+            print(f"WARNING: {warning}", file=sys.stderr)
         context = None
         if cfg.kubeconfig.exists() and self.tool("oc").exists():
             try:
@@ -1554,7 +1573,7 @@ def openshift_up_fragment(cfg: Config, kubeconfig: Path, context: str) -> dict:
     Kata; on a single node openshift up gives the KataConfig no pool selector
     (the operator installs on the master pool)."""
     return {
-        "cluster": f"{cfg.name}-sno",
+        "cluster": cfg.handoff_cluster,
         "kubeconfig": str(kubeconfig),
         "context": context,
         "storage": {"storageClass": LVMS_STORAGECLASS, "sharedStorageClass": NFS_STORAGECLASS},

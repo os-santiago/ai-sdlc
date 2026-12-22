@@ -181,7 +181,9 @@ if that happens.
   rerun `up` (it only starts the existing VM and re-checks every step).
 - `status` prints VM and network state, DNS answers, cluster version,
   operators that are not Available or are Degraded, StorageClasses, and the
-  `openshift up` configuration fragment (`openshiftUp`).
+  `openshift up` configuration fragment (`openshiftUp`). When it names a
+  kubeconfig copy recorded earlier, `openshiftUpKubeconfig` and a warning
+  on stderr say that the file is unverified.
 
 ## Installing ai-sdlc on the SNO
 
@@ -324,7 +326,10 @@ change, so a changed `--subnet` cannot make them act on other objects.
 `--lvms-disk-gib`, `--pull-secret` (or `LOCAL_SNO_PULL_SECRET`), `--probe-url`,
 `--no-wait`, `--plan` (`up` and `down` only; refused elsewhere), `--confirm`,
 `--user` (`handoff`).
-Use the same values for every command. The DHCP pool is `.100`-`.199` of a
+Use the same values for every command. `--name` must start with a
+lower-case letter and have at most 32 characters: `<name>-sno` is the
+`cluster` of the `openshift up` configuration, which `openshift up` limits to
+36 characters. The DHCP pool is `.100`-`.199` of a
 `/24` (derived inside smaller subnets, at least `/28`); the node IP must be
 outside it.
 
