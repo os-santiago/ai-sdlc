@@ -258,6 +258,7 @@
             "20270102a"
           ],
           "baselineComplete": true,
+          "cleanPastBaseline": 0,
           "consecutiveWithoutRegression": 0,
           "identity": {
             "budget": {
@@ -884,7 +885,7 @@
             {
               "accepted": true,
               "baseline": false,
-              "clean": false,
+              "clean": true,
               "complete": true,
               "date": "2027-01-29",
               "fired": [
@@ -950,10 +951,7 @@
                 "cases": [],
                 "roles": []
               },
-              "notEvaluatedForLackOfData": [
-                "R5",
-                "R6"
-              ],
+              "notEvaluatedForLackOfData": [],
               "release": {
                 "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -978,7 +976,7 @@
               "sources": [
                 "2027-01-29-kind/run-record.json"
               ],
-              "verdict": "incomplete"
+              "verdict": "alert"
             },
             {
               "accepted": true,

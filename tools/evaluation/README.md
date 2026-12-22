@@ -335,7 +335,9 @@ hybrid score interval of window rate minus baseline rate, upper bound below
 baseline rate only alerts. R7 alerts when an expected delivery is
 inconclusive twice in a row, or when more than half of a run's deliveries
 are; such a run is not clean. Neither is a run past the baseline on which
-R3, R5 or R6 has no data (verdict `incomplete`). An expected delivery that is neither `pass` nor
+R3 has no known delivery (verdict `incomplete`). R5 and R6 without lead
+times or complete tokens are only not evaluated. `cleanPastBaseline` counts
+the consecutive clean runs after the baseline. An expected delivery that is neither `pass` nor
 `fail` is unknown and kept out of n. The rules judge the newest measured
 (accepted and complete) run of each platform and model cell's newest series;
 each is reported fired, clear or not evaluated, with its evidence. A run

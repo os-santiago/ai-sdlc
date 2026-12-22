@@ -102,11 +102,15 @@ Rules
 
 R3 to R6 wait for a complete baseline and never judge a baseline run. A run
 must be judgeable to be clean: unknown deliveries are kept out of n, so on
-their own they would never lower a rate. When R3, R5 or R6 is not evaluated
-on a run past the baseline for lack of data (no known delivery, lead time
-or tokens), the run's verdict is `incomplete`. A run is clean when it has no
-regression, no rule left without data and no R7.
-`consecutiveWithoutRegression` counts the newest clean measured runs.
+their own they would never lower a rate. Only the success signal can lack
+data: when R3 has no known delivery on a run past the baseline, the run's
+verdict is `incomplete`. A run with known failures (0/N included) is judged,
+never incomplete. R5 and R6 are cost and latency alerts: without lead times
+or complete tokens they are not evaluated, and the verdict and the clean
+flag are unaffected. A run is clean when it has no regression, R3 had data,
+and R7 did not fire. `consecutiveWithoutRegression` counts the newest clean
+measured runs, baseline runs included; `cleanPastBaseline` counts only the
+clean runs after the baseline, which is what the release gate needs.
 
 Exit status: 0 no finding, 1 a blocking regression (R1, R2 or R3), 2 an
 unreadable or inconsistent record or report (NaN and Infinity included) or a
@@ -668,7 +672,9 @@ def ratio_rule(rule, runs, values, what):
     base = median([v for r in runs[:BASELINE_RUNS] for v in values(r)])
     now = median(values(runs[-1]))
     if base is None or now is None:
-        return finding(rule, ALERT, NOT_EVALUATED, 'no %s in the baseline or the newest run' % what, lack_of_data=True)
+        # A cost or latency alert without data says nothing about success:
+        # not evaluated, and the run's verdict and clean flag are unaffected.
+        return finding(rule, ALERT, NOT_EVALUATED, 'no %s in the baseline or the newest run' % what)
     # A zero baseline is data: compare against TOLERANCE * base, with no ratio.
     evidence = [{'baselineMedian': base, 'median': now, 'ratio': round(now / base, 4) if base else None, 'tolerance': TOLERANCE,
                  'baseline': [r['runId'] for r in runs[:BASELINE_RUNS]], 'run': runs[-1]['runId']}]
@@ -739,7 +745,7 @@ def apply_rules(runs):
 
 
 def verdict_of(findings):
-    """regression, then incomplete (a rule not evaluated for lack of data), then alert, then clear."""
+    """regression, then incomplete (R3 not evaluated for lack of data), then alert, then clear."""
     fired = [f for f in findings if f['status'] == FIRED]
     if any(f['severity'] == BLOCKING for f in fired):
         return 'regression'
@@ -774,12 +780,13 @@ def run_view(run, accepted_index, accepted_runs):
     return view
 
 
-def consecutive_clean(runs):
+def consecutive_clean(runs, past_baseline=False):
     """Clean measured runs, newest first: no regression (R1, R2 or R3), no
-    rule left without data, no R7."""
+    success signal left without data (R3), no R7. With past_baseline, only
+    runs after the baseline count: baseline runs are never judged by R2-R6."""
     n = 0
     for run in reversed([r for r in runs if 'verdict' in r]):
-        if not run['clean']:
+        if not run['clean'] or (past_baseline and run['baseline']):
             break
         n += 1
     return n
@@ -810,6 +817,7 @@ def analyze(records):
                     'baseline': [r['runId'] for r in accepted[:BASELINE_RUNS]],
                     'baselineComplete': len(accepted) >= BASELINE_RUNS, 'runs': runs,
                     'consecutiveWithoutRegression': consecutive_clean(runs),
+                    'cleanPastBaseline': consecutive_clean(runs, past_baseline=True),
                     'incomplete': newest['runId'] if newest['accepted'] and not complete(newest) else None,
                     'unmeasured': series['series'] == unmeasured}
             if series['series'] == active:
@@ -881,7 +889,7 @@ def markdown(trend):
                           value(identity['budget']['attempts']), value(identity['flagsDigest'])),
                       'Baseline: %s%s. Clean measured runs, newest first: %d.' % (
                           ', '.join(series['baseline']) or 'none', '' if series['baselineComplete'] else ' (incomplete)',
-                          series['consecutiveWithoutRegression']), '',
+                          series['consecutiveWithoutRegression']) + ' Clean runs past the baseline: %d.' % series['cleanPastBaseline'], '',
                       '| Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | '
                       'Lead median / p90 (s) | Tokens median | Transient retries | Stops |',
                       '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']

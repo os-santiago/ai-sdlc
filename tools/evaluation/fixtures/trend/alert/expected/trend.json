@@ -125,6 +125,7 @@
             "a2"
           ],
           "baselineComplete": true,
+          "cleanPastBaseline": 1,
           "consecutiveWithoutRegression": 3,
           "identity": {
             "budget": {

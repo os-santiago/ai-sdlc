@@ -7,7 +7,7 @@ Verdict: **alert** (3 findings). Baseline: the first 2 measured runs of a series
 ### Series s1 (active)
 
 Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
-Baseline: a1, a2. Clean measured runs, newest first: 3.
+Baseline: a1, a2. Clean measured runs, newest first: 3. Clean runs past the baseline: 1.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

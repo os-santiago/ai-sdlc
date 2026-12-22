@@ -7,7 +7,7 @@ Verdict: **clear** (0 findings). Baseline: the first 2 measured runs of a series
 ### Series corpus-v0 (superseded)
 
 Corpus v1 sha256:0000000000000000000000000000000000000000000000000000000000000000, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
-Baseline: 20261201a, 20261208a. Clean measured runs, newest first: 0.
+Baseline: 20261201a, 20261208a. Clean measured runs, newest first: 0. Clean runs past the baseline: 0.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ Baseline: 20261201a, 20261208a. Clean measured runs, newest first: 0.
 ### Series corpus-v1 (active)
 
 Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
-Baseline: 2027-w1, 2027-w2. Clean measured runs, newest first: 3.
+Baseline: 2027-w1, 2027-w2. Clean measured runs, newest first: 3. Clean runs past the baseline: 1.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -43,7 +43,7 @@ Rules applied to run 2027-w4:
 ### Series s1 (active)
 
 Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags -.
-Baseline: sno-1, sno-2. Clean measured runs, newest first: 2.
+Baseline: sno-1, sno-2. Clean measured runs, newest first: 2. Clean runs past the baseline: 0.
 
 | Run | Date | Measured | Verdict | First attempt | Within two attempts | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
