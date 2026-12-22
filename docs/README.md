@@ -22,6 +22,10 @@ Start here:
 - [Sample target](sample-target.md): `./install.sh sample-target` copies a
   small sample repository with its manifest and label, and
   `./install.sh first-issue` prints (or with `--yes` files) a ready first issue.
+- **[Regression watch](development/regression-watch.md)**: how progress is
+  measured. A fixed regression battery on the M4 evaluation kit runs weekly and
+  before every release, the regression rule, the scope freeze and the release
+  exit criteria.
 - [Strategic principles](architecture/strategic-principles.md): the five
   architectural commitments every component and change is judged against, and
   the [principles audit and development plan](architecture/principles-audit-2026-11-24.md).
