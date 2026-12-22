@@ -1037,85 +1037,82 @@ class HandoffTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return sno, host, tmp / "home" / ".kube" / "ai-sdlc-sno.kubeconfig"
 
-    def test_user_copy_is_created_as_the_user_refreshed_and_removed_by_down(self):
+    def test_user_copy_is_created_as_the_user_reused_and_never_deleted(self):
         with tempfile.TemporaryDirectory() as tmp:
             sno, host, target = self.user_setup(Path(tmp))
             self.assertEqual(sno.handoff_kubeconfig("dev"), target)
             self.assertEqual(host.runuser[-1][:5], ["runuser", "-u", "dev", "--", sys.executable])
             self.assertEqual(target.read_text(), "apiVersion: v1\n")
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
-            record = sno.created()["user_kubeconfigs"][str(target)]
-            self.assertEqual((record["user"], record["state"], record["inode"]), ("dev", "written", target.stat().st_ino))
-            local_sno.write_private(sno.cfg.kubeconfig, "apiVersion: v1\nkind: Config\n")
-            sno.handoff_kubeconfig("dev")  # a refresh of the unchanged copy
-            self.assertEqual(target.read_text(), "apiVersion: v1\nkind: Config\n")
-            steps = dict(sno.down_plan())
-            label = f"delete the kubeconfig copy {target} as dev if it is unchanged"
-            steps[label]()
-            self.assertFalse(os.path.lexists(target))
-            self.assertEqual(sno.created()["user_kubeconfigs"], {})
+            self.assertEqual(sno.created()["user_kubeconfigs"], {str(target): "dev"})
+            # A rerun reuses it without running anything as the user, even if
+            # the user replaced it (local-sno never overwrites it).
+            target.unlink()
+            target.write_text("the user's own edit\n")
+            calls = len(host.runuser)
+            self.assertEqual(sno.handoff_kubeconfig("dev"), target)
+            self.assertEqual(len(host.runuser), calls)
+            self.assertEqual(target.read_text(), "the user's own edit\n")
+            # down never deletes it: no step, a kept note naming it.
+            steps = sno.down_plan()
+            self.assertFalse(any(str(target) in label for label, _ in steps))
+            self.assertTrue(any(str(target) in note and "delete it yourself" in note for note in sno.kept))
+            for _, action in steps:
+                action()
+            self.assertEqual(target.read_text(), "the user's own edit\n")
 
-    def test_failed_first_write_then_foreign_file_is_never_overwritten_or_deleted(self):
+    def test_failed_first_write_leaves_no_claim_and_a_foreign_file_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             sno, host, target = self.user_setup(Path(tmp), fail_runuser=True)
-            with self.assertRaises(local_sno.SnoError):
+            with self.assertRaisesRegex(local_sno.SnoError, "nothing was written"):
                 sno.handoff_kubeconfig("dev")
-            self.assertEqual(sno.created()["user_kubeconfigs"][str(target)]["state"], "pending")
+            self.assertNotIn("user_kubeconfigs", sno.created())
             target.parent.mkdir(parents=True)
             target.write_text("the user's own file\n")
-            steps = sno.down_plan()
-            self.assertFalse(any(label.startswith("delete the kubeconfig copy") for label, _ in steps))
-            self.assertTrue(any(str(target) in note for note in sno.kept))
             host.fail_runuser = False
             calls = len(host.runuser)
-            with self.assertRaisesRegex(local_sno.SnoError, "cannot prove"):
+            with self.assertRaisesRegex(local_sno.SnoError, "not created by local-sno"):
                 sno.handoff_kubeconfig("dev")
-            self.assertEqual(len(host.runuser), calls)  # nothing ran as the user
+            self.assertEqual(len(host.runuser), calls)
             self.assertEqual(target.read_text(), "the user's own file\n")
-            self.assertNotIn(str(target), sno.created()["user_kubeconfigs"])
+            self.assertEqual(sno.kept, [])
+            sno.down_plan()
+            self.assertEqual(sno.kept, [])
 
-    def test_replaced_or_linked_copy_is_refused_by_handoff_and_down(self):
-        for replacement in ("file", "link"):
-            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as tmp:
+    def test_create_is_no_clobber_when_a_file_or_link_appears_during_the_write(self):
+        for kind in ("file", "link"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
                 sno, host, target = self.user_setup(Path(tmp))
-                sno.handoff_kubeconfig("dev")
                 victim = Path(tmp) / "victim"
                 victim.write_text("precious\n")
-                target.unlink()
-                if replacement == "file":
-                    target.write_text("apiVersion: v1\n")  # same content, another file
-                else:
-                    target.symlink_to(victim)
-                record = dict(sno.created()["user_kubeconfigs"][str(target)])
-                # down: the step runs but the user-side check refuses.
-                steps = dict(sno.down_plan())
-                steps[f"delete the kubeconfig copy {target} as dev if it is unchanged"]()
-                self.assertTrue(os.path.lexists(target))
-                self.assertEqual(victim.read_text(), "precious\n")
-                # handoff with the same stale record: refused, nothing overwritten.
-                sno.set_user_kubeconfig(str(target), record)
-                with self.assertRaisesRegex(local_sno.SnoError, "not the file local-sno wrote"):
+                real_run = host.run
+
+                def racing_run(argv, **kwargs):
+                    # The file appears after local-sno's check, before the link.
+                    if list(argv[:2]) == ["runuser", "-u"] and not os.path.lexists(target):
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text("raced\n") if kind == "file" else target.symlink_to(victim)
+                    return real_run(argv, **kwargs)
+
+                host.run = racing_run
+                with self.assertRaisesRegex(local_sno.SnoError, "appeared during the write"):
                     sno.handoff_kubeconfig("dev")
                 self.assertEqual(victim.read_text(), "precious\n")
-                self.assertEqual(target.is_symlink(), replacement == "link")
-                self.assertNotIn(str(target), sno.created()["user_kubeconfigs"])
-
-    def test_create_is_no_clobber_when_a_file_appears_during_the_write(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            sno, host, target = self.user_setup(Path(tmp))
-            target.parent.mkdir(parents=True)
-            target.write_text("raced\n")
-            self.assertIsNone(sno.user_copy("dev", "create", target, None, "secret\n"))
-            self.assertEqual(target.read_text(), "raced\n")
-            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
+                if kind == "file":
+                    self.assertEqual(target.read_text(), "raced\n")
+                else:
+                    self.assertTrue(target.is_symlink())
+                self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
+                self.assertNotIn("user_kubeconfigs", sno.created())
 
     def test_foreign_user_kubeconfig_is_refused_and_root_gets_the_state_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             sno, host, target = self.user_setup(Path(tmp))
             target.parent.mkdir(parents=True)
             target.write_text("someone else's\n")
-            with self.assertRaisesRegex(local_sno.SnoError, "cannot prove"):
+            with self.assertRaisesRegex(local_sno.SnoError, "not created by local-sno"):
                 sno.handoff_kubeconfig("dev")
             with mock.patch.object(local_sno.pwd, "getpwnam", return_value=self.account(Path(tmp) / "root", uid=0)):
                 self.assertEqual(sno.handoff_kubeconfig("root"), sno.cfg.kubeconfig)

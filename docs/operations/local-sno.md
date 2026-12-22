@@ -225,21 +225,19 @@ kubeconfig:
 
 - **Recommended.** When run under `sudo`, `up` and `handoff` also write a
   0600 copy to `~/.kube/ai-sdlc-sno.kubeconfig`, owned by the `sudo` caller
-  (`handoff --user NAME` names a user explicitly). Every write and removal
-  runs as that user (`runuser`), so a link planted in that home can reach only
-  files the user could already write. local-sno also has to prove that it
-  owns the file:
-  - The state file records the copy as `pending` before the first write, and
-    as `written` only afterwards, together with the file's device, inode and
-    SHA-256.
-  - A new copy is created no-clobber: a private temporary file is
-    hard-linked into place. A file that appears at the path first is never
-    overwritten.
-  - A refresh (`handoff` again) or a removal (`down`) happens only while the
-    path still holds that same regular file with that same content.
-  - Anything else is left in place, and its record is dropped: a file
-    present after an interrupted write, a changed or replaced file, or a
-    link.
+  (`handoff --user NAME` names a user explicitly). The copy is created by a
+  process running as that user (`runuser`), so a link planted in that home
+  can reach only files the user could already write. Creation is
+  no-clobber: a private temporary file is hard-linked into place, so a file
+  that appears at the path first is never overwritten.
+
+  local-sno never overwrites, refreshes or deletes a file in a user's home.
+  It cannot prove that a file there is still the one it created: an inode
+  can be reused, and a digest or marker can be copied. Instead:
+  - A rerun reuses the copy that local-sno created. The kubeconfig does not
+    change during the cluster's life.
+  - Any other existing file at that path is refused.
+  - `down` lists the copy for you to delete.
 
   `handoff` changes only this host file. It never touches the VM or the
   cluster.
@@ -254,8 +252,8 @@ client certificate (cluster-admin), and the copy is readable only by its
 owner. `openshift up` needs cluster-admin only for its bootstrap tier.
 With `installerIdentity.mode: serviceaccount` (the example's setting), it
 mints a short-lived token for a dedicated installer ServiceAccount and uses
-that token for the rest of the install. Delete the copy (`down` does it)
-when the cluster is no longer used from that account.
+that token for the rest of the install. Delete the copy when the cluster is
+no longer used from that account (`down` lists it).
 
 ## Verify
 
@@ -281,13 +279,14 @@ objects `up` created:
   a rule that existed before is kept;
 - the exports file and the NFS directory (marker checked) with all RWX data;
 - `nfs-server` is disabled only if `up` enabled it and no other export remains;
-- the user kubeconfig copies `up`/`handoff` wrote, deleted as their user and
-  only while they are unchanged;
 - the kubeconfig, kubeadmin password, SSH key and installer directory when the
   state file records that `up` created them (a pre-existing SSH key is reused
   and kept), and the state file.
 
-The verified binary cache is kept. Objects with the same names but without the
+The verified binary cache is kept, and so are the user kubeconfig copies
+that `up` and `handoff` created. `down` lists each copy, and you delete it
+yourself (see
+[kubeconfig for the operator user](#kubeconfig-for-the-operator-user)). Objects with the same names but without the
 ownership marker are refused, never removed. Absence is never inferred from a
 failed lookup: if listing libvirt domains or networks, the domain state, or the
 NFS exports fails, `down` stops before or at that step and keeps everything

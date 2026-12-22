@@ -1083,19 +1083,18 @@ class LocalSno:
     def handoff_kubeconfig(self, user: str | None) -> Path:
         """The kubeconfig `openshift up` reads. Without a user it is the 0600
         root copy in the state directory. With one (the sudo caller by default)
-        a 0600 copy owned by that user goes to ~user/.kube/, written by a
-        process running as that user (runuser, USER_COPY), so a link planted in
-        the user's home can only redirect the write to files the user can
-        already write.
+        a 0600 copy owned by that user is created in ~user/.kube/ by a process
+        running as that user (runuser, USER_COPY), so a link planted in the
+        user's home can only reach files the user can already write.
 
-        Ownership is proven, never assumed: the record is `pending` before the
-        first write and becomes `written` with the file's device, inode and
-        SHA-256 only after it. A new copy is created no-clobber (a hard link of
-        a private temporary file), so a file that appears at the path is never
-        overwritten; a refresh or a removal happens only while the file is
-        still the regular file local-sno wrote, unchanged. Anything else
-        (a pending record with a file present, a changed or replaced file, a
-        link) is refused, the file is left in place and the record dropped."""
+        local-sno only ever creates that file, no-clobber (a hard link of a
+        private temporary file): it never overwrites, refreshes or deletes a
+        file in a user's home, because it cannot prove that a file there is
+        still the one it wrote (an inode, a digest or a marker the user can
+        copy do not identify a file generation). An existing copy local-sno
+        created is reused (the kubeconfig does not change during the
+        cluster's life); any other existing file is refused. `down` lists the
+        copy for the user to delete."""
         if not user:
             return self.cfg.kubeconfig
         try:
@@ -1107,63 +1106,26 @@ class LocalSno:
         target = Path(account.pw_dir) / ".kube" / f"{self.cfg.name}-sno.kubeconfig"
         if not self.cfg.kubeconfig.exists():
             raise SnoError(f"{self.cfg.kubeconfig} does not exist yet; run up first")
-        record = self.created().get("user_kubeconfigs", {}).get(str(target))
-        if record is not None and not (isinstance(record, dict) and record.get("user") == user):
-            self.forget_user_kubeconfig(str(target))
-            record = None
-        written = record is not None and record.get("state") == "written"
-        present = os.path.lexists(target)
-        if present and not written:
-            self.forget_user_kubeconfig(str(target))
-            raise SnoError(f"{target} exists and local-sno cannot prove it wrote it; it is left in place "
-                           "(remove it yourself to get a fresh copy)")
+        recorded = self.created().get("user_kubeconfigs", {})
+        if os.path.lexists(target):
+            if recorded.get(str(target)) == user:
+                self.log(f"{target} exists (created earlier by local-sno); it is left as is, delete it for a "
+                         "fresh copy")
+                return target
+            raise SnoError(f"{target} exists and was not created by local-sno; it is left in place")
         if self.host.dry_run:
-            self.log(f"PLAN: write a 0600 copy of the kubeconfig to {target} as {user}")
+            self.log(f"PLAN: create a 0600 copy of the kubeconfig at {target} as {user}")
             return target
-        content = self.cfg.kubeconfig.read_text()
-        if present:
-            identity = self.user_copy(user, "replace", target, record, content)
-        else:
-            # Pending first: an interrupted write leaves an intent, never proof.
-            self.set_user_kubeconfig(str(target), {"user": user, "state": "pending"})
-            identity = self.user_copy(user, "create", target, None, content)
-        if identity is None:
-            self.forget_user_kubeconfig(str(target))
-            raise SnoError(f"{target} is not the file local-sno wrote (it appeared, changed or was replaced); "
-                           "it is left in place")
-        self.set_user_kubeconfig(str(target), {"user": user, "state": "written", **identity})
-        return target
-
-    def user_copy(self, user: str, mode: str, target: Path, record: dict | None,
-                  content: str | None = None) -> dict | None:
-        """Run USER_COPY as `user`. Returns the file identity, or None when the
-        script refused because the file is not the one recorded (exit 3)."""
-        argv = ["runuser", "-u", user, "--", sys.executable, "-I", "-c", USER_COPY, mode, str(target)]
-        if record is not None:
-            argv += [str(record.get("sha256")), str(record.get("device")), str(record.get("inode"))]
-        result = self.host.run(argv, input_text=content if content is not None else "", check=False)
+        argv = ["runuser", "-u", user, "--", sys.executable, "-I", "-c", USER_COPY, str(target)]
+        result = self.host.run(argv, input_text=self.cfg.kubeconfig.read_text(), check=False)
         if result.returncode == 3:
-            return None
+            raise SnoError(f"{target} appeared during the write; it is left in place")
         if result.returncode != 0:
-            raise SnoError(f"writing or removing {target} as {user} failed ({result.returncode})")
-        identity = json.loads(result.stdout or "{}")
-        if mode != "remove" and not (isinstance(identity, dict) and set(identity) == {"sha256", "device", "inode"}):
-            raise SnoError(f"unexpected answer while writing {target} as {user}")
-        return identity
-
-    def remove_user_kubeconfig(self, target: str, record: dict) -> None:
-        if self.user_copy(record["user"], "remove", Path(target), record) is None:
-            self.log(f"kept: {target} (changed or replaced since local-sno wrote it)")
-        self.forget_user_kubeconfig(target)
-
-    def set_user_kubeconfig(self, target: str, record: dict) -> None:
-        self.record("user_kubeconfigs", dict(self.created().get("user_kubeconfigs", {}), **{target: record}))
-
-    def forget_user_kubeconfig(self, target: str) -> None:
-        recorded = dict(self.created().get("user_kubeconfigs", {}))
-        if target in recorded:
-            recorded.pop(target)
-            self.record("user_kubeconfigs", recorded)
+            raise SnoError(f"creating {target} as {user} failed ({result.returncode}); nothing was written there")
+        # Recorded only after the no-clobber creation succeeded: the record
+        # lets a rerun reuse the copy and `down` name it, never delete it.
+        self.record("user_kubeconfigs", dict(recorded, **{str(target): user}))
+        return target
 
     def openshift_up_fragment(self, kubeconfig: Path, context: str) -> dict:
         return openshift_up_fragment(self.cfg, kubeconfig, context)
@@ -1253,8 +1215,7 @@ class LocalSno:
         user = invoking_user()
         kubeconfig = cfg.kubeconfig
         recorded = self.created().get("user_kubeconfigs", {})
-        copies = [path for path, entry in recorded.items()
-                  if user and isinstance(entry, dict) and entry.get("user") == user and entry.get("state") == "written"]
+        copies = [path for path, owner in recorded.items() if user and owner == user and os.path.lexists(path)]
         if copies:
             kubeconfig = Path(copies[0])
         context = None
@@ -1386,16 +1347,12 @@ class LocalSno:
         for path, key in ((cfg.kubeconfig, "kubeconfig"), (cfg.kubeadmin_password, "kubeadmin_password")):
             if path.exists() and state.get(key):
                 steps.append((f"delete {path}", self.retiring(lambda p=path: p.unlink(), key)))
-        for target, entry in sorted(state.get("user_kubeconfigs", {}).items()):
-            written = isinstance(entry, dict) and entry.get("state") == "written" and isinstance(entry.get("user"), str)
-            if written and os.path.lexists(target):
-                steps.append((f"delete the kubeconfig copy {target} as {entry['user']} if it is unchanged",
-                              lambda t=target, e=entry: self.remove_user_kubeconfig(t, e)))
-                continue
+        for target, user in sorted(state.get("user_kubeconfigs", {}).items()):
             if os.path.lexists(target):
-                self.kept.append(f"{target} (an interrupted or unproven write; local-sno cannot prove it wrote it)")
-            steps.append((f"forget the kubeconfig copy record {target}",
-                          lambda t=target: self.forget_user_kubeconfig(t)))
+                # Never deleted: local-sno cannot prove a file in a user's home is
+                # still the one it created (handoff_kubeconfig).
+                self.kept.append(f"{target} (kubeconfig copy for {user}; it holds the cluster-admin credential of "
+                                 "this cluster, delete it yourself)")
         for path in (cfg.ssh_key, Path(str(cfg.ssh_key) + ".pub")):
             if path.exists() and str(path) in state.get("files", []):  # a reused key is never recorded
                 steps.append((f"delete {path}", self.retiring(lambda p=path: p.unlink(), file=path)))
@@ -1555,35 +1512,13 @@ def exported_within(listing: str, share: Path) -> list[str]:
     return found
 
 
-# Runs as the target user (runuser): `create TARGET` writes stdin 0600 into a
-# new file, no-clobber (a hard link of a private temporary file; ~/.kube is
-# created 0700 if missing); `replace|remove TARGET SHA256 DEVICE INODE` act only
-# while TARGET is still that regular file with that content. Prints the new
-# identity as JSON. Exit 3: refused, the file is not the recorded one.
+# Runs as the target user (runuser): creates TARGET with stdin as content,
+# 0600, no-clobber: a private temporary file in the same directory (~/.kube,
+# created 0700 if missing) is hard-linked to TARGET, which fails if anything
+# exists there. Exit 3: TARGET already exists, nothing was changed.
 USER_COPY = """
-import errno, hashlib, json, os, stat, sys, tempfile
-mode, target = sys.argv[1], sys.argv[2]
-def identity(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None
-    with os.fdopen(fd, 'rb') as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            return None
-        return {'sha256': hashlib.sha256(handle.read()).hexdigest(), 'device': info.st_dev, 'inode': info.st_ino}
-def refuse(reason):
-    print(target + ': ' + reason, file=sys.stderr)
-    sys.exit(3)
-if mode in ('replace', 'remove'):
-    expected = {'sha256': sys.argv[3], 'device': int(sys.argv[4]), 'inode': int(sys.argv[5])}
-    if identity(target) != expected:
-        refuse('not the file local-sno wrote')
-    if mode == 'remove':
-        os.unlink(target)
-        print('{}')
-        sys.exit(0)
+import os, sys, tempfile
+target = sys.argv[1]
 directory = os.path.dirname(target)
 os.makedirs(directory, mode=0o700, exist_ok=True)
 fd, tmp = tempfile.mkstemp(dir=directory, prefix='.ai-sdlc-sno-')
@@ -1591,17 +1526,13 @@ try:
     with os.fdopen(fd, 'w') as out:
         out.write(sys.stdin.read())
     os.chmod(tmp, 0o600)
-    if mode == 'create':
-        try:
-            os.link(tmp, target)
-        except FileExistsError:
-            refuse('appeared before the write')
-    else:
-        os.replace(tmp, target)
+    try:
+        os.link(tmp, target)
+    except FileExistsError:
+        print(target + ': already exists', file=sys.stderr)
+        sys.exit(3)
 finally:
-    if os.path.lexists(tmp):
-        os.unlink(tmp)
-print(json.dumps(identity(target)))
+    os.unlink(tmp)
 """
 
 
