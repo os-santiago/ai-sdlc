@@ -396,6 +396,12 @@
           "maxLength": 4096,
           "description": "Path to a file holding the model endpoint's bearer token (one line, never in this file); stored in the installer-owned Secret ai-sdlc-model-upstream-credential"
         },
+        "modelUpstreamCaFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Path to a PEM file of the CA certificates (basicConstraints CA:TRUE, no private keys, at most 16 and 64 KiB) that issued the model endpoint's certificate when it comes from a private (internal) CA, relative to this file. It becomes the only trust pool of the model gateways' upstream connection and of the installer's probe, delivered as the ConfigMap ai-sdlc-model-upstream-ca. Requires install.modelUpstream with an https:// URL (docs/operations/bring-your-own-model.md#private-ca-internal-endpoints)"
+        },
         "projectManifest": {
           "type": "string",
           "minLength": 1,

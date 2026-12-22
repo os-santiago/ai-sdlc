@@ -1584,6 +1584,12 @@
             "directAnswers": {
               "type": "boolean"
             },
+            "caBundle": {
+              "description": "Optional PEM CA certificates for an https:// upstream with a certificate from a private CA. Rendered as the ConfigMap <fullname>-model-upstream-ca, mounted read-only into the worker and verifier model gateways, and used as the upstream connection's only trust pool. The installer validates it (--model-upstream-ca-file). See docs/operations/bring-your-own-model.md#private-ca-internal-endpoints.",
+              "type": "string",
+              "maxLength": 65536,
+              "pattern": "^(-----BEGIN CERTIFICATE-----\\n[A-Za-z0-9+/=\\n]+-----END CERTIFICATE-----\\n)*$"
+            },
             "maxRequestBytes": {
               "description": "Optional largest request body the upstream accepts. The gateways compact earlier tool results to fit and never send more; they send at most 147456 bytes (144 KiB) in any case. See docs/operations/model-gateway-adapters.md#upstream-request-limits.",
               "type": "integer",

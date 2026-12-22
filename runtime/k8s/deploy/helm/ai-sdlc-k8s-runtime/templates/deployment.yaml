@@ -37,6 +37,9 @@ spec:
         {{- end }}
         {{- if and (eq $key "worker") (has $.Values.runtime.mode (list "candidate" "verification")) }}
         ai-sdlc.io/model-credential-revision: {{ $.Values.candidate.credentialRevision | quote }}
+        {{- if and (ne $.Values.modelGateway.adapter "agent-cli") $.Values.modelGateway.upstream.caBundle }}
+        checksum/model-upstream-ca: {{ $.Values.modelGateway.upstream.caBundle | sha256sum }}
+        {{- end }}
         {{- end }}
     spec:
       {{- if and (eq $key "worker") (has $.Values.runtime.mode (list "candidate" "verification")) }}
@@ -182,6 +185,10 @@ spec:
             {{- if $.Values.modelGateway.upstream.credentialSecret }}
             - {name: AI_SDLC_MODEL_UPSTREAM_CREDENTIAL_FILE, value: /var/run/ai-sdlc/model-upstream/credential}
             {{- end }}
+            {{- if $.Values.modelGateway.upstream.caBundle }}
+            {{- /* The private CA bundle: the upstream's only trust pool (#1594). */}}
+            - {name: AI_SDLC_MODEL_UPSTREAM_CA_FILE, value: /var/run/ai-sdlc/model-upstream-ca/ca.crt}
+            {{- end }}
             {{- end }}
             - name: CODEX_WRAPPER_TOKEN
               valueFrom: {secretKeyRef: {name: ai-sdlc-model-client, key: token}}
@@ -199,6 +206,9 @@ spec:
             - {name: model-auth, mountPath: /var/run/ai-sdlc/codex, readOnly: true}
             {{- else if $.Values.modelGateway.upstream.credentialSecret }}
             - {name: model-upstream-credential, mountPath: /var/run/ai-sdlc/model-upstream, readOnly: true}
+            {{- end }}
+            {{- if and (ne $.Values.modelGateway.adapter "agent-cli") $.Values.modelGateway.upstream.caBundle }}
+            - {name: model-upstream-ca, mountPath: /var/run/ai-sdlc/model-upstream-ca, readOnly: true}
             {{- end }}
             - {name: model-home, mountPath: /model-home}
         {{- end }}
@@ -234,6 +244,10 @@ spec:
         {{- else if $.Values.modelGateway.upstream.credentialSecret }}
         - name: model-upstream-credential
           secret: {secretName: {{ $.Values.modelGateway.upstream.credentialSecret | quote }}, defaultMode: 0440, items: [{key: credential, path: credential}]}
+        {{- end }}
+        {{- if and (ne $.Values.modelGateway.adapter "agent-cli") $.Values.modelGateway.upstream.caBundle }}
+        - name: model-upstream-ca
+          configMap: {name: {{ include "ai-sdlc-k8s-runtime.fullname" $ }}-model-upstream-ca, defaultMode: 0444, items: [{key: ca.crt, path: ca.crt}]}
         {{- end }}
         - name: model-home
           emptyDir: {sizeLimit: 128Mi}
