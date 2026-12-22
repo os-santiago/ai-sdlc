@@ -210,7 +210,10 @@ this fragment of its configuration is specific to the SNO:
   (`operators.sandbox.mode: kata`, `install.runtimeClass: kata`). On a single
   node, `openshift up` gives the KataConfig no pool selector, and the
   operator installs Kata on the `master` pool. The rollout reboots the only
-  node, so the API is down for a few minutes. Kata has not yet been
+  node, so the API is down for a few minutes. `openshift up` waits through
+  that outage within `timeouts.kataSeconds`. It also retries a KataConfig
+  create while the operator's webhook is not yet serving
+  ([sandbox runtime](openshift.md#sandbox-runtime)). Kata has not yet been
   exercised on this SNO. If it cannot be installed, use
   `"mode": "crun", "acknowledgeNoKernelSandbox": true` with a non-kata
   `runtimeClass`, on a throwaway cluster only, as the
