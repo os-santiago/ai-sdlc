@@ -40,6 +40,7 @@ if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'amd64')
 import github_client
 import network_probe
 import install_config
+import install_options
 import install_container_run
 import project_install
 import github_merge_policy
@@ -59,6 +60,13 @@ import console_route_options
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
 CHART = ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime'
+# --delivery-approval-timeout-hours: the inclusive range (the option
+# registry's bounds, which openshift up and its schema check too).
+MIN_APPROVAL_TIMEOUT_HOURS, MAX_APPROVAL_TIMEOUT_HOURS = 1, 168
+# The options install.py itself defaults when absent; each value comes from
+# the option registry (tools/install_options.py), the images path relative to
+# the checkout.
+MAIN_DEFAULTS = ('platform', 'cluster', 'provider', 'images', 'repository', 'environment', 'profile')
 COMPONENT_NAMES = {'intake': 'intake', 'admissionController': 'admission-controller',
                    'orchestrator': 'orchestrator', 'worker': 'worker',
                    'releaseManager': 'release-manager', 'relay': 'relay'}
@@ -1153,8 +1161,8 @@ def _main(argv, stack):
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
     config_digest = install_config.resolve(args)
-    defaults = dict(platform='kind', cluster='ai-sdlc', provider='auto', images=LOCAL / 'images.lock.json',
-                    repository='os-santiago/ai-sdlc', environment='ai-sdlc-production', profile='maintenance')
+    defaults = {key: install_options.value('--' + key) for key in MAIN_DEFAULTS}
+    defaults['images'] = ROOT / defaults['images']
     for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
@@ -1303,8 +1311,10 @@ def _main(argv, stack):
         raise ValueError('--delivery-approval requires --delivery')
     if args.delivery_approval_timeout_hours is not None and not args.delivery_approval:
         raise ValueError('--delivery-approval-timeout-hours requires --delivery-approval')
-    if args.delivery_approval_timeout_hours is not None and not 1 <= args.delivery_approval_timeout_hours <= 168:
-        raise ValueError('--delivery-approval-timeout-hours must be 1 to 168')
+    if args.delivery_approval_timeout_hours is not None \
+            and not MIN_APPROVAL_TIMEOUT_HOURS <= args.delivery_approval_timeout_hours <= MAX_APPROVAL_TIMEOUT_HOURS:
+        raise ValueError('--delivery-approval-timeout-hours must be %d to %d'
+                         % (MIN_APPROVAL_TIMEOUT_HOURS, MAX_APPROVAL_TIMEOUT_HOURS))
     registry_options = {name: getattr(args, 'delivery_registry' + name, None)
                         for name in ('', '_host', '_push_secret', '_insecure', '_egress_cidr')}
     if any(option is not None for option in registry_options.values()) and not args.delivery:

@@ -94,6 +94,8 @@ CI_CLUSTER_PREFIX = 'ai-sdlc-ci-'
 CACHE_PREFIX = 'ai-sdlc-ci-maven-cache-'
 CACHE_SIZE = '8Gi'
 REPOSITORY = re.compile(r'[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}')
+# The longest repository REPOSITORY admits (owner and name of 100 each).
+REPOSITORY_LENGTH = 201
 # The candidate and fetch pod quotas of resourcequota.yaml, by object name.
 QUOTAS = {'candidate': 'ai-sdlc-ci-candidate-pods', 'fetch': 'ai-sdlc-ci-fetch-pods'}
 DEFAULT_PODS = {'candidate': 1, 'fetch': 1}
@@ -685,6 +687,8 @@ _SERVICE_ACCOUNT_USER = re.compile(r'system:serviceaccount:[a-z0-9]([-a-z0-9]{0,
                                    r'[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?')
 # The OpenShift service account user grammar (system:serviceaccount:NAMESPACE:NAME).
 SERVICE_ACCOUNT_USER = _SERVICE_ACCOUNT_USER
+# The longest user it admits: a 63-character namespace and a 253-character name.
+SERVICE_ACCOUNT_USER_LENGTH = len('system:serviceaccount:') + 63 + 1 + 253
 
 
 def _replace(text, old, new, expected, what):
