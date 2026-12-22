@@ -1,0 +1,48 @@
+2026-12-19T02:46:46.0476982Z ##[group]Run github/codeql-action/autobuild@v4
+2026-12-19T02:46:46.0477489Z with:
+2026-12-19T02:46:46.0495966Z ##[endgroup]
+2026-12-19T02:46:46.2673618Z Existing job run UUID is 43d621d7-f2f8-4da4-9285-91e97ef8dbec.
+2026-12-19T02:46:47.2487056Z ##[group]Attempting to automatically build java code
+2026-12-19T02:46:47.2489559Z [command]/opt/hostedtoolcache/CodeQL/2.27.7/x64/codeql/codeql database trace-command --use-build-mode --working-dir /home/runner/work/quarkus-super-heroes/quarkus-super-heroes /home/runner/work/_temp/codeql_databases/java
+2026-12-19T02:46:47.2622771Z Picked up JAVA_TOOL_OPTIONS:  -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false
+2026-12-19T02:46:47.8868609Z Running command in /home/runner/work/quarkus-super-heroes/quarkus-super-heroes: [/opt/hostedtoolcache/CodeQL/2.27.7/x64/codeql/java/tools/autobuild.sh]
+2026-12-19T02:46:48.1396517Z [2026-12-19 02:46:48] [build-stderr] Picked up JAVA_TOOL_OPTIONS:  -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false
+2026-12-19T02:46:48.6799434Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] Build directory is .
+2026-12-19T02:46:48.7603790Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] Found 10 POM files to scan for Java version
+2026-12-19T02:46:48.7605627Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./ui-super-heroes/pom.xml
+2026-12-19T02:46:48.7984170Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] POM /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./ui-super-heroes/pom.xml uses Java 25
+2026-12-19T02:46:48.7986055Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./scripts/jmeter/pom.xml
+2026-12-19T02:46:48.9322560Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./event-statistics/pom.xml
+2026-12-19T02:46:48.9450459Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] POM /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./event-statistics/pom.xml uses Java 25
+2026-12-19T02:46:48.9457958Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./rest-villains/pom.xml
+2026-12-19T02:46:48.9557559Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] POM /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./rest-villains/pom.xml uses Java 25
+2026-12-19T02:46:48.9562862Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./rest-heroes/pom.xml
+2026-12-19T02:46:48.9653762Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] POM /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./rest-heroes/pom.xml uses Java 25
+2026-12-19T02:46:48.9659515Z [2026-12-19 02:46:48] [build-stdout] [2026-12-19 02:46:48] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./pom.xml
+2026-12-19T02:46:49.0567568Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./rest-fights/pom.xml
+2026-12-19T02:46:49.0650714Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] POM /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./rest-fights/pom.xml uses Java 25
+2026-12-19T02:46:49.0663368Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./docs/pom.xml
+2026-12-19T02:46:49.0710743Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] POM /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./docs/pom.xml uses Java 25
+2026-12-19T02:46:49.0725933Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./rest-narration/pom.xml
+2026-12-19T02:46:49.0804531Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] POM /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./rest-narration/pom.xml uses Java 25
+2026-12-19T02:46:49.0820943Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Found POM: /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./grpc-locations/pom.xml
+2026-12-19T02:46:49.0885651Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] POM /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./grpc-locations/pom.xml uses Java 25
+2026-12-19T02:46:49.0900984Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Selected Java version 25 (highest across all pom files)
+2026-12-19T02:46:49.0902222Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Found no Java toolchains in a toolchains file, inspecting environment variables...
+2026-12-19T02:46:49.0936090Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Discovered Java toolchain for version 11.0.0 at /usr/lib/jvm/temurin-11-jdk-amd64 in JAVA_HOME_11_X64
+2026-12-19T02:46:49.0946805Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Discovered Java toolchain for version 17.0.0 at /usr/lib/jvm/temurin-17-jdk-amd64 in JAVA_HOME_17_X64
+2026-12-19T02:46:49.0948442Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Discovered Java toolchain for version 25.0.0 at /usr/lib/jvm/temurin-25-jdk-amd64 in JAVA_HOME_25_X64
+2026-12-19T02:46:49.0949993Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Discovered Java toolchain for version 21.0.0 at /usr/lib/jvm/temurin-21-jdk-amd64 in JAVA_HOME_21_X64
+2026-12-19T02:46:49.0952020Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Project targets Java 25, using JDK 25 for compilation
+2026-12-19T02:46:49.0993236Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Setting Java version to 25.0.0 (GHA)
+2026-12-19T02:46:49.1011532Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Setting JAVA_HOME to /usr/lib/jvm/temurin-25-jdk-amd64
+2026-12-19T02:46:49.1012647Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] Adding /usr/lib/jvm/temurin-25-jdk-amd64/bin to PATH
+2026-12-19T02:46:49.1017503Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] [autobuild] > /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./mvnw clean package -f pom.xml -B -V -e -Dfindbugs.skip -Dcheckstyle.skip -Dpmd.skip=true -Dspotbugs.skip -Denforcer.skip -Dmaven.javadoc.skip -DskipTests -Dmaven.test.skip.exec -Dlicense.skip=true -Drat.skip=true -Dspotless.check.skip=true
+2026-12-19T02:46:49.3159938Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] [autobuild] wget: Failed to fetch https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.1/apache-maven-3.10.1-bin.zip
+2026-12-19T02:46:49.3179419Z [2026-12-19 02:46:49] [build-stdout] [2026-12-19 02:46:49] [ERROR] Spawned process exited abnormally (code 1; tried to run: [/home/runner/work/quarkus-super-heroes/quarkus-super-heroes/./mvnw, clean, package, -f, pom.xml, -B, -V, -e, -Dfindbugs.skip, -Dcheckstyle.skip, -Dpmd.skip=true, -Dspotbugs.skip, -Denforcer.skip, -Dmaven.javadoc.skip, -DskipTests, -Dmaven.test.skip.exec, -Dlicense.skip=true, -Drat.skip=true, -Dspotless.check.skip=true])
+2026-12-19T02:46:49.3246465Z [2026-12-19 02:46:49] [ERROR] Spawned process exited abnormally (code 1; tried to run: [/opt/hostedtoolcache/CodeQL/2.27.7/x64/codeql/tools/linux64/preload_tracer, /opt/hostedtoolcache/CodeQL/2.27.7/x64/codeql/java/tools/autobuild.sh])
+2026-12-19T02:46:49.3296406Z A fatal error occurred: Exit status 1 from command: [/opt/hostedtoolcache/CodeQL/2.27.7/x64/codeql/java/tools/autobuild.sh]
+2026-12-19T02:46:49.3610209Z ##[error]We were unable to automatically build your code. Please replace the call to the autobuild action with your custom build steps. We were unable to automatically build your code. Please change the build mode for this language to manual and specify build steps for your project. See https://docs.github.com/en/code-security/code-scanning/troubleshooting-code-scanning/automatic-build-failed for more information. Encountered a fatal error while running "/opt/hostedtoolcache/CodeQL/2.27.7/x64/codeql/codeql database trace-command --use-build-mode --working-dir /home/runner/work/quarkus-super-heroes/quarkus-super-heroes /home/runner/work/_temp/codeql_databases/java". Exit code was 2 and error was: A fatal error occurred: Exit status 1 from command: [/opt/hostedtoolcache/CodeQL/2.27.7/x64/codeql/java/tools/autobuild.sh]. See the logs for more details.
+2026-12-19T02:46:49.6126908Z Post job cleanup.
+2026-12-19T02:46:49.8324349Z Existing job run UUID is 43d621d7-f2f8-4da4-9285-91e97ef8dbec.
+2026-12-19T02:46:49.8421737Z [command]/opt/hostedtoolcache/CodeQL/2.27.7/x64/codeql/codeql database export-diagnostics /home/runner/work/_temp/codeql_databases --db-cluster --format=sarif-latest --output=../codeql-failed-run.sarif --sarif-include-diagnostics -vvv --sarif-category /language:java-kotlin

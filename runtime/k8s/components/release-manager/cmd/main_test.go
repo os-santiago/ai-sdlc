@@ -29,6 +29,7 @@ func TestDeliveriesCountOnlyAttemptOutcomes(t *testing.T) {
 	for state, outcome := range map[string]string{
 		"pull-request-published": "published", "publication-stopped": "publication-stopped",
 		"merge-complete": "merged", "merge-stopped": "merge-stopped", mergeflow.StateRequiredCheckFailed: "required-check-failed",
+		mergeflow.StateNonRequiredCheckInfraFailure: "non-required-check-infra-failure", mergeflow.StateNonRequiredCheckFailed: "non-required-check-failed",
 	} {
 		before, _ := metrics.Default.Sample("ai_sdlc_deliveries_total", outcome)
 		countDelivery(state)
@@ -48,7 +49,7 @@ func TestDeliveriesCountOnlyAttemptOutcomes(t *testing.T) {
 	}
 	for _, outcome := range metrics.DeliveryOutcomes {
 		found := false
-		for _, state := range []string{"pull-request-published", "publication-stopped", "merge-complete", "merge-stopped", mergeflow.StateRequiredCheckFailed, mergeflow.StateInfraRetry} {
+		for _, state := range []string{"pull-request-published", "publication-stopped", "merge-complete", "merge-stopped", mergeflow.StateRequiredCheckFailed, mergeflow.StateInfraRetry, mergeflow.StateNonRequiredCheckInfraFailure, mergeflow.StateNonRequiredCheckFailed} {
 			found = found || deliveryOutcome(state) == outcome
 		}
 		if !found {
@@ -69,12 +70,16 @@ func TestInfraRetryLineIsBounded(t *testing.T) {
 		{mergeflow.InfraOutcome{PullRequest: 7, State: "not-infrastructure", Cause: "no-signature"}, "merge infrastructure retry: not-infrastructure pull_request=7 cause=no-signature"},
 		{mergeflow.InfraOutcome{PullRequest: 98, State: "infra-retry-exhausted", Signature: "registry-rate-limit"}, "merge infrastructure retry: infra-retry-exhausted pull_request=98 signature=registry-rate-limit"},
 		{mergeflow.InfraOutcome{PullRequest: 7, State: "toomanyrequests: log text", Signature: "log text", Cause: "token"}, "merge infrastructure retry: unknown pull_request=7 signature=unknown cause=unknown"},
+		// Issues #1589 and #1502: Maven Central's 429 on a check that is
+		// not required, whose CodeQL default-setup run cannot be re-run.
+		{mergeflow.InfraOutcome{PullRequest: 116, State: "rerun-failed", Signature: "artifact-transfer", Cause: "not-retryable", NonRequired: true}, "merge infrastructure retry: rerun-failed pull_request=116 signature=artifact-transfer cause=not-retryable checks=non-required"},
+		{mergeflow.InfraOutcome{PullRequest: 116, State: "non-required-wait", Cause: "no-signature", NonRequired: true}, "merge infrastructure retry: non-required-wait pull_request=116 cause=no-signature checks=non-required"},
 	} {
 		if got := infraRetryLine(c.o); got != c.want {
 			t.Errorf("infraRetryLine(%+v) = %q, want %q", c.o, got, c.want)
 		}
 	}
-	for _, state := range []string{mergeflow.StateInfraRetryWaiting} {
+	for _, state := range []string{mergeflow.StateInfraRetryWaiting, mergeflow.StateNonRequiredCheckWaiting} {
 		if deliveryOutcome(state) != "" {
 			t.Fatal("infrastructure wait counted as a delivery", state)
 		}
@@ -120,6 +125,13 @@ func TestMergeStateLineNamesTheBlockers(t *testing.T) {
 		{"merge-complete", threads, "merge reconciliation: merge-complete"},
 		{mergeflow.StateRequiredCheckFailed, &mergeflow.Wait{State: mergeflow.StateRequiredCheckFailed, PullRequest: 22, Reasons: []string{"checks-not-passed", "native-merge-not-ready"}},
 			"merge reconciliation: merge-required-check-failed pull_request=22 reasons=checks-not-passed,native-merge-not-ready"},
+		// The stop names the classification that decided it (issue #1589).
+		{mergeflow.StateRequiredCheckFailed, &mergeflow.Wait{State: mergeflow.StateRequiredCheckFailed, PullRequest: 16, Reasons: []string{"checks-not-passed"}, Infra: mergeflow.InfraOutcome{PullRequest: 16, State: "not-infrastructure", Cause: "no-signature"}},
+			"merge reconciliation: merge-required-check-failed pull_request=16 reasons=checks-not-passed infra=not-infrastructure cause=no-signature"},
+		{mergeflow.StateNonRequiredCheckInfraFailure, &mergeflow.Wait{State: mergeflow.StateNonRequiredCheckInfraFailure, PullRequest: 116, Reasons: []string{"checks-not-passed", "native-merge-not-ready"}, Infra: mergeflow.InfraOutcome{PullRequest: 116, State: "rerun-failed", Signature: "artifact-transfer", Cause: "not-retryable", NonRequired: true}},
+			"merge reconciliation: merge-non-required-check-infra-failure pull_request=116 reasons=checks-not-passed,native-merge-not-ready infra=rerun-failed signature=artifact-transfer cause=not-retryable checks=non-required"},
+		{mergeflow.StateRequiredCheckFailed, &mergeflow.Wait{State: mergeflow.StateRequiredCheckFailed, PullRequest: 16, Reasons: []string{"checks-not-passed"}, Infra: mergeflow.InfraOutcome{PullRequest: 16, State: "log text", Signature: "log text"}},
+			"merge reconciliation: merge-required-check-failed pull_request=16 reasons=checks-not-passed infra=unknown signature=unknown"},
 	} {
 		if got := mergeStateLine(c.state, c.wait); got != c.want {
 			t.Errorf("mergeStateLine(%q) = %q, want %q", c.state, got, c.want)

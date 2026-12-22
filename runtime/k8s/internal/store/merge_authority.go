@@ -46,7 +46,8 @@ func verifyMergeAuthority(p authority.Policy, payload, receipt, gate []byte, now
 // verifyGateAuthority checks a signed merge command against the gate it
 // binds. Without refusal the gate must be ready: no reason, no failed check.
 // With refusal it must be the opposite, a terminal observation: not ready,
-// a concluded failed required check, and "checks-not-passed" among its
+// a concluded failed required check or a head held only by failed checks
+// that are not required (never both), and "checks-not-passed" among its
 // reasons. A refusal command never authorizes a merge: the request it
 // records is failed in the transaction that inserts it.
 func verifyGateAuthority(p authority.Policy, payload, receipt, gate []byte, now time.Time, refusal bool) error {
@@ -66,10 +67,16 @@ func verifyGateAuthority(p authority.Policy, payload, receipt, gate []byte, now 
 		return ErrExecution
 	}
 	if refusal {
-		if observed.Ready || !observed.RequiredCheckFailed || !slices.Contains(observed.Reasons, mergegate.ReasonChecksNotPassed) {
+		// Exactly one kind of terminal check observation: a failed
+		// required check, or (issue #1502) a head held only by failed
+		// checks that are not required. insertMerge binds the kind to the
+		// reason (refusalGateKind).
+		// The failure's completion time comes with the flag, from the same
+		// snapshot (mergegate.Observation.FailedAt, issue #1589).
+		if observed.Ready || observed.RequiredCheckFailed == observed.NonRequiredCheckFailed || observed.FailedAt.IsZero() || !slices.Contains(observed.Reasons, mergegate.ReasonChecksNotPassed) {
 			return ErrExecution
 		}
-	} else if !observed.Ready || observed.RequiredCheckFailed || len(observed.Reasons) != 0 {
+	} else if !observed.Ready || observed.RequiredCheckFailed || observed.NonRequiredCheckFailed || !observed.FailedAt.IsZero() || len(observed.Reasons) != 0 {
 		return ErrExecution
 	}
 	for _, d := range []string{observed.PolicySHA256, observed.ChecksSHA256, observed.ReviewsSHA256} {

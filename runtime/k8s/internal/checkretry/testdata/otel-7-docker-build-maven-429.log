@@ -1,0 +1,104 @@
+2026-12-19T09:39:50.5836343Z ##[group]Run docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf
+2026-12-19T09:39:50.5836747Z with:
+2026-12-19T09:39:55.6246466Z #8 extracting sha256:1f3edb0da2006c9033dc15e20a9c52ae8b00adbdd12f186c7139a4b40f025793 0.1s done
+2026-12-19T09:39:55.6246907Z #8 DONE 3.2s
+2026-12-19T09:39:55.7817698Z 
+2026-12-19T09:39:55.7819017Z #11 [runtime 2/8] RUN apk add --no-cache curl &&     addgroup -g 1000 appuser &&     adduser -u 1000 -G appuser -s /bin/sh -D appuser
+2026-12-19T09:39:55.7819520Z #11 DONE 1.9s
+2026-12-19T09:39:55.7819664Z 
+2026-12-19T09:39:55.7819748Z #12 [runtime 3/8] WORKDIR /app
+2026-12-19T09:39:55.8763437Z #12 DONE 0.2s
+2026-12-19T09:39:55.8763711Z 
+2026-12-19T09:39:55.8764173Z #13 [build 2/7] WORKDIR /app
+2026-12-19T09:39:56.0319861Z #13 DONE 0.3s
+2026-12-19T09:39:56.0320244Z 
+2026-12-19T09:39:56.0320603Z #14 [build 3/7] COPY pom.xml .
+2026-12-19T09:39:56.0321167Z #14 DONE 0.0s
+2026-12-19T09:39:56.0321305Z 
+2026-12-19T09:39:56.0321573Z #15 [build 4/7] RUN mvn dependency:go-offline -B
+2026-12-19T09:39:56.9195568Z #15 1.038 [INFO] Scanning for projects...
+2026-12-19T09:40:27.5043002Z #15 31.62 [WARNING] Could not transfer metadata /.meta/prefixes.txt from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429
+2026-12-19T09:40:27.6587561Z #15 31.63 [INFO] Downloading from central: https://repo.maven.apache.org/maven2/io/quarkus/platform/quarkus-maven-plugin/3.32.1/quarkus-maven-plugin-3.32.1.pom
+2026-12-19T09:40:57.6437310Z #15 61.76 [INFO] Downloading from central: https://repo.maven.apache.org/maven2/io/quarkus/platform/quarkus-bom/3.32.1/quarkus-bom-3.32.1.pom
+2026-12-19T09:41:27.7635530Z #15 91.88 [ERROR] [ERROR] Some problems were encountered while processing the POMs:
+2026-12-19T09:41:27.7637028Z #15 91.88 [ERROR] Unresolveable build extension: Plugin io.quarkus.platform:quarkus-maven-plugin:3.32.1 or one of its dependencies could not be resolved:
+2026-12-19T09:41:27.7639624Z #15 91.88 	Failed to read artifact descriptor for io.quarkus.platform:quarkus-maven-plugin:jar:3.32.1
+2026-12-19T09:41:27.7640351Z #15 91.88  @ 
+2026-12-19T09:41:27.7641419Z #15 91.88 [ERROR] Non-resolvable import POM: The following artifacts could not be resolved: io.quarkus.platform:quarkus-bom:pom:3.32.1 (absent): Could not transfer artifact io.quarkus.platform:quarkus-bom:pom:3.32.1 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429 @ line 58, column 25
+2026-12-19T09:41:27.7642683Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-arc:jar is missing. @ line 70, column 21
+2026-12-19T09:41:27.7643387Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-rest:jar is missing. @ line 76, column 21
+2026-12-19T09:41:27.7644378Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-rest-jackson:jar is missing. @ line 80, column 21
+2026-12-19T09:41:27.7645170Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-hibernate-orm-panache:jar is missing. @ line 86, column 21
+2026-12-19T09:41:27.7646192Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-jdbc-h2:jar is missing. @ line 92, column 21
+2026-12-19T09:41:27.7647016Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-jdbc-mysql:jar is missing. @ line 96, column 21
+2026-12-19T09:41:27.7647829Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-hibernate-validator:jar is missing. @ line 102, column 21
+2026-12-19T09:41:27.7648934Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-smallrye-health:jar is missing. @ line 108, column 21
+2026-12-19T09:41:27.7649786Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-opentelemetry:jar is missing. @ line 114, column 21
+2026-12-19T09:41:27.7650641Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-logging-json:jar is missing. @ line 120, column 21
+2026-12-19T09:41:27.7651535Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-smallrye-openapi:jar is missing. @ line 126, column 21
+2026-12-19T09:41:27.7652327Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-junit5:jar is missing. @ line 132, column 21
+2026-12-19T09:41:27.7653294Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-junit5-mockito:jar is missing. @ line 137, column 21
+2026-12-19T09:41:27.7654172Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.rest-assured:rest-assured:jar is missing. @ line 142, column 21
+2026-12-19T09:41:27.7655047Z #15 91.88 [ERROR] 'dependencies.dependency.version' for io.quarkus:quarkus-test-h2:jar is missing. @ line 147, column 21
+2026-12-19T09:41:27.7655653Z #15 91.88  @ 
+2026-12-19T09:41:27.7888477Z #15 91.88 [ERROR] The build could not read 1 project -> [Help 1]
+2026-12-19T09:41:27.7889256Z #15 91.88 [ERROR]   
+2026-12-19T09:41:27.7890138Z #15 91.88 [ERROR]   The project br.com.arquivolivre:otel-quarkus-crud:1.0.0 (/app/pom.xml) has 17 errors
+2026-12-19T09:41:27.7891519Z #15 91.88 [ERROR]     Unresolveable build extension: Plugin io.quarkus.platform:quarkus-maven-plugin:3.32.1 or one of its dependencies could not be resolved:
+2026-12-19T09:41:27.7892668Z #15 91.88 [ERROR]     	Failed to read artifact descriptor for io.quarkus.platform:quarkus-maven-plugin:jar:3.32.1
+2026-12-19T09:41:27.7893683Z #15 91.88 [ERROR]     -> [Help 2]
+2026-12-19T09:41:27.7895137Z #15 91.88 [ERROR]     Non-resolvable import POM: The following artifacts could not be resolved: io.quarkus.platform:quarkus-bom:pom:3.32.1 (absent): Could not transfer artifact io.quarkus.platform:quarkus-bom:pom:3.32.1 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429 @ line 58, column 25 -> [Help 3]
+2026-12-19T09:41:27.7898686Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-arc:jar is missing. @ line 70, column 21
+2026-12-19T09:41:27.7899917Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-rest:jar is missing. @ line 76, column 21
+2026-12-19T09:41:27.7901289Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-rest-jackson:jar is missing. @ line 80, column 21
+2026-12-19T09:41:27.7901985Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-hibernate-orm-panache:jar is missing. @ line 86, column 21
+2026-12-19T09:41:27.7902686Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-jdbc-h2:jar is missing. @ line 92, column 21
+2026-12-19T09:41:27.7903452Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-jdbc-mysql:jar is missing. @ line 96, column 21
+2026-12-19T09:41:27.7904208Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-hibernate-validator:jar is missing. @ line 102, column 21
+2026-12-19T09:41:27.7905365Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-smallrye-health:jar is missing. @ line 108, column 21
+2026-12-19T09:41:27.7906470Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-opentelemetry:jar is missing. @ line 114, column 21
+2026-12-19T09:41:27.7907278Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-logging-json:jar is missing. @ line 120, column 21
+2026-12-19T09:41:27.7908176Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-smallrye-openapi:jar is missing. @ line 126, column 21
+2026-12-19T09:41:27.7908932Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-junit5:jar is missing. @ line 132, column 21
+2026-12-19T09:41:27.7909940Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-junit5-mockito:jar is missing. @ line 137, column 21
+2026-12-19T09:41:27.7910698Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.rest-assured:rest-assured:jar is missing. @ line 142, column 21
+2026-12-19T09:41:27.7911490Z #15 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-test-h2:jar is missing. @ line 147, column 21
+2026-12-19T09:41:27.7912068Z #15 91.88 [ERROR] 
+2026-12-19T09:41:27.7912470Z #15 91.88 [ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+2026-12-19T09:41:27.7913000Z #15 91.88 [ERROR] Re-run Maven using the -X switch to enable full debug logging.
+2026-12-19T09:41:27.7913447Z #15 91.88 [ERROR] 
+2026-12-19T09:41:27.7913930Z #15 91.88 [ERROR] For more information about the errors and possible solutions, please read the following articles:
+2026-12-19T09:41:27.7914668Z #15 91.88 [ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/ProjectBuildingException
+2026-12-19T09:41:27.7915269Z #15 91.88 [ERROR] [Help 2] http://cwiki.apache.org/confluence/display/MAVEN/PluginManagerException
+2026-12-19T09:41:27.7916045Z #15 91.88 [ERROR] [Help 3] http://cwiki.apache.org/confluence/display/MAVEN/UnresolvableModelException
+2026-12-19T09:41:27.7916772Z #15 ERROR: process "/bin/sh -c mvn dependency:go-offline -B" did not complete successfully: exit code: 1
+2026-12-19T09:41:27.7917348Z ------
+2026-12-19T09:41:27.7919284Z  > [build 4/7] RUN mvn dependency:go-offline -B:
+2026-12-19T09:41:27.7919889Z 91.88 [ERROR]     'dependencies.dependency.version' for io.rest-assured:rest-assured:jar is missing. @ line 142, column 21
+2026-12-19T09:41:27.7920656Z 91.88 [ERROR]     'dependencies.dependency.version' for io.quarkus:quarkus-test-h2:jar is missing. @ line 147, column 21
+2026-12-19T09:41:27.7921118Z 91.88 [ERROR] 
+2026-12-19T09:41:27.7921460Z 91.88 [ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+2026-12-19T09:41:27.7921897Z 91.88 [ERROR] Re-run Maven using the -X switch to enable full debug logging.
+2026-12-19T09:41:27.7922235Z 91.88 [ERROR] 
+2026-12-19T09:41:27.7922602Z 91.88 [ERROR] For more information about the errors and possible solutions, please read the following articles:
+2026-12-19T09:41:27.7923178Z 91.88 [ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/ProjectBuildingException
+2026-12-19T09:41:27.7923690Z 91.88 [ERROR] [Help 2] http://cwiki.apache.org/confluence/display/MAVEN/PluginManagerException
+2026-12-19T09:41:27.7924181Z 91.88 [ERROR] [Help 3] http://cwiki.apache.org/confluence/display/MAVEN/UnresolvableModelException
+2026-12-19T09:41:27.7924628Z ------
+2026-12-19T09:41:27.7924841Z Dockerfile:12
+2026-12-19T09:41:27.7925073Z --------------------
+2026-12-19T09:41:27.7925316Z   10 |     
+2026-12-19T09:41:27.7925590Z   11 |     # Download dependencies (cached layer if pom.xml hasn't changed)
+2026-12-19T09:41:27.7926195Z   12 | >>> RUN mvn dependency:go-offline -B
+2026-12-19T09:41:27.7926494Z   13 |     
+2026-12-19T09:41:27.7926770Z   14 |     # Copy source code
+2026-12-19T09:41:27.7927461Z --------------------
+2026-12-19T09:41:27.7927985Z ERROR: failed to build: failed to solve: process "/bin/sh -c mvn dependency:go-offline -B" did not complete successfully: exit code: 1
+2026-12-19T09:41:27.7991576Z ##[group]Reference
+2026-12-19T09:41:27.8830859Z builder-fd0a9c59-2f41-4196-8d8a-e5a1a5f9e87e/builder-fd0a9c59-2f41-4196-8d8a-e5a1a5f9e87e0/ldqmpe4x497bp2i5xmv84as3v
+2026-12-19T09:41:27.8832350Z ##[endgroup]
+2026-12-19T09:41:27.8833517Z ##[group]Check build summary support
+2026-12-19T09:41:27.8834606Z Build summary supported!
+2026-12-19T09:41:27.8835322Z ##[endgroup]
+2026-12-19T09:41:27.8858885Z ##[error]buildx failed with: ERROR: failed to build: failed to solve: process "/bin/sh -c mvn dependency:go-offline -B" did not complete successfully: exit code: 1
+2026-12-19T09:41:27.9008028Z Post job cleanup.
