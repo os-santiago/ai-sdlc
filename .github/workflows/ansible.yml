@@ -32,3 +32,7 @@ jobs:
         run: ansible-lint
       - name: Test the modules, the flag filter and the allowlist role on temporary files
         run: python3 -m unittest discover -s tests -v
+      - name: The production role's OpenShift DNS rule matches every other producer (#1597 T5)
+        # Without helm here the chart's own rule is compared in the installer workflow.
+        working-directory: ${{ github.workspace }}
+        run: python3 -m unittest discover -s tools -p test_install_modes_contract.py -k DnsRuleSingleSourceTests -v
