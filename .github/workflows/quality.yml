@@ -101,6 +101,28 @@ jobs:
           python3 -m unittest discover -s runtime/k8s/tools -p 'test_*.py' -v
           python3 -m unittest discover -s tools -p 'test_model_fixture_*.py' -v
           python3 -m unittest discover -s tools/local_model_service -p 'test_*.py' -v
+  # Unit tests of tools no path-filtered workflow runs (issue #1599). This
+  # workflow has no paths: filter, so a change to the tests or to the
+  # modules they exercise always runs them.
+  tools-unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install pinned test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools-unit-venv"
+          "$RUNNER_TEMP/tools-unit-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/tools-unit-venv/bin" >> "$GITHUB_PATH"
+      - name: Test admission readiness, Saferus build fixtures, registry journal and controller verification
+        run: |
+          python3 -m unittest discover -s tools -p test_admission_readiness.py -v
+          python3 -m unittest discover -s tools -p test_build_slot_evidence.py -v
+          python3 -m unittest discover -s tools -p test_closed_build_journal_fixture.py -v
+          python3 -m unittest discover -s tools -p test_closed_build_provenance.py -v
+          python3 -m unittest discover -s tools -p test_fixture_cleanup.py -v
+          python3 -m unittest discover -s tools -p test_provenance_registry_state.py -v
+          python3 -m unittest discover -s tools -p test_real_controller.py -v
   contract-tests:
     runs-on: ubuntu-latest
     # internal/execution holds most of the suite (real expiry and recovery
