@@ -347,10 +347,13 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
 
     ``last_chance`` (``TRANSIENT_RETRY_LAST_CHANCE_SECONDS`` for the
     gateway's real calls; off by default) admits the one last-chance retry
-    of ``wait_for_retry`` (issue #1650). When that retry fails with a failure
-    that is not transient (its own deadline, typically), the call fails with
-    the failure before it, so the stop keeps naming the provider's failure
-    instead of a deadline that only the shortened retry ran into."""
+    of ``wait_for_retry`` (issue #1650). When that retry runs into its own
+    (short) deadline, the call fails with the failure before it, so the stop
+    keeps naming the provider's failure instead of a deadline that only the
+    shortened retry ran into. Any other failure of the last-chance retry (a
+    request the upstream cannot take, another upstream status, a truncated,
+    degenerate or oversized answer) is raised as itself, with its own class
+    and guard counters."""
     deadline = (time.monotonic() if started is None else started) + seconds
     window = _configured_window() if window is None else window
     attempts, budget = attempts if attempts is not None else Attempts(), seconds
@@ -360,10 +363,10 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
             result = call(budget)
         except Exception as error:
             attempts.seconds = time.monotonic() - attempt
-            if attempts.last_chance and attempts.failures and not is_transient(error):
-                # The last-chance retry ran into its own (short) deadline or
-                # another local bound: the provider's failure before it is
-                # the call's cause.
+            if attempts.last_chance and attempts.failures and failure_class(error) == "deadline":
+                # The last-chance retry ran into its own (short) deadline:
+                # the provider's failure before it is the call's cause. Any
+                # other failure is a real answer and is raised as itself.
                 cause = attempts.failures[-1]
                 try:
                     cause.attempts = attempts

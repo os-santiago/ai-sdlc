@@ -37,11 +37,13 @@ roughly doubling backoff (``TRANSIENT_BACKOFF_SECONDS``) that an upstream
 the adapter keeps to the deadline it is given (issue #1550: a 40 s outage of
 the model bridge used to spend the one immediate retry in about 2 s; issue
 #1634: a token-paced provider's 1-3 s Retry-After spent a fixed five retries
-in about 5 s). One last-chance retry may run with less than that minimum but
+in about 5 s). On every gateway call (generation and review alike), one
+last-chance retry may run with less than that minimum but
 at least ``TRANSIENT_RETRY_LAST_CHANCE_SECONDS`` left (issue #1650: a provider
 that stalled about 135 s and then answered 502 left an independent review
 call about 20 s); when it fails on its own deadline the call fails with the
-provider's failure before it. Every retry ends at the original deadline. It is the same
+provider's failure before it, and any other failure of it is reported as
+itself. Every retry ends at the original deadline. It is the same
 logical call: the broker still sees one request and one response, a failed
 attempt's partial answer is discarded, and each attempt keeps the adapter's
 own response bounds. The call's one event records it (``"retried": N``,

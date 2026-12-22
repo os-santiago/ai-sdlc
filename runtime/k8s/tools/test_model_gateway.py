@@ -1376,6 +1376,58 @@ class TransientRetryTests(unittest.TestCase):
         status, header, event = self.post_with_headers(self.REVIEW_BUDGET)
         self.assertEqual((status, header, event["upstreamStatus"]), (502, [model_gateway.RATE_LIMITED_FAILURE], 429))
 
+    def test_only_a_last_chance_deadline_names_the_failure_before_it(self):
+        self.advance_on_sleep()
+        # A request the upstream cannot take on the last chance is reported as
+        # itself (HTTP 413, upstream-request-too-large), never as the 502
+        # before it, and keeps its own size retry.
+        too_large = wrapper.UpstreamRequestTooLarge()
+        too_large.size_retries = 1
+        self.script((135, backend_failure(502)), (1, too_large))
+        status, header, event = self.post_with_headers(self.REVIEW_BUDGET)
+        self.assertEqual((status, header), (413, None))
+        self.assertEqual((event["outcome"], event["reason"], event["retried"], event["retriedReason"], event["retriedStatus"]),
+                         ("failed", "upstream-request-too-large", 1, "backend", 502))
+        self.assertEqual(event.get("sizeRetried"), 1)
+        self.assertNotIn("upstreamStatus", event)
+        # Any other upstream status on the last chance is reported as itself.
+        for failure_status in (400, 401, 404):
+            self.attempts.clear()
+            self.sleep.reset_mock()
+            self.script((135, backend_failure(502)), (1, backend_failure(failure_status)))
+            status, header, event = self.post_with_headers(self.REVIEW_BUDGET)
+            self.assertEqual((status, event["reason"], event["upstreamStatus"]), (502, "backend", failure_status), failure_status)
+        # A degenerate answer keeps its own class and guard counter.
+        self.attempts.clear()
+        self.sleep.reset_mock()
+        self.script((135, backend_failure(502)), (1, adapters.DegenerateCompletion(1)))
+        status, _, event = self.post_with_headers(self.REVIEW_BUDGET)
+        self.assertEqual((status, event["reason"], event["degenerateRetries"], event["retried"]), (400, "degenerate", 1, 1))
+        # A last-chance deadline after a 502 or a 429 still names that cause.
+        for cause, expected in ((backend_failure(502), (None, 502)), (self.busy(), ([model_gateway.RATE_LIMITED_FAILURE], 429))):
+            self.attempts.clear()
+            self.sleep.reset_mock()
+            self.script((135, cause), (20, RuntimeError("completion deadline exceeded")))
+            status, header, event = self.post_with_headers(self.REVIEW_BUDGET)
+            self.assertEqual((status, header, event["reason"], event["upstreamStatus"]), (502, expected[0], "backend", expected[1]))
+
+    def test_call_with_retries_masks_only_a_last_chance_deadline(self):
+        self.advance_on_sleep()
+        too_large = wrapper.UpstreamRequestTooLarge()
+        for last, raised in ((RuntimeError("completion deadline exceeded"), "completion backend failed"),
+                             (too_large, "upstream request too large")):
+            outcomes = [(135, backend_failure(502)), (1, last)]
+            def call(budget):
+                cost, failure = outcomes.pop(0)
+                self.now[0] += cost
+                raise failure
+            with self.assertRaises(Exception) as raised_error:
+                model_gateway.call_with_retries(call, 157, window=60, last_chance=model_gateway.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+            self.assertEqual(str(raised_error.exception), raised)
+            self.assertEqual(model_gateway.failure_class(raised_error.exception),
+                             "backend" if last is not too_large else "upstream-request-too-large")
+            self.assertTrue(raised_error.exception.attempts.last_chance)
+
     def test_a_call_makes_at_most_one_last_chance_retry(self):
         self.advance_on_sleep()
         # Two fast 502s after the stall: the second is not retried, although
