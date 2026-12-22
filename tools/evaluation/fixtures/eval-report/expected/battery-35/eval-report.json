@@ -151,6 +151,16 @@
         "costTotalMs": 0
       },
       {
+        "class": "review-provider-stopped",
+        "phase": "late",
+        "resolved": false,
+        "held": 0,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "criterion-conflict",
         "phase": "late",
         "resolved": false,
@@ -746,7 +756,7 @@
     {
       "kind": "factory",
       "name": "battery-35-factory.json",
-      "sha256": "sha256:b1ac6ddda32d14137109d7c9e6d67f0da7fdbcc50582dfe666f8404f3fe083af",
+      "sha256": "sha256:f72cfcd734802a4da76db081aa8eeca3396b9ba7212d8a7350e78c5c2c592385",
       "now": "2026-11-26T08:30:00Z",
       "events": 103,
       "truncated": false,

@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 90)
+	db, name, source := upgradeFenceFixture(t, 91)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0092_repository_connections.sql" {
+	if last != "0093_review_model_stop.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -286,9 +286,10 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%required-check-infra-retry%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%non-required-check%'
  AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_failures' AND column_name='model_stop')
- AND to_regclass('public.repository_connections') IS NULL
- AND to_regprocedure('public.repository_connection_immutable()') IS NULL
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_requests_stop_reason_check') NOT LIKE '%repository-disconnected%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND to_regclass('public.repository_connections') IS NOT NULL
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_requests_stop_reason_check') LIKE '%repository-disconnected%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check') NOT LIKE '%model-provider%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') NOT LIKE '%review-stopped%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

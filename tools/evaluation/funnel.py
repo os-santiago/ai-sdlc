@@ -40,6 +40,8 @@ SATISFIED_CAUSES = frozenset(TABLE['satisfiedCauses'])
 SATISFIED_STATIONS = frozenset(TABLE['satisfiedStations'])
 UNCONFIRMED_NO_CHANGE = frozenset(TABLE['unconfirmedNoChange'])
 AUTHOR_DECISIONS = tuple(TABLE['authorDecisions'])
+# Review stop causes a model provider caused (issue #1650).
+PROVIDER_STOP_CAUSES = frozenset(TABLE['providerStopCauses'])
 CLASSES = tuple(TABLE['classes'])
 CLASS_NAMES = tuple(c['class'] for c in CLASSES)
 RESOLVED = frozenset(c['class'] for c in CLASSES if c['resolved'])
@@ -90,7 +92,10 @@ def class_of(category, station, cause, no_change='', generation_started=True):
     if station == 'repair':
         return 'repair-stopped', phase
     if station == 'review':
-        return ('criterion-conflict' if cause == 'criterion-conflict' else 'review-rejected'), phase
+        if cause == 'criterion-conflict':
+            return 'criterion-conflict', phase
+        # A review stopped by its model provider (issue #1650) is no rejection.
+        return ('review-provider-stopped' if cause in PROVIDER_STOP_CAUSES else 'review-rejected'), phase
     if station == 'publication':
         return 'publication-refused', phase
     if station in ('external-review', 'merge'):

@@ -76,6 +76,9 @@ func (d ReviewDispatcher) authorizeReview(ctx context.Context, r store.ReviewRun
 // This is an inactive component until a reviewed controller/profile wires it.
 func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim, profileRaw []byte, request modelmailbox.Envelope) (result ReviewDelivery, err error) {
 	stage := "configuration"
+	// modelStop is the model call stop (store.ModelStops) of a provider
+	// failure of this turn's call or its re-ask, "" otherwise.
+	modelStop := ""
 	defer func() {
 		if err != nil {
 			result.FailureStage = stage
@@ -85,10 +88,16 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 				// A review that ended at its step budget without a verdict
 				// stops with its own enumerated reason. A schema without
 				// that reason (before migration 0057) refuses it, and the
-				// review then stops as uncertain, as before.
+				// review then stops as uncertain, as before. So does a
+				// review whose model call failed at the model provider or
+				// its deadline (issue #1650): it names that model call stop
+				// (model-provider-rate-limited, ...; migration 0093), never
+				// a rejection.
 				reason := "uncertain"
 				if stage == ReviewBudgetExhausted {
 					reason = store.ReviewBudgetExhausted
+				} else if modelStop != "" {
+					reason = store.ReviewModelStopReason(modelStop)
 				}
 				if d.DB.StopReview(cleanup, c, reason) != nil && reason != "uncertain" {
 					_ = d.DB.StopReview(cleanup, c, "uncertain")
@@ -220,6 +229,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		if errors.Is(err, ErrUpstreamRateLimited) {
 			stage = "provider-rate-limited"
 		}
+		modelStop = stage
 		return result, ErrUncertain
 	}
 	stage = "response-policy"
@@ -283,6 +293,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		stage = "reask-provider"
 		answer, err := d.Provider.observedInvoke(retryCtx, "reviewer", retry, 32768)
 		if err != nil {
+			modelStop = providerStop(err)
 			return nil, ErrUncertain
 		}
 		stage = "response-policy"
@@ -411,6 +422,21 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	}
 	result.HandoffConfirmed = true
 	return result, nil
+}
+
+// providerStop names a failed provider call's model call stop
+// (store.ModelStops): provider-request-too-large, provider-rate-limited, or
+// provider for any other provider failure. It never names "deadline": the
+// review stop reason model-deadline (migration 0093) is admitted for the
+// whole fixed set, but no review provider call produces it today.
+func providerStop(err error) string {
+	switch {
+	case errors.Is(err, ErrUpstreamRequestTooLarge):
+		return "provider-request-too-large"
+	case errors.Is(err, ErrUpstreamRateLimited):
+		return "provider-rate-limited"
+	}
+	return "provider"
 }
 
 // ReviewBudgetExhausted is the failure stage, and the review's stop reason

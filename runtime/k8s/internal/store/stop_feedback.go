@@ -20,8 +20,9 @@ var ErrStopFeedback = errors.New("stop feedback journal denied")
 // and its criterion-conflict stop, 0079 the already-satisfied-unconfirmed
 // verification stop, 0081 the module-mismatch verification stop, and 0082
 // the already-satisfied-unconfirmed-modified verification stop of the
-// modified-files evidence, and 0086 the review-changes-requested review
-// stop of a terminal request for changes). The stops are the closed set
+// modified-files evidence, 0086 the review-changes-requested review
+// stop of a terminal request for changes, and 0093 the review-stopped review
+// stop of a review without a verdict). The stops are the closed set
 // internal/stopfeedback renders; the store only checks membership.
 const (
 	StopStageGeneration   = "generation"
@@ -36,7 +37,17 @@ var stopFeedbackStops = map[string]string{
 	"module-mismatch":                        StopStageVerification,
 	ReviewCriterionConflict:                  StopStageReview,
 	ReviewChangesRequestedStop:               StopStageReview,
+	ReviewStoppedStop:                        StopStageReview,
 }
+
+// ReviewStoppedStop is the review stop of a review that ended without a
+// verdict (issue #1650): uncertain, expired, at its step budget
+// (ReviewBudgetExhausted) or at its model provider (ReviewModelStopReasons);
+// never a withdrawn authority (revoked).
+const ReviewStoppedStop = "review-stopped"
+
+// ReviewStoppedReasons are the review stop reasons of ReviewStoppedStop.
+var ReviewStoppedReasons = append([]string{"uncertain", "expired", ReviewBudgetExhausted}, ReviewModelStopReasons...)
 
 // ReviewChangesRequestedStop is the review stop of a terminal request for
 // changes (issue #1504): the review asked for changes and no review repair
@@ -68,8 +79,8 @@ type StopCandidate struct {
 	VerificationDecision string
 	Review               string
 	Evidence             string
-	// Review: the review run's failure reason (only ReviewCriterionConflict
-	// and a terminal "request-changes" are candidates).
+	// Review: the review run's failure reason (only ReviewCriterionConflict,
+	// a terminal "request-changes" and ReviewStoppedReasons are candidates).
 	ReviewReason string
 	StoppedAt    time.Time
 }
@@ -198,7 +209,9 @@ var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number"
 //     expired: Handoff records a terminal outcome then), with its cleanup
 //     complete, and its last activity (creation or lease) is older than
 //     StopFeedbackGenerationSettle ($2): no repair or later stage follows
-//     that stop;
+//     that stop; or it stopped without a verdict (ReviewStoppedReasons,
+//     issue #1650: a review is one run per verified candidate, so such a
+//     stop is terminal for the attempt), with the same cleanup and settle;
 //
 // none being an external review repair child, within StopFeedbackHistory
 // ($4), while the stop is current (stopFeedbackLaneCurrent, with the issue's
@@ -235,7 +248,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  FROM review_runs v JOIN execution_requests r ON r.id=v.candidate_id JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  WHERE r.repository=$1 AND p.repository=$1 AND v.work_item_uuid=r.work_item_uuid AND v.state='failed' AND v.cleanup_state='complete'
-  AND (v.reason='` + ReviewCriterionConflict + `' OR (v.reason='request-changes'
+  AND (v.reason='` + ReviewCriterionConflict + `' OR v.reason IN (` + stopFeedbackReviewStoppedReasons + `) OR (v.reason='request-changes'
    AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_review_id=v.id)
    AND (EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
     OR (SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=r.work_item_uuid AND o.attempt=1)<=clock_timestamp())))
@@ -248,6 +261,10 @@ WHERE s.issue>0 AND NOT EXISTS(SELECT 1 FROM stop_feedback e WHERE e.repository=
  AND (SELECT count(*) FROM stop_feedback c WHERE c.repository=s.repository AND c.issue_number=s.issue AND c.state<>'superseded')<` + strconv.Itoa(StopFeedbackPerIssue) + `
  AND ` + stopFeedbackPredicate("s.repository", "s.issue", "s.work", "s.attempt", "s.stopped_at", "h.generation") + `
 ORDER BY s.stopped_at DESC, s.issue LIMIT ` + strconv.Itoa(stopFeedbackBatch)
+
+// stopFeedbackReviewStoppedReasons is ReviewStoppedReasons as an SQL list
+// of literals (fixed constants, never input).
+var stopFeedbackReviewStoppedReasons = "'" + strings.Join(ReviewStoppedReasons, "','") + "'"
 
 // stopFeedbackVerificationDecided holds for a refused verification (alias v)
 // of a candidate (alias r) when no repair can ever be derived from it: the
@@ -313,7 +330,9 @@ func (db *DB) StopFeedbackCandidates(ctx context.Context, repository string) ([]
 // For a generation stop it carries instead the model call stop recorded with
 // the stopped attempt's model-failure exit (ModelStop: one of ModelStops,
 // migration 0091, issue #1634; "" when there is none), so the comment can
-// name the model provider as the cause.
+// name the model provider as the cause; for a review-stopped stop the model
+// call stop its review's reason names (ReviewModelStopReasons, migration
+// 0093, issue #1650; "" for any other reason).
 type StopFeedbackOutcome struct {
 	Decision  string
 	Repair    string
@@ -323,9 +342,11 @@ type StopFeedbackOutcome struct {
 // ReadStopFeedbackOutcome returns the StopFeedbackOutcome of the newest
 // failed verification of the stopped attempt a verification stop row
 // reports, or, for a generation stop row, the model call stop recorded with
-// the stopped attempt's model-failure exit (issue #1634); the zero value for
-// a review stop, an attempt with no failed verification, or a generation
-// stop without a model-failure exit or without a recorded model call stop.
+// the stopped attempt's model-failure exit (issue #1634), or, for a
+// review-stopped row, the model call stop of the attempt's failed review
+// (issue #1650); the zero value for any other review stop, an attempt with
+// no failed verification, or a generation or review stop without a model
+// call stop.
 // The caller renders only values it recognizes; a failed read never blocks
 // the comment, which is then sent without them.
 func (db *DB) ReadStopFeedbackOutcome(ctx context.Context, f StopFeedback) (StopFeedbackOutcome, error) {
@@ -333,13 +354,28 @@ func (db *DB) ReadStopFeedbackOutcome(ctx context.Context, f StopFeedback) (Stop
 	if !f.valid() {
 		return out, ErrStopFeedback
 	}
-	if f.Stage != StopStageVerification && f.Stage != StopStageGeneration {
+	if f.Stage != StopStageVerification && f.Stage != StopStageGeneration && f.Stop != ReviewStoppedStop {
 		return out, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
 		return out, ErrStopFeedback
+	}
+	if f.Stop == ReviewStoppedStop {
+		// The stopped attempt's failed review (one run per verified
+		// candidate), when its reason names a model call stop.
+		var reason string
+		err := db.Pool.QueryRowContext(ctx, `SELECT v.reason FROM review_runs v JOIN execution_requests r ON r.id=v.candidate_id
+ WHERE r.repository=$1 AND r.work_item_uuid=$2 AND r.attempt=$3 AND v.work_item_uuid=r.work_item_uuid AND v.state='failed'
+ ORDER BY v.created_at DESC, v.id DESC LIMIT 1`, f.Repository, f.WorkItem, f.Attempt).Scan(&reason)
+		if errors.Is(err, sql.ErrNoRows) {
+			return StopFeedbackOutcome{}, nil
+		}
+		if err != nil {
+			return StopFeedbackOutcome{}, ErrStopFeedback
+		}
+		return StopFeedbackOutcome{ModelStop: ReviewModelStop(reason)}, nil
 	}
 	if f.Stage == StopStageGeneration {
 		// The stopped attempt's model-failure observation, when it names a

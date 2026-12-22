@@ -385,8 +385,9 @@ issue #1327 the author saw nothing on the issue and could not tell a refusal
 from a hang. With admission feedback enabled, the release manager also posts
 **one comment** on the issue when its lane stops **terminally at generation
 or verification**, or at review because the acceptance criteria cannot all
-be met (`criterion-conflict`, issue #1022) or because the review requested
-changes and no repair is left (`review-changes-requested`, issue #1504).
+be met (`criterion-conflict`, issue #1022), because the review requested
+changes and no repair is left (`review-changes-requested`, issue #1504), or
+because the review stopped without a verdict (`review-stopped`, issue #1650).
 There is no separate option: `--admission-feedback`
 (`admissionFeedback.enabled`) enables both, and disabling it stops both. Stop
 comments therefore follow the same defaults: on for `./install.sh openshift
@@ -437,6 +438,7 @@ The stops, all derived from enumerated journal values only:
 | `already-satisfied-unconfirmed-modified` | verification | A `verification-refused` stop like `already-satisfied-unconfirmed`, except the candidate only updated existing test files (`evidence=modified-files`): the comment says the existing tests updated for the criteria already passed on the current code, not that tests were written for them (issue #1374) | Close the issue if the behavior already works; otherwise add a criterion that fails today (an input and the expected result that the current code gets wrong) |
 | `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`), or a queued verification was `rejected` because its authority proof no longer held | Retry later; ask the operator if it repeats |
 | `criterion-conflict` | review | The independent review found that two acceptance criteria contradict each other, or that one cannot be met under the project's verification (for example it names a test level verification never runs, or one that cannot observe the behavior), and stopped without a repair ([criterion conflicts](independent-review-controller.md#criterion-conflicts)) | Reconcile the criteria: remove or reword the conflicting ones so that each can be shown by a test verification runs; ask for a behavior and its result rather than a test level |
+| `review-stopped` | review | The independent review stopped without a verdict: `uncertain`, `expired`, at its step budget (`review-budget-exhausted`) or at its model provider (issue #1650; never a withdrawn authority, `revoked`). A review is one run per verified candidate, so the stop is terminal for the attempt. When the review's reason names a model call stop the provider caused ([model provider stops](review-model-guard.md#model-provider-stops)), the comment adds the same fixed `Cause:` line as a `generation-stopped` comment: `model-provider-rate-limited`, `model-provider` or `model-provider-request-too-large`. Before it, a review stop posted nothing, and the issue kept an earlier lane's stale comment as its current stop | Split a large request, or retry; ask the operator if it repeats. For a provider cause, retry later; the operator checks the provider's rate limits or quota, or widens the gateway's retry window |
 | `review-changes-requested` | review | The independent review requested changes (`request-changes`) and no review repair can follow: the reviewed candidate is itself a repair child (the one repair was already spent, for example on verification) or the original attempt's request expired (issue #1504). The comment says the review found the change incomplete or incorrect against the acceptance criteria; it names no finding and carries none of the reviewer's text | Make the criteria cover the edge cases and error paths the change must handle, each as an input and an expected result; the operator can see the enumerated findings in the flow console ([enumerated findings](independent-review-controller.md#enumerated-findings)) |
 
 ### Already satisfied, but unconfirmed
@@ -545,6 +547,10 @@ each work item:
   commented; the repair's own stop is. When review repair is not
   authorized at all, the stop is commented only once the original
   request expires;
+- a review stopped without a verdict (`uncertain`, `expired`,
+  `review-budget-exhausted` or a `model-*` provider stop; not `revoked`),
+  with its cleanup complete, counts as `review-stopped` by the same settle
+  window (issue #1650);
 - stops older than 24 hours are never commented, so enabling the option
   does not comment on old work.
 
@@ -561,7 +567,8 @@ journal (migration 0075; migration 0077 admits the `review` stage and its
 `criterion-conflict` stop, and only together; migration 0079 admits the
 `already-satisfied-unconfirmed` stop, at the `verification` stage only;
 migration 0086 admits the `review-changes-requested` stop, at the `review`
-stage only) and sends it through the same states as admission
+stage only; migration 0093 admits the `review-stopped` stop, at the
+`review` stage only) and sends it through the same states as admission
 feedback: `pending`, `intent` before the forge call, then `sent`,
 `uncertain` (final, never retried) or `superseded`. There is at most one row
 per issue and work item, so repeated scans never add a second comment for the
@@ -648,6 +655,13 @@ Apply the migration before or with the new release manager (the migrator
 Job runs first in an upgrade): against a schema without it, recording the
 new stop is refused and the feedback step fails, counted and logged, until
 the migration is applied.
+
+Migration 0093 admits the `review-stopped` stop and the review reasons of
+[model provider stops](review-model-guard.md#model-provider-stops) (issue
+#1650). It only relaxes constraints (`store.RelaxationMigrations`), and the
+release manager needs no new grant. Against a schema without it, recording
+the new stop is refused the same way until the migration is applied, and the
+review broker stops a provider failure as `uncertain`, as before.
 
 Migration 0088 adds only the release manager's SELECT-only policy on the
 verification repair hand-offs. It adds no table, column, role, grant or row,

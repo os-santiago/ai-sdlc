@@ -151,6 +151,16 @@
         "costTotalMs": 0
       },
       {
+        "class": "review-provider-stopped",
+        "phase": "late",
+        "resolved": false,
+        "held": 0,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "criterion-conflict",
         "phase": "late",
         "resolved": false,
@@ -500,7 +510,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:093d268516dafe839e391e2794ea46388a8efbe0d9123f570394e11d4dfd0fec",
+      "sha256": "sha256:9712fe431f68d12c12b2ad0a6dca688260a6e837c383e8aadf75fe9ae9a13e3e",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

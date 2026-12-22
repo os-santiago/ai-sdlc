@@ -1653,6 +1653,19 @@
           "causes": []
         },
         {
+          "class": "review-provider-stopped",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
           "class": "criterion-conflict",
           "phase": "late",
           "resolved": false,
@@ -1908,6 +1921,19 @@
           },
           {
             "class": "review-rejected",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "review-provider-stopped",
             "phase": "late",
             "resolved": false,
             "held": 0,

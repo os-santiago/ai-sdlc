@@ -1,6 +1,6 @@
 {
   "version": "ai-sdlc.funnel-classes/v1",
-  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved (since issue #1337 the verifier records already-satisfied only on the independent reviewer's explicit confirmation; an unconfirmed one is the unresolved no-failing-test refusal); unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class. repository-not-ready (issue #1339) is an issue the intake holds because the repository is not ready at its base revision: early; a flow still held counts as held, not as a stop. authorDecisions (issue #1356) are the admission decisions that wait for the issue's author to edit it (readiness and scope-fit refusals included): the console ends such a flow as an early, unresolved admission-refused stop with the decision as its cause, and a new revision admission accepts starts a new cycle; needs-human waits for a person the installation names and stays in progress.",
+  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved (since issue #1337 the verifier records already-satisfied only on the independent reviewer's explicit confirmation; an unconfirmed one is the unresolved no-failing-test refusal); unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class. repository-not-ready (issue #1339) is an issue the intake holds because the repository is not ready at its base revision: early; a flow still held counts as held, not as a stop. authorDecisions (issue #1356) are the admission decisions that wait for the issue's author to edit it (readiness and scope-fit refusals included): the console ends such a flow as an early, unresolved admission-refused stop with the decision as its cause, and a new revision admission accepts starts a new cycle; needs-human waits for a person the installation names and stays in progress. providerStopCauses (issue #1650) are the review stop causes a model provider caused (the review reasons model-provider, model-provider-rate-limited and model-provider-request-too-large): such a stop is the unresolved late class review-provider-stopped, not review-rejected.",
   "stages": [
     "admitted",
     "probed",
@@ -27,6 +27,11 @@
   "authorDecisions": [
     "needs-clarification",
     "requires-decomposition"
+  ],
+  "providerStopCauses": [
+    "model-provider",
+    "model-provider-rate-limited",
+    "model-provider-request-too-large"
   ],
   "classes": [
     {
@@ -76,6 +81,11 @@
     },
     {
       "class": "review-rejected",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "review-provider-stopped",
       "phase": "late",
       "resolved": false
     },
@@ -331,6 +341,33 @@
       "category": "review-refused",
       "station": "review",
       "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "review-rejected",
+      "phase": "late"
+    },
+    {
+      "category": "review-stopped",
+      "station": "review",
+      "cause": "model-provider-rate-limited",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "review-provider-stopped",
+      "phase": "late"
+    },
+    {
+      "category": "review-stopped",
+      "station": "review",
+      "cause": "model-provider",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "review-provider-stopped",
+      "phase": "late"
+    },
+    {
+      "category": "review-stopped",
+      "station": "review",
+      "cause": "uncertain",
       "noChange": "",
       "generationStarted": true,
       "class": "review-rejected",

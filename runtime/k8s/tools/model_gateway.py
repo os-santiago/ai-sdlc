@@ -37,7 +37,13 @@ roughly doubling backoff (``TRANSIENT_BACKOFF_SECONDS``) that an upstream
 the adapter keeps to the deadline it is given (issue #1550: a 40 s outage of
 the model bridge used to spend the one immediate retry in about 2 s; issue
 #1634: a token-paced provider's 1-3 s Retry-After spent a fixed five retries
-in about 5 s). Every retry ends at the original deadline. It is the same
+in about 5 s). On every gateway call (generation and review alike), one
+last-chance retry may run with less than that minimum but
+at least ``TRANSIENT_RETRY_LAST_CHANCE_SECONDS`` left (issue #1650: a provider
+that stalled about 135 s and then answered 502 left an independent review
+call about 20 s); when it fails on its own deadline the call fails with the
+provider's failure before it, and any other failure of it is reported as
+itself. Every retry ends at the original deadline. It is the same
 logical call: the broker still sees one request and one response, a failed
 attempt's partial answer is discarded, and each attempt keeps the adapter's
 own response bounds. The call's one event records it (``"retried": N``,
@@ -73,7 +79,8 @@ from model_adapters import adapter_from_environ
 from model_benchmark import BenchmarkFailed, benchmark
 from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, FAILURE_CLASSES,  # noqa: F401
                              TRANSIENT_BACKOFF_JITTER, TRANSIENT_BACKOFF_SECONDS, TRANSIENT_CLASSES,
-                             TRANSIENT_RETRIES, TRANSIENT_RETRY_MIN_SECONDS, TRANSIENT_RETRY_PAUSE_SECONDS,
+                             TRANSIENT_RETRIES, TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
+                             TRANSIENT_RETRY_MIN_SECONDS, TRANSIENT_RETRY_PAUSE_SECONDS,
                              TRANSIENT_RETRY_WINDOW_SECONDS, TRANSIENT_STATUSES, backoff_seconds,
                              call_with_retries, failure_class, retry_pause, retry_window, transient,
                              wait_for_retry)
@@ -96,6 +103,14 @@ STAGGER_MAX = 120
 RECHECK_FRACTION = 0.8
 # The broker's remaining wait for this call (modelbroker.CallSecondsHeader).
 CALL_SECONDS_HEADER = "X-AI-SDLC-Call-Seconds"
+# The calling profile's per-call window in seconds (its callSeconds: the
+# executor profile's for the worker gateway, the reviewer profile's for the
+# review gateway), rendered by the chart (issue #1650). Optional and only
+# reported: each call's budget is still the broker's header, which the
+# window bounds. The startup benchmark event names the per-call timeout
+# actually enforced (``enforcedSeconds``: the ceiling, cut to this window)
+# beside the benchmark's derived admission timeout (``timeoutSeconds``).
+CALL_WINDOW_ENV = "AI_SDLC_MODEL_CALL_WINDOW_SECONDS"
 # The header that names why a failed call failed, for the broker
 # (modelbroker.ModelFailureHeader); only RATE_LIMITED_FAILURE is ever sent.
 MODEL_FAILURE_HEADER = "X-AI-SDLC-Model-Failure"
@@ -227,7 +242,7 @@ class GatewayHandler(Handler):
             completion, attempts = call_with_retries(
                 lambda budget: self.server.adapter.complete(request, budget), seconds,
                 getattr(self.server.adapter, "honors_deadline", False), started=started,
-                window=self.server.retry_window)
+                window=self.server.retry_window, last_chance=TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
             failures, waited = attempts.failures, attempts.waited
         except Exception as error:
             spent = getattr(error, "attempts", None)
@@ -324,9 +339,12 @@ class GatewayHandler(Handler):
 class GatewayServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, adapter, tools=None, retry_window=TRANSIENT_RETRY_WINDOW_SECONDS):
+    def __init__(self, address, handler, adapter, tools=None, retry_window=TRANSIENT_RETRY_WINDOW_SECONDS,
+                 call_window=None):
         self.adapter = adapter
         self.tools = tools
+        # The calling profile's per-call window (CALL_WINDOW_ENV), or None.
+        self.call_window = call_window
         # The installation's retry window (upstream_policy.retry_window).
         self.retry_window = retry_window
         self.profile = None
@@ -345,6 +363,28 @@ def envelope(environ=os.environ):
             raise RuntimeError("model benchmark envelope invalid")
         values.append(int(raw))
     return values
+
+
+def call_window(environ=os.environ):
+    """The calling profile's per-call window in whole seconds
+    (``CALL_WINDOW_ENV``, 1 to 600), or None when unset or empty. Any other
+    value is refused with a fixed text, never the value."""
+    raw = environ.get(CALL_WINDOW_ENV, "")
+    if raw == "":
+        return None
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 3 or raw[0] == "0" or int(raw) > 600:
+        raise RuntimeError("model call window invalid")
+    return int(raw)
+
+
+def enforced_seconds(server):
+    """The longest any call of this gateway may run (issue #1650): the
+    adapter's ceiling, cut to the calling profile's window when the chart
+    names it. The broker's per-call header bounds each call further by what
+    is left of that window when the call reaches the gateway, which the
+    call's event reports (``budgetSeconds``)."""
+    ceiling = server.adapter.seconds
+    return ceiling if server.call_window is None else min(ceiling, server.call_window)
 
 
 def stagger_seconds(environ=os.environ):
@@ -400,7 +440,14 @@ def run_benchmark(server, prompt_tokens, completion_tokens, attempts=ATTEMPTS, p
                 _pause(pause)
             continue
         profile = _recheck(server, profile, prompt_tokens, completion_tokens, pause)
-        print(json.dumps({"event": "model-benchmark", "profile": profile}), flush=True)
+        # The profile's timeoutSeconds is the benchmark's derived admission
+        # timeout; enforcedSeconds is the per-call bound calls really get
+        # (issue #1650: a review gateway logged a 31 s timeout while its calls
+        # ran on about 157 s).
+        event = {"event": "model-benchmark", "profile": profile, "enforcedSeconds": enforced_seconds(server)}
+        if server.call_window is not None:
+            event["callWindowSeconds"] = server.call_window
+        print(json.dumps(event), flush=True)
         server.profile = profile
         return profile
     return None
@@ -441,6 +488,7 @@ def main():
     try:
         adapter = adapter_from_environ()
         window = retry_window()
+        caller = call_window()
     except RuntimeError as error:
         # Every configuration refusal is a fixed text (never a value), such
         # as "model upstream CA bundle unavailable": name it in the
@@ -455,7 +503,7 @@ def main():
     stagger = stagger_seconds()
     if tools is not None:
         print(json.dumps({"event": "model-gateway-tools", "allowed": sorted(tools)}), flush=True)
-    server = GatewayServer(("127.0.0.1", 8787), GatewayHandler, adapter, tools, window)
+    server = GatewayServer(("127.0.0.1", 8787), GatewayHandler, adapter, tools, window, caller)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if run_benchmark(server, prompt_tokens, completion_tokens, stagger=stagger) is None:
         # Never ready with an unmeasured model; the restart is the signal,
