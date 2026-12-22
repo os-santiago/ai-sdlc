@@ -15,15 +15,18 @@ identically, whatever the installation mode (issues #1603, #1604):
   any ``temperature``;
 - the bounded transient retry (``call_with_retries``): an upstream HTTP 429,
   502, 503, 504 or 529, or a connection-level failure, is attempted again
-  inside the same call budget after the upstream's short ``Retry-After`` or a
-  jittered backoff, at most ``TRANSIENT_RETRIES`` times and only while at
-  least the caller's minimum of the budget remains after the wait. The time
-  spent waiting is reported apart from the attempt that answered, so a
+  inside the same call budget while its retry window lasts (issue #1634: the
+  seconds waited between attempts of one call, ``AI_SDLC_MODEL_RETRY_WINDOW_SECONDS``,
+  default 60) and at least the caller's minimum of the budget remains after
+  the wait. Each wait follows a jittered, roughly doubling backoff, and an
+  upstream ``Retry-After`` is a lower bound for it, never the whole wait. The
+  time spent waiting is reported apart from the attempt that answered, so a
   latency measurement never absorbs it.
 
 Standard library only: the installer imports it from a repository checkout
 and the gateway image copies it beside the gateway.
 """
+import os
 import random
 import re
 import time
@@ -69,30 +72,43 @@ def without_sampling(request):
 # the first cause instead of a ``deadline``. A caller with a shorter window
 # (the installer's probe) passes its own minimum.
 TRANSIENT_RETRY_MIN_SECONDS = 30
-# The wait before each retry of a failure without a usable Retry-After (a
-# refused or reset connection, DNS, a timeout, a 502/503/504/529), each
-# scaled by a random factor in 1 +/- TRANSIENT_BACKOFF_JITTER so callers
-# sharing one upstream do not return together. A connection-level outage
-# fails each attempt fast; the ladder waits out one of about a minute (at
-# least 50 s at the lowest jitter) instead of spending every attempt at once.
-# Its length is the most retries of one call.
+# The retry window (issue #1634): the most seconds one call waits between its
+# attempts. A token-paced provider answers 429 with a Retry-After of 1-3 s
+# while the real wait is about 10-15 s; a fixed count of five retries spent
+# them in about 5 s and ended the generation attempt with most of its budget
+# left. Retries go on while the window and the call's budget last, so only
+# exhausting one of them ends the call. The installation sets it
+# (``AI_SDLC_MODEL_RETRY_WINDOW_SECONDS``, the chart's
+# modelGateway.retryWindowSeconds, the same for every installation mode);
+# 0 turns transient retries off.
+TRANSIENT_RETRY_WINDOW_ENV = "AI_SDLC_MODEL_RETRY_WINDOW_SECONDS"
+TRANSIENT_RETRY_WINDOW_SECONDS = 60
+TRANSIENT_RETRY_WINDOW_MAX_SECONDS = 600
+# The wait before each retry, scaled by a random factor in
+# 1 +/- TRANSIENT_BACKOFF_JITTER so callers sharing one upstream do not
+# return together: a roughly doubling ladder, then its last step again. A
+# connection-level outage fails each attempt fast; the ladder waits out one
+# of about a minute instead of spending every attempt at once.
 TRANSIENT_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 TRANSIENT_BACKOFF_JITTER = 0.25
-TRANSIENT_RETRIES = len(TRANSIENT_BACKOFF_SECONDS)
-# The shortest wait honoured for an upstream Retry-After (a "0" included).
+# A safety bound on the retries of one call (the window bounds them first:
+# at the default window about 6, at the largest about 30), and the bound the
+# event and the evaluation harness keep for ``retried``.
+TRANSIENT_RETRIES = 32
+# The shortest wait before any retry, also for an upstream Retry-After of 0.
 TRANSIENT_RETRY_PAUSE_SECONDS = 1
 # Upstream HTTP statuses retried: busy or rate-limited (429; the evaluation
 # simulator refuses excess concurrency at once with it), gateway errors,
 # unavailable and Anthropic's "overloaded". Any other status (a refused,
 # unauthorized or invalid request) is deterministic: never retried.
 TRANSIENT_STATUSES = frozenset((429, 502, 503, 504, 529))
-# An upstream's Retry-After on a transient status is honoured when it sends
-# whole seconds (a longer one than BUSY_WAIT_MAX_SECONDS is not retried: the
-# provider asked for more than a short wait). A busy upstream (429) without
-# one is first retried after a random wait in BUSY_WAIT_SECONDS, then on the
-# backoff ladder. Every wait is spent from the call's budget.
+# An upstream's Retry-After on a transient status, in whole seconds, is the
+# least the next wait lasts (a provider pacing by token volume understates
+# the wait it needs). A busy upstream (429) without one is first retried
+# after a random wait in BUSY_WAIT_SECONDS, then on the backoff ladder. A
+# Retry-After longer than what is left of the window or the budget is not
+# waited: the call fails at once. Every wait is spent from the call's budget.
 BUSY_STATUS = 429
-BUSY_WAIT_MAX_SECONDS = 30
 BUSY_WAIT_SECONDS = (2, 5)
 
 # The longest upstream Retry-After kept (seconds); the callers bound their own
@@ -169,26 +185,54 @@ def transient(error):
     return transient_status(getattr(error, "upstream_status", None))
 
 
+def retry_window(environ=os.environ):
+    """The installation's retry window in whole seconds
+    (``TRANSIENT_RETRY_WINDOW_ENV``, 0 to ``TRANSIENT_RETRY_WINDOW_MAX_SECONDS``;
+    ``TRANSIENT_RETRY_WINDOW_SECONDS`` when unset or empty). Any other value
+    is refused with a fixed text, never the value."""
+    raw = environ.get(TRANSIENT_RETRY_WINDOW_ENV, "")
+    if raw == "":
+        return TRANSIENT_RETRY_WINDOW_SECONDS
+    if (not isinstance(raw, str) or not raw.isascii() or not raw.isdigit() or len(raw) > 3
+            or (len(raw) > 1 and raw[0] == "0") or int(raw) > TRANSIENT_RETRY_WINDOW_MAX_SECONDS):
+        raise RuntimeError("model retry window invalid")
+    return int(raw)
+
+
+def _configured_window():
+    """``retry_window`` for a caller that passes none; the gateway refuses an
+    invalid value at startup, so a library caller falls back to the default."""
+    try:
+        return retry_window()
+    except RuntimeError:
+        return TRANSIENT_RETRY_WINDOW_SECONDS
+
+
 def backoff_seconds(retry):
     """The jittered wait before retry number ``retry`` (0 for the first) on
-    the ``TRANSIENT_BACKOFF_SECONDS`` ladder."""
+    the ``TRANSIENT_BACKOFF_SECONDS`` ladder (its last step past its end)."""
     base = TRANSIENT_BACKOFF_SECONDS[min(retry, len(TRANSIENT_BACKOFF_SECONDS) - 1)]
     return base * random.uniform(1 - TRANSIENT_BACKOFF_JITTER, 1 + TRANSIENT_BACKOFF_JITTER)
 
 
 def pause_seconds(status, after, retry=0):
-    """Seconds to wait before retry number ``retry`` (0 for the first) of a
+    """``(least, wait)`` before retry number ``retry`` (0 for the first) of a
     failure with HTTP ``status`` (``None`` without an answer) and Retry-After
-    ``after`` (``retry_after``), or ``None`` for no retry: the Retry-After in
-    whole seconds (at least ``TRANSIENT_RETRY_PAUSE_SECONDS``; ``None`` above
-    ``BUSY_WAIT_MAX_SECONDS``); without one, a random ``BUSY_WAIT_SECONDS``
-    for a busy upstream's (429) first retry, otherwise the jittered backoff
-    (``backoff_seconds``)."""
-    if status is not None and type(after) is int and 0 <= after:
-        return max(TRANSIENT_RETRY_PAUSE_SECONDS, after) if after <= BUSY_WAIT_MAX_SECONDS else None
-    if status == BUSY_STATUS and retry == 0:
-        return random.uniform(*BUSY_WAIT_SECONDS)
-    return backoff_seconds(retry)
+    ``after`` (``retry_after``): ``least`` is the shortest acceptable wait,
+    the upstream's Retry-After in whole seconds when it sent one (a lower
+    bound, issue #1634), never under ``TRANSIENT_RETRY_PAUSE_SECONDS``;
+    ``wait`` is the planned wait, at least ``least``: a random
+    ``BUSY_WAIT_SECONDS`` for a busy upstream's (429) first retry without a
+    Retry-After, otherwise the jittered backoff (``backoff_seconds``). A
+    caller waits less than ``wait`` only to stay in its window, and never less
+    than ``least``."""
+    stated = status is not None and type(after) is int and 0 <= after
+    least = max(TRANSIENT_RETRY_PAUSE_SECONDS, after) if stated else TRANSIENT_RETRY_PAUSE_SECONDS
+    if status == BUSY_STATUS and retry == 0 and not stated:
+        wait = random.uniform(*BUSY_WAIT_SECONDS)
+    else:
+        wait = backoff_seconds(retry)
+    return least, max(least, wait)
 
 
 def retry_pause(error, retry=0):
@@ -197,24 +241,35 @@ def retry_pause(error, retry=0):
 
 
 def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
-                   is_transient=transient, pause=retry_pause, attempts=None):
+                   is_transient=transient, pause=retry_pause, attempts=None, window=None):
     """``(budget, waited)`` for retry number ``retry`` (0 for the first) of a
-    transient failure, after waiting ``pause`` seconds (``waited`` is the time
-    the wait really took); the budget ends at ``deadline`` (a
-    ``time.monotonic`` value) and is ``None`` when less than ``min_seconds``
-    is left after the wait (the wait was still spent). ``None`` without
-    waiting when it is not retried: ``TRANSIENT_RETRIES`` already spent, a
-    failure that is not transient, a caller that does not keep to the
-    seconds it is given (the agent CLI runs on its own timeout), a
-    Retry-After longer than a short wait, or too little budget for the wait
-    and the minimum. With ``attempts`` (an ``Attempts``), the wait is
-    visible there while it runs (``waiting_since``) and added to its
-    ``waited`` when it ends, so a watchdog that gives up meanwhile still
-    reads it."""
+    transient failure, after a wait (``waited`` is the time it really took);
+    the budget ends at ``deadline`` (a ``time.monotonic`` value) and is
+    ``None`` when less than ``min_seconds`` is left after the wait (the wait
+    was still spent).
+
+    The wait is ``pause``'s planned one, cut to what is left of the retry
+    ``window`` (seconds of waiting for the whole call, the installation's
+    ``retry_window`` by default; ``attempts.waited`` were already spent).
+    ``None`` without waiting when it is not retried: ``TRANSIENT_RETRIES``
+    already spent, a failure that is not transient, a caller that does not
+    keep to the seconds it is given (the agent CLI runs on its own timeout),
+    a window whose rest is shorter than ``pause``'s least wait (spent, or an
+    upstream Retry-After asking for more than is left), or too little budget
+    for the wait and the minimum (the window is capped by the call's budget).
+    With ``attempts`` (an ``Attempts``), the wait is visible there while it
+    runs (``waiting_since``) and added to its ``waited`` when it ends, so a
+    watchdog that gives up meanwhile still reads it."""
     if retry >= TRANSIENT_RETRIES or not honors_deadline or not is_transient(error):
         return None
-    wait = pause(error, retry)
-    if wait is None or deadline - time.monotonic() < min_seconds + wait:
+    planned = pause(error, retry)
+    if planned is None:
+        return None
+    least, wait = planned
+    window = _configured_window() if window is None else window
+    spent = attempts.waited if attempts is not None else 0.0
+    wait = min(wait, window - spent)
+    if wait < least or deadline - time.monotonic() < min_seconds + wait:
         return None
     slept = time.monotonic()
     if attempts is not None:
@@ -251,15 +306,17 @@ class Attempts:
 
 
 def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
-                      is_transient=transient, pause=retry_pause, started=None, attempts=None):
+                      is_transient=transient, pause=retry_pause, started=None, attempts=None, window=None):
     """``call(budget)`` within ``seconds``, attempted again after each
-    transient failure as ``wait_for_retry`` decides. Returns ``(result,
+    transient failure as ``wait_for_retry`` decides, while the retry
+    ``window`` (default: the installation's ``retry_window``) lasts. Returns ``(result,
     attempts)``; a failure that is not retried is raised with its
     ``Attempts`` as the ``attempts`` attribute. Every attempt ends at the
     original deadline (``started``, default now, plus ``seconds``): it is the
     same logical call. A caller may pass its own ``attempts`` to read the
     progress while the call runs."""
     deadline = (time.monotonic() if started is None else started) + seconds
+    window = _configured_window() if window is None else window
     attempts, budget = attempts if attempts is not None else Attempts(), seconds
     while True:
         attempt = time.monotonic()
@@ -268,7 +325,7 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
         except Exception as error:
             attempts.seconds = time.monotonic() - attempt
             retry = wait_for_retry(error, attempts.retries, deadline, honors_deadline, min_seconds, is_transient,
-                                   pause, attempts)
+                                   pause, attempts, window)
             if retry is not None:
                 budget, _ = retry
             if retry is None or budget is None:

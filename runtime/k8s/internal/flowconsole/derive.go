@@ -675,6 +675,14 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 						noChange, noChangeCounts = noChangeAttributes(r.NoChangeCause, r.NoChangeCounts)
 					}
 				}
+				// A worker the controller stopped after a failed model call
+				// names that call's stop (issue #1634): the model provider
+				// (model-provider, model-provider-rate-limited, ...) instead
+				// of the bare worker-exit-27. A row without one, or written
+				// before migration 0091, keeps the exit code.
+				if *r.ExitCode == candidate.ModelFailureExitCode && slices.Contains(store.ModelStops, r.ModelStop) {
+					diagnostic = "model-" + r.ModelStop
+				}
 			}
 			d.emit(l, "execution", "stop", kind, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
 				attrs("reason", r.StopReason, "phase", r.Phase, "exitCode", exitCode, "modelCalls", strconv.Itoa(len(calls[r.ID])),

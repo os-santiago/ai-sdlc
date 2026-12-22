@@ -217,6 +217,9 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		if errors.Is(err, ErrUpstreamRequestTooLarge) {
 			stage = "provider-request-too-large"
 		}
+		if errors.Is(err, ErrUpstreamRateLimited) {
+			stage = "provider-rate-limited"
+		}
 		return result, ErrUncertain
 	}
 	stage = "response-policy"

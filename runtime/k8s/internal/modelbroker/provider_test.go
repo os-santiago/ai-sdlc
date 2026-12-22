@@ -168,3 +168,52 @@ func TestProviderHeaderWaitHonorsEarlierCancellation(t *testing.T) {
 		t.Fatal("provider call repeated")
 	}
 }
+
+// The gateway names an upstream rate limit that outlasted its retry window
+// with a 502 and ModelFailureHeader (issue #1634): only that exact pairing
+// is ErrUpstreamRateLimited; any other status, value or a repeated header is
+// the generic provider failure, and nothing is retried here.
+func TestProviderNamesOnlyTheGatewaysRateLimitedFailure(t *testing.T) {
+	cases := []struct {
+		status  int
+		headers []string
+		limited bool
+	}{
+		{502, []string{RateLimitedFailure}, true},
+		{502, nil, false},
+		{502, []string{"upstream-rate-limited-x"}, false},
+		{502, []string{"Upstream-Rate-Limited"}, false},
+		{502, []string{RateLimitedFailure, RateLimitedFailure}, false},
+		{502, []string{"other"}, false},
+		{503, []string{RateLimitedFailure}, false},
+		{429, []string{RateLimitedFailure}, false},
+		{500, []string{RateLimitedFailure}, false},
+	}
+	for _, c := range cases {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
+			for _, value := range c.headers {
+				w.Header().Add(ModelFailureHeader, value)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(c.status)
+			_, _ = io.WriteString(w, `{"error":{"message":"completion backend unavailable"}}`)
+		}))
+		provider, err := NewProvider(ProviderConfig{Endpoint: server.URL + "/v1/chat/completions", BearerToken: strings.Repeat("x", 32), AllowLoopbackHTTP: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err = provider.invoke(ctx, []byte(`{}`), 1024)
+		cancel()
+		server.Close()
+		if !errors.Is(err, ErrProvider) || errors.Is(err, ErrUpstreamRateLimited) != c.limited || errors.Is(err, ErrUpstreamRequestTooLarge) {
+			t.Fatalf("status %d headers %q: %v", c.status, c.headers, err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("status %d: provider call repeated", c.status)
+		}
+	}
+}

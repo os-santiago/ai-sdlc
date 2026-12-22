@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 )
 
 // ErrStopFeedback never carries driver errors or row contents.
@@ -306,29 +309,53 @@ func (db *DB) StopFeedbackCandidates(ctx context.Context, repository string) ([]
 // ("terminal-rejection", "not-authorized", ..., "" when it has none). It
 // carries only closed-set values, never a failure summary, test name,
 // message or path (issue #1552).
+//
+// For a generation stop it carries instead the model call stop recorded with
+// the stopped attempt's model-failure exit (ModelStop: one of ModelStops,
+// migration 0091, issue #1634; "" when there is none), so the comment can
+// name the model provider as the cause.
 type StopFeedbackOutcome struct {
-	Decision string
-	Repair   string
+	Decision  string
+	Repair    string
+	ModelStop string
 }
 
 // ReadStopFeedbackOutcome returns the StopFeedbackOutcome of the newest
 // failed verification of the stopped attempt a verification stop row
-// reports, or the zero value when the row is not a verification stop or the
-// attempt has no failed verification. The caller renders only values it
-// recognizes; a failed read never blocks the comment, which is then sent
-// without them.
+// reports, or, for a generation stop row, the model call stop recorded with
+// the stopped attempt's model-failure exit (issue #1634); the zero value for
+// a review stop, an attempt with no failed verification, or a generation
+// stop without a model-failure exit or without a recorded model call stop.
+// The caller renders only values it recognizes; a failed read never blocks
+// the comment, which is then sent without them.
 func (db *DB) ReadStopFeedbackOutcome(ctx context.Context, f StopFeedback) (StopFeedbackOutcome, error) {
 	var out StopFeedbackOutcome
 	if !f.valid() {
 		return out, ErrStopFeedback
 	}
-	if f.Stage != StopStageVerification {
+	if f.Stage != StopStageVerification && f.Stage != StopStageGeneration {
 		return out, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
 		return out, ErrStopFeedback
+	}
+	if f.Stage == StopStageGeneration {
+		// The stopped attempt's model-failure observation, when it names a
+		// model call stop. A role provisioned before the column grant fails
+		// this read; the comment is then sent without it.
+		err := db.Pool.QueryRowContext(ctx, `SELECT COALESCE(f.model_stop,'') FROM execution_requests r
+ JOIN execution_failures f ON f.request_id=r.id
+ WHERE r.repository=$1 AND r.work_item_uuid=$2 AND r.attempt=$3 AND r.state='stopped' AND f.exit_code=$4
+ ORDER BY r.created_at DESC, r.id DESC LIMIT 1`, f.Repository, f.WorkItem, f.Attempt, candidate.ModelFailureExitCode).Scan(&out.ModelStop)
+		if errors.Is(err, sql.ErrNoRows) {
+			return StopFeedbackOutcome{}, nil
+		}
+		if err != nil || (out.ModelStop != "" && !slices.Contains(ModelStops, out.ModelStop)) {
+			return StopFeedbackOutcome{}, ErrStopFeedback
+		}
+		return out, nil
 	}
 	err := db.Pool.QueryRowContext(ctx, `SELECT COALESCE(vs.decision,''), COALESCE(vh.outcome,'') FROM execution_requests r
  JOIN verification_requests v ON v.candidate_id=r.id

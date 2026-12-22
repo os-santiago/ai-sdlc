@@ -190,3 +190,48 @@ func TestModelFailureCaptureRequiresTheFailedCallsLedger(t *testing.T) {
 		})
 	}
 }
+
+// Issue #1634: the model-failure observation keeps the model call stop it
+// followed, so the stop comment and the flow console can name the model
+// provider (model-provider-rate-limited) instead of a bare worker-exit-27.
+// The stop itself, and what the run returns, are unchanged. A worker role
+// provisioned before the column grant still records the observation,
+// without the stop.
+func TestModelFailureKeepsTheModelCallStopWithItsObservation(t *testing.T) {
+	for _, scenario := range []struct {
+		name, stage, want string
+		revoke            bool
+	}{
+		{"rate-limited", "model-provider-rate-limited", "provider-rate-limited", false},
+		{"provider", "model-provider", "provider", false},
+		{"deadline", "model-deadline", "deadline", false},
+		{"grant-predates-column", "model-provider-rate-limited", "", true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			f, l, _, _, pod := exitedWorkerFixture(t)
+			candidatePrivileges(t, f.preparationFixture.fixture)
+			failedModelCall(t, f)
+			if scenario.revoke {
+				if _, err := f.Admin.Pool.Exec(`REVOKE INSERT(model_stop) ON execution_failures FROM aisdlc_worker`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stop := modelFailureStop()
+			stop.stop = ControllerError{scenario.stage}
+			end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: candidate.ModelFailureExitCode, raw: l.prepared.Source()}
+			stage := scenario.stage
+			record, err := finishAfterModelFailure(context.Background(), f.db, l, end, stop, &stage)
+			if record.RequestID != "" || DiagnosticStage(err) != scenario.stage {
+				t.Fatal("unchanged model failure continued or lost its stop", err, DiagnosticStage(err))
+			}
+			var got string
+			if err := f.Admin.Pool.QueryRow(`SELECT COALESCE(model_stop,'') FROM execution_failures WHERE exit_code=27`).Scan(&got); err != nil || got != scenario.want {
+				t.Fatalf("model stop %q, want %q (%v)", got, scenario.want, err)
+			}
+		})
+	}
+	if modelStopOf(ControllerError{"model-publication"}) != "" || modelStopOf(nil) != "" || modelStopOf(errors.New("model-provider")) != "" ||
+		modelStopOf(modelFailureStop()) != "provider" {
+		t.Fatal("model stop of a stage")
+	}
+}

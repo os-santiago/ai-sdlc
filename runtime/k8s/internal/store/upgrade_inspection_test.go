@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 88)
+	db, name, source := upgradeFenceFixture(t, 89)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0090_merge_non_required_check_stop.sql" {
+	if last != "0091_model_stop_diagnostic.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -284,7 +284,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_strandings_reported_reason_check') LIKE '%retried%'
  AND (SELECT count(*) FROM information_schema.columns WHERE table_name='merge_strandings' AND column_name IN ('branch_state','branch_retry_at'))=2
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%required-check-infra-retry%'
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') NOT LIKE '%non-required-check%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%non-required-check%'
+ AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_failures' AND column_name='model_stop')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

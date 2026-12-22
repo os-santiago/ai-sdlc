@@ -134,21 +134,24 @@ class BenchmarkTransientRetryTests(UpstreamCase):
 
     def test_a_persistent_429_fails_after_the_bounded_retries_with_a_clear_reason(self):
         self.script(*[(429, {"Retry-After": "1"})] * 50)
-        with self.assertRaises(model_benchmark.BenchmarkFailed) as failed:
+        with self.assertRaises(model_benchmark.BenchmarkFailed) as failed, \
+                unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0):
             model_benchmark.benchmark(self.adapter(), 300)
+        # The retry window (issue #1634), not a count: the ladder over 60 s.
+        self.assertEqual([round(wait, 3) for wait in self.waits], [2, 5, 10, 20, 23])
         self.assertEqual((str(failed.exception), failed.exception.upstream, failed.exception.retries),
-                         ("model unavailable", "upstream HTTP 429", upstream_policy.TRANSIENT_RETRIES))
-        self.assertEqual(len(FakeUpstream.seen), upstream_policy.TRANSIENT_RETRIES + 1)
+                         ("model unavailable", "upstream HTTP 429", 5))
+        self.assertEqual(len(FakeUpstream.seen), 6)
         server = model_gateway.GatewayServer(("127.0.0.1", 0), model_gateway.GatewayHandler, self.adapter())
         self.addCleanup(server.server_close)
         self.script(*[(429, {"Retry-After": "1"})] * 50)
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out), \
+                unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0):
             self.assertIsNone(model_gateway.run_benchmark(server, 16384, 4096, attempts=1, pause=0))
         [event] = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(event, {"event": "model-benchmark-failed", "attempt": 1, "reason": "model unavailable",
-                                 "upstream": "upstream HTTP 429",
-                                 "transientRetries": upstream_policy.TRANSIENT_RETRIES})
+                                 "upstream": "upstream HTTP 429", "transientRetries": 5})
 
     def test_a_long_retry_after_or_a_deterministic_refusal_is_not_retried(self):
         for failure in ((429, {"Retry-After": "120"}), (400, {}), (401, {})):
@@ -176,8 +179,8 @@ class BenchmarkTransientRetryTests(UpstreamCase):
 
 class SharedPolicyTests(unittest.TestCase):
     def test_the_gateway_re_exports_the_one_policy(self):
-        for name in ("TRANSIENT_STATUSES", "TRANSIENT_BACKOFF_SECONDS", "TRANSIENT_RETRIES", "BUSY_WAIT_MAX_SECONDS",
-                     "TRANSIENT_RETRY_MIN_SECONDS", "transient", "retry_pause", "failure_class"):
+        for name in ("TRANSIENT_STATUSES", "TRANSIENT_BACKOFF_SECONDS", "TRANSIENT_RETRIES", "TRANSIENT_RETRY_WINDOW_SECONDS",
+                     "TRANSIENT_RETRY_MIN_SECONDS", "transient", "retry_pause", "retry_window", "failure_class"):
             self.assertIs(getattr(model_gateway, name), getattr(upstream_policy, name), name)
         self.assertIs(adapters.retry_after, upstream_policy.retry_after)
 
@@ -196,10 +199,12 @@ class SharedPolicyTests(unittest.TestCase):
                 raise error
             return budget
         with unittest.mock.patch.object(upstream_policy.time, "monotonic", lambda: now[0]), \
+                unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0), \
                 unittest.mock.patch.object(upstream_policy.time, "sleep", side_effect=sleep):
-            budget, attempts = upstream_policy.call_with_retries(call, 60)
-        self.assertEqual((waits, attempts.retries, attempts.waited, attempts.seconds), ([4, 4], 2, 8.0, 0.5))
-        self.assertEqual(budget, 60 - 9.0)  # ends at the original deadline
+            budget, attempts = upstream_policy.call_with_retries(call, 60, min_seconds=5)
+        # Retry-After 4 is a lower bound: 4 over the 2 s step, then the 5 s step.
+        self.assertEqual((waits, attempts.retries, attempts.waited, attempts.seconds), ([4, 5], 2, 9.0, 0.5))
+        self.assertEqual(budget, 60 - 10.0)  # ends at the original deadline
 
     def test_a_retry_needs_the_minimum_left_after_its_wait(self):
         error = RuntimeError("completion backend failed")

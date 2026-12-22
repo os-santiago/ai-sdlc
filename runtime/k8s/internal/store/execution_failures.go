@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
@@ -59,8 +60,45 @@ func (d NoChangeDiagnostic) nullable() (cause, counts sql.NullString) {
 // same durable marker either way. A repeated observation keeps the row first
 // written, diagnostic included: only the pod, container and code must match.
 func (db *DB) RecordExecutionFailureDiagnosed(ctx context.Context, l Lifecycle, podUID, containerID string, code int32, diagnostic NoChangeDiagnostic) error {
-	if !lifecycleUUID.MatchString(podUID) || !failureContainerID.MatchString(containerID) || code < 1 || code > 255 ||
-		!diagnostic.valid() || (diagnostic != NoChangeDiagnostic{} && code != candidate.NoChangeExitCode) {
+	if !diagnostic.valid() || (diagnostic != NoChangeDiagnostic{} && code != candidate.NoChangeExitCode) {
+		return ErrExecution
+	}
+	if diagnostic == (NoChangeDiagnostic{}) {
+		return db.recordExecutionFailure(ctx, l, podUID, containerID, code, `INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code) VALUES($1,$2,$3,$4) ON CONFLICT(request_id) DO NOTHING`)
+	}
+	cause, counts := diagnostic.nullable()
+	return db.recordExecutionFailure(ctx, l, podUID, containerID, code, `INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,no_change_cause,no_change_counts) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(request_id) DO NOTHING`, cause, counts)
+}
+
+// ModelStops are the model call stops a model-failure observation may name
+// (execution_failures.model_stop, migration 0091, issue #1634): the
+// modelbroker.ModelFailureStage values, after which the controller stops the
+// worker itself. "provider-rate-limited" is a provider that still refused
+// the call with HTTP 429 once the gateway's retry window or the call's
+// budget was spent; "provider" any other provider failure or a gateway
+// deadline; "provider-request-too-large" a request the upstream cannot take;
+// "deadline" a call whose deadline left no time to dispatch it.
+var ModelStops = []string{"provider", "provider-request-too-large", "provider-rate-limited", "deadline"}
+
+// RecordExecutionFailureModelStop is RecordExecutionFailure that also names
+// the model call stop (ModelStops) after which the controller stopped the
+// worker, only for the launcher's model-failure exit
+// (candidate.ModelFailureExitCode). Like the no-change diagnostic it grants
+// and decides nothing: the stop comment and the flow console read it to name
+// the model provider as the cause. A repeated observation keeps the row
+// first written.
+func (db *DB) RecordExecutionFailureModelStop(ctx context.Context, l Lifecycle, podUID, containerID string, code int32, stop string) error {
+	if code != candidate.ModelFailureExitCode || !slices.Contains(ModelStops, stop) {
+		return ErrExecution
+	}
+	return db.recordExecutionFailure(ctx, l, podUID, containerID, code, `INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,model_stop) VALUES($1,$2,$3,$4,$5) ON CONFLICT(request_id) DO NOTHING`, stop)
+}
+
+// recordExecutionFailure runs one observation insert (request, pod,
+// container and code first, then its optional diagnostic values) under the
+// lifecycle's current start-ready claim, and checks the row kept matches.
+func (db *DB) recordExecutionFailure(ctx context.Context, l Lifecycle, podUID, containerID string, code int32, insert string, diagnostic ...any) error {
+	if !lifecycleUUID.MatchString(podUID) || !failureContainerID.MatchString(containerID) || code < 1 || code > 255 {
 		return ErrExecution
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -70,13 +108,7 @@ func (db *DB) RecordExecutionFailureDiagnosed(ctx context.Context, l Lifecycle, 
 		if err != nil || phase != "start-ready" || originalPod != podUID {
 			return ErrExecution
 		}
-		if diagnostic == (NoChangeDiagnostic{}) {
-			_, err = tx.ExecContext(ctx, `INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code) VALUES($1,$2,$3,$4) ON CONFLICT(request_id) DO NOTHING`, l.Claim.ID, podUID, containerID, code)
-		} else {
-			cause, counts := diagnostic.nullable()
-			_, err = tx.ExecContext(ctx, `INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,no_change_cause,no_change_counts) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(request_id) DO NOTHING`, l.Claim.ID, podUID, containerID, code, cause, counts)
-		}
-		if err != nil {
+		if _, err = tx.ExecContext(ctx, insert, append([]any{l.Claim.ID, podUID, containerID, code}, diagnostic...)...); err != nil {
 			return ErrExecution
 		}
 		var matches bool

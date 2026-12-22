@@ -168,13 +168,21 @@ class ProbeRetryTests(unittest.TestCase):
 
     def test_a_persistent_429_fails_after_bounded_retries_with_a_clear_message(self):
         Paced.failures = [(429, {'Retry-After': '1'})] * 50
-        result = probe.probe(self.upstream())
-        retries = probe.upstream_policy.TRANSIENT_RETRIES
+        with patch.object(probe.upstream_policy.random, 'uniform', return_value=1.0):
+            result = probe.probe(self.upstream())
+        # The gateway's retry window (issue #1634), bounded by the probe's own
+        # window and PROBE_RETRY_MIN_SECONDS: the backoff ladder, with the 1 s
+        # Retry-After as a lower bound, until too little window is left.
+        retries = len(Paced.seen) - 1
+        self.assertGreaterEqual(retries, 3)
+        self.assertEqual(self.waits[:3], [2, 5, 10])
+        self.assertTrue(all(wait >= 1 for wait in self.waits), self.waits)
         self.assertEqual((result['status'], result['httpStatus'], result['retries']), ('unavailable', 429, retries))
         self.assertEqual(len(Paced.seen), retries + 1)
-        with self.assertRaisesRegex(ValueError, r'http-status: HTTP 429: paced by admission \(after 5 transient '
-                                    r'retries, 5\.0 s waited\); likely cause: the upstream is rate limiting .*'
-                                    r'honouring Retry-After'):
+        waited = '%.1f' % result['retryWaitSeconds']
+        with self.assertRaisesRegex(ValueError, r'http-status: HTTP 429: paced by admission \(after %d transient '
+                                    r'retries, %s s waited\); likely cause: the upstream is rate limiting .*'
+                                    r'honouring Retry-After' % (retries, waited.replace('.', '\\.'))):
             probe.preflight({'upstream': self.upstream()}, None, False, None,
                             probe_fn=lambda upstream, credential: result)
 
@@ -194,7 +202,10 @@ class ProbeRetryTests(unittest.TestCase):
             self.waits.append(seconds)
             self.offset[0] += 3
         Paced.failures = [(429, {'Retry-After': '1'})]
-        with patch.object(probe.upstream_policy.time, 'sleep', side_effect=slow):
+        # The jitter is pinned so the backoff step (1 s) is no longer than the
+        # Retry-After, which is then the wait (a lower bound, issue #1634).
+        with patch.object(probe.upstream_policy.time, 'sleep', side_effect=slow), \
+                patch.object(probe.upstream_policy.random, 'uniform', return_value=0.5):
             result = probe.probe(self.upstream(), seconds=7)
         self.assertEqual((result['httpStatus'], result['retries'], result['retryWaitSeconds'], self.waits),
                          (429, 0, 3.0, [1]))

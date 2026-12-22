@@ -53,6 +53,12 @@ func TestCandidateStopNamesTheStoppedModelRequest(t *testing.T) {
 	if line := candidateStopped(execution.ControllerError{Stage: "model-provider"}); strings.Contains(line, "request=") {
 		t.Fatal(line)
 	}
+	// A provider that rate-limited the call past the gateway's retry window
+	// is named in the worker's exit reason (issue #1634).
+	line = candidateStopped(execution.ModelRequestStopForTest("model-provider-rate-limited", 3, 70*time.Second, 200*time.Second))
+	if !strings.HasPrefix(line, "candidate reconciliation stopped safely: model-provider-rate-limited ") || !strings.Contains(line, " request=3 ") {
+		t.Fatal(line)
+	}
 }
 
 // A worker exit names SCC's original termination in the stop line, and its

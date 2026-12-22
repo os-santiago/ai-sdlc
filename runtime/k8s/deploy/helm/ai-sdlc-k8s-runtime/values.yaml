@@ -616,3 +616,11 @@ modelGateway:
   reviewBenchmark:
     promptTokens: 16384
     completionTokens: 1024
+  # The retry window of the openai and anthropic gateways (issue #1634): the
+  # seconds one model call may wait between its attempts after transient
+  # upstream failures (429, 502, 503, 504, 529, or a failed connection), on a
+  # jittered backoff that an upstream Retry-After only lengthens, and only
+  # while at least 30 s of the call's budget remain. A token-paced provider
+  # needs about 10-15 s after a burst. 0 turns the retries off; at most 600.
+  # The same setting for both gateways and every installation mode.
+  retryWindowSeconds: 60
