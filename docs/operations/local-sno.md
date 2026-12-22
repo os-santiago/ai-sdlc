@@ -128,8 +128,10 @@ build. The default approval is `Automatic`, the same as `openshift up`'s
 default: OLM then applies later `stable-4.21` z-stream updates of LVMS. To
 freeze LVMS at the pinned CSV, set `installPlanApproval` to `Manual` before
 `up`. Then approve the first InstallPlan yourself while `up` waits. `up`
-prints the `oc patch installplan ...` command. Approve later upgrades in the
-same way.
+prints the `oc patch installplan ...` command. With `Manual`, `up` also checks
+that the installed CSV is exactly the pinned `startingCSV`, because the wait
+alone accepts any CSV that succeeded. Approve later upgrades in the same
+way.
 
 ### Storage choice
 
@@ -223,12 +225,24 @@ kubeconfig:
 
 - **Recommended.** When run under `sudo`, `up` and `handoff` also write a
   0600 copy to `~/.kube/ai-sdlc-sno.kubeconfig`, owned by the `sudo` caller
-  (`handoff --user NAME` names a user explicitly). The copy is written by a
-  process running as that user (`runuser`), through a temporary file and a
-  rename. So a link planted in that home can redirect the write only to files
-  the user could already write. An existing file that local-sno did not write
-  is refused. `down` deletes the copy in the same way. `handoff` changes only
-  this host file. It never touches the VM or the cluster.
+  (`handoff --user NAME` names a user explicitly). Every write and removal
+  runs as that user (`runuser`), so a link planted in that home can reach only
+  files the user could already write. local-sno also has to prove that it
+  owns the file:
+  - The state file records the copy as `pending` before the first write, and
+    as `written` only afterwards, together with the file's device, inode and
+    SHA-256.
+  - A new copy is created no-clobber: a private temporary file is
+    hard-linked into place. A file that appears at the path first is never
+    overwritten.
+  - A refresh (`handoff` again) or a removal (`down`) happens only while the
+    path still holds that same regular file with that same content.
+  - Anything else is left in place, and its record is dropped: a file
+    present after an interrupted write, a changed or replaced file, or a
+    link.
+
+  `handoff` changes only this host file. It never touches the VM or the
+  cluster.
 - **Alternative.** Run `sudo ./install.sh openshift up --config ...` with
   `"kubeconfig": "/root/.config/ai-sdlc/local-sno/kubeconfig"`. Everything
   that `openshift up` writes then belongs to root (its state goes to root's
@@ -267,7 +281,8 @@ objects `up` created:
   a rule that existed before is kept;
 - the exports file and the NFS directory (marker checked) with all RWX data;
 - `nfs-server` is disabled only if `up` enabled it and no other export remains;
-- the user kubeconfig copies `up`/`handoff` wrote (deleted as their user);
+- the user kubeconfig copies `up`/`handoff` wrote, deleted as their user and
+  only while they are unchanged;
 - the kubeconfig, kubeadmin password, SSH key and installer directory when the
   state file records that `up` created them (a pre-existing SSH key is reused
   and kept), and the state file.

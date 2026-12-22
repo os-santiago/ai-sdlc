@@ -1026,64 +1026,121 @@ class HandoffTest(unittest.TestCase):
     def account(self, home: Path, uid: int = 4242):
         return mock.Mock(pw_uid=uid, pw_dir=str(home))
 
-    def test_user_kubeconfig_copy_is_written_as_the_user_and_removed_by_down(self):
+    def user_setup(self, tmp: Path, fail_runuser: bool = False):
+        cfg = config(tmp)
+        cfg.state_dir.mkdir()
+        local_sno.write_private(cfg.kubeconfig, "apiVersion: v1\n")
+        host = LocalUserHost(fail_runuser)
+        sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
+        patcher = mock.patch.object(local_sno.pwd, "getpwnam", return_value=self.account(tmp / "home"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sno, host, tmp / "home" / ".kube" / "ai-sdlc-sno.kubeconfig"
+
+    def test_user_copy_is_created_as_the_user_refreshed_and_removed_by_down(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            cfg = config(tmp)
-            cfg.state_dir.mkdir()
-            local_sno.write_private(cfg.kubeconfig, "apiVersion: v1\n")
-            host = FakeHost({"virsh -c qemu:///system list": (0, ""), "virsh -c qemu:///system net-list": (0, "")})
-            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
-            with mock.patch.object(local_sno.pwd, "getpwnam", return_value=self.account(tmp / "home")):
-                target = sno.handoff_kubeconfig("dev")
-            self.assertEqual(target, tmp / "home" / ".kube" / "ai-sdlc-sno.kubeconfig")
-            argv = host.calls[-1][0]
-            self.assertEqual(argv[:4], ["runuser", "-u", "dev", "--"])
-            self.assertEqual(argv[-1], str(target))
-            self.assertEqual(sno.created()["user_kubeconfigs"], {str(target): "dev"})
-            labels = [label for label, _ in sno.down_plan()]
-            self.assertIn(f"forget the kubeconfig copy record {target} (already absent)", labels)  # FakeHost wrote nothing
-            target.parent.mkdir(parents=True)
-            target.symlink_to(tmp / "elsewhere")  # a dangling link still counts as present
-            labels = [label for label, _ in sno.down_plan()]
-            self.assertIn(f"delete the kubeconfig copy {target} (as dev)", labels)
-            sno.remove_user_kubeconfig(str(target), "dev")
-            self.assertEqual(host.calls[-1][0], ["runuser", "-u", "dev", "--", "rm", "-f", "--", str(target)])
+            sno, host, target = self.user_setup(Path(tmp))
+            self.assertEqual(sno.handoff_kubeconfig("dev"), target)
+            self.assertEqual(host.runuser[-1][:5], ["runuser", "-u", "dev", "--", sys.executable])
+            self.assertEqual(target.read_text(), "apiVersion: v1\n")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
+            record = sno.created()["user_kubeconfigs"][str(target)]
+            self.assertEqual((record["user"], record["state"], record["inode"]), ("dev", "written", target.stat().st_ino))
+            local_sno.write_private(sno.cfg.kubeconfig, "apiVersion: v1\nkind: Config\n")
+            sno.handoff_kubeconfig("dev")  # a refresh of the unchanged copy
+            self.assertEqual(target.read_text(), "apiVersion: v1\nkind: Config\n")
+            steps = dict(sno.down_plan())
+            label = f"delete the kubeconfig copy {target} as dev if it is unchanged"
+            steps[label]()
+            self.assertFalse(os.path.lexists(target))
             self.assertEqual(sno.created()["user_kubeconfigs"], {})
+
+    def test_failed_first_write_then_foreign_file_is_never_overwritten_or_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sno, host, target = self.user_setup(Path(tmp), fail_runuser=True)
+            with self.assertRaises(local_sno.SnoError):
+                sno.handoff_kubeconfig("dev")
+            self.assertEqual(sno.created()["user_kubeconfigs"][str(target)]["state"], "pending")
+            target.parent.mkdir(parents=True)
+            target.write_text("the user's own file\n")
+            steps = sno.down_plan()
+            self.assertFalse(any(label.startswith("delete the kubeconfig copy") for label, _ in steps))
+            self.assertTrue(any(str(target) in note for note in sno.kept))
+            host.fail_runuser = False
+            calls = len(host.runuser)
+            with self.assertRaisesRegex(local_sno.SnoError, "cannot prove"):
+                sno.handoff_kubeconfig("dev")
+            self.assertEqual(len(host.runuser), calls)  # nothing ran as the user
+            self.assertEqual(target.read_text(), "the user's own file\n")
+            self.assertNotIn(str(target), sno.created()["user_kubeconfigs"])
+
+    def test_replaced_or_linked_copy_is_refused_by_handoff_and_down(self):
+        for replacement in ("file", "link"):
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as tmp:
+                sno, host, target = self.user_setup(Path(tmp))
+                sno.handoff_kubeconfig("dev")
+                victim = Path(tmp) / "victim"
+                victim.write_text("precious\n")
+                target.unlink()
+                if replacement == "file":
+                    target.write_text("apiVersion: v1\n")  # same content, another file
+                else:
+                    target.symlink_to(victim)
+                record = dict(sno.created()["user_kubeconfigs"][str(target)])
+                # down: the step runs but the user-side check refuses.
+                steps = dict(sno.down_plan())
+                steps[f"delete the kubeconfig copy {target} as dev if it is unchanged"]()
+                self.assertTrue(os.path.lexists(target))
+                self.assertEqual(victim.read_text(), "precious\n")
+                # handoff with the same stale record: refused, nothing overwritten.
+                sno.set_user_kubeconfig(str(target), record)
+                with self.assertRaisesRegex(local_sno.SnoError, "not the file local-sno wrote"):
+                    sno.handoff_kubeconfig("dev")
+                self.assertEqual(victim.read_text(), "precious\n")
+                self.assertEqual(target.is_symlink(), replacement == "link")
+                self.assertNotIn(str(target), sno.created()["user_kubeconfigs"])
+
+    def test_create_is_no_clobber_when_a_file_appears_during_the_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sno, host, target = self.user_setup(Path(tmp))
+            target.parent.mkdir(parents=True)
+            target.write_text("raced\n")
+            self.assertIsNone(sno.user_copy("dev", "create", target, None, "secret\n"))
+            self.assertEqual(target.read_text(), "raced\n")
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
 
     def test_foreign_user_kubeconfig_is_refused_and_root_gets_the_state_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            cfg = config(tmp)
-            cfg.state_dir.mkdir()
-            local_sno.write_private(cfg.kubeconfig, "apiVersion: v1\n")
-            existing = tmp / "home" / ".kube" / "ai-sdlc-sno.kubeconfig"
-            existing.parent.mkdir(parents=True)
-            existing.write_text("someone else's\n")
-            host = FakeHost()
-            sno = local_sno.LocalSno(cfg, host, local_sno.load_lock())
-            with mock.patch.object(local_sno.pwd, "getpwnam", return_value=self.account(tmp / "home")):
-                with self.assertRaisesRegex(local_sno.SnoError, "not written by local-sno"):
-                    sno.handoff_kubeconfig("dev")
-            with mock.patch.object(local_sno.pwd, "getpwnam", return_value=self.account(tmp / "root", uid=0)):
-                self.assertEqual(sno.handoff_kubeconfig("root"), cfg.kubeconfig)
-            self.assertEqual(sno.handoff_kubeconfig(None), cfg.kubeconfig)
-            self.assertEqual(host.calls, [])
+            sno, host, target = self.user_setup(Path(tmp))
+            target.parent.mkdir(parents=True)
+            target.write_text("someone else's\n")
+            with self.assertRaisesRegex(local_sno.SnoError, "cannot prove"):
+                sno.handoff_kubeconfig("dev")
+            with mock.patch.object(local_sno.pwd, "getpwnam", return_value=self.account(Path(tmp) / "root", uid=0)):
+                self.assertEqual(sno.handoff_kubeconfig("root"), sno.cfg.kubeconfig)
+            self.assertEqual(sno.handoff_kubeconfig(None), sno.cfg.kubeconfig)
+            self.assertEqual(host.runuser, [])
             with mock.patch.dict(os.environ, {"SUDO_USER": "root"}):
                 self.assertIsNone(local_sno.invoking_user())
             with mock.patch.dict(os.environ, {"SUDO_USER": "dev"}):
                 self.assertEqual(local_sno.invoking_user(), "dev")
 
-    def test_write_as_user_script_writes_0600_into_a_0700_directory(self):
+    def test_manual_approval_requires_the_pinned_csv(self):
         with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "home" / ".kube" / "ai-sdlc-sno.kubeconfig"
-            target.parent.parent.mkdir()
-            subprocess.run([sys.executable, "-I", "-c", local_sno.WRITE_AS_USER, str(target)],
-                           input="kubeconfig-body\n", text=True, check=True)
-            self.assertEqual(target.read_text(), "kubeconfig-body\n")
-            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
-            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
+            lock = json.loads(json.dumps(local_sno.load_lock()))
+            lock["operators"]["lvms"]["installPlanApproval"] = "Manual"
+            sno = local_sno.LocalSno(config(Path(tmp)), FakeHost({"/": (0, "admin\n")}), lock)
+            subscription = local_sno.lvms_operator_manifests(lock)[2]
+            newer = {"status": {"installedCSV": "lvms-operator.v4.21.9"}}
+            with mock.patch.object(local_sno.openshift_up, "wait_csv", return_value="Succeeded"), \
+                    mock.patch.object(local_sno.openshift_up.Cluster, "get", return_value=newer):
+                with self.assertRaisesRegex(local_sno.SnoError, "not the pinned lvms-operator.v4.21.2"):
+                    sno.wait_csv(subscription, 60)
+            pinned = {"status": {"installedCSV": "lvms-operator.v4.21.2"}}
+            with mock.patch.object(local_sno.openshift_up, "wait_csv", return_value="Succeeded"), \
+                    mock.patch.object(local_sno.openshift_up.Cluster, "get", return_value=pinned):
+                sno.wait_csv(subscription, 60)
 
     def test_status_prints_the_openshift_up_fragment(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1096,6 +1153,24 @@ class HandoffTest(unittest.TestCase):
                 self.assertEqual(sno.status(), 0)
             fragment = json.loads(out.getvalue())["openshiftUp"]
             self.assertEqual(fragment, local_sno.openshift_up_fragment(cfg, cfg.kubeconfig, "admin"))
+
+
+class LocalUserHost(FakeHost):
+    """Runs `runuser -u USER -- CMD` as the current user (the USER_COPY script
+    for real); fail_runuser makes those calls fail like a crashed write."""
+
+    def __init__(self, fail_runuser=False):
+        super().__init__()
+        self.fail_runuser = fail_runuser
+        self.runuser = []
+
+    def run(self, argv, *, input_text=None, check=True, capture=True, env=None, mutate=True, timeout=None):
+        if list(argv[:2]) != ["runuser", "-u"]:
+            return super().run(argv, input_text=input_text, check=check, capture=capture, env=env, mutate=mutate)
+        self.runuser.append(list(argv))
+        if self.fail_runuser:
+            return subprocess.CompletedProcess(list(argv), 1, "", "runuser: failure")
+        return subprocess.run(list(argv[4:]), input=input_text, text=True, capture_output=True, check=False)
 
 
 class ScriptedHost(FakeHost):
