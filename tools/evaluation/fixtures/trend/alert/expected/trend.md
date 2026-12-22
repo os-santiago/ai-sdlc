@@ -28,7 +28,7 @@ Rules applied to run a3:
 
 R3 evidence:
 
-- `{"baseline": {"n": 8, "rate": 0.75, "runs": ["a1", "a2"], "successes": 6, "wilson95": [0.4093, 0.9285]}, "run": {"n": 4, "rate": 0.5, "runs": ["a3"], "successes": 2, "wilson95": [0.15, 0.85]}, "window": {"n": 12, "rate": 0.6667, "runs": ["a1", "a2", "a3"], "successes": 8, "wilson95": [0.3906, 0.8619]}}`
+- `{"baseline": {"n": 8, "rate": 0.75, "runs": ["a1", "a2"], "successes": 6, "wilson95": [0.4093, 0.9285]}, "difference": {"estimate": -0.0833, "newcombe95": [-0.4121, 0.3094], "runsAfterBaseline": 1}, "run": {"n": 4, "rate": 0.5, "runs": ["a3"], "successes": 2, "wilson95": [0.15, 0.85]}, "window": {"n": 12, "rate": 0.6667, "runs": ["a1", "a2", "a3"], "successes": 8, "wilson95": [0.3906, 0.8619]}}`
 
 R4 evidence:
 

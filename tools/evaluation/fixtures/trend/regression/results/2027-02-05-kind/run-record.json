@@ -29,20 +29,23 @@
       "transientRetries": 6
     },
     {
-      "attempts": 1,
+      "attempts": 2,
       "expect": "delivered",
-      "firstAttempt": "pass",
+      "firstAttempt": "fail",
       "id": "go-b",
-      "leadSeconds": 1200,
+      "leadSeconds": null,
       "leadSource": "console",
       "retriedStatus": null,
       "role": "go",
-      "scored": "pass",
-      "stop": null,
+      "scored": "fail",
+      "stop": {
+        "reason": "comparison-failed",
+        "stage": "verification"
+      },
       "tokens": {
         "complete": true,
-        "completion": 2000,
-        "prompt": 18000
+        "completion": 1000,
+        "prompt": 9000
       },
       "transientRetries": 0
     },
@@ -156,7 +159,7 @@
       "reason": "generation/model-provider-rate-limited"
     },
     {
-      "count": 2,
+      "count": 4,
       "reason": "verification/comparison-failed"
     }
   ],

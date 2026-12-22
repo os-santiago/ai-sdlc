@@ -44,6 +44,52 @@
             "fail",
             "fail"
           ]
+        },
+        {
+          "case": "go-b",
+          "deliveredIn": [
+            "20270101a",
+            "20270102a",
+            "20270103a",
+            "20270104a"
+          ],
+          "history": [
+            "20270101a",
+            "20270102a",
+            "20270103a",
+            "20270104a"
+          ],
+          "runs": [
+            "20270129a",
+            "20270205a"
+          ],
+          "scored": [
+            "fail",
+            "fail"
+          ]
+        },
+        {
+          "case": "py-a",
+          "deliveredIn": [
+            "20270101a",
+            "20270102a",
+            "20270103a",
+            "20270104a"
+          ],
+          "history": [
+            "20270101a",
+            "20270102a",
+            "20270103a",
+            "20270104a"
+          ],
+          "runs": [
+            "20270129a",
+            "20270205a"
+          ],
+          "scored": [
+            "fail",
+            "fail"
+          ]
         }
       ],
       "modelCell": "hosted-api",
@@ -69,38 +115,46 @@
               1.0
             ]
           },
+          "difference": {
+            "estimate": -0.4375,
+            "newcombe95": [
+              -0.6682,
+              -0.0529
+            ],
+            "runsAfterBaseline": 4
+          },
           "run": {
             "n": 4,
-            "rate": 0.5,
+            "rate": 0.25,
             "runs": [
               "20270205a"
             ],
-            "successes": 2,
+            "successes": 1,
             "wilson95": [
-              0.15,
-              0.85
+              0.0456,
+              0.6994
             ]
           },
           "window": {
             "n": 16,
-            "rate": 0.8125,
+            "rate": 0.5625,
             "runs": [
               "20270103a",
               "20270104a",
               "20270129a",
               "20270205a"
             ],
-            "successes": 13,
+            "successes": 9,
             "wilson95": [
-              0.5699,
-              0.9341
+              0.3318,
+              0.769
             ]
           }
         }
       ],
       "modelCell": "hosted-api",
       "platform": "kind",
-      "reason": "the rolling 4-run Wilson 95% upper bound 0.9341 is below the baseline rate 1.0000",
+      "reason": "the Newcombe 95% upper bound -0.0529 of the window rate minus the baseline rate is below 0",
       "rule": "R3",
       "severity": "blocking",
       "status": "fired"
@@ -117,6 +171,7 @@
         },
         {
           "cases": [
+            "go-b",
             "py-a"
           ],
           "label": "product",
@@ -179,6 +234,7 @@
     "baselineRuns": 2,
     "history": 4,
     "historyDelivered": 3,
+    "minWindowRuns": 2,
     "singleRunAlert": 0.5,
     "tolerance": 1.5,
     "window": 4
@@ -211,7 +267,8 @@
               "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "name": "v1"
             },
-            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "roles": null
           },
           "incomplete": null,
           "judged": "20270205a",
@@ -258,6 +315,52 @@
                     "fail",
                     "fail"
                   ]
+                },
+                {
+                  "case": "go-b",
+                  "deliveredIn": [
+                    "20270101a",
+                    "20270102a",
+                    "20270103a",
+                    "20270104a"
+                  ],
+                  "history": [
+                    "20270101a",
+                    "20270102a",
+                    "20270103a",
+                    "20270104a"
+                  ],
+                  "runs": [
+                    "20270129a",
+                    "20270205a"
+                  ],
+                  "scored": [
+                    "fail",
+                    "fail"
+                  ]
+                },
+                {
+                  "case": "py-a",
+                  "deliveredIn": [
+                    "20270101a",
+                    "20270102a",
+                    "20270103a",
+                    "20270104a"
+                  ],
+                  "history": [
+                    "20270101a",
+                    "20270102a",
+                    "20270103a",
+                    "20270104a"
+                  ],
+                  "runs": [
+                    "20270129a",
+                    "20270205a"
+                  ],
+                  "scored": [
+                    "fail",
+                    "fail"
+                  ]
                 }
               ],
               "reason": "a case delivered in at least 3 of the 4 runs before failed in two consecutive runs",
@@ -281,36 +384,44 @@
                       1.0
                     ]
                   },
+                  "difference": {
+                    "estimate": -0.4375,
+                    "newcombe95": [
+                      -0.6682,
+                      -0.0529
+                    ],
+                    "runsAfterBaseline": 4
+                  },
                   "run": {
                     "n": 4,
-                    "rate": 0.5,
+                    "rate": 0.25,
                     "runs": [
                       "20270205a"
                     ],
-                    "successes": 2,
+                    "successes": 1,
                     "wilson95": [
-                      0.15,
-                      0.85
+                      0.0456,
+                      0.6994
                     ]
                   },
                   "window": {
                     "n": 16,
-                    "rate": 0.8125,
+                    "rate": 0.5625,
                     "runs": [
                       "20270103a",
                       "20270104a",
                       "20270129a",
                       "20270205a"
                     ],
-                    "successes": 13,
+                    "successes": 9,
                     "wilson95": [
-                      0.5699,
-                      0.9341
+                      0.3318,
+                      0.769
                     ]
                   }
                 }
               ],
-              "reason": "the rolling 4-run Wilson 95% upper bound 0.9341 is below the baseline rate 1.0000",
+              "reason": "the Newcombe 95% upper bound -0.0529 of the window rate minus the baseline rate is below 0",
               "rule": "R3",
               "severity": "blocking",
               "status": "fired"
@@ -327,6 +438,7 @@
                 },
                 {
                   "cases": [
+                    "go-b",
                     "py-a"
                   ],
                   "label": "product",
@@ -386,6 +498,7 @@
               "date": "2027-01-01",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -474,6 +587,7 @@
               "date": "2027-01-08",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -563,6 +677,7 @@
               "date": "2027-01-15",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -653,6 +768,7 @@
               "date": "2027-01-22",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -747,32 +863,31 @@
                 "R4"
               ],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
-                  "rate": 0.75,
-                  "successes": 3,
+                  "rate": 0.0,
+                  "successes": 0,
                   "wilson95": [
-                    0.3006,
-                    0.9544
+                    0.0,
+                    0.4899
                   ]
                 },
                 "firstAttempt": {
                   "n": 4,
-                  "rate": 0.75,
-                  "successes": 3,
+                  "rate": 0.0,
+                  "successes": 0,
                   "wilson95": [
-                    0.3006,
-                    0.9544
+                    0.0,
+                    0.4899
                   ]
                 },
                 "firstAttemptUnknown": 0,
                 "leadSeconds": {
-                  "median": 600.0,
-                  "n": 3,
-                  "p90": 600.0,
-                  "sources": [
-                    "console"
-                  ]
+                  "median": null,
+                  "n": 0,
+                  "p90": null,
+                  "sources": []
                 },
                 "negatives": {
                   "cases": 2,
@@ -786,18 +901,18 @@
                 ],
                 "tokensPerDelivered": {
                   "incomplete": 0,
-                  "median": 10000.0,
-                  "n": 3
+                  "median": null,
+                  "n": 0
                 },
                 "transientRetries": 0,
                 "wallSeconds": 3600,
                 "withinTwoAttempts": {
                   "n": 4,
-                  "rate": 0.75,
-                  "successes": 3,
+                  "rate": 0.0,
+                  "successes": 0,
                   "wilson95": [
-                    0.3006,
-                    0.9544
+                    0.0,
+                    0.4899
                   ]
                 },
                 "withinTwoAttemptsUnknown": 0
@@ -812,17 +927,17 @@
               },
               "rollingWithinTwoAttempts": {
                 "n": 16,
-                "rate": 0.9375,
+                "rate": 0.75,
                 "runs": [
                   "20270102a",
                   "20270103a",
                   "20270104a",
                   "20270129a"
                 ],
-                "successes": 15,
+                "successes": 12,
                 "wilson95": [
-                  0.7167,
-                  0.9889
+                  0.505,
+                  0.8982
                 ]
               },
               "runId": "20270129a",
@@ -830,7 +945,7 @@
               "sources": [
                 "2027-01-29-kind/run-record.json"
               ],
-              "verdict": "regression"
+              "verdict": "alert"
             },
             {
               "accepted": true,
@@ -846,28 +961,29 @@
                 "R6"
               ],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
-                  "rate": 0.5,
-                  "successes": 2,
+                  "rate": 0.25,
+                  "successes": 1,
                   "wilson95": [
-                    0.15,
-                    0.85
+                    0.0456,
+                    0.6994
                   ]
                 },
                 "firstAttempt": {
                   "n": 4,
-                  "rate": 0.5,
-                  "successes": 2,
+                  "rate": 0.25,
+                  "successes": 1,
                   "wilson95": [
-                    0.15,
-                    0.85
+                    0.0456,
+                    0.6994
                   ]
                 },
                 "firstAttemptUnknown": 0,
                 "leadSeconds": {
                   "median": 1200.0,
-                  "n": 2,
+                  "n": 1,
                   "p90": 1200.0,
                   "sources": [
                     "console"
@@ -887,17 +1003,17 @@
                 "tokensPerDelivered": {
                   "incomplete": 0,
                   "median": 20000.0,
-                  "n": 2
+                  "n": 1
                 },
                 "transientRetries": 6,
                 "wallSeconds": 3600,
                 "withinTwoAttempts": {
                   "n": 4,
-                  "rate": 0.5,
-                  "successes": 2,
+                  "rate": 0.25,
+                  "successes": 1,
                   "wilson95": [
-                    0.15,
-                    0.85
+                    0.0456,
+                    0.6994
                   ]
                 },
                 "withinTwoAttemptsUnknown": 0
@@ -912,17 +1028,17 @@
               },
               "rollingWithinTwoAttempts": {
                 "n": 16,
-                "rate": 0.8125,
+                "rate": 0.5625,
                 "runs": [
                   "20270103a",
                   "20270104a",
                   "20270129a",
                   "20270205a"
                 ],
-                "successes": 13,
+                "successes": 9,
                 "wilson95": [
-                  0.5699,
-                  0.9341
+                  0.3318,
+                  0.769
                 ]
               },
               "runId": "20270205a",
@@ -933,7 +1049,8 @@
               "verdict": "regression"
             }
           ],
-          "series": "s1"
+          "series": "s1",
+          "unmeasured": false
         }
       ]
     }

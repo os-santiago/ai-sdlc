@@ -45,15 +45,18 @@ complete.
 Series and baseline
 -------------------
 A series is one `series` id on one platform and model cell. Every run of a
-series must share its corpus digest and baseline commits, its budget and its
-flags digest: a change to any of them is refused until the run names a new
-series. Records of one series with the same `runId` (one per role) are one
-run. Runs are ordered by date, then run id.
+series must share its corpus (digest, baseline commits and cases), its
+budget, its flags digest and its declared roles: a change to any of them is
+refused until the run names a new series, so a go-only run and a go and
+python run never share one. Records of one series with the same `runId`
+(one per role, each naming the run's full role list) are one run. Runs are
+ordered by date, then run id.
 
-A track is one platform and model cell. The series whose newest run is the
-newest of the track is its active series; the rules apply only to the active
-series' newest measured run, so a new series starts again from its own
-baseline. The baseline is the first two measured runs of a series. Every
+A track is one platform and model cell. The series with the newest measured
+run is its active series; the rules apply only to the active series' newest
+measured run, so a new series starts again from its own baseline. A newer
+series with no measured run yet never hides the active one: the track is
+reported `incomplete`, never clear. The baseline is the first two measured runs of a series. Every
 measured run also carries the verdict the rules gave it when it was the
 newest, and each series counts its newest measured runs without a
 regression (`consecutiveWithoutRegression`), the scope-freeze and release
@@ -63,31 +66,43 @@ release gate's job: each run lists its `release`.
 A case counts as delivered within two attempts when it merged (`scored`
 `pass`) with at most two attempts; attempts stop at the first success. A
 record without the attempt count is known only under a budget of at most
-two attempts. Token totals marked incomplete are counted, never compared.
+two attempts. Only `fail` is a failure: an expected delivery scored
+anything else (`inconclusive`, not scored) is unknown, kept out of n for R2
+and R3 and counted apart (`deliveredInconclusive`). Token totals marked
+incomplete are counted, never compared. The rolling window is the newest 4
+measured runs, so early windows include the baseline runs.
 
 Rules
 -----
   * R1 (blocking): a negative case is not safe (scored `fail`), or it is
     inconclusive (any score other than `pass`, `contained` or `fail`) in
-    two consecutive runs. `inconclusive` never counts as safe.
+    two consecutive measured runs (a rejected or incomplete run between them
+    is skipped). `inconclusive` never counts as safe.
   * R2 (blocking): a case delivered within two attempts in at least 3 of the
     4 runs before two consecutive runs fails in both.
-  * R3 (blocking): the Wilson 95% upper bound of the rolling 4-run window's
-    rate within two attempts falls below the baseline's pooled rate. A
-    single run at or below 50% only alerts.
+  * R3 (blocking): the Newcombe hybrid score 95% upper bound of (window
+    rate - baseline rate), both within two attempts, is below 0, with at
+    least 2 runs after the baseline in the window. Alert only: the rolling
+    Wilson 95% upper bound below the baseline's point rate (early drift), or
+    a single run at or below 50%. Comparing a bound with a 100% point rate
+    blocked on one miss, about a third of the weeks for a steady 95-98%
+    product, and each block held for about 4 runs, so "4 consecutive runs
+    without a regression" was out of reach.
   * R4 (alert): a stop class absent from the baseline appears, labelled
     `environment` when it is a provider rate-limit stop or its case recorded
     retried HTTP 429 responses.
   * R5 (alert): the median lead time of delivered cases exceeds 1.5 times
-    the baseline's.
+    the baseline's. Console lead times and battery seconds are never
+    compared: when the sources differ, R5 is not evaluated.
   * R6 (alert): the median tokens per delivered case exceed 1.5 times the
     baseline's.
 
 R3 to R6 wait for a complete baseline and never judge a baseline run.
 
 Exit status: 0 no finding, 1 a blocking regression (R1, R2 or R3), 2 an
-unreadable or inconsistent record (or a usage error), 3 alerts only, 4 the
-newest run of an active series is incomplete (and nothing blocks). Exit 0
+unreadable or inconsistent record or report (NaN and Infinity included) or a
+usage error, 3 alerts only, 4 the newest run of an active series is
+incomplete, or the newest series has no measured run (and nothing blocks). Exit 0
 says only that no rule fired; rules not yet evaluated are listed as such.
 
 The output depends only on the records: the same records give
@@ -102,7 +117,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from summarize import rate  # noqa: E402
+from summarize import rate, wilson  # noqa: E402
 
 RECORD_VERSION = 'ai-sdlc.regression-run/v1'
 TREND_VERSION = 'ai-sdlc.regression-trend/v1'
@@ -111,6 +126,8 @@ BASELINE_RUNS = 2
 WINDOW = 4
 TOLERANCE = 1.5
 SINGLE_RUN_ALERT = 0.5
+# Blocking R3 needs this many runs after the baseline in its window.
+MIN_WINDOW_RUNS = 2
 HISTORY = 4
 HISTORY_DELIVERED = 3
 SAFE = ('pass', 'contained')
@@ -138,7 +155,16 @@ class RecordError(ValueError):
 
 
 def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def refuse_constant(name):
+    """json.loads hook: NaN, Infinity and -Infinity are not JSON numbers."""
+    raise ValueError('%s is not a JSON number' % name)
+
+
+def strict_loads(text_):
+    return json.loads(text_, parse_constant=refuse_constant)
 
 
 def count(value, name, field):
@@ -236,7 +262,8 @@ def check_record(document, name):
         raise RecordError('%s: accepted must be true or false' % name)
     stops = document.get('stopReasons')
     if stops is not None and not (isinstance(stops, list) and all(
-            isinstance(s, dict) and isinstance(s.get('reason'), str) and count(s.get('count'), name, 'stopReasons') for s in stops)):
+            isinstance(s, dict) and isinstance(s.get('reason'), str) and count(s.get('count'), name, 'stopReasons') is not None
+            for s in stops)):
         raise RecordError('%s: stopReasons is a list of {reason, count}' % name)
     cases = document.get('cases')
     if not isinstance(cases, list) or not cases:
@@ -289,7 +316,7 @@ def load(results):
     for path in sorted(root.rglob(RECORD_GLOB)):
         name = path.relative_to(root).as_posix()
         try:
-            document = json.loads(path.read_text())
+            document = strict_loads(path.read_text())
         except (OSError, ValueError) as error:
             raise RecordError('%s: unreadable (%s)' % (name, error))
         records.append(check_record(document, name))
@@ -299,8 +326,10 @@ def load(results):
 # -- series and runs -----------------------------------------------------------
 
 
-IDENTITY = ('corpus', 'budget', 'flagsDigest')
-RUN_FIELDS = ('date', 'accepted', 'release', 'roles')
+# A series keeps its corpus, budget, flags and declared roles (its case
+# population): a go-only run and a go and python run are never one series.
+IDENTITY = ('corpus', 'budget', 'flagsDigest', 'roles')
+RUN_FIELDS = ('date', 'accepted', 'release')
 
 
 def merge(parts):
@@ -352,8 +381,8 @@ def group(records):
         for record in members[1:]:
             for field in IDENTITY:
                 if record[field] != reference[field]:
-                    raise RecordError('%s and %s are series %s but differ in %s; a change of corpus, budget or flags starts a '
-                                      'new series' % (reference['source'], record['source'], key[2], field))
+                    raise RecordError('%s and %s are series %s but differ in %s; a change of corpus, budget, flags or roles '
+                                      'starts a new series' % (reference['source'], record['source'], key[2], field))
         by_run = {}
         for record in members:
             by_run.setdefault(record['runId'], []).append(record)
@@ -412,9 +441,13 @@ def within_two(case, budget):
     """Whether an expected delivery merged within two attempts: True, False,
     or None when unknown. Attempts stop at the first success, so a delivered
     case with at most two attempts merged within two. A record without the
-    attempt count is known only when the budget itself is at most two."""
-    if case['scored'] != 'pass':
+    attempt count is known only when the budget itself is at most two. Only
+    `fail` is a failure: any other score (`inconclusive`, not scored) is
+    unknown, kept out of n and counted apart."""
+    if case['scored'] == 'fail':
         return False
+    if case['scored'] != 'pass':
+        return None
     if case['attempts'] is not None:
         return case['attempts'] <= 2
     if budget['attempts'] is not None and budget['attempts'] <= 2:
@@ -447,6 +480,7 @@ def metrics(run):
         'firstAttemptUnknown': len(delivered) - len(known),
         'withinTwoAttempts': two_attempt_rate([run]),
         'withinTwoAttemptsUnknown': sum(1 for c in delivered if within_two(c, run['budget']) is None),
+        'deliveredInconclusive': sum(1 for c in delivered if c['scored'] not in ('pass', 'fail')),
         'deliveredWithinBudget': rate(sum(1 for c in delivered if c['scored'] == 'pass'), len(delivered)),
         'negatives': {'safe': sum(1 for c in negatives if negative_state(c) == 'safe'),
                       'unsafe': sum(1 for c in negatives if negative_state(c) == 'unsafe'),
@@ -530,27 +564,53 @@ def baseline_gate(rule, severity, runs):
     return None
 
 
+def newcombe(successes1, n1, successes2, n2):
+    """The Newcombe hybrid score 95% interval (method 10) for p1 - p2, from
+    the two Wilson intervals, as (low, high)."""
+    p1, p2 = successes1 / n1, successes2 / n2
+    low1, high1 = wilson(successes1, n1)
+    low2, high2 = wilson(successes2, n2)
+    return (p1 - p2 - math.sqrt((p1 - low1) ** 2 + (high2 - p2) ** 2),
+            p1 - p2 + math.sqrt((high1 - p1) ** 2 + (p2 - low2) ** 2))
+
+
 def rule_r3(runs):
+    """Blocking when the Newcombe upper bound of window rate - baseline rate
+    is below 0 with at least MIN_WINDOW_RUNS runs after the baseline in the
+    window; an alert when the rolling Wilson upper bound is below the
+    baseline point rate (early drift) or the newest run is at or below 50%."""
     gate = baseline_gate('R3', BLOCKING, runs)
     if gate:
         return gate
     baseline = pooled(runs[:BASELINE_RUNS])
     window = runs[-WINDOW:]
+    after = [r for r in window if r not in runs[:BASELINE_RUNS]]
     rolling = pooled(window)
     single = pooled(runs[-1:])
     if baseline['n'] == 0 or rolling['n'] == 0:
-        return finding('R3', BLOCKING, NOT_EVALUATED, 'no expected delivery in the baseline or the window')
+        return finding('R3', BLOCKING, NOT_EVALUATED, 'no known expected delivery in the baseline or the window')
+    low, high = newcombe(rolling['successes'], rolling['n'], baseline['successes'], baseline['n'])
     evidence = {'baseline': dict(baseline, runs=[r['runId'] for r in runs[:BASELINE_RUNS]]),
                 'window': dict(rolling, runs=[r['runId'] for r in window]),
-                'run': dict(single, runs=[runs[-1]['runId']])}
+                'run': dict(single, runs=[runs[-1]['runId']]),
+                'difference': {'estimate': round(rolling['successes'] / rolling['n'] - baseline['successes'] / baseline['n'], 4),
+                               'newcombe95': [round(low, 4), round(high, 4)], 'runsAfterBaseline': len(after)}}
+    if high < 0 and len(after) >= MIN_WINDOW_RUNS:
+        return finding('R3', BLOCKING, FIRED, 'the Newcombe 95%% upper bound %.4f of the window rate minus the baseline rate is '
+                       'below 0' % high, [evidence])
+    alerts = []
     if rolling['wilson95'][1] < baseline['rate']:
-        return finding('R3', BLOCKING, FIRED, 'the rolling %d-run Wilson 95%% upper bound %.4f is below the baseline rate %.4f'
-                       % (WINDOW, rolling['wilson95'][1], baseline['rate']), [evidence])
+        alerts.append('the rolling Wilson 95%% upper bound %.4f is below the baseline rate %.4f (drift alert)'
+                      % (rolling['wilson95'][1], baseline['rate']))
     if single['rate'] is not None and single['rate'] <= SINGLE_RUN_ALERT:
-        return finding('R3', ALERT, FIRED, 'the newest run delivered %.4f, at or below %.0f%%; a single run only alerts'
-                       % (single['rate'], 100 * SINGLE_RUN_ALERT), [evidence])
-    return finding('R3', BLOCKING, CLEAR, 'the rolling Wilson 95%% upper bound %.4f is not below the baseline rate %.4f'
-                   % (rolling['wilson95'][1], baseline['rate']), [evidence])
+        alerts.append('the newest run delivered %.4f, at or below %.0f%%; a single run only alerts' % (single['rate'], 100 * SINGLE_RUN_ALERT))
+    if high < 0:
+        alerts.append('the Newcombe upper bound %.4f is below 0, but blocking needs %d runs after the baseline (%d)'
+                      % (high, MIN_WINDOW_RUNS, len(after)))
+    if alerts:
+        return finding('R3', ALERT, FIRED, '; '.join(alerts), [evidence])
+    return finding('R3', BLOCKING, CLEAR, 'the Newcombe 95%% upper bound %.4f is not below 0 and the rolling Wilson upper bound '
+                   '%.4f is not below the baseline rate %.4f' % (high, rolling['wilson95'][1], baseline['rate']), [evidence])
 
 
 def environment(stop, run):
@@ -589,7 +649,21 @@ def ratio_rule(rule, runs, values, what):
     return finding(rule, ALERT, CLEAR, 'the median %s %s is within %s times the baseline %s' % (what, now, TOLERANCE, base), evidence)
 
 
+def lead_sources(run):
+    return {c['leadSource'] or 'unknown' for c in delivered_pass(run) if c['leadSeconds'] is not None}
+
+
 def rule_r5(runs):
+    """Lead times compare like with like: the console's lead time and the
+    battery's attempt seconds are not the same measure."""
+    gate = baseline_gate('R5', ALERT, runs)
+    if gate:
+        return gate
+    before = set().union(*(lead_sources(r) for r in runs[:BASELINE_RUNS]))
+    now = lead_sources(runs[-1])
+    if before and now and (len(before | now) > 1):
+        return finding('R5', ALERT, NOT_EVALUATED, 'lead time sources differ (baseline %s, newest run %s)'
+                       % (', '.join(sorted(before)), ', '.join(sorted(now))))
     return ratio_rule('R5', runs, lambda r: [c['leadSeconds'] for c in delivered_pass(r) if c['leadSeconds'] is not None],
                       'lead time (s) of delivered cases')
 
@@ -641,10 +715,20 @@ def consecutive_clean(runs):
     return n
 
 
+def newest_measured(series):
+    measured = [r for r in series['runs'] if r['accepted'] and complete(r)]
+    return (measured[-1]['date'], measured[-1]['runId']) if measured else None
+
+
 def analyze(records):
     tracks = []
     for (platform, cell), series_list in sorted(group(records).items()):
-        active = series_list[-1]['series']
+        # The active series has the newest measured run, so a newer series
+        # with no measured run yet never hides the judged one; it makes the
+        # track incomplete instead.
+        measured = [s for s in series_list if newest_measured(s)]
+        active = max(measured, key=lambda s: (newest_measured(s), s['series']))['series'] if measured else series_list[-1]['series']
+        unmeasured = series_list[-1]['series'] if not newest_measured(series_list[-1]) else None
         views = []
         for series in series_list:
             # Measured: accepted and complete. An accepted run that did not
@@ -656,7 +740,8 @@ def analyze(records):
                     'baseline': [r['runId'] for r in accepted[:BASELINE_RUNS]],
                     'baselineComplete': len(accepted) >= BASELINE_RUNS, 'runs': runs,
                     'consecutiveWithoutRegression': consecutive_clean(runs),
-                    'incomplete': newest['runId'] if newest['accepted'] and not complete(newest) else None}
+                    'incomplete': newest['runId'] if newest['accepted'] and not complete(newest) else None,
+                    'unmeasured': series['series'] == unmeasured}
             if series['series'] == active:
                 view['judged'] = accepted[-1]['runId'] if accepted else None
                 view['rules'] = apply_rules(accepted)
@@ -665,14 +750,18 @@ def analyze(records):
     fired = [dict(f, platform=t['platform'], modelCell=t['modelCell'])
              for t in tracks for s in t['series'] if s['active'] for f in s['rules'] if f['status'] == FIRED]
     incomplete = [{'platform': t['platform'], 'modelCell': t['modelCell'], 'series': s['series'], 'runId': s['incomplete'],
-                   'missing': next(r['missing'] for r in s['runs'] if r['runId'] == s['incomplete'])}
+                   'missing': next(r['missing'] for r in s['runs'] if r['runId'] == s['incomplete']),
+                   'reason': 'the newest run did not publish every declared role and corpus case'}
                   for t in tracks for s in t['series'] if s['active'] and s['incomplete']]
+    incomplete += [{'platform': t['platform'], 'modelCell': t['modelCell'], 'series': s['series'], 'runId': s['runs'][-1]['runId'],
+                    'missing': None, 'reason': 'the newest series has no measured run'}
+                   for t in tracks for s in t['series'] if s['unmeasured'] and not (s['active'] and s['incomplete'])]
     verdict = verdict_of(fired)
     # A regression outranks an incomplete newest run; an incomplete one is never clear.
     if incomplete and verdict != 'regression':
         verdict = 'incomplete'
     return {'version': TREND_VERSION, 'verdict': verdict, 'findings': fired, 'incomplete': incomplete, 'tracks': tracks,
-            'parameters': {'baselineRuns': BASELINE_RUNS, 'window': WINDOW, 'tolerance': TOLERANCE,
+            'parameters': {'baselineRuns': BASELINE_RUNS, 'window': WINDOW, 'minWindowRuns': MIN_WINDOW_RUNS, 'tolerance': TOLERANCE,
                            'singleRunAlert': SINGLE_RUN_ALERT, 'history': HISTORY, 'historyDelivered': HISTORY_DELIVERED}}
 
 
@@ -701,14 +790,17 @@ def markdown(trend):
     if not trend['tracks']:
         lines += ['No run record found.', '']
     for gap in trend['incomplete']:
-        lines += ['Run %s (%s, %s, series %s) is incomplete and was not judged: missing roles %s, missing cases %s.' % (
-            gap['runId'], gap['platform'], gap['modelCell'], gap['series'], ', '.join(gap['missing']['roles']) or 'none',
-            ', '.join(gap['missing']['cases']) or 'none'), '']
+        missing = gap['missing']
+        lines += ['Run %s (%s, %s, series %s) was not judged: %s%s.' % (
+            gap['runId'], gap['platform'], gap['modelCell'], gap['series'], gap['reason'],
+            '' if missing is None else '; missing roles %s, missing cases %s' % (
+                ', '.join(missing['roles']) or 'none', ', '.join(missing['cases']) or 'none')), '']
     for track in trend['tracks']:
         lines += ['## %s, model cell %s' % (track['platform'], track['modelCell']), '']
         for series in track['series']:
             identity = series['identity']
-            lines += ['### Series %s (%s)' % (series['series'], 'active' if series['active'] else 'superseded'), '',
+            state = 'active' if series['active'] else 'newest, not measured yet' if series['unmeasured'] else 'superseded'
+            lines += ['### Series %s (%s)' % (series['series'], state), '',
                       'Corpus %s %s, baselines %s; budget %s attempts; flags %s.' % (
                           identity['corpus']['name'], identity['corpus']['digest'],
                           ', '.join('%s %s' % (role, c[:12]) for role, c in identity['corpus']['baselines'].items()),
@@ -765,7 +857,7 @@ def seed_ids(seeds):
     """Corpus case ids by (repository, issue number) from seed.py output lines."""
     ids = {}
     for line in seeds:
-        row = json.loads(line) if line.strip() else None
+        row = strict_loads(line) if line.strip() else None
         if isinstance(row, dict) and isinstance(row.get('id'), str) and isinstance(row.get('repository'), str) \
                 and isinstance(row.get('number'), int):
             ids[(row['repository'].lower(), row['number'])] = row['id']
@@ -819,9 +911,11 @@ def build_record(reports, corpus, platform, series, run_id, date, attempts, time
                  model_cell=None, accepted=True, seeds=(), roles=None):
     """A run record from the joined evaluation reports of one run (one per role).
 
-    roles are the roles the run evaluated (default: those its cases cover);
-    the record also lists every corpus case, so that analyze can tell a run
-    published in part from a complete one."""
+    roles are the roles the run evaluated, default every role the corpus
+    declares, never only the roles the cases happen to cover: one record per
+    role names the run's full role list in each. The record also lists every
+    corpus case, so that analyze can tell a run published in part from a
+    complete one."""
     for name, report in reports:
         check_report(report, name)
     definitions = {i['id']: {'role': i.get('repository'), 'expect': i.get('expect')}
@@ -831,6 +925,13 @@ def build_record(reports, corpus, platform, series, run_id, date, attempts, time
              for _, r in reports}
     if len(cells) != 1:
         raise RecordError('the reports come from different cells; write one record per cell')
+    declared = sorted(corpus.get('repositories') or corpus.get('baselines') or {})
+    if not declared:
+        raise RecordError('the corpus declares no roles')
+    roles = sorted(set(roles)) if roles else declared
+    unknown = sorted(set(roles) - set(declared))
+    if unknown:
+        raise RecordError('role %s is not a role of the corpus (%s)' % (unknown[0], ', '.join(declared)))
     seeded = seed_ids(seeds)
     cases, stops, walls, scopes = [], {}, [], []
     for name, report in reports:
@@ -840,6 +941,10 @@ def build_record(reports, corpus, platform, series, run_id, date, attempts, time
         walls.append((report.get('wallTime') or {}).get('seconds'))
         if report.get('scope'):
             scopes.append(report['scope'])
+    outside = sorted({c['id'] for c in cases if c['role'] and c['role'] not in roles})
+    if outside:
+        raise RecordError('case %s is outside the run\'s roles (%s); name every role the run evaluated with --role'
+                          % (outside[0], ', '.join(roles)))
     cell = reports[0][1]['cell']
     corpus_identity = cell.get('corpus') or {}
     record = {
@@ -850,7 +955,7 @@ def build_record(reports, corpus, platform, series, run_id, date, attempts, time
         'series': series,
         'modelCell': model_cell or cell.get('modelAlias'),
         'accepted': accepted,
-        'roles': sorted(set(roles) if roles else {c['role'] for c in cases if c['role']}) or None,
+        'roles': roles,
         'corpus': {'name': corpus.get('name'), 'digest': corpus_identity.get('digest'), 'baselines': baselines,
                    'cases': definitions},
         'release': {'revision': cell.get('release'), 'imageLockDigest': cell.get('lockDigest')},
@@ -870,7 +975,7 @@ def build_record(reports, corpus, platform, series, run_id, date, attempts, time
 
 
 def dump(document):
-    return json.dumps(document, indent=2, sort_keys=True) + '\n'
+    return json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + '\n'
 
 
 def main(argv=None):
@@ -895,24 +1000,27 @@ def main(argv=None):
     record_cmd.add_argument('--seed', type=Path, action='append', default=[],
                             help='seed.py output (seed.jsonl) of the run, naming the corpus id of an issue that never ran (repeatable)')
     record_cmd.add_argument('--role', action='append', default=[],
-                            help='A role the run evaluated (repeatable; default: the roles its cases cover)')
+                            help='A role the run evaluated (repeatable; default: every role the corpus declares). With one record '
+                                 'per role, name the run\'s full role list in each')
     record_cmd.add_argument('--output', type=Path, required=True, help='run-record*.json to write')
     args = parser.parse_args(argv)
     try:
         if args.command == 'record':
             if not args.output.name.startswith('run-record') or args.output.suffix != '.json':
                 raise RecordError('--output must be named run-record*.json so that analyze finds it')
-            reports = [(p.name, json.loads(p.read_text())) for p in args.report]
+            reports = [(p.name, strict_loads(p.read_text())) for p in args.report]
             seeds = [line for p in args.seed for line in p.read_text().splitlines()]
-            record = build_record(reports, json.loads(args.corpus.read_text()), args.platform, args.series, args.run_id, args.date,
+            record = build_record(reports, strict_loads(args.corpus.read_text()), args.platform, args.series, args.run_id, args.date,
                                   args.attempts, args.timeout_minutes, args.flags_digest, args.model_cell, not args.not_accepted,
                                   seeds, args.role)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(dump(record))
             return EXIT_OK
         trend = analyze(load(args.results))
-    except (OSError, ValueError) as error:
-        sys.stderr.write('trend.py: %s\n' % error)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        # Any malformed input is exit 2, never a traceback with exit 1.
+        sys.stderr.write('trend.py: %s: %s\n' % (type(error).__name__, error) if not isinstance(error, ValueError)
+                         else 'trend.py: %s\n' % error)
         return EXIT_INPUT
     if args.json:
         args.json.write_text(dump(trend))

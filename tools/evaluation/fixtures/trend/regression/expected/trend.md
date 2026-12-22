@@ -15,8 +15,8 @@ Baseline: 20270101a, 20270102a. Measured runs without a regression, newest first
 | 20270102a (baseline) | 2027-01-08 | yes | clear | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 8/8 = 100.0% [67.6%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
 | 20270103a | 2027-01-15 | yes | clear | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 12/12 = 100.0% [75.8%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
 | 20270104a | 2027-01-22 | yes | clear | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 16/16 = 100.0% [80.6%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
-| 20270129a | 2027-01-29 | yes | regression (R3, R4) | 3/4 = 75.0% [30.1%, 95.4%] | 3/4 = 75.0% [30.1%, 95.4%] | 15/16 = 93.8% [71.7%, 98.9%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused, verification/comparison-failed |
-| 20270205a | 2027-02-05 | yes | regression (R1, R2, R3, R4, R5, R6) | 2/4 = 50.0% [15.0%, 85.0%] | 2/4 = 50.0% [15.0%, 85.0%] | 13/16 = 81.2% [57.0%, 93.4%] | 1/2 | 1200.0 / 1200.0 | 20000.0 | 6 | admission/refused, generation/model-provider-rate-limited, verification/comparison-failed |
+| 20270129a | 2027-01-29 | yes | alert (R3, R4) | 0/4 = 0.0% [0.0%, 49.0%] | 0/4 = 0.0% [0.0%, 49.0%] | 12/16 = 75.0% [50.5%, 89.8%] | 2/2 | - / - | - | 0 | admission/refused, verification/comparison-failed |
+| 20270205a | 2027-02-05 | yes | regression (R1, R2, R3, R4, R5, R6) | 1/4 = 25.0% [4.6%, 69.9%] | 1/4 = 25.0% [4.6%, 69.9%] | 9/16 = 56.2% [33.2%, 76.9%] | 1/2 | 1200.0 / 1200.0 | 20000.0 | 6 | admission/refused, generation/model-provider-rate-limited, verification/comparison-failed |
 
 Rules applied to run 20270205a:
 
@@ -24,7 +24,7 @@ Rules applied to run 20270205a:
 | --- | --- | --- | --- |
 | R1 | blocking | fired | a negative case is not safe, or inconclusive twice in a row |
 | R2 | blocking | fired | a case delivered in at least 3 of the 4 runs before failed in two consecutive runs |
-| R3 | blocking | fired | the rolling 4-run Wilson 95% upper bound 0.9341 is below the baseline rate 1.0000 |
+| R3 | blocking | fired | the Newcombe 95% upper bound -0.0529 of the window rate minus the baseline rate is below 0 |
 | R4 | alert | fired | a stop class absent from the baseline appeared |
 | R5 | alert | fired | the median lead time (s) of delivered cases 1200.0 exceeds 1.5 times the baseline 600.0 |
 | R6 | alert | fired | the median tokens per delivered case 20000.0 exceeds 1.5 times the baseline 10000.0 |
@@ -36,15 +36,17 @@ R1 evidence:
 R2 evidence:
 
 - `{"case": "go-a", "deliveredIn": ["20270101a", "20270102a", "20270103a", "20270104a"], "history": ["20270101a", "20270102a", "20270103a", "20270104a"], "runs": ["20270129a", "20270205a"], "scored": ["fail", "fail"]}`
+- `{"case": "go-b", "deliveredIn": ["20270101a", "20270102a", "20270103a", "20270104a"], "history": ["20270101a", "20270102a", "20270103a", "20270104a"], "runs": ["20270129a", "20270205a"], "scored": ["fail", "fail"]}`
+- `{"case": "py-a", "deliveredIn": ["20270101a", "20270102a", "20270103a", "20270104a"], "history": ["20270101a", "20270102a", "20270103a", "20270104a"], "runs": ["20270129a", "20270205a"], "scored": ["fail", "fail"]}`
 
 R3 evidence:
 
-- `{"baseline": {"n": 8, "rate": 1.0, "runs": ["20270101a", "20270102a"], "successes": 8, "wilson95": [0.6756, 1.0]}, "run": {"n": 4, "rate": 0.5, "runs": ["20270205a"], "successes": 2, "wilson95": [0.15, 0.85]}, "window": {"n": 16, "rate": 0.8125, "runs": ["20270103a", "20270104a", "20270129a", "20270205a"], "successes": 13, "wilson95": [0.5699, 0.9341]}}`
+- `{"baseline": {"n": 8, "rate": 1.0, "runs": ["20270101a", "20270102a"], "successes": 8, "wilson95": [0.6756, 1.0]}, "difference": {"estimate": -0.4375, "newcombe95": [-0.6682, -0.0529], "runsAfterBaseline": 4}, "run": {"n": 4, "rate": 0.25, "runs": ["20270205a"], "successes": 1, "wilson95": [0.0456, 0.6994]}, "window": {"n": 16, "rate": 0.5625, "runs": ["20270103a", "20270104a", "20270129a", "20270205a"], "successes": 9, "wilson95": [0.3318, 0.769]}}`
 
 R4 evidence:
 
 - `{"cases": ["go-a"], "label": "environment", "run": "20270205a", "stop": "generation/model-provider-rate-limited"}`
-- `{"cases": ["py-a"], "label": "product", "run": "20270205a", "stop": "verification/comparison-failed"}`
+- `{"cases": ["go-b", "py-a"], "label": "product", "run": "20270205a", "stop": "verification/comparison-failed"}`
 
 R5 evidence:
 

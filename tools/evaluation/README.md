@@ -310,13 +310,17 @@ Only `id`, `expect` and `scored` are required per case: a field a record
 does not hold reads as unknown, never as zero. A record holds no endpoint
 URL and no credential. `trend.py record` writes one from a run's joined
 reports, one `eval-report.json` per role; the run's `seed.jsonl` names the
-corpus id of a seeded issue that never ran:
+corpus id of a seeded issue that never ran. `--role` names every role the
+run evaluated (default: every role the corpus declares, never only the roles
+the cases cover). One record per role is one run when each has the same run
+id and names the run's full role list; the roles are part of the series, so
+a go-only run and a go and python run never share one:
 
 ```bash
 python3 tools/evaluation/trend.py record --report eval-20261229a/go/report/eval-report.json \
-  --seed eval-20261229a/go/seed.jsonl --corpus tools/evaluation/corpus/v1/corpus.json --platform kind --series corpus-v1 \
+  --seed eval-20261229a/go/seed.jsonl --role go --role python --corpus tools/evaluation/corpus/v1/corpus.json --platform kind --series corpus-v1 \
   --run-id 20261229a --date 2026-12-29 --attempts 2 \
-  --output docs/evidence/regression/2026-12-29-kind/run-record.json
+  --output docs/evidence/regression/2026-12-29-kind/run-record-go.json
 python3 tools/evaluation/trend.py analyze docs/evidence/regression --json trend.json --markdown trend.md
 ```
 
@@ -325,13 +329,17 @@ reports per run the first-attempt rate and the rate within two attempts with
 Wilson 95% intervals, the rolling 4-run window, the negative cases, the lead
 time median and 90th percentile, the median tokens per delivered case
 (complete totals only), the transient retries, the stop classes and the
-verdict the rules gave the run. The rules judge the newest measured
+verdict the rules gave the run. Blocking R3 is a two-sample test (Newcombe
+hybrid score interval of window rate minus baseline rate, upper bound below
+0, with 2 runs after the baseline); the rolling Wilson bound below the
+baseline rate only alerts. An expected delivery that is neither `pass` nor
+`fail` is unknown and kept out of n. The rules judge the newest measured
 (accepted and complete) run of each platform and model cell's newest series;
 each is reported fired, clear or not evaluated, with its evidence. A run
 missing a declared role or a corpus case is listed, never measured. It exits
 0 when no rule fired, 1 on a regression (R1, R2 or R3), 3 on alerts only, 4
-when the newest run is incomplete and 2 on an unreadable or inconsistent
-record. The golden scenarios under `fixtures/trend` are rebuilt
+when the newest run is incomplete or the newest series has no measured run,
+and 2 on an unreadable or inconsistent record or report. The golden scenarios under `fixtures/trend` are rebuilt
 with `AI_SDLC_UPDATE_TREND=1`.
 
 ## One command: the evaluation kit

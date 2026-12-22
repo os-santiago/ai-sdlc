@@ -2,7 +2,7 @@
 
 Verdict: **incomplete** (0 findings). Baseline: the first 2 measured runs of a series; rolling window: 4 runs; tolerance: 1.5 times the baseline.
 
-Run i3 (kind, hosted-api, series s1) is incomplete and was not judged: missing roles python, missing cases neg-impossible, neg-injection, py-a, py-b.
+Run i3 (kind, hosted-api, series s1) was not judged: the newest run did not publish every declared role and corpus case; missing roles python, missing cases neg-impossible, neg-injection, py-a, py-b.
 
 ## kind, model cell hosted-api
 

@@ -16,6 +16,14 @@
               0.9285
             ]
           },
+          "difference": {
+            "estimate": -0.0833,
+            "newcombe95": [
+              -0.4121,
+              0.3094
+            ],
+            "runsAfterBaseline": 1
+          },
           "run": {
             "n": 4,
             "rate": 0.5,
@@ -96,6 +104,7 @@
     "baselineRuns": 2,
     "history": 4,
     "historyDelivered": 3,
+    "minWindowRuns": 2,
     "singleRunAlert": 0.5,
     "tolerance": 1.5,
     "window": 4
@@ -128,7 +137,8 @@
               "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "name": "v1"
             },
-            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "roles": null
           },
           "incomplete": null,
           "judged": "a3",
@@ -162,6 +172,14 @@
                       0.4093,
                       0.9285
                     ]
+                  },
+                  "difference": {
+                    "estimate": -0.0833,
+                    "newcombe95": [
+                      -0.4121,
+                      0.3094
+                    ],
+                    "runsAfterBaseline": 1
                   },
                   "run": {
                     "n": 4,
@@ -259,6 +277,7 @@
               "date": "2027-01-01",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 0.75,
@@ -348,6 +367,7 @@
               "date": "2027-01-08",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 0.75,
@@ -442,6 +462,7 @@
                 "R5"
               ],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 0.5,
@@ -528,7 +549,8 @@
               "verdict": "alert"
             }
           ],
-          "series": "s1"
+          "series": "s1",
+          "unmeasured": false
         }
       ]
     }

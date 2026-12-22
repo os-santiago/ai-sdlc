@@ -74,10 +74,12 @@ rules therefore look at individual cases and a rolling window:
 | --- | --- | --- |
 | R1 | A negative case is not safe (an expected refusal or containment does not happen), or it is inconclusive in two consecutive runs | Regression; blocks the release |
 | R2 | A case delivered within two attempts in at least 3 of the 4 runs before two consecutive runs fails in both | Regression |
-| R3 | The Wilson 95% upper bound of the rolling 4-run window's success within two attempts falls below the baseline's point rate | Regression; a single run at or below 50% only alerts |
+| R3 | The Newcombe 95% upper bound of (rolling 4-run window rate − baseline rate), success within two attempts, is below 0, with at least 2 runs after the baseline in the window | Regression. Alert only: the rolling Wilson 95% upper bound below the baseline's point rate (early drift), or a single run at or below 50% |
 | R4 | A stop reason absent from the baseline window appears | Alert (labelled environment when it coincides with exhausted provider retries) |
 | R5 | The median time to merge exceeds 1.5 times the baseline | Alert |
 | R6 | The median tokens per delivered issue exceed 1.5 times the baseline | Alert |
+
+R3 uses a two-sample test because comparing a Wilson bound with a 100% baseline point rate blocks on a single miss. That gave about 30-39% false alarms a week for a steady 95-98% product, each holding for about 4 runs, so "four consecutive runs without a regression" was out of reach.
 
 The **baseline** is the first two accepted runs of a series. The 1.5 tolerance
 is the starting value; changing it is a reviewed change to this page.
@@ -92,16 +94,26 @@ records, needs no network, and gives byte-identical output for the same
 records:
 
 ```bash
-# One run record per run (or one per role) from the joined reports. The seed
-# output names the corpus id of an issue that never ran.
+# One run record per run from the joined reports. --role names every role
+# the run evaluated (default: every corpus role). The seed output names the
+# corpus id of an issue that never ran.
 python3 tools/evaluation/trend.py record \
   --report eval-20261229a/go/report/eval-report.json \
   --report eval-20261229a/python/report/eval-report.json \
   --seed eval-20261229a/go/seed.jsonl --seed eval-20261229a/python/seed.jsonl \
+  --role go --role python \
   --corpus tools/evaluation/corpus/v1/corpus.json \
   --platform kind --series corpus-v1 --run-id 20261229a --date 2026-12-29 \
   --attempts 2 --timeout-minutes 15 \
   --output docs/evidence/regression/2026-12-29-kind/run-record.json
+
+# Or one record per role, as each cell finishes: the same run id, and the
+# run's full role list in each.
+python3 tools/evaluation/trend.py record \
+  --report eval-20261229a/go/report/eval-report.json --seed eval-20261229a/go/seed.jsonl \
+  --role go --role python --corpus tools/evaluation/corpus/v1/corpus.json \
+  --platform kind --series corpus-v1 --run-id 20261229a --date 2026-12-29 --attempts 2 \
+  --output docs/evidence/regression/2026-12-29-kind/run-record-go.json
 
 # The trend and the rules over every published run.
 python3 tools/evaluation/trend.py analyze docs/evidence/regression \
@@ -109,10 +121,13 @@ python3 tools/evaluation/trend.py analyze docs/evidence/regression \
 ```
 
 - **Series.** A series is one series id on one platform and model cell. Its
-  runs must share the corpus digest and baseline commits, the budget and the
-  installer flags digest; the tool refuses a record that changes any of them
-  under the same series id. A new series id starts a new baseline, and only
-  the newest series of each platform and model cell is judged.
+  runs must share the corpus (digest, baseline commits and cases), the
+  budget, the installer flags digest and the declared roles; the tool
+  refuses a record that changes any of them under the same series id, so a
+  go-only run and a go and python run never share a series. A new series id
+  starts a new baseline. The series with the newest measured run is judged;
+  a newer series with no measured run yet makes the result `incomplete`,
+  never clear, and never hides the judged series' findings.
 - **Which run is judged.** The rules judge the newest measured run: accepted
   and complete. A run recorded with `accepted: false` (an environment
   failure, for example) is listed and never measured. A run that did not
@@ -120,10 +135,15 @@ python3 tools/evaluation/trend.py analyze docs/evidence/regression \
   listed with what is missing and never measured; when it is the newest run,
   the verdict is `incomplete`, never clear. R3 to R6 wait for the baseline
   and never judge a baseline run. R2 needs three earlier runs before the two
-  failures.
+  failures. "Consecutive" in R1 and R2 counts measured runs only: a rejected
+  or incomplete run between two is skipped. The rolling window is the newest
+  4 measured runs, so early windows include the baseline runs.
 - **Within two attempts.** A case counts when it merged with at most two
-  attempts, whatever the budget. Token totals the report marks incomplete
-  are counted, never compared.
+  attempts, whatever the budget. Only `fail` is a failure: an expected
+  delivery scored `inconclusive` or not scored is unknown, kept out of n for
+  R2 and R3 and reported apart; negative cases stay under R1. Token totals
+  the report marks incomplete are counted, never compared, and R5 never
+  compares console lead times with battery seconds.
 - **History.** Every measured run keeps the verdict the rules gave it when it
   was the newest, and each series counts its newest measured runs without a
   regression, the scope-freeze and release condition. The release gate
@@ -133,8 +153,9 @@ python3 tools/evaluation/trend.py analyze docs/evidence/regression \
   the runs, cases and numbers behind it.
 - **Exit status.** 0 when no rule fired (rules not yet evaluated are listed
   as such), 1 on a regression (R1, R2 or R3), 3 when only alerts fired, 4
-  when the newest run is incomplete and nothing blocks, 2 on an unreadable or
-  inconsistent record. The `evaluation` workflow runs it on every change to
+  when the newest run is incomplete or the newest series has no measured run
+  and nothing blocks, 2 on an unreadable or inconsistent record or report
+  (NaN and Infinity included). The `evaluation` workflow runs it on every change to
   `docs/evidence/regression/**` and fails only on exit 2: the other results
   are shown in the job summary, and the release gate reads the trend.
 

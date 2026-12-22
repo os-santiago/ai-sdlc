@@ -5,6 +5,7 @@
     "baselineRuns": 2,
     "history": 4,
     "historyDelivered": 3,
+    "minWindowRuns": 2,
     "singleRunAlert": 0.5,
     "tolerance": 1.5,
     "window": 4
@@ -37,7 +38,8 @@
               "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
               "name": "v1"
             },
-            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "roles": null
           },
           "incomplete": null,
           "runs": [
@@ -48,6 +50,7 @@
               "date": "2026-12-01",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -138,6 +141,7 @@
                 "R1"
               ],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -221,7 +225,8 @@
               "verdict": "regression"
             }
           ],
-          "series": "corpus-v0"
+          "series": "corpus-v0",
+          "unmeasured": false
         },
         {
           "active": true,
@@ -245,7 +250,8 @@
               "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "name": "v1"
             },
-            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "roles": null
           },
           "incomplete": null,
           "judged": "2027-w4",
@@ -280,6 +286,14 @@
                       1.0
                     ]
                   },
+                  "difference": {
+                    "estimate": 0.0,
+                    "newcombe95": [
+                      -0.2425,
+                      0.3244
+                    ],
+                    "runsAfterBaseline": 1
+                  },
                   "run": {
                     "n": 4,
                     "rate": 1.0,
@@ -308,7 +322,7 @@
                   }
                 }
               ],
-              "reason": "the rolling Wilson 95% upper bound 1.0000 is not below the baseline rate 1.0000",
+              "reason": "the Newcombe 95% upper bound 0.3244 is not below 0 and the rolling Wilson upper bound 1.0000 is not below the baseline rate 1.0000",
               "rule": "R3",
               "severity": "blocking",
               "status": "clear"
@@ -367,6 +381,7 @@
               "date": "2027-01-04",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -456,6 +471,7 @@
               "date": "2027-01-11",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -545,6 +561,7 @@
               "complete": true,
               "date": "2027-01-18",
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 0.0,
@@ -620,6 +637,7 @@
               "date": "2027-01-25",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -705,7 +723,8 @@
               "verdict": "clear"
             }
           ],
-          "series": "corpus-v1"
+          "series": "corpus-v1",
+          "unmeasured": false
         }
       ]
     },
@@ -736,7 +755,8 @@
               "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "name": "v1"
             },
-            "flagsDigest": null
+            "flagsDigest": null,
+            "roles": null
           },
           "incomplete": null,
           "judged": "sno-2",
@@ -792,6 +812,7 @@
               "date": "2026-11-20",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -873,6 +894,7 @@
               "date": "2026-11-27",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -949,7 +971,8 @@
               "verdict": "clear"
             }
           ],
-          "series": "s1"
+          "series": "s1",
+          "unmeasured": false
         }
       ]
     }

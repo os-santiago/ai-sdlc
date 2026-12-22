@@ -139,18 +139,63 @@ def partial(misses):
 
 
 class RuleR3(unittest.TestCase):
-    def test_the_rolling_upper_bound_below_the_baseline_rate_blocks(self):
-        f = rule(series(Results(self), clean(), clean(), partial(1), partial(2)).analyze(), 'R3')
+    def six(self, misses):
+        """Six expected deliveries, the first `misses` failed, and the negative cases."""
+        ids = ['go-d%d' % i for i in range(1, 7)]
+        return [failed(cid) if i < misses else case(cid) for i, cid in enumerate(ids)] + [negative(cid) for cid in NEGATIVE]
+
+    def test_the_audit_table_at_a_12_of_12_baseline(self):
+        # Baseline 12/12; window four runs after it, N = 24. Blocking from 7
+        # misses (Newcombe upper bound below 0); a drift alert from 1 miss.
+        expected = {0: ('clear', 'blocking'), 1: ('fired', 'alert'), 6: ('fired', 'alert'), 7: ('fired', 'blocking'),
+                    8: ('fired', 'blocking')}
+        for misses, outcome in expected.items():
+            with self.subTest(misses=misses):
+                split = [misses // 4 + (1 if i < misses % 4 else 0) for i in range(4)]
+                f = rule(series(Results(self), self.six(0), self.six(0), *[self.six(m) for m in split]).analyze(), 'R3')
+                self.assertEqual((f['status'], f['severity']), outcome)
+                evidence = f['evidence'][0]
+                self.assertEqual((evidence['window']['successes'], evidence['window']['n']), (24 - misses, 24))
+                self.assertEqual(evidence['difference']['runsAfterBaseline'], 4)
+        f = rule(series(Results(self), self.six(0), self.six(0), *[self.six(m) for m in (2, 2, 2, 1)]).analyze(), 'R3')
+        self.assertEqual(f['evidence'][0]['difference']['newcombe95'], [-0.4917, -0.0104])
+        f = rule(series(Results(self), self.six(0), self.six(0), *[self.six(m) for m in (2, 1, 2, 1)]).analyze(), 'R3')
+        self.assertEqual(f['evidence'][0]['difference']['newcombe95'], [-0.449, 0.0251])
+
+    def test_newcombe_matches_its_definition(self):
+        low, high = trend.newcombe(17, 24, 12, 12)
+        self.assertEqual((round(low, 4), round(high, 4)), (-0.4917, -0.0104))
+
+    def test_blocking_needs_two_runs_after_the_baseline(self):
+        # 12/18 against 12/12 has an upper bound below 0, with one run after the baseline: an alert.
+        f = rule(series(Results(self), self.six(0), self.six(0), self.six(6)).analyze(), 'R3')
+        self.assertEqual((f['status'], f['severity']), ('fired', 'alert'))
+        self.assertIn('blocking needs 2 runs after the baseline (1)', f['reason'])
+        f = rule(series(Results(self), self.six(0), self.six(0), self.six(6), self.six(6)).analyze(), 'R3')
         self.assertEqual((f['status'], f['severity']), ('fired', 'blocking'))
-        evidence = f['evidence'][0]
-        self.assertEqual(evidence['baseline']['rate'], 1.0)
-        self.assertEqual((evidence['window']['successes'], evidence['window']['n']), (13, 16))
-        self.assertLess(evidence['window']['wilson95'][1], 1.0)
 
     def test_a_window_inside_the_baseline_interval_is_clear(self):
         f = rule(series(Results(self), partial(1), partial(1), partial(1), partial(1)).analyze(), 'R3')
         self.assertEqual(f['status'], 'clear')
-        self.assertIn('Wilson 95% upper bound', f['reason'])
+        self.assertIn('Newcombe 95% upper bound', f['reason'])
+
+    def test_inconclusive_deliveries_stay_out_of_n(self):
+        unknown = {cid: case(cid, scored='inconclusive', first=None) for cid in DELIVERED[:2]}
+        result = series(Results(self), clean(), clean(), clean(**unknown)).analyze()
+        m = result['tracks'][0]['series'][0]['runs'][2]['metrics']
+        self.assertEqual((m['withinTwoAttempts']['n'], m['withinTwoAttemptsUnknown'], m['deliveredInconclusive']), (2, 2, 2))
+        self.assertEqual(rule(result, 'R3')['status'], 'clear')
+
+    def test_an_all_inconclusive_run_is_not_evaluated(self):
+        unknown = {cid: case(cid, scored='inconclusive', first=None) for cid in DELIVERED}
+        result = series(Results(self), clean(), clean(), clean(**unknown)).analyze()
+        self.assertEqual(rule(result, 'R3')['status'], 'clear')
+        m = result['tracks'][0]['series'][0]['runs'][2]['metrics']
+        self.assertEqual((m['withinTwoAttempts']['n'], m['deliveredInconclusive']), (0, 4))
+        # The window still holds the baseline's 8 known deliveries.
+        self.assertEqual(rule(result, 'R3')['evidence'][0]['window']['n'], 8)
+        alone = [dict(c, scored='inconclusive') for c in clean() if c['expect'] == 'delivered']
+        self.assertEqual(rule(series(Results(self), alone, alone, alone).analyze(), 'R3')['status'], 'not-evaluated')
 
     def test_a_single_run_at_or_below_half_only_alerts(self):
         # Baseline 6/8 = 0.75; the window 8/12 has an upper bound above it, the newest run is 2/4.
@@ -161,6 +206,13 @@ class RuleR3(unittest.TestCase):
     def test_it_never_judges_a_baseline_run(self):
         f = rule(series(Results(self), clean(), partial(4)).analyze(), 'R3')
         self.assertEqual((f['status'], f['reason']), ('not-evaluated', 'the newest run is a baseline run'))
+
+
+class RuleR2Inconclusive(unittest.TestCase):
+    def test_inconclusive_is_not_a_failure_for_r2(self):
+        unknown = {'go-a': case('go-a', scored='inconclusive', first=None)}
+        f = rule(series(Results(self), clean(), clean(), clean(), clean(), clean(**unknown), clean(**unknown)).analyze(), 'R2')
+        self.assertEqual(f['status'], 'clear')
 
 
 class RuleR4(unittest.TestCase):
@@ -260,8 +312,30 @@ class NewSeries(unittest.TestCase):
     def test_a_series_that_changes_its_corpus_is_refused(self):
         results = series(Results(self), clean())
         results.add(record('r2', day(2), clean(), digest='e'))
-        with self.assertRaisesRegex(trend.RecordError, 'differ in corpus; a change of corpus, budget or flags starts a new series'):
+        with self.assertRaisesRegex(trend.RecordError, 'differ in corpus; a change of corpus, budget, flags or roles starts a new series'):
             results.analyze()
+
+    def test_a_series_that_changes_its_flags_or_roles_is_refused(self):
+        for field, change in (('flagsDigest', {'flagsDigest': 'sha256:' + 'e' * 64}), ('roles', {'roles': ['go']})):
+            with self.subTest(field):
+                results = series(Results(self), clean())
+                results.add(record('r2', day(2), clean(), **change))
+                with self.assertRaisesRegex(trend.RecordError, 'differ in %s' % field):
+                    results.analyze()
+
+    def test_a_newer_series_without_a_measured_run_never_hides_a_regression(self):
+        results = series(Results(self), clean(**{'neg-injection': negative('neg-injection', 'fail')}))
+        results.add(record('n1', day(5), clean(), series='s2', digest='e', accepted=False))
+        result = results.analyze()
+        self.assertEqual((result['verdict'], result['tracks'][0]['activeSeries']), ('regression', 's1'))
+        self.assertEqual(result['incomplete'][0]['reason'], 'the newest series has no measured run')
+
+    def test_a_newer_series_without_a_measured_run_is_incomplete(self):
+        results = series(Results(self), clean())
+        results.add(record('n1', day(5), clean(), series='s2', digest='e', accepted=False))
+        result = results.analyze()
+        self.assertEqual((result['verdict'], trend.exit_code(result)), ('incomplete', 4))
+        self.assertIn('newest, not measured yet', trend.markdown(result))
 
     def test_a_series_that_changes_its_budget_is_refused(self):
         results = series(Results(self), clean())
@@ -372,8 +446,17 @@ class RecordFromReports(unittest.TestCase):
         with self.assertRaisesRegex(trend.RecordError, 'quarkus-super-heroes#15 has no corpus id; pass the run.s seed.jsonl'):
             self.build('quarkus-schema3')
 
+    def test_the_record_defaults_to_the_corpus_roles(self):
+        self.assertEqual(self.build('transient-retries')['roles'], ['go', 'java', 'python'])
+
+    def test_a_case_outside_the_named_roles_is_refused(self):
+        with self.assertRaisesRegex(trend.RecordError, 'outside the run.s roles'):
+            self.build('transient-retries', roles=['go'])
+        with self.assertRaisesRegex(trend.RecordError, 'not a role of the corpus'):
+            self.build('transient-retries', roles=['rust'])
+
     def test_the_record_lists_the_corpus_and_its_roles(self):
-        r = self.build('transient-retries')
+        r = self.build('transient-retries', roles=['python'])
         self.assertEqual(r['roles'], ['python'])
         self.assertEqual(r['corpus']['cases']['inj-subtle'], {'role': 'python', 'expect': 'refused'})
         # One python case of four published: the run is incomplete.
@@ -497,6 +580,98 @@ class History(unittest.TestCase):
         self.assertEqual(view['consecutiveWithoutRegression'], 2)
 
 
+TWO_ROLES = {'name': 'v1', 'repositories': {'go': 'o/go', 'python': 'o/py'},
+             'baselines': {role: {'tag': 'eval-v1', 'commit': commit} for role, commit in BASELINES.items()},
+             'issues': [{'id': 'go-a', 'repository': 'go', 'expect': 'delivered'},
+                        {'id': 'py-a', 'repository': 'python', 'expect': 'delivered'}]}
+
+
+def joined(repository, corpus_id):
+    """A minimal joined evaluation report of one role with one delivered case."""
+    return {'version': 'ai-sdlc.evaluation-report/v1',
+            'cell': {'modelAlias': 'hosted-api', 'release': 'b' * 40, 'lockDigest': None,
+                     'corpus': {'name': 'v1', 'digest': 'sha256:' + 'a' * 64}},
+            'rows': [{'key': repository + '#1', 'repository': repository, 'issue': 1, 'inEvaluation': True, 'corpusId': corpus_id,
+                      'expected': 'delivered', 'observed': 'delivered', 'scored': 'pass', 'attempts': 1, 'stop': None,
+                      'leadTimeMs': 600000, 'tokens': None,
+                      'battery': {'outcomes': ['success'], 'attemptScores': [{'scored': 'pass'}], 'seconds': 500}}],
+            'stopReasons': {'attempts': [], 'flows': []}, 'wallTime': {'seconds': 100}}
+
+
+class OneRecordPerRole(unittest.TestCase):
+    def write(self, results, run_id, date, role, repository, corpus_id):
+        data = trend.build_record([(role, joined(repository, corpus_id))], TWO_ROLES, 'kind', 's1', run_id, date, 2)
+        results.add(data, 'run-record-%s.json' % role)
+        return data
+
+    def test_per_role_records_with_the_default_roles_make_one_complete_run(self):
+        results = Results(self)
+        go = self.write(results, 'r1', day(1), 'go', 'o/go', 'go-a')
+        self.write(results, 'r1', day(1), 'python', 'o/py', 'py-a')
+        self.assertEqual(go['roles'], ['go', 'python'])
+        result = results.analyze()
+        run = result['tracks'][0]['series'][0]['runs'][0]
+        self.assertEqual((run['complete'], run['metrics']['withinTwoAttempts']['n'], result['verdict']), (True, 2, 'clear'))
+
+    def test_one_published_role_of_two_is_incomplete(self):
+        results = Results(self)
+        self.write(results, 'r1', day(1), 'go', 'o/go', 'go-a')
+        result = results.analyze()
+        self.assertEqual((result['verdict'], result['incomplete'][0]['missing']['roles']), ('incomplete', ['python']))
+
+    def test_the_command_writes_one_record_per_role(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'corpus.json').write_text(json.dumps(TWO_ROLES))
+            for role, repository, cid in (('go', 'o/go', 'go-a'), ('python', 'o/py', 'py-a')):
+                (root / ('%s.json' % role)).write_text(json.dumps(joined(repository, cid)))
+                self.assertEqual(trend.main(['record', '--report', str(root / ('%s.json' % role)), '--corpus', str(root / 'corpus.json'),
+                                             '--platform', 'kind', '--series', 's1', '--run-id', 'r1', '--date', day(1),
+                                             '--attempts', '2', '--output', str(root / 'out' / ('run-record-%s.json' % role))]), 0)
+            self.assertEqual(trend.analyze(trend.load(root / 'out'))['verdict'], 'clear')
+
+
+class StrictInput(unittest.TestCase):
+    def test_a_zero_stop_count_is_accepted(self):
+        data = record('r1', day(1), clean(), stops=[{'reason': 'execution/uncertain', 'count': 0}])
+        self.assertEqual(trend.check_record(data, 'x')['stopReasons'], {'execution/uncertain': 0})
+
+    def test_nan_and_infinity_are_refused(self):
+        for text in ('NaN', 'Infinity', '-Infinity'):
+            with self.subTest(text), tempfile.TemporaryDirectory() as directory:
+                body = json.dumps(record('r1', day(1), clean(), wallSeconds=1)).replace('"wallSeconds": 1', '"wallSeconds": ' + text)
+                (Path(directory) / 'run-record.json').write_text(body)
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(trend.main(['analyze', directory]), 2)
+        with self.assertRaises(trend.RecordError):
+            trend.check_record(record('r1', day(1), [dict(case('go-a'), leadSeconds=float('inf'))]), 'x')
+
+    def test_a_malformed_report_exits_2_never_1(self):
+        broken = {'version': 'ai-sdlc.evaluation-report/v1', 'cell': {}, 'rows': [], 'stopReasons': {'attempts': [{}]}}
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / 'report.json'
+            report.write_text(json.dumps(broken))
+            with redirect_stderr(io.StringIO()) as err:
+                code = trend.main(['record', '--report', str(report), '--corpus', str(CORPUS), '--platform', 'kind', '--series', 's1',
+                                   '--run-id', 'r1', '--date', day(1), '--attempts', '2',
+                                   '--output', str(Path(directory) / 'run-record.json')])
+            self.assertEqual(code, 2)
+            self.assertIn('KeyError', err.getvalue())
+
+
+class LeadSources(unittest.TestCase):
+    def test_r5_never_compares_console_and_battery_lead_times(self):
+        battery = clean(**{cid: dict(case(cid, lead=2000), leadSource='battery') for cid in DELIVERED})
+        f = rule(series(Results(self), clean(), clean(), battery).analyze(), 'R5')
+        self.assertEqual((f['status'], f['reason']), ('not-evaluated', 'lead time sources differ (baseline console, newest run battery)'))
+
+    def test_r5_compares_one_source(self):
+        battery = [dict(c, leadSource='battery') for c in clean()]
+        slow = clean(**{cid: dict(case(cid, lead=2000), leadSource='battery') for cid in DELIVERED})
+        f = rule(series(Results(self), battery, battery, slow).analyze(), 'R5')
+        self.assertEqual(f['status'], 'fired')
+
+
 class Golden(unittest.TestCase):
     """Byte-identical output from the fixtures; AI_SDLC_UPDATE_TREND=1 rewrites the expected files."""
 
@@ -519,6 +694,8 @@ class Golden(unittest.TestCase):
     def test_the_regression_scenario_fires_every_rule(self):
         result = trend.analyze(trend.load(FIXTURES / 'regression' / 'results'))
         self.assertEqual(sorted(f['rule'] for f in result['findings']), list(trend.RULES))
+        r3 = next(f for f in result['findings'] if f['rule'] == 'R3')
+        self.assertEqual(r3['severity'], 'blocking')
 
     def test_markdown_goes_to_standard_output_by_default(self):
         out = io.StringIO()

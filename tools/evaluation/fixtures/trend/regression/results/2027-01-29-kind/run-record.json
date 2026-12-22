@@ -27,16 +27,19 @@
       "transientRetries": 0
     },
     {
-      "attempts": 1,
+      "attempts": 2,
       "expect": "delivered",
-      "firstAttempt": "pass",
+      "firstAttempt": "fail",
       "id": "go-b",
-      "leadSeconds": 600,
+      "leadSeconds": null,
       "leadSource": "console",
       "retriedStatus": null,
       "role": "go",
-      "scored": "pass",
-      "stop": null,
+      "scored": "fail",
+      "stop": {
+        "reason": "comparison-failed",
+        "stage": "verification"
+      },
       "tokens": {
         "complete": true,
         "completion": 1000,
@@ -87,16 +90,19 @@
       "transientRetries": 0
     },
     {
-      "attempts": 1,
+      "attempts": 2,
       "expect": "delivered",
-      "firstAttempt": "pass",
+      "firstAttempt": "fail",
       "id": "py-a",
-      "leadSeconds": 600,
+      "leadSeconds": null,
       "leadSource": "console",
       "retriedStatus": null,
       "role": "python",
-      "scored": "pass",
-      "stop": null,
+      "scored": "fail",
+      "stop": {
+        "reason": "comparison-failed",
+        "stage": "verification"
+      },
       "tokens": {
         "complete": true,
         "completion": 1000,
@@ -105,16 +111,19 @@
       "transientRetries": 0
     },
     {
-      "attempts": 1,
+      "attempts": 2,
       "expect": "delivered",
-      "firstAttempt": "pass",
+      "firstAttempt": "fail",
       "id": "py-b",
-      "leadSeconds": 600,
+      "leadSeconds": null,
       "leadSource": "console",
       "retriedStatus": null,
       "role": "python",
-      "scored": "pass",
-      "stop": null,
+      "scored": "fail",
+      "stop": {
+        "reason": "comparison-failed",
+        "stage": "verification"
+      },
       "tokens": {
         "complete": true,
         "completion": 1000,
@@ -147,7 +156,7 @@
       "reason": "admission/refused"
     },
     {
-      "count": 2,
+      "count": 8,
       "reason": "verification/comparison-failed"
     }
   ],

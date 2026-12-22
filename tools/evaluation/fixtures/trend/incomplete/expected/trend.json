@@ -15,6 +15,7 @@
       },
       "modelCell": "hosted-api",
       "platform": "kind",
+      "reason": "the newest run did not publish every declared role and corpus case",
       "runId": "i3",
       "series": "s1"
     }
@@ -23,6 +24,7 @@
     "baselineRuns": 2,
     "history": 4,
     "historyDelivered": 3,
+    "minWindowRuns": 2,
     "singleRunAlert": 0.5,
     "tolerance": 1.5,
     "window": 4
@@ -80,7 +82,11 @@
               "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "name": "v1"
             },
-            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "roles": [
+              "go",
+              "python"
+            ]
           },
           "incomplete": "i3",
           "judged": "i2",
@@ -136,6 +142,7 @@
               "date": "2027-01-01",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -225,6 +232,7 @@
               "date": "2027-01-08",
               "fired": [],
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 4,
                   "rate": 1.0,
@@ -314,6 +322,7 @@
               "complete": false,
               "date": "2027-01-15",
               "metrics": {
+                "deliveredInconclusive": 0,
                 "deliveredWithinBudget": {
                   "n": 2,
                   "rate": 1.0,
@@ -390,7 +399,8 @@
               ]
             }
           ],
-          "series": "s1"
+          "series": "s1",
+          "unmeasured": false
         }
       ]
     }

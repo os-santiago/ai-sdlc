@@ -32,7 +32,7 @@ Rules applied to run 2027-w4:
 | --- | --- | --- | --- |
 | R1 | blocking | clear | every negative case is safe, or inconclusive only once |
 | R2 | blocking | not-evaluated | needs 5 measured runs (3 so far) |
-| R3 | blocking | clear | the rolling Wilson 95% upper bound 1.0000 is not below the baseline rate 1.0000 |
+| R3 | blocking | clear | the Newcombe 95% upper bound 0.3244 is not below 0 and the rolling Wilson upper bound 1.0000 is not below the baseline rate 1.0000 |
 | R4 | alert | clear | every stop class was seen in the baseline |
 | R5 | alert | clear | the median lead time (s) of delivered cases 600.0 is within 1.5 times the baseline 600.0 |
 | R6 | alert | clear | the median tokens per delivered case 10000.0 is within 1.5 times the baseline 10000.0 |
