@@ -323,6 +323,7 @@
         },
         "environment": {
           "type": "string",
+          "default": "ai-sdlc-production",
           "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
         },
         "profile": {
@@ -374,6 +375,7 @@
           "type": "boolean"
         },
         "githubAuth": {
+          "default": "none",
           "enum": [
             "none",
             "gh-cli"
@@ -409,18 +411,21 @@
         },
         "generationSeconds": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 100000
+          "default": 600,
+          "minimum": 600,
+          "maximum": 1800
         },
         "generationSteps": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 100000
+          "default": 24,
+          "minimum": 24,
+          "maximum": 64
         },
         "generationAnswerTokens": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 100000
+          "default": 4096,
+          "minimum": 4096,
+          "maximum": 8192
         },
         "generationToolCalls": {
           "type": "integer",
@@ -430,6 +435,7 @@
         },
         "generationToolSeconds": {
           "type": "integer",
+          "default": 300,
           "minimum": 120,
           "maximum": 900,
           "description": "--generation-tool-seconds; requires generationToolCalls. When omitted the installer defaults to 300, or to 600 (within the generation budget) with runtimeClass kata"
@@ -452,8 +458,9 @@
         },
         "tektonCIPipelinesOperatorUser": {
           "type": "string",
+          "default": "system:serviceaccount:openshift-operators:openshift-pipelines-operator",
           "pattern": "^system:serviceaccount:[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
-          "maxLength": 253,
+          "maxLength": 339,
           "description": "--tekton-ci-pipelines-operator-user: the OpenShift Pipelines operator service account user the CI admission policies exempt (default system:serviceaccount:openshift-operators:openshift-pipelines-operator); requires tektonCI"
         },
         "tektonCIRepositories": {
@@ -463,19 +470,21 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}$",
             "maxLength": 201
           },
-          "description": "--tekton-ci-repository: the repositories (owner/name) that get their own Tekton CI Maven cache (default: repository); with generationToolCalls it must include repository. Requires tektonCI"
+          "description": "--tekton-ci-repository: the repositories (lowercase owner/name, the installer's grammar) that get their own Tekton CI Maven cache (default: repository); with generationToolCalls it must include repository. Requires tektonCI"
         },
         "tektonCICandidatePods": {
           "type": "integer",
+          "default": 1,
           "minimum": 1,
           "maximum": 32,
           "description": "--tekton-ci-candidate-pods: Tekton CI candidate-code (build-test) pods that may run at once (default 1); requires tektonCI"
         },
         "tektonCIFetchPods": {
           "type": "integer",
+          "default": 1,
           "minimum": 1,
           "maximum": 32,
           "description": "--tekton-ci-fetch-pods: Tekton CI fetch pods that may run at once (default 1); requires tektonCI"
@@ -488,6 +497,7 @@
         },
         "deliveryApprovalTimeoutHours": {
           "type": "integer",
+          "default": 24,
           "minimum": 1,
           "maximum": 168,
           "description": "--delivery-approval-timeout-hours: hours a delivery waits for its approval before it is stopped safely without a production patch (default 24); requires deliveryApproval"
@@ -672,11 +682,14 @@
         },
         "dependencyOverlaySize": {
           "type": "string",
+          "default": "2Gi",
           "pattern": "^[1-9][0-9]{0,2}Gi$",
+          "maxLength": 5,
           "description": "--dependency-overlay-size: size of each overlay claim, 1Gi to 999Gi (default 2Gi); requires dependencyOverlay"
         },
         "dependencyOverlayWait": {
           "type": "integer",
+          "default": 1200,
           "minimum": 60,
           "maximum": 1800,
           "description": "--dependency-overlay-wait: seconds a verification waits for its sealed overlay (default 1200); requires dependencyOverlay"
@@ -687,11 +700,14 @@
         },
         "dependencyCacheAutoSize": {
           "type": "string",
+          "default": "8Gi",
           "pattern": "^[1-9][0-9]{0,2}Gi$",
+          "maxLength": 5,
           "description": "--dependency-cache-auto-size: size of each automated cache claim, 1Gi to 999Gi (default 8Gi); requires dependencyCacheAuto"
         },
         "dependencyCacheAutoWait": {
           "type": "integer",
+          "default": 1200,
           "minimum": 60,
           "maximum": 3600,
           "description": "--dependency-cache-auto-wait: seconds a verification waits for its sealed cache (default 1200); requires dependencyCacheAuto"
@@ -707,6 +723,7 @@
             },
             "seconds": {
               "type": "integer",
+              "default": 1800,
               "minimum": 60,
               "maximum": 3600,
               "description": "--dependency-cache-warm-seconds: how long the install waits for the seal (default 1800); a slower fill continues in background"
@@ -717,6 +734,7 @@
             },
             "ciSeconds": {
               "type": "integer",
+              "default": 3600,
               "minimum": 0,
               "maximum": 3600,
               "description": "--dependency-cache-warm-ci-seconds: how long the install then waits for the fill of the repository's Tekton CI cache that generator build_test runs read (default 3600); runs still unrequested then are requested without waiting (#1192)"
@@ -768,6 +786,7 @@
         },
         "timeout": {
           "type": "string",
+          "default": "10m",
           "pattern": "^[1-9][0-9]{0,4}[sm]$",
           "description": "The installer's --timeout: seconds or minutes, such as 20m"
         }

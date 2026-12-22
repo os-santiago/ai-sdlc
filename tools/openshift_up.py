@@ -228,11 +228,24 @@ BYO_MODEL_GUIDE = 'docs/operations/bring-your-own-model.md'
 # from the option registry (tools/install_options.py, generic entries).
 PATH_FIELDS = tuple(field for field, _ in install_options.generic(install_options.PATH))
 BOOLEAN_FLAGS = install_options.generic(install_options.FLAG)
-# Boolean fields whose default is not off. install.admissionFeedback is on
-# whenever install.publication is (docs/operations/admission-feedback.md#openshift-beta-and-quickstart-defaults):
-# a newcomer's issue that admission blocks gets a comment naming the fix
-# instead of waiting silently. false opts out.
-BOOLEAN_DEFAULTS = {'admissionFeedback': lambda spec: spec.get('publication') is True}
+# Boolean fields whose default is not off, from the option registry's
+# openshift up entry defaults (install_options.ENTRY_DEFAULTS): field -> the
+# install field that turns it on when absent. install.admissionFeedback is on
+# whenever install.publication is
+# (docs/operations/admission-feedback.md#openshift-beta-and-quickstart-defaults);
+# false opts out.
+BOOLEAN_DEFAULTS = {field: default.when for field, flag in BOOLEAN_FLAGS
+                    for default in [install_options.entry_default(flag, install_options.OPENSHIFT_UP)]
+                    if default is not None and default.value is True}
+# The one default of the install fields the registry gives a value
+# (install_options.value).
+ENVIRONMENT = install_options.value('--environment')
+GITHUB_AUTH = install_options.value('--github-auth')
+# install.dependencyCacheWarm: up warms with dependencyCacheAuto (an openshift
+# up entry default), waiting WARM_SECONDS, then WARM_CI_SECONDS for the CI cache.
+_WARM = install_options.entry_default('--dependency-cache-warm-seconds', install_options.OPENSHIFT_UP)
+WARM_SECONDS, WARM_WHEN = _WARM.value, _WARM.when
+WARM_CI_SECONDS = install_options.value('--dependency-cache-warm-ci-seconds')
 INTEGER_FLAGS = install_options.generic(install_options.INT)
 STRING_FLAGS = install_options.generic(install_options.STR)
 LIST_FLAGS = install_options.generic(install_options.LIST)
@@ -240,11 +253,16 @@ LIST_FLAGS = install_options.generic(install_options.LIST)
 # checks the real rules.
 INTEGER_BOUNDS = install_options.integer_bounds()
 # The grammar up checks for each generic string and list entry, the
-# installer's own (the list entries: (pattern, most entries, longest entry)).
-STRING_PATTERNS = {'dependencyOverlaySize': dependency_overlay_install.SIZE,
-                   'dependencyCacheAutoSize': dependency_cache_auto_install.SIZE,
-                   'tektonCIPipelinesOperatorUser': tekton_ci_install.SERVICE_ACCOUNT_USER}
-LIST_PATTERNS = {'tektonCIRepositories': (_REPOSITORY, 32, 201)}
+# installer's own, with the longest value it admits ((pattern, longest); the
+# list entries: (pattern, most entries, longest entry)).
+STRING_PATTERNS = {'dependencyOverlaySize': (dependency_overlay_install.SIZE, dependency_overlay_install.SIZE_LENGTH),
+                   'dependencyCacheAutoSize': (dependency_cache_auto_install.SIZE,
+                                               dependency_cache_auto_install.SIZE_LENGTH),
+                   'tektonCIPipelinesOperatorUser': (tekton_ci_install.SERVICE_ACCOUNT_USER,
+                                                     tekton_ci_install.SERVICE_ACCOUNT_USER_LENGTH)}
+MAX_TEKTON_CI_REPOSITORIES = 32
+LIST_PATTERNS = {'tektonCIRepositories': (tekton_ci_install.REPOSITORY, MAX_TEKTON_CI_REPOSITORIES,
+                                          tekton_ci_install.REPOSITORY_LENGTH)}
 # Generic fields that only refine another feature: field -> the boolean
 # install field it requires.
 REFINES = {'dependencyOverlaySize': 'dependencyOverlay', 'dependencyOverlayWait': 'dependencyOverlay',
@@ -300,8 +318,8 @@ def flag_enabled(spec, key):
     (BOOLEAN_DEFAULTS, else off) when the field is absent."""
     if key in spec:
         return spec[key] is True
-    default = BOOLEAN_DEFAULTS.get(key)
-    return bool(default and default(spec))
+    when = BOOLEAN_DEFAULTS.get(key)
+    return bool(when and spec.get(when) is True)
 
 
 def _unique(pairs):
@@ -446,14 +464,14 @@ def validate(config):
     _string(spec['repository'], 'install.repository', _REPOSITORY, 201)
     if any(part in ('.', '..') for part in spec['repository'].split('/')):
         raise ValueError('install.repository is invalid')
-    _string(spec.get('environment', 'ai-sdlc-production'), 'install.environment', re.compile(r'[a-z0-9][a-z0-9-]{0,62}'))
+    _string(spec.get('environment', ENVIRONMENT), 'install.environment', re.compile(r'[a-z0-9][a-z0-9-]{0,62}'))
     if spec['profile'] not in ('maintenance', 'shadow', 'candidate', 'verification'):
         raise ValueError('install.profile must be maintenance, shadow, candidate or verification')
     if 'images' in spec:
         _string(spec['images'], 'install.images')
     if 'runtimeClass' in spec:
         _string(spec['runtimeClass'], 'install.runtimeClass', _RUNTIME_CLASS, 253)
-    if spec.get('githubAuth', 'none') not in ('none', 'gh-cli'):
+    if spec.get('githubAuth', GITHUB_AUTH) not in ('none', 'gh-cli'):
         raise ValueError('install.githubAuth must be none or gh-cli')
     for key in PATH_FIELDS:
         if key in spec:
@@ -467,7 +485,7 @@ def validate(config):
             _integer(spec[key], 'install.' + key, *INTEGER_BOUNDS[key])
     for key, _ in STRING_FLAGS:
         if key in spec:
-            _string(spec[key], 'install.' + key, STRING_PATTERNS[key], 253)
+            _string(spec[key], 'install.' + key, *STRING_PATTERNS[key])
     for key, _ in LIST_FLAGS:
         if key in spec:
             pattern, most, longest = LIST_PATTERNS[key]
@@ -532,7 +550,7 @@ def validate(config):
     if spec.get('admissionFeedback') and not spec.get('publication'):
         raise ValueError('install.admissionFeedback requires install.publication (it comments with the publication '
                          'credential); remove it or set it to false')
-    if spec.get('merge') and spec.get('githubAuth', 'none') != 'gh-cli':
+    if spec.get('merge') and spec.get('githubAuth', GITHUB_AUTH) != 'gh-cli':
         raise ValueError('install.merge requires install.githubAuth gh-cli')
     if spec.get('delivery') and not (spec.get('projectManifest') and spec.get('merge') and tekton):
         raise ValueError('install.delivery requires install.projectManifest, install.merge and install.tektonCI')
@@ -800,17 +818,18 @@ def validate_production(config):
             raise ValueError('production.' + extra[0] + ' applies to exposure route only')
     if production.get('linkModule') and not config['install'].get('flowConsole'):
         raise ValueError('production.linkModule requires install.flowConsole')
-    validate_production_source(production, config['install'].get('environment', 'ai-sdlc-production'))
+    validate_production_source(production, config['install'].get('environment', ENVIRONMENT))
     validate_production_bootstrap(config)
 
 
-def validate_production_source(production, namespace='ai-sdlc-production'):
+def validate_production_source(production, namespace=None):
     """production.repository, catalog and modules: all three or none. The
     catalog is a committed Tekton CI catalog of that repository; each module
     names its image, Deployment and Service, its directory (path, a catalog
     module key, "." for a root module; default the name), its port, its API
     smoke path, its page (a path whose answer contains <html, default /;
     empty: none) and, for nodeport exposure, its NodePort. No database."""
+    namespace = ENVIRONMENT if namespace is None else namespace
     present = [k for k in PRODUCTION_SOURCE_FIELDS if k in production]
     if not present:
         return
@@ -903,7 +922,7 @@ def production_role_vars(config):
         return None
     production = config['production']
     values = {'ai_sdlc_production_exposure': production['exposure'],
-              'ai_sdlc_production_namespace': config['install'].get('environment', 'ai-sdlc-production')}
+              'ai_sdlc_production_namespace': config['install'].get('environment', ENVIRONMENT)}
     if 'storageClass' in config.get('storage', {}):
         values['ai_sdlc_production_database_storage_class'] = config['storage']['storageClass']
     if production['exposure'] == 'route':
@@ -1553,12 +1572,13 @@ def storage_args(config):
 def warm_options(spec):
     """install.dependencyCacheWarm with its defaults: with
     install.dependencyCacheAuto, up warms the cache unless enabled is false
-    (#1184), waiting dependency_cache_warm.DEFAULT_SECONDS. None when off."""
+    (#1184), waiting WARM_SECONDS (the registry's openshift up entry default).
+    None when off."""
     warm = spec.get('dependencyCacheWarm', {})
-    if not spec.get('dependencyCacheAuto') or warm.get('enabled', True) is False:
+    if not spec.get(WARM_WHEN) or warm.get('enabled', True) is False:
         return None
-    return {'seconds': warm.get('seconds', dependency_cache_warm.DEFAULT_SECONDS), 'required': warm.get('required', False),
-            'ciSeconds': warm.get('ciSeconds', dependency_cache_warm.DEFAULT_CI_SECONDS)}
+    return {'seconds': warm.get('seconds', WARM_SECONDS), 'required': warm.get('required', False),
+            'ciSeconds': warm.get('ciSeconds', WARM_CI_SECONDS)}
 
 
 def dependency_and_repair_args(spec, skip=()):
@@ -1604,7 +1624,7 @@ def installer_args(config, command='local'):
     if command == 'status':
         return argv + (['--tekton-ci'] if spec.get('tektonCI') else [])
     skip = LOCAL_ONLY if command == 'plan' else ()
-    argv += ['--repository', spec['repository'], '--environment', spec.get('environment', 'ai-sdlc-production'),
+    argv += ['--repository', spec['repository'], '--environment', spec.get('environment', ENVIRONMENT),
              '--profile', spec['profile']]
     if 'images' in spec:
         argv += ['--images', spec['images']]
@@ -1613,7 +1633,7 @@ def installer_args(config, command='local'):
     for key, flag in BOOLEAN_FLAGS:
         if flag_enabled(spec, key):
             argv.append(flag)
-    if spec.get('githubAuth', 'none') != 'none':
+    if spec.get('githubAuth', GITHUB_AUTH) != 'none':
         argv += ['--github-auth', spec['githubAuth']]
     for key in PATH_FIELDS:
         if key in spec and key not in skip:
@@ -1974,7 +1994,7 @@ def production_plan(config):
                                     'production role' if predicted is not None
                                else 'derived as --production-url from the admitted production Route '
                                     + (config['production'].get('linkModule') or '(the only module Route; set production.linkModule when there are several)')
-                                    + ' in ' + config['install'].get('environment', 'ai-sdlc-production')
+                                    + ' in ' + config['install'].get('environment', ENVIRONMENT)
                                     + ' when it exists at up time; otherwise rerun up after the production role')
         if (predicted is None and 'productionUrl' not in config['install'] and 'bootstrap' in config['production']
                 and config['production'].get('appsDomain')):
@@ -3760,7 +3780,7 @@ def production_route_shape(config):
     same name, and, with an apps domain, on <module>-<namespace>.<domain>.
     Anything else labelled part-of ai-sdlc in that namespace is skipped, so
     an editor of that namespace cannot steer the console link elsewhere."""
-    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    namespace = config['install'].get('environment', ENVIRONMENT)
     domain = config.get('production', {}).get('appsDomain')
 
     def shape(route):
@@ -3780,7 +3800,7 @@ def production_route_shape(config):
 def production_routes(cluster, config):
     """The production role's module Routes (part-of ai-sdlc, the role's
     shape) in the production namespace: (urls, pending, skipped)."""
-    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    namespace = config['install'].get('environment', ENVIRONMENT)
     return admitted_routes(cluster, namespace,
                            lambda r: (_meta(r).get('labels') or {}).get('app.kubernetes.io/part-of') == 'ai-sdlc',
                            production_route_shape(config))
@@ -3824,7 +3844,7 @@ def predicted_production_link(config):
     module, origin = link_module_candidate(config)
     if module is None or module not in production_modules(config):
         return None
-    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    namespace = config['install'].get('environment', ENVIRONMENT)
     host = module + '-' + namespace + '.' + production['appsDomain']
     url = 'https://' + host + '/'
     if (not _MODULE.fullmatch(module) or len(module + '-' + namespace) > 63 or len(host) > 253
@@ -4225,7 +4245,7 @@ def owned_namespaces(cluster, config, cluster_uid):
     for item in cluster.get('namespaces'):
         meta = _meta(item)
         name = meta.get('name', '')
-        if name == config['install'].get('environment', 'ai-sdlc-production'):
+        if name == config['install'].get('environment', ENVIRONMENT):
             continue  # Production is never deleted by the installer (ensure_production_namespace).
         if installer_owned(item, cluster_uid) or (
                 name == RELEASE_NAMESPACE and (meta.get('labels') or {}).get('app.kubernetes.io/part-of') == 'ai-sdlc'):
@@ -4391,7 +4411,7 @@ def plan_down(config, cluster, remove_operators=False):
     plan['destroyed'] = (['everything inside the listed namespaces, including the installation\'s Secrets, database '
                           'volume and the Helm-kept database backup PersistentVolumeClaim in ' + RELEASE_NAMESPACE]
                          if plan['namespaces'] else [])
-    plan['kept'] = ['namespace ' + config['install'].get('environment', 'ai-sdlc-production') + ' (production)',
+    plan['kept'] = ['namespace ' + config['install'].get('environment', ENVIRONMENT) + ' (production)',
                     'the TektonConfig feature-flag patch (install.configureOpenShiftPipelines)',
                     'the image registry disableRedirect patch (configureImageRegistry)',
                     'operators and objects up did not create, and CRDs that OLM leaves after an operator is removed',

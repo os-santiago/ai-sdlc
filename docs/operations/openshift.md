@@ -292,8 +292,8 @@ each is omitted from the installer's argv when absent:
   - `tektonCICandidatePods` and `tektonCIFetchPods` (1-32, default 1) pass
     the Tekton CI pod quotas `--tekton-ci-candidate-pods` and
     `--tekton-ci-fetch-pods`.
-  - `tektonCIRepositories` lists the repositories (`owner/name`, 1-32) that
-    get their own Tekton CI Maven cache (`--tekton-ci-repository`, default:
+  - `tektonCIRepositories` lists the repositories (lowercase `owner/name`,
+    1-32, the installer's grammar) that get their own Tekton CI Maven cache (`--tekton-ci-repository`, default:
     `repository`). With `generationToolCalls` it must include `repository`.
   - `tektonCIPipelinesOperatorUser` passes
     `--tekton-ci-pipelines-operator-user` for an OpenShift Pipelines operator

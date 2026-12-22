@@ -74,6 +74,7 @@
         "kind",
         "konflux"
       ],
+      "default": "kind",
       "description": "kind creates an owned runtime cluster; konflux uses an existing owned supply-chain cluster with frozen default or explicitly approved build capability."
     },
     "buildBundle": {
@@ -121,18 +122,21 @@
     },
     "generationSeconds": {
       "type": "integer",
+      "default": 600,
       "minimum": 600,
       "maximum": 1800,
       "description": "Generation time budget in seconds, recorded in the execution configuration; defaults to 600. Requires the candidate or verification profile."
     },
     "generationSteps": {
       "type": "integer",
+      "default": 24,
       "minimum": 24,
       "maximum": 64,
       "description": "Generation SCC tool-step budget, recorded in the execution configuration; defaults to 24. Requires the candidate or verification profile; above 24 also requires the --model-upstream installation option."
     },
     "generationAnswerTokens": {
       "type": "integer",
+      "default": 4096,
       "minimum": 4096,
       "maximum": 8192,
       "description": "Requested output tokens per generator model answer (the profile's maxTokens), recorded in the execution configuration; defaults to 4096. Requires the candidate or verification profile; above 4096 also requires the --model-upstream installation option."

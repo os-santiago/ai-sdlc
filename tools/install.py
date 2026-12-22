@@ -40,6 +40,7 @@ if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'amd64')
 import github_client
 import network_probe
 import install_config
+import install_options
 import install_container_run
 import project_install
 import github_merge_policy
@@ -62,6 +63,13 @@ CHART = ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime'
 # Platform values overlays: the only per-platform chart values, one file per
 # --platform (docs/architecture/installation-modes.md#42-one-rendering-path).
 PLATFORMS = LOCAL / 'platforms'
+# --delivery-approval-timeout-hours: the inclusive range (the option
+# registry's bounds, which openshift up and its schema check too).
+MIN_APPROVAL_TIMEOUT_HOURS, MAX_APPROVAL_TIMEOUT_HOURS = 1, 168
+# The options install.py itself defaults when absent; each value comes from
+# the option registry (tools/install_options.py), the images path relative to
+# the checkout.
+MAIN_DEFAULTS = ('platform', 'cluster', 'provider', 'images', 'repository', 'environment', 'profile')
 COMPONENT_NAMES = {'intake': 'intake', 'admissionController': 'admission-controller',
                    'orchestrator': 'orchestrator', 'worker': 'worker',
                    'releaseManager': 'release-manager', 'relay': 'relay'}
@@ -1156,8 +1164,8 @@ def _main(argv, stack):
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
     config_digest = install_config.resolve(args)
-    defaults = dict(platform='kind', cluster='ai-sdlc', provider='auto', images=LOCAL / 'images.lock.json',
-                    repository='os-santiago/ai-sdlc', environment='ai-sdlc-production', profile='maintenance')
+    defaults = {key: install_options.value('--' + key) for key in MAIN_DEFAULTS}
+    defaults['images'] = ROOT / defaults['images']
     for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
@@ -1306,8 +1314,10 @@ def _main(argv, stack):
         raise ValueError('--delivery-approval requires --delivery')
     if args.delivery_approval_timeout_hours is not None and not args.delivery_approval:
         raise ValueError('--delivery-approval-timeout-hours requires --delivery-approval')
-    if args.delivery_approval_timeout_hours is not None and not 1 <= args.delivery_approval_timeout_hours <= 168:
-        raise ValueError('--delivery-approval-timeout-hours must be 1 to 168')
+    if args.delivery_approval_timeout_hours is not None \
+            and not MIN_APPROVAL_TIMEOUT_HOURS <= args.delivery_approval_timeout_hours <= MAX_APPROVAL_TIMEOUT_HOURS:
+        raise ValueError('--delivery-approval-timeout-hours must be %d to %d'
+                         % (MIN_APPROVAL_TIMEOUT_HOURS, MAX_APPROVAL_TIMEOUT_HOURS))
     registry_options = {name: getattr(args, 'delivery_registry' + name, None)
                         for name in ('', '_host', '_push_secret', '_insecure', '_egress_cidr')}
     if any(option is not None for option in registry_options.values()) and not args.delivery:
@@ -1591,7 +1601,7 @@ def _main(argv, stack):
                 preview_values['console'].update(console_route_options.chart_values(
                     console_route, None if preview_values.get('candidate', {}).get('apiServerCIDRs')
                     else [console_route_options.PREVIEW_API_CIDR]))
-            json.dump(preview_values, preview); preview.flush()
+            json.dump(generated_values(args.platform, preview_values), preview); preview.flush()
             run(helm_args + ['-f', preview.name], stdout=subprocess.DEVNULL)
     tekton_plan = None
     if args.tekton_ci:
@@ -2163,7 +2173,7 @@ def _main(argv, stack):
     # This temporary Helm input contains public verification keys only. Helm
     # owns workloads and the policy ConfigMap; private data stays in Secrets.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
-        json.dump(public_values, values)
+        json.dump(generated_values(args.platform, public_values), values)
         values.flush()
         with explained_rollout(kubectl), gateway_fail_fast(kubectl, binaries['helm']):
             run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
@@ -2537,6 +2547,23 @@ def chart_value_files(platform, profile, images):
     installed with either form re-renders identically (#1597 step 4)."""
     return ['-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (profile + '.json'),
             '-f', platform_overlay(platform), '-f', images]
+
+
+def generated_values(platform, values):
+    """values, refused if they set a key of the platform values overlay. The
+    generated values follow the overlay, so such a key would silently override
+    the platform's own value."""
+    clash = sorted(set(platform_overlay_keys(platform)) & set(values))
+    if clash:
+        raise ValueError('Generated chart values must not set platform overlay keys: ' + ', '.join(clash))
+    return values
+
+
+def platform_overlay_keys(platform):
+    """The top-level keys of a platform values overlay, read without a YAML
+    library (the installer uses the standard library only): the unindented
+    `key:` lines. A test checks they equal the YAML parser's keys."""
+    return [match.group(1) for match in re.finditer(r'^([A-Za-z_][A-Za-z0-9_-]*):', platform_overlay(platform).read_text(), re.M)]
 
 
 def platform_overlay(platform):

@@ -278,6 +278,10 @@ installing ai-sdlc for the first time has no reason to look in the
 | `./install.sh quickstart`, profile `delivery` | on (`--admission-feedback` is passed to `plan` and `local`, recorded as `admissionFeedback: true` in `quickstart.json`) | `--no-admission-feedback`, recorded as `admissionFeedback: false` |
 | `./install.sh local` | off | (enable with `--admission-feedback`) |
 
+These entry-point defaults are named, with their reasons, in the option
+registry (`ENTRY_DEFAULTS` in `tools/install_options.py`). `up` and quickstart
+derive them from it, and the installation-mode contract tests check them.
+
 Without publication, `up` leaves it off by default and refuses an explicit
 `install.admissionFeedback: true`, before any change. The quickstart's
 `shadow` and `maintenance` profiles never publish, so they never comment.
