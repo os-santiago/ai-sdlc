@@ -161,3 +161,18 @@ test('a run without a module plan reads module plan unknown', () => {
   assert.strictEqual(progress.summary(f, translator('es')), '7 de 11 · plan de módulos desconocido');
   assert.strictEqual(progress.describe(f.milestones[7], translator('en'), (x) => x), 'Built · blocked: module plan unknown');
 });
+
+test('a delivered flow says whether its merged change reached production (#1580)', () => {
+  for (const lang of ['en', 'es']) {
+    const t = translator(lang);
+    const chip = (flow) => progress.outcome(flow, t);
+    assert.deepStrictEqual(chip({ outcome: 'delivered' }), ['delivered', t('fx.out.delivered')]);
+    assert.deepStrictEqual(chip({ outcome: 'delivered', production: 'delivered-to-production' }), ['delivered', t('fx.out.production')]);
+    assert.deepStrictEqual(chip({ outcome: 'delivered', production: 'delivery-in-progress' }), ['inflight', t('fx.out.delivering')]);
+    assert.deepStrictEqual(chip({ outcome: 'delivered', production: 'delivery-stopped' }), ['failed', t('fx.out.deliverystopped')]);
+    assert.deepStrictEqual(chip({ outcome: 'delivered', production: 'something-new' }), ['delivered', t('fx.out.delivered')]);
+    assert.deepStrictEqual(chip({ outcome: 'failed' }), ['failed', t('fx.out.failed')]);
+    assert.deepStrictEqual(chip({ outcome: 'in-progress', state: 'blocked' }), ['blocked', t('fx.out.inprogress')]);
+    assert.deepStrictEqual(chip({ outcome: 'in-progress', state: 'working' }), ['inflight', t('fx.out.inprogress')]);
+  }
+});

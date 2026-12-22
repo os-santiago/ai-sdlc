@@ -478,20 +478,33 @@ def gateway_configuration(deployments):
                 continue
             env = {v.get('name'): v.get('value') for v in container.get('env') or [] if 'value' in v}
             if 'AI_SDLC_MODEL_UPSTREAM_URL' not in env:
-                configured[name] = {'adapter': 'agent-cli'}
+                # A private CA flag is kept even without a URL (drift): any
+                # gateway declaring one skips the host probe (#1594).
+                configured[name] = dict({'adapter': 'agent-cli'},
+                                        **({'privateCA': True} if PRIVATE_CA_ENV in env else {}))
                 continue
             configured[name] = {'adapter': env.get('AI_SDLC_MODEL_ADAPTER'), 'url': env.get('AI_SDLC_MODEL_UPSTREAM_URL'),
                                 'model': env.get('AI_SDLC_MODEL_UPSTREAM_MODEL'),
                                 'seconds': env.get('AI_SDLC_MODEL_UPSTREAM_SECONDS'),
                                 'directAnswers': env.get('AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS') == 'true',
-                                'credential': CREDENTIAL_FILE_ENV in env}
+                                # omitSamplingParameters (#1603): the host probe sends what the gateways send.
+                                'omitSamplingParameters': env.get(OMIT_SAMPLING_ENV) == 'true',
+                                'credential': CREDENTIAL_FILE_ENV in env,
+                                # A private CA bundle (#1594) the doctor does not read.
+                                'privateCA': PRIVATE_CA_ENV in env}
     return configured
 
 
+PRIVATE_CA_ENV = 'AI_SDLC_MODEL_UPSTREAM_CA_FILE'
+OMIT_SAMPLING_ENV = 'AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING'
+PRIVATE_CA = 'model-upstream-private-ca'
 TARGET_MISMATCH = 'model-upstream-target-mismatch'
 TARGET_UNSAFE = 'model-upstream-target-unsafe'
 SKIP_REMEDIES = {
     install_model_probe.CREDENTIAL_UNAVAILABLE: 'pass --model-credential-file to probe it from the host',
+    PRIVATE_CA: ('the gateways trust only the installation\'s private CA bundle (ConfigMap '
+                 'ai-sdlc-model-upstream-ca), which the doctor does not read, so a host probe would not test the same '
+                 'trust; the gateways\' startup benchmark checks the endpoint from the cluster'),
     TARGET_MISMATCH: ('the gateways call another url or model than the installation recorded; review the worker and '
                       'verifier Deployments, then ' + LOCAL_REMEDY),
     TARGET_UNSAFE: ('the gateways call an endpoint outside the reviewed forms (HTTPS to a DNS name, or plain HTTP to '
@@ -514,8 +527,17 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     live Deployment, which someone able to patch it could redirect: it must
     be one of the reviewed endpoint forms (TARGET_UNSAFE otherwise), and the
     operator's credential is sent only when url and model also equal the
-    installation record (TARGET_MISMATCH otherwise)."""
-    upstreams = {(c['url'], c['model']): c for c in configured.values() if c.get('url')}
+    installation record (TARGET_MISMATCH otherwise). A private CA bundle,
+    recorded by the installation (modelUpstreamCA) or declared by ANY live
+    gateway, skips the probe before anything is read or sent: the host
+    would probe with its system trust, not the reviewed bundle, and a live
+    gateway missing the CA flag (drift) must not make it look public."""
+    if (record or {}).get('modelUpstreamCA') or any(c.get('privateCA') for c in configured.values()):
+        return {'status': 'skipped', 'reason': PRIVATE_CA}
+    # Gateways that share url and model but differ on omitSamplingParameters
+    # send different requests: one probe cannot stand for both (#1603).
+    upstreams = {(c['url'], c['model'], bool(c.get('omitSamplingParameters'))): c
+                 for c in configured.values() if c.get('url')}
     if not upstreams:
         return {'status': 'skipped', 'reason': 'model-upstream-not-configured'}
     if len(upstreams) != 1:
@@ -525,6 +547,9 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     target = {'url': upstream['url'], 'model': upstream['model'],
               'seconds': int(seconds) if isinstance(seconds, str) and seconds.isdigit() else None,
               'directAnswers': bool(upstream.get('directAnswers'))}
+    if upstream.get('omitSamplingParameters'):
+        # The gateways never send temperature (#1603): neither does the probe.
+        target['omitSamplingParameters'] = True
     if not install_model_probe.safe_target(target['url']):
         return {'status': 'skipped', 'reason': TARGET_UNSAFE}
     credential = None

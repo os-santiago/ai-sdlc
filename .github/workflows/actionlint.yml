@@ -25,3 +25,7 @@ jobs:
         run: |
           python3 tools/check_apt_retries.py
           python3 -m unittest discover -s tools -p test_check_apt_retries.py -v
+      - name: Check that every Python test file runs in a workflow (issue #1599)
+        run: |
+          python3 tools/check_orphaned_tests.py
+          python3 -m unittest discover -s tools -p test_check_orphaned_tests.py -v

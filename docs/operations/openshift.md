@@ -37,7 +37,9 @@ generate code with a model, so `up` refuses a configuration without
 `install.modelUpstream` before it changes anything. Point it at your team's
 endpoint document, and `install.modelCredentialFile` at its token file:
 [Bring your own model endpoint](bring-your-own-model.md). To rotate the
-token, run `up --refresh-model-credential`. The remote model bridge and
+token, run `up --refresh-model-credential`. An endpoint whose certificate
+comes from a private (internal) CA also needs `install.modelUpstreamCaFile`
+([Private CA](bring-your-own-model.md#private-ca-internal-endpoints)). The remote model bridge and
 `modelBridge` below are a development convenience, not the path for teams.
 
 **First issue.** Once `up` reports the console, create the `ai-sdlc:shadow`
@@ -359,6 +361,16 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      condition) that still leaves any node in `waitingToInstall` or
      `failedToInstall` for 120 seconds stops the wait at once, with the
      remedy. This mode requires `install.runtimeClass: kata`.
+
+     The operator's CSV reaches `Succeeded` shortly before its validating
+     webhook serves, so a KataConfig create that the API server refuses
+     because it cannot call the webhook (`failed calling webhook`) is retried
+     for up to 300 seconds; any refusal names the object and shows kubectl's
+     error. On single-node OpenShift (one control-plane node, which the
+     rollout selects), the rollout reboots the only control-plane node and
+     the API server is unreachable for several minutes: up reports the outage
+     and keeps waiting through it within `timeouts.kataSeconds`, instead of
+     failing on the first unreachable read.
 
      The OpenShift sandboxed containers 1.13 KataConfig accepts
      `kataConfigPoolSelector` changing after creation (its admission webhook

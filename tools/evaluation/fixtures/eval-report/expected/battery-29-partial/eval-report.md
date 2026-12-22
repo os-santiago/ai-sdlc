@@ -79,7 +79,7 @@ In progress when observed: os-santiago/ai-sdlc-sample#195.
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | 2026-11-25-evaluation-battery-29.json | `sha256:9a3effe5d45789a633626ffd44e6ad577ad388cc93be656df8fed197564b256d` |
-| factory | battery-29-partial-factory.json | `sha256:463b548911fdddcc627f100559c5b551bc0c31ebe896ded11ada8db206658e54` |
+| factory | battery-29-partial-factory.json | `sha256:e544b5693e7ba37deef53ea7c639bc3c1c141c9fa12b209dd199f09d8223e600` |
 | work | battery-29-partial-work.json | `sha256:45e686bb6040a7a723383e881d0a4adead2ba39598f07c0abbc8e211de13676a` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

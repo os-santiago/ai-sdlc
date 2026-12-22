@@ -1,0 +1,87 @@
+2026-12-03T18:41:14.0927593Z Cache restored from key: setup-java-Linux-x64-maven-37ab3d5bbe056b116c85f4264902e091a42f2e8d8bdb0d924c98d9967a8c675a
+2026-12-03T18:41:14.1169834Z ##[group]Run ./mvnw -B clean verify -pl rest-villains,rest-heroes \
+2026-12-03T18:42:42.8549377Z ║     libflite_cmu_time_awb.so.1                       ║
+2026-12-03T18:42:42.8550273Z ║     libflite_cmu_us_awb.so.1                         ║
+2026-12-03T18:42:42.8551081Z ║     libflite_cmu_us_kal16.so.1                       ║
+2026-12-03T18:42:42.8551857Z ║     libflite_cmu_us_kal.so.1                         ║
+2026-12-03T18:42:42.8552530Z ║     libflite_cmu_us_rms.so.1                         ║
+2026-12-03T18:42:42.8553099Z ║     libflite_cmu_us_slt.so.1                         ║
+2026-12-03T18:42:42.8553737Z ║     libavif.so.16                                    ║
+2026-12-03T18:42:42.8554352Z ║     libharfbuzz-icu.so.0                             ║
+2026-12-03T18:42:42.8554976Z ║     libwayland-server.so.0                           ║
+2026-12-03T18:42:42.8555813Z ║     libmanette-0.2.so.0                              ║
+2026-12-03T18:42:42.8556425Z ║     libhyphen.so.0                                   ║
+2026-12-03T18:42:42.8557084Z ║     libsecret-1.so.0                                 ║
+2026-12-03T18:42:42.8557982Z ║     libwoff2dec.so.1.0.2                             ║
+2026-12-03T18:42:42.8558701Z ║     libGLESv2.so.2                                   ║
+2026-12-03T18:42:42.8559285Z ║     libx264.so                                       ║
+2026-12-03T18:42:42.8559864Z ╚══════════════════════════════════════════════════════╝
+2026-12-03T18:42:42.8560733Z     at validateDependenciesLinux (/tmp/playwright-java-8718158892188386169/package/lib/coreBundle.js:27624:9)
+2026-12-03T18:42:42.8561640Z     at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+2026-12-03T18:42:42.8562640Z     at async Registry._validateHostRequirements (/tmp/playwright-java-8718158892188386169/package/lib/coreBundle.js:29051:18)
+2026-12-03T18:42:42.8563771Z     at async Registry._validateHostRequirementsForExecutableIfNeeded (/tmp/playwright-java-8718158892188386169/package/lib/coreBundle.js:29173:11)
+2026-12-03T18:42:42.8565098Z     at async Registry.validateHostRequirementsForExecutablesIfNeeded (/tmp/playwright-java-8718158892188386169/package/lib/coreBundle.js:29162:11)
+2026-12-03T18:42:42.8566367Z     at async installBrowsers (/tmp/playwright-java-8718158892188386169/package/lib/coreBundle.js:67954:5)
+2026-12-03T18:42:42.8567299Z     at async _Command.<anonymous> (/tmp/playwright-java-8718158892188386169/package/lib/coreBundle.js:69577:7)
+2026-12-03T18:42:43.7318498Z 2026-12-03 18:42:43,515 WARN  [org.hibernate.validator.internal.metadata.aggregated.CascadingMetaDataBuilder] (main) HV000271: Using `@Valid` on a container (java.util.List) is deprecated. You should apply the annotation on the type argument(s). Affected element: HeroesResource#replaceAllHeroes(List)
+2026-12-03T18:42:43.7327838Z 2026-12-03 18:42:43,546 WARN  [org.hibernate.validator.internal.metadata.aggregated.CascadingMetaDataBuilder] (main) HV000271: Using `@Valid` on a container (java.util.List) is deprecated. You should apply the annotation on the type argument(s). Affected element: HeroesResource#replaceAllHeroes(List)
+2026-12-03T18:42:43.9217750Z 2026-12-03 18:42:43,915 INFO  [io.quarkus] (main) rest-heroes 1.0 on JVM (powered by Quarkus 3.40.1) started in 0.510s. Listening on: http://0.0.0.0:42347
+2026-12-03T18:42:43.9226600Z 2026-12-03 18:42:43,916 INFO  [io.quarkus] (main) Profile test activated. 
+2026-12-03T18:42:43.9236855Z 2026-12-03 18:42:43,916 INFO  [io.quarkus] (main) Installed features: [cdi, compose, config-yaml, hibernate-orm, hibernate-reactive, hibernate-reactive-panache, hibernate-validator, jacoco, kotlin, kubernetes, micrometer, observability, opentelemetry, pact-provider, playwright, qute, reactive-pg-client, rest, rest-jackson, rest-qute, smallrye-context-propagation, smallrye-health, smallrye-openapi, swagger-ui, vertx]
+2026-12-03T18:42:44.0327790Z 2026-12-03 18:42:43,994 DEBUG [io.quarkus.sample.superheroes.hero.service.HeroService] (vert.x-eventloop-thread-2) Getting all heroes
+2026-12-03T18:42:45.2357816Z 2026-12-03 18:42:45,210 DEBUG [io.quarkus.sample.superheroes.hero.service.HeroService] (vert.x-eventloop-thread-2) Getting all heroes
+2026-12-03T18:42:47.7384883Z 2026-12-03 18:42:47,662 DEBUG [io.quarkus.sample.superheroes.hero.service.HeroService] (vert.x-eventloop-thread-2) Getting all heroes
+2026-12-03T18:42:48.5827876Z [INFO] ---io.quarkus.sample.superheroes.hero.rest.UIResourceTests - 32.59 s
+2026-12-03T18:42:48.5844418Z [INFO]    +-- [OK] correctTable - 1.247 s
+2026-12-03T18:42:48.5845563Z [INFO]    +-- [XX] tableFilters - 2.441 s
+2026-12-03T18:42:48.5846599Z [INFO] [*] tableFilters
+2026-12-03T18:42:48.5847234Z [INFO] 
+2026-12-03T18:42:48.5847740Z [INFO] Stack trace
+2026-12-03T18:42:48.5848508Z [INFO] org.opentest4j.AssertionFailedError: 
+2026-12-03T18:42:48.5849069Z 
+2026-12-03T18:42:48.5849431Z expected: 1
+2026-12-03T18:42:48.5850026Z  but was: 100
+2026-12-03T18:42:48.5850969Z 	at io.quarkus.sample.superheroes.hero.rest.UIResourceTests.getAndVerifyTable(UIResourceTests.java:150)
+2026-12-03T18:42:48.5852788Z 	at io.quarkus.sample.superheroes.hero.rest.UIResourceTests.tableFilters(UIResourceTests.java:86)
+2026-12-03T18:42:48.5853843Z 
+2026-12-03T18:42:48.5854159Z [INFO] 
+2026-12-03T18:42:48.5854680Z [INFO] Standard out
+2026-12-03T18:42:48.5855925Z 2026-12-03 18:42:45,210 DEBUG [io.quarkus.sample.superheroes.hero.service.HeroService] (vert.x-eventloop-thread-2) Getting all heroes
+2026-12-03T18:42:48.5857185Z [INFO]    '-- [OK] indexLoads - 0.955 s
+2026-12-03T18:42:55.4511898Z 2026-12-03 18:42:55,361 INFO  [io.quarkus] (main) rest-heroes stopped in 6.789s
+2026-12-03T18:42:56.9360720Z [INFO] 
+2026-12-03T18:42:56.9361349Z [INFO] Results:
+2026-12-03T18:42:56.9362093Z [INFO] 
+2026-12-03T18:42:56.9368154Z [ERROR] Failures: 
+2026-12-03T18:42:56.9370593Z [ERROR]   UIResourceTests.tableFilters:86->getAndVerifyTable:150 
+2026-12-03T18:42:56.9371335Z expected: 1
+2026-12-03T18:42:56.9371855Z  but was: 100
+2026-12-03T18:42:56.9372304Z [INFO] 
+2026-12-03T18:42:56.9372901Z [ERROR] Tests run: 79, Failures: 1, Errors: 0, Skipped: 0
+2026-12-03T18:42:56.9373466Z [INFO] 
+2026-12-03T18:42:56.9375380Z [WARNING] Corrupted channel by directly writing to native stream in forked JVM 1. See FAQ web page and the dump file /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/rest-heroes/target/surefire-reports/2026-12-03T18-41-40_374-jvmRun1.dumpstream
+2026-12-03T18:42:56.9414915Z [INFO] ------------------------------------------------------------------------
+2026-12-03T18:42:56.9416205Z [INFO] Reactor Summary for Quarkus Sample :: Super-Heroes :: Heroes Microservice 1.0:
+2026-12-03T18:42:56.9417084Z [INFO] 
+2026-12-03T18:42:56.9419968Z [INFO] Quarkus Sample :: Super-Heroes :: Villains Microservice SKIPPED
+2026-12-03T18:42:56.9421380Z [ERROR] Quarkus Sample :: Super-Heroes :: Heroes Microservice FAILURE [01:32 min]
+2026-12-03T18:42:56.9422247Z [INFO] ------------------------------------------------------------------------
+2026-12-03T18:42:56.9422885Z [ERROR] BUILD FAILURE
+2026-12-03T18:42:56.9423514Z [INFO] ------------------------------------------------------------------------
+2026-12-03T18:42:56.9424165Z [INFO] Total time:  01:36 min
+2026-12-03T18:42:56.9424795Z [INFO] Finished at: 2026-12-03T18:42:56Z
+2026-12-03T18:42:56.9425553Z [INFO] ------------------------------------------------------------------------
+2026-12-03T18:42:56.9475696Z [ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.6.0:test (default-test) on project rest-heroes: There are test failures.
+2026-12-03T18:42:56.9476799Z [ERROR] 
+2026-12-03T18:42:56.9477846Z [ERROR] See /home/runner/work/quarkus-super-heroes/quarkus-super-heroes/rest-heroes/target/surefire-reports for the individual test results.
+2026-12-03T18:42:56.9478974Z [ERROR] See dump files (if any exist) [date].dump, [date]-jvmRun[N].dump and [date].dumpstream.
+2026-12-03T18:42:56.9479841Z [ERROR] -> [Help 1]
+2026-12-03T18:42:56.9480215Z [ERROR] 
+2026-12-03T18:42:56.9480622Z [ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+2026-12-03T18:42:56.9481252Z [ERROR] Re-run Maven using the -X switch to enable full debug logging.
+2026-12-03T18:42:56.9481669Z [ERROR] 
+2026-12-03T18:42:56.9482143Z [ERROR] For more information about the errors and possible solutions, please read the following articles:
+2026-12-03T18:42:56.9482883Z [ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoFailureException
+2026-12-03T18:42:57.0075768Z ##[error]Process completed with exit code 1.
+2026-12-03T18:42:57.0295517Z Post job cleanup.
+2026-12-03T18:42:57.1248900Z Post job cleanup.

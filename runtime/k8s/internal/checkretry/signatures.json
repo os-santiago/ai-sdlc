@@ -1,6 +1,6 @@
 {
-  "version": "ai-sdlc.check-infra-signatures/v2",
-  "description": "Infrastructure signatures of a failed required check's job log (issue #1358). Only the failed step's own section is matched: every line of the step up to its first ##[error] annotation, bounded by the bytes read (checkretry.MaxLogBytes), so an earlier step or a line after the failure never counts. A log line matches a signature when every allOf pattern of one of its alternatives matches that line and no noneOf pattern does; a killedStep signature matches only a log whose step never reported its process exit. A failed required check is an infrastructure failure only when its section matches one; any other failure keeps the required-check-failed refusal, and a re-run that fails again is refused as required-check-failed too. A pull that recovered before a real failure of the same step still matches (the section is bounded by bytes, not cut by lines): the trade-off is one extra re-run of the head, and the re-run's own failure is refused like any other. The job log also holds the candidate's own output (test logs, HTTP traces), so every alternative is anchored to the context of the platform's tools: a registry host or registry API path, a Docker daemon or BuildKit image resolution, a runner error annotation, or a Maven or Gradle repository transfer, and a loopback or private host (a service of the candidate's own build or compose file) never matches. A status line alone (429, 401, 5xx) never matches. Patterns are Go RE2 regular expressions. Changing this table changes the version.",
+  "version": "ai-sdlc.check-infra-signatures/v3",
+  "description": "Infrastructure signatures of a failed check's job log (issue #1358; v3: issues #1589 and #1502). The merge controller matches the failed required checks and, under strictChecks, the failed checks that are not required. Only the failed step's own section is matched: every line of the step up to its first ##[error] annotation, bounded by the bytes read (checkretry.MaxLogBytes), so an earlier step or a line after the failure never counts. A log line matches a signature when every allOf pattern of one of its alternatives matches that line and no noneOf pattern does; a killedStep signature matches only a log whose step never reported its process exit. A failed required check is an infrastructure failure only when its section matches one; any other failure keeps the required-check-failed refusal, and a re-run that fails again is refused as required-check-failed too. A pull that recovered before a real failure of the same step still matches (the section is bounded by bytes, not cut by lines): the trade-off is one extra re-run of the head, and the re-run's own failure is refused like any other. The job log also holds the candidate's own output (test logs, HTTP traces), so every alternative is anchored to the context of the platform's tools: a registry host or registry API path, a Docker daemon or BuildKit image resolution, a runner error annotation, or a Maven or Gradle repository transfer, and a loopback or private host (a service of the candidate's own build or compose file) never matches. A status line alone (429, 401, 5xx) never matches. Patterns are Go RE2 regular expressions. Changing this table changes the version.",
   "signatures": [
     {
       "id": "registry-rate-limit",
@@ -61,12 +61,12 @@
     },
     {
       "id": "artifact-transfer",
-      "description": "Maven or Gradle could not download an artifact from its repository because of a connection error or a server error (5xx) of the repository. A missing artifact (not found, 404) or a refused credential is a defect of the candidate and does not match. A loopback or private host (localhost, 127.0.0.0/8, [::1], host.docker.internal, 10/8, 172.16/12, 192.168/16) never matches.",
+      "description": "Maven or Gradle could not download an artifact from its repository because of a connection error, the repository's rate limit (429, such as Maven Central's Too Many Requests on a shared runner IP) or a server error (5xx) of the repository; or a Maven wrapper script (mvnw, which the CodeQL autobuild also runs) could not fetch the Apache Maven distribution from Maven Central. A missing artifact (not found, 404) or a refused credential is a defect of the candidate and does not match. A loopback or private host (localhost, 127.0.0.0/8, [::1], host.docker.internal, 10/8, 172.16/12, 192.168/16) never matches; the wrapper alternative names only Maven Central's distribution path.",
       "anyOf": [
         {
           "allOf": [
             "(?i)\\bcould not transfer artifact \\S+ from/to \\S+ \\(https?://[^)\\s]+\\)",
-            "(?i)(connection reset|connection refused|connect timed out|connection timed out|read timed out|remote host terminated the handshake|status code: 5[0-9][0-9]\\b|\\b5[0-9][0-9] (internal server error|bad gateway|service unavailable|gateway time-?out)\\b)"
+            "(?i)(connection reset|connection refused|connect timed out|connection timed out|read timed out|remote host terminated the handshake|status code: (429|5[0-9][0-9])\\b|http status: (429|5[0-9][0-9])\\b|\\b429 too many requests\\b|\\b5[0-9][0-9] (internal server error|bad gateway|service unavailable|gateway time-?out)\\b)"
           ],
           "noneOf": [
             "(?i)(\\blocalhost\\b|\\b127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\[::1\\]|\\bhost\\.docker\\.internal\\b|\\b10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}\\b)"
@@ -75,10 +75,15 @@
         {
           "allOf": [
             "(?i)\\bcould not (get|head) 'https?://[^']+'",
-            "(?i)\\breceived status code 5[0-9][0-9] from server\\b"
+            "(?i)\\breceived status code (429|5[0-9][0-9]) from server\\b"
           ],
           "noneOf": [
             "(?i)(\\blocalhost\\b|\\b127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\[::1\\]|\\bhost\\.docker\\.internal\\b|\\b10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}\\b)"
+          ]
+        },
+        {
+          "allOf": [
+            "(?i)\\b(wget|curl): failed to fetch https://(repo\\.maven\\.apache\\.org|repo1\\.maven\\.org)/maven2/org/apache/maven/apache-maven/[0-9][0-9a-z.-]*/apache-maven-[0-9][0-9a-z.-]*-bin\\.(zip|tar\\.gz)\\s*$"
           ]
         }
       ]

@@ -170,6 +170,11 @@ READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 # more than this budget plus one request.
 READ_RETRY_SECONDS = 90
 HELM_LIST_SECONDS = 60
+# An operator's CSV reaches Succeeded before its validating webhook serves:
+# the sandboxed containers operator's controller-manager, which serves the
+# KataConfig webhook, started about 20 s after its CSV did (#1605). A create
+# refused because the webhook could not be called is retried this long.
+WEBHOOK_UNAVAILABLE_SECONDS = 300
 KATA_WARNING = ('Deleting the KataConfig removes the kata runtime from the worker nodes: the Machine Config Operator '
                 'reverts and reboots every node of the selected pools, one at a time.')
 BACKUP_WARNING = ('Deleting ai-sdlc-runtime destroys the database backup PersistentVolumeClaim that Helm keeps '
@@ -217,7 +222,7 @@ _CIDR = re.compile(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}')
 
 # How a team brings its own model endpoint (the required model step).
 BYO_MODEL_GUIDE = 'docs/operations/bring-your-own-model.md'
-PATH_FIELDS = ('codexAuthFile', 'modelUpstream', 'modelCredentialFile', 'projectManifest')
+PATH_FIELDS = ('codexAuthFile', 'modelUpstream', 'modelCredentialFile', 'modelUpstreamCaFile', 'projectManifest')
 BOOLEAN_FLAGS = (('independentReview', '--independent-review'), ('publication', '--publication'), ('merge', '--merge'),
                  ('reviewRepair', '--review-repair'), ('reviewVerdictReask', '--review-verdict-reask'),
                  ('verificationRepair', '--verification-repair'), ('admissionFeedback', '--admission-feedback'),
@@ -518,6 +523,8 @@ def validate(config):
         raise ValueError('install.deliveryRegistry and install.deliveryApproval require install.delivery')
     if spec.get('modelCredentialFile') and not spec.get('modelUpstream'):
         raise ValueError('install.modelCredentialFile requires install.modelUpstream')
+    if spec.get('modelUpstreamCaFile') and not spec.get('modelUpstream'):
+        raise ValueError('install.modelUpstreamCaFile requires install.modelUpstream')
     if spec.get('productionUrl') and not spec.get('flowConsole'):
         raise ValueError('install.productionUrl requires install.flowConsole')
     if config.get('configureImageRegistry') and (registry or {}).get('mode') != 'internal':
@@ -1398,6 +1405,11 @@ def load(path, action='up'):
         default_manifest_output(resolved, path)
         if action == 'up':
             check_bootstrap_paths(resolved, path)
+    if action == 'up' and 'modelUpstreamCaFile' in resolved['install']:
+        # Validated before the operator credential bootstrap or any other
+        # effect (#1594); status and down never read it.
+        import install_model_upstream_ca
+        install_model_upstream_ca.read_bundle(resolved['install']['modelUpstreamCaFile'])
     return resolved
 
 
@@ -1721,7 +1733,10 @@ def plan_up(config):
                                   'KataConfig status.kataNodes.installed'],
                       'timeoutSeconds': limits['kataSeconds'],
                       'note': 'the KataConfig rolls a MachineConfig out to the nodes of its kataConfigPoolSelector, '
-                              'which reboot'})
+                              'which reboot; on single-node OpenShift that reboots the only control-plane node, and '
+                              'up waits through the API server outage within timeoutSeconds',
+                      'webhook': 'a create refused because the operator\'s admission webhook does not serve yet is '
+                                 'retried for up to %d s' % WEBHOOK_UNAVAILABLE_SECONDS})
     elif sandbox['mode'] == 'crun':
         steps.append({'step': 'crun-runtime-class', 'createIfAbsent': [objects['crunRuntimeClass']],
                       'warning': 'evaluation only: crun gives no kernel sandbox; candidate code shares the node kernel'})
@@ -1915,6 +1930,13 @@ IMAGE_REGISTRY_WARNING = ('The image registry patch is cluster-wide: every image
 
 # --- cluster access ---------------------------------------------------------
 
+class ApiUnavailable(ValueError):
+    """A read failed with a transient connectivity error (TRANSIENT_READ_ERRORS)
+    after its retries: the API server is unreachable, not refusing. A wait
+    that expects an outage (the reboot of a single-node control plane) treats
+    it as not yet; everywhere else it is a ValueError like any failed read."""
+
+
 class Cluster:
     """kubectl and helm bound to the configuration's kubeconfig and context."""
 
@@ -1964,8 +1986,10 @@ class Cluster:
             error = (result.stderr or '').strip()
             if "doesn't have a resource type" in error or 'no matches for kind' in error:
                 return None if name else []
-            raise ValueError('Cannot read ' + resource + (' ' + name if name else '') + ' (kubectl exit %d): %s'
-                             % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
+            failure = (ApiUnavailable if any(marker in error.lower() for marker in TRANSIENT_READ_ERRORS)
+                       else ValueError)
+            raise failure('Cannot read ' + resource + (' ' + name if name else '') + ' (kubectl exit %d): %s'
+                          % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
         if not (result.stdout or '').strip():
             return None if name else []
         document = json.loads(result.stdout)
@@ -1997,7 +2021,35 @@ class Cluster:
         return self.read(command, **options)
 
     def create(self, item):
-        self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item, sort_keys=True), capture_output=True)
+        """kubectl create of one object. A refusal raises with kubectl's
+        stderr (#1605): up creates no Secret through here (every object is a
+        reviewed, Secret-free manifest), so its stderr cannot echo secret
+        values; a Secret would keep the structural-only detail. A create
+        refused because an admission webhook could not be called (an
+        operator whose CSV just reached Succeeded while its webhook Service
+        has no ready endpoint yet) is retried within WEBHOOK_UNAVAILABLE_SECONDS
+        and never past the innermost wait's deadline: the API server rejected
+        the request, so nothing was created and a retry cannot duplicate it."""
+        meta = item.get('metadata') or {}
+        what = ' '.join(filter(None, (item.get('kind', 'object'),
+                                      '/'.join(filter(None, (meta.get('namespace'), meta.get('name')))))))
+        safe = item.get('kind') != 'Secret'
+        limit = min([self.clock() + WEBHOOK_UNAVAILABLE_SECONDS] + self.deadlines)
+        while True:
+            result = self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item, sort_keys=True),
+                              capture_output=True, check=False)
+            if result.returncode == 0:
+                return result
+            stderr = result.stderr if isinstance(result.stderr, str) else ''
+            if not webhook_unavailable(stderr) or self.clock() + POLL_SECONDS > limit:
+                break
+            print('admission webhook not serving yet, retrying the create of ' + what + ': '
+                  + _last_line(stderr if safe else install._structural_stderr(stderr)), file=sys.stderr, flush=True)
+            self.sleep(POLL_SECONDS)
+        detail = (stderr if safe else install._structural_stderr(stderr)) or ''
+        lines = [line.strip() for line in detail.strip().splitlines() if line.strip()][-install.FAILURE_DETAIL_LINES:]
+        raise ValueError('Cannot create ' + what + ' (kubectl exit %d): %s' % (
+            result.returncode, '\n'.join(lines)[-install.FAILURE_DETAIL_BYTES:] if lines else 'no detail'))
 
     def delete(self, resource, name, namespace=None):
         self.run(self.kubectl + ['delete', resource, name] + (['-n', namespace] if namespace else [])
@@ -2035,6 +2087,19 @@ class Cluster:
         if 'security.openshift.io/v1' not in (groups.stdout or '').split():
             raise ValueError('The selected cluster is not OpenShift (no security.openshift.io/v1 API)')
         return uid
+
+
+def webhook_unavailable(stderr):
+    """kubectl's stderr names an admission webhook the API server could not
+    call ('failed calling webhook': no endpoints, connection refused, a
+    timeout), never a webhook that answered and denied the request
+    ('admission webhook ... denied the request')."""
+    return 'failed calling webhook' in (stderr or '').lower()
+
+
+def _last_line(text):
+    lines = (text or '').strip().splitlines()
+    return lines[-1] if lines else '(detail withheld)'
 
 
 def record(item, action):
@@ -3150,7 +3215,8 @@ def plan_kata(cluster, config, cluster_uid):
     KataConfig up creates or corrects, or a refusal. The selector is checked
     against the nodes (desired_pool_selector); a present KataConfig with
     stuck nodes whose selector up does not change is refused."""
-    selector, note = desired_pool_selector(cluster, config)
+    nodes = cluster.get('nodes')
+    selector, note = desired_pool_selector(cluster, config, nodes)
     configs = cluster.get(KATA_CONFIG)
     current = configs[0] if configs else None
     owned = current is not None and is_up_owned(current, cluster_uid, config['cluster'])
@@ -3161,7 +3227,20 @@ def plan_kata(cluster, config, cluster_uid):
         if action == 'present':
             refuse_stuck_kata_config(cluster, config, current, owned)
     return {'selector': selector, 'note': note, 'current': current, 'owned': owned, 'currentSelector': current_selector,
-            'action': action}
+            'action': action, 'rebootsApiServer': reboots_api_server(nodes, selector)}
+
+
+def reboots_api_server(nodes, selector):
+    """True when the KataConfig rollout reboots the cluster's only
+    control-plane node (single-node OpenShift, controlPlaneTopology
+    SingleReplica): the kata MachineConfig goes to the master pool (no
+    selector) or the selector picks that node, and while it reboots the API
+    server is down for minutes (#1605). Several control-plane nodes reboot one
+    at a time and keep the API served."""
+    control_plane = [n for n in nodes if _control_plane(_meta(n).get('labels') or {})]
+    if len(control_plane) != 1:
+        return False
+    return selector is None or _selects(selector, _meta(control_plane[0]).get('labels') or {})
 
 
 def patch_pool_selector(cluster, current, current_selector, selector):
@@ -3261,10 +3340,30 @@ def ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan=None):
             print('WARNING: the present KataConfig ' + _meta(configs[0]).get('name', '') + ' (not created by up) has '
                   'kataConfigPoolSelector ' + json.dumps(current_selector, sort_keys=True) + ', not '
                   + json.dumps(selector, sort_keys=True) + '; up leaves it alone.', file=sys.stderr)
-    stuck_since = []
+    stuck_since, outage = [], []
+    reboots_api = kata_plan.get('rebootsApiServer', False)
+    if reboots_api:
+        print('NOTE: the KataConfig rollout reboots the only control-plane node: the API server is unavailable for '
+              'several minutes, and up keeps waiting through it (timeouts.kataSeconds: %d s)' % limits['kataSeconds'],
+              file=sys.stderr, flush=True)
 
     def kata():
-        state = kata_nodes(cluster)
+        try:
+            state = kata_nodes(cluster)
+        except ApiUnavailable as error:
+            # Single-node: the API outage is the reboot the rollout causes,
+            # so it counts as not yet within the kata wait's deadline.
+            if not reboots_api:
+                raise
+            if not outage:
+                outage.append(cluster.clock())
+                print('the API server is unavailable while the control-plane node reboots for the kata runtime; '
+                      'waiting', file=sys.stderr, flush=True)
+            return False, ('API server unavailable for %d s (the single control-plane node reboots for the kata '
+                           'runtime): %s' % (cluster.clock() - outage[0], _last_line(str(error))))
+        if outage:
+            print('the API server is back after %d s' % (cluster.clock() - outage[0]), file=sys.stderr, flush=True)
+            outage.clear()
         if not state['runtimeClass']:
             return False, 'RuntimeClass kata absent'
         if state['stuck'] and not state['inProgress']:
@@ -3308,7 +3407,7 @@ def _control_plane(labels):
     return 'node-role.kubernetes.io/master' in labels or 'node-role.kubernetes.io/control-plane' in labels
 
 
-def desired_pool_selector(cluster, config):
+def desired_pool_selector(cluster, config, nodes=None):
     """(selector or None, note): the kataConfigPoolSelector up wants, checked
     against the nodes before anything changes. The operator labels the
     workers the selector matches. On a compact or single-node cluster every
@@ -3318,7 +3417,7 @@ def desired_pool_selector(cluster, config):
     that matches no worker is refused."""
     selector = kata_pool_selector(config)
     configured = 'poolSelector' in config.get('operators', {}).get('sandbox', {})
-    nodes = cluster.get('nodes')
+    nodes = cluster.get('nodes') if nodes is None else nodes
     workers = [n for n in nodes if 'node-role.kubernetes.io/worker' in (_meta(n).get('labels') or {})]
     if any(_selects(selector, _meta(n).get('labels') or {}) for n in workers):
         return selector, None

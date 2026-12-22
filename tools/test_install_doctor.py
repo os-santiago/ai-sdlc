@@ -907,6 +907,16 @@ class DoctorTests(unittest.TestCase):
                                                'probe': answer({'status': 'reachable', 'httpStatus': 200})})
         self.assertEqual(checks['model-upstream']['reason'], 'model-upstream-reachable')
         self.assertIs(sent[0][0]['directAnswers'], True)
+        self.assertNotIn('omitSamplingParameters', sent[0][0])
+        # So does omitSamplingParameters (#1603): the probe omits temperature too.
+        for item in self.cluster[install.NAMESPACE]:
+            if item['metadata']['name'] == 'ai-sdlc-worker':
+                for container in item['spec']['template']['spec']['containers']:
+                    if container.get('name') == 'model-gateway':
+                        container['env'].append({'name': 'AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING', 'value': 'true'})
+        sent.clear()
+        self.diagnose(model_probe={'credential_file': None, 'probe': answer({'status': 'reachable', 'httpStatus': 200})})
+        self.assertIs(sent[0][0]['omitSamplingParameters'], True)
         # A credential only in the cluster Secret is never read: the probe is skipped.
         self.cluster = healthy_cluster()
         self.with_gateways(credential=True, pods=healthy)

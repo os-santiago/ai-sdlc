@@ -19,7 +19,10 @@
     "repairedDelivered": 0,
     "successRate": 1,
     "firstPassYield": 1,
-    "repairRecovery": null
+    "repairRecovery": null,
+    "inProduction": 0,
+    "deliveryInProgress": 0,
+    "deliveryStopped": 0
   },
   "failures": [],
   "flows": [

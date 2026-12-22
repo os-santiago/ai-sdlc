@@ -756,6 +756,111 @@ class ChartTests(unittest.TestCase):
         for rule in egress(kept_docs).values():
             self.assertIn({'to': [{'ipBlock': {'cidr': '10.89.0.1/32'}}], 'ports': [{'protocol': 'TCP', 'port': 18090}]}, rule)
 
+    def test_a_hosted_upstream_opens_every_listed_address_and_may_omit_sampling(self):
+        # #1603: an HTTPS name behind load-balanced DNS lists every address;
+        # one shared helper renders them into both gateway egress policies.
+        https = {'url': 'https://models.example.com/oai/v1/chat/completions', 'model': 'm', 'cidr': '', 'port': 443,
+                 'cidrs': ['10.89.0.11/32', '10.89.0.12/32', '10.89.1.0/24']}
+        review = {'enabled': True, 'configJSON': '{}'}
+
+        def egress(docs):
+            return {d['metadata']['name']: d['spec']['egress'] for d in docs if d['kind'] == 'NetworkPolicy'
+                    and d['metadata']['name'] in ('ai-sdlc-controller-egress', 'ai-sdlc-verifier-egress')}
+
+        def gateway_env(docs):
+            env = {}
+            for name in ('ai-sdlc-worker', 'ai-sdlc-verifier'):
+                pod = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == name)
+                container = next(c for c in pod['spec']['template']['spec']['containers'] if c['name'] == 'model-gateway')
+                env[name] = {e['name']: e.get('value') for e in container.get('env', [])}
+            return env
+        _, cli_docs = self.sandbox_docs({'review': review})
+        baseline = egress(cli_docs)
+        rendered, docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': https}, 'review': review})
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        rule = {'to': [{'ipBlock': {'cidr': c}} for c in https['cidrs']], 'ports': [{'protocol': 'TCP', 'port': 443}]}
+        rules = egress(docs)
+        self.assertEqual(set(rules), {'ai-sdlc-controller-egress', 'ai-sdlc-verifier-egress'})
+        for name, egress_rules in rules.items():
+            self.assertEqual([r for r in egress_rules if r not in baseline[name]], [rule], name)
+        # cidr and cidrs together: cidr first, a repeated entry once.
+        both, both_docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(
+            https, cidr='10.89.0.12/32')}, 'review': review})
+        self.assertEqual(both.returncode, 0, both.stderr)
+        expected = {'to': [{'ipBlock': {'cidr': c}} for c in ('10.89.0.12/32', '10.89.0.11/32', '10.89.1.0/24')],
+                    'ports': [{'protocol': 'TCP', 'port': 443}]}
+        for name, egress_rules in egress(both_docs).items():
+            self.assertEqual([r for r in egress_rules if r not in baseline[name]], [expected], name)
+        # The sampling switch renders only when set, on both gateways.
+        for env in gateway_env(docs).values():
+            self.assertNotIn('AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING', env)
+            self.assertEqual(env['AI_SDLC_MODEL_UPSTREAM_URL'], https['url'])
+        omitted, omitted_docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(
+            https, omitSamplingParameters=True)}, 'review': review})
+        self.assertEqual(omitted.returncode, 0, omitted.stderr)
+        for env in gateway_env(omitted_docs).values():
+            self.assertEqual(env['AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING'], 'true')
+        # The schema bounds the list.
+        for bad in (['10.89.0.11/32'] * 2, ['10.89.0.%d/32' % n for n in range(9)], [''], 'not-a-list',
+                    ['8.8.8.8/32'], ['10.89.0.11'], ['2001:db8::1/128']):
+            refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(https, cidrs=bad)}})
+            self.assertNotEqual(refused.returncode, 0, bad)
+
+    def test_a_private_ca_bundle_reaches_only_the_model_gateways_read_only(self):
+        # #1594: the bundle renders one ConfigMap, mounted read-only into the
+        # two model-gateway containers only, with its digest on both pod
+        # templates (a rotation rolls them). Without it nothing changes.
+        pem = '-----BEGIN CERTIFICATE-----\nTUlJQ0FBQUE=\n-----END CERTIFICATE-----\n'
+        https = {'url': 'https://models.example.com/v1/chat/completions', 'model': 'm', 'cidr': '', 'port': 443}
+        review = {'enabled': True, 'configJSON': '{}'}
+        digest = hashlib.sha256(pem.encode()).hexdigest()
+        rendered, docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(https, caBundle=pem)},
+                                            'review': review})
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        maps = [d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'ai-sdlc-model-upstream-ca']
+        self.assertEqual(len(maps), 1)
+        self.assertEqual(maps[0]['data'], {'ca.crt': pem})
+        self.assertEqual(maps[0]['metadata']['namespace'], 'ai-sdlc-runtime')
+        self.assertEqual(maps[0]['metadata']['annotations']['ai-sdlc.io/model-upstream-ca-sha256'], digest)
+        mounted = []
+        for deployment in (d for d in docs if d['kind'] == 'Deployment'):
+            template = deployment['spec']['template']
+            pod = template['spec']
+            volumes = {v['name']: v for v in pod.get('volumes', [])}
+            for container in pod['containers'] + pod.get('initContainers', []):
+                for mount in container.get('volumeMounts', []):
+                    if mount['name'] == 'model-upstream-ca':
+                        mounted.append((deployment['metadata']['name'], container['name']))
+                        self.assertTrue(mount['readOnly'])
+                        self.assertEqual(mount['mountPath'], '/var/run/ai-sdlc/model-upstream-ca')
+                        env = {e['name']: e.get('value') for e in container['env']}
+                        self.assertEqual(env['AI_SDLC_MODEL_UPSTREAM_CA_FILE'], '/var/run/ai-sdlc/model-upstream-ca/ca.crt')
+                        self.assertEqual(volumes['model-upstream-ca']['configMap'],
+                                         {'name': 'ai-sdlc-model-upstream-ca', 'defaultMode': 0o444,
+                                          'items': [{'key': 'ca.crt', 'path': 'ca.crt'}]})
+                        self.assertEqual(template['metadata']['annotations']['checksum/model-upstream-ca'], digest)
+        self.assertEqual(sorted(mounted), [('ai-sdlc-verifier', 'model-gateway'), ('ai-sdlc-worker', 'model-gateway')])
+        self.assertEqual(rendered.stdout.count('AI_SDLC_MODEL_UPSTREAM_CA_FILE'), 2)
+        # Absent (the default), nothing renders: no ConfigMap, variable, mount or annotation.
+        plain, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': https}, 'review': review})
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertNotIn('model-upstream-ca', plain.stdout)
+        self.assertNotIn('AI_SDLC_MODEL_UPSTREAM_CA_FILE', plain.stdout)
+        # The agent-cli adapter has no upstream: a stray bundle renders nothing.
+        cli, _ = self.sandbox_docs({'modelGateway': {'upstream': dict(https, caBundle=pem)}, 'review': review})
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertNotIn('model-upstream-ca', cli.stdout)
+        # Plain HTTP with a bundle is refused, and so is a value that is not PEM certificates.
+        plain_http = {'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'm', 'cidr': '10.89.0.1/32',
+                      'port': 18090, 'caBundle': pem}
+        refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': plain_http}, 'review': review})
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('caBundle requires an https://', refused.stderr)
+        for bad in ('not a certificate', pem + '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n',
+                    pem.replace('\n', '\r\n')):
+            refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(https, caBundle=bad)}})
+            self.assertNotEqual(refused.returncode, 0, bad)
+
     CONSOLE_ROUTE = {'enabled': True, 'group': 'ai-sdlc-console',
                      'proxyImage': 'registry.redhat.io/openshift4/ose-oauth-proxy@sha256:' + 'd' * 64,
                      # Endpoint addresses (policy is matched after DNAT), never the

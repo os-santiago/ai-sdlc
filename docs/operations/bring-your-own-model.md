@@ -26,9 +26,9 @@ a personal Codex CLI login can keep `install.codexAuthFile`.
 
 | Item | Requirement |
 |---|---|
-| API | OpenAI **Chat Completions**: `POST /v1/chat/completions` with streaming (`stream: true`, server-sent events) and `stream_options.include_usage`, OpenAI **tool calling** (`tools` in, `tool_calls` out), `max_tokens`, `temperature` and `tool_choice`. Token `usage` in the answer is recommended; without it, the counts are estimated. |
-| Endpoint URL | `https://HOST/v1/chat/completions`. `HOST` is one lowercase, fully qualified DNS name; the port is 443 only (`:443` may be written). There is no path prefix, query, fragment or user info. The other accepted form is `http://PRIVATE-ADDRESS:PORT/v1/chat/completions`, with a literal RFC 1918 or ULA address (see [Private HTTP](#private-http-endpoints)). |
-| Certificate | Valid for `HOST` and issued by a public CA in the gateway image's system trust store. A private or self-signed CA is not supported. Redirects are refused, and proxy variables are ignored. |
+| API | OpenAI **Chat Completions** (`POST .../chat/completions`) with streaming (`stream: true`, server-sent events) and `stream_options.include_usage`, OpenAI **tool calling** (`tools` in, `tool_calls` out), `max_tokens`, `temperature` and `tool_choice`. A model that refuses `temperature` is supported with `"omitSamplingParameters": true` (see [Sampling parameters](#sampling-parameters)). Token `usage` in the answer is recommended; without it, the counts are estimated. |
+| Endpoint URL | `https://HOST/PATH/chat/completions`, for example `https://HOST/v1/chat/completions` or, for a provider that serves under a prefix, `https://HOST/oai/v1/chat/completions`. `HOST` is one lowercase, fully qualified DNS name; the port is 443 only (`:443` may be written). The path ends in `/chat/completions` after at most 8 prefix segments of letters, digits and `. _ ~ -` (no empty, `.` or `..` segment, no percent-encoding). There is no query, fragment or user info. The other accepted form is `http://PRIVATE-ADDRESS:PORT/PATH/chat/completions`, with a literal RFC 1918 or ULA address (see [Private HTTP](#private-http-endpoints)). |
+| Certificate | Valid for `HOST` and issued by a public CA in the gateway image's system trust store. A certificate from a private (internal) CA needs its CA certificates declared explicitly: see [Private CA](#private-ca-internal-endpoints). Redirects are refused, and proxy variables are ignored. |
 | Authentication | `Authorization: Bearer <token>`, or none. The token is one line of printable ASCII, without spaces, up to 4096 bytes. Other header styles (`api-key`, `x-api-key`) need a proxy. |
 | Model name | The `model` value your endpoint expects: 1 to 128 characters from letters, digits and `. _ : / -`. |
 | Speed | The startup benchmark must derive a per-call timeout within `seconds` (default 300) for 16,384 prompt tokens plus 4,096 answer tokens (8,192 with `--generation-answer-tokens 8192`). With the defaults, that takes roughly 25 output tokens per second or more ([Startup benchmark](model-gateway-adapters.md#startup-benchmark)). |
@@ -45,12 +45,13 @@ service that meets the table above. The gateway also has a native
 
 | Provider | How |
 |---|---|
-| Any OpenAI-compatible service on HTTPS (LiteLLM, a vendor API, your own gateway) | Direct. The service must serve `/v1/chat/completions` at the root of its host. |
+| Any OpenAI-compatible service on HTTPS (LiteLLM, a vendor API, your own gateway) | Direct. Use the service's full Chat Completions URL, with or without a path prefix (`/v1/chat/completions`, `/oai/v1/chat/completions`). |
+| A hosted OpenAI-compatible provider behind a private CA, on load-balanced DNS | Direct: the prefixed URL, its CA with [Private CA](#private-ca-internal-endpoints), every private address its name resolves to in `cidr` (a list), and `"omitSamplingParameters": true` for a model that refuses `temperature`. Paced `429` answers with a short `Retry-After` are retried by the probe, the benchmark and every call. See [example (c)](#c-a-hosted-provider-behind-a-private-ca). |
 | vLLM | Direct, behind HTTPS with a public certificate. Start it with tool calling on (`--enable-auto-tool-choice --tool-call-parser <parser for your model>`) and `--api-key` for bearer authentication. For models that emit a reasoning trace, set `directAnswers: true`. |
 | OpenShift AI / KServe (vLLM runtime) | Through a Route whose certificate is publicly trusted. With token authentication, the bearer is a token the InferenceService accepts, for example a ServiceAccount token. An in-cluster Service is **not supported yet** ([#1305](https://github.com/os-santiago/ai-sdlc/issues/1305)); see [example (b)](#b-openshift-ai-or-vllm-in-the-cluster). |
 | OpenAI | Direct: `https://api.openai.com/v1/chat/completions`. Use a model that accepts `max_tokens`. Models that require `max_completion_tokens` instead fail with HTTP 400 ([#1306](https://github.com/os-santiago/ai-sdlc/issues/1306)). |
 | Anthropic | Direct, with the preset: `./install.sh model-upstream anthropic` (`https://api.anthropic.com/v1/chat/completions`). |
-| Azure OpenAI | Through an OpenAI-compatible proxy such as LiteLLM. Azure's paths (`/openai/deployments/...?api-version=...`, `/openai/v1/...`) and its `api-key` header do not match the fixed endpoint. |
+| Azure OpenAI | Through an OpenAI-compatible proxy such as LiteLLM. Azure's deployment URLs need an `api-version` query, which the endpoint form refuses, and its `api-key` header is not a bearer token. |
 | Google Gemini or Vertex AI | Through an OpenAI-compatible proxy. Their OpenAI-compatible paths differ (`/v1beta/openai/...`, `.../endpoints/openapi/...`), and Vertex AI uses short-lived OAuth tokens, which the proxy holds and refreshes. |
 | Ollama, llama.cpp, LM Studio | Direct, behind HTTPS with a public certificate, or as a [private HTTP endpoint](#private-http-endpoints). |
 
@@ -133,8 +134,9 @@ from a public CA:
 ```
 
 - If the Route's name resolves to a **private** address from the pods (an
-  internal ingress load balancer), put that one address in `cidr`, for
-  example `"cidr": "10.0.12.34/32"`. Only one address is accepted.
+  internal ingress load balancer), put that address in `cidr`, for
+  example `"cidr": "10.0.12.34/32"`. A name with several addresses lists them
+  all (see [Network](#network-egress-and-allowlists)).
 - With token authentication on the InferenceService, put the accepted token in
   the credential file. A token with an expiry must be
   [rotated](#rotate-the-token) before it expires.
@@ -143,6 +145,38 @@ from a public CA:
   configuration (not in the endpoint document, which refuses unknown fields),
   or pass `--skip-model-probe` to `./install.sh local`. The gateways' startup
   benchmark still checks the endpoint from inside the cluster.
+
+## (c) A hosted provider behind a private CA
+
+A hosted OpenAI-compatible provider reached over a VPN often combines four
+things: a path prefix, a certificate from the organization's CA,
+load-balanced DNS with several private addresses, and newer models that
+refuse `temperature`. One document covers them:
+
+```json
+{"adapter": "openai", "url": "https://models.internal.example/oai/v1/chat/completions",
+ "model": "team-model", "cidr": ["10.0.12.34/32", "10.0.12.35/32", "10.0.13.7/32"], "port": 443,
+ "seconds": 300, "directAnswers": false, "omitSamplingParameters": true,
+ "callSeconds": 330, "reviewCallSeconds": 170, "credentialSecret": ""}
+```
+
+With the preset: `./install.sh model-upstream openai-compatible --url
+https://models.internal.example/oai/v1/chat/completions --model team-model
+--cidr 10.0.12.34/32 --cidr 10.0.12.35/32 --cidr 10.0.13.7/32
+--omit-sampling-parameters`. Add its CA with `--model-upstream-ca-file`
+(`install.modelUpstreamCaFile`), see [Private CA](#private-ca-internal-endpoints).
+To list the addresses, resolve the name from a host on the same network as
+the cluster, for example `getent ahostsv4 models.internal.example`.
+
+### Sampling parameters
+
+`"omitSamplingParameters": true` (optional, default `false`) removes
+`temperature` from every request sent upstream: the installer's preflight
+probe, the gateways' startup benchmark and every generator and reviewer
+call apply the same rule (`runtime/k8s/tools/upstream_policy.py`). Use it
+for a model that answers `400 temperature is deprecated for this model` or
+similar. The chart sets `AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING=true` on both
+gateways only when it is on.
 
 ## Credentials
 
@@ -178,14 +212,127 @@ from a public CA:
 4. Revoke the old key. Calls that still use it fail with 401 until the
    gateways have rolled.
 
+## Private CA (internal endpoints)
+
+Some organizations serve their model endpoint inside the corporate network,
+for example an internal Models-as-a-Service reached over a VPN, with a
+certificate issued by the organization's own CA. The gateways reject such a
+certificate by default. Declare the CA explicitly:
+
+1. Get the CA certificates in PEM form from your PKI team or your
+   organization's published trust bundle. You need the CA that issued the
+   endpoint's certificate: its root, or the issuing intermediate. To see the
+   chain the endpoint presents (the issuer names, not a trust decision):
+
+   ```bash
+   openssl s_client -connect models.internal.example:443 -servername models.internal.example -showcerts </dev/null
+   ```
+
+   Do not take the trust anchor from that output on trust. Get it from a
+   source you already trust and compare its fingerprint
+   (`openssl x509 -in internal-ca.pem -noout -fingerprint -sha256`).
+
+2. Name the file next to the endpoint document:
+
+   ```json
+   "install": {"profile": "verification", "modelUpstream": "model/model-upstream.json",
+               "modelCredentialFile": "model/model-credential",
+               "modelUpstreamCaFile": "model/internal-ca.pem", "...": "..."}
+   ```
+
+   With `./install.sh plan` or `./install.sh local`, pass
+   `--model-upstream-ca-file model/internal-ca.pem`. The endpoint document
+   itself does not change, for example
+   `"url": "https://models.internal.example/v1/chat/completions"`. When the
+   name resolves to private addresses from the pods (typical behind a VPN),
+   put every one of them in `cidr`, as in
+   [example (c)](#c-a-hosted-provider-behind-a-private-ca).
+
+What the option does:
+
+- **Exclusive trust for this connection only.** The bundle replaces the
+  system trust store for the gateways' upstream connection and for the
+  installer's preflight probe. It is not added to the system store: the
+  endpoint is trusted only through the CA you declared, so a certificate from
+  any public CA is refused for it. No other connection, in the gateways or
+  anywhere else, changes its trust. Each certificate in the bundle is a trust
+  anchor, so declaring the issuing intermediate alone narrows trust further.
+- **Unchanged checks.** The certificate must still be valid for the URL's
+  host name. TLS 1.2 or later, no redirects, and no proxies still apply.
+- **Validated before any effect.** The file must be PEM text holding only
+  `CERTIFICATE` blocks, at most 16 certificates and 64 KiB, each an X.509
+  certificate with `basicConstraints CA:TRUE`, without duplicates. A private
+  key, any other PEM block, a server (non-CA) certificate, DER or other
+  content is refused with a message that names the problem and the
+  certificate's position, never the content. The model upstream must be
+  `https://`. `./install.sh plan` runs the same validation and reports the
+  bundle in `modelUpstream.caBundle`.
+- **Delivery.** The chart renders the bundle into the ConfigMap
+  `ai-sdlc-model-upstream-ca` in `ai-sdlc-runtime` (CA certificates are
+  public, so it is not a Secret). The ConfigMap is mounted read-only only into
+  the `model-gateway` containers of the worker and the verifier. Its SHA-256
+  is a pod-template annotation, so replacing the file and rerunning `up` (or
+  `local`) rolls the gateways. It is also recorded in `installation.json`:
+
+  ```json
+  "modelUpstreamCA": {"configMap": "ai-sdlc-model-upstream-ca", "sha256": "3f1c...", "certificates": 1}
+  ```
+
+- **Rotation.** Before the endpoint switches to a certificate from a new CA,
+  put both CAs in the file, rerun `up`, switch the endpoint, then remove the
+  old CA and rerun `up`. Removing `install.modelUpstreamCaFile` returns the
+  gateways to the system trust store.
+
+A gateway whose bundle is unreadable or invalid does not start. Its
+termination message is `model upstream CA bundle unavailable`.
+`./install.sh doctor --probe-model-upstream` does not read the bundle, so it
+skips its host probe with `model-upstream-private-ca`, and the gateways'
+startup benchmark checks the endpoint from the cluster.
+
+Not covered:
+
+- The model-upstream runtime switch and the release refresh upgrades
+  (`tools/*runtime_upgrade.py`) do not carry a bundle. Both refuse an
+  installation that recorded one, naming the bundle, instead of dropping
+  it; rerun `up` (or `local`) instead.
+- The vulnerability intake's optional model triage
+  ([vulnerability intake](../architecture/vulnerability-intake.md),
+  `triage-method=model`) trusts only the system store. Its renderer refuses
+  `--model-upstream-ca-file` and an upstream document that names a bundle.
+  `./install.sh` installs the intake with deterministic triage, which calls
+  no model, so the bundle does not apply there.
+- `./install.sh doctor` inspects kind installations only. On OpenShift it
+  reports `platform-not-supported`, so its model-upstream check, including
+  the `model-upstream-private-ca` skip, does not run there. In-cluster Services signed by the OpenShift
+service CA are tracked in
+[#1305](https://github.com/os-santiago/ai-sdlc/issues/1305).
+
 ## Network: egress and allowlists
 
 - **From the cluster.** Only the worker and verifier pods, which run the
   gateways, reach the model. For an HTTPS endpoint with `cidr` empty, they use
   the chart's existing rule: TCP 443 to any **public** address. Private,
   loopback, link-local and CGNAT ranges are excluded. A name that resolves to
-  a private address needs that one address in `cidr` (on 443). Names are
-  resolved through cluster DNS. The chart does not filter by name: to limit
+  a private address needs that address in `cidr` (on 443). A name behind
+  load-balanced DNS (several A records) needs **every** address: `cidr` then
+  takes a list of up to 8 distinct private addresses or small networks in
+  canonical form (IPv4 `/24` or narrower, IPv6 `/120` or narrower), for
+  example `"cidr": ["10.0.12.34/32", "10.0.12.35/32", "10.0.13.7/32"]`. The
+  chart renders every entry into the worker and verifier egress
+  NetworkPolicy (`modelGateway.upstream.cidrs`). An address left out is
+  dropped by the policy, and each connection then waits out its connect
+  timeout on it before trying the next address, so calls stall for tens of
+  seconds or fail. Before any request the installer resolves the name from
+  its host (within 5 s) and compares the answers with what the policy
+  admits: the listed networks, and public IPv4 addresses through the public
+  rule. When some answers fall outside, it warns
+  (`model-upstream-egress-mismatch`) and names them; when the document lists
+  addresses and none of the answers is admitted, it stops. An IPv6 answer
+  is admitted only by a listed IPv6 network. With `cidr` empty, private
+  answers (IPv4 or IPv6) only warn, since the host may resolve the name
+  differently from the cluster, and public IPv6 answers are not reported. `--skip-model-probe`
+  (`install.skipModelProbe`) also skips this check, for a host whose DNS
+  differs from the cluster's. Names are resolved through cluster DNS. The chart does not filter by name: to limit
   egress to your endpoint's name, use your cluster's own controls, such as an
   OpenShift `EgressFirewall` on `ai-sdlc-runtime`.
 - **At your endpoint.** If it admits callers by source address, allow the
@@ -202,6 +349,8 @@ A model on a private network outside the cluster, such as a GPU host in the
 same VPC, can use
 `http://10.0.5.20:8000/v1/chat/completions` with `"cidr": "10.0.5.20/32",
 "port": 8000`. The chart then opens exactly that address and port. Plain HTTP
+names one literal address, so its `cidr` is that one address (a one-entry
+list is accepted too). Plain HTTP
 encrypts neither the token nor the prompts, so use it only on an isolated
 network.
 
@@ -215,7 +364,8 @@ network.
 | `seconds` | 30 to 570 (default 300) | The ceiling of one upstream call. The benchmark derives the timeout actually used. |
 | `callSeconds` | max(60, `seconds` + 20) to 600 (default 330) | The generator's window per call. |
 | `reviewCallSeconds` | 60 to 180 (default 170) | The reviewer's window per call. |
-| Transient failures | Up to 5 retries inside the same call, while at least 30 s of its budget remain after the wait | Applies to 429, 502, 503, 504, 529 and connection failures (refused or reset, DNS, timeout). A `Retry-After` of up to 30 s is honoured (a longer one is not retried); otherwise the waits are about 2, 5, 10, 20 and 30 s with jitter (a 429's first wait is 2-5 s), so a bridge outage of about a minute is waited out. 401, 403 and 404 are never retried, and neither is a 400, except the size-bound 400 in the row above. |
+| Transient failures | Up to 5 retries inside the same call, while at least 30 s of its budget remain after the wait | Applies to 429, 502, 503, 504, 529 and connection failures (refused or reset, DNS, timeout). A `Retry-After` of up to 30 s is honoured (a longer one is not retried); otherwise the waits are about 2, 5, 10, 20 and 30 s with jitter (a 429's first wait is 2-5 s), so a bridge outage of about a minute is waited out. 401, 403 and 404 are never retried, and neither is a 400, except the size-bound 400 in the row above. The gateways' startup benchmark retries each of its calls the same way, and times only the attempt that answered: the waits never inflate the derived timeout. Its profile records them (`transientRetries`, `retryWaitSeconds`). |
+| Transient failures at install | The same statuses, `Retry-After` bound, backoff and 5 retries, while at least 5 s of the probe's 30-second window remain after the wait | The preflight probe retries a 429, 502, 503, 504 or 529 answer like the gateways do; a connection failure is reported at once, so a wrong address is named without waiting. The reported `seconds` excludes the waits; `retries` and `retryWaitSeconds` record them. |
 
 ## Verify
 
@@ -282,17 +432,18 @@ in a **call** (the gateway's `model-call` event, `reason` and
 |---|---|---|
 | 401 | No token, a wrong token, or a header style other than Bearer | Check the credential file; rotate with `--refresh-model-credential`. For `api-key` or `x-api-key` providers, put an OpenAI-compatible proxy in front. |
 | 403 | The key is valid but has no access to this model or project, or a source-address allowlist rejects the cluster | Grant model access; allow the cluster's and the installer host's egress addresses. |
-| 404 | Wrong `model` name, or the service does not serve `/v1/chat/completions` at the root of its host | Fix `model`; use a proxy for providers with other paths. |
-| 400 | The request shape is refused, for example `max_tokens`, `stream_options` or `tools` | Use a model and server with streaming and tool calling (vLLM: `--enable-auto-tool-choice`); see #1306. |
+| 404 | Wrong `model` name, or the URL is not the service's full Chat Completions path | Fix `model`; use the full path, with the provider's prefix if it has one (`/oai/v1/chat/completions`). |
+| 400 | The request shape is refused, for example `max_tokens`, `stream_options`, `tools` or `temperature` (`temperature is deprecated for this model`) | Use a model and server with streaming and tool calling (vLLM: `--enable-auto-tool-choice`); see #1306. For a model that refuses `temperature`, set `"omitSamplingParameters": true`. |
 | `streaming-unsupported` (probe) | A 400 named `stream` or `stream_options` | The gateway sends every call with `stream: true` and `stream_options.include_usage`; make the server or proxy accept them. A non-SSE answer is still read as buffered JSON, like the gateway reads it. |
 | `tool-calls-unsupported` (probe) | The answer's first tool call was not `read_file`, none was proposed, or a 400 declined tool calling (vLLM without the flag answers `"auto" tool choice requires --enable-auto-tool-choice`) | Enable tool calling on the server (vLLM: `--enable-auto-tool-choice --tool-call-parser <parser for the model>`), or use a model that supports tool calling. |
 | `parameter-unsupported` (probe) | A 400 named `max_tokens`, on either probe request | Use a model that accepts `max_tokens`; models that require `max_completion_tokens` instead are not supported. |
 | 413 | A proxy limits request bodies below 144 KiB | Raise the proxy's limit, or declare it as `maxRequestBytes`. Calls then compact older tool results, and only a request that still does not fit fails as `upstream-request-too-large`. |
-| 429 | Rate limit or quota | Raise the quota or concurrency for the number of gateways. A `Retry-After` of up to 30 s is honoured before each retry. |
+| 429 | Rate limit or quota | Raise the quota or concurrency for the number of gateways. A `Retry-After` of up to 30 s is honoured before each retry, by the probe, the benchmark and every call. A probe still refused after its retries says so: `(after 5 transient retries, ... s waited)`. |
+| `model-upstream-egress-mismatch` | The endpoint's name resolves (from the installer host) to addresses that `cidr` does not list | List every address in `cidr` (see [Network](#network-egress-and-allowlists)), or skip the check when the host's DNS differs from the cluster's. |
 | `timeout` (probe) or `deadline` (call) | The endpoint is unreachable, overloaded or too slow for the window | Check the address and firewalls. Raise `seconds` and `callSeconds` within their bounds, or use a faster model. |
 | `model-benchmark-failed: model too slow ...` | The derived timeout exceeds `seconds` | Use a faster model, or raise `seconds` (up to 570). |
 | `model-benchmark-failed: model did not propose a valid tool call` | Tool calling is off or unsupported | Enable tool calling on the server or choose another model. |
-| `tls` | Certificate not valid for the name, or from a private CA | Use a certificate from a public CA. |
+| `tls` | Certificate not valid for the name, from a private CA that is not declared, or, with a declared bundle, not issued by a CA in it | Use a certificate valid for the name. For a private (internal) CA, pass its CA certificates with `install.modelUpstreamCaFile` (`--model-upstream-ca-file`); with a bundle already set, include the CA that issued the server certificate (see [Private CA](#private-ca-internal-endpoints)). |
 | `name-resolution` | The installer host cannot resolve the name | Fix DNS, or skip the probe when only the cluster can resolve it (`install.skipModelProbe` on OpenShift, `--skip-model-probe` with `local`). |
 | `Exact reviewed model upstream document required: ...` or `... bounded settings: ...` | The document is invalid | The message names the missing, unknown or out-of-range field and its bound. |
 

@@ -1565,6 +1565,19 @@
               "type": "string",
               "maxLength": 64
             },
+            "cidrs": {
+              "description": "Optional further egress CIDRs of an https:// upstream whose name resolves to several private addresses (load-balanced DNS): every entry, with cidr, is rendered into the worker and verifier gateways' egress NetworkPolicy on port. The installer writes it from a list-valued cidr in the upstream document. See docs/operations/bring-your-own-model.md#private-ca-internal-endpoints.",
+              "type": "array",
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "description": "A CIDR in a private range (RFC 1918 or ULA); the installer checks the exact bounds.",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^((10|192\\.168|172\\.(1[6-9]|2[0-9]|3[01]))\\.[0-9.]+/[0-9]{1,2}|f[cd][0-9a-f]{0,2}:[0-9a-f:]*/[0-9]{1,3})$"
+              }
+            },
             "port": {
               "type": "integer",
               "minimum": 1,
@@ -1583,6 +1596,16 @@
             },
             "directAnswers": {
               "type": "boolean"
+            },
+            "omitSamplingParameters": {
+              "description": "Optional: never send sampling parameters (temperature) upstream, for models that refuse them. The installer's probe, the gateways' startup benchmark and every call honour it alike. See docs/operations/bring-your-own-model.md.",
+              "type": "boolean"
+            },
+            "caBundle": {
+              "description": "Optional PEM CA certificates for an https:// upstream with a certificate from a private CA. Rendered as the ConfigMap <fullname>-model-upstream-ca, mounted read-only into the worker and verifier model gateways, and used as the upstream connection's only trust pool. The installer validates it (--model-upstream-ca-file). See docs/operations/bring-your-own-model.md#private-ca-internal-endpoints.",
+              "type": "string",
+              "maxLength": 65536,
+              "pattern": "^(-----BEGIN CERTIFICATE-----\\n[A-Za-z0-9+/=\\n]+-----END CERTIFICATE-----\\n)*$"
             },
             "maxRequestBytes": {
               "description": "Optional largest request body the upstream accepts. The gateways compact earlier tool results to fit and never send more; they send at most 147456 bytes (144 KiB) in any case. See docs/operations/model-gateway-adapters.md#upstream-request-limits.",

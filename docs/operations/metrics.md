@@ -46,7 +46,7 @@ credentials or error text.
 | `ai_sdlc_stops_total` | counter | `component`, `loop`, `stage` | Each "stopped safely" log line |
 | `ai_sdlc_model_calls_total` | counter | `role`, `outcome` | Each model gateway call made by the broker |
 | `ai_sdlc_model_call_duration_seconds` | histogram | `role`, `outcome` | Duration of those calls |
-| `ai_sdlc_deliveries_total` | counter | `outcome` | Each claimed publication or merge attempt, each `required-check-failed` stop, and each `required-check-infra-retry` re-run (recorded without a claim) |
+| `ai_sdlc_deliveries_total` | counter | `outcome` | Each claimed publication or merge attempt, each `required-check-failed`, `non-required-check-infra-failure` and `non-required-check-failed` stop, and each `required-check-infra-retry` re-run (recorded without a claim) |
 | `ai_sdlc_publication_reconciliations_total` | counter | `effect`, `outcome` | Each read-only reconciliation of an uncertain publication effect |
 | `ai_sdlc_merge_reconciliations_total` | counter | `outcome` | Each read-only reconciliation of an uncertain merge effect |
 | `ai_sdlc_merge_attempts_exhausted_total` | counter | none | Publications whose last allowed merge attempt stopped before any send (at most once each; see below) |
@@ -55,7 +55,7 @@ credentials or error text.
 | `ai_sdlc_review_findings_dropped_total` | counter | none | Each committed review rejection recorded without its [enumerated findings](independent-review-controller.md#enumerated-findings) because the findings insert was refused (a verifier role provisioned before the 0086 grants) |
 | `ai_sdlc_merge_waiting` | gauge | `reason` | Published pull requests whose latest gate observation (within 30 minutes) waits on each blocker |
 | `ai_sdlc_merge_unresolved_review_threads` | gauge | none | Known unresolved review threads on those pull requests |
-| `ai_sdlc_merge_stranded_total` | counter | `reason` | Published pull requests the merge loop no longer selects because an upgrade changed what they were recorded under, counted once each by the first unmet part: `authority`, `intake`, `execution-profile`, `review-profile`, `review-configuration`, `recipe` ([stranded publications](merge-controller.md#stranded-publications)) |
+| `ai_sdlc_merge_stranded_total` | counter | `reason` | Published pull requests the merge loop no longer selects because an upgrade changed what they were recorded under, counted once each by the first unmet part: `authority`, `intake`, `execution-profile`, `review-profile`, `review-configuration`, `recipe` ([stranded publications](merge-controller.md#stranded-publications)); or `retried` for an earlier generation's pull request a retry replaced ([retried publications](merge-controller.md#retried-publications)) |
 | `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, `merged-outside` the controller, or `refusal-denied` (a required-check-failed stop the journal refused to record) |
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
 | `ai_sdlc_intake_held` | gauge | `reason` | Eligible issues the intake holds after its latest complete scan (see below) |
@@ -226,7 +226,13 @@ failed merge request without a claim (see the
 failed on infrastructure were re-run
 ([infrastructure retry](merge-controller.md#infrastructure-retry)); a re-run
 that fails again counts as `required-check-failed`, and its log line names
-`infra-retry-exhausted` with the signature. Idle cycles and standing quarantine are polled states, not
+`infra-retry-exhausted` with the signature. Under `strictChecks` it counts
+`non-required-check-infra-failure` and `non-required-check-failed`: a
+publication stopped because checks that are not required failed for good,
+on infrastructure that the head's one re-run could not clear, or with a
+real finding past the bounded wait
+([a check that is not required failed](merge-controller.md#a-check-that-is-not-required-failed));
+the re-run of such checks counts as `required-check-infra-retry`. Idle cycles and standing quarantine are polled states, not
 attempts, and are not counted.
 
 ### Publication reconciliations
