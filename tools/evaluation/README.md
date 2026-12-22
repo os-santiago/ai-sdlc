@@ -291,6 +291,44 @@ The same inputs give byte-identical output; the golden files under
 checked against the Go code by `TestEvalReportFixtures` in
 `runtime/k8s/internal/flowconsole`.
 
+## Regression trend
+
+`trend.py` computes the weekly regression battery's trend and applies the
+rules R1 to R6 of the [regression watch](../../docs/development/regression-watch.md#what-is-a-regression)
+(issue #1623). It reads run records (`ai-sdlc.regression-run/v1`, files named
+`run-record*.json`) found anywhere under a results directory, normally
+`docs/evidence/regression/<date>-<platform>/`.
+
+A run record holds the platform, the series id, the model cell, the corpus
+name and digest with its pinned baseline commit per role, the release and
+image lock digest, the budget, the installer flags digest, the wall time,
+the attempts' stop reasons, the eval_report scope blocks, and one case per
+corpus issue: its expectation, score, first-attempt score, attempts, final
+stop, lead time and its source, tokens, and transient upstream retries.
+Only `id`, `expect` and `scored` are required per case: a field a record
+does not hold reads as unknown, never as zero. A record holds no endpoint
+URL and no credential. `trend.py record` writes one from a run's joined
+reports, one `eval-report.json` per role:
+
+```bash
+python3 tools/evaluation/trend.py record --report eval-20261229a/go/report/eval-report.json \
+  --corpus tools/evaluation/corpus/v1/corpus.json --platform kind --series corpus-v1 \
+  --run-id 20261229a --date 2026-12-29 --attempts 2 \
+  --output docs/evidence/regression/2026-12-29-kind/run-record.json
+python3 tools/evaluation/trend.py analyze docs/evidence/regression --json trend.json --markdown trend.md
+```
+
+`analyze` groups the runs by platform and model cell, then by series, and
+reports per run the first-attempt rate and the rate within the budget with
+Wilson 95% intervals, the rolling 4-run window, the negative cases, the lead
+time median and 90th percentile, the median tokens per delivered case, the
+transient retries and the stop classes. The rules judge the newest accepted
+run of each platform and model cell's newest series; each is reported fired,
+clear or not evaluated, with its evidence. It exits 0 when no rule fired, 1
+on a regression (R1, R2 or R3), 3 on alerts only and 2 on an unreadable or
+inconsistent record. The golden scenarios under `fixtures/trend` are rebuilt
+with `AI_SDLC_UPDATE_TREND=1`.
+
 ## One command: the evaluation kit
 
 `kit.py` (`./install.sh eval --config eval.json`) drives all of the above

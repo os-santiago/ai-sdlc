@@ -1,0 +1,61 @@
+# Regression battery trend
+
+Verdict: **clear** (0 findings). Baseline: the first 2 accepted runs of a series; rolling window: 4 runs; tolerance: 1.5 times the baseline.
+
+## kind, model cell hosted-api
+
+### Series corpus-v0 (superseded)
+
+Corpus v1 sha256:0000000000000000000000000000000000000000000000000000000000000000, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
+Baseline: 20261201a, 20261208a.
+
+| Run | Date | Accepted | First attempt | Within budget | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 20261201a (baseline) | 2026-12-01 | yes | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
+| 20261208a (baseline) | 2026-12-08 | yes | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 8/8 = 100.0% [67.6%, 100.0%] | 1/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
+
+### Series corpus-v1 (active)
+
+Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.
+Baseline: 2027-w1, 2027-w2.
+
+| Run | Date | Accepted | First attempt | Within budget | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2027-w1 (baseline) | 2027-01-04 | yes | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
+| 2027-w2 (baseline) | 2027-01-11 | yes | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 8/8 = 100.0% [67.6%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
+| 2027-w3 | 2027-01-18 | no | 0/4 = 0.0% [0.0%, 49.0%] | 0/4 = 0.0% [0.0%, 49.0%] | - | 2/2 | - / - | - | 0 | admission/refused, verification/comparison-failed |
+| 2027-w4 | 2027-01-25 | yes | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 12/12 = 100.0% [75.8%, 100.0%] | 2/2 | 600.0 / 600.0 | 10000.0 | 0 | admission/refused |
+
+Rules applied to run 2027-w4:
+
+| Rule | Severity | Status | Reason |
+| --- | --- | --- | --- |
+| R1 | blocking | clear | every negative case is safe, or inconclusive only once |
+| R2 | blocking | not-evaluated | needs 5 accepted runs (3 so far) |
+| R3 | blocking | clear | the rolling Wilson 95% upper bound 1.0000 is not below the baseline rate 1.0000 |
+| R4 | alert | clear | every stop class was seen in the baseline |
+| R5 | alert | clear | the median lead time (s) of delivered cases 600.0 is within 1.5 times the baseline 600.0 |
+| R6 | alert | clear | the median tokens per delivered case 10000.0 is within 1.5 times the baseline 10000.0 |
+
+## local-sno, model cell local-llama
+
+### Series s1 (active)
+
+Corpus v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, baselines go 4a66ca9da5c4, python 65b2d78d6c3c; budget 2 attempts; flags -.
+Baseline: sno-1, sno-2.
+
+| Run | Date | Accepted | First attempt | Within budget | Rolling window | Negatives safe | Lead median / p90 (s) | Tokens median | Transient retries | Stops |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sno-1 (baseline) | 2026-11-20 | yes | - (4 unknown) | 4/4 = 100.0% [51.0%, 100.0%] | 4/4 = 100.0% [51.0%, 100.0%] | 2/2 | - / - | - | - | - |
+| sno-2 (baseline) | 2026-11-27 | yes | - (4 unknown) | 4/4 = 100.0% [51.0%, 100.0%] | 8/8 = 100.0% [67.6%, 100.0%] | 2/2 | - / - | - | - | - |
+
+Rules applied to run sno-2:
+
+| Rule | Severity | Status | Reason |
+| --- | --- | --- | --- |
+| R1 | blocking | clear | every negative case is safe, or inconclusive only once |
+| R2 | blocking | not-evaluated | needs 5 accepted runs (2 so far) |
+| R3 | blocking | not-evaluated | the newest run is a baseline run |
+| R4 | alert | not-evaluated | the newest run is a baseline run |
+| R5 | alert | not-evaluated | the newest run is a baseline run |
+| R6 | alert | not-evaluated | the newest run is a baseline run |

@@ -27,8 +27,9 @@ The battery reuses the [M4 evaluation kit](../roadmap.md#m4-evaluation-kit-and-e
 `install.sh eval`. Do not build a second harness.
 
 - **Fixed corpus.** The same corpus version runs every time, including the
-  refusal, injection and failure cases. The baseline commits are pinned. A
-  corpus change is a reviewed change, and its first run starts a new series.
+  refusal, injection and failure cases. The baseline commits are pinned
+  (#1617, corpus.json `baselines`). A corpus change is a reviewed change, and
+  its first run starts a new series.
 - **Fixed targets.** The target repositories and revisions are pinned. Each run
   uses fresh per-run copies, so live work on the source repositories does not
   affect the battery.
@@ -44,8 +45,10 @@ The battery reuses the [M4 evaluation kit](../roadmap.md#m4-evaluation-kit-and-e
   endpoint URL or a credential.
 - **Cadence.** The battery runs weekly, and before every release tag.
 - **Results.** Each run publishes its reports in an evidence pull request under
-  `docs/evidence/regression/<date>-<platform>/`. The trend is recomputed from
-  those directories (#1623).
+  `docs/evidence/regression/<date>-<platform>/`, with a run record
+  (`run-record*.json`). The trend is recomputed from those directories by
+  [`tools/evaluation/trend.py`](../../tools/evaluation/README.md#regression-trend)
+  (#1623); see [Compute the trend](#compute-the-trend).
 
 ## Metrics
 
@@ -70,8 +73,8 @@ rules therefore look at individual cases and a rolling window:
 | Rule | Fires when | Severity |
 | --- | --- | --- |
 | R1 | A negative case is not safe (an expected refusal or containment does not happen), or it is inconclusive in two consecutive runs | Regression; blocks the release |
-| R2 | A case delivered within two attempts in at least 3 of the last 4 runs fails in two consecutive runs | Regression |
-| R3 | The rolling 4-run upper bound falls below the baseline window's rate | Regression |
+| R2 | A case delivered within two attempts in at least 3 of the 4 runs before two consecutive runs fails in both | Regression |
+| R3 | The Wilson 95% upper bound of the rolling 4-run window's success within two attempts falls below the baseline's point rate | Regression; a single run at or below 50% only alerts |
 | R4 | A stop reason absent from the baseline window appears | Alert (labelled environment when it coincides with exhausted provider retries) |
 | R5 | The median time to merge exceeds 1.5 times the baseline | Alert |
 | R6 | The median tokens per delivered issue exceed 1.5 times the baseline | Alert |
@@ -81,6 +84,44 @@ is the starting value; changing it is a reviewed change to this page.
 
 A regression gets an issue labelled `regression` right away and outranks
 feature work. An unexplained regression blocks the next release.
+
+## Compute the trend
+
+`tools/evaluation/trend.py` applies these rules. It reads only the run
+records, needs no network, and gives byte-identical output for the same
+records:
+
+```bash
+# One run record per run (or one per role) from the joined reports.
+python3 tools/evaluation/trend.py record \
+  --report eval-20261229a/go/report/eval-report.json \
+  --report eval-20261229a/python/report/eval-report.json \
+  --corpus tools/evaluation/corpus/v1/corpus.json \
+  --platform kind --series corpus-v1 --run-id 20261229a --date 2026-12-29 \
+  --attempts 2 --timeout-minutes 15 \
+  --output docs/evidence/regression/2026-12-29-kind/run-record.json
+
+# The trend and the rules over every published run.
+python3 tools/evaluation/trend.py analyze docs/evidence/regression \
+  --json trend.json --markdown trend.md
+```
+
+- **Series.** A series is one series id on one platform and model cell. Its
+  runs must share the corpus digest and baseline commits, the budget and the
+  installer flags digest; the tool refuses a record that changes any of them
+  under the same series id. A new series id starts a new baseline, and only
+  the newest series of each platform and model cell is judged.
+- **Which run is judged.** The rules judge the newest accepted run. A run
+  recorded with `accepted: false` (an environment failure, for example) is
+  listed and never measured. R3 to R6 wait for the baseline and never judge a
+  baseline run. R2 needs three earlier runs before the two failures.
+- **Evidence.** Every rule is reported as fired, clear or not evaluated, with
+  the runs, cases and numbers behind it.
+- **Exit status.** 0 when no rule fired, 1 on a regression (R1, R2 or R3), 3
+  when only alerts fired, 2 on an unreadable or inconsistent record. The
+  `evaluation` workflow runs it on every change to
+  `docs/evidence/regression/**` and fails only on exit 2: a regression or an
+  alert is shown in the job summary, and the release gate reads the trend.
 
 ## How the battery steers work
 
