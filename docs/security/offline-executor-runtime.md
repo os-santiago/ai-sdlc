@@ -37,8 +37,8 @@ new configuration before replacing it and restarts containerd only when
 adding the handler. A restart failure restores the prior containerd config.
 Conflicting files, foreign ownership and changed installed binaries stop
 reapplication instead of silently replacing them. This is a local node
-prerequisite for either Helm or Kustomize workloads; neither deployment
-surface launches generative Pods yet.
+prerequisite for the Helm chart's workloads; the chart does not launch
+generative Pods yet.
 
 The successful report is written to
 `~/.local/state/ai-sdlc/<cluster>/offline-runtime.json`, including the checked

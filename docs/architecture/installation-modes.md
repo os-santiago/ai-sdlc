@@ -194,9 +194,11 @@ part has no file of its own to review.
 **F8 (L): A dead OpenShift knob.** `openshift.route` (an admission-controller Route,
 `templates/route.yaml:1-21`) is never set by the installer or by `openshift up`. It coexists with
 `console.route`, which is the real exposure. **Resolved in step 3:** `templates/route.yaml` and the value
-are deleted. The chart schema now rejects `openshift.route` (an additional property under `/openshift`),
-and `runtime/k8s/README.md` records the removal. No release ever set it: the installer passes the
-committed value files without `--reuse-values`, and those files only ever set it to `false`.
+are deleted. Releases up to v0.2.0-beta.1 wrote `openshift.route.enabled: false` in
+`deploy/local/values.yaml`, which Helm keeps as a supplied value and the upgrade tools re-render with the
+current chart. The schema therefore keeps `openshift.route` as a deprecated, optional, ignored key whose
+`enabled` must be `false`, and `tools/test_helm.py` renders the released fragment to prove the output is
+unchanged. No release ever enabled it, and `runtime/k8s/README.md` records the removal.
 
 ### 2.3 Platform concerns re-implemented per mode
 

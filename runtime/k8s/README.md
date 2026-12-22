@@ -8,8 +8,6 @@ Actions runtime is preserved only by the repository deprecation tag.
 For installation, start at [the Helm/kind guide](../../docs/installation.md).
 The canonical installer is `./install.sh` at the repository root. Helm chart
 0.4 deploys one container/Deployment per component and uses internal Services.
-The original Kustomize topology remains a legacy manual deployment surface;
-it is not the new installer's desired state.
 
 The installer requires positive/negative network conformance probes to pass
 against the plugin included in the pinned kind image. Existing remote clusters
@@ -194,9 +192,11 @@ helm template deploy/helm/ai-sdlc-k8s-runtime --set openshift.enabled=true
 `make helm-lint` wraps the first two. The installer's own rendering is
 `./install.sh plan`. The legacy Kustomize tree (`deploy/kustomize/`) and the
 chart's unused admission-controller Route value (`openshift.route`) were
-removed (#1597): no installer used them. A values file that still sets
-`openshift.route` is rejected by the chart schema (additional property
-`route` under `/openshift`); delete the key. The flow console's OpenShift
+removed (#1597): no installer enabled them. Releases up to v0.2.0-beta.1 did
+write `openshift.route.enabled: false` in `deploy/local/values.yaml`, and Helm
+keeps it as a supplied value, so the schema still accepts `openshift.route`
+as a deprecated, ignored key that cannot be enabled (`enabled` must be
+`false`); recorded installations re-render unchanged. The flow console's OpenShift
 exposure is `console.route` ([flow console Route](../../docs/operations/openshift.md#flow-console-route)).
 
 `make containers` builds all thirteen project images locally with Podman. The

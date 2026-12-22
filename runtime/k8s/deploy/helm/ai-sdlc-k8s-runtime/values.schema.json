@@ -1044,12 +1044,25 @@
       ]
     },
     "openshift": {
-      "description": "OpenShift admission profile. openshift.route (an admission-controller Route) was removed: no installer set it; the flow console is exposed with console.route.",
+      "description": "OpenShift admission profile. The flow console is exposed with console.route.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "route": {
+          "description": "Deprecated and ignored: the admission-controller Route was removed (#1597). Kept only so installations recorded with the released deploy/local/values.yaml (openshift.route.enabled: false) re-render; it cannot be enabled.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "const": false
+            },
+            "host": {
+              "type": "string"
+            }
+          }
         }
       },
       "required": [

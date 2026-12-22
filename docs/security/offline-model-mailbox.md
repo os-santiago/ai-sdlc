@@ -118,7 +118,7 @@ Before any real provider invocation, a separate trusted controller must:
   restrict which executable an exec-capable client can invoke.
 - Enforce immutable workload templates, no service-account token or credentials,
   restricted security context, bounded emptyDir and runtime limits, and verified
-  offline runtime availability. Neither Helm nor Kustomize launches these Jobs yet.
+  offline runtime availability. The Helm chart does not launch these Jobs yet.
 - Treat candidate files and claimed checks as untrusted; independent verification,
   publication, release and deployment authority remain separate components.
 
