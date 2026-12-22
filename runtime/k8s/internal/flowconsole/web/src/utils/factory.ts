@@ -1,4 +1,4 @@
-import type { FactoryBlockedModule, FactoryDORA, FactoryFlow, FactoryMilestone, FactoryModule, FactoryYield } from '../types';
+import type { FactoryBlockedModule, FactoryDORA, FactoryFlow, FactoryIncident, FactoryMilestone, FactoryModule, FactoryYield } from '../types';
 import { dur, pct, secs } from '../format';
 import type { Translate } from '../i18n';
 
@@ -174,6 +174,11 @@ export function flowOutcome(flow: Pick<FactoryFlow, 'outcome' | 'state' | 'produ
   }
   if (flow.outcome === 'failed') return { color: 'red', text: t('fx.out.failed') };
   return { color: flow.state === 'blocked' ? 'orange' : 'blue', text: t('fx.out.inprogress') };
+}
+
+/** A delivery stop's note: open, the merged change is not in production; resolved, past tense. */
+export function deliveryStopNote(incident: Pick<FactoryIncident, 'resolved'>, t: Translate): string {
+  return t(incident.resolved ? 'fx.deliverystop.resolved' : 'fx.deliverystop');
 }
 
 /** The production tile's note: delivered flows still delivering or stopped after the merge. */

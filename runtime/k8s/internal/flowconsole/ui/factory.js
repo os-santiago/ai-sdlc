@@ -49,6 +49,12 @@
   }
   // The production tile's note: the delivered (merged) flows still being
   // delivered and those whose delivery stopped after the merge.
+  // A delivery stop's note: open, the merged change is not in production;
+  // resolved, past tense (a retry, a carrying run or a later merge ended it).
+  function deliveryStopNote(i, t) {
+    return t(i.resolved ? 'fx.deliverystop.resolved' : 'fx.deliverystop');
+  }
+
   function productionNote(y, t) {
     return t('fx.production.note', { n: y.delivered || 0, p: y.deliveryInProgress || 0, s: y.deliveryStopped || 0 });
   }
@@ -125,7 +131,7 @@
     return (funnels.repositories || []).find((r) => r.repository === repository) || funnels.total;
   }
 
-  const api = { STATIONS, pct, productionNote, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary, awaitingSummary,
+  const api = { STATIONS, pct, deliveryStopNote, productionNote, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary, awaitingSummary,
     FUNNEL_CLASSES, FUNNEL_STAGES, funnelClassLabel, funnelHeadline, funnelStops, funnelFor };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_FACTORY = api;
@@ -394,7 +400,7 @@
       el('span', 'fx-inc-what', laneName(i.lane, i.issue) + (i.attempt ? ' · ' + t('fx.attempt', { n: i.attempt }) : '') + ' · ' + stationLabel(i.station, t), li).title = i.lane;
       el('span', 'fx-inc-diag', i.kind + ' · ' + i.diagnostic + (i.module ? ' · ' + i.module : ''), li);
       if (i.blocking) el('span', 'fx-inc-note fx-inc-blocking', t('fx.blocking', { m: i.module }), li);
-      if (i.deliveryStop) el('span', 'fx-inc-note fx-inc-blocking', t('fx.deliverystop'), li);
+      if (i.deliveryStop) el('span', 'fx-inc-note fx-inc-blocking', deliveryStopNote(i, t), li);
       if (i.drill) el('span', 'fx-inc-note fx-inc-drill', t('fx.drill'), li);
       if (i.drillRollbackFailed) el('span', 'fx-inc-note fx-inc-blocking', t('fx.drill.failed'), li);
       if (i.resolved && i.resolvedAt) el('span', 'fx-inc-note', t('fx.resolved.at', { t: stamp(i.resolvedAt) }), li);

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Translate } from '../i18n';
-import { categoryLabel, doraTiles, flowOutcome, frequency, laneRoute, productionNote, progressBadge, progressSummary } from '../utils/factory';
+import { categoryLabel, deliveryStopNote, doraTiles, flowOutcome, frequency, laneRoute, productionNote, progressBadge, progressSummary } from '../utils/factory';
 
 let en: Translate;
 let es: Translate;
@@ -98,5 +98,12 @@ describe('production state helpers (#1580)', () => {
     const y = { flows: 3, delivered: 3, failed: 0, inProgress: 0, blocked: 0, terminal: 3, firstPass: 3, repairedTerminal: 0, repairedDelivered: 0,
       successRate: 1, firstPassYield: 1, repairRecovery: null, inProduction: 1, deliveryInProgress: 1, deliveryStopped: 1 };
     expect(productionNote(y, en)).toBe('of 3 delivered · 1 delivering · 1 stopped after merge');
+  });
+
+  it('words a resolved delivery stop in the past tense (#1580)', () => {
+    expect(deliveryStopNote({ resolved: false }, en)).toBe('delivery stopped after the merge: the merged change is not in production');
+    expect(deliveryStopNote({ resolved: true }, en)).toBe('delivery stopped after the merge, since restarted or carried by a later delivery');
+    expect(deliveryStopNote({ resolved: true }, en)).not.toMatch(/not in production/);
+    expect(deliveryStopNote({ resolved: true }, es)).not.toMatch(/no está en producción/);
   });
 });

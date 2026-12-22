@@ -1060,7 +1060,23 @@ func (r *moduleRun) position() int {
 
 // runModule follows one module's events of a run, in order.
 func runModule(name string, events []*flowevent.Event) *moduleRun {
-	r := &moduleRun{name: name, reached: map[int]*flowevent.Event{}}
+	r := newModuleRun(name)
+	for _, e := range events {
+		r.step(e)
+	}
+	return r
+}
+
+// newModuleRun is a module's run before any of its events.
+func newModuleRun(name string) *moduleRun {
+	return &moduleRun{name: name, reached: map[int]*flowevent.Event{}}
+}
+
+// step applies the module's next event of the run. The progress bar
+// (runModule) and the andon's delivery-stop resolution (retryAfter) both
+// read a module's stop through it, so the incident clears exactly when the
+// bar stops showing the stop.
+func (r *moduleRun) step(e *flowevent.Event) {
 	deploy := stageMilestone[StageDeploy]
 	clear := func(from int) {
 		for n := range r.reached {
@@ -1073,79 +1089,76 @@ func runModule(name string, events []*flowevent.Event) *moduleRun {
 		clear(n)
 		r.state, r.pos, r.diag, r.at, r.attempt = state, n, diag, e.Time, e.Attempt
 	}
-	for _, e := range events {
-		n := stageMilestone[e.Stage]
+	n := stageMilestone[e.Stage]
+	switch {
+	case e.Step == OuterStepRollback:
+		// A rollback undoes the deploy: deployed (and anything after it)
+		// is not reached. A running rollback blocks it; an ended one
+		// stops there: rolled-back, or its own diagnostic (for example
+		// rollback-uncertain or recovery-failed) when it failed or was
+		// quarantined.
 		switch {
-		case e.Step == OuterStepRollback:
-			// A rollback undoes the deploy: deployed (and anything after it)
-			// is not reached. A running rollback blocks it; an ended one
-			// stops there: rolled-back, or its own diagnostic (for example
-			// rollback-uncertain or recovery-failed) when it failed or was
-			// quarantined.
-			switch {
-			case e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindQuarantined || e.Diagnostic == DiagnosticRollbackUncertain:
-				diag := DiagnosticRollbackUncertain
-				if e.Diagnostic != "" && flowevent.IsName(e.Diagnostic) {
-					diag = e.Diagnostic
-				}
-				end(MilestoneStopped, deploy, diag, e)
-			case e.Diagnostic == DiagnosticRolledBack || e.Kind == flowevent.KindCompleted || e.Kind == flowevent.KindStoppedSafely:
-				end(MilestoneStopped, deploy, DiagnosticRolledBack, e)
-			default:
-				end(MilestoneBlocked, deploy, OuterStepRollback, e)
+		case e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindQuarantined || e.Diagnostic == DiagnosticRollbackUncertain:
+			diag := DiagnosticRollbackUncertain
+			if e.Diagnostic != "" && flowevent.IsName(e.Diagnostic) {
+				diag = e.Diagnostic
 			}
-		case e.Kind == flowevent.KindStoppedSafely && e.Diagnostic == DiagnosticSuperseded:
-			// Neither a stop nor progress: the carrying run decides.
-			r.superseded = true
-		case e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted:
-			// A stop or block holds until a named retry restarts its stage
-			// or an earlier one: a completed verdict alone (a later stage's,
-			// or a late one of an earlier stage) never clears it.
-			if r.state != "" {
-				break
-			}
-			clear(n)
-			r.reached[n] = e
-		case e.Step == OuterStepVerdict && stopKind(e.Kind):
-			state := MilestoneStopped
-			if e.Kind == flowevent.KindFailed {
-				state = MilestoneFailed
-			}
-			end(state, n, cause(*e), e)
-		case r.state == MilestoneBlocked && r.diag == DiagnosticModuleQuarantined && e.Stage == StageBuild && e.Step == OuterStepPipeline &&
-			e.Kind == flowevent.KindStarted && e.Time.After(r.at):
-			// The claim of a held run ends its hold (a consumer that kept
-			// the hold event after the console stopped deriving it, such as
-			// the hub, still sees the module move). No other block is
-			// cleared this way.
-			clear(n)
-			r.state = ""
-		case r.state == MilestoneBlocked && r.diag == DiagnosticAwaitingApproval && e.Step == OuterStepApproval && e.Kind == flowevent.KindProgressed &&
-			e.Diagnostic == DiagnosticApproved:
-			// An operator's approval ends the hold before the patch; an
-			// expired hold stays blocked until its stopped-safely verdict.
-			r.state = ""
-		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
-			end(MilestoneBlocked, n, e.Diagnostic, e)
-		case retry(e, r.newest):
-			// A retry the contract names (kind retried, or a new attempt's
-			// pipeline at build) restarts its stage and the stages after
-			// it, and clears a stop or block at or after that stage. A retry
-			// at the same instant as the stage's verdict or stop belongs to
-			// that run and undoes nothing. No other start or wait (a smoke
-			// wait, a cleanup, a rollout during a rollback) clears anything.
-			if v := r.reached[n]; v != nil && !v.Time.Before(e.Time) {
-				break
-			}
-			if r.state != "" && (n > r.pos || !r.at.Before(e.Time)) {
-				break
-			}
-			clear(n)
-			r.state = ""
+			end(MilestoneStopped, deploy, diag, e)
+		case e.Diagnostic == DiagnosticRolledBack || e.Kind == flowevent.KindCompleted || e.Kind == flowevent.KindStoppedSafely:
+			end(MilestoneStopped, deploy, DiagnosticRolledBack, e)
+		default:
+			end(MilestoneBlocked, deploy, OuterStepRollback, e)
 		}
-		r.newest = max(r.newest, e.Attempt)
+	case e.Kind == flowevent.KindStoppedSafely && e.Diagnostic == DiagnosticSuperseded:
+		// Neither a stop nor progress: the carrying run decides.
+		r.superseded = true
+	case e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted:
+		// A stop or block holds until a named retry restarts its stage
+		// or an earlier one: a completed verdict alone (a later stage's,
+		// or a late one of an earlier stage) never clears it.
+		if r.state != "" {
+			break
+		}
+		clear(n)
+		r.reached[n] = e
+	case e.Step == OuterStepVerdict && stopKind(e.Kind):
+		state := MilestoneStopped
+		if e.Kind == flowevent.KindFailed {
+			state = MilestoneFailed
+		}
+		end(state, n, cause(*e), e)
+	case r.state == MilestoneBlocked && r.diag == DiagnosticModuleQuarantined && e.Stage == StageBuild && e.Step == OuterStepPipeline &&
+		e.Kind == flowevent.KindStarted && e.Time.After(r.at):
+		// The claim of a held run ends its hold (a consumer that kept
+		// the hold event after the console stopped deriving it, such as
+		// the hub, still sees the module move). No other block is
+		// cleared this way.
+		clear(n)
+		r.state = ""
+	case r.state == MilestoneBlocked && r.diag == DiagnosticAwaitingApproval && e.Step == OuterStepApproval && e.Kind == flowevent.KindProgressed &&
+		e.Diagnostic == DiagnosticApproved:
+		// An operator's approval ends the hold before the patch; an
+		// expired hold stays blocked until its stopped-safely verdict.
+		r.state = ""
+	case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
+		end(MilestoneBlocked, n, e.Diagnostic, e)
+	case retry(e, r.newest):
+		// A retry the contract names (kind retried, or a new attempt's
+		// pipeline at build) restarts its stage and the stages after
+		// it, and clears a stop or block at or after that stage. A retry
+		// at the same instant as the stage's verdict or stop belongs to
+		// that run and undoes nothing. No other start or wait (a smoke
+		// wait, a cleanup, a rollout during a rollback) clears anything.
+		if v := r.reached[n]; v != nil && !v.Time.Before(e.Time) {
+			break
+		}
+		if r.state != "" && (n > r.pos || !r.at.Before(e.Time)) {
+			break
+		}
+		clear(n)
+		r.state = ""
 	}
-	return r
+	r.newest = max(r.newest, e.Attempt)
 }
 
 // retry reports a retry the contract names: kind retried at any stage, or
@@ -2431,7 +2444,7 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 				// run started after the stop, resolves it (then the merges).
 				item.DeliveryStop = true
 				at = time.Time{}
-				if j := retryAfter(lane, segments[k], i); j >= 0 {
+				if j := retryAfter(lane, i); j >= 0 {
 					at = lane[j].Time
 				}
 				for _, v := range verifications[moduleKey(e)] {
@@ -2495,24 +2508,27 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 	return out
 }
 
-// retryAfter is the index of the retry that restarts the delivery stop at
+// retryAfter is the index of the event that restarts the delivery stop at
 // lane[i], or -1: the first event strictly later of the same module and
-// revision that opens a newer attempt (deliverySegments: kind retried, or a
-// pipeline of a higher attempt) at the stopped stage or an earlier one, as
-// the progress bar clears a stop. Nothing else on the lane restarts it: not
-// a sibling module, another revision, a start of the same attempt, or an
-// event without a valid revision.
-func retryAfter(lane []flowevent.Event, segments []int, i int) int {
+// revision after which the progress bar no longer shows the module stopped.
+// It replays the module's valid outer events of the revision through the
+// bar's own moduleRun, so it compares a retry against where the attempt is
+// stopped now (after a rollback, the deploy rather than the stage of the
+// first stop verdict) and the two never disagree. Nothing else on the lane
+// restarts it: not a sibling module, another revision, or an event without
+// a valid revision.
+func retryAfter(lane []flowevent.Event, i int) int {
 	e := lane[i]
-	last := segments[i]
-	for j := i + 1; j < len(lane); j++ {
-		x := lane[j]
-		if segments[j] < 0 || changeKey(x) != changeKey(e) || segments[j] == last {
+	k := changeKey(e)
+	r := newModuleRun(e.Attributes[AttributeModule])
+	for j := range lane {
+		x := &lane[j]
+		if !validOuter(*x) || changeKey(*x) != k {
 			continue
 		}
-		// x opens a newer attempt: the retry itself.
-		last = segments[j]
-		if x.Time.After(e.Time) && stageMilestone[x.Stage] <= stageMilestone[e.Stage] {
+		stopped := r.state != ""
+		r.step(x)
+		if j > i && stopped && r.state == "" && x.Time.After(e.Time) {
 			return j
 		}
 	}

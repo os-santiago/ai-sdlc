@@ -202,6 +202,12 @@ test('the production tile counts delivering and stopped-after-merge flows (#1580
     'of 3 delivered · 1 delivering · 1 stopped after merge');
   assert.strictEqual(factory.productionNote({}, t), 'of 0 delivered · 0 delivering · 0 stopped after merge');
   const es = translator('es');
-  for (const key of ['fx.production', 'fx.production.help', 'fx.deliverystop']) es(key);
+  for (const key of ['fx.production', 'fx.production.help', 'fx.deliverystop', 'fx.deliverystop.resolved']) es(key);
+  // A resolved delivery stop is past tense: never "not in production" once
+  // a retry, a carrying run or a later merge ended it.
+  assert.match(factory.deliveryStopNote({ deliveryStop: true, resolved: false }, t), /not in production/);
+  assert.doesNotMatch(factory.deliveryStopNote({ deliveryStop: true, resolved: true }, t), /not in production/);
+  assert.match(factory.deliveryStopNote({ deliveryStop: true, resolved: true }, t), /since restarted or carried/);
+  assert.doesNotMatch(factory.deliveryStopNote({ deliveryStop: true, resolved: true }, es), /no está en producción/);
   assert.match(factory.productionNote({ delivered: 2, deliveryInProgress: 0, deliveryStopped: 2 }, es), /2 detenidos tras la fusión/);
 });

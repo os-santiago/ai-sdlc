@@ -316,6 +316,51 @@ func TestOnlyAContractRetryResolvesADeliveryStop(t *testing.T) {
 	}
 }
 
+// A failed production verification rolls back to the deploy: the attempt
+// is stopped at deployed, not at the stage of its first stop verdict. A
+// retry at production-verify is then after the stop and resolves nothing
+// (the bar still reads delivery-stopped at deployed); a retry at the deploy
+// or earlier restarts it, on the bar and on the andon alike.
+func TestRetryAfterARollbackIsReadAtTheRolledBackStage(t *testing.T) {
+	for _, c := range []struct {
+		name, stage, step string
+		resolves          bool
+		production        string
+	}{
+		{"retried at production-verify", StageProductionVerify, "smoke", false, ProductionStopped},
+		{"retried at the deploy", StageDeploy, "patch", true, ProductionInProgress},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := newOuterLane(t, 33)
+			m, rev := "rest-villains", villainsSHA
+			o.add(time.Second, 1, StageBuild, OuterStepPlan, flowevent.KindStarted, "", m, rev)
+			o.add(time.Second, 1, StageBuild, OuterStepPipeline, flowevent.KindStarted, "", m, rev)
+			o.add(time.Second, 1, StageBuild, OuterStepVerdict, flowevent.KindCompleted, "", m, rev)
+			o.add(time.Second, 1, StageRelease, OuterStepVerdict, flowevent.KindCompleted, "", m, rev)
+			o.add(time.Second, 1, StageDeploy, OuterStepVerdict, flowevent.KindCompleted, "", m, rev)
+			stopAt := o.add(time.Second, 1, StageProductionVerify, OuterStepVerdict, flowevent.KindFailed, "smoke-failed", m, rev)
+			o.add(time.Second, 1, StageDeploy, OuterStepRollback, flowevent.KindCompleted, DiagnosticRolledBack, m, rev)
+			retryAt := o.add(time.Minute, 2, c.stage, c.step, flowevent.KindRetried, "", m, rev)
+			doc := o.doc()
+			f := docFlow(t, doc, 33)
+			stops := deliveryStops(doc)
+			if len(stops) != 1 || !stops[0].Time.Equal(stopAt) || stops[0].Resolved != c.resolves {
+				t.Fatalf("stop: %+v", stops)
+			}
+			if f.Production != c.production {
+				t.Fatalf("production=%s, want %s (%s %+v)", f.Production, c.production, bar(f), f.Progress)
+			}
+			if c.resolves {
+				if !stops[0].ResolvedAt.Equal(retryAt) {
+					t.Fatal("resolved at", stops[0].ResolvedAt, "want", retryAt)
+				}
+			} else if f.Progress.StoppedAt != MilestoneDeployed || doc.Incidents.Open != 1 {
+				t.Fatalf("stopped at %q, open %d", f.Progress.StoppedAt, doc.Incidents.Open)
+			}
+		})
+	}
+}
+
 // Events without a run attribute share their change's run key across
 // attempts: each attempt (between contract retries) is its own unit, so a
 // retry that fails again is a second, open incident, and an earlier
