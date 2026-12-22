@@ -589,34 +589,45 @@ unreachable for a few tens of seconds while its host reloads a firewall. One
 such failure used to end the work item, although most of the call's budget
 remained; a single immediate retry did not help either, because a refused
 connection fails each attempt in milliseconds (issue #1550: a 40 s bridge
-outage spent both attempts in 2.6 s with about 250 s of budget left). The
-gateway now attempts the completion again, inside the same call, when all of
-these hold:
+outage spent both attempts in 2.6 s with about 250 s of budget left), and a
+fixed count of retries did not either: a token-paced provider answers a burst
+with `429` and a `Retry-After` of 1-3 s while it really needs about 10-15 s,
+so five retries were spent in about 5 s and ended the generation attempt with
+most of its time left (issue #1634). The gateway now attempts the completion
+again, inside the same call, when all of these hold:
 
 - **The failure is transient.** It is a `backend` failure with no HTTP status
   (connection refused or reset, a DNS failure, a socket timeout before the
   deadline, a stream that reports an error or ends without a finish reason),
   or an upstream HTTP `429` (busy or rate-limited), `502`, `503`, `504` or
   `529` (the Anthropic API's "overloaded").
-- **Retries remain.** At most 5 retries per call (`TRANSIENT_RETRIES`, the
-  length of the backoff ladder).
+- **The retry window lasts.** One call waits at most the installation's
+  retry window between its attempts (`AI_SDLC_MODEL_RETRY_WINDOW_SECONDS`,
+  the chart's `modelGateway.retryWindowSeconds`, default 60 s, 0 to 600; 0
+  turns transient retries off). The window counts the time really waited,
+  not the attempts: the last wait is cut to what is left of it, and the call
+  fails once less than 1 s is left. `TRANSIENT_RETRIES` (32) only bounds the
+  count as a safety net; the window ends a call first (about 6 retries at
+  the default).
 - **Enough of the budget remains.** At least 30 s
   (`TRANSIENT_RETRY_MIN_SECONDS`) of the call's `budgetSeconds` must remain
   after the wait. The budget is the per-call `seconds` (the broker's
   `X-AI-SDLC-Call-Seconds`, capped by `upstream.seconds`). A shorter retry
   rarely finishes a real turn, and failing at once names the first cause
   instead of a later `deadline`.
-- **The wait is short.** An upstream HTTP status's `Retry-After` is honoured
-  when it sends whole seconds (at least 1 s, `TRANSIENT_RETRY_PAUSE_SECONDS`;
-  a `Retry-After` above 30 s, `BUSY_WAIT_MAX_SECONDS`, is not retried — one
+- **The wait fits.** Each wait follows the backoff ladder
+  `TRANSIENT_BACKOFF_SECONDS`: 2, 5, 10, 20 and 30 s for the first to fifth
+  retry and 30 s after that, each scaled by a random factor between 0.75 and
+  1.25 (`TRANSIENT_BACKOFF_JITTER`) so gateways sharing one upstream do not
+  return together, and never less than 1 s (`TRANSIENT_RETRY_PAUSE_SECONDS`).
+  A `429` without a `Retry-After` first waits a random 2-5 s
+  (`BUSY_WAIT_SECONDS`). An upstream `Retry-After` in whole seconds is a
+  lower bound, never the whole wait: a provider that paces by token volume
+  understates the wait it needs. A `Retry-After` longer than what is left of
+  the window or the budget is not waited, and the call fails at once (one
   past the 600 s parsing bound is still read, as `RETRY_AFTER_TOO_LONG`, so
-  it is refused rather than retried after a backoff). Without one, a `429`'s
-  first retry waits a random 2-5 s (`BUSY_WAIT_SECONDS`). Every other wait
-  follows the backoff ladder `TRANSIENT_BACKOFF_SECONDS`: 2, 5, 10, 20 and
-  30 s for the first to fifth retry, each scaled by a random factor between
-  0.75 and 1.25 (`TRANSIENT_BACKOFF_JITTER`) so gateways sharing one upstream
-  do not return together. The ladder waits out an outage of about a minute
-  (at least 50 s at the lowest jitter) when the budget allows it.
+  it is refused rather than retried after a backoff). At the default window
+  a paced provider is retried after about 2, 5, 10, 20 and 23 s.
 - **The adapter keeps to its deadline.** The `agent-cli` adapter runs on its
   own fixed timeout, so it is never retried.
 
@@ -633,8 +644,8 @@ The policy lives in one module, `runtime/k8s/tools/upstream_policy.py`
   `model-benchmark-failed` event records `transientRetries`.
 - **The installer's preflight probe**, which loads the module from the
   checkout. It retries an HTTP 429, 502, 503, 504 or 529 answer with the same
-  `Retry-After` bound, backoff and retry count, while at least 5 s of its
-  30-second window remain after the wait. A connection failure is reported at
+  `Retry-After` lower bound, backoff and retry window, while at least 5 s of
+  its 30-second window remain after the wait. A connection failure is reported at
   once, so a wrong address is named without waiting. Its `seconds` excludes
   the waits, and its result records `retries` and `retryWaitSeconds`, also
   for a wait whose retry the window then refused, and on a watchdog
@@ -644,7 +655,20 @@ Every retry runs only to the call's original deadline: earlier attempts' time
 and the waits are spent, never added. A call whose upstream stays unreachable
 therefore fails within its budget, as soon as the next wait would leave less
 than 30 s: with a 60 s budget, for example, the 2, 5 and 10 s waits fit and
-the 20 s one does not.
+the 20 s one does not. The retry window is thus capped by the call's budget.
+
+A call that still fails with an upstream `429` once its window or budget is
+spent (or whose `Retry-After` asks for more than is left) is answered to the
+broker with HTTP 502 and the header `X-AI-SDLC-Model-Failure:
+upstream-rate-limited`. The broker names the generator's stop
+`model-provider-rate-limited` instead of `model-provider` (the worker's
+`candidate reconciliation stopped safely: model-provider-rate-limited` line);
+the call is abandoned and the generation's change salvaged like any other
+[model-failure exit](executor-failure-diagnostics.md#model-failure-exit-27),
+which records the stop so that the flow console and `/api/factory` show
+`model-provider-rate-limited` and the
+[stop comment](admission-feedback.md#stop-feedback) names the model provider
+as the cause. Any other final failure keeps the generic `model-provider`.
 
 Never retried: `deadline`, `truncated`, `degenerate`, `oversized`, `invalid`,
 `upstream-status`, `unavailable`, `other`, a request the gateway refuses, and

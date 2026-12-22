@@ -283,11 +283,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_args):
         pass
 
-    def reply(self, status, value):
+    def reply(self, status, value, headers=None):
         body = json.dumps(value).encode()
         if len(body) > MAX_RESPONSE_BYTES:
             raise ValueError("completion response exceeded bound")
         self.send_response(status)
+        for key, header in (headers or {}).items():
+            self.send_header(key, header)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -361,8 +363,14 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(413, {"error": {"message": "upstream request too large"}})
         except (ValueError, KeyError, TypeError, RecursionError):
             self.reply(400, {"error": {"message": "invalid completion request or response"}})
-        except Exception:
-            self.reply(502, {"error": {"message": "completion backend unavailable"}})
+        except Exception as error:
+            self.reply(502, {"error": {"message": "completion backend unavailable"}}, self.failure_headers(error))
+
+    def failure_headers(self, error):
+        """Fixed headers that name why a completion failed, for the caller; a
+        subclass (the model gateway) may name an upstream rate limit. Never
+        error text."""
+        return {}
 
 
 if __name__ == "__main__":

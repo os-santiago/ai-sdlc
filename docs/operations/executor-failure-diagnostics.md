@@ -461,7 +461,15 @@ deadline, or a backend failure after the gateway's own
    call, between steps) and exits with its own code 27. The controller waits
    for that exit for at most 30 seconds, observing only the originally bound
    worker instance.
-3. **The observation is retained** in `execution_failures` (code 27).
+3. **The observation is retained** in `execution_failures` (code 27), with
+   the model call stop it followed (`model_stop`, migration 0091, issue
+   #1634): `provider-rate-limited`, `provider`, `provider-request-too-large`
+   or `deadline`. It decides nothing; the flow console and `/api/factory`
+   show the stop as `model-<stop>` (for example
+   `model-provider-rate-limited`) instead of `worker-exit-27`, and a
+   `generation-stopped` [stop comment](admission-feedback.md#stop-feedback)
+   names the model provider as the cause. A worker role provisioned before
+   the column grant retains the observation without it, as before.
 4. **The workspace is exported** from the terminated worker, with every bound
    of a clean exit, its export cut to keep the capture's own bound like a
    time-budget run's. The ledger stopped on the uncertain call proves the
@@ -487,6 +495,18 @@ fails at the gateway with HTTP 413. The broker names that stop
 the gateway's 144 KiB ceiling and compaction to a declared smaller limit, it
 is expected only for an upstream whose declared or actual limit is too small
 for the prompt itself.
+
+A call the upstream still refuses with HTTP 429 once the gateway's
+[retry window](model-gateway-adapters.md#transient-upstream-failures) or the
+call's budget is spent (issue #1634: a token-paced provider) fails at the
+gateway with HTTP 502 and `X-AI-SDLC-Model-Failure: upstream-rate-limited`.
+The broker names that stop `model-provider-rate-limited` and follows it
+exactly like `model-provider`:
+
+```text
+candidate reconciliation stopped safely: model-provider-rate-limited ... workerExitCode=0 failureRecorded=false request=3 ...
+gateway: {"event": "model-call", "outcome": "failed", "reason": "backend", "retried": 5, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 60.0, "upstreamStatus": 429, ...}
+```
 
 Every other outcome stops as the model call did before #1054, with its
 `model-provider` or `model-deadline` stop and its request diagnostics: the

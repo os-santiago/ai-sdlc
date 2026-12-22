@@ -213,11 +213,32 @@ func Render(row store.StopFeedback, outcome store.StopFeedbackOutcome) (string, 
 		return "", ErrFeedback
 	}
 	line := ""
-	if Stage(row.Stop) == store.StopStageVerification {
+	switch {
+	case Stage(row.Stop) == store.StopStageVerification:
 		line = OutcomeLine(outcome)
+	case row.Stop == GenerationStopped:
+		line = ModelStopLine(outcome.ModelStop)
 	}
 	return render(row.Stop, identity, line)
 }
+
+// modelStopCauses names the model provider as a generation stop's cause, in
+// fixed words, for each model call stop that the provider caused
+// (store.ModelStops, issue #1634). A "deadline" stop (the call's own time
+// left no room to dispatch it) is not the provider's and is not named.
+var modelStopCauses = map[string]string{
+	"provider-rate-limited": "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) for longer than the installation's retry window, while time and steps were still left (`model-provider-rate-limited`). " +
+		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider's rate limits or quota, or to widen the model gateway's retry window.",
+	"provider": "Cause: a model call to the model provider failed or did not answer in time (`model-provider`). " +
+		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider.",
+	"provider-request-too-large": "Cause: the model provider could not take one of this attempt's model call requests, even with earlier tool results shortened (`model-provider-request-too-large`). " +
+		"Splitting the issue into smaller issues may help; the installation's operator can check the provider's request limit.",
+}
+
+// ModelStopLine renders a generation stop's recorded model call stop as one
+// fixed line naming the model provider, or "" when the stop is not the
+// provider's or is outside the closed set.
+func ModelStopLine(stop string) string { return modelStopCauses[stop] }
 
 // flowIdentity names the stopped lane from journal values only.
 func flowIdentity(row store.StopFeedback) (string, bool) {
