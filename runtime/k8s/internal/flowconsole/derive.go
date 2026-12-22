@@ -309,7 +309,8 @@ func strandingEvent(e flowevent.Event) bool {
 // (merge-superseded) or could not tell whether it did
 // (merge-supersession-uncertain), or completed when the supersession found
 // its pull request merged outside (merge-merged-outside). The blocked event
-// keeps its ID when the reason changes; the collector refreshes it.
+// keeps its ID when the reason changes; the collector refreshes it. A
+// retried publication has no blocked event, only its outcome.
 func (d *deriver) strandings(rows []store.FlowStranding) {
 	for _, s := range rows {
 		if s.ObservedAt.Before(s.FirstObservedAt) {
@@ -317,7 +318,12 @@ func (d *deriver) strandings(rows []store.FlowStranding) {
 		}
 		l := link{repository: s.Repository, issue: s.Issue, workItem: s.WorkItem, attempt: s.Attempt}
 		reason := attrs("reason", name(s.Reason))
-		d.emit(l, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, s.FirstObservedAt, 0, 0, reason, s.PublicationID)
+		// A retried publication (issue #1587) blocks nothing: its lane
+		// already stopped and a newer generation replaced it, so only its
+		// supersession outcome is shown.
+		if s.Reason != store.StrandedRetried {
+			d.emit(l, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, s.FirstObservedAt, 0, 0, reason, s.PublicationID)
+		}
 		if s.FinishedAt == nil {
 			continue
 		}

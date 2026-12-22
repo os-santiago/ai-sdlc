@@ -37,7 +37,9 @@ generate code with a model, so `up` refuses a configuration without
 `install.modelUpstream` before it changes anything. Point it at your team's
 endpoint document, and `install.modelCredentialFile` at its token file:
 [Bring your own model endpoint](bring-your-own-model.md). To rotate the
-token, run `up --refresh-model-credential`. The remote model bridge and
+token, run `up --refresh-model-credential`. An endpoint whose certificate
+comes from a private (internal) CA also needs `install.modelUpstreamCaFile`
+([Private CA](bring-your-own-model.md#private-ca-internal-endpoints)). The remote model bridge and
 `modelBridge` below are a development convenience, not the path for teams.
 
 **First issue.** Once `up` reports the console, create the `ai-sdlc:shadow`

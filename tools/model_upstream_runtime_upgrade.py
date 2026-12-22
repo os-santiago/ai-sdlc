@@ -351,10 +351,22 @@ def phase_targets(source, values, active, lock, render_source, render_target, co
     return result
 
 
+def refuse_recorded_ca(values, label):
+    """A runtime upgrade never carries a private CA bundle (#1594): an
+    installation that recorded one is refused, so its trust is never
+    silently dropped back to the system store."""
+    if ((values or {}).get('modelGateway') or {}).get('upstream', {}).get('caBundle'):
+        raise ValueError(label + ' does not carry the recorded private CA bundle of the model upstream '
+                         '(modelGateway.upstream.caBundle) and would drop it: rerun the installer with '
+                         '--model-upstream-ca-file (OpenShift: install.modelUpstreamCaFile) instead '
+                         '(see docs/operations/bring-your-own-model.md#private-ca-internal-endpoints)')
+
+
 def targets(source, selection, upstream, approvals, render_source, render_target, compile_build, now, browser_ca_uid):
     """Uniform same-schema publication with the reviewed model upstream, the
     per-call windows and renewed approvals. Authority, budgets, build and
     scope are inherited unchanged; no migration exists."""
+    refuse_recorded_ca(source.get('values'), 'The model upstream switch')
     if not isinstance(approvals, dict) or set(approvals) != {'provenance', 'release'}:
         raise ValueError('Both independently reviewed approval documents are required')
     upstream = validate_upstream(upstream)

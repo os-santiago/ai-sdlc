@@ -47,6 +47,17 @@
     const names = (awaiting || []).map((b) => b.module);
     return names.length ? t('fx.awaiting', { n: names.length, m: names.join(', ') }) : '';
   }
+  // The production tile's note: the delivered (merged) flows still being
+  // delivered and those whose delivery stopped after the merge.
+  // A delivery stop's note: open, the merged change is not in production;
+  // resolved, past tense (a retry, a carrying run or a later merge ended it).
+  function deliveryStopNote(i, t) {
+    return t(i.resolved ? 'fx.deliverystop.resolved' : 'fx.deliverystop');
+  }
+
+  function productionNote(y, t) {
+    return t('fx.production.note', { n: y.delivered || 0, p: y.deliveryInProgress || 0, s: y.deliveryStopped || 0 });
+  }
   // A duration in milliseconds, or a dash when undefined.
   function dur(ms) {
     if (ms === undefined || ms === null || !isFinite(ms)) return '–';
@@ -120,7 +131,7 @@
     return (funnels.repositories || []).find((r) => r.repository === repository) || funnels.total;
   }
 
-  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary, awaitingSummary,
+  const api = { STATIONS, pct, deliveryStopNote, productionNote, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary, awaitingSummary,
     FUNNEL_CLASSES, FUNNEL_STAGES, funnelClassLabel, funnelHeadline, funnelStops, funnelFor };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_FACTORY = api;
@@ -154,11 +165,7 @@
   function day(iso) { const d = new Date(iso); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
   function stamp(iso) { return day(iso) + ' ' + clock(iso); }
   function laneName(lane, issue) { return issue ? '#' + issue : lane; }
-  function outcomeChip(f) {
-    if (f.outcome === 'delivered') return ['delivered', t('fx.out.delivered')];
-    if (f.outcome === 'failed') return ['failed', t('fx.out.failed')];
-    return [f.state === 'blocked' ? 'blocked' : 'inflight', t('fx.out.inprogress')];
-  }
+  function outcomeChip(f) { return root.FLOW_PROGRESS.outcome(f, t); }
 
   let doc = null, timer = null, pending = false, applied = 0;
   // A read applies only when it started after the one shown.
@@ -189,6 +196,9 @@
     tile(box, t('fx.fpy'), pct(y.firstPassYield), t('fx.fpy.note', { n: y.firstPass, m: y.terminal }), t('fx.fpy.help'));
     tile(box, t('fx.recovery'), pct(y.repairRecovery), t('fx.recovery.note', { n: y.repairedDelivered, m: y.repairedTerminal }), t('fx.recovery.help'));
     tile(box, t('fx.inprogress'), String(y.inProgress), t('fx.inprogress.note', { b: y.blocked, n: y.flows }), t('fx.inprogress.help'));
+    // With the outer loop, how many delivered (merged) flows reached
+    // production, and how many are still delivering or stopped after merge.
+    if (d.outerLoop) tile(box, t('fx.production'), String(y.inProduction || 0), productionNote(y, t), t('fx.production.help'));
     tile(box, t('fx.lead'), dur(d.lots.leadP50Ms), d.lots.count ? t('fx.lead.note', { p90: dur(d.lots.leadP90Ms), n: d.lots.count }) : t('fx.lead.none'), t('fx.lead.help'));
     tile(box, t('fx.andon'), String(d.incidents.open), t('fx.andon.note', { n: d.incidents.total }), t('fx.andon.help'));
     const dora = $('fx-dora');
@@ -390,6 +400,7 @@
       el('span', 'fx-inc-what', laneName(i.lane, i.issue) + (i.attempt ? ' · ' + t('fx.attempt', { n: i.attempt }) : '') + ' · ' + stationLabel(i.station, t), li).title = i.lane;
       el('span', 'fx-inc-diag', i.kind + ' · ' + i.diagnostic + (i.module ? ' · ' + i.module : ''), li);
       if (i.blocking) el('span', 'fx-inc-note fx-inc-blocking', t('fx.blocking', { m: i.module }), li);
+      if (i.deliveryStop) el('span', 'fx-inc-note fx-inc-blocking', deliveryStopNote(i, t), li);
       if (i.drill) el('span', 'fx-inc-note fx-inc-drill', t('fx.drill'), li);
       if (i.drillRollbackFailed) el('span', 'fx-inc-note fx-inc-blocking', t('fx.drill.failed'), li);
       if (i.resolved && i.resolvedAt) el('span', 'fx-inc-note', t('fx.resolved.at', { t: stamp(i.resolvedAt) }), li);

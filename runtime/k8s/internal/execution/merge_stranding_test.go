@@ -210,7 +210,7 @@ func TestStrandedPullRequestIsSupersededOnceAfterSettle(t *testing.T) {
 		t.Fatal("supersession sent to the wrong pull request or without its explanation", h.pullRequest, h.branch, h.body)
 	}
 	// The forge write is bound to the head the journal proved and the base.
-	if h.target.HeadSHA != h.publishedHead(t) || h.target.BaseRef != "main" {
+	if h.target.HeadSHA != h.publishedHead(t) || h.target.BaseRef != "main" || h.target.Replacement != 0 {
 		t.Fatal("supersession not bound to the proven head and base", h.target)
 	}
 	if reason, state, comment := h.row(t); reason != store.StrandedReviewConfiguration || state != store.SupersessionSuperseded || comment != 77 {
