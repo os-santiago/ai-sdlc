@@ -302,8 +302,10 @@ class FakeGitHub:
         self.fail_close = 0
         self.fail_create = 0
         self.on_create = None
-        self.reviews = {}   # number -> [login]
+        self.reviews = {}   # number -> [login]; a login ending in [bot] is a Bot
         self.comments = {}  # number -> [(login, body)]
+        self.edits = {}     # number -> [(editor type or None, login)], 'MORE' for a next page
+        self.on_close = None
 
     def tip(self, ref):
         r = subprocess.run(['git', 'rev-parse', '-q', '--verify', 'refs/heads/' + ref],
@@ -321,15 +323,28 @@ class FakeGitHub:
 
     def __call__(self, *args):
         self.calls.append(args)
+        kind = lambda login: 'Bot' if login.endswith('[bot]') else 'User'
+        if args[:2] == ('api', 'graphql'):
+            fields = dict(a.split('=', 1) for a in args if '=' in a and not a.startswith('query='))
+            assert fields.get('owner') == 'o' and fields.get('name') == 'r', args
+            lines = ''
+            for edit in self.edits.get(int(fields['number']), []):
+                lines += ('MORE' if edit == 'MORE' else '%s %s' % (edit[0] or 'None', edit[1])) + '\n'
+            return lines
         if args[0] == 'api':
             assert '--paginate' in args, args
             query = args[2]
             path = query.split('?', 1)[0]
+            jq = args[args.index('--jq') + 1]
             if path.endswith('/reviews'):
                 number = int(path.split('/')[-2])
-                return ''.join(u + '\n' for u in self.reviews.get(number, []))
+                assert jq == bump.ACTORS_JQ, jq
+                return ''.join('%s %s\n' % (kind(u), u) for u in self.reviews.get(number, []))
             if path.endswith('/comments'):
                 number = int(path.split('/')[-2])
+                if jq == bump.ACTORS_JQ:
+                    return ''.join('%s %s\n' % (kind(u), u)
+                                   for u, b in self.comments.get(number, []))
                 return ''.join(b + '\n' for u, b in self.comments.get(number, [])
                                if u == bump.BOT_LOGIN)
             params = dict(kv.split('=', 1) for kv in query.split('?', 1)[1].split('&'))
@@ -367,6 +382,8 @@ class FakeGitHub:
                 raise bump.Refusal('gh close failed: transient')
             pr = self.by_number(args[2])
             pr['state'] = 'closed'
+            if self.on_close:
+                self.on_close()
             if '--delete-branch' in args:
                 run('update-ref', '-d', 'refs/heads/' + pr['ref'], cwd=self.origin)
             return ''
@@ -376,10 +393,12 @@ class FakeGitHub:
         def verb(c):
             if c[0] != 'api':
                 return c[1]
+            if c[1] == 'graphql':
+                return 'edits'
             if c[2].split('?')[0].endswith('/reviews'):
                 return 'reviews'
             if c[2].split('?')[0].endswith('/comments'):
-                return 'comments'
+                return 'actors' if c[c.index('--jq') + 1] == bump.ACTORS_JQ else 'comments'
             name = 'list-' + c[2].split('state=')[1].split('&')[0]
             return name + '-users' if c[c.index('--jq') + 1] == '.[] | .number' else name
         return [verb(c) for c in self.calls]
@@ -450,18 +469,23 @@ class SyncTest(Fixture):
         run('push', '-q', 'origin', 'HEAD:main', cwd=self.seed)
 
     def tearDown(self):
-        for call in self.git_calls:
+        for i, call in enumerate(self.git_calls):
             self.assertNotIn('merge', call)
+            if call and call[0] == 'push' and '--delete' in call:
+                # Only right after re-reading that branch's tip.
+                ref = call[-1]
+                self.assertEqual(('ls-remote', '--heads', 'origin', 'refs/heads/' + ref),
+                                 self.git_calls[i - 1][:4], call)
             if call and call[0] == 'push':
-                self.assertNotIn('--delete', call)
-                self.assertFalse(any(a in ('-f', '--force', '--force-with-lease') or
-                                     a.startswith('--force') or a.startswith('+')
-                                     for a in call), call)
+                    self.assertFalse(any(a in ('-f', '--force', '--force-with-lease') or
+                                         a.startswith('--force') or a.startswith('+')
+                                         for a in call), call)
         for call in self.gh.calls:
             self.assertNotIn('merge', call)
             self.assertNotIn('--admin', call)
             self.assertNotIn('--auto', call)
             self.assertNotIn('edit', call)
+            self.assertNotIn('--delete-branch', call)
 
     def test_opens_one_pr_when_main_moves(self):
         self.sync()
@@ -490,7 +514,8 @@ class SyncTest(Fixture):
         self.move_main('on: push\n', '.github/workflows/x.yml')
         self.advance_upstream()
         self.sync()
-        self.assertEqual(['list-open', 'reviews', 'list-closed', 'create', 'reviews', 'close'],
+        self.assertEqual(['list-open', 'reviews', 'actors', 'edits', 'list-closed', 'create',
+                          'reviews', 'actors', 'edits', 'close'],
                          self.gh.verbs())
         new = self.gh.open()
         self.assertEqual(1, len(new))
@@ -498,7 +523,7 @@ class SyncTest(Fixture):
         self.assertIn('/compare/%s...%s' % (self.c[0], self.c[3]), self.gh.bodies[0])
         close = self.gh.calls[-1]
         self.assertEqual(str(first['number']), close[2])
-        self.assertIn('--delete-branch', close)
+        self.assertNotIn('--delete-branch', close)
         self.assertIn('Superseded by https://example.invalid/o/r/pull/%d' % new[0]['number'],
                       close[close.index('--comment') + 1])
         self.assertEqual('', self.gh.tip(first['ref']))
@@ -529,7 +554,7 @@ class SyncTest(Fixture):
         run('push', '-q', 'origin', 'HEAD:main', cwd=self.seed)
         p = self.sync()
         self.assertEqual('current', p.status)
-        self.assertEqual(['list-open', 'reviews', 'close'], self.gh.verbs())
+        self.assertEqual(['list-open', 'reviews', 'actors', 'edits', 'close'], self.gh.verbs())
         self.assertEqual('closed', pr['state'])
         self.sync()
         self.assertEqual(['list-open'], self.gh.verbs())
@@ -734,6 +759,9 @@ class SyncTest(Fixture):
             'bot pin commit with an extra Containerfile line': (
                 lambda: self._pin_commit(bot=True, start='origin/main', target=self.c[2],
                                          extra_line=True), False),
+            'bot pin commit converting the Containerfile to CRLF': (
+                lambda: self._pin_commit(bot=True, start='origin/main', target=self.c[2],
+                                         crlf=True), False),
             'bot pin commit already on main': (lambda: self._pin_on_main(pr), False),
             'bot merge of two base commits': (lambda: self._bot_merge_of_base(pr), False),
             'pin-only commit by a person': (
@@ -757,7 +785,8 @@ class SyncTest(Fixture):
         run('update-ref', 'refs/heads/' + pr['ref'], good, cwd=self.origin)
         self.assertFalse(bump.bot_only(self.root, 'main', pr['ref'], 'c' * 40, self.c[2]))
 
-    def _pin_commit(self, bot, start, target, extra=None, push_to=None, extra_line=False):
+    def _pin_commit(self, bot, start, target, extra=None, push_to=None, extra_line=False,
+                    crlf=False):
         branch = push_to or self.gh.open()[0]['ref']
         run('fetch', '-q', 'origin', cwd=self.seed)
         run('checkout', '-q', '-B', 'scratch', start, cwd=self.seed)
@@ -765,6 +794,9 @@ class SyncTest(Fixture):
         if extra_line:
             with open(Path(self.seed, bump.CONTAINERFILE), 'a') as f:
                 f.write('RUN extra\n')
+        if crlf:
+            path = Path(self.seed, bump.CONTAINERFILE)
+            path.write_bytes(path.read_bytes().replace(b'\n', b'\r\n'))
         if extra:
             Path(self.seed, extra).parent.mkdir(parents=True, exist_ok=True)
             Path(self.seed, extra).write_text('extra\n')
@@ -834,7 +866,7 @@ class SyncTest(Fixture):
         newer = [p for p in self.gh.open() if p['number'] != first['number']][0]
         self.assertIn('<!-- scc-pin-bump-supersedes: #%d -->' % first['number'], newer['body'])
         self.sync()
-        self.assertEqual(['list-open', 'reviews', 'close'], self.gh.verbs())
+        self.assertEqual(['list-open', 'reviews', 'actors', 'edits', 'close'], self.gh.verbs())
         self.assertEqual([newer['number']], [p['number'] for p in self.gh.open()])
         self.assertEqual('', self.gh.tip(first['ref']))
 
@@ -894,6 +926,81 @@ class SyncTest(Fixture):
         with self.assertRaisesRegex(bump.Refusal, 'local changes'):
             self.sync()
         self.assertEqual([], self.gh.calls)
+
+    def test_human_conversation_comment_holds_a_supersede(self):
+        self.sync()
+        pr = self.gh.open()[0]
+        self.gh.comments[pr['number']] = [('coderabbitai[bot]', 'summary'),
+                                          ('maintainer', 'please hold this one')]
+        self.advance_upstream()
+        self.sync()
+        self.assertEqual('open', pr['state'])
+        self.assertNotIn('create', self.gh.verbs())
+        self.assertIn('holds human work', self.gh.comments[pr['number']][-1][1])
+
+    def test_bot_comments_alone_do_not_hold(self):
+        self.sync()
+        pr = self.gh.open()[0]
+        self.gh.comments[pr['number']] = [('coderabbitai[bot]', 'summary'),
+                                          (bump.BOT_LOGIN, '<!-- scc-pin-bump-hold: x -->')]
+        self.advance_upstream()
+        self.sync()
+        self.assertEqual('closed', pr['state'])
+
+    def test_body_edits_by_a_person_hold_a_supersede(self):
+        cases = {
+            'person edit': ([('Bot', 'coderabbitai'), ('User', 'maintainer')], True),
+            'unknown editor': ([(None, '')], True),
+            'more edits than one page': ([('Bot', 'coderabbitai'), 'MORE'], True),
+            'bot edits only': ([('Bot', 'coderabbitai'), ('Bot', 'github-actions')], False),
+            'no edits': ([], False),
+        }
+        for name, (edits, held) in cases.items():
+            with self.subTest(name=name):
+                self.setUp_fresh()
+                self.sync()
+                pr = self.gh.open()[0]
+                self.gh.edits[pr['number']] = edits
+                self.advance_upstream()
+                self.sync()
+                self.assertEqual('open' if held else 'closed', pr['state'], name)
+                self.c.pop()
+
+    def test_resume_refuses_a_replacement_older_than_the_old_bump(self):
+        # A (newer target) is open; B pins an older target but names A as the
+        # bump it supersedes: finishing that "supersede" would move backwards.
+        self.sync()
+        a = self.gh.open()[0]
+        b_branch = self.branch(self.c[1])
+        b_sha = self._pin_commit(bot=True, start='origin/main', target=self.c[1],
+                                 push_to=b_branch)
+        plan = bump.Plan('bump', self.c[0], self.c[1], [])
+        self.gh.add(60, b_branch, bump.body(plan, supersedes=str(a['number'])), sha=b_sha)
+        with self.assertRaisesRegex(bump.Refusal, '2 open bump pull requests'):
+            self.sync()
+        self.assertEqual('open', a['state'])
+        self.assertNotIn('close', self.gh.verbs())
+
+    def test_branch_moved_during_close_is_kept(self):
+        self.sync()
+        pr = self.gh.open()[0]
+        self.advance_upstream()
+        moved = {}
+
+        def maintainer_pushes():
+            moved['tip'] = self.commit_on(pr['ref'])
+        self.gh.on_close = maintainer_pushes
+        self.sync()
+        self.assertEqual('closed', pr['state'])
+        self.assertEqual(moved['tip'], self.gh.tip(pr['ref']))
+
+    def test_superseded_branch_is_deleted_after_rereading_its_tip(self):
+        self.sync()
+        pr = self.gh.open()[0]
+        self.advance_upstream()
+        self.sync()
+        self.assertEqual('', self.gh.tip(pr['ref']))
+        self.assertIn(('push', '-q', 'origin', '--delete', pr['ref']), self.git_calls)
 
     def test_unrelated_pair_of_bumps_is_still_refused(self):
         self.sync()
