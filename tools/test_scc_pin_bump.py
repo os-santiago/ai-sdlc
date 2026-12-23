@@ -137,13 +137,14 @@ class PlanApplyTest(Fixture):
                      containerfile(self.c[0]).replace('\nARG', '\n  ARG'),
                      containerfile(self.c[0]).replace(self.c[0], 'v1.2.3'),
                      containerfile(self.c[0]) + 'ARG SCC_ENGINE_PIN=v1.2.3\n',
-                     containerfile(self.c[0]) + '  arg SCC_ENGINE_PIN\n'):
+                     containerfile(self.c[0]) + '  arg SCC_ENGINE_PIN\n',
+                     containerfile(self.c[0]).replace('\n', '\r\n')):
             with self.subTest(text=text):
                 write_tree(self.root, self.c[0])
-                (Path(self.root) / bump.CONTAINERFILE).write_text(text)
+                (Path(self.root) / bump.CONTAINERFILE).write_bytes(text.encode())
                 with self.assertRaisesRegex(bump.Refusal, 'exactly one pin line'):
                     bump.write_pin(self.root, self.c[2])
-                self.assertEqual(text, (Path(self.root) / bump.CONTAINERFILE).read_text())
+                self.assertEqual(text.encode(), (Path(self.root) / bump.CONTAINERFILE).read_bytes())
 
     def test_refuses_second_mirror_declaration(self):
         write_tree(self.root, self.c[0])

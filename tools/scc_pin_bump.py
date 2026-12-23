@@ -91,11 +91,18 @@ def git(*args, cwd=None, check=True):
     return result
 
 
+def _read(path):
+    # newline='': the bytes as git stores them, so a CRLF pin line is refused
+    # (as the Go mirror check refuses it) rather than silently normalized.
+    with open(path, encoding='utf-8', newline='') as f:
+        return f.read()
+
+
 def read_pin(root):
     """Return the pin both sites carry; refuse unless they agree."""
     pins = []
     for name, pattern, declaration in SITES:
-        text = (Path(root) / name).read_text(encoding='utf-8')
+        text = _read(Path(root) / name)
         matches = pattern.findall(text)
         declared = len(declaration.findall(text))
         if len(matches) != 1 or declared != 1:
@@ -116,10 +123,11 @@ def write_pin(root, target):
     changed = False
     for name, pattern, _ in SITES:
         path = Path(root) / name
-        text = path.read_text(encoding='utf-8')
+        text = _read(path)
         new = pattern.sub(lambda m: m.group(1) + target + ''.join(m.groups()[2:]), text)
         if new != text:
-            path.write_text(new, encoding='utf-8')
+            with open(path, 'w', encoding='utf-8', newline='') as out:
+                out.write(new)
             changed = True
     return changed
 
