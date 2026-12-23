@@ -10,6 +10,7 @@ test can check that no Secret value ever reaches an argument.
 """
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import sys
@@ -112,12 +113,66 @@ def podman(state, args):
                 or config['repository'] != policy['repository']):
             sys.stderr.write('Error: repository connection denied\n')
             raise SystemExit(1)
-        row = {'repository': policy['repository'], 'authorityRevision': 'a' * 64, 'projectSHA256': policy['projectSHA256'],
-               'intakeDigest': 'b' * 64, 'actor': request['actor'], 'reason': request['reason']}
-        database.setdefault('connections', []).append(row)
+        row = {'repository': policy['repository'], 'state': 'connected', 'authorityRevision': revision(request['policyJSON']),
+               'projectSHA256': policy['projectSHA256'], 'intakeDigest': intake_digest(request['intakeConfigJSON']),
+               'actor': request['actor'], 'reason': request['reason']}
+        if not database.get('dropConnections'):
+            database.setdefault('connections', []).append(row)
         return json.dumps({'version': 'ai-sdlc.repository-connection/v1', 'state': 'connected',
                            **{key: row[key] for key in ('repository', 'authorityRevision', 'projectSHA256', 'intakeDigest')}})
+    if operation == 'disconnect-repository':
+        # store.DisconnectRepository: refused while the newest connection
+        # names the repository (rebind first) or while it has work in flight.
+        policy = json.loads(request['policyJSON'])
+        config = json.loads(request['intakeConfigJSON'])
+        if not policy.get('keys') or not policy.get('grants') or config['repository'] != policy['repository']:
+            sys.stderr.write('Error: repository disconnect denied\n')
+            raise SystemExit(1)
+        repository = policy['repository']
+        connected = [row for row in database.get('connections', []) if row.get('state', 'connected') == 'connected']
+        if not connected or connected[-1]['repository'] == repository:
+            sys.stderr.write('Error: repository disconnect denied: served\n')
+            raise SystemExit(1)
+        busy = database.get('busy', {}).get(repository, {})
+        if any(count for name, count in busy.items() if name != 'awaitingMerge'):
+            sys.stderr.write('Error: repository disconnect denied: busy\n')
+            raise SystemExit(1)
+        ended = database.setdefault('work', {}).pop(repository, {'workItems': 0, 'executions': 0, 'strandings': 0,
+                                                                  'staleIntents': 0})
+        database.setdefault('busy', {}).pop(repository, None)
+        database.setdefault('terminal', []).append(repository)
+        row = {'repository': repository, 'state': 'disconnected', 'authorityRevision': revision(request['policyJSON']),
+               'projectSHA256': policy['projectSHA256'], 'intakeDigest': intake_digest(request['intakeConfigJSON']),
+               'actor': request['actor'], 'reason': request['reason']}
+        database.setdefault('connections', []).append(row)
+        return json.dumps({'version': 'ai-sdlc.repository-disconnect/v1', 'state': 'disconnected',
+                           **{key: row[key] for key in ('repository', 'authorityRevision', 'projectSHA256', 'intakeDigest')},
+                           **ended})
+    if operation == 'inspect-repository-binding':
+        repository = request['repository']
+        config = json.loads(request['intakeConfigJSON'])
+        if config['repository'] != repository:
+            sys.stderr.write('Error: repository binding inspection denied\n')
+            raise SystemExit(1)
+        # A sequence of observations (the release manager clears strandings
+        # over time), the last one repeating.
+        sequence = database.get('stranded', {}).get(repository) or [{}]
+        stranded = sequence.pop(0) if len(sequence) > 1 else sequence[0]
+        present = intake_digest(request['intakeConfigJSON']) in database.get('cursors', {}).get(repository, [])
+        return json.dumps({'version': 'ai-sdlc.repository-binding-inspection/v1', 'repository': repository,
+                           'stranded': stranded, 'cursor': {'present': present, 'hasWatermark': present},
+                           'connections': list(reversed(database.get('connections', [])))[:20]})
     raise SystemExit('unexpected podman call')
+
+
+def revision(policy_json):
+    # A stand-in for authority.Policy.Revision: the same document, the same revision.
+    return hashlib.sha256(json.dumps(json.loads(policy_json), sort_keys=True).encode()).hexdigest()
+
+
+def intake_digest(config_json):
+    # A stand-in for intake.Config.Digest.
+    return hashlib.sha256(json.dumps(json.loads(config_json), sort_keys=True).encode()).hexdigest()
 
 
 def gh(state, args):

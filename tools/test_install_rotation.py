@@ -116,6 +116,21 @@ class SharedBaseTests(_Targets):
         self.assertNotIn('--delivery', variant.dropped)
         self.assertNotIn('--tekton-ci-repository', variant.options, 'absent, it already defaults to the repository')
 
+    def test_back_home_keeps_the_home_only_options(self):
+        # repository rotate --restore: the vulnerability intake and external
+        # review settings are the home's own, so the restored policy is the
+        # recorded one (#1680 review); every other target drops them.
+        options = {'--repository': 'os-santiago/ai-sdlc', '--vulnerability-intake': True,
+                   '--vulnerability-intake-login': 'intake-bot', '--external-review-actor': ['coderabbitai[bot]'],
+                   '--external-review-repair': True}
+        kept = install_rotation.rotation_variant(options, HOME, HOME_MANIFEST, home=HOME)
+        self.assertEqual({flag: kept.options.get(flag) for flag in options if flag != '--repository'},
+                         {flag: value for flag, value in options.items() if flag != '--repository'})
+        for home in (None, 'os-santiago/elsewhere'):
+            with self.subTest(home=home):
+                variant = install_rotation.rotation_variant(options, HOME, HOME_MANIFEST, home=home)
+                self.assertFalse({'--vulnerability-intake', '--external-review-actor'} & set(variant.options))
+
     def test_delivery_never_crosses_to_another_repository(self):
         """#1643 (from the #1640 audit): the home's delivery settings, the
         push credential included, are dropped for any target other than the

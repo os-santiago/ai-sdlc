@@ -1000,12 +1000,20 @@ def shadow_intake_config(kubectl, cluster_uid, repository, installer=None):
     if api.owned_secret(kubectl, 'ai-sdlc-github-client', cluster_uid) != current:
         raise ValueError('GitHub client changed while deriving intake authorization; retry installation')
     credential = json.loads(current['credential.json'])
+    return {'configJSON': intake_config_json(repository, credential['actorID'])}
+
+
+def intake_config_json(repository, actor_id):
+    """The intake configuration of repository: the reviewed intake policy
+    with the repository and the GitHub client's account as its authorized
+    actor. Deterministic for the same inputs (a repository restore predicts
+    it, #1644)."""
     policy = json.loads((LOCAL / 'intake-policy.json').read_text())
     if (set(policy) != {'version', 'baseBranch', 'triggerLabel', 'authorizedActorSource', 'pollSeconds', 'maxPages'}
             or policy.pop('authorizedActorSource') != 'github-client'):
         raise ValueError('Unsupported intake actor source')
-    policy.update(repository=repository, authorizedActorIDs=[credential['actorID']])
-    return {'configJSON': json.dumps(policy, sort_keys=True)}
+    policy.update(repository=repository, authorizedActorIDs=[actor_id])
+    return json.dumps(policy, sort_keys=True)
 
 
 # What each front-door command does to one installation's cluster and local
@@ -1013,10 +1021,13 @@ def shadow_intake_config(kubectl, cluster_uid, repository, installer=None):
 # rotation is interrupted, and run under the rotation lock (a rotation and
 # such a command never overlap). DELEGATES: changes an installation only
 # through WRITES commands (in-process or a child ./install.sh), which carry
-# the gate; quickstart and eval run install local, openshift checks the
-# interrupted rotation itself and runs install local as a child, repository
-# is the rotation. READS: no change to an installation's cluster or state
-# (local files, the host, GitHub or read-only cluster access only). A test
+# the gate, or check the interrupted rotation themselves: quickstart runs
+# install local; eval refuses an interrupted rotation before every phase and
+# its cluster role before it deletes a cluster (its install phase runs
+# install local); openshift checks it before and inside its session lock
+# and runs install local as a child; repository is the rotation. READS: no
+# change to an installation's cluster or state (local files, the host,
+# GitHub or read-only cluster access only). A test
 # keeps this table complete over every dispatched and argparse command.
 WRITES, DELEGATES, READS = 'writes', 'delegates', 'reads'
 ARGPARSE_COMMANDS = ('plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain',
@@ -1987,6 +1998,15 @@ def _main(argv, stack):
         config = read_resource(kubectl, 'configmap', 'ai-sdlc-config')
         mode = (config or {}).get('data', {}).get('AI_SDLC_RUNTIME_MODE', 'unknown')
         print('Installation mode: ' + mode + '. Autonomous issue-to-production delivery: unavailable.')
+        # The bound repository and the local rotation record (#1644); the
+        # database's connection history is ./install.sh repository status.
+        import install_repository_rotate
+        authority = read_resource(kubectl, 'configmap', 'ai-sdlc-authority') or {}
+        try:
+            served = json.loads(authority.get('data', {}).get('policy.json', '{}')).get('repository')
+        except ValueError:
+            served = None
+        print(json.dumps({'repository': install_repository_rotate.binding_summary(state, served)}, indent=2))
         if args.tekton_ci:
             observation = (tekton_ci_install.observe_openshift(run, kubectl) if openshift
                            else tekton_ci_install.observe(run, kubectl))
@@ -2236,7 +2256,9 @@ def _main(argv, stack):
         # delivery namespace; on a fresh cluster nothing else has created it.
         ensure_production_namespace(kubectl, delivery['namespace'])
     if rotation is not None:
-        public_values.setdefault('runtime', {})['intakePaused'] = True
+        # Intake stays paused until the rotation verifies the new revision;
+        # a restore admits only the recorded home binding (#1644).
+        rotation.release(public_values)
     # This temporary Helm input contains public verification keys only. Helm
     # owns workloads and the policy ConfigMap; private data stays in Secrets.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:

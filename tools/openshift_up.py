@@ -1433,16 +1433,24 @@ def require_model(config):
                          'on its own')
 
 
-def load(path, action='up'):
-    """The validated configuration with every path resolved against the
-    file's directory (and ~ expanded). Credential files are never opened.
-    The variant path checks run for up only (down and status never write it)."""
-    path = Path(path).expanduser()
+def read_configuration(path):
+    """The configuration file's bytes (bounded), read once."""
     try:
-        with path.open('rb') as source:
-            raw = source.read(MAX_BYTES + 1)
+        with Path(path).expanduser().open('rb') as source:
+            return source.read(MAX_BYTES + 1)
     except OSError:
         raise ValueError('Cannot read the OpenShift beta configuration: ' + str(path)) from None
+
+
+def load(path, action='up', raw=None):
+    """The validated configuration with every path resolved against the
+    file's directory (and ~ expanded). Credential files are never opened.
+    The variant path checks run for up only (down and status never write it).
+    raw: the file's bytes when the caller already read them (read once:
+    what it digests is what is validated)."""
+    path = Path(path).expanduser()
+    if raw is None:
+        raw = read_configuration(path)
     if len(raw) > MAX_BYTES:
         raise ValueError('The OpenShift beta configuration exceeds 16 KiB')
     try:
@@ -1664,29 +1672,36 @@ def rotation_variant(config, target, manifest, home=None):
 
 
 def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
-    """./install.sh openshift repository rotate --config FILE --to OWNER/NAME
-    --project-manifest F [--plan | --confirm TOKEN [--resume]]: the OpenShift
-    overlay of the audited repository rotation (#1643). The shared base
-    (install_repository_rotate) does every phase; this only reads the
-    configuration, derives the variant (rotation_variant), runs the installer
-    with installer_args under --rotation-intent (never up's production
-    phase), and binds kubectl and helm to the installation, through the
-    installer identity's session when the configuration uses one."""
+    """./install.sh openshift repository rotate --config FILE (--to OWNER/NAME
+    --project-manifest F | --restore) [--plan | --confirm TOKEN [--resume]],
+    and ./install.sh openshift repository status --config FILE: the OpenShift
+    overlay of the audited repository rotation (#1643, #1644). The shared
+    base (install_repository_rotate) does every phase; this only reads the
+    configuration (once), derives and checks the variant (rotation_variant,
+    the configuration contract), runs the installer with installer_args
+    under --rotation-intent (never up's production phase), and binds kubectl
+    and helm to the installation, through the installer identity's session
+    when the configuration uses one."""
     import install_repository_rotate as rotation
     selected = list(argv)
-    if not selected or selected[0] != 'rotate':
-        raise ValueError('Usage: ./install.sh openshift repository rotate --config FILE --to OWNER/NAME '
-                         '--project-manifest FILE [--plan | --confirm TOKEN [--resume]]')
-    parser = argparse.ArgumentParser(prog='install.sh openshift repository rotate',
+    if not selected or selected[0] not in ('rotate', 'status'):
+        raise ValueError('Usage: ./install.sh openshift repository rotate --config FILE (--to OWNER/NAME '
+                         '--project-manifest FILE | --restore) [--plan | --confirm TOKEN [--resume]], or '
+                         './install.sh openshift repository status --config FILE')
+    command = selected[0]
+    parser = argparse.ArgumentParser(prog='install.sh openshift repository ' + command,
                                      description=rotation.__doc__.split('\n\n')[0])
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration of the installation')
-    rotation.add_arguments(parser)
+    if command == 'rotate':
+        rotation.add_arguments(parser)
     args = parser.parse_args(selected[1:])
-    raw = Path(args.config).read_bytes()
-    config = load(args.config, 'up')
+    read_only = command == 'status' or args.plan
+    raw = read_configuration(args.config)
+    # status needs only what a read needs (no model or bootstrap write checks).
+    config = load(args.config, 'status' if command == 'status' else 'up', raw=raw)
     installer = installer or run_installer
     binaries = binaries or cluster_tools(False)
-    config = activate_operator_credential(config, argparse.Namespace(action='rotate', config=args.config, plan=args.plan),
+    config = activate_operator_credential(config, argparse.Namespace(action='rotate', config=args.config, plan=read_only),
                                          binaries, runner)
     options = install_section_options(config)
 
@@ -1696,6 +1711,23 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
         def variant(target, manifest, home):
             import install_rotation
             document = rotation_variant(bound, target, manifest, home)
+            # The configuration contract, checked at plan time: up's own
+            # validation (without the production role, which a rotation
+            # never runs), the model requirement and the installer argv.
+            checked = copy.deepcopy(document)
+            checked.get('production', {}).pop('bootstrap', None)
+            if not checked.get('production', True):
+                checked.pop('production')
+            # Prerequisites are up's, never a rotation's: configuring the
+            # image registry is checked against a delivery registry the
+            # variant may drop.
+            checked.pop('configureImageRegistry', None)
+            try:
+                validate(checked)
+                require_model(document)
+                installer_args(document, 'local')
+            except ValueError as error:
+                raise rotation.Refused('The rotation variant is not a valid installation: ' + str(error)) from None
             return document, install_rotation.rotation_variant(options, target, manifest, home)
 
         def run_variant(document_path, token):
@@ -1714,9 +1746,12 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
                                 rotation.database(cluster.kubectl), variant, run_variant, ())
 
     def rotate(bound):
-        return rotation.report(rotation.rotate(adapter(bound), args.to, args.project_manifest, args.confirm, args.plan,
-                                               args.resume, args.park_awaiting_merge, args.drain_timeout))
+        if command == 'status':
+            return rotation.report(rotation.repository_status(adapter(bound)))
+        return rotation.report(rotation.run_from_args(adapter(bound), args))
 
+    if command == 'status':
+        return rotate(config)
     with session_lock(config):
         if not service_account_mode(config) or args.plan:
             return rotate(config)
@@ -4843,6 +4878,19 @@ def status(config, cluster, installer=None):
         report['installer'] = {'installed': False, 'note': 'the local record belongs to another cluster (recreated?)'}
     else:
         report['installer'] = dict(workloads(cluster, config), recorded=True)
+        # The local repository rotation record (#1644); the database's
+        # connection history is ./install.sh openshift repository status.
+        import install_repository_rotate as rotation
+        state = install.state_dir(config['cluster'])
+        # The served repository is the live policy's (an interrupted
+        # rotation may already serve its target); the local record gives
+        # the home, the history and an interrupted rotation.
+        authority = cluster.get('configmap', rotation.AUTHORITY, rotation.NAMESPACE) or {}
+        try:
+            served = json.loads(authority.get('data', {}).get('policy.json', '{}')).get('repository')
+        except ValueError:
+            served = None
+        report['repository'] = rotation.binding_summary(state, served)
     report['installerIdentity'] = installer_identity_status(cluster, config, cluster_uid, recorded)
     if config['install'].get('tektonCI'):
         observation = tekton_ci_install.observe_openshift(cluster.run, cluster.kubectl)
@@ -4884,6 +4932,22 @@ def status(config, cluster, installer=None):
 
 
 SESSION_LOCK_SUFFIX = '.openshift-session.lock'
+
+
+def refuse_interrupted_rotation(config):
+    """Refused while a repository rotation of this installation is
+    interrupted (install_repository_rotate.refuse_interrupted)."""
+    import install_repository_rotate
+    install_repository_rotate.refuse_interrupted(install.state_dir(config['cluster']))
+
+
+def refuse_other_repository(config):
+    """up for another repository than the one a finished rotation left this
+    cluster serving is refused before prerequisites or the production role
+    run (the child installer would refuse it only then)."""
+    import install_repository_rotate
+    install_repository_rotate.refuse_other_repository(install.state_dir(config['cluster']),
+                                                      config['install']['repository'])
 
 
 def session_lock_path(config):
@@ -5088,9 +5152,12 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     if args.action in ('up', 'down', 'bridge-sync') and not args.plan:
         # An interrupted repository rotation (#1643) is resumed before
         # anything else changes this installation; the installer run up
-        # starts as a child takes the rotation lock itself.
-        import install_repository_rotate
-        install_repository_rotate.refuse_interrupted(install.state_dir(config['cluster']))
+        # starts as a child takes the rotation lock itself. Checked again
+        # once the session lock is held (a rotation holds it too).
+        refuse_interrupted_rotation(config)
+        if args.action == 'up':
+            # Before the operator credential bootstrap (an effect) too.
+            refuse_other_repository(config)
     if args.refresh_model_credential:
         if not config['install'].get('modelCredentialFile'):
             raise ValueError('--refresh-model-credential needs install.modelCredentialFile: the file with the new token')
@@ -5109,6 +5176,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
             print(json.dumps(plan, indent=2), file=sys.stderr)
             confirm(config, plan, prompt, interactive)
         with session_lock(config):
+            refuse_interrupted_rotation(config)
             if forget_plan(config) != plan:
                 raise ValueError('Installer or bridge state changed; review the plan again')
             if 'modelBridge' in plan:
@@ -5140,6 +5208,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
                 print(json.dumps({'cluster': config['cluster'], 'skipped': 'another up, down or bridge-sync of this '
                                   'cluster is running'}, indent=2))
                 return 0
+            refuse_interrupted_rotation(config)
             print(json.dumps(bridge_sync(config, cluster), indent=2))
             return 0
     if args.plan:
@@ -5147,7 +5216,9 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         print(json.dumps(plan_down(config, cluster, args.remove_operators), indent=2))
         return 0
     with session_lock(config):
+        refuse_interrupted_rotation(config)
         if args.action == 'up':
+            refuse_other_repository(config)
             print(json.dumps(up(config, cluster, installer), indent=2))
             return 0
         plan = plan_down(config, cluster, args.remove_operators)

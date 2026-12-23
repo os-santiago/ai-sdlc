@@ -709,11 +709,14 @@ Before a rotation rebinds the installation, the departing repository is drained
   no chart or schema change is per platform.
 - **Tests:** `tools/test_install_repository_drain.py` reads the report classes from the Go source it decodes.
 
-### 6.7 Repository rotate (#1643)
+### 6.7 Repository rotate (#1643, #1644)
 
 `./install.sh repository rotate --config LOCAL.json --to OWNER/NAME --project-manifest F` and
 `./install.sh openshift repository rotate --config FILE --to OWNER/NAME --project-manifest F` re-point one
 installation at another repository, with `--plan` (read-only, deterministic) and then `--confirm <plan digest>`.
+`--restore` (instead of `--to` and `--project-manifest`) returns to the recorded home binding byte for byte, or
+refuses; a plain `--to <home>` is refused with that pointer. `./install.sh repository status --config LOCAL.json`
+and `./install.sh openshift repository status --config FILE` show the bound repository and its history.
 
 - **Shared base:** `tools/install_repository_rotate.py` runs every phase and every refusal. Each phase is recorded
   in the intent file `<state>/repository-rotation.json` before the next starts. An interrupted rotation refuses a
@@ -721,13 +724,19 @@ installation at another repository, with `--plan` (read-only, deterministic) and
   commands (`install.py` `COMMAND_EFFECTS` WRITES: `local`, `credentials`, `sandbox`, `uninstall`,
   `runtime-upgrade` and the other cluster writers) also hold the same lock (`<state>/repository-rotation.lock`)
   for their whole run, so a rotation and such a command never overlap; `openshift up|down|bridge-sync` refuse an
-  interrupted rotation too. A test keeps the table complete over every command. Before every phase after phase 3,
+  interrupted rotation too, before and again inside their session lock. `eval` refuses an interrupted rotation
+  before every phase, and its cluster role before it deletes a cluster. A rotation also holds the evaluation
+  kit's cluster lock (`<state>/eval-kit.lock`) for its whole run, so an evaluation run (its recreate included)
+  and a rotation never overlap; the installer run the kit starts does not take it. A test keeps the table complete over every
+  command. Before every phase after phase 3,
   including on `--resume`, the rotation re-verifies that each credential still names the target, the planned
   account and the resourceVersion phase 3 left. Phase 3 re-scopes only a credential of the account the plan
   recorded, at the resourceVersion the snapshot recorded.
   The plan refuses a profile other than `verification` (a project manifest needs it) and a built-in reference home
   (`os-santiago/homedir`, `os-santiago/saferus`, which have no manifest to rotate back to). The local overlay also
-  checks the variant against the installer's own contract (`install_config.load`) before any effect.
+  checks the variant against the installer's own contract (`install_config.load`) before any effect; the OpenShift
+  overlay checks it against up's validation (without the production role), the model requirement and
+  `installer_args`, reading its configuration once.
   - Phase 0 (validate) changes nothing in the cluster. It checks the target name strictly and against the allowlist:
     the recorded home repository (`<state>/repository-home.json`, written once from the served repository) or
     `<home owner>/ai-sdlc-eval-*`. No input widens it. It refuses a source-reader Secret of another repository and
@@ -736,8 +745,9 @@ installation at another repository, with `--plan` (read-only, deterministic) and
     (`<state>/merge-protection/<owner>__<name>.json`; the first repository keeps `merge-protection.json`) and fills
     `merge.rulesetID` in a private copy of the manifest.
   - Phase 1 (snapshot) writes `<state>/repository-bindings/<owner>__<name>.json`. It holds the policy and its
-    digest, the project and intake digests, the merge receipt, and credential references (name, resourceVersion,
-    repository, account). It holds no Secret value.
+    digest, the installed project manifest and intake configuration (public documents) with their digests, the
+    merge receipt, and credential references (name, resourceVersion, repository, account). It holds no Secret
+    value.
   - Phase 2 drains through §6.6. The front door maps the migrator's `: maintenance-identity` refusal to
     `InspectionDenied`.
   - Phase 3 re-scopes both GitHub credentials through `github_client.rescope`, the only path that changes a
@@ -748,7 +758,39 @@ installation at another repository, with `--plan` (read-only, deterministic) and
     paused. The migrator's `record-repository-connection` then writes the `repository_connections` row from the
     installed policy and intake documents, and the authority ConfigMap gets the `ai-sdlc.io/served-repository`
     annotation.
-  - Phase 6 checks the served revision and the rollout, then resumes intake if the drain paused it.
+  - Phase 6 (disconnect, only when the departing repository is not the home one) runs the migrator's
+    `disconnect-repository` with the departing binding phase 1 recorded: `store.DisconnectRepository` ends its
+    remaining work terminally and records `disconnected`. It is refused while the departing repository is still
+    the newest connection (`: served`) or has work in flight again (`: busy`); both stop the rotation resumably.
+    Leaving home disconnects nothing.
+  - Phase 7 checks the served revision and the rollout, then resumes intake if the drain paused it.
+- **Restore (#1644):** the home binding is the file the rotation that left home recorded, checked against that
+  rotation's archived intent (`<state>/repository-rotations/<digest>.json`). The policy keeps its keys, environment
+  and version from the live one and derives grants, autonomy and freeze from the configuration, and the intake
+  configuration follows the repository and the credentials' account. So the plan refuses a configuration or
+  installer arguments other than those the installation left home with, keys, environment or version that differ
+  from the binding, and an intake configuration it predicts would differ. Before Helm runs, the installer run
+  refuses a policy (`Rotation.identities`), intake configuration or project manifest (`Rotation.release`) that is
+  not byte-identical to the binding; the project ConfigMap name follows the manifest digest, so it is the same
+  name. The home intake cursor for the restored configuration must exist (the migrator's read-only
+  `inspect-repository-binding`): the plan checks it, and phase 7 checks it again before intake resumes, so a
+  missing cursor never lets intake rescan the home repository from the start (it stays paused, and is paused
+  again if the cursor is found missing after intake resumed or on a resumed verify). Phase 7 also
+  checks the live bytes, and after intake resumes waits up to 600 s for the home repository's configuration
+  strandings to clear; a timeout stops the rotation resumably. A→B→A gives the same policy.json
+  digest, intake digest and project ConfigMap name, and B's work is terminal.
+- **Status and the early refusal:** a finished rotation writes `<state>/repository-served.json` with the cluster
+  UID. A later installer run (any WRITES command, and `openshift up` inside its session lock before prerequisites)
+  for another repository is refused before any effect, with `--restore` as the way home. A record of another
+  cluster (the cluster was recreated, so its ownership record is gone or names another UID) is ignored with a
+  note. Without a record there is no early refusal; `configure_identities`' scope check still refuses another
+  repository than the installed policy's, later in the run.
+- **Intents written before #1644:** their plan names no phases. They resume with the phases their rotation needs
+  now: one leaving an evaluation repository still disconnects it, also when it was interrupted before verify. `repository status` reports the served repository, the recorded home, an interrupted rotation, the
+  newest finished rotations, and the database's newest connection records with the served repository's intake
+  cursor and strandings; `./install.sh status` and `openshift status` include the local part.
+- **Home-only options:** the vulnerability intake and external review options are dropped for every target but
+  the recorded home; back home (`--restore`) they are kept, so the restored policy is the recorded one.
 - **Delivery never crosses repositories:** `install_rotation.rotation_variant(..., home)` drops every delivery
   option (approval, registry and its push secret, images) for any target other than the recorded home, whatever the
   target manifest declares. Back home, delivery enabled with a manifest that has no delivery section is refused.
@@ -763,8 +805,10 @@ installation at another repository, with `--plan` (read-only, deterministic) and
   vulnerability intake keeps filing issues in the home repository, and they wait for the return home. External
   review and delivery are chart-rendered, so the upgrade removes them.
 - **Tests:** `tools/test_install_repository_rotate.py` runs every phase against stubbed kubectl, helm, podman and
-  gh. It covers each refusal, the happy path, a crash and resume at each phase, a canary sentinel that never reaches
-  an output, argument or state file, and the plan's determinism.
+  gh. It covers each refusal, the happy path, A→B→A and B→C→A restores, a crash and resume at each phase of a
+  rotation and of a restore, a canary sentinel that never reaches an output, argument or state file, and the plan's
+  determinism. The migrator's two commands run against a real database in
+  `runtime/k8s/components/migrator/cmd/repository_disconnect_test.go`; the live A→B→A run is #1645.
 
 ---
 

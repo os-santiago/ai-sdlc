@@ -861,7 +861,24 @@ def _execute(plan, ansible, out, environ, confirm, output):
     return index
 
 
+# The installer's interrupted repository rotation record
+# (tools/install_repository_rotate.py INTENT, issue #1643).
+ROTATION_INTENT = 'repository-rotation.json'
+
+
+def refuse_interrupted_rotation(plan):
+    """A phase changes the evaluation cluster (recreate, install, caches,
+    run): refused while a repository rotation of that installation is
+    interrupted, which only its own --resume finishes (#1644). The cluster
+    role refuses it too, before it deletes anything."""
+    intent = Path(plan['stateRoot']) / plan['config']['cluster']['name'] / ROTATION_INTENT
+    if os.path.lexists(intent):
+        raise KitError('a repository rotation of cluster %s is interrupted (%s); resume it with ./install.sh repository '
+                       'rotate --resume before running the evaluation' % (plan['config']['cluster']['name'], intent))
+
+
 def run_phase(plan, phase, index, state, timeline, ansible, out, environ, confirm):
+    refuse_interrupted_rotation(plan)
     output, key = Path(plan['output']), phase['key']
     write_json(phase['varsFile'], phase_variables(plan, phase, state, confirm))
     uid_before = cluster_uid(plan) if phase['name'] == 'cluster' else None

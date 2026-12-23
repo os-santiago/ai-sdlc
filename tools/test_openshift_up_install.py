@@ -2430,6 +2430,19 @@ class StatusTests(Base):
             {'name': 'rest-villains', 'url': 'https://villains.apps.example/'}]})
         self.assertTrue(report['imageRegistry']['disableRedirect'])
 
+    def test_status_reports_the_repository_the_live_policy_serves(self):
+        # An interrupted rotation may already serve its target before any
+        # served record exists: the live policy is the binding (#1644).
+        self.record()
+        fake = installed_cluster()
+        add_workloads(fake)
+        fake.add({'kind': 'ConfigMap', 'metadata': {'name': 'ai-sdlc-authority', 'namespace': 'ai-sdlc-runtime'},
+                  'data': {'policy.json': json.dumps({'repository': 'os-santiago/ai-sdlc-eval-go-20261222a'})}},
+                 resource='configmap')
+        _, report = self.status(fake)
+        self.assertEqual(report['repository']['served'], 'os-santiago/ai-sdlc-eval-go-20261222a')
+        self.assertIsNone(report['repository']['interrupted'])
+
     def test_status_reports_nodes_waiting_to_install_kata(self):
         self.record()
         fake = installed_cluster()
