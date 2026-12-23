@@ -450,7 +450,7 @@ class RefusalTests(RotationHarness):
     def test_an_interrupted_rotation(self):
         self.update(lambda c: c['database'].update(denied=True))
         with self.assertRaises(repository_drain.InspectionDenied):
-            self.confirmed()
+            self.confirmed(timeout=5)
         intent = rotation.read_intent(self.state)
         self.assertEqual(intent['phase'], 'drain')
         with self.assertRaisesRegex(rotation.Refused, 'must be resumed first'):
@@ -462,9 +462,9 @@ class RefusalTests(RotationHarness):
             rotation.local_gate(self.state, SimpleNamespace(command='local', rotation_intent=None))
         # Resuming needs the intent's own token and inputs.
         with self.assertRaisesRegex(rotation.Refused, 'plan-digest token does not match'):
-            self.run_rotation(resume=True, confirm='0' * 64)
+            self.run_rotation(resume=True, confirm='0' * 64, timeout=5)
         with self.assertRaisesRegex(rotation.Refused, 'same inputs'):
-            self.run_rotation(resume=True, confirm=intent['planDigest'], park=True)
+            self.run_rotation(resume=True, confirm=intent['planDigest'], park=True, timeout=5)
 
     def test_nothing_to_resume(self):
         with self.assertRaisesRegex(rotation.Refused, 'No interrupted repository rotation'):
@@ -723,11 +723,13 @@ class MergeReceiptTests(unittest.TestCase):
 class DrainDenialTests(RotationHarness):
     def test_maintenance_identity_denial_fails_fast(self):
         self.update(lambda c: c['database'].update(denied=True))
-        token = self.planned()['confirm']
+        # A short drain bound: without the mapping the drain would poll
+        # until it and end in DrainTimeout instead.
+        token = self.planned(timeout=5)['confirm']
         polls = []
         with patch.object(rotation, 'migrator', wraps=rotation.migrator) as migrator:
             with self.assertRaises(repository_drain.InspectionDenied):
-                self.run_rotation(confirm=token)
+                self.run_rotation(confirm=token, timeout=5)
             polls = [call for call in migrator.call_args_list if call.args[1] == 'inspect-repository-quiescence']
         self.assertEqual(len(polls), 1, 'no polling after a permanent identity refusal')
         self.assertEqual(self.cluster()['release']['runtime']['intakePaused'], False, 'intake restored')
