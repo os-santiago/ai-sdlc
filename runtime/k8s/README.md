@@ -232,13 +232,46 @@ make containers SCC_ENGINE_PIN=<resolved engine.pin>
 ```
 
 The scheduled `scc pin bump` workflow (`.github/workflows/scc-pin-bump.yml`,
-`tools/scc_pin_bump.py`) keeps one open pull request when sc-agent-cli
-`main` moves past the reviewed default: `main` plus one commit that rewrites
-the Containerfile ARG and `mirroredSCCPin` only, superseding the previous bump
-when the target moves. A bump with human work on it (extra commits or a
-review by a person) is never superseded or closed by the workflow. It refuses a commit not reachable from sc-agent-cli
-`main` or older than the current pin, and lists the pin-coupled sites and gates
-a reviewer must check. It never merges.
+`tools/scc_pin_bump.py`) keeps one open pull request when sc-agent-cli `main`
+moves past the reviewed default: `main` plus one commit that rewrites the
+Containerfile ARG and `mirroredSCCPin` only, superseding the previous bump when
+the target moves. A bump with human work on it (extra commits, or a review,
+conversation comment or body edit by a person) is never superseded or closed by
+the workflow. It refuses a commit not reachable from sc-agent-cli `main` or
+older than the current pin, and lists the pin-coupled sites and gates a
+reviewer must check. It never merges.
+
+The workflow acts as a GitHub App, so the bump pull requests it opens start CI
+(pull requests opened with the workflow's own `GITHUB_TOKEN` do not). Without
+the App's secrets the job stops at its first step and names them. One-time
+setup by a repository administrator:
+
+1. Create a GitHub App owned by `os-santiago` (Organization settings >
+   Developer settings > GitHub Apps > New GitHub App):
+   - any name; its slug becomes the bot `<slug>[bot]` that opens the bump pull
+     requests and authors the pin commits;
+   - Homepage URL: this repository's URL;
+   - Webhook: clear **Active** (no webhook);
+   - Repository permissions: **Contents** read and write, **Pull requests**
+     read and write, **Metadata** read (always selected). Nothing else, no
+     organization or account permissions, no events;
+   - Where can this GitHub App be installed: **Only on this account**.
+2. On the App's page, note the **App ID** and generate a **private key** (a
+   `.pem` file is downloaded).
+3. Install the App (Install App > `os-santiago`) with **Only select
+   repositories** set to `os-santiago/ai-sdlc` alone.
+4. In this repository (Settings > Secrets and variables > Actions > New
+   repository secret) add:
+   - `SCC_PIN_BUMP_APP_ID`: the App ID;
+   - `SCC_PIN_BUMP_APP_PRIVATE_KEY`: the whole content of the `.pem` file.
+
+   Then delete the local `.pem` copy.
+5. Run the workflow once (Actions > scc pin bump > Run workflow) to check it.
+
+Each run mints an installation token scoped to `os-santiago/ai-sdlc` with
+only Contents and Pull requests write (`actions/create-github-app-token`,
+revoked when the job ends). The token reaches git and gh only in the step
+that opens or updates the bump.
 
 Every service requires its dedicated `DATABASE_URL`, signing Secret and
 trusted authority policy before becoming ready. The default

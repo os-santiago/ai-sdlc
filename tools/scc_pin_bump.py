@@ -24,14 +24,15 @@ Commands:
     checklist and gate results a reviewer recorded in its body stay;
   - the target moves: a new branch ``<prefix>-<sha12>`` from the base branch
     plus one pin-only commit (no merge of the base branch, so the push never
-    carries a workflow change GITHUB_TOKEN may not write), a new pull request,
+    carries a workflow change the App token, without the workflows
+    permission, may not write), a new pull request,
     then the old one is closed as superseded, and its branch deleted only if
     its tip, read again after the close, is still the checked head;
   - the base branch already pins a commit at or after the open bump's target:
     the bump is closed;
   - a bump that holds human work is never closed, superseded or deleted: its
     branch must still be exactly the workflow's one pin-only commit (parent on
-    the base branch, only the two pin sites changed, the workflow's identity)
+    the base branch, only the two pin sites changed, the App bot's identity)
     and no person may have reviewed, commented on or edited it (bots such as
     CodeRabbit aside). Otherwise the run leaves it open and
     says why once in a comment; a maintainer updates or closes it;
@@ -48,8 +49,8 @@ Commands:
   changes, so a bump commit carries the pin rewrite only.
 
   Only pull requests from a branch of this repository with the prefix,
-  opened by github-actions[bot], whose head is that branch's current tip,
-  count as bumps; a fork's or a human's pull request with the same branch
+  opened by the workflow's GitHub App bot (``<slug>[bot]``), whose head is
+  that branch's current tip, count as bumps; a fork's or a human's pull request with the same branch
   name or a forged marker is ignored. Markers are read only from the first
   lines of the body, and upstream subjects cannot open an HTML comment.
 
@@ -81,10 +82,7 @@ UPSTREAM_BRANCH = 'main'
 CONTAINERFILE = 'runtime/k8s/components/worker/Containerfile'
 MIRROR_TEST = 'runtime/k8s/internal/modelmailbox/tool_surface_linux_test.go'
 BRANCH = 'automation/scc-pin-bump'
-BOT_NAME = 'github-actions[bot]'
-# The REST login of pull requests opened with a workflow's GITHUB_TOKEN.
-BOT_LOGIN = 'github-actions[bot]'
-BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
+APP_SLUG = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?')
 FULL_SHA = re.compile(r'[0-9a-f]{40}')
 # One site each: (file, canonical whole-line pattern, any declaration). Every
 # declaration of the name is counted, whatever its value or indentation, and
@@ -133,6 +131,31 @@ class Plan:
     current: str
     target: str
     commits: list  # (sha, subject) from current (exclusive) to target
+
+
+@dataclass(frozen=True)
+class Identity:
+    """The GitHub App bot the workflow acts as: it opens the bump pull
+    requests (login) and authors and commits the pin commit (name, email)."""
+    login: str
+    email: str
+
+    @property
+    def name(self):
+        return self.login
+
+
+def app_identity(gh, slug):
+    """The bot identity of the GitHub App with this slug: ``<slug>[bot]``,
+    with the noreply email GitHub gives it, ``<id>+<slug>[bot]@users.noreply
+    .github.com``, where id is the bot user's numeric id."""
+    if not APP_SLUG.fullmatch(slug or ''):
+        raise Refusal('%r is not a GitHub App slug' % slug)
+    login = slug + '[bot]'
+    user_id = gh('api', 'users/%s%%5Bbot%%5D' % slug, '--jq', '.id').strip()
+    if not user_id.isdigit():
+        raise Refusal('cannot resolve the user id of %s' % login)
+    return Identity(login, '%s+%s@users.noreply.github.com' % (user_id, login))
 
 
 def git(*args, cwd=None, check=True, env=None):
@@ -328,9 +351,8 @@ Changed sites: `ARG SCC_ENGINE_PIN` in `{containerfile}` and `mirroredSCCPin` in
 - [ ] SNO regression battery run (link the run record).
 - [ ] Rollout planned: a worker image change strands published pull requests waiting to merge (`stranding_check`, #1508).
 
-Note: a pull request opened or updated with the workflow's `GITHUB_TOKEN`
-does not start `pull_request` workflows. A maintainer closes and reopens it
-(or pushes a commit) to run CI.
+Opened by the scc pin-bump GitHub App, so CI runs on it like on any other
+pull request.
 '''.format(current=p.current, target=p.target, url=upstream_url,
            count=len(p.commits), lines=lines or '(none)\n',
            containerfile=CONTAINERFILE, mirror=MIRROR_TEST)
@@ -375,14 +397,14 @@ def branch_for(prefix, target):
     return '%s-%s' % (prefix, target[:12])
 
 
-def bot_bumps(gh, repo, base, prefix, state, head=None):
+def bot_bumps(gh, repo, base, prefix, state, ident, head=None):
     """Bump pull requests the workflow itself opened, from every page.
 
     A pull request counts only when its head is a branch of repo itself (not
     a fork, which can reuse any branch name) starting with ``<prefix>-``, it
-    targets base, and github-actions[bot] opened it: a fork's or a person's
-    pull request, with or without a forged marker, never blocks, receives or
-    closes a bump.
+    targets base, and the workflow's App bot (ident, ``<slug>[bot]``) opened
+    it: a fork's or a person's pull request, with or without a forged marker,
+    never blocks, receives or closes a bump.
     """
     query = 'repos/%s/pulls?state=%s&base=%s&per_page=100' % (repo, state, base)
     if head:
@@ -396,7 +418,7 @@ def bot_bumps(gh, repo, base, prefix, state, head=None):
             continue
         pr = json.loads(line)
         if (str(pr.get('repo') or '').lower() == repo.lower()
-                and pr.get('user') == BOT_LOGIN
+                and pr.get('user') == ident.login
                 and str(pr.get('ref') or '').startswith(prefix + '-')):
             bumps.append(dict(pr, target=_target_of(pr)))
     return bumps
@@ -414,7 +436,7 @@ def _write_body(text):
     return f.name
 
 
-def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
+def sync(root, upstream, repo, base, ident, branch=BRANCH, sha=None, gh=gh_cli,
          log=print):
     """Bring the one bump pull request in line with sc-agent-cli main.
 
@@ -433,7 +455,7 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s' % (base, base), cwd=root)
     git('checkout', '-q', '--detach', 'origin/' + base, cwd=root)
     p = plan(root, upstream, sha)
-    bumps = bot_bumps(gh, repo, base, prefix, 'open')
+    bumps = bot_bumps(gh, repo, base, prefix, 'open', ident)
     if len(bumps) == 2:
         # Finish a supersede whose close failed: the newer bump names the
         # older one. Any other pair is refused below.
@@ -447,12 +469,12 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
                     and new['target'] != prev['target']
                     and upstream.has_commit(prev['target'])
                     and upstream.is_ancestor(prev['target'], new['target'])
-                    and bot_only(root, base, new['ref'], new['sha'], new['target'])):
-                if not _closable(root, gh, repo, base, prev):
+                    and bot_only(root, base, new['ref'], new['sha'], new['target'], ident)):
+                if not _closable(root, gh, repo, base, prev, ident):
                     _hold(gh, repo, prev['number'], 'superseded:#%s' % new['number'],
                           'Superseded by #%s, but this pull request holds human work (%s), '
                           'so the workflow leaves it open; it makes no further bumps until a '
-                          'maintainer closes one of the two.' % (new['number'], HUMAN_WORK))
+                          'maintainer closes one of the two.' % (new['number'], HUMAN_WORK), ident)
                     log('#%s is superseded by #%s but holds human work; stopping'
                         % (prev['number'], new['number']))
                     return p
@@ -473,11 +495,11 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     number = str(old['number']) if old else None
     if p.status == 'current':
         if old and upstream.has_commit(old['target']) and upstream.is_ancestor(old['target'], p.current):
-            if not _closable(root, gh, repo, base, old):
+            if not _closable(root, gh, repo, base, old, ident):
                 _hold(gh, repo, number, 'current:' + p.current,
                       '%s already pins sc-agent-cli %s, at or after this bump\'s target, '
                       'but this pull request holds human work (%s), so it is left open '
-                      'for a maintainer to close.' % (base, p.current, HUMAN_WORK))
+                      'for a maintainer to close.' % (base, p.current, HUMAN_WORK), ident)
                 log('#%s is obsolete but holds human work; left open' % number)
                 return p
             _close(root, gh, repo, old,
@@ -498,17 +520,17 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     if old and upstream.has_commit(old['target']) and upstream.is_ancestor(p.target, old['target']):
         raise Refusal('open bump #%s already targets %s, after %s'
                       % (number, old['target'], p.target))
-    if old and not _closable(root, gh, repo, base, old):
+    if old and not _closable(root, gh, repo, base, old, ident):
         _hold(gh, repo, number, 'moved:' + p.target,
               'sc-agent-cli main moved to `%s`, but this pull request holds human work '
               '(%s), so the workflow does not supersede it. Update the pin here by hand, '
               'or close this pull request to let the next run open a bump to the new '
-              'target.' % (p.target, HUMAN_WORK))
+              'target.' % (p.target, HUMAN_WORK), ident)
         log('#%s holds human work; not superseding it' % number)
         return p
     new_branch = branch_for(prefix, p.target)
     if any(b['target'] == p.target and not b.get('merged_at')
-           for b in bot_bumps(gh, repo, base, prefix, 'closed', head=new_branch)):
+           for b in bot_bumps(gh, repo, base, prefix, 'closed', ident, head=new_branch)):
         log('a bump to %s was closed unmerged; not reopening it' % p.target)
         return p
     leftover = remote_tip(root, new_branch)
@@ -523,7 +545,7 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         if users.strip():
             raise Refusal('%s has an open pull request not opened by the workflow (#%s); '
                           'leaving it as is' % (new_branch, ', #'.join(users.split())))
-        if not bot_only(root, base, new_branch, leftover, p.target):
+        if not bot_only(root, base, new_branch, leftover, p.target, ident):
             raise Refusal('%s holds more than the workflow\'s pin commit for %s; leaving it '
                           'as is (delete it to let the workflow recreate it)'
                           % (new_branch, p.target))
@@ -532,7 +554,7 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         git('checkout', '-q', '-B', new_branch, 'origin/' + base, cwd=root)
         if not apply(root, upstream, p.target):
             raise Refusal('the pin did not change on %s' % new_branch)
-        git('-c', 'user.name=' + BOT_NAME, '-c', 'user.email=' + BOT_EMAIL,
+        git('-c', 'user.name=' + ident.name, '-c', 'user.email=' + ident.email,
             'commit', '-q', '-m', commit_message(p), '--', CONTAINERFILE, MIRROR_TEST,
             cwd=root)
         git('push', '-q', 'origin', 'HEAD:refs/heads/' + new_branch, cwd=root)
@@ -548,10 +570,10 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         # reviewed while the new bump was being opened. A residual window
         # between this check and the close remains (documented in the module
         # docstring); the next run's resume path holds the pair if it fails.
-        if not _closable(root, gh, repo, base, old):
+        if not _closable(root, gh, repo, base, old, ident):
             _hold(gh, repo, number, 'superseded:' + url,
                   'Superseded by %s, but this pull request gained human work while it '
-                  'was being opened, so the workflow leaves it open.' % url)
+                  'was being opened, so the workflow leaves it open.' % url, ident)
             log('#%s gained human work; left open beside %s' % (number, url))
             return p
         _close_superseded(root, gh, repo, old, {'url': url, 'target': p.target}, log)
@@ -559,7 +581,7 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     return p
 
 
-def bot_only(root, base, branch, sha, target):
+def bot_only(root, base, branch, sha, target, ident):
     """True when branch is at sha and sha is exactly the workflow's pin commit.
 
     That is: the one commit in base..sha, with a single parent already on
@@ -578,7 +600,8 @@ def bot_only(root, base, branch, sha, target):
     parents = git('rev-list', '--parents', '-n', '1', sha, cwd=root).stdout.split()[1:]
     if len(parents) != 1:
         return False
-    if git('log', '-1', '--format=%ae %ce', sha, cwd=root).stdout.split() != [BOT_EMAIL, BOT_EMAIL]:
+    emails = git('log', '-1', '--format=%ae %ce', sha, cwd=root).stdout.split()
+    if emails != [ident.email, ident.email]:
         return False
     changed = git('diff', '--name-only', parents[0], sha, cwd=root).stdout.split()
     if sorted(changed) != sorted([CONTAINERFILE, MIRROR_TEST]):
@@ -629,20 +652,20 @@ def human_work(gh, repo, number):
     return found
 
 
-def _closable(root, gh, repo, base, bump):
+def _closable(root, gh, repo, base, bump, ident):
     """The workflow may close a bump (and delete its branch) only when the
     branch is still exactly its own pin commit and no person reviewed,
     commented on or edited it; the small window between this check and the
     close is accepted."""
-    return (bot_only(root, base, bump['ref'], bump['sha'], bump['target'])
+    return (bot_only(root, base, bump['ref'], bump['sha'], bump['target'], ident)
             and not human_work(gh, repo, bump['number']))
 
 
-def _hold(gh, repo, number, key, text):
+def _hold(gh, repo, number, key, text, ident):
     """Say once per key, on the pull request, why the workflow left it alone."""
     marker = '<!-- scc-pin-bump-hold: %s -->' % key
     said = gh('api', '--paginate', 'repos/%s/issues/%s/comments?per_page=100' % (repo, number),
-              '--jq', '.[] | select(.user.login == "%s") | .body' % BOT_LOGIN)
+              '--jq', '.[] | select(.user.login == "%s") | .body' % ident.login)
     if marker not in said:
         gh('pr', 'comment', str(number), '-R', repo, '--body', marker + '\n' + text)
 
@@ -681,6 +704,8 @@ def main(argv=None):
     p_sync.add_argument('--sha', default='')
     p_sync.add_argument('--repo', required=True)
     p_sync.add_argument('--base', default='main')
+    p_sync.add_argument('--app-slug', required=True,
+                        help='slug of the GitHub App whose token the workflow uses')
     p_sync.add_argument('--branch', default=BRANCH,
                         help='prefix of the per-target bump branches')
     args = parser.parse_args(argv)
@@ -699,7 +724,8 @@ def main(argv=None):
             elif args.command == 'apply':
                 print('changed' if apply(args.root, upstream, sha) else 'unchanged')
             else:
-                sync(args.root, upstream, args.repo, args.base, args.branch, sha)
+                ident = app_identity(gh_cli, args.app_slug)
+                sync(args.root, upstream, args.repo, args.base, ident, args.branch, sha)
     except Refusal as exc:
         print('scc_pin_bump: refused: %s' % exc, file=sys.stderr)
         return 1
