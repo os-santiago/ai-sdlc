@@ -30,6 +30,8 @@ spec:
         {{- end }}
         {{- if and (eq $key "releaseManager") $.Values.merge.enabled }}
         checksum/merge-policy: {{ print $.Values.merge.configJSON ($.Values.merge.externalReviewJSON | default "") ($.Values.merge.ciFailureRepairJSON | default "") | sha256sum }}
+        {{- /* The image answers the upgrade preflight's read-only inspection (issue #1674). */}}
+        ai-sdlc.os-santiago.dev/stranding-inspection: "v1"
         {{- end }}
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
         {{- if and (eq $key "releaseManager") $.Values.release.enabled }}

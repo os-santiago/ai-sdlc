@@ -14,6 +14,7 @@ from unittest.mock import patch
 import install
 import openshift_install
 import openshift_up as up
+import install_stranding_preflight
 import tekton_ci_install
 
 EXAMPLE = install.ROOT / 'examples/openshift-beta.json'
@@ -182,6 +183,9 @@ class FakeCluster:
         if pipelines_ready:
             self.add({'kind': 'CustomResourceDefinition', 'metadata': {'name': 'pipelines.tekton.dev'}}, resource=CRD)
         self.now = 0.0
+        # The release manager's stranding inspection (#1674): each kubectl
+        # exec, and its answer (None: the exec is not expected).
+        self.execs, self.exec_result = [], None
 
     # helpers
     def add(self, item, resource=None):
@@ -340,6 +344,15 @@ class FakeCluster:
             namespace = args[args.index('-n') + 1]
             return completed(json.dumps({'metadata': {'name': 'default', 'namespace': namespace}})
                              if self.find('namespaces', namespace) else '')
+        if verb == 'exec':
+            # Only into a ready release manager pod whose image answers.
+            assert args[1] == '-n' and args[3].startswith('pod/') and args[4:7] == ['-c', 'release-manager', '--'], args
+            pod = self.find('pods', args[3][4:], args[2])
+            assert pod and pod['metadata']['annotations'].get(install_stranding_preflight.MARKER) == 'v1', args
+            assert args[7:9] == ['/component', 'inspect-stranding-candidates'] and kwargs.get('timeout'), args
+            self.execs.append(args[9:])
+            assert self.exec_result is not None, 'unexpected exec ' + ' '.join(args)
+            return self.exec_result
         if verb == 'logs':
             assert self.find('pods', args[3], args[2]), args
             return completed(self.resolver_output)
@@ -1441,6 +1454,111 @@ class StrandingGuardTests(Base):
         self.assertIsNone(up.stranding_check(config, installed=False, lookup=lookup))
         config['install']['merge'] = False
         self.assertIsNone(up.stranding_check(config, installed=True, lookup=lookup))
+
+    # #1674: which open publication pull requests the merge controller would
+    # strand comes from the release manager itself.
+    def release_manager(self, fake, annotated=True, ready=True, report=None, rc=0, stderr=''):
+        annotations = {install_stranding_preflight.MARKER: 'v1'} if annotated else {}
+        fake.objects[('pods', 'ai-sdlc-runtime', 'ai-sdlc-release-manager-7c9d')] = {
+            'kind': 'Pod', 'metadata': {'name': 'ai-sdlc-release-manager-7c9d', 'namespace': 'ai-sdlc-runtime',
+                                        'labels': {'app.kubernetes.io/component': 'release-manager'},
+                                        'annotations': annotations},
+            'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True' if ready else 'False'}]}}
+        if report is not None:
+            candidates, superseding = report
+            fake.exec_result = completed(json.dumps({
+                'version': install_stranding_preflight.VERSION, 'candidates': len(candidates), 'candidatePullRequests': candidates,
+                'superseding': len(superseding), 'supersedingPullRequests': superseding}) + '\n', rc, stderr)
+        elif rc:
+            fake.exec_result = completed('', rc, stderr)
+
+    def test_orphaned_publications_do_not_block_the_upgrade(self):
+        # Run 5: #98 (closed issue #95), #100 (closed issue #96) and #116
+        # (issue #110 without the label) are out of the controller's reach.
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 98, 'issue': 95}, {'pullRequest': 100, 'issue': 96},
+                           {'pullRequest': 116, 'issue': 110}]
+        self.release_manager(fake, report=([], []))
+        code, out = self.main(['up', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertEqual(installer.calls[-1][0], 'local')
+        self.assertEqual(fake.execs, [['OWNER/REPO']])
+        stranded = json.loads(out)['strandedPublications']
+        self.assertEqual((stranded['source'], stranded['candidates'], stranded['superseding']), ('release-manager', [], []))
+        self.assertEqual(stranded['orphaned'], self.open_pulls)
+        self.assertNotIn('accepted', stranded)
+        warning = 'orphaned publications, not affected by this upgrade, are open in OWNER/REPO: #98 (issue #95), ' \
+                  '#100 (issue #96), #116 (issue #110)'
+        self.assertIn(warning, stranded['warning'])
+        self.assertIn('orphaned-publication-pull-requests', stranded['warning'])
+        self.assertIn('WARNING: ' + warning, self.stderr)
+        self.assertNotIn('closes it with a comment', self.stderr)
+
+    def test_a_running_work_item_publication_still_requires_the_override(self):
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}, {'pullRequest': 98, 'issue': 95}, {'pullRequest': 18, 'issue': 3}]
+        self.release_manager(fake, report=([7], [18]))
+        mutations, calls = list(fake.mutations), list(installer.calls)
+        with self.assertRaises(ValueError) as refused:
+            self.main(['up', '--config', path], fake, installer)
+        message = str(refused.exception)
+        self.assertIn('running work items are still waiting for their merge in OWNER/REPO: #7 (issue #5).', message)
+        self.assertIn('orphaned publications, not affected by this upgrade, are open in OWNER/REPO: #98 (issue #95)', message)
+        self.assertIn('superseding these retried publications in OWNER/REPO whatever the upgrade: #18 (issue #3)', message)
+        self.assertNotIn('every open publication pull request is listed', message)
+        self.assertTrue(message.endswith('Nothing was changed'))
+        self.assertEqual(fake.mutations, mutations)
+        self.assertEqual(installer.calls[len(calls):], [])
+        code, out = self.main(['up', '--accept-stranding', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        stranded = json.loads(out)['strandedPublications']
+        self.assertEqual(stranded['candidates'], [{'pullRequest': 7, 'issue': 5}])
+        self.assertEqual(stranded['orphaned'], [{'pullRequest': 98, 'issue': 95}])
+        self.assertEqual(stranded['superseding'], [{'pullRequest': 18, 'issue': 3}])
+        self.assertTrue(stranded['accepted'])
+        self.assertTrue(stranded['warning'].startswith('accepted stranding of the published pull requests of running work '
+                                                       'items waiting for their merge in OWNER/REPO: #7 (issue #5) ('))
+
+    def test_without_the_release_manager_answer_every_open_publication_counts(self):
+        # Fallback: an installed release manager that cannot answer (an
+        # older image without the annotation is never executed, a pod not
+        # ready, a refused or malformed answer) keeps the #1508 behavior,
+        # and says why; the exec's stderr is never echoed.
+        cases = (
+            ('unannotated', dict(annotated=False, report=([], [])), 'predates the stranding inspection', False),
+            ('not ready', dict(ready=False, report=([], [])), 'no release manager pod is ready', False),
+            ('refused', dict(rc=1, stderr='postgres://ai_sdlc:secret-sentinel@db/ai_sdlc'),
+             'refused the stranding inspection (exit 1)', True),
+            ('malformed', dict(report=([98, 98], [])), 'invalid stranding report', True),
+        )
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 98, 'issue': 95}]
+        for name, setup, reason, executed in cases:
+            with self.subTest(name):
+                fake.execs, fake.exec_result = [], None
+                self.release_manager(fake, **setup)
+                with self.assertRaises(ValueError) as refused:
+                    self.main(['up', '--config', path], fake, installer)
+                message = str(refused.exception)
+                self.assertIn('#98 (issue #95) (up could not ask the release manager which of them it would strand: '
+                              + ('the installed release manager ' if name == 'unannotated' else ''), message)
+                self.assertIn(reason, message)
+                self.assertIn('every open publication pull request is listed', message)
+                self.assertNotIn('secret-sentinel', message + self.stderr)
+                self.assertEqual(bool(fake.execs), executed)
+        # Accepted, the fallback is reported as such.
+        code, out = self.main(['up', '--accept-stranding', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        stranded = json.loads(out)['strandedPublications']
+        self.assertEqual((stranded['source'], stranded['candidates']), ('fallback', [{'pullRequest': 98, 'issue': 95}]))
+        self.assertIn('invalid stranding report', stranded['fallback'])
+
+    def test_no_release_manager_pod_falls_back(self):
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}]
+        with self.assertRaisesRegex(ValueError, 'no release manager pod is ready'):
+            self.main(['up', '--config', path], fake, installer)
+        self.assertEqual(fake.execs, [])
 
     def test_accept_stranding_applies_to_up_only(self):
         path = str(self.write())
