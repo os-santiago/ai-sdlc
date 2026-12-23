@@ -107,8 +107,12 @@ func RecordVerificationRepairHandoff(ctx context.Context, tx *sql.Tx, id, work, 
 // NextVerificationRejectedStop returns the oldest decision that needs a
 // signed rejection fact: a terminal outcome, or a forwarded repair whose
 // child can no longer reach the worker (repairUnreachable). No execution
-// is manufactured.
-func (db *DB) NextVerificationRejectedStop(ctx context.Context) (id, reason, child string, err error) {
+// is manufactured. Only decisions of repository (the policy repository)
+// are returned.
+func (db *DB) NextVerificationRejectedStop(ctx context.Context, repository string) (id, reason, child string, err error) {
+	if !laneRepository.MatchString(repository) {
+		return "", "", "", ErrExecution
+	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "verifier") != nil {
@@ -119,7 +123,8 @@ func (db *DB) NextVerificationRejectedStop(ctx context.Context) (id, reason, chi
  LEFT JOIN execution_repairs r ON r.work_item_uuid=h.work_item_uuid AND r.parent_verification_id=h.verification_id
  WHERE NOT EXISTS(SELECT 1 FROM verification_repair_stops s WHERE s.verification_id=h.verification_id)
  AND (h.outcome<>'forwarded' OR (`+repairUnreachable+` AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
- ORDER BY h.created_at,h.verification_id LIMIT 1`).Scan(&id, &reason, &child)
+ AND EXISTS(SELECT 1 FROM verification_requests q JOIN execution_requests e ON e.id=q.candidate_id WHERE q.id=h.verification_id AND e.repository=$1)
+ ORDER BY h.created_at,h.verification_id LIMIT 1`, repository).Scan(&id, &reason, &child)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", nil
 	}

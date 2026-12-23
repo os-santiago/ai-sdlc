@@ -273,8 +273,8 @@ refuses on it, so they never disagree about what "busy" means:
 | `feedbackIntents` | stop, admission and readiness feedback comments in `intent`, or `pending` and younger than their pending age (`store.StopFeedbackPendingAge`, `store.AdmissionFeedbackPendingAge`, `store.ReadinessFeedbackPendingAge`): an older pending comment is only ever superseded, so a sender that is turned off holds a drain at most that long |
 | `verificationHandoffs` | verification handoffs `sent` with no verification request yet, while the generation is unexpired (a request can still appear) |
 | `pendingHandoffs` | unexpired results a stage reconciler can still hand on: a captured candidate with no verification handoff, a passed verification with no review, a passed review of a running work item with no publication handoff, a publication handoff with no publication request yet |
-| `cleanups` | ended generations, verifications and reviews whose pods and configuration are still to be cleaned up (`pending`) |
-| `pendingRepairs` | undecided repairs while the original generation is unexpired: a `request-changes` review with no review repair handoff, a `comparison-failed` verification refusal with no verification repair handoff |
+| `cleanups` | ended generations, verifications and reviews whose pods and configuration are still to be cleaned up (`pending`); a failed or built build that holds a slot with no build cleanup (`NextBuildRecovery`); a sent deployment browser pod with no evidence and no browser cleanup (`NextBrowserCleanup`) |
+| `pendingRepairs` | repairs the verifier still has to act on: a `request-changes` review with no review repair handoff and a `comparison-failed` verification refusal with no verification repair handoff (also after the original expired: the reader then records an `expired` decision); a review or verification repair decision with no stop and, when `forwarded`, no child execution request yet (the derivation or the rejected-stop reader still acts) |
 | `releaseHandoffs` | release steps still to take for a running work item whose issue intake observation is at most 300 s old (the widest issue age a release selector admits): merged with no build request, built with no provenance request, verified with no promotion request, planned with no deployment request, deployed with no terminal request; and a completed terminal request with no production handoff |
 | `awaitingMerge` | work items with an open publication that has not merged, was not superseded, has no terminal merge failure and still has merge attempts left, as the intake lanes count it (separate class) |
 
@@ -282,8 +282,9 @@ Every class but `awaitingMerge` is work in flight. The report holds counts
 only: no payload, identifier, branch or pull request number.
 
 The repair readers (`store.NextRepairFeedback`, `store.NextVerificationRefusal`)
-read only the policy repository's generations, so after a rotation another
-repository's undecided repair is never decided, or stopped as stale, under
+and the rejected-stop readers (`store.NextRejectedStop`,
+`store.NextVerificationRejectedStop`) read only the policy repository's generations, so after a rotation another
+repository's repair is never decided, or stopped, under
 this policy: it waits, counted as `pendingRepairs`, until the installation
 serves its repository again.
 

@@ -90,6 +90,19 @@ func (f quiescenceFixture) remove() {
 		`DELETE FROM execution_lifecycles WHERE request_id='{gen}'`,
 		`DELETE FROM review_feedback WHERE review_id IN (SELECT id FROM review_runs WHERE candidate_id='{gen}')`,
 		`DELETE FROM verification_refusals WHERE verification_id IN (SELECT id FROM verification_requests WHERE candidate_id='{gen}')`,
+		`DELETE FROM review_repair_stops WHERE work_item_uuid='{item}'`,
+		`DELETE FROM verification_repair_stops WHERE work_item_uuid='{item}'`,
+		`DELETE FROM execution_repairs WHERE work_item_uuid='{item}'`,
+		`DELETE FROM review_repair_handoffs WHERE work_item_uuid='{item}'`,
+		`DELETE FROM verification_repair_handoffs WHERE work_item_uuid='{item}'`,
+		`DELETE FROM model_budgets WHERE work_item_uuid='{item}'`,
+		`DELETE FROM build_cleanups WHERE request_id='{build}'`,
+		`DELETE FROM build_slots WHERE request_id='{build}'`,
+		`DELETE FROM deployment_browser_cleanups WHERE id IN (SELECT id FROM deployment_browser_intents WHERE deployment_id='{deploy}')`,
+		`DELETE FROM deployment_browser_evidence WHERE id IN (SELECT id FROM deployment_browser_intents WHERE deployment_id='{deploy}')`,
+		`DELETE FROM deployment_browser_pods WHERE id IN (SELECT id FROM deployment_browser_intents WHERE deployment_id='{deploy}')`,
+		`DELETE FROM deployment_browser_sends WHERE id IN (SELECT id FROM deployment_browser_intents WHERE deployment_id='{deploy}')`,
+		`DELETE FROM deployment_browser_intents WHERE deployment_id='{deploy}'`,
 		`DELETE FROM intake_observations WHERE repository='{repo}'`,
 		`DELETE FROM intake_heads WHERE repository='{repo}'`,
 		`DELETE FROM terminal_requests WHERE deployment_id IN (SELECT id FROM deployment_requests WHERE promotion_id='`+f.promotion+`')`,
@@ -191,6 +204,30 @@ func rebound(t *testing.T, admin *DB) string {
 	return home
 }
 
+// Repair, build and browser seeds shared by the class and bound cases.
+const (
+	seedReview = `INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,reason,cleanup_state)
+ VALUES('review-{hex:rr}','verification-{hex:rr}','{gen}','{item}','{hex:a}','{hex:b}','{hex:c}','{hex:d}',clock_timestamp()+interval '1 hour','failed','request-changes','complete')`
+	seedFeedback     = `INSERT INTO review_feedback(review_id,decision,digest) VALUES('review-{hex:rr}',{payload},'{hex:rr}')`
+	seedVerification = `INSERT INTO verification_requests(id,candidate_id,payload_digest,payload,receipt,expires_at,state,reason,cleanup_state)
+ VALUES('verification-{hex:vr}','{gen}','{hex:vr}',{payload},{payload},clock_timestamp()+interval '1 hour','failed','comparison-failed','complete')`
+	seedRefusal = `INSERT INTO verification_refusals(verification_id,payload_digest,failure_digest) VALUES('verification-{hex:vr}','{hex:vr}','{hex:fd}')`
+	seedBudget  = `INSERT INTO model_budgets(work_item_uuid,repository,source_sha,policy_digest,model,max_calls,max_input_bytes,max_output_bytes,expires_at)
+ VALUES('{item}','{repo}','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','{hex:pd}','model',1,1,1,clock_timestamp()+interval '1 hour')`
+	seedReviewForwarded = `INSERT INTO review_repair_handoffs(review_id,work_item_uuid,outcome,payload,payload_digest) VALUES('review-{hex:rr}','{item}','forwarded',{payload},'{hex:hp}')`
+	seedReviewChild     = `INSERT INTO execution_repairs(work_item_uuid,parent_review_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at)
+ VALUES('{item}','review-{hex:rr}','{gen}',gen_random_uuid(),'{gen}',gen_random_uuid(),'{hex:hd}',{payload},clock_timestamp()+interval '1 hour')`
+	seedVerificationForwarded = `INSERT INTO verification_repair_handoffs(verification_id,work_item_uuid,outcome,payload,payload_digest) VALUES('verification-{hex:vr}','{item}','forwarded',{payload},'{hex:hp}')`
+	seedVerificationChild     = `INSERT INTO execution_repairs(work_item_uuid,parent_verification_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at)
+ VALUES('{item}','verification-{hex:vr}','{gen}',gen_random_uuid(),'{gen}',gen_random_uuid(),'{hex:hd}',{payload},clock_timestamp()+interval '1 hour')`
+	seedBuildClaim = `UPDATE build_requests SET claim_token=gen_random_uuid(),claim_until=clock_timestamp() WHERE id='{build}'`
+	seedSlot       = `INSERT INTO build_slots(slot_id,request_id,slot_digest,slot) VALUES('slot-{hex:sl}','{build}','{hex:sd}',{payload})`
+	seedBrowser    = `INSERT INTO deployment_browser_intents(id,deployment_id,phase,claim_token,request,request_digest,snapshot,rollout,profile_digest,pod_digest,attempt_nonce,expires_at)
+ VALUES('browser-{hex:bi}','{deploy}','baseline',gen_random_uuid(),{payload},'{hex:bq}',{payload},{payload},'{hex:bp}','{hex:bd}','{hex:bn}',clock_timestamp()+interval '10 seconds')`
+	seedBrowserSend = `INSERT INTO deployment_browser_sends(id,claim_token) VALUES('browser-{hex:bi}',gen_random_uuid())`
+	seedBrowserPod  = `INSERT INTO deployment_browser_pods(id,pod_uid) VALUES('browser-{hex:bi}',gen_random_uuid())`
+)
+
 // quiescenceClasses seeds, for each class, the smallest state that puts one
 // row of the repository in it. Each must count exactly that class, refuse a
 // disconnect (except awaitingMerge, which the drain parks or waits for) and
@@ -277,6 +314,14 @@ var quiescenceClasses = []struct {
 	{"pending verification refusal", []string{`INSERT INTO verification_requests(id,candidate_id,payload_digest,payload,receipt,expires_at,state,reason,cleanup_state)
  VALUES('verification-{hex:vr}','{gen}','{hex:vr}',{payload},{payload},clock_timestamp()+interval '1 hour','failed','comparison-failed','complete')`,
 		`INSERT INTO verification_refusals(verification_id,payload_digest,failure_digest) VALUES('verification-{hex:vr}','{hex:vr}','{hex:fd}')`}, RepositoryQuiescence{PendingRepairs: 1}, false},
+	{"pending review repair of an expired original", []string{seedReview, seedFeedback, `UPDATE execution_requests SET expires_at=clock_timestamp()-interval '1 second' WHERE id='{gen}'`},
+		RepositoryQuiescence{PendingRepairs: 1}, false},
+	{"review repair decision without stop", []string{seedReview, seedFeedback, seedBudget,
+		`INSERT INTO review_repair_handoffs(review_id,work_item_uuid,outcome) VALUES('review-{hex:rr}','{item}','not-authorized')`}, RepositoryQuiescence{PendingRepairs: 1}, false},
+	{"forwarded review repair without child", []string{seedReview, seedFeedback, seedBudget, seedReviewForwarded}, RepositoryQuiescence{PendingRepairs: 1}, false},
+	{"forwarded verification repair without child", []string{seedVerification, seedRefusal, seedBudget, seedVerificationForwarded}, RepositoryQuiescence{PendingRepairs: 1}, false},
+	{"build cleanup pending", []string{seedBuildClaim, seedSlot}, RepositoryQuiescence{Cleanups: 1}, false},
+	{"browser cleanup pending", []string{seedBrowser, seedBrowserSend, seedBrowserPod}, RepositoryQuiescence{Cleanups: 1}, false},
 	{"merged without build request", []string{`INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES('{repo}',7,'{hex:ck}',1)`,
 		`INSERT INTO intake_observations(repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at) VALUES('{repo}',7,1,'{hex:cd}','{hex:ar}','{hex:ck}',clock_timestamp())`, `DELETE FROM build_requests WHERE merge_id='{merge}'`, `UPDATE merge_requests SET state='merged',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp(),proof={payload},merged_at=clock_timestamp() WHERE id='{merge}'`},
 		RepositoryQuiescence{ReleaseHandoffs: 1}, false},
@@ -596,8 +641,17 @@ func TestRepositoryQuiescenceBoundsEachClass(t *testing.T) {
 		"admission feedback past its pending age": {`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,created_at)
  VALUES('{repo}',7,'{hex:rev}',1,'rejected','scope','["scope"]',clock_timestamp()-interval '8 days')`},
 		"readiness feedback past its pending age": {`INSERT INTO readiness_feedback(repository,issue_number,held_since,cause,created_at) VALUES('{repo}',7,clock_timestamp(),'baseline-red',clock_timestamp()-interval '25 hours')`},
-		"decided review repair":                   {review, feedback, `INSERT INTO review_repair_handoffs(review_id,work_item_uuid,outcome) VALUES('review-{hex:rr}','{item}','not-authorized')`},
-		"review repair of an expired original":    {review, feedback, `UPDATE execution_requests SET expires_at=clock_timestamp()-interval '1 second' WHERE id='{gen}'`},
+		"stopped review repair": {review, feedback, seedBudget, `INSERT INTO review_repair_handoffs(review_id,work_item_uuid,outcome) VALUES('review-{hex:rr}','{item}','not-authorized')`,
+			`INSERT INTO review_repair_stops(review_id,work_item_uuid,payload,payload_digest) VALUES('review-{hex:rr}','{item}',{payload},'{hex:st}')`},
+		"stopped verification repair": {seedVerification, seedRefusal, seedBudget, seedVerificationForwarded,
+			`INSERT INTO verification_repair_stops(verification_id,work_item_uuid,payload,payload_digest) VALUES('verification-{hex:vr}','{item}',{payload},'{hex:st}')`},
+		"review repair whose child request exists":       {review, feedback, seedBudget, seedReviewForwarded, seedReviewChild},
+		"verification repair whose child request exists": {seedVerification, seedRefusal, seedBudget, seedVerificationForwarded, seedVerificationChild},
+		"cleaned build":             {seedBuildClaim, seedSlot, `INSERT INTO build_cleanups(request_id,digest,proof) VALUES('{build}','{hex:bc}',{payload})`},
+		"build without a slot":      {seedBuildClaim},
+		"browser pod with evidence": {seedBrowser, seedBrowserSend, seedBrowserPod, `INSERT INTO deployment_browser_evidence(id,evidence,digest) VALUES('browser-{hex:bi}',{payload},'{hex:be}')`},
+		"cleaned browser pod":       {seedBrowser, seedBrowserSend, seedBrowserPod, `INSERT INTO deployment_browser_cleanups(id,pod_uid) SELECT id,pod_uid FROM deployment_browser_pods WHERE id='browser-{hex:bi}'`},
+		"not-sent browser pod":      {seedBrowser, seedBrowserSend, `INSERT INTO deployment_browser_pods(id,not_sent) VALUES('browser-{hex:bi}',true)`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newQuiescenceFixture(t, admin)

@@ -82,7 +82,7 @@ func TestRepositoryQuiescenceNamesAPermanentIdentityRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture unavailable")
 	}
-	defer admin.Close()
+	t.Cleanup(func() { _ = admin.Close() })
 	if err = admin.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,11 @@ func TestRepositoryQuiescenceNamesAPermanentIdentityRefusal(t *testing.T) {
 	if _, err = admin.Pool.Exec(create); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = admin.Pool.Exec(`DROP ROLE IF EXISTS ` + role) })
+	t.Cleanup(func() {
+		if _, err := admin.Pool.Exec(`DROP ROLE IF EXISTS ` + role); err != nil {
+			t.Errorf("drop probe role: %v", err)
+		}
+	})
 	u, err := url.Parse(connection)
 	if err != nil {
 		t.Fatal(err)

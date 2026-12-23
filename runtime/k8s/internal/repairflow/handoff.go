@@ -29,7 +29,7 @@ func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 	if e != nil || in.Identity.Role != "verifier" {
 		return false, repair.ErrRepair
 	}
-	stopID, reason, child, e := db.NextRejectedStop(ctx)
+	stopID, reason, child, e := db.NextRejectedStop(ctx, in.Policy.Repository)
 	if e != nil {
 		return false, e
 	}

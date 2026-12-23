@@ -417,7 +417,7 @@ func TestConnectedRepairUndeliveredChildExpiresWithItsOwnWindow(t *testing.T) {
 		t.Fatal(e)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if review, _, _, e := f.Verifier.NextRejectedStop(ctx); e != nil || review != "" {
+	if review, _, _, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review != "" {
 		t.Fatal("a deliverable child was declared expired", review, e)
 	}
 	var child string
@@ -431,7 +431,7 @@ func TestConnectedRepairUndeliveredChildExpiresWithItsOwnWindow(t *testing.T) {
 		t.Fatal(e)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx); e != nil || review == "" || reason != "expired" || unstarted != child {
+	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review == "" || reason != "expired" || unstarted != child {
 		t.Fatal("an undeliverable child was not expired", review, reason, unstarted, e)
 	}
 }
@@ -546,7 +546,7 @@ func TestConnectedRepairWithoutChildExpiresWithTheOriginalRequest(t *testing.T) 
 		t.Fatal(e)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if review, _, _, e := f.Verifier.NextRejectedStop(ctx); e != nil || review != "" {
+	if review, _, _, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review != "" {
 		t.Fatal("an expired budget stopped a repair whose request is live", review, e)
 	}
 	if _, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || stops() != 0 {
@@ -559,7 +559,7 @@ func TestConnectedRepairWithoutChildExpiresWithTheOriginalRequest(t *testing.T) 
 		t.Fatal(e)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx); e != nil || review == "" || reason != "expired" || unstarted != "" {
+	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review == "" || reason != "expired" || unstarted != "" {
 		t.Fatal("an expired request did not stop the repair", review, reason, unstarted, e)
 	}
 	if _, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || stops() != 1 {

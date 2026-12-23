@@ -15,8 +15,12 @@ import (
 // NextRejectedStop also covers a forwarded repair whose child can no longer
 // reach its inbox: its derived window ended without an execution request, or
 // no child was derived before the original request's expiry (the derivation
-// deadline). No execution is manufactured.
-func (db *DB) NextRejectedStop(ctx context.Context) (review, reason, child string, err error) {
+// deadline). No execution is manufactured. Only decisions of repository
+// (the policy repository) are returned, so a rotated-away decision waits.
+func (db *DB) NextRejectedStop(ctx context.Context, repository string) (review, reason, child string, err error) {
+	if !laneRepository.MatchString(repository) {
+		return "", "", "", ErrExecution
+	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "verifier") != nil {
@@ -27,7 +31,8 @@ func (db *DB) NextRejectedStop(ctx context.Context) (review, reason, child strin
  LEFT JOIN execution_repairs r ON r.work_item_uuid=h.work_item_uuid
  WHERE NOT EXISTS(SELECT 1 FROM review_repair_stops s WHERE s.review_id=h.review_id)
  AND (h.outcome<>'forwarded' OR (`+repairUnreachable+` AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
- ORDER BY h.created_at,h.review_id LIMIT 1`).Scan(&review, &reason, &child)
+ AND EXISTS(SELECT 1 FROM review_runs q JOIN execution_requests e ON e.id=q.candidate_id WHERE q.id=h.review_id AND e.repository=$1)
+ ORDER BY h.created_at,h.review_id LIMIT 1`, repository).Scan(&review, &reason, &child)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", nil
 	}

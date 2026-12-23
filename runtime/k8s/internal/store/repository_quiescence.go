@@ -70,10 +70,12 @@ type RepositoryQuiescence struct {
 	// review, a passed review of a running work item with no publication
 	// handoff, and a publication handoff with no publication request yet.
 	PendingHandoffs int `json:"pendingHandoffs"`
-	// Unexpired repairs no decision has taken yet: a request-changes review
-	// with no review repair handoff, and a comparison-failed verification
-	// refusal with no verification repair handoff, while the original
-	// generation is unexpired.
+	// Repairs the verifier still has to act on: a request-changes review
+	// with no review repair handoff and a comparison-failed verification
+	// refusal with no verification repair handoff (counted even after the
+	// original expired: the reader then records an expired decision), and a
+	// repair decision with no stop and, when forwarded, no child execution
+	// request yet (the derivation or the rejected-stop reader still acts).
 	PendingRepairs int `json:"pendingRepairs"`
 	// Release-chain steps still to take for a running work item whose issue
 	// intake observation is fresh enough for the stage selectors (at most
@@ -83,7 +85,9 @@ type RepositoryQuiescence struct {
 	// completed terminal request with no production handoff.
 	ReleaseHandoffs int `json:"releaseHandoffs"`
 	// Ended generations, verifications and reviews whose pods and
-	// configuration are still to be cleaned up (cleanup pending).
+	// configuration are still to be cleaned up (cleanup pending); a failed
+	// or built build holding a slot with no build cleanup; and a sent
+	// deployment browser pod with no evidence and no browser cleanup.
 	Cleanups int `json:"cleanups"`
 	// Work items with an open publication awaiting merge: published, no
 	// merge, no terminal merge failure and merge attempts left, as the intake
@@ -176,6 +180,8 @@ var repositoryQuiescenceTables = []string{
 	"merge_effects", "publication_effects", "delivery_runs", "build_requests", "provenance_requests", "promotion_requests",
 	"deployment_requests", "terminal_requests", "production_handoffs", "merge_strandings", "external_review_rounds",
 	"external_review_replies", "stop_feedback", "admission_feedback", "readiness_feedback", "intake_heads", "intake_observations",
+	"model_budgets", "execution_repairs", "review_repair_stops", "verification_repair_stops", "build_slots", "build_cleanups",
+	"deployment_browser_intents", "deployment_browser_pods", "deployment_browser_evidence", "deployment_browser_cleanups",
 }
 
 // releaseObservationWindow is the widest issue age a release stage selector
@@ -240,12 +246,22 @@ SELECT
   + (SELECT count(*) FROM public.publication_handoffs p JOIN public.review_runs r ON r.id=p.review_id WHERE r.candidate_id IN (SELECT id FROM gen)
    AND r.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM public.publication_requests q WHERE q.review_id=p.review_id)),
  (SELECT count(*) FROM public.review_feedback f JOIN public.review_runs r ON r.id=f.review_id JOIN gen g ON g.id=r.candidate_id
-   WHERE r.state='failed' AND r.reason='request-changes' AND r.cleanup_state='complete' AND g.expires_at>clock_timestamp()
+   WHERE r.state='failed' AND r.reason='request-changes' AND r.cleanup_state='complete'
    AND NOT EXISTS(SELECT 1 FROM public.review_repair_handoffs h WHERE h.review_id=f.review_id)
    AND NOT EXISTS(SELECT 1 FROM public.external_repair_executions x WHERE x.child_request_id=r.candidate_id))
   + (SELECT count(*) FROM public.verification_refusals f JOIN public.verification_requests v ON v.id=f.verification_id JOIN gen g ON g.id=v.candidate_id
-   WHERE v.state='failed' AND v.reason='comparison-failed' AND v.cleanup_state='complete' AND v.payload_digest=f.payload_digest AND g.expires_at>clock_timestamp()
-   AND NOT EXISTS(SELECT 1 FROM public.verification_repair_handoffs h WHERE h.verification_id=f.verification_id)),
+   WHERE v.state='failed' AND v.reason='comparison-failed' AND v.cleanup_state='complete' AND v.payload_digest=f.payload_digest
+   AND NOT EXISTS(SELECT 1 FROM public.verification_repair_handoffs h WHERE h.verification_id=f.verification_id))
+  + (SELECT count(*) FROM public.review_repair_handoffs h JOIN public.model_budgets b ON b.work_item_uuid=h.work_item_uuid
+   JOIN public.review_runs rr ON rr.id=h.review_id JOIN gen g ON g.id=rr.candidate_id
+   LEFT JOIN public.execution_repairs r ON r.work_item_uuid=h.work_item_uuid
+   WHERE NOT EXISTS(SELECT 1 FROM public.review_repair_stops s WHERE s.review_id=h.review_id)
+   AND (h.outcome<>'forwarded' OR NOT EXISTS(SELECT 1 FROM public.execution_requests e WHERE e.id=r.child_request_id)))
+  + (SELECT count(*) FROM public.verification_repair_handoffs h JOIN public.model_budgets b ON b.work_item_uuid=h.work_item_uuid
+   JOIN public.verification_requests vv ON vv.id=h.verification_id JOIN gen g ON g.id=vv.candidate_id
+   LEFT JOIN public.execution_repairs r ON r.work_item_uuid=h.work_item_uuid AND r.parent_verification_id=h.verification_id
+   WHERE NOT EXISTS(SELECT 1 FROM public.verification_repair_stops s WHERE s.verification_id=h.verification_id)
+   AND (h.outcome<>'forwarded' OR NOT EXISTS(SELECT 1 FROM public.execution_requests e WHERE e.id=r.child_request_id))),
  (SELECT count(*) FROM mrg x WHERE x.state='merged' AND NOT EXISTS(SELECT 1 FROM public.build_requests b WHERE b.merge_id=x.id) AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status='running') AND EXISTS(SELECT 1 FROM public.intake_heads ih JOIN public.intake_observations io ON io.repository=ih.repository AND io.issue_number=ih.issue_number AND io.generation=ih.generation AND io.content_key=ih.content_key WHERE ih.repository=$1 AND io.observed_at>clock_timestamp()-interval '` + releaseObservationWindow + `' AND ih.issue_number=CASE WHEN convert_from(x.gp,'UTF8') IS JSON OBJECT THEN (convert_from(x.gp,'UTF8')::jsonb->>'issueNumber')::integer END))
   + (SELECT count(*) FROM bld x WHERE x.state='built' AND NOT EXISTS(SELECT 1 FROM public.provenance_requests v WHERE v.build_id=x.id) AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status='running') AND EXISTS(SELECT 1 FROM public.intake_heads ih JOIN public.intake_observations io ON io.repository=ih.repository AND io.issue_number=ih.issue_number AND io.generation=ih.generation AND io.content_key=ih.content_key WHERE ih.repository=$1 AND io.observed_at>clock_timestamp()-interval '` + releaseObservationWindow + `' AND ih.issue_number=CASE WHEN convert_from(x.gp,'UTF8') IS JSON OBJECT THEN (convert_from(x.gp,'UTF8')::jsonb->>'issueNumber')::integer END))
   + (SELECT count(*) FROM prv x WHERE x.state='verified' AND NOT EXISTS(SELECT 1 FROM public.promotion_requests r WHERE r.provenance_id=x.id) AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status='running') AND EXISTS(SELECT 1 FROM public.intake_heads ih JOIN public.intake_observations io ON io.repository=ih.repository AND io.issue_number=ih.issue_number AND io.generation=ih.generation AND io.content_key=ih.content_key WHERE ih.repository=$1 AND io.observed_at>clock_timestamp()-interval '` + releaseObservationWindow + `' AND ih.issue_number=CASE WHEN convert_from(x.gp,'UTF8') IS JSON OBJECT THEN (convert_from(x.gp,'UTF8')::jsonb->>'issueNumber')::integer END))
@@ -256,7 +272,12 @@ SELECT
    AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status IN ('running','blocked'))),
  (SELECT count(*) FROM public.execution_lifecycles l JOIN gen ON gen.id=l.request_id WHERE gen.state='stopped' AND l.cleanup_state='pending')
   + (SELECT count(*) FROM public.verification_requests v WHERE v.candidate_id IN (SELECT id FROM gen) AND v.state IN ('passed','failed') AND v.cleanup_state='pending')
-  + (SELECT count(*) FROM public.review_runs r WHERE r.candidate_id IN (SELECT id FROM gen) AND r.state IN ('passed','failed') AND r.cleanup_state='pending'),
+  + (SELECT count(*) FROM public.review_runs r WHERE r.candidate_id IN (SELECT id FROM gen) AND r.state IN ('passed','failed') AND r.cleanup_state='pending')
+  + (SELECT count(*) FROM bld x JOIN public.build_requests b ON b.id=x.id WHERE b.claim_token IS NOT NULL AND b.state IN ('failed','built')
+   AND EXISTS(SELECT 1 FROM public.build_slots t WHERE t.request_id=b.id) AND NOT EXISTS(SELECT 1 FROM public.build_cleanups c WHERE c.request_id=b.id))
+  + (SELECT count(*) FROM public.deployment_browser_intents i JOIN public.deployment_browser_pods p ON p.id=i.id AND NOT p.not_sent
+   WHERE i.deployment_id IN (SELECT id FROM dep) AND NOT EXISTS(SELECT 1 FROM public.deployment_browser_evidence e WHERE e.id=i.id)
+   AND NOT EXISTS(SELECT 1 FROM public.deployment_browser_cleanups c WHERE c.id=i.id)),
  (SELECT count(DISTINCT g.work_item_uuid) FROM public.publication_requests p JOIN gen g ON g.id=p.candidate_id JOIN public.work_items w ON w.uuid=g.work_item_uuid
    WHERE p.state='published' AND w.status='running'
     AND NOT EXISTS(SELECT 1 FROM public.merge_strandings s WHERE s.publication_id=p.id AND s.state IN ('superseded','merged'))
