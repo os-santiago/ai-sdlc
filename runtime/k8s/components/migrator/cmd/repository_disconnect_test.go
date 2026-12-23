@@ -155,4 +155,11 @@ func TestRepositoryDisconnectAndInspectionAgainstRealDatabase(t *testing.T) {
 	if other := inspect(string(rawOther)); other.Cursor.Present {
 		t.Fatal("a cursor of another intake configuration was reported")
 	}
+	// An intake configuration of another repository is refused, even with a
+	// reachable database: the digest would key another repository's cursor.
+	var denied bytes.Buffer
+	if err := inspectRepositoryBinding(strings.NewReader(connectionInput(map[string]any{"databaseURL": connection, "repository": departing,
+		"intakeConfigJSON": homeConfig})), &denied); err == nil || err.Error() != "repository binding inspection denied" || denied.Len() != 0 {
+		t.Fatal("an inspection with another repository's intake configuration ran", err)
+	}
 }

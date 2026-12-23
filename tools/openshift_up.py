@@ -4932,6 +4932,15 @@ def refuse_interrupted_rotation(config):
     install_repository_rotate.refuse_interrupted(install.state_dir(config['cluster']))
 
 
+def refuse_other_repository(config):
+    """up for another repository than the one a finished rotation left this
+    cluster serving is refused before prerequisites or the production role
+    run (the child installer would refuse it only then)."""
+    import install_repository_rotate
+    install_repository_rotate.refuse_other_repository(install.state_dir(config['cluster']),
+                                                      config['install']['repository'])
+
+
 def session_lock_path(config):
     """Beside the cluster's state directory (never inside it: an empty state
     directory must not look like an installation)."""
@@ -5197,6 +5206,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     with session_lock(config):
         refuse_interrupted_rotation(config)
         if args.action == 'up':
+            refuse_other_repository(config)
             print(json.dumps(up(config, cluster, installer), indent=2))
             return 0
         plan = plan_down(config, cluster, args.remove_operators)

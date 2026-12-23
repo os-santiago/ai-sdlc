@@ -52,8 +52,7 @@ type RepositoryBindingInspection struct {
 }
 
 // InspectRepositoryBinding reads one repository's binding observations in a
-// read-only maintenance transaction (row security off, so a component role
-// fails instead of reading a filtered view). It takes the maintenance lock
+// read-only maintenance transaction (withReadOnlyMaintenanceTx). It takes the maintenance lock
 // shared, as the quiescence inspection does, so it never reads mid-disconnect.
 func (db *DB) InspectRepositoryBinding(ctx context.Context, repository, intakeDigest string) (RepositoryBindingInspection, error) {
 	if db == nil || db.Pool == nil || !laneRepository.MatchString(repository) || !modelDigest.MatchString(intakeDigest) {
@@ -62,18 +61,7 @@ func (db *DB) InspectRepositoryBinding(ctx context.Context, repository, intakeDi
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	out := RepositoryBindingInspection{Repository: repository, Stranded: map[string]int{}, Connections: []RepositoryConnectionRecord{}}
-	err := db.WithTx(ctx, func(tx *sql.Tx) error {
-		for _, statement := range []string{`SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout='5000ms'`, `SET LOCAL lock_timeout='2000ms'`, `SET LOCAL row_security=off`} {
-			if _, err := tx.ExecContext(ctx, statement); err != nil {
-				return ErrRepositoryBinding
-			}
-		}
-		var maintenance bool
-		if err := tx.QueryRowContext(ctx, `SELECT NOT pg_is_in_recovery()
- AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))
- AND pg_try_advisory_xact_lock_shared(73421019)`).Scan(&maintenance); err != nil || !maintenance {
-			return ErrRepositoryBinding
-		}
+	err := db.withReadOnlyMaintenanceTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT reason,count(*) FROM public.merge_strandings WHERE repository=$1 AND state='stranded' GROUP BY reason`, repository)
 		if err != nil {
 			return ErrRepositoryBinding
@@ -118,8 +106,41 @@ func (db *DB) InspectRepositoryBinding(ctx context.Context, repository, intakeDi
 		}
 		return nil
 	})
+	if errors.Is(err, ErrRepositoryMaintenanceIdentity) {
+		return RepositoryBindingInspection{}, ErrRepositoryMaintenanceIdentity
+	}
 	if err != nil {
 		return RepositoryBindingInspection{}, ErrRepositoryBinding
 	}
 	return out, nil
+}
+
+// withReadOnlyMaintenanceTx runs fn in a read-only transaction with row
+// security off (belt and braces: a role row security would filter is
+// already refused by the identity check), as the maintenance identity on a
+// primary
+// (ErrRepositoryMaintenanceIdentity otherwise), holding the maintenance
+// advisory lock shared (refused, never blocking, while a migration, fence
+// or disconnect holds it exclusively).
+func (db *DB) withReadOnlyMaintenanceTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	return db.WithTx(ctx, func(tx *sql.Tx) error {
+		for _, statement := range []string{`SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout='5000ms'`, `SET LOCAL lock_timeout='2000ms'`, `SET LOCAL row_security=off`} {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return ErrRepositoryBinding
+			}
+		}
+		var identity bool
+		if err := tx.QueryRowContext(ctx, `SELECT NOT pg_is_in_recovery()
+ AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))`).Scan(&identity); err != nil {
+			return ErrRepositoryBinding
+		}
+		if !identity {
+			return ErrRepositoryMaintenanceIdentity
+		}
+		var locked bool
+		if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock_shared(73421019)`).Scan(&locked); err != nil || !locked {
+			return ErrRepositoryBinding
+		}
+		return fn(tx)
+	})
 }

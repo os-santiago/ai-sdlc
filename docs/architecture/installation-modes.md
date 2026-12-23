@@ -770,13 +770,20 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   from the binding, and an intake configuration it predicts would differ. Before Helm runs, the installer run
   refuses a policy (`Rotation.identities`), intake configuration or project manifest (`Rotation.release`) that is
   not byte-identical to the binding; the project ConfigMap name follows the manifest digest, so it is the same
-  name. Phase 7 then checks the live bytes, that the home intake cursor for the restored configuration exists
-  (the migrator's read-only `inspect-repository-binding`), and waits up to 600 s for the home repository's
-  configuration strandings to clear; a timeout stops the rotation resumably. A→B→A gives the same policy.json
+  name. The home intake cursor for the restored configuration must exist (the migrator's read-only
+  `inspect-repository-binding`): the plan checks it, and phase 7 checks it again before intake resumes, so a
+  missing cursor never lets intake rescan the home repository from the start (it stays paused). Phase 7 also
+  checks the live bytes, and after intake resumes waits up to 600 s for the home repository's configuration
+  strandings to clear; a timeout stops the rotation resumably. A→B→A gives the same policy.json
   digest, intake digest and project ConfigMap name, and B's work is terminal.
-- **Status and the early refusal:** a finished rotation writes `<state>/repository-served.json`. A later
-  installer run (any WRITES command) for another repository is refused before any effect, with `--restore` as the
-  way home. `repository status` reports the served repository, the recorded home, an interrupted rotation, the
+- **Status and the early refusal:** a finished rotation writes `<state>/repository-served.json` with the cluster
+  UID. A later installer run (any WRITES command, and `openshift up` inside its session lock before prerequisites)
+  for another repository is refused before any effect, with `--restore` as the way home. A record of another
+  cluster (the cluster was recreated, so its ownership record is gone or names another UID) is ignored with a
+  note. Without a record there is no early refusal; `configure_identities`' scope check still refuses another
+  repository than the installed policy's, later in the run.
+- **Intents written before #1644:** their plan names no phases. They resume with the phases their rotation needs
+  now: one leaving an evaluation repository still disconnects it, also when it was interrupted before verify. `repository status` reports the served repository, the recorded home, an interrupted rotation, the
   newest finished rotations, and the database's newest connection records with the served repository's intake
   cursor and strandings; `./install.sh status` and `openshift status` include the local part.
 - **Delivery never crosses repositories:** `install_rotation.rotation_variant(..., home)` drops every delivery

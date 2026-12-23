@@ -591,6 +591,7 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     if restore:
         account = check_account(adapter, uid, target, source)
         restored, binding = restore_checks(adapter, home, uid, live, account)
+        require_home_cursor(adapter, home, binding['intake']['configJSON'])
         manifest_path = restore_manifest_path(adapter.state, home)
         with tempfile.TemporaryDirectory() as scratch:
             candidate = Path(scratch) / 'home.project.json'
@@ -914,6 +915,17 @@ def inspect_binding(adapter, repository_, intake_json):
     return report
 
 
+CURSOR_MISSING = ('The home repository\'s intake cursor for the restored configuration is missing: its intake would '
+                  'start over (and could admit old issues again); intake stays paused')
+
+
+def require_home_cursor(adapter, home, intake_json):
+    """Read-only: the home intake cursor for this configuration exists, so
+    intake resumes from it instead of rescanning the repository."""
+    if inspect_binding(adapter, home, intake_json)['cursor'].get('present') is not True:
+        raise Refused(CURSOR_MISSING)
+
+
 def restored_home(adapter, intent, context):
     """A restore's last check, once intake runs again: the home repository's
     intake cursor for the restored configuration exists (the intake resumes
@@ -927,8 +939,7 @@ def restored_home(adapter, intent, context):
     while True:
         report = inspect_binding(adapter, plan_['target'], binding['intake']['configJSON'])
         if report['cursor'].get('present') is not True:
-            raise Refused('The home repository\'s intake cursor for the restored configuration is missing: its intake '
-                          'would start over')
+            raise Refused(CURSOR_MISSING)
         stranded = {reason: report['stranded'].get(reason, 0) for reason in CONFIGURATION_STRANDINGS
                     if report['stranded'].get(reason, 0)}
         if not stranded:
@@ -968,6 +979,8 @@ def phase_verify(adapter, intent, context):
         if (live['policyJSON'] != binding['authority']['policyJSON'] or text_digest(intake) != restored['intakeSHA256']
                 or text_digest(project) != restored['manifestSHA256']):
             raise Refused('The runtime does not serve the recorded home binding byte for byte')
+        # Before intake resumes: a missing cursor keeps it paused.
+        require_home_cursor(adapter, target, binding['intake']['configJSON'])
     rolled_out(adapter)
     resumed = False
     if intent['completed']['snapshot']['intakePaused'] is False:
@@ -1008,12 +1021,31 @@ def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def intent_phases(intent):
+    """The intent's phases. An intent written before #1644 (its plan names
+    no phases, and is never a restore) ran validate..verify without a
+    disconnect: it resumes with the phases its rotation needs now, so a
+    departing evaluation repository is still disconnected."""
+    plan_ = intent['plan']
+    if 'phases' in plan_:
+        return tuple(plan_['phases'])
+    if plan_.get('restore'):
+        raise Refused('Unsupported rotation intent')
+    return FROM_HOME_PHASES if plan_['source']['repository'] == plan_['home'] else PHASES
+
+
 def execute(adapter, intent, context=None):
     """Run the intent's remaining phases (its plan's), saving it after each."""
     context = context or {}
-    phases = intent['plan']['phases']
-    if tuple(phases) not in (PHASES, FROM_HOME_PHASES):
+    phases = intent_phases(intent)
+    if phases not in (PHASES, FROM_HOME_PHASES):
         raise Refused('Unsupported rotation phases')
+    if ('phases' not in intent['plan'] and 'disconnect' in phases and intent['phase'] == 'verify'
+            and 'disconnect' not in intent['completed']):
+        # A pre-#1644 intent interrupted before verify: the departing
+        # repository's disconnect comes first.
+        intent['phase'] = 'disconnect'
+        save(adapter, intent)
     while intent['phase'] != DONE:
         phase = intent['phase']
         print('repository rotate: phase %d %s' % (phases.index(phase), phase), file=sys.stderr, flush=True)
@@ -1033,8 +1065,10 @@ def execute(adapter, intent, context=None):
     write_state(history / (intent['planDigest'] + '.json'), intent)
     # What the installation serves now, for the installer's early refusal of
     # a run for another repository (local_gate).
+    # Bound to the cluster: a recreated cluster (a new UID) ignores it.
     write_state(Path(adapter.state) / SERVED, {'version': SERVED_VERSION, 'repository': intent['plan']['target'],
-                                                'planDigest': intent['planDigest']})
+                                                'planDigest': intent['planDigest'],
+                                                'clusterUID': intent['plan']['clusterUID']})
     os.unlink(Path(adapter.state) / INTENT)
     result = {'version': VERSION, 'rotated': True, 'source': intent['plan']['source']['repository'],
               'target': intent['plan']['target'], 'planDigest': intent['planDigest'],
@@ -1171,22 +1205,56 @@ def refuse_interrupted(state):
                       + intent['planDigest'])
 
 
-def served_repository(state):
-    """The repository the last finished rotation left the installation
-    serving, or None before any rotation."""
+# The front doors' ownership records (install.py local and
+# openshift_install.MARKER): the cluster a served record must belong to.
+OWNERSHIP_MARKERS = ('ownership.json', 'openshift-ownership.json')
+
+
+def owned_cluster_uids(state):
+    uids = set()
+    for marker in OWNERSHIP_MARKERS:
+        try:
+            record = read_state(Path(state) / marker)
+        except Refused:
+            continue
+        if isinstance(record, dict) and isinstance(record.get('clusterUID'), str) and record['clusterUID']:
+            uids.add(record['clusterUID'])
+    return uids
+
+
+def served_record(state):
+    """The served repository record (validated) or None."""
     record = read_state(Path(state) / SERVED)
     if record is None:
         return None
-    if not isinstance(record, dict) or set(record) != {'version', 'repository', 'planDigest'} or record['version'] != SERVED_VERSION:
+    if (not isinstance(record, dict) or set(record) != {'version', 'repository', 'planDigest', 'clusterUID'}
+            or record['version'] != SERVED_VERSION or not isinstance(record['clusterUID'], str)):
         raise Refused('Invalid served repository record: ' + str(Path(state) / SERVED))
-    return repository(record['repository'])
+    repository(record['repository'])
+    return record
+
+
+def served_repository(state):
+    """The repository the last finished rotation left this cluster serving,
+    or None before any rotation. A record of another cluster (the cluster
+    was recreated, its ownership record removed or replaced) is stale: it
+    is ignored, because that cluster and its binding are gone."""
+    record = served_record(state)
+    if record is None or record['clusterUID'] not in owned_cluster_uids(state):
+        return None
+    return record['repository']
 
 
 def refuse_other_repository(state, repository_):
     """After a rotation, an installer run for another repository than the
     one served is refused before any effect (its scope check would refuse it
     only after it reached the identities), with the way back."""
+    record = served_record(state)
     served = served_repository(state)
+    if record is not None and served is None:
+        print('repository rotate: ignoring the served repository record of a previous cluster (UID '
+              + record['clusterUID'] + ', serving ' + record['repository'] + '); this cluster has another identity',
+              file=sys.stderr)
     if served is not None and repository_ is not None and repository_ != served:
         home = recorded_home(state)
         raise Refused('The installation serves ' + served + ' (repository rotate), not ' + repository_ + '; '

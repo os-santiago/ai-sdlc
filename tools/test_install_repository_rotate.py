@@ -1160,16 +1160,34 @@ class RestoreTests(RotationHarness):
             self.restored()
         self.assertTrue(name)
 
-    def test_a_missing_home_cursor_is_refused(self):
+    def test_a_missing_home_cursor_is_refused_in_the_plan(self):
         self.confirmed()
         self.update(lambda c: c['database'].update(cursors={}))
-        with self.assertRaisesRegex(rotation.Refused, 'intake cursor for the restored configuration is missing'):
+        self.assert_restore_refused('intake cursor for the restored configuration is missing')
+
+    def test_a_cursor_lost_during_the_restore_keeps_intake_paused(self):
+        # Checked again before intake resumes: a rescan from the start could
+        # admit old issues again.
+        self.confirmed()
+        original = rotation.PHASE_FUNCTIONS['verify']
+
+        def lost(adapter, intent, context):
+            self.update(lambda c: c['database'].update(cursors={}))
+            return original(adapter, intent, context)
+        with patch.dict(rotation.PHASE_FUNCTIONS, {'verify': lost}), \
+                self.assertRaisesRegex(rotation.Refused, 'intake cursor for the restored configuration is missing'):
             self.restored()
         self.assertEqual(rotation.read_intent(self.state)['phase'], 'verify')
+        self.assertIs(self.cluster()['release']['runtime']['intakePaused'], True, 'intake stays paused')
+        self.assertEqual(json.loads(self.cluster()['configmaps']['ai-sdlc-authority']['data']['policy.json'])['repository'],
+                         HOME)
 
     def test_configuration_strandings_must_clear(self):
         self.confirmed()
-        self.update(lambda c: c['database'].update(stranded={HOME: [{'authority': 2, 'retried': 1}, {'intake': 1},
+        # The cursor checks of the two plans (--plan, --confirm) and before
+        # intake resumes read the first three observations; verify then
+        # polls the rest.
+        self.update(lambda c: c['database'].update(stranded={HOME: [{}, {}, {}, {'authority': 2, 'retried': 1}, {'intake': 1},
                                                                    {'retried': 4}]}))
         sleeps, now = [], [0]
         context = {'sleep': lambda seconds: (sleeps.append(seconds), now.__setitem__(0, now[0] + seconds)),
@@ -1312,10 +1330,75 @@ class RestoreTests(RotationHarness):
         self.restored()
         rotation.refuse_other_repository(self.state, HOME)
 
-    def test_an_invalid_served_record_is_refused(self):
-        rotation.write_state(self.state / rotation.SERVED, {'version': 'x', 'repository': HOME})
-        with self.assertRaisesRegex(rotation.Refused, 'Invalid served repository record'):
+    def test_a_recreated_cluster_ignores_the_served_record(self):
+        # The eval kit's recreate deletes the cluster and its ownership
+        # record; the served record of the old cluster must not lock the
+        # home repository out of the new one.
+        self.confirmed()
+        self.assertEqual(rotation.served_repository(self.state), TARGET)
+        (self.state / 'ownership.json').unlink()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
             rotation.refuse_other_repository(self.state, HOME)
+            with contextlib.ExitStack() as stack:
+                rotation.local_gate(self.state, SimpleNamespace(command='local', repository=HOME), stack)
+        self.assertIn('ignoring the served repository record of a previous cluster (UID ' + UID, stderr.getvalue())
+        self.assertIsNone(rotation.served_repository(self.state))
+        # The recreated cluster's own ownership record (another UID).
+        (self.state / 'ownership.json').write_text(json.dumps({'cluster': 'rot', 'provider': 'podman',
+                                                               'clusterUID': 'cluster-uid-2'}))
+        with contextlib.redirect_stderr(io.StringIO()):
+            rotation.refuse_other_repository(self.state, HOME)
+        self.assertIsNone(rotation.served_repository(self.state))
+        # The same cluster again: the record applies.
+        (self.state / 'ownership.json').write_text(json.dumps({'cluster': 'rot', 'provider': 'podman', 'clusterUID': UID}))
+        with self.assertRaisesRegex(rotation.Refused, 'return home'):
+            rotation.refuse_other_repository(self.state, HOME)
+        record = rotation.read_state(self.state / rotation.SERVED)
+        self.assertEqual(record['clusterUID'], UID)
+
+    def test_an_openshift_ownership_record_binds_the_served_record(self):
+        import openshift_install
+        self.assertEqual(rotation.OWNERSHIP_MARKERS, ('ownership.json', openshift_install.MARKER))
+        self.confirmed()
+        (self.state / 'ownership.json').unlink()
+        (self.state / openshift_install.MARKER).write_text(json.dumps({'clusterUID': UID}))
+        self.assertEqual(rotation.served_repository(self.state), TARGET)
+
+    def test_a_pre_1644_intent_resumes_with_the_disconnect(self):
+        # An intent written by #1643 (no phases in its plan) interrupted
+        # before verify of an eval -> eval rotation still disconnects.
+        self.confirmed()
+        self.push[SECOND] = True
+        second = self.root / 'go-b.project.json'
+        second.write_text(json.dumps(eval_repos.fill(eval_repos.load_template('go'), SECOND)))
+        token = self.planned(target=SECOND, manifest=second)['confirm']
+        with ResumeTests.crash_at(self, 'disconnect', False), self.assertRaises(Crash):
+            self.run_rotation(target=SECOND, manifest=second, confirm=token)
+        intent = rotation.read_intent(self.state)
+        intent['plan'].pop('phases')
+        intent['phase'] = 'verify'
+        old, intent['planDigest'] = intent['planDigest'], rotation.digest(intent['plan'])
+        rotation.write_state(self.state / rotation.INTENT, intent)
+        # (Re-digesting the edited plan: the annotation phase 5 wrote names it.)
+        annotations = self.cluster()['configmaps']['ai-sdlc-authority']['metadata']['annotations']
+        self.assertEqual(annotations[rotation.ROTATION_ANNOTATION], old)
+        self.update(lambda c: c['configmaps']['ai-sdlc-authority']['metadata']['annotations'].update(
+            {rotation.ROTATION_ANNOTATION: intent['planDigest']}))
+        result = self.run_rotation(target=SECOND, manifest=second, resume=True, confirm=intent['planDigest'])
+        self.assertEqual(result['disconnected']['repository'], TARGET)
+        self.assertEqual(result['target'], SECOND)
+
+    def test_an_invalid_served_record_is_refused(self):
+        for record in ({'version': 'x', 'repository': HOME},
+                       # Unbound to a cluster (no clusterUID): refused, never trusted.
+                       {'version': rotation.SERVED_VERSION, 'repository': TARGET, 'planDigest': 'a' * 64},
+                       {'version': rotation.SERVED_VERSION, 'repository': TARGET, 'planDigest': 'a' * 64,
+                        'clusterUID': 7}):
+            with self.subTest(record=record):
+                rotation.write_state(self.state / rotation.SERVED, record)
+                with self.assertRaisesRegex(rotation.Refused, 'Invalid served repository record'):
+                    rotation.refuse_other_repository(self.state, HOME)
 
 
 class CredentialRescopeTests(RotationHarness):
@@ -1689,6 +1772,39 @@ class LocalGateWiringTests(unittest.TestCase):
                                 self.assertRaisesRegex(rotation.Refused, 'interrupted'):
                             openshift_up.main(argv + ['--config', str(path)], binaries={'kubectl': 'kubectl', 'helm': 'helm'},
                                               runner=lambda *a, **k: (_ for _ in ()).throw(AssertionError('an effect')))
+
+    def test_openshift_up_refuses_another_repository_than_the_served_one_first(self):
+        # Before prerequisites or the production role run (the child
+        # installer would refuse it only then).
+        import openshift_install
+        import openshift_up
+        import test_install_rotation
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = test_install_rotation.openshift_home()
+            config['kubeconfig'] = str(root / 'kubeconfig')
+            Path(config['kubeconfig']).write_text('{}')
+            upstream = root / 'upstream.json'
+            upstream.write_text('{}')
+            config['install']['modelUpstream'] = str(upstream)
+            path = root / 'openshift.json'
+            path.write_text(json.dumps(config))
+            with patch.dict(os.environ, {'XDG_STATE_HOME': str(root / 'state')}):
+                state = install.state_dir(config['cluster'])
+                rotation.write_state(state / openshift_install.MARKER, {'clusterUID': UID})
+                rotation.write_state(state / rotation.SERVED, {'version': rotation.SERVED_VERSION, 'repository': TARGET,
+                                                               'planDigest': 'a' * 64, 'clusterUID': UID})
+
+                @contextlib.contextmanager
+                def lock(config_, wait=True):
+                    yield True
+                with patch.object(openshift_up, 'session_lock', lock), \
+                        patch.object(openshift_up, 'activate_operator_credential', lambda c, *a, **k: c), \
+                        patch.object(openshift_up, 'up', side_effect=AssertionError('an effect')), \
+                        self.assertRaisesRegex(rotation.Refused, 'serves ' + TARGET + r' \(repository rotate\), not '
+                                               + config['install']['repository']):
+                    openshift_up.main(['up', '--config', str(path)], binaries={'kubectl': 'kubectl', 'helm': 'helm'},
+                                      runner=lambda *a, **k: (_ for _ in ()).throw(AssertionError('an effect')))
 
     def test_the_repository_command_is_dispatched(self):
         with self.assertRaisesRegex(ValueError, 'Usage: ./install.sh repository rotate'):

@@ -156,7 +156,7 @@ def podman(state, args):
             raise SystemExit(1)
         # A sequence of observations (the release manager clears strandings
         # over time), the last one repeating.
-        sequence = database.setdefault('stranded', {}).get(repository, [{}])
+        sequence = database.get('stranded', {}).get(repository) or [{}]
         stranded = sequence.pop(0) if len(sequence) > 1 else sequence[0]
         present = intake_digest(request['intakeConfigJSON']) in database.get('cursors', {}).get(repository, [])
         return json.dumps({'version': 'ai-sdlc.repository-binding-inspection/v1', 'repository': repository,
