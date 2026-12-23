@@ -120,7 +120,7 @@ func DecodeRecord(raw []byte) (Record, error) {
 		return Record{}, ErrRecord
 	}
 	dropped, ok := count(o["runsDropped"], MaxRecordRunsDropped)
-	if !ok {
+	if !ok || dropped > MaxRecordRunsDropped {
 		return Record{}, ErrRecord
 	}
 	runs, ok := o["runs"].([]any)
@@ -144,7 +144,7 @@ func DecodeRecord(raw []byte) (Record, error) {
 		}
 		if fields["observedExit"] != nil {
 			code, ok := count(fields["observedExit"], 255)
-			if !ok {
+			if !ok || code > 255 {
 				return Record{}, ErrRecord
 			}
 			exit := int(code)

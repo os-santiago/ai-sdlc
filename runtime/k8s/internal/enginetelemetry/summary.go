@@ -375,7 +375,7 @@ func (s *Summary) fill(value any) bool {
 		return false
 	}
 	code, ok := count(o["exitCode"], 255)
-	if !ok {
+	if !ok || code > 255 {
 		return false
 	}
 	s.ExitCode = int(code)
