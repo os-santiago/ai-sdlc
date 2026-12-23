@@ -216,3 +216,78 @@ def _configure(installer, kubectl, cluster_uid, repository, refresh=False, name=
                       capture_output=True)
     return {'mode': 'gh-cli', 'repository': repository, 'credentialReady': True,
             'accountWriteRoleVerified': True, 'writeCapabilitiesVerified': False}
+
+
+ROTATION_PHASE = 'credentials'
+
+
+def _stored(installer, kubectl, cluster_uid, name):
+    current = installer.owned_secret(kubectl, name, cluster_uid)
+    if current is None:
+        return None, None
+    if set(current) != {'credential.json'}:
+        raise ValueError('Unexpected GitHub client Secret shape')
+    try:
+        credential = json.loads(current['credential.json'])
+    except ValueError:
+        raise ValueError('Invalid GitHub client Secret') from None
+    if (not isinstance(credential, dict)
+            or set(credential) != {'version', 'mode', 'host', 'repository', 'actorID', 'actorLogin', 'token'}
+            or credential.get('version') != 1 or credential.get('mode') != 'gh-cli'
+            or credential.get('host') != 'github.com'):
+        raise ValueError('Existing GitHub client scope or mode differs')
+    return current, credential
+
+
+def rescope(installer, kubectl, cluster_uid, name, source, target, intent, account, version):
+    """Re-scope an installed GitHub credential from source to target: the
+    explicit rescope path of an audited repository rotation (`repository
+    rotate`, #1643), the only caller (a test keeps it so). Every other path
+    refuses a credential of another repository (_configure).
+
+    intent is the rotation's live intent document in its credentials phase,
+    naming source and target. The stored token is re-checked against the
+    target (github.com reports the same account with write access to the
+    target, not archived): the same gh account is re-checked per target, and
+    a token is never imported, minted or taken from the ambient gh here. A
+    credential already scoped to the target (a resumed rotation) is only
+    re-checked. The write replaces the Secret at the resourceVersion it was
+    read at. account: the (actorID, actorLogin) the rotation's plan
+    recorded; a credential of any other account is refused, whatever the
+    Secret itself claims. version: the Secret's resourceVersion the
+    rotation's snapshot recorded; a credential still naming the source at
+    another version (replaced since the snapshot) is refused. Returns the
+    scope fields, never the token."""
+    if name not in ('ai-sdlc-github-client', 'ai-sdlc-publication-client'):
+        raise ValueError('Unsupported GitHub credential destination')
+    plan = intent.get('plan') if isinstance(intent, dict) else None
+    if (not isinstance(plan, dict) or intent.get('phase') != ROTATION_PHASE
+            or plan.get('source', {}).get('repository') != source or plan.get('target') != target or source == target):
+        raise ValueError('A credential is re-scoped only by the rotation that names its source and target')
+    current, credential = _stored(installer, kubectl, cluster_uid, name)
+    if current is None:
+        raise ValueError('No installed GitHub credential to re-scope: ' + name)
+    if credential['repository'] not in (source, target):
+        raise ValueError('The installed GitHub credential belongs to neither repository of the rotation: ' + name)
+    if (credential['actorID'], credential['actorLogin']) != tuple(account):
+        raise ValueError('The installed GitHub credential is not the account the rotation planned with: ' + name)
+    observed = inspect(credential['token'], target)
+    if observed['actorID'] != credential['actorID'] or observed['actorLogin'] != credential['actorLogin']:
+        raise ValueError('The GitHub account of the installed credential changed; refusing to re-scope it: ' + name)
+    scope = {'name': name, 'repository': target, 'actorID': observed['actorID']}
+    if credential['repository'] == target:
+        if observed != credential:
+            raise ValueError('GitHub client identity changed; explicitly refresh the credential')
+        return dict(scope, rescoped=False)
+    resource = installer.read_resource(kubectl, 'secret', name)
+    if (resource is None or resource.get('metadata', {}).get('annotations', {}).get('ai-sdlc.io/cluster-uid') != cluster_uid
+            or not resource.get('metadata', {}).get('resourceVersion')
+            or installer.owned_secret(kubectl, name, cluster_uid) != current):
+        raise ValueError('GitHub client Secret changed during the rotation')
+    if resource['metadata']['resourceVersion'] != version:
+        raise ValueError('GitHub client Secret was replaced since the rotation\'s snapshot: ' + name)
+    resource.pop('data', None)
+    resource['stringData'] = {'credential.json': json.dumps(observed, sort_keys=True)}
+    # Replace, never apply: a credential replaced since the read is refused.
+    installer.run(kubectl + ['replace', '-f', '-'], input=json.dumps(resource), capture_output=True)
+    return dict(scope, rescoped=True)

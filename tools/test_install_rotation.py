@@ -110,11 +110,27 @@ class SharedBaseTests(_Targets):
         options = {'--repository': 'os-santiago/ai-sdlc', '--delivery': True, '--delivery-approval': True,
                    '--dependency-cache-auto': True, '--dependency-cache-warm-seconds': 900,
                    '--generation-tool-calls': 2}
-        variant = install_rotation.rotation_variant(options, HOME, HOME_MANIFEST)
+        variant = install_rotation.rotation_variant(options, HOME, HOME_MANIFEST, home=HOME)
         self.assertEqual({flag: variant.options[flag] for flag in options if flag != '--repository'},
                          {flag: value for flag, value in options.items() if flag != '--repository'})
         self.assertNotIn('--delivery', variant.dropped)
         self.assertNotIn('--tekton-ci-repository', variant.options, 'absent, it already defaults to the repository')
+
+    def test_delivery_never_crosses_to_another_repository(self):
+        """#1643 (from the #1640 audit): the home's delivery settings, the
+        push credential included, are dropped for any target other than the
+        recorded home, even one whose manifest declares delivery; only a
+        rotation back home keeps them."""
+        options = {'--repository': 'os-santiago/ai-sdlc', '--delivery': True, '--delivery-approval': True,
+                   '--delivery-registry': 'external', '--delivery-registry-host': 'registry.example.test',
+                   '--delivery-registry-push-secret': 'home-push', '--delivery-images': '/x/delivery.lock.json'}
+        for home in (None, 'os-santiago/elsewhere'):
+            with self.subTest(home=home):
+                variant = install_rotation.rotation_variant(options, HOME, HOME_MANIFEST, home=home)
+                self.assertFalse(set(install_rotation.DELIVERY_FLAGS) & set(variant.options))
+                self.assertTrue(set(install_rotation.DELIVERY_FLAGS) <= set(variant.dropped))
+        kept = install_rotation.rotation_variant(options, HOME, HOME_MANIFEST, home=HOME)
+        self.assertEqual(kept.options['--delivery-registry-push-secret'], 'home-push')
 
     def test_a_build_bundle_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'refused with --build-bundle'):
@@ -196,6 +212,17 @@ class OpenShiftFrontDoorTests(_Targets):
                     self.assertEqual(spec[key], home['install'][key], key)
                 self.assertEqual({k: v for k, v in variant.items() if k != 'install'},
                                  {k: v for k, v in home.items() if k != 'install'})
+
+    def test_the_push_secret_is_dropped_unless_the_target_is_home(self):
+        config = openshift_home(production=False, deliveryRegistry={'mode': 'external', 'host': 'registry.example.test',
+                                                  'pushSecret': 'home-push', 'egressCIDRs': ['192.0.2.0/24']})
+        for role in ROLES:
+            with self.subTest(role=role):
+                variant = openshift_up.rotation_variant(config, target(role), self.manifests[role], home=HOME)
+                self.assertNotIn('deliveryRegistry', variant['install'])
+                self.assertNotIn('--delivery-registry-push-secret', openshift_up.installer_args(variant, 'local'))
+        home = openshift_up.rotation_variant(config, HOME, HOME_MANIFEST, home=HOME)
+        self.assertEqual(home['install']['deliveryRegistry']['pushSecret'], 'home-push')
 
     def test_production_is_untouched(self):
         for role in ROLES:

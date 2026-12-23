@@ -126,6 +126,9 @@ OPTIONS = (
     _option('--github-auth', CHOICE, INSTALLATION, default='none', openshift='install.githubAuth',
             quickstart='githubAuth'),
     _option('--refresh-github-credential', FLAG, INSTALLATION, default=False),
+    # Internal: the installer run of `repository rotate` (#1643), bound to
+    # its live intent file; never a desired-state setting.
+    _option('--rotation-intent', STR, INSTALLATION),
     _option('--codex-auth-file', PATH, INSTALLATION, openshift='install.codexAuthFile', generic=True, local_only=True),
     _option('--refresh-model-credential', FLAG, INSTALLATION, default=False,
             openshift='up --refresh-model-credential'),

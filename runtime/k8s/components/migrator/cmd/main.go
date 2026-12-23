@@ -70,6 +70,11 @@ func run() error {
 			return errors.New("unexpected repository quiescence arguments")
 		}
 		return inspectRepositoryQuiescence(os.Stdin, os.Stdout)
+	case "record-repository-connection":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository connection arguments")
+		}
+		return recordRepositoryConnection(os.Stdin, os.Stdout)
 	case "describe-release-specs":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected release observation arguments")

@@ -729,7 +729,15 @@ def identity_material(provider, image, repository, environment):
     return json.loads(result.stdout)
 
 
-def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False, external_review=False, delivery_namespace=None):
+def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False, external_review=False, delivery_namespace=None, rotation=None):
+    """The authority policy and component identities of the installation.
+
+    rotation (install_repository_rotate.Rotation, only under `repository
+    rotate`'s --rotation-intent): the one scope change an audited rotation
+    makes is accepted, the policy's repository from the intent's source to
+    its target and the project binding from the source's digest to the
+    intent's filled target manifest. Identities and keys are kept as for any
+    existing installation, and an environment change is refused."""
     api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
         create_owned_secret=create_owned_secret, run=run)
     if build and (not merge or repository != 'os-santiago/saferus' or environment != 'ai-sdlc-production'):
@@ -823,7 +831,14 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
             raise ValueError('Authority policy ownership does not match this installation')
         policy = json.loads(current_policy.get('data', {}).get('policy.json', '{}'))
         if policy.get('repository') != repository or policy.get('environment') != environment:
-            raise ValueError('Existing authority scope differs; use its reviewed repository and environment')
+            if rotation is None or not rotation.allows_scope(policy, repository, environment):
+                raise ValueError('Existing authority scope differs; use its reviewed repository and environment')
+            if not rotation.allows_project(policy, project_manifest):
+                raise ValueError('The rotation\'s project manifest is not the one its intent names')
+            # The intent names this exact change; the rest of the policy
+            # (keys, grants, environment) stays as installed.
+            policy['repository'] = repository
+            policy.pop('projectSHA256', None)
         preserved_inner_policy = json.loads(json.dumps(policy))
         for identity in material['identities'].values():
             key_id = identity['keyId']
@@ -993,8 +1008,41 @@ def shadow_intake_config(kubectl, cluster_uid, repository, installer=None):
     return {'configJSON': json.dumps(policy, sort_keys=True)}
 
 
+# What each front-door command does to one installation's cluster and local
+# state, for the repository rotation gate (#1643). WRITES: refused while a
+# rotation is interrupted, and run under the rotation lock (a rotation and
+# such a command never overlap). DELEGATES: changes an installation only
+# through WRITES commands (in-process or a child ./install.sh), which carry
+# the gate; quickstart and eval run install local, openshift checks the
+# interrupted rotation itself and runs install local as a child, repository
+# is the rotation. READS: no change to an installation's cluster or state
+# (local files, the host, GitHub or read-only cluster access only). A test
+# keeps this table complete over every dispatched and argparse command.
+WRITES, DELEGATES, READS = 'writes', 'delegates', 'reads'
+ARGPARSE_COMMANDS = ('plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain',
+                     'build-foundation', 'release-target', 'registry-node', 'initial-runtime', 'doctor')
+# The argparse commands _main does not dispatch earlier: their cluster is
+# known once the configuration is resolved.
+PARSED_COMMANDS = ('plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox')
+COMMAND_EFFECTS = {
+    'runtime-upgrade': WRITES, 'upgrade-plan': READS, 'initial-runtime': WRITES, 'release-target': WRITES,
+    'prepare': WRITES, 'build-foundation': WRITES, 'registry-node': WRITES, 'supply-chain': WRITES,
+    'quickstart': DELEGATES, 'console': READS, 'uninstall': WRITES, 'openshift': DELEGATES, 'doctor': READS,
+    'model-upstream': READS, 'init-manifest': READS, 'sample-target': READS, 'first-issue': READS,
+    'repository': DELEGATES, 'eval': DELEGATES,
+    'plan': READS, 'local': WRITES, 'status': READS, 'tools': READS, 'host': READS, 'credentials': WRITES,
+    'sandbox': WRITES,
+}
+
+
 def _main(argv, stack):
     selected = sys.argv[1:] if argv is None else argv
+    if selected and COMMAND_EFFECTS.get(selected[0]) == WRITES and selected[0] not in PARSED_COMMANDS:
+        # The commands with their own front door name their cluster with a
+        # required --cluster; the argparse ones are gated once their
+        # configuration is resolved (local_gate below).
+        import install_repository_rotate
+        install_repository_rotate.front_gate(selected[1:], stack)
     if selected and selected[0] == 'runtime-upgrade':
         import runtime_upgrade_pause
         return runtime_upgrade_pause.main(selected[1:])
@@ -1056,6 +1104,11 @@ def _main(argv, stack):
         import install_sample_target
         entry = install_sample_target.main_sample if selected[0] == 'sample-target' else install_sample_target.main_first_issue
         return entry(selected[1:])
+    if selected and selected[0] == 'repository':
+        # The audited sequential repository rotation (issue #1643):
+        # repository rotate --config LOCAL.json --to OWNER/NAME ...
+        import install_repository_rotate
+        return install_repository_rotate.main(selected[1:])
     if selected and selected[0] == 'eval':
         # The evaluation kit: its front end is standard library, but the run
         # itself drives the local-evaluation Ansible playbooks.
@@ -1063,7 +1116,7 @@ def _main(argv, stack):
         import kit
         return kit.main(selected[1:])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain', 'build-foundation', 'release-target', 'registry-node', 'initial-runtime', 'doctor'])
+    parser.add_argument('command', choices=ARGPARSE_COMMANDS)
     parser.add_argument('--configure-host', action='store_true', help='Raise inotify limits to committed minima for this boot; requires root')
     parser.add_argument('--config', type=Path, help='Reviewed local installation JSON; credentials remain explicit CLI choices')
     parser.add_argument('--platform', choices=['kind', 'konflux', 'openshift'])
@@ -1096,6 +1149,9 @@ def _main(argv, stack):
     parser.add_argument('--admission-feedback', action='store_true', default=None, help='Post one fixed-template comment on an issue that admission did not start (for example missing acceptance criteria), once per issue revision, with the publication credential (docs/operations/admission-feedback.md); off by default; requires publication')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
+    # Internal: the installer run of `repository rotate` (phases 4 and 5),
+    # bound to the live intent file of this installation's state.
+    parser.add_argument('--rotation-intent', help=argparse.SUPPRESS)
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret; not required with --model-upstream')
     parser.add_argument('--refresh-model-credential', action='store_true', help='Replace the installed Codex authentication or model service credential with the given file')
     parser.add_argument('--model-upstream', type=Path, help='Reviewed OpenAI-compatible model service document: plain HTTP to a private address or HTTPS to a DNS name (see docs/operations/model-gateway-adapters.md)')
@@ -1735,6 +1791,10 @@ def _main(argv, stack):
     # the image lock cache beside the cluster states needs no tightening.
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     state.mkdir(exist_ok=True, mode=0o700)
+    # Before any effect: a plain local run is refused while a repository
+    # rotation is interrupted, and --rotation-intent binds this run to it.
+    import install_repository_rotate
+    rotation = install_repository_rotate.local_gate(state, args, stack)
     if args.platform != 'openshift':
         openshift_install.refuse_other_platform(state)
     provider = args.provider
@@ -2069,7 +2129,12 @@ def _main(argv, stack):
                                          # CI-failure repair derives its round through the same
                                          # repair-external-review grant (docs/operations/ci-failure-repair.md).
                                          external_review=bool(args.external_review_repair or getattr(args, 'ci_failure_repair', None)),
-                                         delivery_namespace=delivery['namespace'] if delivery else None)
+                                         delivery_namespace=delivery['namespace'] if delivery else None,
+                                         rotation=rotation)
+    if rotation is not None:
+        # Phase 4 of the rotation is done; the release keeps intake paused
+        # until the rotation verifies the new revision (phase 6).
+        rotation.identities(public_values['authority']['policyJSON'])
     # Only with --storage-class: default values, and so renders, are unchanged.
     public_values.update(storage_options.chart_values(args))
     if dependency_proxy is not None:
@@ -2170,6 +2235,8 @@ def _main(argv, stack):
         # The chart renders the controller's Role and RoleBinding in the
         # delivery namespace; on a fresh cluster nothing else has created it.
         ensure_production_namespace(kubectl, delivery['namespace'])
+    if rotation is not None:
+        public_values.setdefault('runtime', {})['intakePaused'] = True
     # This temporary Helm input contains public verification keys only. Helm
     # owns workloads and the policy ConfigMap; private data stays in Secrets.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
