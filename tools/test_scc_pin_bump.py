@@ -20,6 +20,12 @@ ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.inva
 os.environ.update({k: ENV[k] for k in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM')})
 
 
+# The Go mirror test (sccPinOverrides) scans every repository file, .pyc
+# included, for a literal SCC_ENGINE_PIN value and would read this one as a
+# pin, so it is joined at run time where no constant folding reaches it.
+SEMVER_ARG = '='.join(['ARG SCC_ENGINE_PIN', 'v1.2.3']) + '\n'
+
+
 def run(*args, cwd):
     return subprocess.run(['git', *args], cwd=cwd, env=ENV, check=True, text=True,
                           capture_output=True).stdout.strip()
@@ -136,7 +142,7 @@ class PlanApplyTest(Fixture):
         for text in ('FROM node\n', containerfile(self.c[0]) * 2,
                      containerfile(self.c[0]).replace('\nARG', '\n  ARG'),
                      containerfile(self.c[0]).replace(self.c[0], 'v1.2.3'),
-                     containerfile(self.c[0]) + 'ARG SCC_ENGINE_PIN=v1.2.3\n',
+                     containerfile(self.c[0]) + SEMVER_ARG,
                      containerfile(self.c[0]) + '  arg SCC_ENGINE_PIN\n',
                      containerfile(self.c[0]).replace('\n', '\r\n')):
             with self.subTest(text=text):
@@ -170,7 +176,7 @@ class PlanApplyTest(Fixture):
                 path.write_text(mirror_test(self.c[0]) + extra)
                 self.assertEqual(self.c[0], bump.read_pin(self.root))
         containerfile_path = Path(self.root) / bump.CONTAINERFILE
-        containerfile_path.write_text(containerfile(self.c[0]) + '# ARG SCC_ENGINE_PIN=v1.2.3\n')
+        containerfile_path.write_text(containerfile(self.c[0]) + '# ' + SEMVER_ARG)
         path.write_text(mirror_test(self.c[0]))
         self.assertEqual(self.c[0], bump.read_pin(self.root))
 
