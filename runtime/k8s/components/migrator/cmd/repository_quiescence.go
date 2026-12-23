@@ -30,7 +30,9 @@ type RepositoryQuiescenceReport struct {
 // inspectRepositoryQuiescence reads {"databaseURL","repository"} from
 // private stdin (the connection is never an argument, an environment value
 // or a diagnostic) and writes the report. Every refusal is the same
-// message, with no driver error or input echoed.
+// message, with no driver error or input echoed, except a connection as an
+// identity that can never inspect, which ends with ": maintenance-identity"
+// so a drain stops instead of polling.
 func inspectRepositoryQuiescence(input io.Reader, output io.Writer) error {
 	denied := errors.New("repository quiescence inspection denied")
 	raw, err := io.ReadAll(io.LimitReader(input, 16*1024+1))
@@ -53,6 +55,10 @@ func inspectRepositoryQuiescence(input io.Reader, output io.Writer) error {
 	}
 	defer db.Close()
 	counts, err := db.InspectRepositoryQuiescence(ctx, request.Repository)
+	if errors.Is(err, store.ErrRepositoryMaintenanceIdentity) {
+		// The one refusal a drain must not retry; still nothing echoed.
+		return errors.New("repository quiescence inspection denied: maintenance-identity")
+	}
 	if err != nil {
 		return denied
 	}

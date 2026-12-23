@@ -52,7 +52,7 @@ func newQuiescenceFixture(t *testing.T, admin *DB) quiescenceFixture {
 		provenance: "verify-" + qhex(repository, "v"), promotion: "promote-" + qhex(repository, "r"),
 		deployment: "deploy-" + qhex(repository, "d"), revision: qhex("authority")}
 	plan := NewID()
-	payload := `convert_to('` + quiescenceSentinel + `','UTF8')`
+	payload := `convert_to('{"issueNumber":7,"generation":1,"note":"` + quiescenceSentinel + `"}','UTF8')`
 	f.seed(
 		fmt.Sprintf(`INSERT INTO plans(id,repository,correlation_id) VALUES('%s','%s','quiescence-test')`, plan, repository),
 		fmt.Sprintf(`INSERT INTO work_items(plan_id,id,uuid,issue_numbers,acceptance_criteria,status) VALUES('%s','issue-7','%s','[7]','["criterion"]','running')`, plan, f.item),
@@ -88,6 +88,16 @@ func (f quiescenceFixture) remove() {
 		`DELETE FROM authorized_outbox WHERE receipt->>'repository'='{repo}'`,
 		`DELETE FROM verification_handoffs WHERE candidate_id='{gen}'`,
 		`DELETE FROM execution_lifecycles WHERE request_id='{gen}'`,
+		`DELETE FROM review_feedback WHERE review_id IN (SELECT id FROM review_runs WHERE candidate_id='{gen}')`,
+		`DELETE FROM verification_refusals WHERE verification_id IN (SELECT id FROM verification_requests WHERE candidate_id='{gen}')`,
+		`DELETE FROM intake_observations WHERE repository='{repo}'`,
+		`DELETE FROM intake_heads WHERE repository='{repo}'`,
+		`DELETE FROM terminal_requests WHERE deployment_id IN (SELECT id FROM deployment_requests WHERE promotion_id='`+f.promotion+`')`,
+		`DELETE FROM deployment_requests WHERE promotion_id='`+f.promotion+`'`,
+		`DELETE FROM promotion_requests WHERE provenance_id='`+f.provenance+`'`,
+		`DELETE FROM provenance_requests WHERE build_id='{build}'`,
+		`DELETE FROM build_requests WHERE merge_id='{merge}'`,
+		`DELETE FROM merge_requests WHERE publication_id='{pub}'`,
 		`DELETE FROM publication_handoffs WHERE review_id IN (SELECT id FROM review_runs WHERE candidate_id='{gen}')`,
 		`DELETE FROM verification_requests WHERE candidate_id='{gen}'`,
 		`DELETE FROM review_runs WHERE candidate_id='{gen}'`,
@@ -125,7 +135,7 @@ func (f quiescenceFixture) seed(statements ...string) {
 	}
 	for _, s := range statements {
 		s = strings.NewReplacer("{repo}", f.repository, "{item}", f.item, "{gen}", f.generation, "{pub}", f.publication,
-			"{merge}", f.merge, "{build}", f.build, "{deploy}", f.deployment, "{payload}", `convert_to('`+quiescenceSentinel+`','UTF8')`).Replace(s)
+			"{merge}", f.merge, "{build}", f.build, "{deploy}", f.deployment, "{prov}", f.provenance, "{promo}", f.promotion, "{payload}", `convert_to('{"issueNumber":7,"generation":1,"note":"`+quiescenceSentinel+`"}','UTF8')`).Replace(s)
 		s = quiescenceHex.ReplaceAllStringFunc(s, func(m string) string { return qhex(f.repository, m[5:len(m)-1]) })
 		if _, err = tx.Exec(s); err != nil {
 			f.t.Fatalf("seed: %v\n%s", err, s)
@@ -261,8 +271,43 @@ var quiescenceClasses = []struct {
 	{"review cleanup pending", []string{`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,reason)
  VALUES('review-{hex:rc}','verification-{hex:rc}','{gen}','{item}','{hex:a}','{hex:b}','{hex:c}','{hex:d}',clock_timestamp()+interval '1 hour','failed','rejected')`},
 		RepositoryQuiescence{Cleanups: 1}, false},
-	{"publication awaiting merge", []string{`UPDATE publication_requests SET state='published',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp()+interval '1 minute',plan_digest='{hex:plan}',commit_time=clock_timestamp(),proof={payload} WHERE id='{pub}'`},
+	{"pending review repair", []string{`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,reason,cleanup_state)
+ VALUES('review-{hex:rr}','verification-{hex:rr}','{gen}','{item}','{hex:a}','{hex:b}','{hex:c}','{hex:d}',clock_timestamp()+interval '1 hour','failed','request-changes','complete')`,
+		`INSERT INTO review_feedback(review_id,decision,digest) VALUES('review-{hex:rr}',{payload},'{hex:rr}')`}, RepositoryQuiescence{PendingRepairs: 1}, false},
+	{"pending verification refusal", []string{`INSERT INTO verification_requests(id,candidate_id,payload_digest,payload,receipt,expires_at,state,reason,cleanup_state)
+ VALUES('verification-{hex:vr}','{gen}','{hex:vr}',{payload},{payload},clock_timestamp()+interval '1 hour','failed','comparison-failed','complete')`,
+		`INSERT INTO verification_refusals(verification_id,payload_digest,failure_digest) VALUES('verification-{hex:vr}','{hex:vr}','{hex:fd}')`}, RepositoryQuiescence{PendingRepairs: 1}, false},
+	{"merged without build request", []string{`INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES('{repo}',7,'{hex:ck}',1)`,
+		`INSERT INTO intake_observations(repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at) VALUES('{repo}',7,1,'{hex:cd}','{hex:ar}','{hex:ck}',clock_timestamp())`, `DELETE FROM build_requests WHERE merge_id='{merge}'`, `UPDATE merge_requests SET state='merged',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp(),proof={payload},merged_at=clock_timestamp() WHERE id='{merge}'`},
+		RepositoryQuiescence{ReleaseHandoffs: 1}, false},
+	{"built without provenance request", []string{`INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES('{repo}',7,'{hex:ck}',1)`,
+		`INSERT INTO intake_observations(repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at) VALUES('{repo}',7,1,'{hex:cd}','{hex:ar}','{hex:ck}',clock_timestamp())`, `DELETE FROM provenance_requests WHERE build_id='{build}'`, `UPDATE build_requests SET state='built',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp() WHERE id='{build}'`},
+		RepositoryQuiescence{ReleaseHandoffs: 1}, false},
+	{"verified without promotion request", []string{`INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES('{repo}',7,'{hex:ck}',1)`,
+		`INSERT INTO intake_observations(repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at) VALUES('{repo}',7,1,'{hex:cd}','{hex:ar}','{hex:ck}',clock_timestamp())`, `DELETE FROM promotion_requests WHERE provenance_id='{prov}'`, `UPDATE provenance_requests SET state='verified',reason='',claim_token=gen_random_uuid() WHERE id='{prov}'`},
+		RepositoryQuiescence{ReleaseHandoffs: 1}, false},
+	{"planned without deployment request", []string{`INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES('{repo}',7,'{hex:ck}',1)`,
+		`INSERT INTO intake_observations(repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at) VALUES('{repo}',7,1,'{hex:cd}','{hex:ar}','{hex:ck}',clock_timestamp())`, `DELETE FROM deployment_requests WHERE promotion_id='{promo}'`, `UPDATE promotion_requests SET state='planned',reason='',claim_token=gen_random_uuid() WHERE id='{promo}'`},
+		RepositoryQuiescence{ReleaseHandoffs: 1}, false},
+	{"deployed without terminal request", []string{`INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES('{repo}',7,'{hex:ck}',1)`,
+		`INSERT INTO intake_observations(repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at) VALUES('{repo}',7,1,'{hex:cd}','{hex:ar}','{hex:ck}',clock_timestamp())`, `UPDATE deployment_requests SET state='deployed',reason='',claim_token=gen_random_uuid() WHERE id='{deploy}'`},
+		RepositoryQuiescence{ReleaseHandoffs: 1}, false},
+	{"completed terminal without production handoff", []string{`INSERT INTO terminal_requests(id,deployment_id,payload_digest,payload,receipt,configuration,plan,expires_at,state,claim_token,completed_at)
+ VALUES('complete-{hex:rt}','{deploy}','{hex:rt}',{payload},{payload},{payload},{payload},clock_timestamp()+interval '1 hour','completed',gen_random_uuid(),clock_timestamp())`},
+		RepositoryQuiescence{ReleaseHandoffs: 1}, false},
+	{"publication awaiting merge after a not-sent attempt", []string{`UPDATE publication_requests SET state='published',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp()+interval '1 minute',plan_digest='{hex:plan}',commit_time=clock_timestamp(),proof={payload} WHERE id='{pub}'`,
+		`UPDATE merge_requests SET reason='not-sent' WHERE id='{merge}'`}, RepositoryQuiescence{AwaitingMerge: 1}, true},
+	{"publication awaiting merge", []string{`DELETE FROM merge_requests WHERE id='{merge}'`, `UPDATE publication_requests SET state='published',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp()+interval '1 minute',plan_digest='{hex:plan}',commit_time=clock_timestamp(),proof={payload} WHERE id='{pub}'`},
 		RepositoryQuiescence{AwaitingMerge: 1}, true},
+}
+
+// endedByDisconnect are the classes that count only for a running work
+// item: the disconnect fails the work item, which ends them, so it admits
+// them instead of refusing.
+var endedByDisconnect = map[string]bool{
+	"passed review without publication handoff": true, "merged without build request": true, "built without provenance request": true,
+	"verified without promotion request": true, "planned without deployment request": true, "deployed without terminal request": true,
+	"completed terminal without production handoff": true,
 }
 
 func TestRepositoryQuiescenceCountsEachClass(t *testing.T) {
@@ -298,7 +343,7 @@ func TestRepositoryQuiescenceCountsEachClass(t *testing.T) {
 			if !q.Busy() || q.Quiescent(true) {
 				t.Fatal("work in flight is parked as awaiting merge")
 			}
-			if c.name == "passed review without publication handoff" {
+			if endedByDisconnect[c.name] {
 				// Only a running work item's review is handed on: the
 				// disconnect fails the work item, which ends it.
 				if result, err := admin.DisconnectRepository(ctx, quiescenceConnection(f.repository)); err != nil || result.WorkItems != 1 {
@@ -466,7 +511,7 @@ func TestRepositoryQuiescenceInspectionRefusals(t *testing.T) {
 	// A component identity is refused (Postgres also refuses its reads with
 	// row security off; the role check names the requirement).
 	component := newFeedbackFixture(t).recorder
-	if _, err := component.InspectRepositoryQuiescence(ctx, "a/b"); !errors.Is(err, ErrRepositoryQuiescence) {
+	if _, err := component.InspectRepositoryQuiescence(ctx, "a/b"); !errors.Is(err, ErrRepositoryMaintenanceIdentity) {
 		t.Fatal("a component identity inspected a repository", err)
 	}
 	var nilDB *DB
@@ -488,8 +533,8 @@ func TestRepositoryQuiescenceInspectionRefusals(t *testing.T) {
 	if _, err = tx.Exec(`SELECT pg_advisory_xact_lock(73421019)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.InspectRepositoryQuiescence(ctx, "a/b"); !errors.Is(err, ErrRepositoryQuiescence) {
-		t.Fatal("an inspection ran under an exclusive maintenance lock", err)
+	if _, err := admin.InspectRepositoryQuiescence(ctx, "a/b"); !errors.Is(err, ErrRepositoryQuiescence) || errors.Is(err, ErrRepositoryMaintenanceIdentity) {
+		t.Fatal("an inspection ran under an exclusive maintenance lock, or called it a permanent refusal", err)
 	}
 }
 
@@ -513,7 +558,79 @@ func TestRepositoryQuiescenceSummaryNamesEveryClass(t *testing.T) {
 			t.Fatal("busy", c.name)
 		}
 	}
-	if len(classes) != 20 {
+	if len(classes) != 22 {
 		t.Fatal("class count", len(classes))
+	}
+}
+
+// Each new class is bounded, so a feature that is off or a stage that ended
+// for good never holds a drain: a terminally failed merge or exhausted merge
+// attempts, a release step whose intake observation is too old for any
+// release selector, pending feedback past its pending age, and a repair
+// that was decided or whose original expired.
+func TestRepositoryQuiescenceBoundsEachClass(t *testing.T) {
+	admin := testDB(t)
+	published := `UPDATE publication_requests SET state='published',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp()+interval '1 minute',plan_digest='{hex:plan}',commit_time=clock_timestamp(),proof={payload} WHERE id='{pub}'`
+	unbuilt := `DELETE FROM build_requests WHERE merge_id='{merge}'`
+	merged := `UPDATE merge_requests SET state='merged',reason='',claim_token=gen_random_uuid(),claim_until=clock_timestamp(),proof={payload},merged_at=clock_timestamp() WHERE id='{merge}'`
+	notSent := func(n int) string {
+		return fmt.Sprintf(`INSERT INTO merge_requests(id,publication_id,record_digest,gate_digest,authority_revision,payload_digest,payload,receipt,gate,policy,expires_at,state,reason)
+ VALUES('merge-{hex:n%c}','{pub}','{hex:rx}','{hex:ry}','{hex:rz}','{hex:n%c}',{payload},{payload},{payload},{payload},clock_timestamp()+interval '1 hour','failed','not-sent')`, 'a'+n, 'a'+n)
+	}
+	review := `INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,reason,cleanup_state)
+ VALUES('review-{hex:rr}','verification-{hex:rr}','{gen}','{item}','{hex:a}','{hex:b}','{hex:c}','{hex:d}',clock_timestamp()+interval '1 hour','failed','request-changes','complete')`
+	feedback := `INSERT INTO review_feedback(review_id,decision,digest) VALUES('review-{hex:rr}',{payload},'{hex:rr}')`
+	for name, seed := range map[string][]string{
+		// The base merge request fails for good (required check failed).
+		"terminally failed merge": {published, `UPDATE merge_requests SET reason='required-check-failed' WHERE id='{merge}'`},
+		// Three not-sent attempts: none left (the base row is a terminal
+		// rejection, so it is relabelled not-sent too).
+		"exhausted merge attempts": {published, `UPDATE merge_requests SET reason='not-sent' WHERE id='{merge}'`, notSent(1), notSent(2)},
+		"stale intake observation": {unbuilt, merged, `INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES('{repo}',7,'{hex:ck}',1)`,
+			`INSERT INTO intake_observations(repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at) VALUES('{repo}',7,1,'{hex:cd}','{hex:ar}','{hex:ck}',clock_timestamp()-interval '301 seconds')`},
+		"release step of a finished work item": {unbuilt, merged, `INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES('{repo}',7,'{hex:ck}',1)`,
+			`INSERT INTO intake_observations(repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at) VALUES('{repo}',7,1,'{hex:cd}','{hex:ar}','{hex:ck}',clock_timestamp())`,
+			`UPDATE work_items SET status='completed' WHERE uuid='{item}'`},
+		"stop feedback past its pending age": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,created_at)
+ VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),clock_timestamp()-interval '25 hours')`},
+		"admission feedback past its pending age": {`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,created_at)
+ VALUES('{repo}',7,'{hex:rev}',1,'rejected','scope','["scope"]',clock_timestamp()-interval '8 days')`},
+		"readiness feedback past its pending age": {`INSERT INTO readiness_feedback(repository,issue_number,held_since,cause,created_at) VALUES('{repo}',7,clock_timestamp(),'baseline-red',clock_timestamp()-interval '25 hours')`},
+		"decided review repair":                   {review, feedback, `INSERT INTO review_repair_handoffs(review_id,work_item_uuid,outcome) VALUES('review-{hex:rr}','{item}','not-authorized')`},
+		"review repair of an expired original":    {review, feedback, `UPDATE execution_requests SET expires_at=clock_timestamp()-interval '1 second' WHERE id='{gen}'`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newQuiescenceFixture(t, admin)
+			f.seed(seed...)
+			if q := f.inspect(); q != (RepositoryQuiescence{}) {
+				t.Fatal("a bounded class is counted", q.Summary())
+			}
+		})
+	}
+}
+
+// The disconnect locks every table the quiescence query reads: a table read
+// but not locked would let a concurrent writer slip past the check.
+func TestRepositoryQuiescenceLocksEveryTableItReads(t *testing.T) {
+	read := map[string]bool{}
+	for _, m := range regexp.MustCompile(`public\.([a-z_]+)`).FindAllStringSubmatch(repositoryQuiescenceQuery, -1) {
+		read[m[1]] = true
+	}
+	locked := map[string]bool{}
+	for _, table := range repositoryQuiescenceTables {
+		if locked[table] {
+			t.Fatal("table locked twice", table)
+		}
+		locked[table] = true
+	}
+	for table := range read {
+		if !locked[table] {
+			t.Error("read but not locked:", table)
+		}
+	}
+	for table := range locked {
+		if !read[table] {
+			t.Error("locked but not read:", table)
+		}
 	}
 }

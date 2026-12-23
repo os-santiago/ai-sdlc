@@ -57,8 +57,10 @@ type RepositoryQuiescence struct {
 	ExternalReviewRounds int `json:"externalReviewRounds"`
 	// External review replies or resolutions in intent (possibly mid-send).
 	ExternalReviewReplies int `json:"externalReviewReplies"`
-	// Stop, admission and readiness feedback comments pending (the sender
-	// can still post them) or in intent (possibly mid-send).
+	// Stop, admission and readiness feedback comments in intent (possibly
+	// mid-send), or pending and younger than their pending age (the sender
+	// can still post them; an older one is only ever superseded, so a
+	// disabled sender cannot hold a drain past that age).
 	FeedbackIntents int `json:"feedbackIntents"`
 	// Verification handoffs sent with no verification request yet, while
 	// the generation is unexpired: a request can still appear.
@@ -68,10 +70,24 @@ type RepositoryQuiescence struct {
 	// review, a passed review of a running work item with no publication
 	// handoff, and a publication handoff with no publication request yet.
 	PendingHandoffs int `json:"pendingHandoffs"`
+	// Unexpired repairs no decision has taken yet: a request-changes review
+	// with no review repair handoff, and a comparison-failed verification
+	// refusal with no verification repair handoff, while the original
+	// generation is unexpired.
+	PendingRepairs int `json:"pendingRepairs"`
+	// Release-chain steps still to take for a running work item whose issue
+	// intake observation is fresh enough for the stage selectors (at most
+	// the 300 s issue age bound): merged with no build request, built with
+	// no provenance request, verified with no promotion request, planned
+	// with no deployment request, deployed with no terminal request; and a
+	// completed terminal request with no production handoff.
+	ReleaseHandoffs int `json:"releaseHandoffs"`
 	// Ended generations, verifications and reviews whose pods and
 	// configuration are still to be cleaned up (cleanup pending).
 	Cleanups int `json:"cleanups"`
-	// Work items with an open publication awaiting merge.
+	// Work items with an open publication awaiting merge: published, no
+	// merge, no terminal merge failure and merge attempts left, as the intake
+	// lanes count it.
 	AwaitingMerge int `json:"awaitingMerge"`
 }
 
@@ -92,7 +108,8 @@ func (q *RepositoryQuiescence) classes() []struct {
 		{"retiredBranchDeletions", &q.RetiredBranchDeletions}, {"uncertainEffects", &q.UncertainEffects},
 		{"externalReviewRounds", &q.ExternalReviewRounds}, {"externalReviewReplies", &q.ExternalReviewReplies},
 		{"feedbackIntents", &q.FeedbackIntents}, {"verificationHandoffs", &q.VerificationHandoffs},
-		{"pendingHandoffs", &q.PendingHandoffs}, {"cleanups", &q.Cleanups}, {"awaitingMerge", &q.AwaitingMerge},
+		{"pendingHandoffs", &q.PendingHandoffs}, {"pendingRepairs", &q.PendingRepairs},
+		{"releaseHandoffs", &q.ReleaseHandoffs}, {"cleanups", &q.Cleanups}, {"awaitingMerge", &q.AwaitingMerge},
 	}
 }
 
@@ -138,8 +155,15 @@ func (e RepositoryBusyError) Error() string {
 
 func (e RepositoryBusyError) Is(target error) bool { return target == ErrRepositoryBusy }
 
-// ErrRepositoryQuiescence never carries driver errors or row contents.
+// ErrRepositoryQuiescence never carries driver errors or row contents. It
+// may be transient (a migration or disconnect holds the maintenance lock,
+// the database is unreachable).
 var ErrRepositoryQuiescence = errors.New("repository quiescence inspection refused")
+
+// ErrRepositoryMaintenanceIdentity refuses an inspection by an identity
+// that can never inspect: not a superuser or BYPASSRLS owner, or connected
+// to a standby. Retrying cannot help; a drain stops at once.
+var ErrRepositoryMaintenanceIdentity = errors.New("repository quiescence inspection refused: not the maintenance identity on a primary")
 
 // repositoryQuiescenceTables is every table the quiescence query reads.
 // DisconnectRepository locks them all in SHARE mode before it reads, so a
@@ -147,24 +171,34 @@ var ErrRepositoryQuiescence = errors.New("repository quiescence inspection refus
 // check, which then sees it, or waits for the disconnect to commit.
 var repositoryQuiescenceTables = []string{
 	"outbox", "authorized_outbox", "plans", "work_items", "execution_requests", "execution_lifecycles", "verification_requests",
-	"verification_handoffs", "review_runs", "publication_handoffs", "publication_requests", "merge_requests", "merge_effects",
-	"publication_effects", "delivery_runs", "build_requests", "provenance_requests", "promotion_requests",
-	"deployment_requests", "terminal_requests", "merge_strandings", "external_review_rounds",
-	"external_review_replies", "stop_feedback", "admission_feedback", "readiness_feedback",
+	"verification_handoffs", "verification_refusals", "verification_repair_handoffs", "review_runs", "review_feedback",
+	"review_repair_handoffs", "external_repair_executions", "publication_handoffs", "publication_requests", "merge_requests",
+	"merge_effects", "publication_effects", "delivery_runs", "build_requests", "provenance_requests", "promotion_requests",
+	"deployment_requests", "terminal_requests", "production_handoffs", "merge_strandings", "external_review_rounds",
+	"external_review_replies", "stop_feedback", "admission_feedback", "readiness_feedback", "intake_heads", "intake_observations",
 }
+
+// releaseObservationWindow is the widest issue age a release stage selector
+// admits (the reviewed build desired state bounds issueMaxAgeSeconds to
+// 30..300 s): an older intake observation lets no release step run, so a
+// paused intake ends the class within it.
+const releaseObservationWindow = "300 seconds"
+
+func seconds(d time.Duration) string { return strconv.FormatInt(int64(d/time.Second), 10) + " seconds" }
 
 // repositoryQuiescenceQuery counts every class for the repository $1 in one
 // statement (one snapshot). A row belongs to the repository through its
 // generation (execution_requests.repository), as the stranding journal's
 // selection does, or through its own repository column where it has one.
-const repositoryQuiescenceQuery = `WITH
- gen AS (SELECT id,work_item_uuid,expires_at,state FROM public.execution_requests WHERE repository=$1),
+var repositoryQuiescenceQuery = `WITH
+ gen AS (SELECT id,work_item_uuid,expires_at,state,payload FROM public.execution_requests WHERE repository=$1),
  pub AS (SELECT p.id,p.state FROM public.publication_requests p WHERE p.candidate_id IN (SELECT id FROM gen)),
- mrg AS (SELECT m.id,m.state FROM public.merge_requests m WHERE m.publication_id IN (SELECT id FROM pub)),
- bld AS (SELECT b.id,b.state FROM public.build_requests b WHERE b.merge_id IN (SELECT id FROM mrg)),
- prv AS (SELECT v.id,v.state FROM public.provenance_requests v WHERE v.build_id IN (SELECT id FROM bld)),
- prm AS (SELECT r.id,r.state FROM public.promotion_requests r WHERE r.provenance_id IN (SELECT id FROM prv)),
- dep AS (SELECT d.id,d.state FROM public.deployment_requests d WHERE d.promotion_id IN (SELECT id FROM prm))
+ mrg AS (SELECT m.id,m.state,g.work_item_uuid AS wi,g.payload AS gp FROM public.merge_requests m
+   JOIN public.publication_requests p ON p.id=m.publication_id JOIN gen g ON g.id=p.candidate_id),
+ bld AS (SELECT b.id,b.state,mrg.wi,mrg.gp FROM public.build_requests b JOIN mrg ON mrg.id=b.merge_id),
+ prv AS (SELECT v.id,v.state,bld.wi,bld.gp FROM public.provenance_requests v JOIN bld ON bld.id=v.build_id),
+ prm AS (SELECT r.id,r.state,prv.wi,prv.gp FROM public.promotion_requests r JOIN prv ON prv.id=r.provenance_id),
+ dep AS (SELECT d.id,d.state,prm.wi,prm.gp FROM public.deployment_requests d JOIN prm ON prm.id=d.promotion_id)
 SELECT
  (SELECT count(*) FROM public.outbox o WHERE o.published_at IS NULL AND (
    (jsonb_typeof(o.payload)='object' AND o.payload->>'repository'=$1)
@@ -186,9 +220,12 @@ SELECT
   + (SELECT count(*) FROM public.publication_effects f WHERE f.request_id IN (SELECT id FROM pub) AND f.completed_at IS NULL AND f.not_sent_at IS NULL),
  (SELECT count(*) FROM public.external_review_rounds x WHERE x.publication_id IN (SELECT id FROM pub) AND x.state='planned'),
  (SELECT count(*) FROM public.external_review_replies x WHERE x.publication_id IN (SELECT id FROM pub) AND (x.state='intent' OR x.resolve_state='intent')),
- (SELECT count(*) FROM public.stop_feedback s WHERE s.repository=$1 AND s.state IN ('pending','intent'))
-  + (SELECT count(*) FROM public.admission_feedback s WHERE s.repository=$1 AND s.state IN ('pending','intent'))
-  + (SELECT count(*) FROM public.readiness_feedback s WHERE s.repository=$1 AND s.state IN ('pending','intent')),
+ (SELECT count(*) FROM public.stop_feedback s WHERE s.repository=$1 AND (s.state='intent'
+   OR (s.state='pending' AND s.created_at>clock_timestamp()-interval '` + seconds(StopFeedbackPendingAge) + `')))
+  + (SELECT count(*) FROM public.admission_feedback s WHERE s.repository=$1 AND (s.state='intent'
+   OR (s.state='pending' AND s.created_at>clock_timestamp()-interval '` + seconds(AdmissionFeedbackPendingAge) + `')))
+  + (SELECT count(*) FROM public.readiness_feedback s WHERE s.repository=$1 AND (s.state='intent'
+   OR (s.state='pending' AND s.created_at>clock_timestamp()-interval '` + seconds(ReadinessFeedbackPendingAge) + `'))),
  (SELECT count(*) FROM public.verification_handoffs h JOIN gen ON gen.id=h.candidate_id
    WHERE h.state='sent' AND gen.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM public.verification_requests v WHERE v.candidate_id=h.candidate_id)),
  (SELECT count(*) FROM public.execution_lifecycles l JOIN gen ON gen.id=l.request_id
@@ -202,12 +239,29 @@ SELECT
    AND NOT EXISTS(SELECT 1 FROM public.publication_handoffs p WHERE p.review_id=r.id))
   + (SELECT count(*) FROM public.publication_handoffs p JOIN public.review_runs r ON r.id=p.review_id WHERE r.candidate_id IN (SELECT id FROM gen)
    AND r.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM public.publication_requests q WHERE q.review_id=p.review_id)),
+ (SELECT count(*) FROM public.review_feedback f JOIN public.review_runs r ON r.id=f.review_id JOIN gen g ON g.id=r.candidate_id
+   WHERE r.state='failed' AND r.reason='request-changes' AND r.cleanup_state='complete' AND g.expires_at>clock_timestamp()
+   AND NOT EXISTS(SELECT 1 FROM public.review_repair_handoffs h WHERE h.review_id=f.review_id)
+   AND NOT EXISTS(SELECT 1 FROM public.external_repair_executions x WHERE x.child_request_id=r.candidate_id))
+  + (SELECT count(*) FROM public.verification_refusals f JOIN public.verification_requests v ON v.id=f.verification_id JOIN gen g ON g.id=v.candidate_id
+   WHERE v.state='failed' AND v.reason='comparison-failed' AND v.cleanup_state='complete' AND v.payload_digest=f.payload_digest AND g.expires_at>clock_timestamp()
+   AND NOT EXISTS(SELECT 1 FROM public.verification_repair_handoffs h WHERE h.verification_id=f.verification_id)),
+ (SELECT count(*) FROM mrg x WHERE x.state='merged' AND NOT EXISTS(SELECT 1 FROM public.build_requests b WHERE b.merge_id=x.id) AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status='running') AND EXISTS(SELECT 1 FROM public.intake_heads ih JOIN public.intake_observations io ON io.repository=ih.repository AND io.issue_number=ih.issue_number AND io.generation=ih.generation AND io.content_key=ih.content_key WHERE ih.repository=$1 AND io.observed_at>clock_timestamp()-interval '` + releaseObservationWindow + `' AND ih.issue_number=CASE WHEN convert_from(x.gp,'UTF8') IS JSON OBJECT THEN (convert_from(x.gp,'UTF8')::jsonb->>'issueNumber')::integer END))
+  + (SELECT count(*) FROM bld x WHERE x.state='built' AND NOT EXISTS(SELECT 1 FROM public.provenance_requests v WHERE v.build_id=x.id) AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status='running') AND EXISTS(SELECT 1 FROM public.intake_heads ih JOIN public.intake_observations io ON io.repository=ih.repository AND io.issue_number=ih.issue_number AND io.generation=ih.generation AND io.content_key=ih.content_key WHERE ih.repository=$1 AND io.observed_at>clock_timestamp()-interval '` + releaseObservationWindow + `' AND ih.issue_number=CASE WHEN convert_from(x.gp,'UTF8') IS JSON OBJECT THEN (convert_from(x.gp,'UTF8')::jsonb->>'issueNumber')::integer END))
+  + (SELECT count(*) FROM prv x WHERE x.state='verified' AND NOT EXISTS(SELECT 1 FROM public.promotion_requests r WHERE r.provenance_id=x.id) AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status='running') AND EXISTS(SELECT 1 FROM public.intake_heads ih JOIN public.intake_observations io ON io.repository=ih.repository AND io.issue_number=ih.issue_number AND io.generation=ih.generation AND io.content_key=ih.content_key WHERE ih.repository=$1 AND io.observed_at>clock_timestamp()-interval '` + releaseObservationWindow + `' AND ih.issue_number=CASE WHEN convert_from(x.gp,'UTF8') IS JSON OBJECT THEN (convert_from(x.gp,'UTF8')::jsonb->>'issueNumber')::integer END))
+  + (SELECT count(*) FROM prm x WHERE x.state='planned' AND NOT EXISTS(SELECT 1 FROM public.deployment_requests d WHERE d.promotion_id=x.id) AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status='running') AND EXISTS(SELECT 1 FROM public.intake_heads ih JOIN public.intake_observations io ON io.repository=ih.repository AND io.issue_number=ih.issue_number AND io.generation=ih.generation AND io.content_key=ih.content_key WHERE ih.repository=$1 AND io.observed_at>clock_timestamp()-interval '` + releaseObservationWindow + `' AND ih.issue_number=CASE WHEN convert_from(x.gp,'UTF8') IS JSON OBJECT THEN (convert_from(x.gp,'UTF8')::jsonb->>'issueNumber')::integer END))
+  + (SELECT count(*) FROM dep x WHERE x.state='deployed' AND NOT EXISTS(SELECT 1 FROM public.terminal_requests t WHERE t.deployment_id=x.id) AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status='running') AND EXISTS(SELECT 1 FROM public.intake_heads ih JOIN public.intake_observations io ON io.repository=ih.repository AND io.issue_number=ih.issue_number AND io.generation=ih.generation AND io.content_key=ih.content_key WHERE ih.repository=$1 AND io.observed_at>clock_timestamp()-interval '` + releaseObservationWindow + `' AND ih.issue_number=CASE WHEN convert_from(x.gp,'UTF8') IS JSON OBJECT THEN (convert_from(x.gp,'UTF8')::jsonb->>'issueNumber')::integer END))
+  + (SELECT count(*) FROM public.terminal_requests t JOIN dep x ON x.id=t.deployment_id WHERE t.state='completed'
+   AND NOT EXISTS(SELECT 1 FROM public.production_handoffs h WHERE h.terminal_id=t.id)
+   AND EXISTS(SELECT 1 FROM public.work_items w WHERE w.uuid=x.wi AND w.status IN ('running','blocked'))),
  (SELECT count(*) FROM public.execution_lifecycles l JOIN gen ON gen.id=l.request_id WHERE gen.state='stopped' AND l.cleanup_state='pending')
   + (SELECT count(*) FROM public.verification_requests v WHERE v.candidate_id IN (SELECT id FROM gen) AND v.state IN ('passed','failed') AND v.cleanup_state='pending')
   + (SELECT count(*) FROM public.review_runs r WHERE r.candidate_id IN (SELECT id FROM gen) AND r.state IN ('passed','failed') AND r.cleanup_state='pending'),
  (SELECT count(DISTINCT g.work_item_uuid) FROM public.publication_requests p JOIN gen g ON g.id=p.candidate_id JOIN public.work_items w ON w.uuid=g.work_item_uuid
    WHERE p.state='published' AND w.status='running'
     AND NOT EXISTS(SELECT 1 FROM public.merge_strandings s WHERE s.publication_id=p.id AND s.state IN ('superseded','merged'))
+    AND NOT EXISTS(SELECT 1 FROM public.merge_requests m WHERE m.publication_id=p.id AND m.state='failed' AND m.reason NOT IN (` + mergeOpenReasons + `))
+    AND (SELECT count(*) FROM public.merge_requests m WHERE m.publication_id=p.id AND m.reason<>'` + MergeRequiredCheckInfraRetry + `')<` + strconv.Itoa(MergeAttempts) + `
     AND NOT EXISTS(SELECT 1 FROM public.merge_requests m JOIN public.publication_requests mp ON mp.id=m.publication_id JOIN gen mg ON mg.id=mp.candidate_id
      WHERE mg.work_item_uuid=g.work_item_uuid AND m.state='merged'))`
 
@@ -244,16 +298,25 @@ func (db *DB) InspectRepositoryQuiescence(ctx context.Context, repository string
 				return ErrRepositoryQuiescence
 			}
 		}
-		var maintenance bool
+		var identity bool
 		if err := tx.QueryRowContext(ctx, `SELECT NOT pg_is_in_recovery()
- AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))
- AND pg_try_advisory_xact_lock_shared(73421019)`).Scan(&maintenance); err != nil || !maintenance {
+ AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))`).Scan(&identity); err != nil {
+			return ErrRepositoryQuiescence
+		}
+		if !identity {
+			return ErrRepositoryMaintenanceIdentity
+		}
+		var locked bool
+		if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock_shared(73421019)`).Scan(&locked); err != nil || !locked {
 			return ErrRepositoryQuiescence
 		}
 		var err error
 		out, err = repositoryQuiescence(ctx, tx, repository)
 		return err
 	})
+	if errors.Is(err, ErrRepositoryMaintenanceIdentity) {
+		return RepositoryQuiescence{}, ErrRepositoryMaintenanceIdentity
+	}
 	if err != nil {
 		return RepositoryQuiescence{}, ErrRepositoryQuiescence
 	}

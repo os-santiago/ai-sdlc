@@ -28,7 +28,10 @@ per-platform overlays, wired by ``repository rotate``, #1643):
 - ``apply(values)`` upgrades the runtime release to those chart values and
   returns once the upgrade is observed;
 - ``inspect()`` runs ``inspect-repository-quiescence`` with the database
-  connection on private stdin and returns its decoded report.
+  connection on private stdin and returns its decoded report. It raises
+  InspectionDenied for the migrator's permanent identity refusal (``:
+  maintenance-identity``) and ValueError when the inspection is unavailable
+  for now.
 
 Refusals name counts only, never a payload, identifier or connection.
 """
@@ -43,7 +46,7 @@ VERSION = 'ai-sdlc.repository-drain/v1'
 CLASSES = ('outbox', 'authorizedOutbox', 'executions', 'verifications', 'reviews', 'publications', 'merges',
            'deliveryRuns', 'deliveryRequests', 'terminalRequests', 'strandingIntents', 'retiredBranchDeletions',
            'uncertainEffects', 'externalReviewRounds', 'externalReviewReplies', 'feedbackIntents',
-           'verificationHandoffs', 'pendingHandoffs', 'cleanups', 'awaitingMerge')
+           'verificationHandoffs', 'pendingHandoffs', 'pendingRepairs', 'releaseHandoffs', 'cleanups', 'awaitingMerge')
 AWAITING_MERGE = 'awaitingMerge'
 
 MAX_TIMEOUT_SECONDS = 3600
@@ -53,6 +56,18 @@ DEFAULT_INTERVAL_SECONDS = 5
 
 class DrainTimeout(ValueError):
     """The repository did not become quiescent in time; nothing changed."""
+
+
+class InspectionDenied(ValueError):
+    """The inspection can never succeed (the migrator refused the identity
+    with ``: maintenance-identity``): the drain stops at once instead of
+    polling until its deadline. ``inspect`` raises it; any other ValueError
+    from ``inspect`` is an inspection unavailable for now."""
+
+
+class IntakeRestoreFailed(RuntimeError):
+    """The drain failed and restoring the original values failed too: the
+    intake stays paused and an operator must restore it."""
 
 
 def counts_of(report, repository):
@@ -117,6 +132,8 @@ def drain(values, apply, inspect, repository, park_awaiting_merge=False, timeout
         while True:
             try:
                 report, available = inspect(), True
+            except InspectionDenied:
+                raise
             except ValueError:
                 report, available = None, False  # the inspection is unavailable for now; keep polling
             if available:
@@ -140,6 +157,6 @@ def drain(values, apply, inspect, repository, park_awaiting_merge=False, timeout
             try:
                 apply(original)
             except Exception:
-                cause = str(failure) if isinstance(failure, DrainTimeout) else 'Repository drain failed'
-                raise ValueError(cause + '; restoring the original intake setting failed, so the intake stays paused') from None
+                cause = str(failure) if isinstance(failure, (DrainTimeout, InspectionDenied)) else 'Repository drain failed'
+                raise IntakeRestoreFailed(cause + '; restoring the original intake setting failed, so the intake stays paused') from None
         raise

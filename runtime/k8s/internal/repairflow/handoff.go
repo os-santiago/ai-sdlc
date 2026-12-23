@@ -41,7 +41,7 @@ func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 		_, e = stopHandoff(ctx, db, load, in, f, reason, child, false)
 		return false, e
 	}
-	id, e := db.NextRepairFeedback(ctx)
+	id, e := db.NextRepairFeedback(ctx, in.Policy.Repository)
 	if e != nil || id == "" {
 		return false, e
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -64,7 +65,46 @@ func TestRepositoryQuiescenceAgainstRealDatabase(t *testing.T) {
 	var shape struct {
 		Counts map[string]int `json:"counts"`
 	}
-	if err := json.Unmarshal(output.Bytes(), &shape); err != nil || len(shape.Counts) != 20 {
-		t.Fatal("the report does not hold exactly the 20 class counts", output.String())
+	if err := json.Unmarshal(output.Bytes(), &shape); err != nil || len(shape.Counts) != 22 {
+		t.Fatal("the report does not hold exactly the 22 class counts", output.String())
+	}
+}
+
+// An identity that can never inspect (no row security bypass) is refused
+// with the one distinguishable message, so a drain stops instead of polling.
+func TestRepositoryQuiescenceNamesAPermanentIdentityRefusal(t *testing.T) {
+	connection := os.Getenv("AI_SDLC_TEST_DATABASE_URL")
+	if connection == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	ctx := context.Background()
+	admin, err := store.Open(ctx, connection)
+	if err != nil {
+		t.Fatal("fixture unavailable")
+	}
+	defer admin.Close()
+	if err = admin.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	role := "quiescence_probe_" + strings.ReplaceAll(store.NewID(), "-", "")[:8]
+	secret := store.NewID() // random per run; the role is dropped afterwards
+	var create string
+	if err = admin.Pool.QueryRow(`SELECT format('CREATE ROLE %I LOGIN PASSWORD %L',$1::text,$2::text)`, role, secret).Scan(&create); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = admin.Pool.Exec(create); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Pool.Exec(`DROP ROLE IF EXISTS ` + role) })
+	u, err := url.Parse(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(role, secret)
+	raw, _ := json.Marshal(map[string]string{"databaseURL": u.String(), "repository": "quiescence/identity"})
+	var output bytes.Buffer
+	err = inspectRepositoryQuiescence(bytes.NewReader(raw), &output)
+	if err == nil || err.Error() != "repository quiescence inspection denied: maintenance-identity" || output.Len() != 0 || strings.Contains(err.Error(), role) {
+		t.Fatal("a non-maintenance identity was not refused permanently", err)
 	}
 }

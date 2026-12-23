@@ -702,7 +702,8 @@ Before a rotation rebinds the installation, the departing repository is drained
 - **Shared base:** `install_repository_drain.drain(values, apply, inspect, repository, ...)` derives the
   drain values from the installation's own chart values (only `runtime.intakePaused` changes, a setting the
   shared chart already has), polls the migrator's `inspect-repository-quiescence` report within a bounded
-  timeout, and restores the original values when it times out or fails.
+  timeout, and restores the original values when it times out or fails (`IntakeRestoreFailed` if that
+  restore fails too). A permanent identity refusal (`InspectionDenied`) stops it at once.
 - **Thin overlays:** each front door supplies `apply` (upgrade its runtime release to given values) and
   `inspect` (run the migrator with the database connection on stdin). `repository rotate` (#1643) wires them;
   no chart or schema change is per platform.

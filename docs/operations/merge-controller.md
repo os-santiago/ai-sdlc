@@ -270,14 +270,22 @@ refuses on it, so they never disagree about what "busy" means:
 | `uncertainEffects` | merge and publication effects begun and neither acknowledged nor known unsent |
 | `externalReviewRounds` | external review rounds still `planned` |
 | `externalReviewReplies` | external review replies or resolutions in `intent` |
-| `feedbackIntents` | stop, admission and readiness feedback comments `pending` (the sender can still post them) or in `intent` |
+| `feedbackIntents` | stop, admission and readiness feedback comments in `intent`, or `pending` and younger than their pending age (`store.StopFeedbackPendingAge`, `store.AdmissionFeedbackPendingAge`, `store.ReadinessFeedbackPendingAge`): an older pending comment is only ever superseded, so a sender that is turned off holds a drain at most that long |
 | `verificationHandoffs` | verification handoffs `sent` with no verification request yet, while the generation is unexpired (a request can still appear) |
 | `pendingHandoffs` | unexpired results a stage reconciler can still hand on: a captured candidate with no verification handoff, a passed verification with no review, a passed review of a running work item with no publication handoff, a publication handoff with no publication request yet |
 | `cleanups` | ended generations, verifications and reviews whose pods and configuration are still to be cleaned up (`pending`) |
-| `awaitingMerge` | work items with an open publication that has not merged and was not superseded (separate class) |
+| `pendingRepairs` | undecided repairs while the original generation is unexpired: a `request-changes` review with no review repair handoff, a `comparison-failed` verification refusal with no verification repair handoff |
+| `releaseHandoffs` | release steps still to take for a running work item whose issue intake observation is at most 300 s old (the widest issue age a release selector admits): merged with no build request, built with no provenance request, verified with no promotion request, planned with no deployment request, deployed with no terminal request; and a completed terminal request with no production handoff |
+| `awaitingMerge` | work items with an open publication that has not merged, was not superseded, has no terminal merge failure and still has merge attempts left, as the intake lanes count it (separate class) |
 
 Every class but `awaitingMerge` is work in flight. The report holds counts
 only: no payload, identifier, branch or pull request number.
+
+The repair readers (`store.NextRepairFeedback`, `store.NextVerificationRefusal`)
+read only the policy repository's generations, so after a rotation another
+repository's undecided repair is never decided, or stopped as stale, under
+this policy: it waits, counted as `pendingRepairs`, until the installation
+serves its repository again.
 
 The migrator reports it without changing anything:
 
@@ -290,7 +298,10 @@ environment. It runs as the maintenance identity (the migrator's database
 owner) in a read-only transaction with the maintenance advisory lock held
 shared, so it is refused, not blocked, while a migration, upgrade fence or
 disconnect runs. Any refusal is the single message `repository quiescence
-inspection denied`. The report is versioned
+inspection denied`, except a connection as an identity that can never
+inspect (not the maintenance identity, or a standby), which ends with
+`: maintenance-identity` so a drain stops at once instead of polling. The
+report is versioned
 `ai-sdlc.repository-quiescence/v1`, with `counts`, `busy` (work in flight)
 and `quiescent` (nothing in flight and nothing awaiting merge).
 
@@ -304,7 +315,10 @@ writes nothing, the pull requests stay open and resume when the installation
 serves the repository again, and the drain records how many it parked. A
 drain that times out or fails changes nothing: when it paused the intake
 itself, it restores the original values before it reports the counts that
-still block. A drain that succeeds leaves the intake paused for the rebind.
+still block; if that restore fails it raises `IntakeRestoreFailed`, which
+says the intake stays paused. A permanent identity refusal
+(`InspectionDenied`) stops the drain at once. A drain that succeeds leaves the
+intake paused for the rebind.
 Each front door supplies only how to upgrade its release and how to run the
 migrator.
 
@@ -336,19 +350,37 @@ It refuses, and changes nothing:
   Publications awaiting merge do not refuse a disconnect: their work items
   are failed with the rest.
 
-The check and the disconnect are atomic against concurrent writers. Before
-it reads anything, the disconnect locks every table the quiescence
-definition reads in `SHARE` mode. A writer at READ COMMITTED that inserted
-or updated one of them (a handoff, a claim, an intent) holds `ROW EXCLUSIVE`
-until it commits, so the lock waits for it (at most the 2 s lock timeout,
-after which the disconnect is refused unchanged) and the check, a later
-statement with a later snapshot, sees its row; a writer that starts later
-waits until the disconnect commits. SERIALIZABLE would not do: its conflict
-detection only covers transactions that are themselves SERIALIZABLE, and the
-stage writers run at READ COMMITTED. An advisory lock would need every
-writer to take it. The table locks need no writer change, cost only a wait
-of a few seconds for other repositories' writers during a rare maintenance
-step, and do not block readers.
+The check and the disconnect are atomic against concurrent writers, by two
+mechanisms:
+
+- **Single-statement writers.** Before it reads anything, the disconnect
+  locks every table the quiescence definition reads in `SHARE` mode (a unit
+  test keeps the lock list equal to the tables the query reads). A writer at
+  READ COMMITTED that already inserted or updated one of them (a handoff, a
+  claim, an intent) holds `ROW EXCLUSIVE` until it commits, so the lock waits
+  for it (at most the 2 s lock timeout, after which the disconnect is refused
+  unchanged) and the check, a later statement with a later snapshot, sees its
+  row; a writer that starts later waits until the disconnect commits.
+- **Read-then-write stragglers.** A writer that read its input before the
+  disconnect and writes after it commits is not caught by the lock. The
+  served refusal covers it: the installation was rebound away from the
+  repository first, every stage selector is bound to the current policy's
+  revision or repository, and a signed message under the old policy fails
+  closed at its receiver.
+
+SERIALIZABLE would not do: its conflict detection only covers transactions
+that are themselves SERIALIZABLE, and the stage writers run at READ
+COMMITTED. An advisory lock would need every writer to take it.
+
+Disconnect only after the intake is paused and the drain is done, at a quiet
+moment: the locked tables are held for the whole installation, every
+repository's writers included, for up to about 2 s.
+
+Some classes do not drain by themselves and need an operator:
+`uncertainEffects` (an effect the forge may hold; the reconcilers resolve it
+from a read-only observation), `retiredBranchDeletions` (a branch deletion
+that keeps failing) and `outbox` (plain outbox rows, which no deployed relay
+publishes today). A drain that times out names them.
 
 Every connection change is one row in `repository_connections` (migration
 0092): the repository, `connected` or `disconnected`, the authority revision,

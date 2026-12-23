@@ -138,8 +138,13 @@ func (db *DB) RecordRepositoryConnection(ctx context.Context, c RepositoryConnec
 // COMMITTED that inserted or updated one of them (a handoff, a claim, an
 // intent) holds ROW EXCLUSIVE until it commits, so the lock waits for it
 // (bounded by lock_timeout) and the check, a later statement, sees its row;
-// a writer that starts later waits until the disconnect commits. Rows of
-// every other repository are untouched; their writers only wait.
+// a writer that starts later waits until the disconnect commits. A writer
+// that read before the disconnect and writes after it commits is not
+// stopped by the lock: the served refusal covers it, because the
+// installation was rebound away first and every stage selector is bound to
+// the current policy. Rows of every other repository are untouched; their
+// writers only wait, for up to the lock timeout, so a disconnect belongs
+// after the intake is paused and the drain is done.
 func (db *DB) DisconnectRepository(ctx context.Context, c RepositoryConnection) (RepositoryDisconnect, error) {
 	if !c.valid() {
 		return RepositoryDisconnect{}, ErrRepositoryConnection

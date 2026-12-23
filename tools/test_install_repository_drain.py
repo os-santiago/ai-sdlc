@@ -156,10 +156,27 @@ class DrainTests(unittest.TestCase):
             if len(calls) == 2:
                 raise RuntimeError('private-sentinel')
         h.apply = apply
-        with self.assertRaises(ValueError) as raised:
+        with self.assertRaises(drain.IntakeRestoreFailed) as raised:
             h.run()
+        self.assertNotIsInstance(raised.exception, ValueError)
         self.assertEqual(str(raised.exception),
                          'Repository drain timed out with work in flight: executions=1; restoring the original intake setting failed, so the intake stays paused')
+
+    def test_denied_identity_fails_fast_and_restores(self):
+        h = Harness([drain.InspectionDenied('repository quiescence inspection denied: maintenance-identity')])
+        calls = []
+        h.inspect_calls = calls
+        inner = h.inspect
+
+        def inspect():
+            calls.append(1)
+            return inner()
+        h.inspect = inspect
+        with self.assertRaises(drain.InspectionDenied):
+            h.run(timeout=60)
+        self.assertEqual(len(calls), 1)  # no polling until the deadline
+        self.assertEqual(h.clock.now, 0)
+        self.assertEqual(h.applied[-1], values())
 
     def test_refuses_a_paused_runtime_and_invalid_bounds(self):
         h = Harness([report()])

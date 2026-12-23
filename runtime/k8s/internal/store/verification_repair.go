@@ -33,8 +33,13 @@ type VerificationRefusal struct {
 
 // NextVerificationRefusal returns the oldest refusal fact without a decision
 // whose verification is cleaned up: no repair decision runs before the
-// refused candidate's verification pods are retired.
-func (db *DB) NextVerificationRefusal(ctx context.Context) (VerificationRefusal, error) {
+// refused candidate's verification pods are retired. It reads only the
+// policy repository's generations (#1642): another repository's refusal,
+// left by a repository rotation, is never decided under this policy.
+func (db *DB) NextVerificationRefusal(ctx context.Context, repository string) (VerificationRefusal, error) {
+	if !laneRepository.MatchString(repository) {
+		return VerificationRefusal{}, ErrExecution
+	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "verifier") != nil {
@@ -44,7 +49,8 @@ func (db *DB) NextVerificationRefusal(ctx context.Context) (VerificationRefusal,
 	err := db.Pool.QueryRowContext(ctx, `SELECT f.verification_id,f.payload_digest,f.failure_digest,f.created_at FROM verification_refusals f JOIN verification_requests v ON v.id=f.verification_id
  WHERE v.state='failed' AND v.reason='comparison-failed' AND v.cleanup_state='complete' AND v.payload_digest=f.payload_digest
  AND NOT EXISTS(SELECT 1 FROM verification_repair_handoffs h WHERE h.verification_id=f.verification_id)
- ORDER BY f.created_at,f.verification_id LIMIT 1`).Scan(&r.VerificationID, &r.PayloadDigest, &r.FailureDigest, &r.RecordedAt)
+ AND EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=v.candidate_id AND e.repository=$1)
+ ORDER BY f.created_at,f.verification_id LIMIT 1`, repository).Scan(&r.VerificationID, &r.PayloadDigest, &r.FailureDigest, &r.RecordedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return VerificationRefusal{}, nil
 	}
