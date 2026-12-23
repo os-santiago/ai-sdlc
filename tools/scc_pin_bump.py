@@ -84,6 +84,9 @@ SITES = (
 )
 # Hidden marker in the bump body naming its target independently of the title.
 MARKER = re.compile(r'<!-- scc-pin-bump-target: ([0-9a-f]{40}) -->')
+# Names the bump a new one replaces, so a run can finish a supersede whose
+# close failed.
+SUPERSEDES = re.compile(r'<!-- scc-pin-bump-supersedes: #([0-9]+) -->')
 MAX_LISTED_COMMITS = 50
 MAX_SUBJECT = 200  # characters per listed upstream subject
 
@@ -244,12 +247,13 @@ def _subject(text):
     return text if len(text) <= MAX_SUBJECT else text[:MAX_SUBJECT - 3] + '...'
 
 
-def body(p, upstream_url=UPSTREAM):
+def body(p, upstream_url=UPSTREAM, supersedes=None):
     listed = p.commits[:MAX_LISTED_COMMITS]
     lines = ''.join('%s %s\n' % (sha[:12], _subject(s)) for sha, s in listed)
     if len(p.commits) > len(listed):
         lines += '... %d more\n' % (len(p.commits) - len(listed))
-    return '''<!-- scc-pin-bump-target: {target} -->
+    head = '<!-- scc-pin-bump-supersedes: #%s -->\n' % supersedes if supersedes else ''
+    return head + '''<!-- scc-pin-bump-target: {target} -->
 Automated scc engine pin bump (#1659, the stopgap of epic #1658), opened by
 `.github/workflows/scc-pin-bump.yml`. Deterministic, no GenAI. It is never
 auto-merged: a human reviews the coupling checklist and records the gates.
@@ -366,6 +370,16 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     git('checkout', '-q', '--detach', 'origin/' + base, cwd=root)
     p = plan(root, upstream, sha)
     bumps = bot_bumps(gh, repo, base, prefix, 'open')
+    if len(bumps) == 2:
+        # Finish a supersede whose close failed: the newer bump names the
+        # older one. Any other pair is refused below.
+        for new, prev in (bumps, bumps[::-1]):
+            named = SUPERSEDES.search(new.get('body') or '')
+            if named and named.group(1) == str(prev['number']):
+                _close_superseded(gh, repo, prev, new)
+                log('closed #%s, superseded by #%s' % (prev['number'], new['number']))
+                bumps = [new]
+                break
     if len(bumps) > 1:
         raise Refusal('%d open bump pull requests (%s); close all but one'
                       % (len(bumps), ', '.join('#%s' % b['number'] for b in bumps)))
@@ -403,8 +417,22 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         log('a bump to %s was closed unmerged; not reopening it' % p.target)
         return p
     if remote_tip(root, new_branch):
-        # A stale bot branch for this target with no open bump: delete it
-        # (never force-push over it) and start again from the base branch.
+        # A stale branch for this target with no open bump: delete it (never
+        # force-push over it) and start again from the base branch, but only
+        # when no pull request of anyone uses it and its tip is the bot's
+        # pin commit; a maintainer's pull request or commit stays untouched.
+        users = gh('api', '--paginate', 'repos/%s/pulls?state=open&head=%s:%s&per_page=100'
+                   % (repo, repo.split('/', 1)[0], new_branch), '--jq', '.[] | .number')
+        if users.strip():
+            raise Refusal('%s has an open pull request not opened by the workflow (#%s); '
+                          'leaving it as is' % (new_branch, ', #'.join(users.split())))
+        git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s'
+            % (new_branch, new_branch), cwd=root)
+        author = git('log', '-1', '--format=%ae %ce', 'origin/' + new_branch,
+                     cwd=root).stdout.split()
+        if author != [BOT_EMAIL, BOT_EMAIL]:
+            raise Refusal('%s ends in a commit not made by the workflow; leaving it as is'
+                          % new_branch)
         git('push', '-q', 'origin', '--delete', new_branch, cwd=root)
     git('checkout', '-q', '-B', new_branch, 'origin/' + base, cwd=root)
     if not apply(root, upstream, p.target):
@@ -413,7 +441,7 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         'commit', '-q', '-m', commit_message(p), '--', CONTAINERFILE, MIRROR_TEST,
         cwd=root)
     git('push', '-q', 'origin', 'HEAD:refs/heads/' + new_branch, cwd=root)
-    path = _write_body(body(p, upstream.url))
+    path = _write_body(body(p, upstream.url, supersedes=number))
     try:
         url = gh('pr', 'create', '-R', repo, '--base', base, '--head', new_branch,
                  '--title', title(p.target), '--body-file', path).strip()
@@ -421,12 +449,17 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         os.unlink(path)
     log('opened %s for %s' % (url, p.target))
     if old:
-        gh('pr', 'close', number, '-R', repo, '--delete-branch', '--comment',
-           'Superseded by %s, which targets `%s`. The checklist and gate results '
-           'recorded here applied to `%s` and must be redone there.'
-           % (url, p.target, old['target']))
+        _close_superseded(gh, repo, old, {'url': url, 'target': p.target})
         log('closed #%s as superseded' % number)
     return p
+
+
+def _close_superseded(gh, repo, old, new):
+    where = new.get('url') or '#%s' % new['number']
+    gh('pr', 'close', str(old['number']), '-R', repo, '--delete-branch', '--comment',
+       'Superseded by %s, which targets `%s`. The checklist and gate results '
+       'recorded here applied to `%s` and must be redone there.'
+       % (where, new['target'], old['target']))
 
 
 def main(argv=None):

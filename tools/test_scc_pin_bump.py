@@ -260,6 +260,7 @@ class FakeGitHub:
         self.prs = [dict(p) for p in prs]
         self.calls = []
         self.bodies = []
+        self.fail_close = 0
 
     def tip(self, ref):
         r = subprocess.run(['git', 'rev-parse', '-q', '--verify', 'refs/heads/' + ref],
@@ -282,13 +283,15 @@ class FakeGitHub:
             query = args[2]
             params = dict(kv.split('=', 1) for kv in query.split('?', 1)[1].split('&'))
             out = ''
+            numbers_only = args[args.index('--jq') + 1] == '.[] | .number'
             for pr in self.prs:
                 if pr['state'] != params['state']:
                     continue
                 if 'head' in params and '%s:%s' % (pr['repo'].split('/')[0], pr['ref']) != params['head']:
                     continue
-                out += json.dumps({k: pr[k] for k in
-                                   ('number', 'body', 'merged_at', 'user', 'ref', 'sha', 'repo')}) + '\n'
+                out += ('%d' % pr['number'] if numbers_only else json.dumps(
+                    {k: pr[k] for k in ('number', 'body', 'merged_at', 'user', 'ref', 'sha',
+                                        'repo')})) + '\n'
             return out
         verb = args[1]
         if '--body-file' in args:
@@ -299,6 +302,9 @@ class FakeGitHub:
             self.add(number, ref, self.bodies[-1])
             return 'https://example.invalid/o/r/pull/%d\n' % number
         if verb == 'close':
+            if self.fail_close:
+                self.fail_close -= 1
+                raise bump.Refusal('gh close failed: transient')
             pr = self.by_number(args[2])
             pr['state'] = 'closed'
             if '--delete-branch' in args:
@@ -307,8 +313,12 @@ class FakeGitHub:
         raise AssertionError('unexpected gh call %r' % (args,))
 
     def verbs(self):
-        return [('list-' + c[2].split('state=')[1].split('&')[0]) if c[0] == 'api' else c[1]
-                for c in self.calls]
+        def verb(c):
+            if c[0] != 'api':
+                return c[1]
+            name = 'list-' + c[2].split('state=')[1].split('&')[0]
+            return name + '-users' if c[c.index('--jq') + 1] == '.[] | .number' else name
+        return [verb(c) for c in self.calls]
 
     def open(self):
         return [p for p in self.prs if p['state'] == 'open']
@@ -526,15 +536,66 @@ class SyncTest(Fixture):
         self.sync()
         self.assertEqual(['list-open', 'list-closed', 'create'], self.gh.verbs())
 
-    def test_stale_branch_without_pr_is_replaced_not_forced(self):
-        branch = self.branch(self.c[2])
+    def push_stale(self, branch, bot=True):
         Path(self.seed, 'README').write_text('stale\n')
-        run('commit', '-q', '-am', 'stale', cwd=self.seed)
+        ident = (['-c', 'user.name=' + bump.BOT_NAME, '-c', 'user.email=' + bump.BOT_EMAIL]
+                 if bot else [])
+        subprocess.run(['git', *ident, 'commit', '-q', '-am', 'stale'], cwd=self.seed,
+                       check=True, env={k: v for k, v in ENV.items()
+                                        if not (bot and k.startswith('GIT_COMMITTER')
+                                                or bot and k.startswith('GIT_AUTHOR'))})
         run('push', '-q', 'origin', 'HEAD:refs/heads/' + branch, cwd=self.seed)
+        run('reset', '-q', '--hard', 'HEAD^', cwd=self.seed)
+        return self.gh.tip(branch)
+
+    def test_stale_bot_branch_without_pr_is_replaced_not_forced(self):
+        branch = self.branch(self.c[2])
+        self.push_stale(branch)
         self.sync()
-        self.assertEqual(['list-open', 'list-closed', 'create'], self.gh.verbs())
+        self.assertEqual(['list-open', 'list-closed', 'list-open-users', 'create'],
+                         self.gh.verbs())
         self.assertEqual('v1', run('show', branch + ':README', cwd=self.origin))
         self.assertIn(('push', '-q', 'origin', '--delete', branch), self.git_calls)
+
+    def test_branch_with_a_maintainer_pr_or_commit_is_left_alone(self):
+        branch = self.branch(self.c[2])
+        for bot, human_pr in ((True, True), (False, False)):
+            with self.subTest(bot=bot, human_pr=human_pr):
+                self.gh.prs.clear()
+                subprocess.run(['git', 'update-ref', '-d', 'refs/heads/' + branch],
+                               cwd=self.origin, env=ENV, check=True)
+                tip = self.push_stale(branch, bot=bot)
+                if human_pr:
+                    self.gh.add(70, branch, 'opened by hand', user='maintainer')
+                with self.assertRaisesRegex(bump.Refusal, 'leaving it as is'):
+                    self.sync()
+                self.assertEqual(tip, self.gh.tip(branch))
+                self.assertNotIn(('push', '-q', 'origin', '--delete', branch), self.git_calls)
+                self.assertNotIn('create', self.gh.verbs())
+
+    def test_resumes_a_supersede_whose_close_failed(self):
+        self.sync()
+        first = self.gh.open()[0]
+        self.advance_upstream()
+        self.gh.fail_close = 1
+        with self.assertRaisesRegex(bump.Refusal, 'transient'):
+            self.sync()
+        self.assertEqual(2, len(self.gh.open()))
+        newer = [p for p in self.gh.open() if p['number'] != first['number']][0]
+        self.assertIn('<!-- scc-pin-bump-supersedes: #%d -->' % first['number'], newer['body'])
+        self.sync()
+        self.assertEqual(['list-open', 'close'], self.gh.verbs())
+        self.assertEqual([newer['number']], [p['number'] for p in self.gh.open()])
+        self.assertEqual('', self.gh.tip(first['ref']))
+
+    def test_unrelated_pair_of_bumps_is_still_refused(self):
+        self.sync()
+        self.advance_upstream()
+        run('push', '-q', 'origin', 'main:refs/heads/' + self.branch(self.c[3]), cwd=self.root)
+        self.gh.add(50, self.branch(self.c[3]),
+                    '<!-- scc-pin-bump-supersedes: #999 -->\n' + self.marker(self.c[3]))
+        with self.assertRaisesRegex(bump.Refusal, '2 open bump pull requests'):
+            self.sync()
 
     def test_refuses_prefix_naming_the_base(self):
         for prefix, base in (('main', 'main'), ('release', 'release-abc')):
