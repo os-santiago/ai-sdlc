@@ -77,12 +77,24 @@ RULES = (
 Variant = namedtuple('Variant', 'options dropped')
 
 
-def rotation_variant(options, target, manifest):
+# Delivery never crosses repositories (#1643, from the #1640 audit): its
+# approval, registry (the push credential included) and images are the home
+# repository's settings for the home environment. "The target supports
+# delivery" and "the home's delivery settings are safe to reuse" are separate
+# questions, so for a target other than the home repository the delivery
+# rule drops every delivery option, whatever the target manifest declares.
+DELIVERY_FLAGS = _group('--delivery')
+
+
+def rotation_variant(options, target, manifest, home=None):
     """The variant of a configuration's options for the target repository.
 
     options: {flag: value} for what the configuration sets, of any scope.
     target: the repository (lowercase owner/name) to serve.
     manifest: the path of the target's filled project manifest.
+    home: the installation's recorded home repository. Only a rotation back
+    to it may keep the delivery options; without it every target is treated
+    as another repository (DELIVERY_FLAGS are dropped).
 
     Returns a Variant: the INSTALLATION options as given, --repository and
     --project-manifest bound to the target, and each other repository-scoped
@@ -107,7 +119,9 @@ def rotation_variant(options, target, manifest):
     for rule in RULES:
         if rule.action in (REBIND, REFUSE):
             continue
-        if rule.action != DROP and rule.action(document):
+        if rule.flags == DELIVERY_FLAGS and target != home:
+            dropped.extend(rule.flags)
+        elif rule.action != DROP and rule.action(document):
             variant.update((flag, options[flag]) for flag in rule.flags if flag in options)
         else:
             dropped.extend(rule.flags)

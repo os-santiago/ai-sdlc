@@ -147,16 +147,17 @@ def resolve(args):
     return digest
 
 
-def rotation_variant(config, target, manifest):
+def rotation_variant(config, target, manifest, home=None):
     """The LocalInstallation document of this installation re-pointed at the
     target repository (the local overlay of install_rotation.rotation_variant,
     issue #1640): repository and projectManifest (absolute) bound to the
     target, the fields the rotation drops removed, every other field as given.
+    home: the recorded home repository (delivery is kept only for it).
     Offline; it applies nothing (`repository rotate`, #1643)."""
     import install_rotation
     flags = {option.local: option.flag for option in install_options.OPTIONS if option.local}
     variant = install_rotation.rotation_variant(
-        {flags[key]: value for key, value in config.items() if key in flags}, target, manifest)
+        {flags[key]: value for key, value in config.items() if key in flags}, target, manifest, home)
     result = {key: value for key, value in config.items()
               if key not in flags or flags[key] not in variant.dropped}
     for key, flag in flags.items():
