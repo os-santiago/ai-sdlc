@@ -30,13 +30,15 @@ import dependency_overlay_install
 import install_options
 import project_install
 
-REBIND, REFUSE, DROP = 'rebind', 'refuse', 'drop'
+REBIND, REFUSE, DROP, KEEP = 'rebind', 'refuse', 'drop', 'keep'
 
 # flags: the repository-scoped options it covers (each in exactly one rule).
 # action: REBIND (set to the target), REFUSE (the variant is refused while the
-# configuration sets one of the flags), DROP (always dropped) or a predicate
-# of the target manifest: the flags are kept as configured when it holds and
-# dropped otherwise, each time with the installer's own manifest check.
+# configuration sets one of the flags), DROP (always dropped), KEEP (always
+# kept as configured: an option the installer treats as immutable,
+# candidate_install.immutable_flags, #1689) or a predicate of the target
+# manifest: the flags are kept as configured when it holds and dropped
+# otherwise, each time with the installer's own manifest check.
 Rule = namedtuple('Rule', 'flags action reason')
 
 
@@ -59,9 +61,10 @@ RULES = (
          'the overlay station needs verification.dependencies.overlayPath in the target manifest'),
     Rule(_group('--dependency-cache-'), lambda manifest: dependency_cache_auto_install.manifest_refusal(manifest) is None,
          'the cache fill and its warm run need verification.dependencies and tekton.modules in the target manifest'),
-    Rule(_group('--generation-tool-'), lambda manifest: bool(candidate_install.manifest_tools(manifest)),
-         'generator tools come from the target manifest\'s tekton.tools (the installer refuses either option '
-         'without them)'),
+    Rule(_group('--generation-tool-'), KEEP,
+         'the installed generator tool budget never changes without a reinstallation '
+         '(candidate_install.INSTALLED_BOUNDS): it stays installed whatever the target manifest declares, and a '
+         'target without tekton.tools offers its generations no tool (#1689)'),
     Rule(_group('--vulnerability-intake'), DROP,
          'the intake files issues in the home repository under its login and policy; its cursor resumes when the '
          'installation returns home'),
@@ -119,7 +122,9 @@ def rotation_variant(options, target, manifest, home=None):
     for rule in RULES:
         if rule.action in (REBIND, REFUSE):
             continue
-        if rule.flags == DELIVERY_FLAGS and target != home:
+        if rule.action == KEEP:
+            variant.update((flag, options[flag]) for flag in rule.flags if flag in options)
+        elif rule.flags == DELIVERY_FLAGS and target != home:
             dropped.extend(rule.flags)
         elif rule.action == DROP and home is not None and target == home:
             # Back home (repository rotate --restore): the home's own
@@ -132,13 +137,28 @@ def rotation_variant(options, target, manifest, home=None):
     return Variant(variant, tuple(dropped))
 
 
+def immutable_changes(options, variant_options):
+    """The options the installer treats as immutable
+    (candidate_install.immutable_flags) that the variant's options drop, add
+    or change compared with the configuration's: phase 4's installer run
+    would refuse each one after phase 3 re-scoped the credentials (#1689)."""
+    def value(flag, values):
+        found = values.get(flag)
+        return str(found) if isinstance(found, Path) else found
+    return [flag for flag in candidate_install.immutable_flags() if value(flag, options) != value(flag, variant_options)]
+
+
 def _check():
     covered = [flag for rule in RULES for flag in rule.flags]
     if sorted(covered) != sorted(install_options.repository_scoped()) or len(set(covered)) != len(covered):
         raise AssertionError('Each repository-scoped option is in exactly one rotation rule')
     for rule in RULES:
-        if not rule.flags or not rule.reason or not (rule.action in (REBIND, REFUSE, DROP) or callable(rule.action)):
+        if not rule.flags or not rule.reason or not (rule.action in (REBIND, REFUSE, DROP, KEEP) or callable(rule.action)):
             raise AssertionError('Invalid rotation rule: ' + ', '.join(rule.flags))
+        # An option the installer never lets a run change is never dropped
+        # (#1689): its rule keeps it, whatever the target manifest declares.
+        if set(rule.flags) & set(candidate_install.immutable_flags()) and rule.action != KEEP:
+            raise AssertionError('An immutable installer option is kept by its rotation rule: ' + ', '.join(rule.flags))
     # A front door drops a whole install field, so a field is in one rule.
     fields = {}
     for rule in RULES:

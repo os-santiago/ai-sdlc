@@ -61,6 +61,7 @@ import sys
 import tempfile
 import urllib.parse
 
+import candidate_install
 import github_client
 import install_options
 import install_repository_drain as repository_drain
@@ -553,6 +554,40 @@ def restore_checks(adapter, home, uid, live, account):
             'projectConfigMap': project_config_name(binding['project']['manifestSHA256'])}, binding
 
 
+# Reason classes of the plan's immutable-option check (#1689).
+IMMUTABLE_DROPPED = 'immutable-option-dropped'
+INSTALLED_DIFFERS = 'installed-bound-differs'
+
+
+def require_immutable_kept(adapter, options):
+    """The variant's options keep every option the installer never lets a
+    run change (candidate_install.immutable_flags, derived from its own
+    refusals) as the configuration sets it, and the live installation holds
+    what they select (candidate_install.installed_bound_differences), or
+    Refused with a reason class. Run by the plan (so at --plan and again at
+    --confirm before the intent exists), by phase 0 and before a corrected
+    intent resumes: always before phase 3 re-scopes the credentials. Reads
+    the execution ConfigMap only."""
+    changed = install_rotation.immutable_changes(adapter.options, options)
+    if changed:
+        raise Refused('The rotation variant changes installer options no installer run changes (' + IMMUTABLE_DROPPED
+                      + ': ' + ', '.join(changed) + '); the installer would refuse it in phase 4, after the '
+                      'credentials were re-scoped. Nothing was changed')
+    raw = _kubectl(adapter, 'get', 'configmap', candidate_install.EXECUTION_CONFIG, '-n', NAMESPACE, '--ignore-not-found',
+                   '-o', 'json')
+    try:
+        differences = candidate_install.installed_bound_differences(
+            candidate_install.execution_config_document(raw), options, adapter.platform)
+    except ValueError as error:
+        raise Refused('The installed execution configuration cannot be compared with the rotation variant ('
+                      + INSTALLED_DIFFERS + '): ' + str(error) + '. Nothing was changed') from None
+    if differences:
+        raise Refused('The installation differs from the rotation variant in what no installer run changes ('
+                      + INSTALLED_DIFFERS + ': ' + ', '.join(bound.name for bound in differences) + '): '
+                      + differences[0].refusal + '. Fix the configuration to match the installation; nothing was '
+                      'changed')
+
+
 def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DEFAULT_TIMEOUT_SECONDS, restore=False):
     """The rotation plan, read-only: every refusal that needs no change is
     made here, and the plan's digest is the --confirm token. restore: return
@@ -634,6 +669,9 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
         document, variant = adapter.variant(target, Path(manifest_path).resolve(), home)
     if target != home and any(variant.options.get(flag) not in (None, False) for flag in install_rotation.DELIVERY_FLAGS):
         raise Refused('Delivery settings never cross repositories')
+    # Before any effect (#1689): what phase 4's installer run would refuse
+    # after phase 3 re-scoped the credentials.
+    require_immutable_kept(adapter, variant.options)
     ruleset = existing_ruleset(manifest) if _merge(variant.options) else None
     # Last of the read-only checks, at --plan and again at --confirm before
     # the intent exists: the drain's inspection must work (#1686).
@@ -676,6 +714,81 @@ def filled_manifest(manifest, ruleset_id):
     return result
 
 
+def planned_variant(intent):
+    """The variant options (plain, without --project-manifest) and dropped
+    flags the intent's plan names, with its #1689 correction applied."""
+    plan_ = intent['plan']
+    options = {flag: value for flag, value in plan_['variant']['options'].items() if flag != '--project-manifest'}
+    dropped = list(plan_['variant']['dropped'])
+    correction = intent.get('variantCorrection')
+    if correction:
+        options.update(correction['restored'])
+        dropped = [flag for flag in dropped if flag not in correction['undropped']]
+    return options, sorted(dropped)
+
+
+def same_variant(variant, intent):
+    """Whether a derived variant is the one the intent planned."""
+    options, dropped = planned_variant(intent)
+    return ({flag: plain(value) for flag, value in variant.options.items() if flag != '--project-manifest'} == options
+            and sorted(variant.dropped) == dropped)
+
+
+# Plans written before #1689 dropped the generator tool budget for a target
+# whose manifest declares no tekton.tools; the installer refuses that in
+# phase 4, after phase 3 re-scoped the credentials (the live I6 rotation
+# stopped at identities). Such an intent resumes with its own token: an
+# interrupted rotation is never re-planned, so its plan and planDigest stay
+# as confirmed. Only its variant is corrected, once and checked: every
+# immutable option the plan dropped is restored with the configuration's
+# value (the configuration digest is the plan's, checked by rotate), nothing
+# else may differ, and the correction is recorded in the intent
+# (variantCorrection). A new rotation of the same inputs plans a different
+# digest under the fixed derivation, so it is planned again with --plan.
+VARIANT_CORRECTION_ISSUE = 1689
+
+
+def correct_dropped_immutables(adapter, intent):
+    """Correct a pre-#1689 intent's variant before it resumes (above). With
+    phase 0 done, the variant document is derived again from the validated
+    manifest and must equal the corrected plan; it replaces the recorded one
+    (deterministic, so a crash part-way is corrected again on the next
+    resume) and the live installation is checked against it (Refused
+    otherwise, before any later phase runs). Returns the correction, or None
+    for an intent that dropped no immutable option."""
+    plan_ = intent['plan']
+    undropped = sorted(set(plan_['variant']['dropped']) & set(candidate_install.immutable_flags()))
+    if not undropped:
+        return None
+    restored = {flag: plain(adapter.options[flag]) for flag in undropped if adapter.options.get(flag) is not None}
+    recorded = intent.get('variantCorrection')
+    correction = {'issue': VARIANT_CORRECTION_ISSUE, 'undropped': undropped, 'restored': restored}
+    if recorded is not None and {key: recorded.get(key) for key in correction} != correction:
+        raise Refused('The rotation intent records another variant correction; resume it with the configuration it '
+                      'was planned with')
+    if recorded is not None and 'previousVariantSHA256' in recorded:
+        correction['previousVariantSHA256'] = recorded['previousVariantSHA256']
+    intent['variantCorrection'] = correction
+    validated = intent['completed'].get('validate')
+    if validated is not None and intent['phase'] != DONE:
+        manifest = project_install.load(validated['manifestPath'], plan_['target'])
+        if manifest_digest(manifest) != validated['manifestSHA256']:
+            raise Refused('The validated target manifest changed since phase 0')
+        document, variant = adapter.variant(plan_['target'], Path(validated['manifestPath']), plan_['home'])
+        if not same_variant(variant, intent):
+            raise Refused('The corrected rotation variant differs from the plan beyond the immutable options it '
+                          'restores')
+        require_immutable_kept(adapter, variant.options)
+        correction.setdefault('previousVariantSHA256', validated['variantSHA256'])
+        write_state(Path(validated['variantPath']), document)
+        validated['variantSHA256'] = digest(document)
+    save(adapter, intent)
+    print('repository rotate: the plan dropped ' + ', '.join(undropped) + ', which the installer keeps immutable; '
+          'resuming with ' + (', '.join(sorted(restored)) or 'none of them') + ' kept as configured (#1689)',
+          file=sys.stderr, flush=True)
+    return correction
+
+
 def phase_validate(adapter, intent, context):
     plan_ = intent['plan']
     target, home = plan_['target'], plan_['home']
@@ -712,10 +825,9 @@ def phase_validate(adapter, intent, context):
     path = Path(adapter.state) / BINDINGS / 'manifests' / (binding_name(target) + '.project.json')
     write_state(path, manifest)
     document, variant = adapter.variant(target, path, home)
-    if {flag: plain(value) for flag, value in variant.options.items() if flag != '--project-manifest'} != {
-            flag: value for flag, value in plan_['variant']['options'].items() if flag != '--project-manifest'} \
-            or sorted(variant.dropped) != plan_['variant']['dropped']:
+    if not same_variant(variant, intent):
         raise Refused('The rotation variant changed since the plan')
+    require_immutable_kept(adapter, variant.options)
     variant_path = Path(adapter.state) / BINDINGS / 'variants' / (binding_name(target) + '.json')
     write_state(variant_path, document)
     return {'manifestPath': str(path), 'manifestSHA256': manifest_digest(manifest), 'rulesetID': ruleset,
@@ -1208,6 +1320,7 @@ def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume
                 raise Refused('The resumed rotation must use the same inputs as its plan')
             if confirm != intent['planDigest']:
                 raise Refused('The plan-digest token does not match the interrupted rotation')
+            correct_dropped_immutables(adapter, intent)
             return execute(adapter, intent, context)
         if resume:
             raise Refused('No interrupted repository rotation to resume')

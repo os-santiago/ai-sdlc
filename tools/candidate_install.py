@@ -1,4 +1,5 @@
 """Candidate-only installation inputs; never emits a workflow command."""
+from collections import namedtuple
 import hashlib
 import ipaddress
 import json
@@ -202,12 +203,22 @@ def apply_generation_tools(values, calls, seconds):
     return values
 
 
+EXECUTION_CONFIG = 'ai-sdlc-execution'
+
+
 def installed_execution_config(kubectl):
     """The installed execution configuration document, or None before the first."""
     import install
-    result = install.run(kubectl + ['--request-timeout=10s', 'get', 'configmap', 'ai-sdlc-execution',
+    result = install.run(kubectl + ['--request-timeout=10s', 'get', 'configmap', EXECUTION_CONFIG,
         '-n', install.NAMESPACE, '--ignore-not-found', '-o', 'json'], capture_output=True, timeout=15)
-    if not result.stdout.strip():
+    return execution_config_document(result.stdout)
+
+
+def execution_config_document(raw):
+    """The execution configuration document of a `kubectl get configmap
+    ai-sdlc-execution -o json` output, or None when it is empty (before the
+    first candidate configuration)."""
+    if not raw.strip():
         return None
     def unique_object(pairs):
         result = dict(pairs)
@@ -215,13 +226,13 @@ def installed_execution_config(kubectl):
             raise ValueError('Duplicate installed execution configuration field')
         return result
     try:
-        if len(result.stdout.encode()) > 1048576:
+        if len(raw.encode()) > 1048576:
             raise ValueError()
-        installed = json.loads(result.stdout, object_pairs_hook=unique_object)
-        raw = installed['data']['config.json']
-        if not isinstance(raw, str) or len(raw.encode()) > 262144:
+        installed = json.loads(raw, object_pairs_hook=unique_object)
+        config_raw = installed['data']['config.json']
+        if not isinstance(config_raw, str) or len(config_raw.encode()) > 262144:
             raise ValueError()
-        config = json.loads(raw, object_pairs_hook=unique_object)
+        config = json.loads(config_raw, object_pairs_hook=unique_object)
         if not isinstance(config, dict):
             raise ValueError()
     except (KeyError, TypeError, ValueError):
@@ -254,6 +265,17 @@ def _field(document, name, default):
     return values[0] if values else default
 
 
+def installed_runtime_class(config):
+    """The sandbox RuntimeClass an installed execution configuration records
+    (the default when it names none). The runtime matches JSON field names
+    case-insensitively; so does this guard."""
+    placement = _field(config, 'placement', {})
+    installed = _field(placement, 'RuntimeClass', DEFAULT_RUNTIME_CLASS) if isinstance(placement, dict) else None
+    if not isinstance(installed, str):
+        raise ValueError('Installed execution configuration is malformed; preserve it for review')
+    return installed
+
+
 def require_runtime_class(kubectl, explicit):
     """A reinstall keeps the installed sandbox RuntimeClass unless the operator
     names a class explicitly; omitting --runtime-class never silently switches
@@ -261,21 +283,77 @@ def require_runtime_class(kubectl, explicit):
     config = installed_execution_config(kubectl)
     if config is None:
         return
-    # The runtime matches JSON field names case-insensitively; so does this guard.
-    placement = _field(config, 'placement', {})
-    installed = _field(placement, 'RuntimeClass', DEFAULT_RUNTIME_CLASS) if isinstance(placement, dict) else None
-    if not isinstance(installed, str):
-        raise ValueError('Installed execution configuration is malformed; preserve it for review')
+    installed = installed_runtime_class(config)
     if explicit is None and installed != DEFAULT_RUNTIME_CLASS:
         raise ValueError('The installation uses sandbox RuntimeClass ' + validate_runtime_class(installed)
                          + '; pass --runtime-class ' + installed + ' to keep it, or another name to change it explicitly')
 
 
-def require_unchanged_tool_budget(kubectl, desired):
-    """Ordinary reconciliation cannot silently change an installed SCC budget."""
-    config = installed_execution_config(kubectl)
-    if config is None:
-        return  # First candidate configuration, including maintenance promotion.
+# What an installer run never changes in an installed execution
+# configuration, in the order require_unchanged_tool_budget checks it: each
+# field (name: a profile field, or model.Limits), the installer options that
+# select it and the installer's refusal. This table is the one source of
+# truth for those refusals. repository rotate (#1689) reads it too: it
+# refuses at --plan a variant that drops or changes one of these options,
+# and compares the live installation with the variant before phase 3
+# re-scopes the credentials. A test derives the refusals from this guard
+# and compares them with the table.
+InstalledBound = namedtuple('InstalledBound', 'name flags refusal')
+INSTALLED_BOUNDS = (
+    InstalledBound('maxSteps', ('--generation-steps',),
+                   'Installed SCC tool budget differs; repeat the recorded --generation-steps. No runtime transition '
+                   'changes a selected budget: changing it requires a reinstallation (the reviewed 16-to-24-step '
+                   'transition applies only to its original source)'),
+    # The recorded generation time is reselected with the same
+    # --generation-seconds; omitting it never resets an installed budget.
+    InstalledBound('maxSeconds', ('--generation-seconds',),
+                   'Installed generation time budget differs; repeat the recorded --generation-seconds. No runtime '
+                   'transition changes it: changing an installed budget requires a reinstallation'),
+    # The per-call window exists exactly when a model upstream is installed,
+    # so reconciliation can neither switch the model service nor change its
+    # window.
+    InstalledBound('callSeconds', ('--model-upstream',),
+                   'Installed model service differs; use a reviewed runtime transition before reconciliation'),
+    # The recorded answer bound is reselected with the same
+    # --generation-answer-tokens; omitting it never resets an installed bound.
+    InstalledBound('maxTokens', ('--generation-answer-tokens',),
+                   'Installed generation answer-token bound differs; repeat the recorded --generation-answer-tokens. '
+                   'No runtime transition changes it: changing an installed bound requires a reinstallation'),
+    # The recorded generator tool budget is reselected with the same
+    # --generation-tool-calls and --generation-tool-seconds; omitting them
+    # never turns installed tools off, and adding them never turns tools on
+    # in an existing installation, like every other budget field. Whether the
+    # project manifest offers tools does not change it either.
+    InstalledBound('tools', ('--generation-tool-calls', '--generation-tool-seconds'),
+                   'Installed generator tool budget differs; repeat the recorded --generation-tool-calls and '
+                   '--generation-tool-seconds (none when tools are off). No runtime transition changes it: '
+                   'changing an installed budget requires a reinstallation'),
+    InstalledBound('model.Limits', ('--model-upstream', '--generation-steps'),
+                   'Installed model budget differs; use a reviewed runtime transition before reconciliation'),
+)
+# require_runtime_class: omitting --runtime-class never switches an installed
+# sandbox class back to the default.
+RUNTIME_CLASS_BOUND = InstalledBound('RuntimeClass', ('--runtime-class',),
+                                     'The installation uses another sandbox RuntimeClass; pass --runtime-class with '
+                                     'the installed class to keep it')
+
+
+def immutable_flags():
+    """Every installer option an installer run must repeat as installed
+    (INSTALLED_BOUNDS and RUNTIME_CLASS_BOUND), sorted."""
+    return tuple(sorted({flag for bound in INSTALLED_BOUNDS + (RUNTIME_CLASS_BOUND,) for flag in bound.flags}))
+
+
+def bound_value(config, name):
+    """The value of an INSTALLED_BOUNDS field in an execution configuration."""
+    if name == 'model.Limits':
+        model = config.get('model', {})
+        return model.get('Limits') if isinstance(model, dict) else None
+    return config['profile'].get(name)
+
+
+def installed_profile(config):
+    """The installed executor profile, validated as the installer reads it."""
     try:
         profile = config['profile']
         steps, seconds, tokens = profile['maxSteps'], profile['maxSeconds'], profile['maxTokens']
@@ -293,35 +371,68 @@ def require_unchanged_tool_budget(kubectl, desired):
             raise ValueError()
     except (KeyError, TypeError, ValueError):
         raise ValueError('Installed execution configuration is malformed; preserve it for review') from None
-    expected = json.loads(desired['candidate']['configJSON'])['profile']
-    if steps != expected['maxSteps']:
-        raise ValueError('Installed SCC tool budget differs; repeat the recorded --generation-steps. No runtime transition '
-                         'changes a selected budget: changing it requires a reinstallation (the reviewed 16-to-24-step '
-                         'transition applies only to its original source)')
-    # The recorded generation time is reselected with the same
-    # --generation-seconds; omitting it never resets an installed budget.
-    if seconds != expected['maxSeconds']:
-        raise ValueError('Installed generation time budget differs; repeat the recorded --generation-seconds. No runtime '
-                         'transition changes it: changing an installed budget requires a reinstallation')
-    # The per-call window exists exactly when a model upstream is installed, so
-    # reconciliation can neither switch the model service nor change its window.
-    if profile.get('callSeconds') != json.loads(desired['candidate']['configJSON'])['profile'].get('callSeconds'):
-        raise ValueError('Installed model service differs; use a reviewed runtime transition before reconciliation')
-    # The recorded answer bound is reselected with the same
-    # --generation-answer-tokens; omitting it never resets an installed bound.
-    if tokens != expected['maxTokens']:
-        raise ValueError('Installed generation answer-token bound differs; repeat the recorded --generation-answer-tokens. '
-                         'No runtime transition changes it: changing an installed bound requires a reinstallation')
-    # The recorded generator tool budget is reselected with the same
-    # --generation-tool-calls and --generation-tool-seconds; omitting them
-    # never turns installed tools off, and adding them never turns tools on in
-    # an existing installation, like every other budget field.
-    if tools != expected.get('tools'):
-        raise ValueError('Installed generator tool budget differs; repeat the recorded --generation-tool-calls and '
-                         '--generation-tool-seconds (none when tools are off). No runtime transition changes it: '
-                         'changing an installed budget requires a reinstallation')
-    if config.get('model', {}).get('Limits') != json.loads(desired['candidate']['configJSON']).get('model', {}).get('Limits'):
-        raise ValueError('Installed model budget differs; use a reviewed runtime transition before reconciliation')
+    return profile
+
+
+def require_unchanged_tool_budget(kubectl, desired):
+    """Ordinary reconciliation cannot silently change an installed SCC budget
+    (INSTALLED_BOUNDS, checked in order)."""
+    config = installed_execution_config(kubectl)
+    if config is None:
+        return  # First candidate configuration, including maintenance promotion.
+    installed_profile(config)
+    expected = json.loads(desired['candidate']['configJSON'])
+    for bound in INSTALLED_BOUNDS:
+        if bound_value(config, bound.name) != bound_value(expected, bound.name):
+            raise ValueError(bound.refusal)
+
+
+def installed_bound_differences(config, options, platform):
+    """The bounds (INSTALLED_BOUNDS, then RUNTIME_CLASS_BOUND) whose installed
+    value certainly differs from what the installer options ({flag: value})
+    select on the platform: what require_unchanged_tool_budget and
+    require_runtime_class would refuse in that installer run (#1689).
+
+    The selected values come from this module's own defaults and validation
+    (generation_budget, answer_tokens, tool_options, vm_sandbox_runtime). An
+    omitted --generation-tool-seconds on a VM sandbox keeps the recorded
+    window (keep_recorded_tool_seconds), so any window matches. The model
+    upstream's call window and model budget come from the document it
+    names: they are compared by presence (callSeconds exists exactly with a
+    model upstream), and model.Limits not at all (it follows maxSteps and
+    the model upstream). Never a false refusal: a difference this cannot
+    decide is left to the installer run. Empty before the first candidate
+    configuration (config None); raises ValueError for a malformed one or
+    options the installer would refuse."""
+    if config is None:
+        return []
+    profile = installed_profile(config)
+    upstream = options.get('--model-upstream') is not None
+    seconds, steps = generation_budget(options.get('--generation-seconds'), options.get('--generation-steps'), upstream)
+    tokens = answer_tokens(options.get('--generation-answer-tokens'), upstream)
+    tools = tool_options(options.get('--generation-tool-calls'), options.get('--generation-tool-seconds'))
+    explicit_class = options.get('--runtime-class')
+    kept_window = (options.get('--generation-tool-seconds') is None
+                   and vm_sandbox_runtime(platform, explicit_class or DEFAULT_RUNTIME_CLASS))
+    selected = {'maxSteps': steps, 'maxSeconds': seconds, 'maxTokens': tokens}
+    found = []
+    for bound in INSTALLED_BOUNDS:
+        installed = bound_value(config, bound.name)
+        if bound.name in selected:
+            differs = installed != selected[bound.name]
+        elif bound.name == 'callSeconds':
+            differs = (installed is not None) != upstream
+        elif bound.name == 'tools':
+            installed = profile.get('tools')
+            differs = (installed is not None) != (tools is not None) or (tools is not None and (
+                installed['calls'] != tools[0] or (installed['seconds'] != tools[1] and not kept_window)))
+        else:
+            differs = False
+        if differs:
+            found.append(bound)
+    if explicit_class is None and installed_runtime_class(config) != DEFAULT_RUNTIME_CLASS:
+        found.append(RUNTIME_CLASS_BOUND)
+    return found
 
 
 DEFAULT_RUNTIME_CLASS = 'ai-sdlc-offline'

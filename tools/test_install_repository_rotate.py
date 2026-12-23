@@ -2822,3 +2822,279 @@ class LocalAbandonFrontDoorTests(unittest.TestCase):
             self.assertEqual(install.main(['repository', 'rotate', '--config', str(self.config), '--abandon',
                                            '--confirm', 'f' * 64]), 0)
         self.assertEqual(seen, {'confirm': 'f' * 64, 'cluster': 'rot'})
+
+
+# --- #1689: the installed generator tool budget ----------------------------------
+
+def execution_config(calls=None, seconds=None, generation_seconds=900):
+    """An installed execution configuration (the ai-sdlc-execution ConfigMap's
+    config.json) as candidate_install renders the budget fields."""
+    import candidate_install
+    config = {'version': 'ai-sdlc.candidate-runtime/v1',
+              'profile': {'version': 'ai-sdlc.executor-profile/v1', 'model': 'codex-cli', 'maxSteps': 24,
+                          'maxSeconds': generation_seconds, 'maxTokens': 4096},
+              'model': {'Limits': {'Calls': 16, 'InputBytes': 2097152, 'OutputBytes': 4194304}, 'ResponseLimit': 262144}}
+    values = {'candidate': {'configJSON': json.dumps(config, sort_keys=True)}}
+    if calls is not None:
+        candidate_install.apply_generation_tools(values, *candidate_install.tool_options(calls, seconds))
+    return values
+
+
+def openshift_tools_home(**extra):
+    """The I6 home on OpenShift: generator tools on (4 calls, 600 s) over the
+    home manifest's tekton.tools, no delivery."""
+    import openshift_up
+    spec = {'repository': HOME, 'profile': 'verification', 'projectManifest': str(HOME_MANIFEST),
+            'environment': ENVIRONMENT, 'independentReview': True, 'publication': True, 'merge': True,
+            'reviewRepair': True, 'tektonCI': True, 'githubAuth': 'gh-cli', 'generationSeconds': 900,
+            'generationToolCalls': 4, 'generationToolSeconds': 600, **extra}
+    config = {'apiVersion': openshift_up.API_VERSION, 'kind': openshift_up.KIND, 'cluster': 'rot',
+              'kubeconfig': '/nonexistent/kubeconfig', 'context': 'admin', 'install': spec}
+    openshift_up.validate(config)
+    return config
+
+
+class ToolBudgetRotationTests(RotationHarness):
+    """#1689: a home installed with generator tools rotates to a target whose
+    manifest declares no tekton.tools (the go evaluation template) and back.
+    The variant is the OpenShift overlay's; the stubbed installer run applies
+    the installer's own budget guard (candidate_install.
+    require_unchanged_tool_budget) to the variant against the installed
+    execution configuration, as phase 4 does on the cluster."""
+
+    restore_plan = RestoreTests.restore_plan
+    restored = RestoreTests.restored
+
+    def setUp(self):
+        super().setUp()
+        self.openshift = openshift_tools_home()
+        self.installed(execution_config(4, 600))
+        self.budget_runs = []
+
+    def installed(self, values):
+        def change(cluster):
+            cluster['configmaps']['ai-sdlc-execution'] = {
+                'metadata': {'name': 'ai-sdlc-execution'}, 'data': {'config.json': values['candidate']['configJSON']}}
+        self.update(change)
+
+    def flags(self):
+        import openshift_up
+        return openshift_up.install_section_options(self.openshift)
+
+    def adapter(self, **override):
+        values = dict(platform='openshift', configuration=rotation.digest(self.openshift))
+        values.update(override)
+        return super().adapter(**values)
+
+    def variant(self, target, manifest, home):
+        import openshift_up
+        document = openshift_up.rotation_variant(self.openshift, target, manifest, home)
+        return document, install_rotation.rotation_variant(self.flags(), target, manifest, home)
+
+    def install(self, document_path, token):
+        """The installer's budget guard on the variant, then the harness's
+        installer run on its repository and manifest."""
+        import candidate_install
+        spec = json.loads(Path(document_path).read_text())['install']
+        desired = execution_config(spec.get('generationToolCalls'), spec.get('generationToolSeconds'),
+                                   spec.get('generationSeconds', 600))
+        raw = json.dumps(self.cluster()['configmaps'].get('ai-sdlc-execution') or {})
+        with patch.object(candidate_install, 'installed_execution_config',
+                          lambda kubectl: candidate_install.execution_config_document(raw)):
+            try:
+                candidate_install.require_unchanged_tool_budget(KUBECTL, desired)
+            except ValueError as error:
+                self.budget_runs.append(str(error))
+                raise rotation.Refused('./install.sh local failed under the rotation (exit 1); resume once the cause '
+                                       'is fixed') from None
+        self.budget_runs.append('kept')
+        flat = Path(document_path).with_name('flat-' + Path(document_path).name)
+        flat.write_text(json.dumps({'repository': spec['repository'], 'projectManifest': spec['projectManifest']}))
+        return super().install(flat, token)
+
+    def variant_document(self, repository_):
+        return json.loads((self.state / rotation.BINDINGS / 'variants' / (rotation.binding_name(repository_) + '.json'))
+                          .read_text())
+
+    def test_the_target_manifest_declares_no_tools(self):
+        import candidate_install
+        self.assertEqual(candidate_install.manifest_tools(json.loads(self.manifest.read_text())), [])
+        self.assertEqual(candidate_install.manifest_tools(json.loads(HOME_MANIFEST.read_text())), ['build_test'])
+
+    def test_the_budget_is_kept_rotating_out_and_restoring(self):
+        planned = self.planned()['plan']
+        self.assertEqual({flag: planned['variant']['options'][flag] for flag in ('--generation-tool-calls',
+                                                                               '--generation-tool-seconds')},
+                         {'--generation-tool-calls': 4, '--generation-tool-seconds': 600})
+        self.assertFalse({'--generation-tool-calls', '--generation-tool-seconds'} & set(planned['variant']['dropped']))
+        self.assert_rotated(self.confirmed())
+        spec = self.variant_document(TARGET)['install']
+        self.assertEqual((spec['generationToolCalls'], spec['generationToolSeconds']), (4, 600))
+        self.assertEqual(self.budget_runs, ['kept'])
+        result = self.restored()
+        self.assertEqual(result['target'], HOME)
+        spec = self.variant_document(HOME)['install']
+        self.assertEqual((spec['generationToolCalls'], spec['generationToolSeconds']), (4, 600))
+        self.assertEqual(self.budget_runs, ['kept', 'kept'])
+        self.assert_no_sentinel()
+
+    def old_rules(self):
+        """install_rotation.RULES as the release before #1689 had them: the
+        tool budget kept only for a target manifest with tekton.tools."""
+        import candidate_install
+        return patch.object(install_rotation, 'RULES', tuple(
+            install_rotation.Rule(rule.flags, lambda manifest: bool(candidate_install.manifest_tools(manifest)),
+                                  rule.reason) if rule.action == install_rotation.KEEP else rule
+            for rule in install_rotation.RULES))
+
+    def test_a_variant_that_drops_the_budget_is_refused_at_plan(self):
+        with self.old_rules():
+            with self.assertRaisesRegex(rotation.Refused, r'\(immutable-option-dropped: --generation-tool-calls, '
+                                                          r'--generation-tool-seconds\)'):
+                self.planned()
+            self.assert_refused('immutable-option-dropped')
+        self.assertEqual(self.budget_runs, [])
+        self.assertFalse([entry for entry in self.cluster()['log'] if entry[0] in ('helm', 'podman')])
+
+    def test_an_installation_that_differs_from_the_configuration_is_refused_at_plan(self):
+        # The configuration repeats 4 x 600 s; the installation holds other budgets.
+        for installed, names in ((execution_config(2, 600), 'tools'), (execution_config(4, 300), 'tools'),
+                                 (execution_config(), 'tools'), (execution_config(4, 300, 600), 'maxSeconds, tools')):
+            with self.subTest(names=names, installed=installed['candidate']['configJSON']):
+                self.setUp()
+                self.installed(installed)
+                self.assert_refused(r'\(installed-bound-differs: ' + names + r'\): Installed ')
+                self.assertEqual(self.budget_runs, [])
+        # A configuration that omits the budget an installation holds.
+        self.setUp()
+        self.openshift = openshift_tools_home()
+        for key in ('generationToolCalls', 'generationToolSeconds'):
+            self.openshift['install'].pop(key)
+        self.assert_refused(r'\(installed-bound-differs: tools\): Installed generator tool budget differs')
+        # A malformed installed configuration is refused, never interpreted.
+        self.setUp()
+        self.update(lambda c: c['configmaps']['ai-sdlc-execution']['data'].update({'config.json': '{"profile": 1}'}))
+        self.assert_refused(r'\(installed-bound-differs\): Installed execution configuration is malformed')
+
+    def test_phase_0_checks_the_installation_again_before_the_credentials(self):
+        token = self.planned()['confirm']
+        original = rotation.PHASE_FUNCTIONS['validate']
+
+        def changed_then_validate(adapter, intent, context):
+            self.installed(execution_config(2, 600))
+            return original(adapter, intent, context)
+        with patch.dict(rotation.PHASE_FUNCTIONS, {'validate': changed_then_validate}), \
+                self.assertRaisesRegex(rotation.Refused, r'installed-bound-differs: tools'):
+            self.run_rotation(confirm=token)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'validate')
+        for name in rotation.CREDENTIALS:
+            stored = json.loads(base64.b64decode(self.cluster()['secrets'][name]['data']['credential.json']))
+            self.assertEqual(stored['repository'], HOME, 'the credentials were not re-scoped')
+
+    def old_release_intent(self):
+        """Reproduce the live I6 state with the pre-#1689 release: its plan
+        drops the budget, phases 0-3 pass, and the installer refuses phase 4
+        after the credentials were re-scoped. Returns the confirm token."""
+        with self.old_rules(), patch.object(rotation, 'require_immutable_kept', lambda adapter, options: None):
+            token = self.planned()['confirm']
+            with self.assertRaisesRegex(rotation.Refused, 'install.sh local failed under the rotation'):
+                self.run_rotation(confirm=token)
+        intent = rotation.read_intent(self.state)
+        self.assertEqual(intent['phase'], 'identities')
+        self.assertEqual(sorted(intent['completed']), ['credentials', 'drain', 'snapshot', 'validate'])
+        self.assertIn('--generation-tool-calls', intent['plan']['variant']['dropped'])
+        self.assertNotIn('--generation-tool-calls', intent['plan']['variant']['options'])
+        self.assertNotIn('variantCorrection', intent)
+        self.assertNotIn('generationToolCalls', self.variant_document(TARGET)['install'])
+        self.assertEqual(self.budget_runs, ['Installed generator tool budget differs; repeat the recorded '
+                                            '--generation-tool-calls and --generation-tool-seconds (none when tools '
+                                            'are off). No runtime transition changes it: changing an installed budget '
+                                            'requires a reinstallation'])
+        for name in rotation.CREDENTIALS:
+            stored = json.loads(base64.b64decode(self.cluster()['secrets'][name]['data']['credential.json']))
+            self.assertEqual(stored['repository'], TARGET, 'the old release re-scoped the credentials first')
+        self.assertTrue(self.cluster()['release']['runtime']['intakePaused'], 'intake stays paused')
+        return token
+
+    def test_an_intent_the_old_release_left_at_identities_resumes_with_its_own_token(self):
+        token = self.old_release_intent()
+        before = rotation.read_intent(self.state)
+        # The fixed derivation plans a different digest for the same inputs,
+        # so the stuck intent is resumed with its own token, never re-planned.
+        with self.assertRaisesRegex(rotation.Refused, 'must be resumed first: --resume --confirm ' + token):
+            self.planned()
+        result = self.run_rotation(resume=True, confirm=token)
+        self.assert_rotated(result)
+        self.assertEqual(result['planDigest'], token)
+        self.assertEqual(self.budget_runs[1:], ['kept'])
+        spec = self.variant_document(TARGET)['install']
+        self.assertEqual((spec['generationToolCalls'], spec['generationToolSeconds']), (4, 600))
+        finished = json.loads((self.state / rotation.HISTORY / (token + '.json')).read_text())
+        self.assertEqual(finished['plan'], before['plan'], 'the confirmed plan is never rewritten')
+        self.assertEqual(finished['variantCorrection'], {
+            'issue': 1689, 'undropped': ['--generation-tool-calls', '--generation-tool-seconds'],
+            'restored': {'--generation-tool-calls': 4, '--generation-tool-seconds': 600},
+            'previousVariantSHA256': before['completed']['validate']['variantSHA256']})
+        self.assertNotEqual(finished['completed']['validate']['variantSHA256'],
+                            before['completed']['validate']['variantSHA256'])
+        # Then home again, under the fixed plan.
+        self.assertEqual(self.restored()['target'], HOME)
+        self.assertEqual(self.budget_runs[1:], ['kept', 'kept'])
+        self.assert_no_sentinel()
+
+    def test_a_corrected_resume_interrupted_again_resumes(self):
+        token = self.old_release_intent()
+        self.install_failure = Crash('installer')
+        with self.assertRaises(Crash):
+            self.run_rotation(resume=True, confirm=token)
+        first = rotation.read_intent(self.state)['variantCorrection']
+        self.assert_rotated(self.run_rotation(resume=True, confirm=token))
+        finished = json.loads((self.state / rotation.HISTORY / (token + '.json')).read_text())
+        self.assertEqual(finished['variantCorrection'], first, 'the first correction, and its previous digest, stay')
+
+    def test_the_correction_needs_the_planned_configuration_and_manifest(self):
+        token = self.old_release_intent()
+        # Another configuration is another plan: refused by the input check.
+        self.openshift = openshift_tools_home(generationToolCalls=2)
+        with self.assertRaisesRegex(rotation.Refused, 'same inputs as its plan'):
+            self.run_rotation(resume=True, confirm=token)
+        self.openshift = openshift_tools_home()
+        # The validated manifest copy changed since phase 0.
+        validated = rotation.read_intent(self.state)['completed']['validate']
+        manifest = json.loads(Path(validated['manifestPath']).read_text())
+        manifest['merge']['requiredApprovals'] = 3
+        rotation.write_state(Path(validated['manifestPath']), manifest)
+        with self.assertRaisesRegex(rotation.Refused, 'validated target manifest changed since phase 0'):
+            self.run_rotation(resume=True, confirm=token)
+        self.assertEqual(self.budget_runs[1:], [], 'no installer run')
+
+    def test_the_correction_restores_only_the_dropped_immutable_options(self):
+        token = self.old_release_intent()
+        derive = self.variant
+
+        def widened(target, manifest, home):
+            # A derivation that would also change another option (a later
+            # code change): never applied to the confirmed plan.
+            document, variant = derive(target, manifest, home)
+            return document, variant._replace(options=dict(variant.options, **{'--independent-review': False}))
+        self.variant = widened
+        with self.assertRaisesRegex(rotation.Refused, 'differs from the plan beyond the immutable options it restores'):
+            self.run_rotation(resume=True, confirm=token)
+        self.assertEqual(self.budget_runs[1:], [], 'no installer run')
+
+    def test_the_correction_is_refused_when_the_installation_differs(self):
+        token = self.old_release_intent()
+        self.installed(execution_config(2, 600))
+        with self.assertRaisesRegex(rotation.Refused, r'installed-bound-differs: tools'):
+            self.run_rotation(resume=True, confirm=token)
+        self.assertEqual(self.budget_runs[1:], [], 'no installer run')
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'identities')
+
+    def test_an_old_intent_interrupted_before_validate_resumes_with_the_correction(self):
+        with self.old_rules(), patch.object(rotation, 'require_immutable_kept', lambda adapter, options: None):
+            token = self.planned()['confirm']
+            with ResumeTests.crash_at(self, 'validate', False), self.assertRaises(Crash):
+                self.run_rotation(confirm=token)
+        self.assertNotIn('validate', rotation.read_intent(self.state)['completed'])
+        self.assert_rotated(self.run_rotation(resume=True, confirm=token))
+        self.assertEqual(self.budget_runs, ['kept'])
