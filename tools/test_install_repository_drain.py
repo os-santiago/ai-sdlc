@@ -129,10 +129,75 @@ class DrainTests(unittest.TestCase):
         h = Harness([ValueError('private-sentinel'), report()])
         self.assertTrue(h.run()['quiescent'])
         never = Harness([ValueError('private-sentinel')])
-        with self.assertRaisesRegex(drain.DrainTimeout, 'inspection was unavailable$') as raised:
+        with self.assertRaisesRegex(drain.DrainTimeout, r'inspection was unavailable \(unknown x7\): ') as raised:
             never.run()
         self.assertNotIn('private-sentinel', str(raised.exception))
+        self.assertEqual(raised.exception.reasons, {'unknown': 7})
         self.assertEqual(never.applied[-1], values())
+
+    def test_a_timeout_names_the_reason_classes_of_the_unavailable_inspections(self):
+        # Issue #1686: never a bare "unavailable" again.
+        h = Harness([drain.InspectionUnavailable('maintenance-lock-busy'), drain.InspectionUnavailable('maintenance-lock-busy'),
+                     drain.InspectionUnavailable('port-forward-failed'), drain.InspectionUnavailable('maintenance-lock-busy')])
+        with self.assertRaises(drain.DrainTimeout) as raised:
+            h.run(timeout=30)
+        self.assertEqual(raised.exception.reasons, {'maintenance-lock-busy': 6, 'port-forward-failed': 1})
+        self.assertEqual(str(raised.exception),
+                         'Repository drain timed out: the quiescence inspection was unavailable (maintenance-lock-busy x6, '
+                         'port-forward-failed x1): ' + drain.REASONS['maintenance-lock-busy'])
+        self.assertEqual(h.applied[-1], values())
+        # Work in flight seen earlier: the counts first, then the reasons.
+        mixed = Harness([report(executions=1), drain.InspectionUnavailable('statement-timeout')])
+        with self.assertRaises(drain.DrainTimeout) as raised:
+            mixed.run(timeout=10)
+        self.assertEqual(str(raised.exception), 'Repository drain timed out with work in flight: executions=1; the '
+                         'quiescence inspection was also unavailable (statement-timeout x2)')
+
+    def test_a_failed_forward_keeps_its_kubectl_error_class(self):
+        h = Harness([drain.InspectionUnavailable('port-forward-failed', 'forbidden')])
+        with self.assertRaises(drain.DrainTimeout) as raised:
+            h.run(timeout=5)
+        self.assertEqual(raised.exception.reasons, {'port-forward-failed(forbidden)': 2})
+        self.assertTrue(str(raised.exception).endswith('(port-forward-failed(forbidden) x2): '
+                                                       + drain.REASONS['port-forward-failed']))
+        # A detail only for a forward, and only from the closed set.
+        self.assertIsNone(drain.InspectionUnavailable('statement-timeout', 'forbidden').detail)
+        self.assertIsNone(drain.InspectionUnavailable('port-forward-failed', 'private-sentinel').detail)
+        import bootstrap_database_forward
+        self.assertEqual(drain.FORWARD_DETAILS, bootstrap_database_forward.FAILURES)
+
+    def test_reasons_are_a_closed_vocabulary(self):
+        self.assertEqual(drain.InspectionUnavailable('private-sentinel').reason, 'unknown')
+        self.assertNotIn('private-sentinel', str(drain.InspectionUnavailable('private-sentinel')))
+        self.assertTrue(set(drain.PERMANENT_REASONS) <= set(drain.REASONS))
+        self.assertTrue(set(drain.MIGRATOR_REASONS.values()) <= set(drain.REASONS))
+        self.assertIsInstance(drain.InspectionDenied(), drain.InspectionUnavailable)
+        self.assertEqual(drain.InspectionDenied().reason, 'identity-refused')
+
+    def test_migrator_reasons_match_the_go_vocabulary(self):
+        # Oracle: the store's reason constants and the migrator's identity suffix.
+        source = (ROOT / 'runtime/k8s/internal/store/repository_quiescence.go').read_text()
+        constants = set(re.findall(r'QuiescenceReason[A-Za-z]+ = "([a-z-]+)"', source))
+        command = (ROOT / 'runtime/k8s/components/migrator/cmd/repository_quiescence.go').read_text()
+        self.assertIn('denied("maintenance-identity")', command)
+        self.assertEqual(set(drain.MIGRATOR_REASONS), constants | {'maintenance-identity'})
+
+    def test_migrator_reason_reads_only_the_fixed_refusal(self):
+        for stderr, reason in (
+                ('2026/12/23 16:27:31 repository quiescence inspection denied: maintenance-lock-busy\n', 'maintenance-lock-busy'),
+                ('Error: repository quiescence inspection denied: maintenance-identity\n', 'identity-refused'),
+                ('repository quiescence inspection denied: statement-timeout', 'statement-timeout'),
+                ('noise\nrepository quiescence inspection denied: connection-failed\n', 'connection-failed'),
+                ('repository quiescence inspection denied: invalid-request', 'invalid-request'),
+                ('repository quiescence inspection denied: query-failed', 'query-failed'),
+                # A pre-#1686 migrator: no suffix.
+                ('2026/12/23 16:27:31 repository quiescence inspection denied\n', 'unknown'),
+                ('repository quiescence inspection denied: private-sentinel', 'unknown'),
+                ('repository quiescence inspection denied: maintenance-lock-busy and more', 'unknown'),
+                ('repository quiescence inspection denied: maintenance-lock-busy\nlater line', 'unknown'),
+                ('', 'unknown'), (None, 'unknown')):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(drain.migrator_reason(stderr), reason)
 
     def test_invalid_report_is_refused_and_restored(self):
         bad = report()
@@ -163,7 +228,7 @@ class DrainTests(unittest.TestCase):
                          'Repository drain timed out with work in flight: executions=1; restoring the original intake setting failed, so the intake stays paused')
 
     def test_denied_identity_fails_fast_and_restores(self):
-        h = Harness([drain.InspectionDenied('repository quiescence inspection denied: maintenance-identity')])
+        h = Harness([drain.InspectionDenied('identity-refused')])
         calls = []
         h.inspect_calls = calls
         inner = h.inspect

@@ -125,6 +125,8 @@ PRODUCTION_MODULES = ('rest-villains', 'rest-heroes')
 # The production role's database Secrets: <module>-database of its modules.
 PRODUCTION_SECRETS = tuple(name + '-database' for name in PRODUCTION_MODULES)
 DELIVERY_PUSHER = 'ai-sdlc-delivery-pusher'
+# The bundled database Pod (install_repository_rotate.database forwards to it).
+DATABASE_POD = 'ai-sdlc-postgres-0'
 
 # A rule: (apiGroups, resources, verbs, resourceNames, why). Empty
 # resourceNames: every object of the resource in the rule's scope.
@@ -199,6 +201,9 @@ LOCAL_RULES = {
          'Helm\'s release storage (named per revision), the credentials the installer creates and the database role '
          'Secrets it reads on upgrade; no watch'),
         (('',), ('secrets',), ('patch',), RUNTIME_PATCHED_SECRETS, 'the model credentials it refreshes'),
+        (('',), ('pods/portforward',), ('create', 'get'), (DATABASE_POD,),
+         'the repository rotation\'s maintenance database forward (#1686): its migrator inspects quiescence, records '
+         'the connection, disconnects the departing repository and inspects the binding through it'),
     ),
     CI_NAMESPACE: (
         (('',), ('secrets',), ('create',), (), 'the external repository manager credential and the chart\'s pusher '

@@ -1674,7 +1674,8 @@ def rotation_variant(config, target, manifest, home=None):
 def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     """./install.sh openshift repository rotate --config FILE (--to OWNER/NAME
     --project-manifest F | --restore) [--plan | --confirm TOKEN [--resume]],
-    and ./install.sh openshift repository status --config FILE: the OpenShift
+    ./install.sh openshift repository rotate --config FILE --abandon --confirm
+    TOKEN, and ./install.sh openshift repository status --config FILE: the OpenShift
     overlay of the audited repository rotation (#1643, #1644). The shared
     base (install_repository_rotate) does every phase; this only reads the
     configuration (once), derives and checks the variant (rotation_variant,
@@ -1686,7 +1687,8 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     selected = list(argv)
     if not selected or selected[0] not in ('rotate', 'status'):
         raise ValueError('Usage: ./install.sh openshift repository rotate --config FILE (--to OWNER/NAME '
-                         '--project-manifest FILE | --restore) [--plan | --confirm TOKEN [--resume]], or '
+                         '--project-manifest FILE | --restore) [--plan | --confirm TOKEN [--resume]], '
+                         './install.sh openshift repository rotate --config FILE --abandon --confirm TOKEN, or '
                          './install.sh openshift repository status --config FILE')
     command = selected[0]
     parser = argparse.ArgumentParser(prog='install.sh openshift repository ' + command,
@@ -1695,7 +1697,9 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     if command == 'rotate':
         rotation.add_arguments(parser)
     args = parser.parse_args(selected[1:])
-    read_only = command == 'status' or args.plan
+    # --abandon only reads the cluster (and writes local state): no renewal,
+    # no installer session.
+    read_only = command == 'status' or args.plan or args.abandon
     raw = read_configuration(args.config)
     # status needs only what a read needs (no model or bootstrap write checks).
     config = load(args.config, 'status' if command == 'status' else 'up', raw=raw)
@@ -1753,7 +1757,7 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     if command == 'status':
         return rotate(config)
     with session_lock(config):
-        if not service_account_mode(config) or args.plan:
+        if not service_account_mode(config) or args.plan or args.abandon:
             return rotate(config)
         with installer_session(Cluster(config, binaries, runner), config) as session:
             try:

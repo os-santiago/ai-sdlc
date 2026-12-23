@@ -3,10 +3,15 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
+	"net"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Repository quiescence (issue #1642, epic #1639): the one definition of a
@@ -164,6 +169,81 @@ func (e RepositoryBusyError) Is(target error) bool { return target == ErrReposit
 // the database is unreachable).
 var ErrRepositoryQuiescence = errors.New("repository quiescence inspection refused")
 
+// Reason classes of a refused quiescence inspection (issue #1686). They are
+// a fixed vocabulary: the migrator ends its refusal with one, and the
+// installer maps it to a fixed text. No driver error, connection or row
+// content ever travels with them.
+const (
+	// QuiescenceReasonLockBusy: the maintenance advisory lock (73421019) was
+	// not granted shared, because a migration (store.Migrate), an upgrade
+	// fence or a repository connection change holds it exclusively.
+	QuiescenceReasonLockBusy = "maintenance-lock-busy"
+	// QuiescenceReasonStatementTimeout: a bounded wait expired (the
+	// statement or lock timeout, or the inspection's deadline).
+	QuiescenceReasonStatementTimeout = "statement-timeout"
+	// QuiescenceReasonConnectionFailed: the database could not be reached or
+	// the connection broke.
+	QuiescenceReasonConnectionFailed = "connection-failed"
+	// QuiescenceReasonInvalidRequest: the request (or the repository name)
+	// is malformed. Retrying it cannot help.
+	QuiescenceReasonInvalidRequest = "invalid-request"
+	// QuiescenceReasonQueryFailed: the server or the driver refused the
+	// statement for any other reason.
+	QuiescenceReasonQueryFailed = "query-failed"
+)
+
+// RepositoryQuiescenceRefusal is ErrRepositoryQuiescence with its reason
+// class. errors.Is(err, ErrRepositoryQuiescence) holds for it.
+type RepositoryQuiescenceRefusal struct{ Reason string }
+
+func (e RepositoryQuiescenceRefusal) Error() string {
+	return ErrRepositoryQuiescence.Error() + ": " + e.Reason
+}
+
+func (e RepositoryQuiescenceRefusal) Is(target error) bool { return target == ErrRepositoryQuiescence }
+
+// QuiescenceRefusalReason is the reason class of an inspection error: one of
+// the QuiescenceReason constants, never text taken from the error.
+func QuiescenceRefusalReason(err error) string {
+	var refusal RepositoryQuiescenceRefusal
+	if errors.As(err, &refusal) {
+		switch refusal.Reason {
+		case QuiescenceReasonLockBusy, QuiescenceReasonStatementTimeout, QuiescenceReasonConnectionFailed,
+			QuiescenceReasonInvalidRequest, QuiescenceReasonQueryFailed:
+			return refusal.Reason
+		}
+		return QuiescenceReasonQueryFailed
+	}
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		switch {
+		// query_canceled (statement_timeout) and lock_not_available
+		// (lock_timeout).
+		case pg.Code == "57014" || pg.Code == "55P03":
+			return QuiescenceReasonStatementTimeout
+		// connection_exception and the shutdown classes.
+		case strings.HasPrefix(pg.Code, "08") || pg.Code == "57P01" || pg.Code == "57P02" || pg.Code == "57P03":
+			return QuiescenceReasonConnectionFailed
+		}
+		return QuiescenceReasonQueryFailed
+	}
+	if errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err) {
+		return QuiescenceReasonStatementTimeout
+	}
+	var network net.Error
+	var connect *pgconn.ConnectError
+	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, sql.ErrConnDone) || errors.As(err, &network) || errors.As(err, &connect) {
+		return QuiescenceReasonConnectionFailed
+	}
+	return QuiescenceReasonQueryFailed
+}
+
+// quiescenceRefusal classifies err as a RepositoryQuiescenceRefusal.
+func quiescenceRefusal(err error) error {
+	return RepositoryQuiescenceRefusal{Reason: QuiescenceRefusalReason(err)}
+}
+
 // ErrRepositoryMaintenanceIdentity refuses an inspection by an identity
 // that can never inspect: not a superuser or BYPASSRLS owner, or connected
 // to a standby. Retrying cannot help; a drain stops at once.
@@ -295,7 +375,7 @@ func repositoryQuiescence(ctx context.Context, q Querier, repository string) (Re
 		dest[i] = c.count
 	}
 	if err := q.QueryRowContext(ctx, repositoryQuiescenceQuery, repository).Scan(dest...); err != nil {
-		return RepositoryQuiescence{}, ErrRepositoryQuiescence
+		return RepositoryQuiescence{}, quiescenceRefusal(err)
 	}
 	return out, nil
 }
@@ -305,10 +385,15 @@ func repositoryQuiescence(ctx context.Context, q Querier, repository string) (Re
 // primary, with row security off so no role reads a filtered view) in a
 // read-only transaction, holding the maintenance advisory lock shared: it
 // waits for no migration, upgrade fence or disconnect, and is refused while
-// one holds the lock. It writes nothing.
+// one holds the lock. It writes nothing. Every refusal but
+// ErrRepositoryMaintenanceIdentity is a RepositoryQuiescenceRefusal naming
+// its reason class (maintenance-lock-busy for the lock).
 func (db *DB) InspectRepositoryQuiescence(ctx context.Context, repository string) (RepositoryQuiescence, error) {
-	if db == nil || db.Pool == nil || !laneRepository.MatchString(repository) {
-		return RepositoryQuiescence{}, ErrRepositoryQuiescence
+	if db == nil || db.Pool == nil {
+		return RepositoryQuiescence{}, RepositoryQuiescenceRefusal{Reason: QuiescenceReasonConnectionFailed}
+	}
+	if !laneRepository.MatchString(repository) {
+		return RepositoryQuiescence{}, RepositoryQuiescenceRefusal{Reason: QuiescenceReasonInvalidRequest}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -316,20 +401,25 @@ func (db *DB) InspectRepositoryQuiescence(ctx context.Context, repository string
 	err := db.WithTx(ctx, func(tx *sql.Tx) error {
 		for _, statement := range []string{`SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout='5000ms'`, `SET LOCAL lock_timeout='2000ms'`, `SET LOCAL row_security=off`} {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
-				return ErrRepositoryQuiescence
+				return quiescenceRefusal(err)
 			}
 		}
 		var identity bool
 		if err := tx.QueryRowContext(ctx, `SELECT NOT pg_is_in_recovery()
  AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))`).Scan(&identity); err != nil {
-			return ErrRepositoryQuiescence
+			return quiescenceRefusal(err)
 		}
 		if !identity {
 			return ErrRepositoryMaintenanceIdentity
 		}
 		var locked bool
-		if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock_shared(73421019)`).Scan(&locked); err != nil || !locked {
-			return ErrRepositoryQuiescence
+		if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock_shared(73421019)`).Scan(&locked); err != nil {
+			return quiescenceRefusal(err)
+		}
+		if !locked {
+			// Refused, never waited for: a migration, upgrade fence or
+			// repository connection change holds the lock exclusively.
+			return RepositoryQuiescenceRefusal{Reason: QuiescenceReasonLockBusy}
 		}
 		var err error
 		out, err = repositoryQuiescence(ctx, tx, repository)
@@ -339,7 +429,9 @@ func (db *DB) InspectRepositoryQuiescence(ctx context.Context, repository string
 		return RepositoryQuiescence{}, ErrRepositoryMaintenanceIdentity
 	}
 	if err != nil {
-		return RepositoryQuiescence{}, ErrRepositoryQuiescence
+		// Begin and commit failures arrive unclassified; a refusal keeps
+		// its class.
+		return RepositoryQuiescence{}, quiescenceRefusal(err)
 	}
 	return out, nil
 }

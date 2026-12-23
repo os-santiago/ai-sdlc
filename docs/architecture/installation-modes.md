@@ -703,7 +703,8 @@ Before a rotation rebinds the installation, the departing repository is drained
   drain values from the installation's own chart values (only `runtime.intakePaused` changes, a setting the
   shared chart already has), polls the migrator's `inspect-repository-quiescence` report within a bounded
   timeout, and restores the original values when it times out or fails (`IntakeRestoreFailed` if that
-  restore fails too). A permanent identity refusal (`InspectionDenied`) stops it at once.
+  restore fails too). A permanent refusal (`InspectionDenied`) stops it at once; an unavailable inspection
+  (`InspectionUnavailable`) carries one reason class of `REASONS` (#1686), and a timeout names them with counts.
 - **Thin overlays:** each front door supplies `apply` (upgrade its runtime release to given values) and
   `inspect` (run the migrator with the database connection on stdin). `repository rotate` (#1643) wires them;
   no chart or schema change is per platform.
@@ -748,8 +749,13 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
     digest, the installed project manifest and intake configuration (public documents) with their digests, the
     merge receipt, and credential references (name, resourceVersion, repository, account). It holds no Secret
     value.
-  - Phase 2 drains through §6.6. The front door maps the migrator's `: maintenance-identity` refusal to
-    `InspectionDenied`.
+  - Phase 2 drains through §6.6. The front door maps the migrator's refusal suffix to a reason class
+    (`: maintenance-identity` and `: invalid-request` to `InspectionDenied`), a failed database forward to
+    `port-forward-failed` with kubectl's error class, and never shows the migrator's stderr. The plan runs the same
+    inspection once, read-only, and refuses with its reason before any effect (#1686). On OpenShift the confirmed
+    rotation forwards the database as the installer identity, which holds `pods/portforward` only on
+    `ai-sdlc-postgres-0` in `ai-sdlc-runtime`; `InstallerIdentityContractTests` maps every cluster call of a
+    rotation, a restore and an abandon to its verb, resource and name and checks the installer's rules grant it.
   - Phase 3 re-scopes both GitHub credentials through `github_client.rescope`, the only path that changes a
     credential's repository. A test keeps the rotation its only caller. It also checks the target's merge receipt.
   - Phases 4 and 5 run the front door's own installer on the variant with the internal `--rotation-intent`.
@@ -764,6 +770,14 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
     the newest connection (`: served`) or has work in flight again (`: busy`); both stop the rotation resumably.
     Leaving home disconnects nothing.
   - Phase 7 checks the served revision and the rollout, then resumes intake if the drain paused it.
+- **Abandon (#1686):** `repository rotate --abandon --confirm <intent digest>` (both front doors) archives an
+  interrupted rotation that changed nothing durable: interrupted at validate, snapshot or drain, with only validate
+  and snapshot completed. It refuses unless the live installation equals the snapshot (release values and their
+  intake setting, policy, intake configuration, credential resourceVersions, intake not scaled down), or, without a
+  snapshot, the planned policy. It reads the cluster only (no migrator, no Helm upgrade, no gh; on OpenShift as the
+  operator credential, no installer session), writes the intent with what it checked to
+  `<state>/repository-rotations-abandoned/<digest>.json` (the audit record; never a restore source) and removes the
+  intent, which releases the write block. Phase 0's target ruleset reconciliation and home record stay.
 - **Restore (#1644):** the home binding is the file the rotation that left home recorded, checked against that
   rotation's archived intent (`<state>/repository-rotations/<digest>.json`). The policy keeps its keys, environment
   and version from the live one and derives grants, autonomy and freeze from the configuration, and the intake

@@ -106,6 +106,14 @@ LOCK = 'repository-rotation.lock'
 HOME = 'repository-home.json'
 BINDINGS = 'repository-bindings'
 HISTORY = 'repository-rotations'
+# Abandoned intents (#1686), apart from HISTORY: a restore never reads them.
+ABANDONED = 'repository-rotations-abandoned'
+ABANDON_VERSION = 'ai-sdlc.repository-rotation-abandon/v1'
+# An abandon accepts an intent interrupted at one of these phases whose
+# completed phases are all EFFECT_FREE: none of them changed the
+# installation durably (the drain restores the values it paused).
+ABANDONABLE = ('validate', 'snapshot', 'drain')
+EFFECT_FREE = ('validate', 'snapshot')
 SERVED = 'repository-served.json'
 MAX_STATE_BYTES = 1024 * 1024
 DEPLOYMENTS = ('intake', 'admission-controller', 'orchestrator', 'worker', 'release-manager', 'relay')
@@ -627,6 +635,9 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     if target != home and any(variant.options.get(flag) not in (None, False) for flag in install_rotation.DELIVERY_FLAGS):
         raise Refused('Delivery settings never cross repositories')
     ruleset = existing_ruleset(manifest) if _merge(variant.options) else None
+    # Last of the read-only checks, at --plan and again at --confirm before
+    # the intent exists: the drain's inspection must work (#1686).
+    probe_quiescence(adapter, source)
     return {'version': VERSION, 'platform': adapter.platform, 'cluster': adapter.cluster, 'clusterUID': uid,
             'configurationSHA256': adapter.configuration, 'home': home, 'target': target,
             'source': {'repository': source, 'policySHA256': text_digest(live['policyJSON']),
@@ -788,14 +799,20 @@ def migrator(adapter, operation, payload):
         raise Refused('The migrator reaches only the forwarded database')
     argv = [adapter.provider, 'run', '--rm', '-i', '--network', 'host', '--read-only', '--cap-drop=ALL',
             '--security-opt=no-new-privileges', '--memory=256m', '--cpus=1', '--log-driver=none', image, operation]
+    quiescence = operation == 'inspect-repository-quiescence'
     try:
         result = subprocess.run(argv, input=json.dumps(payload), capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired):
+        if quiescence:
+            raise repository_drain.InspectionUnavailable('migrator-unavailable') from None
         raise ValueError('The migrator is unavailable for ' + operation) from None
     if result.returncode:
-        if operation == 'inspect-repository-quiescence' and result.stderr.rstrip().endswith(': maintenance-identity'):
-            raise repository_drain.InspectionDenied('The repository quiescence inspection is denied for the database '
-                                                    'identity (maintenance-identity); the drain cannot succeed')
+        if quiescence:
+            # Only the reason class is read from stderr, never shown (#1686).
+            reason = repository_drain.migrator_reason(result.stderr)
+            if reason in repository_drain.PERMANENT_REASONS:
+                raise repository_drain.InspectionDenied(reason)
+            raise repository_drain.InspectionUnavailable(reason)
         if operation == 'disconnect-repository' and result.stderr.rstrip().endswith(': served'):
             raise Refused('The departing repository is still the one the installation serves; it is disconnected only '
                           'after the target connection is recorded')
@@ -803,11 +820,60 @@ def migrator(adapter, operation, payload):
             raise Refused('The departing repository has work in flight again; drain it, then resume')
         raise ValueError('The migrator refused ' + operation)
     if len(result.stdout) > 65536:
+        if quiescence:
+            raise repository_drain.InspectionUnavailable('invalid-output')
         raise ValueError('The migrator output exceeds its bound')
     try:
         return json.loads(result.stdout)
     except ValueError:
+        if quiescence:
+            raise repository_drain.InspectionUnavailable('invalid-output') from None
         raise ValueError('The migrator output is invalid') from None
+
+
+def inspect_quiescence(adapter, repository_):
+    """One read-only inspect-repository-quiescence report of repository_
+    (decoded, not yet validated). Raises InspectionUnavailable or
+    InspectionDenied with a reason class: a failure to forward the database
+    (reading its connection, the port-forward, the Pod check around it) is
+    port-forward-failed, told apart from the migrator's own refusals."""
+    report, inner = None, None
+    try:
+        with adapter.database() as url:
+            try:
+                report = migrator(adapter, 'inspect-repository-quiescence', {'databaseURL': url, 'repository': repository_})
+            except ValueError as failure:  # Refused and the reason classes included
+                inner = failure
+    except Refused:
+        raise
+    except Exception as failure:
+        # The forward failed: before the migrator ran, or while closing (the
+        # Pod changed under it). A migrator failure already recorded wins.
+        # The kubectl error class (Forbidden, ...) is kept, never its text.
+        if inner is None:
+            raise repository_drain.InspectionUnavailable('port-forward-failed',
+                                                         getattr(failure, 'failure', 'error')) from None
+    if inner is not None:
+        raise inner
+    return report
+
+
+def probe_quiescence(adapter, repository_):
+    """The plan's read-only probe (#1686): one quiescence inspection of the
+    departing repository, so an inspection that cannot work is refused
+    before the plan is confirmed and before the drain pauses intake. Work in
+    flight is fine here (the drain waits for it); only availability counts."""
+    try:
+        repository_drain.counts_of(inspect_quiescence(adapter, repository_), repository_)
+    except repository_drain.InspectionUnavailable as failure:
+        raise Refused('The quiescence inspection of ' + repository_ + ' is unavailable (' + failure.label + ': '
+                      + repository_drain.REASONS[failure.reason] + '), so its drain could not finish; nothing was '
+                      'paused or changed') from None
+    except Refused:
+        raise
+    except ValueError:
+        raise Refused('The quiescence inspection of ' + repository_ + ' returned an invalid report; nothing was paused '
+                      'or changed') from None
 
 
 def phase_drain(adapter, intent, context):
@@ -815,8 +881,7 @@ def phase_drain(adapter, intent, context):
     source = plan_['source']['repository']
 
     def inspect():
-        with adapter.database() as url:
-            return migrator(adapter, 'inspect-repository-quiescence', {'databaseURL': url, 'repository': source})
+        return inspect_quiescence(adapter, source)
 
     result = context.get('drain', repository_drain.drain)(
         helm_values(adapter), lambda values: apply_values(adapter, values), inspect, source,
@@ -1130,7 +1195,8 @@ def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume
         intent = read_intent(adapter.state)
         if intent is not None and not resume:
             raise Refused('An interrupted repository rotation (plan ' + intent['planDigest'] + ', phase '
-                          + intent['phase'] + ') must be resumed first: --resume --confirm ' + intent['planDigest'])
+                          + intent['phase'] + ') must be resumed first: --resume --confirm ' + intent['planDigest']
+                          + abandon_hint(intent))
         if intent is not None:
             plan_ = intent['plan']
             if (restore != bool(plan_.get('restore'))
@@ -1155,6 +1221,99 @@ def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume
                   'startedAt': utc_now()}
         save(adapter, intent)
         return execute(adapter, intent, context)
+
+
+# --- abandoning an interrupted rotation that changed nothing durable (#1686) ----
+
+def abandon_checks(adapter, intent, uid):
+    """The live installation equals what the rotation found: the snapshot
+    when phase 1 completed (release values, intake setting, policy, intake
+    configuration and credential versions), else the plan's policy. Returns
+    the digests checked, or Refused naming the first difference."""
+    plan_ = intent['plan']
+    source = plan_['source']['repository']
+    live = live_binding(adapter, uid)
+    policy_sha = text_digest(live['policyJSON'])
+    if live['policy'].get('repository') != source or policy_sha != plan_['source']['policySHA256']:
+        raise Refused('The installed authority policy is no longer the one the rotation planned from; it cannot be '
+                      'abandoned')
+    checked = {'policySHA256': policy_sha}
+    snapshot = intent['completed'].get('snapshot')
+    if snapshot is None:
+        # Phases 0 and 1 change nothing in the cluster before the snapshot
+        # completes; the release was never touched.
+        return dict(checked, snapshot=False)
+    binding = read_state(snapshot['path'])
+    if not isinstance(binding, dict) or digest(binding) != snapshot['sha256']:
+        raise Refused('The snapshot the rotation recorded is missing or changed; it cannot be abandoned')
+    if binding['authority']['policySHA256'] != policy_sha:
+        raise Refused('The installed authority policy differs from the snapshot; it cannot be abandoned')
+    values = helm_values(adapter)
+    if values['runtime']['intakePaused'] != snapshot['intakePaused']:
+        raise Refused('Intake is %s, but it was %s when the rotation took its snapshot (an interrupted drain?); restore '
+                      'the intake setting, or resume the rotation'
+                      % ('paused' if values['runtime']['intakePaused'] else 'running',
+                         'paused' if snapshot['intakePaused'] else 'running'))
+    if digest(values) != binding['release']['valuesSHA256']:
+        raise Refused('The runtime release values differ from the snapshot; it cannot be abandoned')
+    intake = (read_resource(adapter, 'configmap', INTAKE) or {}).get('data', {}).get('config.json', '')
+    if (text_digest(intake) if intake else '') != binding['intake']['configSHA256']:
+        raise Refused('The installed intake configuration differs from the snapshot; it cannot be abandoned')
+    found, _ = stored_credentials(adapter, uid, source)
+    versions = {name: current['resourceVersion'] for name, current in sorted(found.items())}
+    if versions != snapshot['credentialVersions'] or any(current['repository'] != source for current in found.values()):
+        raise Refused('The GitHub credentials changed since the snapshot (the credentials phase may have run); resume '
+                      'the rotation instead')
+    if snapshot['intakePaused'] is False:
+        intake_deployment = read_resource(adapter, 'deployment', 'ai-sdlc-intake') or {}
+        if intake_deployment.get('spec', {}).get('replicas', 1) == 0:
+            raise Refused('The intake deployment is scaled to zero although the snapshot recorded intake running; it '
+                          'cannot be abandoned')
+    return dict(checked, snapshot=True, valuesSHA256=binding['release']['valuesSHA256'],
+                intakeSHA256=binding['intake']['configSHA256'], intakePaused=snapshot['intakePaused'],
+                credentialVersions=versions)
+
+
+def abandon(adapter, confirm):
+    """repository rotate --abandon --confirm <intent digest>: archive an
+    interrupted rotation that changed nothing durable, and release the
+    write block it holds. Accepted only for an intent interrupted at
+    validate, snapshot or drain whose completed phases are validate and
+    snapshot alone, and only when the live installation equals the snapshot
+    (abandon_checks). Host side only: it reads the cluster and runs no
+    migrator. The archived intent, with what was checked, is the audit
+    record (<state>/repository-rotations-abandoned/<digest>.json)."""
+    with rotation_lock(adapter.state), evaluation_exclusion(adapter.state):
+        intent = read_intent(adapter.state)
+        if intent is None:
+            raise Refused('No interrupted repository rotation to abandon')
+        if confirm != intent['planDigest']:
+            raise Refused('The plan-digest token does not match the interrupted rotation')
+        phases = intent_phases(intent)
+        completed = sorted(intent['completed'])
+        if (intent['phase'] not in ABANDONABLE or not set(completed) <= set(EFFECT_FREE)
+                or tuple(phases[:len(ABANDONABLE)]) != ABANDONABLE):
+            raise Refused('The interrupted rotation reached phase ' + intent['phase'] + ' (completed: '
+                          + (', '.join(completed) or 'none') + '): a durable phase may have run, so it cannot be '
+                          'abandoned; resume it: --resume --confirm ' + intent['planDigest'])
+        uid = cluster_uid(adapter)
+        if uid != intent['plan']['clusterUID']:
+            raise Refused('Cluster identity changed since the plan')
+        checked = abandon_checks(adapter, intent, uid)
+        at = utc_now()
+        record = dict(intent, abandoned={'version': ABANDON_VERSION, 'at': at, 'actor': ACTOR, 'phase': intent['phase'],
+                                         'completed': completed, 'checked': checked})
+        path = private_dir(Path(adapter.state) / ABANDONED) / (intent['planDigest'] + '.json')
+        if os.path.lexists(path):
+            raise Refused('An abandoned rotation with this digest is already archived: ' + str(path))
+        write_state(path, record)
+        os.unlink(Path(adapter.state) / INTENT)
+    print('repository rotate: abandoned plan %s at phase %s (completed: %s); the live installation equals %s'
+          % (intent['planDigest'], intent['phase'], ', '.join(completed) or 'none',
+             'the snapshot' if checked['snapshot'] else 'the plan'), file=sys.stderr, flush=True)
+    return {'version': VERSION, 'abandoned': True, 'planDigest': intent['planDigest'], 'phase': intent['phase'],
+            'completed': completed, 'source': intent['plan']['source']['repository'], 'target': intent['plan']['target'],
+            'checked': checked, 'record': str(path), 'at': at}
 
 
 # --- the installer side of phase 4 (install.py local --rotation-intent) ---------
@@ -1254,6 +1413,13 @@ def lock_held(state):
     return False
 
 
+def abandon_hint(intent):
+    """For an intent abandon would accept (by its phases): the pointer."""
+    if intent['phase'] in ABANDONABLE and set(intent.get('completed', {})) <= set(EFFECT_FREE):
+        return ('; or, since it changed nothing durable yet, abandon it: --abandon --confirm ' + intent['planDigest'])
+    return ''
+
+
 def refuse_interrupted(state):
     """A command that changes the installation is refused while a rotation
     is interrupted: it could undo a completed phase (a credential re-scoped
@@ -1262,7 +1428,7 @@ def refuse_interrupted(state):
     if intent is not None:
         raise Refused('A repository rotation is interrupted (plan ' + intent['planDigest'] + ', phase '
                       + intent['phase'] + '); resume it: ./install.sh repository rotate --resume --confirm '
-                      + intent['planDigest'])
+                      + intent['planDigest'] + abandon_hint(intent))
 
 
 # The front doors' ownership records (install.py local and
@@ -1386,6 +1552,9 @@ def add_arguments(parser):
     target.add_argument('--to', help='The evaluation repository to serve: OWNER/ai-sdlc-eval-* of the home owner')
     target.add_argument('--restore', action='store_true', help='Return to the recorded home binding byte for byte (or '
                         'refuse) and disconnect the departing repository')
+    target.add_argument('--abandon', action='store_true', help='Archive an interrupted rotation that changed nothing '
+                        'durable (stopped at validate, snapshot or drain, live state equal to its snapshot) and '
+                        'release its write block (with its --confirm)')
     parser.add_argument('--project-manifest', type=Path, help='With --to: the target\'s reviewed project manifest')
     parser.add_argument('--plan', action='store_true', help='Print the plan and its --confirm token; read-only')
     parser.add_argument('--confirm', help='The plan digest --plan printed')
@@ -1450,6 +1619,13 @@ def repository_status(adapter):
 
 def run_from_args(adapter, args, context=None):
     """The rotate command of a front door's parsed arguments (add_arguments)."""
+    if getattr(args, 'abandon', False):
+        if (args.project_manifest is not None or args.plan or args.resume or args.park_awaiting_merge
+                or args.drain_timeout != repository_drain.DEFAULT_TIMEOUT_SECONDS):
+            raise Refused('--abandon takes only --confirm <the interrupted rotation\'s digest>')
+        if args.confirm is None:
+            raise Refused('--abandon needs --confirm <the interrupted rotation\'s digest>')
+        return abandon(adapter, args.confirm)
     if args.restore and args.project_manifest is not None:
         raise Refused('--restore takes no --project-manifest: it installs the recorded home manifest')
     if not args.restore and args.project_manifest is None:
@@ -1573,7 +1749,8 @@ def local_adapter(config_path, extra=()):
 
 
 USAGE = ('Usage: ./install.sh repository rotate --config LOCAL.json (--to OWNER/NAME --project-manifest FILE | --restore) '
-         '[--plan | --confirm TOKEN [--resume]] [-- INSTALLER-ARGS], or ./install.sh repository status --config LOCAL.json')
+         '[--plan | --confirm TOKEN [--resume]] [-- INSTALLER-ARGS], ./install.sh repository rotate --config LOCAL.json '
+         '--abandon --confirm TOKEN, or ./install.sh repository status --config LOCAL.json')
 
 
 def main(argv=None):
@@ -1596,7 +1773,7 @@ def main(argv=None):
     args = parser.parse_args(selected)
     extra = extra_arguments(extra)
     adapter = local_adapter(args.config, extra)
-    if (adapter.options.get('--merge') or adapter.options.get('--publication')) and \
+    if not args.abandon and (adapter.options.get('--merge') or adapter.options.get('--publication')) and \
             ('--github-auth' not in extra or extra[extra.index('--github-auth') + 1] != 'gh-cli'):
         # Refused before the plan: the installer run (phase 4) would refuse it
         # after the drain.

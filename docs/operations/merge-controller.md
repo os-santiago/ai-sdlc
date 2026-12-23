@@ -334,10 +334,14 @@ The connection travels only on stdin, never in an argument or the
 environment. It runs as the maintenance identity (the migrator's database
 owner) in a read-only transaction with the maintenance advisory lock held
 shared, so it is refused, not blocked, while a migration, upgrade fence or
-disconnect runs. Any refusal is the single message `repository quiescence
-inspection denied`, except a connection as an identity that can never
-inspect (not the maintenance identity, or a standby), which ends with
-`: maintenance-identity` so a drain stops at once instead of polling. The
+disconnect runs. Every refusal is the message `repository quiescence
+inspection denied` ending with a fixed reason class (#1686), never a driver
+error or input: `: maintenance-lock-busy` (advisory lock 73421019 is held
+exclusively by a migration, upgrade fence or repository connection change),
+`: statement-timeout`, `: connection-failed`, `: invalid-request`,
+`: query-failed`, and `: maintenance-identity` for a connection as an
+identity that can never inspect (not the maintenance identity, or a
+standby), so a drain stops at once instead of polling. The
 report is versioned
 `ai-sdlc.repository-quiescence/v1`, with `counts`, `busy` (work in flight)
 and `quiescent` (nothing in flight and nothing awaiting merge).
@@ -353,9 +357,18 @@ serves the repository again, and the drain records how many it parked. A
 drain that times out or fails changes nothing: when it paused the intake
 itself, it restores the original values before it reports the counts that
 still block; if that restore fails it raises `IntakeRestoreFailed`, which
-says the intake stays paused. A permanent identity refusal
-(`InspectionDenied`) stops the drain at once. A drain that succeeds leaves the
-intake paused for the rebind.
+says the intake stays paused. A permanent refusal (`InspectionDenied`:
+`identity-refused` or `invalid-request`) stops the drain at once. An
+unavailable inspection keeps it polling, and a timeout names the reason
+classes it saw with their counts, for example `the quiescence inspection was
+unavailable (port-forward-failed(forbidden) x180)`. The host side adds
+`port-forward-failed` (with kubectl's error class: `forbidden`,
+`unauthorized`, `not-found`, `timeout`, `pod-changed`, `error`),
+`migrator-unavailable`, `invalid-output` and `unknown` (a migrator older than
+#1686). `repository rotate --plan`, and `--confirm` before any effect, run one
+read-only inspection and refuse with its reason, so intake is never paused
+for an inspection that cannot work. A drain that succeeds leaves the intake
+paused for the rebind.
 Each front door supplies only how to upgrade its release and how to run the
 migrator.
 
