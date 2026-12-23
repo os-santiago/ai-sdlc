@@ -1,5 +1,5 @@
 name: scc pin bump
-# Opens or updates the one pull request that moves the worker's scc engine pin
+# Keeps the one open pull request that moves the worker's scc engine pin
 # (ARG SCC_ENGINE_PIN and mirroredSCCPin) to os-santiago/sc-agent-cli main
 # (issue #1659, the stopgap of epic #1658). Deterministic: tools/scc_pin_bump.py
 # refuses a commit not reachable from sc-agent-cli main and never rolls back.

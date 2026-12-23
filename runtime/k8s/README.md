@@ -232,11 +232,12 @@ make containers SCC_ENGINE_PIN=<resolved engine.pin>
 ```
 
 The scheduled `scc pin bump` workflow (`.github/workflows/scc-pin-bump.yml`,
-`tools/scc_pin_bump.py`) opens or updates one pull request when
-sc-agent-cli `main` moves past the reviewed default. It rewrites the
-Containerfile ARG and `mirroredSCCPin` only, refuses a commit not reachable
-from sc-agent-cli `main` or older than the current pin, and lists the
-pin-coupled sites and gates a reviewer must check. It never merges.
+`tools/scc_pin_bump.py`) keeps one open pull request when sc-agent-cli
+`main` moves past the reviewed default: `main` plus one commit that rewrites
+the Containerfile ARG and `mirroredSCCPin` only, superseding the previous bump
+when the target moves. It refuses a commit not reachable from sc-agent-cli
+`main` or older than the current pin, and lists the pin-coupled sites and gates
+a reviewer must check. It never merges.
 
 Every service requires its dedicated `DATABASE_URL`, signing Secret and
 trusted authority policy before becoming ready. The default

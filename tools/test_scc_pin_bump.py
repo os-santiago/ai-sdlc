@@ -180,6 +180,40 @@ class PlanApplyTest(Fixture):
         path.write_text(mirror_test(self.c[0]))
         self.assertEqual(self.c[0], bump.read_pin(self.root))
 
+    def test_off_main_commit_in_the_object_store_is_refused(self):
+        # The side commit is already a local object (fetched to another ref),
+        # so only the ancestry check can refuse it.
+        self.upstream.git('fetch', '-q', self.up, '+refs/heads/side:refs/side')
+        self.assertTrue(self.upstream.has_commit(self.side))
+        write_tree(self.root, self.c[0])
+        with self.assertRaisesRegex(bump.Refusal, 'not reachable from sc-agent-cli main'):
+            bump.plan(self.root, self.upstream, self.side)
+
+    def test_no_lazy_fetch_from_the_promisor(self):
+        # Over file:// the filter applies, so the bare repository is a partial
+        # clone whose promisor could serve any commit on demand.
+        for key in ('uploadpack.allowFilter', 'uploadpack.allowAnySHA1InWant'):
+            run('config', key, 'true', cwd=self.up)
+        with bump.Upstream('file://' + self.up) as upstream:
+            self.assertTrue(run('config', '--get-regexp', 'promisor', cwd=upstream.path))
+            self.assertFalse(upstream.has_commit(self.side))
+            self.assertFalse(upstream.on_main(self.side))
+            self.assertFalse(upstream.has_commit(self.side))
+            # Without GIT_NO_LAZY_FETCH the same question fetches the object:
+            # the guard is what keeps it out.
+            run('cat-file', '-e', self.side + '^{commit}', cwd=upstream.path)
+            self.assertTrue(upstream.has_commit(self.side))
+
+    def test_body_bounds_upstream_subjects(self):
+        p = bump.Plan('bump', self.c[0], self.c[2],
+                      [('%040x' % i, 'x\x1b[31m' * 5000 + '`') for i in range(1000)])
+        text = bump.body(p)
+        self.assertLess(len(text), 20000)
+        self.assertNotIn('\x1b', text)
+        self.assertIn('... 950 more', text)
+        listed = text.split('```text\n', 1)[1].split('```', 1)[0].splitlines()
+        self.assertTrue(all(len(line) <= 13 + bump.MAX_SUBJECT for line in listed))
+
     def test_body_and_outputs(self):
         write_tree(self.root, self.c[0])
         p = bump.plan(self.root, self.upstream)
@@ -211,33 +245,73 @@ class PlanApplyTest(Fixture):
         self.assertEqual(containerfile(self.c[0]), tree_pins(self.root)[0])
 
 
-class FakeGH:
-    def __init__(self, open_prs=(), closed_prs=()):
+class FakeGitHub:
+    """A stateful stand-in for the gh CLI over the local bare origin.
+
+    Pull requests live in self.prs; ``pr create`` records one from the
+    pushed branch (as github-actions[bot], from repo o/r), ``pr close
+    --delete-branch`` closes it and deletes its branch, and ``gh api
+    --paginate .../pulls`` lists them as the REST API does, one JSON object
+    per line, honouring the state and head filters.
+    """
+
+    def __init__(self, origin, prs=()):
+        self.origin = origin
+        self.prs = [dict(p) for p in prs]
         self.calls = []
-        self.open_prs = list(open_prs)
-        self.closed_prs = list(closed_prs)
         self.bodies = []
+
+    def tip(self, ref):
+        r = subprocess.run(['git', 'rev-parse', '-q', '--verify', 'refs/heads/' + ref],
+                           cwd=self.origin, env=ENV, text=True, capture_output=True)
+        return r.stdout.strip()
+
+    def add(self, number, ref, body, user=bump.BOT_LOGIN, repo='o/r', sha=None,
+            state='open', merged_at=None):
+        self.prs.append({'number': number, 'ref': ref, 'body': body, 'user': user,
+                         'repo': repo, 'sha': sha or self.tip(ref), 'state': state,
+                         'merged_at': merged_at})
+
+    def by_number(self, number):
+        return next(p for p in self.prs if str(p['number']) == str(number))
 
     def __call__(self, *args):
         self.calls.append(args)
-        if args[:2] == ('pr', 'list'):
-            self.assertEqual('open', args[args.index('--state') + 1])
-            return json.dumps(self.open_prs)
         if args[0] == 'api':
-            assert '--paginate' in args and 'state=closed' in args[2], args
-            # One JSON object per line, as gh api --paginate --jq prints them.
-            return ''.join(json.dumps(pr) + '\n' for pr in self.closed_prs)
+            assert '--paginate' in args, args
+            query = args[2]
+            params = dict(kv.split('=', 1) for kv in query.split('?', 1)[1].split('&'))
+            out = ''
+            for pr in self.prs:
+                if pr['state'] != params['state']:
+                    continue
+                if 'head' in params and '%s:%s' % (pr['repo'].split('/')[0], pr['ref']) != params['head']:
+                    continue
+                out += json.dumps({k: pr[k] for k in
+                                   ('number', 'body', 'merged_at', 'user', 'ref', 'sha', 'repo')}) + '\n'
+            return out
+        verb = args[1]
         if '--body-file' in args:
             self.bodies.append(Path(args[args.index('--body-file') + 1]).read_text())
-        return ''
-
-    @staticmethod
-    def assertEqual(a, b):
-        assert a == b, (a, b)
+        if verb == 'create':
+            ref = args[args.index('--head') + 1]
+            number = max([p['number'] for p in self.prs] + [100]) + 1
+            self.add(number, ref, self.bodies[-1])
+            return 'https://example.invalid/o/r/pull/%d\n' % number
+        if verb == 'close':
+            pr = self.by_number(args[2])
+            pr['state'] = 'closed'
+            if '--delete-branch' in args:
+                run('update-ref', '-d', 'refs/heads/' + pr['ref'], cwd=self.origin)
+            return ''
+        raise AssertionError('unexpected gh call %r' % (args,))
 
     def verbs(self):
-        return ['list-open' if c[:2] == ('pr', 'list') else
-                'list-closed' if c[0] == 'api' else c[1] for c in self.calls]
+        return [('list-' + c[2].split('state=')[1].split('&')[0]) if c[0] == 'api' else c[1]
+                for c in self.calls]
+
+    def open(self):
+        return [p for p in self.prs if p['state'] == 'open']
 
 
 class SyncTest(Fixture):
@@ -257,17 +331,32 @@ class SyncTest(Fixture):
         self.seed = seed
         run('clone', '-q', self.origin, self.root, cwd=self.tmp.name)
         self.logs = []
+        self.gh = FakeGitHub(self.origin)
+        # Every git call sync makes, to check none merges or force-pushes.
+        self.git_calls = []
+        real = bump.git
 
-    def sync(self, gh, sha=None):
-        return bump.sync(self.root, self.upstream, 'o/r', 'main', sha=sha, gh=gh,
+        def traced(*args, **kwargs):
+            self.git_calls.append(args)
+            return real(*args, **kwargs)
+        bump.git = traced
+        self.addCleanup(setattr, bump, 'git', real)
+
+    def sync(self, sha=None):
+        self.gh.calls.clear()
+        self.gh.bodies.clear()
+        return bump.sync(self.root, self.upstream, 'o/r', 'main', sha=sha, gh=self.gh,
                          log=self.logs.append)
+
+    def branch(self, target):
+        return bump.branch_for(bump.BRANCH, target)
 
     def remote_pins(self, ref):
         return (run('show', '%s:%s' % (ref, bump.CONTAINERFILE), cwd=self.origin) + '\n',
                 run('show', '%s:%s' % (ref, bump.MIRROR_TEST), cwd=self.origin) + '\n')
 
-    def open_pr(self, target, number=7):
-        return {'number': number, 'body': '<!-- scc-pin-bump-target: %s -->\nnotes' % target}
+    def marker(self, target):
+        return '<!-- scc-pin-bump-target: %s -->\nnotes' % target
 
     def advance_upstream(self):
         run('commit', '-q', '--allow-empty', '-m', 'upstream change 3', cwd=self.up)
@@ -275,138 +364,184 @@ class SyncTest(Fixture):
         self.upstream.close()
         self.upstream = bump.Upstream(self.up)
 
-    def assert_never_forced_or_merged(self, gh):
-        for call in gh.calls:
+    def move_main(self, text='v2\n', path='README'):
+        target = Path(self.seed, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        run('add', '-A', cwd=self.seed)
+        run('commit', '-q', '-m', 'main moves', cwd=self.seed)
+        run('push', '-q', 'origin', 'HEAD:main', cwd=self.seed)
+
+    def tearDown(self):
+        for call in self.git_calls:
+            self.assertNotIn('merge', call)
+            if call and call[0] == 'push':
+                self.assertFalse(any(a in ('-f', '--force', '--force-with-lease') or
+                                     a.startswith('--force') or a.startswith('+')
+                                     for a in call), call)
+        for call in self.gh.calls:
             self.assertNotIn('merge', call)
             self.assertNotIn('--admin', call)
             self.assertNotIn('--auto', call)
+            self.assertNotIn('edit', call)
 
     def test_opens_one_pr_when_main_moves(self):
-        gh = FakeGH()
-        self.sync(gh)
-        self.assertEqual(['list-open', 'list-closed', 'create'], gh.verbs())
-        create = gh.calls[-1]
-        self.assertEqual(bump.BRANCH, create[create.index('--head') + 1])
+        self.sync()
+        self.assertEqual(['list-open', 'list-closed', 'create'], self.gh.verbs())
+        create = self.gh.calls[-1]
+        self.assertEqual(self.branch(self.c[2]), create[create.index('--head') + 1])
         self.assertEqual(bump.title(self.c[2]), create[create.index('--title') + 1])
-        self.assertIn('/compare/%s...%s' % (self.c[0], self.c[2]), gh.bodies[0])
+        self.assertIn('/compare/%s...%s' % (self.c[0], self.c[2]), self.gh.bodies[0])
+        self.assertIn('<!-- scc-pin-bump-target: %s -->' % self.c[2], self.gh.bodies[0])
         self.assertEqual((containerfile(self.c[2]), mirror_test(self.c[2])),
-                         self.remote_pins(bump.BRANCH))
-        # main itself is never written.
+                         self.remote_pins(self.branch(self.c[2])))
+        # One pin-only commit on top of main; main itself is never written.
+        branch = self.branch(self.c[2])
+        self.assertEqual(run('rev-parse', 'main', cwd=self.origin),
+                         run('rev-parse', branch + '^', cwd=self.origin))
+        self.assertEqual(sorted([bump.CONTAINERFILE, bump.MIRROR_TEST]),
+                         run('diff', '--name-only', 'main', branch, cwd=self.origin).split())
         self.assertEqual((containerfile(self.c[0]), mirror_test(self.c[0])),
                          self.remote_pins('main'))
-        self.assert_never_forced_or_merged(gh)
 
-    def test_updates_the_open_pr_in_place_by_merging_main(self):
-        self.sync(FakeGH())
-        first = run('rev-parse', bump.BRANCH, cwd=self.origin)
-        # main moves on in ai-sdlc and upstream moves again.
-        Path(self.seed, 'README').write_text('v2\n')
-        run('commit', '-q', '-am', 'main moves', cwd=self.seed)
-        run('push', '-q', 'origin', 'HEAD:main', cwd=self.seed)
+    def test_moved_target_supersedes_without_merging_main(self):
+        self.sync()
+        first = self.gh.open()[0]
+        # main moves, including a workflow change GITHUB_TOKEN may not push,
+        # and upstream moves again.
+        self.move_main('on: push\n', '.github/workflows/x.yml')
         self.advance_upstream()
-        gh = FakeGH(open_prs=[self.open_pr(self.c[2])])
-        self.sync(gh)
-        self.assertEqual(['list-open', 'edit', 'comment'], gh.verbs())
-        self.assertEqual('7', gh.calls[1][2])
-        self.assertIn('/compare/%s...%s' % (self.c[0], self.c[3]), gh.bodies[0])
-        self.assertIn('<!-- scc-pin-bump-target: %s -->' % self.c[3], gh.bodies[0])
-        self.assertIn('moved from `%s` to `%s`' % (self.c[2], self.c[3]),
-                      gh.calls[2][gh.calls[2].index('--body') + 1])
-        head = run('rev-parse', bump.BRANCH, cwd=self.origin)
-        # A fast-forward of the published branch: nothing was rewritten.
-        run('merge-base', '--is-ancestor', first, head, cwd=self.origin)
-        run('merge-base', '--is-ancestor', 'main', head, cwd=self.origin)
-        self.assertEqual((containerfile(self.c[3]), mirror_test(self.c[3])),
-                         self.remote_pins(bump.BRANCH))
-        self.assertEqual('v2', run('show', bump.BRANCH + ':README', cwd=self.origin))
-        self.assert_never_forced_or_merged(gh)
+        self.sync()
+        self.assertEqual(['list-open', 'list-closed', 'create', 'close'], self.gh.verbs())
+        new = self.gh.open()
+        self.assertEqual(1, len(new))
+        self.assertEqual(self.branch(self.c[3]), new[0]['ref'])
+        self.assertIn('/compare/%s...%s' % (self.c[0], self.c[3]), self.gh.bodies[0])
+        close = self.gh.calls[-1]
+        self.assertEqual(str(first['number']), close[2])
+        self.assertIn('--delete-branch', close)
+        self.assertIn('Superseded by https://example.invalid/o/r/pull/%d' % new[0]['number'],
+                      close[close.index('--comment') + 1])
+        self.assertEqual('', self.gh.tip(first['ref']))
+        # The new branch is main plus one pin-only commit: the workflow file
+        # comes from main itself, so the push adds no workflow change.
+        branch = new[0]['ref']
+        self.assertEqual(run('rev-parse', 'main', cwd=self.origin),
+                         run('rev-parse', branch + '^', cwd=self.origin))
+        self.assertEqual(sorted([bump.CONTAINERFILE, bump.MIRROR_TEST]),
+                         run('diff', '--name-only', 'main', branch, cwd=self.origin).split())
 
-    def test_rerun_same_target_keeps_the_recorded_body(self):
-        first = FakeGH()
-        self.sync(first)
-        self.assertIn('<!-- scc-pin-bump-target: %s -->' % self.c[2], first.bodies[0])
-        before = run('rev-parse', bump.BRANCH, cwd=self.origin)
-        gh = FakeGH(open_prs=[self.open_pr(self.c[2])])
-        self.sync(gh)
-        self.assertEqual(['list-open'], gh.verbs())
-        self.assertEqual(before, run('rev-parse', bump.BRANCH, cwd=self.origin))
+    def test_same_target_leaves_branch_and_body(self):
+        self.sync()
+        pr = self.gh.open()[0]
+        before = self.gh.tip(pr['ref'])
+        pr['body'] += '\n- [x] checked by a reviewer'
+        self.move_main()  # main moving alone changes nothing
+        self.sync()
+        self.assertEqual(['list-open'], self.gh.verbs())
+        self.assertEqual(before, self.gh.tip(pr['ref']))
+        self.assertIn('checked by a reviewer', self.gh.open()[0]['body'])
 
-    def test_main_moving_with_the_same_target_merges_but_keeps_the_body(self):
-        self.sync(FakeGH())
-        before = run('rev-parse', bump.BRANCH, cwd=self.origin)
-        Path(self.seed, 'README').write_text('v2\n')
-        run('commit', '-q', '-am', 'main moves', cwd=self.seed)
-        run('push', '-q', 'origin', 'HEAD:main', cwd=self.seed)
-        gh = FakeGH(open_prs=[self.open_pr(self.c[2])])
-        self.sync(gh)
-        self.assertEqual(['list-open'], gh.verbs())
-        head = run('rev-parse', bump.BRANCH, cwd=self.origin)
-        self.assertNotEqual(before, head)
-        run('merge-base', '--is-ancestor', before, head, cwd=self.origin)
-
-    def test_closes_the_bump_when_main_already_pins_the_tip(self):
+    def test_closes_the_bump_when_main_already_pins_its_target(self):
+        self.sync()
+        pr = self.gh.open()[0]
         write_tree(self.seed, self.c[2])
         run('commit', '-q', '-am', 'manual bump', cwd=self.seed)
         run('push', '-q', 'origin', 'HEAD:main', cwd=self.seed)
-        gh = FakeGH(open_prs=[self.open_pr(self.c[1])])
-        p = self.sync(gh)
+        p = self.sync()
         self.assertEqual('current', p.status)
-        self.assertEqual(['list-open', 'close'], gh.verbs())
-        self.assertIn('--delete-branch', gh.calls[-1])
-        gh = FakeGH()
-        self.sync(gh)
-        self.assertEqual(['list-open'], gh.verbs())
+        self.assertEqual(['list-open', 'close'], self.gh.verbs())
+        self.assertEqual('closed', pr['state'])
+        self.sync()
+        self.assertEqual(['list-open'], self.gh.verbs())
 
-    def test_refuses_more_than_one_open_pr(self):
-        gh = FakeGH(open_prs=[self.open_pr(self.c[1]), self.open_pr(self.c[2], 8)])
-        with self.assertRaisesRegex(bump.Refusal, '2 open pull requests'):
-            self.sync(gh)
-        self.assertEqual(['list-open'], gh.verbs())
-        self.assertEqual('', run('branch', '--list', bump.BRANCH, cwd=self.origin))
+    def test_manual_run_for_the_current_pin_keeps_a_newer_bump(self):
+        self.sync()
+        p = self.sync(sha=self.c[0])
+        self.assertEqual('current', p.status)
+        self.assertEqual(['list-open'], self.gh.verbs())
+        self.assertEqual(1, len(self.gh.open()))
+        self.assertNotEqual('', self.gh.tip(self.branch(self.c[2])))
+
+    def test_refuses_a_requested_target_older_than_the_open_bump(self):
+        self.sync()
+        with self.assertRaisesRegex(bump.Refusal, 'already targets %s' % self.c[2]):
+            self.sync(sha=self.c[1])
+        self.assertEqual(['list-open'], self.gh.verbs())
+
+    def test_refuses_more_than_one_open_bump(self):
+        self.sync()
+        self.advance_upstream()
+        run('push', '-q', 'origin', 'main:refs/heads/' + self.branch(self.c[3]), cwd=self.root)
+        self.gh.add(50, self.branch(self.c[3]), self.marker(self.c[3]))
+        with self.assertRaisesRegex(bump.Refusal, '2 open bump pull requests'):
+            self.sync()
+        self.assertEqual(['list-open'], self.gh.verbs())
+
+    def test_fork_and_human_prs_are_not_bumps(self):
+        # Same branch names and forged markers, from a fork, from a person,
+        # from another branch name: none blocks, receives or closes a bump.
+        forged = self.marker(self.c[2])
+        newer = self.marker(self.c[1])
+        branch = self.branch(self.c[2])
+        self.gh.add(11, branch, forged, user='mallory', repo='mallory/r', sha='a' * 40)
+        self.gh.add(12, branch, forged, user=bump.BOT_LOGIN, repo='mallory/r', sha='a' * 40)
+        self.gh.add(13, branch, newer, user='mallory', repo='o/r', sha='a' * 40)
+        self.gh.add(14, 'feature/scc-pin-bump-x', forged, sha='a' * 40)
+        self.gh.add(15, branch, forged, user='mallory', repo='mallory/r', sha='a' * 40,
+                    state='closed')
+        self.gh.add(16, bump.BRANCH, forged, sha='a' * 40)  # no -<sha> suffix
+        self.sync()
+        self.assertEqual(['list-open', 'list-closed', 'create'], self.gh.verbs())
+        for n in (11, 12, 13, 14, 16):
+            self.assertEqual('open', self.gh.by_number(n)['state'])
+
+    def test_refuses_a_bump_whose_head_is_not_its_branch_tip(self):
+        self.sync()
+        pr = self.gh.open()[0]
+        pr['sha'] = 'b' * 40
+        self.advance_upstream()
+        with self.assertRaisesRegex(bump.Refusal, 'is not the tip of'):
+            self.sync()
+        self.assertEqual(['list-open'], self.gh.verbs())
+
+    def test_refuses_an_open_bump_without_marker(self):
+        self.sync()
+        self.gh.open()[0]['body'] = 'marker removed'
+        with self.assertRaisesRegex(bump.Refusal, 'no target marker'):
+            self.sync()
 
     def test_does_not_reopen_a_bump_closed_unmerged(self):
-        # Found by its body marker even after a title edit, on any page.
-        closed = [{'body': 'x', 'merged_at': None}] * 150 + [
-            {'body': self.open_pr(self.c[2])['body'], 'merged_at': None}]
-        gh = FakeGH(closed_prs=closed)
-        self.sync(gh)
-        self.assertEqual(['list-open', 'list-closed'], gh.verbs())
-        self.assertEqual('', run('branch', '--list', bump.BRANCH, cwd=self.origin))
+        self.sync()
+        pr = self.gh.open()[0]
+        self.gh.calls.clear()
+        self.gh('pr', 'close', str(pr['number']), '--delete-branch')
+        self.sync()
+        self.assertEqual(['list-open', 'list-closed'], self.gh.verbs())
+        self.assertEqual('', self.gh.tip(pr['ref']))
 
-    def test_reopens_after_a_merged_or_other_target_bump(self):
-        gh = FakeGH(closed_prs=[{'body': self.open_pr(self.c[2])['body'], 'merged_at': '2026-12-01'},
-                                {'body': self.open_pr(self.c[1])['body'], 'merged_at': None}])
-        self.sync(gh)
-        self.assertEqual(['list-open', 'list-closed', 'create'], gh.verbs())
-
-    def test_refuses_branch_equal_to_base(self):
-        gh = FakeGH()
-        with self.assertRaisesRegex(bump.Refusal, 'must differ'):
-            bump.sync(self.root, self.upstream, 'o/r', 'main', branch='main', gh=gh)
-        self.assertEqual([], gh.calls)
+    def test_reopens_after_a_merged_bump_to_the_same_target(self):
+        self.gh.add(40, self.branch(self.c[2]), self.marker(self.c[2]), sha='a' * 40,
+                    state='closed', merged_at='2026-12-01T00:00:00Z')
+        self.sync()
+        self.assertEqual(['list-open', 'list-closed', 'create'], self.gh.verbs())
 
     def test_stale_branch_without_pr_is_replaced_not_forced(self):
-        run('push', '-q', 'origin', 'HEAD:refs/heads/' + bump.BRANCH, cwd=self.seed)
+        branch = self.branch(self.c[2])
         Path(self.seed, 'README').write_text('stale\n')
         run('commit', '-q', '-am', 'stale', cwd=self.seed)
-        run('push', '-q', 'origin', 'HEAD:refs/heads/' + bump.BRANCH, cwd=self.seed)
-        gh = FakeGH()
-        self.sync(gh)
-        self.assertEqual(['list-open', 'list-closed', 'create'], gh.verbs())
-        self.assertEqual('v1', run('show', bump.BRANCH + ':README', cwd=self.origin))
-        self.assertEqual(containerfile(self.c[2]), self.remote_pins(bump.BRANCH)[0])
+        run('push', '-q', 'origin', 'HEAD:refs/heads/' + branch, cwd=self.seed)
+        self.sync()
+        self.assertEqual(['list-open', 'list-closed', 'create'], self.gh.verbs())
+        self.assertEqual('v1', run('show', branch + ':README', cwd=self.origin))
+        self.assertIn(('push', '-q', 'origin', '--delete', branch), self.git_calls)
 
-    def test_conflicting_merge_is_refused(self):
-        self.sync(FakeGH())
-        write_tree(self.seed, self.c[1])
-        run('commit', '-q', '-am', 'manual bump to c1', cwd=self.seed)
-        run('push', '-q', 'origin', 'HEAD:main', cwd=self.seed)
-        before = run('rev-parse', bump.BRANCH, cwd=self.origin)
-        gh = FakeGH(open_prs=[self.open_pr(self.c[2])])
-        with self.assertRaisesRegex(bump.Refusal, 'conflicts'):
-            self.sync(gh)
-        self.assertEqual(['list-open'], gh.verbs())
-        self.assertEqual(before, run('rev-parse', bump.BRANCH, cwd=self.origin))
+    def test_refuses_prefix_naming_the_base(self):
+        for prefix, base in (('main', 'main'), ('release', 'release-abc')):
+            with self.subTest(prefix=prefix):
+                with self.assertRaisesRegex(bump.Refusal, 'must not name the base'):
+                    bump.sync(self.root, self.upstream, 'o/r', base, branch=prefix, gh=self.gh)
+        self.assertEqual([], self.gh.calls)
 
 
 class RepositoryTest(unittest.TestCase):

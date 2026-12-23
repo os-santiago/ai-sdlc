@@ -7,30 +7,44 @@ E2). The worker image builds scc from source at the commit named by
 ``mirroredSCCPin`` in internal/modelmailbox/tool_surface_linux_test.go names
 the revision the mailbox tool-surface check mirrors. When
 os-santiago/sc-agent-cli main moves past that pin, this script rewrites both
-sites to the new commit on one fixed branch and opens a pull request for it,
-or updates the open one in place. A human reviews the coupling checklist in
-the body; nothing here merges.
+sites to the new commit in one pin-only commit on top of the base branch, on
+a branch named for the target, and opens a pull request for it. A human
+reviews the coupling checklist in the body; nothing here merges.
 
 Commands:
 
 * ``plan``: report whether main pins the newest (or the requested) upstream
   commit, without writing anything but the optional outputs.
 * ``apply --sha SHA``: rewrite both sites in the working tree to SHA.
-* ``sync``: ``plan`` on the base branch, then create, update or close the
-  bump pull request through git and the gh CLI (used by
-  .github/workflows/scc-pin-bump.yml).
+* ``sync``: ``plan`` on the base branch, then open, keep, supersede or close
+  the bump pull request through git and the gh CLI (used by
+  .github/workflows/scc-pin-bump.yml):
+
+  - the open bump already targets the plan's commit: nothing changes, so the
+    checklist and gate results a reviewer recorded in its body stay;
+  - the target moves: a new branch ``<prefix>-<sha12>`` from the base branch
+    plus one pin-only commit (no merge of the base branch, so the push never
+    carries a workflow change GITHUB_TOKEN may not write), a new pull request,
+    then the old one is closed as superseded with its branch deleted;
+  - the base branch already pins a commit at or after the open bump's target:
+    the bump is closed.
+
+  Only pull requests from a branch of this repository with the prefix,
+  opened by github-actions[bot], whose head is that branch's current tip,
+  count as bumps; a fork's or a human's pull request with the same branch
+  name or a forged marker is ignored.
 
 Refusals (exit 1, nothing written): a SHA that is not a full lowercase
 40-character commit, one not reachable from sc-agent-cli main, one that is
-not a descendant of the current pin (a rollback or a divergent commit), the
-two sites disagreeing or not appearing exactly once, more than one open bump
-pull request, and a merge of the base branch into the bump branch that
-conflicts.
+not a descendant of the current pin (a rollback or a divergent commit), one
+older than the open bump's target, the two sites disagreeing or not
+appearing exactly once, more than one open bump pull request, an open bump
+without a target marker, and an open bump whose head is not its branch tip.
 
 Deterministic, standard library only; network access is limited to fetching
-sc-agent-cli main (commits only, no trees or blobs) and what git and gh do in
-``sync``. No force push, ever: an existing bump branch is updated by merging
-the base branch into it.
+sc-agent-cli main (commits only, no trees or blobs; lazy fetching is off, so
+an object outside that fetch is never pulled in) and what git and gh do in
+``sync``. No force push, ever.
 """
 import argparse
 from dataclasses import dataclass
@@ -49,6 +63,8 @@ CONTAINERFILE = 'runtime/k8s/components/worker/Containerfile'
 MIRROR_TEST = 'runtime/k8s/internal/modelmailbox/tool_surface_linux_test.go'
 BRANCH = 'automation/scc-pin-bump'
 BOT_NAME = 'github-actions[bot]'
+# The REST login of pull requests opened with a workflow's GITHUB_TOKEN.
+BOT_LOGIN = 'github-actions[bot]'
 BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
 FULL_SHA = re.compile(r'[0-9a-f]{40}')
 # One site each: (file, canonical whole-line pattern, any declaration). Every
@@ -69,6 +85,7 @@ SITES = (
 # Hidden marker in the bump body naming its target independently of the title.
 MARKER = re.compile(r'<!-- scc-pin-bump-target: ([0-9a-f]{40}) -->')
 MAX_LISTED_COMMITS = 50
+MAX_SUBJECT = 200  # characters per listed upstream subject
 
 
 class Refusal(Exception):
@@ -83,9 +100,10 @@ class Plan:
     commits: list  # (sha, subject) from current (exclusive) to target
 
 
-def git(*args, cwd=None, check=True):
+def git(*args, cwd=None, check=True, env=None):
     result = subprocess.run(
-        ['git', *args], cwd=cwd, text=True, capture_output=True, check=False)
+        ['git', *args], cwd=cwd, text=True, capture_output=True, check=False,
+        env=None if env is None else {**os.environ, **env})
     if check and result.returncode != 0:
         raise Refusal('git %s failed: %s' % (' '.join(args), result.stderr.strip()))
     return result
@@ -141,9 +159,15 @@ class Upstream:
         self._dir = tempfile.TemporaryDirectory(prefix='scc-upstream-')
         self.path = self._dir.name
         git('init', '-q', '--bare', self.path)
-        git('fetch', '-q', '--no-tags', '--filter=tree:0', url,
-            '+refs/heads/%s:refs/heads/%s' % (branch, branch), cwd=self.path)
-        self.tip = git('rev-parse', 'refs/heads/' + branch, cwd=self.path).stdout.strip()
+        self.git('fetch', '-q', '--no-tags', '--filter=tree:0', url,
+                 '+refs/heads/%s:refs/heads/%s' % (branch, branch))
+        self.tip = self.git('rev-parse', 'refs/heads/' + branch).stdout.strip()
+
+    def git(self, *args, check=True):
+        # The filtered fetch makes this a partial clone whose promisor is the
+        # upstream URL: without GIT_NO_LAZY_FETCH, asking about any commit
+        # (cat-file, merge-base) would fetch it on demand, off main or not.
+        return git(*args, cwd=self.path, check=check, env={'GIT_NO_LAZY_FETCH': '1'})
 
     def close(self):
         self._dir.cleanup()
@@ -155,19 +179,17 @@ class Upstream:
         self.close()
 
     def has_commit(self, sha):
-        return git('cat-file', '-e', sha + '^{commit}', cwd=self.path,
-                   check=False).returncode == 0
+        return self.git('cat-file', '-e', sha + '^{commit}', check=False).returncode == 0
 
     def is_ancestor(self, older, newer):
-        return git('merge-base', '--is-ancestor', older, newer, cwd=self.path,
-                   check=False).returncode == 0
+        return self.git('merge-base', '--is-ancestor', older, newer,
+                        check=False).returncode == 0
 
     def on_main(self, sha):
         return self.has_commit(sha) and self.is_ancestor(sha, 'refs/heads/' + self.branch)
 
     def commits(self, older, newer):
-        out = git('log', '--format=%H %s', '%s..%s' % (older, newer),
-                  cwd=self.path).stdout
+        out = self.git('log', '--format=%H %s', '%s..%s' % (older, newer)).stdout
         return [tuple(line.split(' ', 1)) if ' ' in line else (line, '')
                 for line in out.splitlines()]
 
@@ -216,8 +238,10 @@ def commit_message(p):
 
 
 def _subject(text):
-    # Upstream text goes inside a fenced block: no Markdown, links or mentions.
-    return text.replace('`', "'")
+    # Upstream text goes inside a fenced block: no Markdown, links or mentions,
+    # no control characters, and a bounded length.
+    text = ''.join(c if c.isprintable() else ' ' for c in text).replace('`', "'")
+    return text if len(text) <= MAX_SUBJECT else text[:MAX_SUBJECT - 3] + '...'
 
 
 def body(p, upstream_url=UPSTREAM):
@@ -277,30 +301,53 @@ def gh_cli(*args):
     return result.stdout
 
 
-def _json(text):
-    return json.loads(text or '[]')
-
-
 def _target_of(pr):
     """The target a bump pull request names in its body marker, or None."""
     found = MARKER.search(pr.get('body') or '')
     return found.group(1) if found else None
 
 
-def _closed_unmerged_targets(gh, repo, base, branch):
-    """Every target of a bump pull request a human closed unmerged (all pages)."""
-    owner = repo.split('/', 1)[0]
-    out = gh('api', '--paginate',
-             'repos/%s/pulls?state=closed&base=%s&head=%s:%s&per_page=100'
-             % (repo, base, owner, branch),
-             '--jq', '.[] | {body, merged_at}')
-    targets = set()
+def branch_for(prefix, target):
+    return '%s-%s' % (prefix, target[:12])
+
+
+def bot_bumps(gh, repo, base, prefix, state, head=None):
+    """Bump pull requests the workflow itself opened, from every page.
+
+    A pull request counts only when its head is a branch of repo itself (not
+    a fork, which can reuse any branch name) starting with ``<prefix>-``, it
+    targets base, and github-actions[bot] opened it: a fork's or a person's
+    pull request, with or without a forged marker, never blocks, receives or
+    closes a bump.
+    """
+    query = 'repos/%s/pulls?state=%s&base=%s&per_page=100' % (repo, state, base)
+    if head:
+        query += '&head=%s:%s' % (repo.split('/', 1)[0], head)
+    out = gh('api', '--paginate', query, '--jq',
+             '.[] | {number, body, merged_at, user: .user.login, ref: .head.ref,'
+             ' sha: .head.sha, repo: .head.repo.full_name}')
+    bumps = []
     for line in out.splitlines():
-        if line.strip():
-            pr = json.loads(line)
-            if not pr.get('merged_at') and _target_of(pr):
-                targets.add(_target_of(pr))
-    return targets
+        if not line.strip():
+            continue
+        pr = json.loads(line)
+        if (str(pr.get('repo') or '').lower() == repo.lower()
+                and pr.get('user') == BOT_LOGIN
+                and str(pr.get('ref') or '').startswith(prefix + '-')):
+            bumps.append(dict(pr, target=_target_of(pr)))
+    return bumps
+
+
+def remote_tip(root, branch):
+    out = git('ls-remote', '--heads', 'origin', 'refs/heads/' + branch, cwd=root).stdout
+    return out.split()[0] if out.strip() else ''
+
+
+def _write_body(text):
+    with tempfile.NamedTemporaryFile('w', suffix='.md', delete=False,
+                                     encoding='utf-8') as f:
+        f.write(text)
+    return f.name
 
 
 def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
@@ -308,82 +355,77 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     """Bring the one bump pull request in line with sc-agent-cli main.
 
     root is a full-history checkout of repo with an ``origin`` remote; its
-    work tree may be left on the bump branch.
+    work tree may be left on a bump branch. branch is the prefix of the
+    per-target bump branches.
     """
-    if branch == base:
-        raise Refusal('the bump branch must differ from the base branch %s' % base)
+    prefix = branch
+    if prefix == base or base.startswith(prefix + '-'):
+        raise Refusal('the bump branch prefix %s must not name the base branch %s'
+                      % (prefix, base))
     git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s' % (base, base), cwd=root)
     git('checkout', '-q', '--detach', 'origin/' + base, cwd=root)
     p = plan(root, upstream, sha)
-    prs = _json(gh('pr', 'list', '-R', repo, '--head', branch, '--base', base,
-                   '--state', 'open', '--json', 'number,body'))
-    if len(prs) > 1:
-        raise Refusal('%d open pull requests from %s; close all but one'
-                      % (len(prs), branch))
-    number = str(prs[0]['number']) if prs else None
-    published_target = _target_of(prs[0]) if prs else None
+    bumps = bot_bumps(gh, repo, base, prefix, 'open')
+    if len(bumps) > 1:
+        raise Refusal('%d open bump pull requests (%s); close all but one'
+                      % (len(bumps), ', '.join('#%s' % b['number'] for b in bumps)))
+    old = bumps[0] if bumps else None
+    if old:
+        if not old['target']:
+            raise Refusal('open bump #%s has no target marker; fix it by hand' % old['number'])
+        if remote_tip(root, old['ref']) != old['sha']:
+            raise Refusal('open bump #%s: its head %s is not the tip of %s'
+                          % (old['number'], old['sha'], old['ref']))
+    number = str(old['number']) if old else None
     if p.status == 'current':
-        if number:
+        if old and upstream.has_commit(old['target']) and upstream.is_ancestor(old['target'], p.current):
             gh('pr', 'close', number, '-R', repo, '--delete-branch', '--comment',
-               '%s already pins sc-agent-cli %s; closing the superseded bump.'
-               % (base, p.current))
+               '%s already pins sc-agent-cli %s, at or after this bump\'s target; '
+               'closing it.' % (base, p.current))
             log('closed #%s: %s already pins %s' % (number, base, p.current))
+        elif old:
+            # A manual run for the current pin must not close a newer bump.
+            log('#%s targets %s, after %s; left open' % (number, old['target'], p.current))
         else:
             log('%s already pins %s; nothing to do' % (base, p.current))
         return p
-    if not number and p.target in _closed_unmerged_targets(gh, repo, base, branch):
+    if old and old['target'] == p.target:
+        # Same target: the branch and the body (checklist and recorded gate
+        # results) stay as they are.
+        log('#%s already targets %s; left as is' % (number, p.target))
+        return p
+    if old and upstream.has_commit(old['target']) and upstream.is_ancestor(p.target, old['target']):
+        raise Refusal('open bump #%s already targets %s, after %s'
+                      % (number, old['target'], p.target))
+    new_branch = branch_for(prefix, p.target)
+    if any(b['target'] == p.target and not b.get('merged_at')
+           for b in bot_bumps(gh, repo, base, prefix, 'closed', head=new_branch)):
         log('a bump to %s was closed unmerged; not reopening it' % p.target)
         return p
-    remote = git('ls-remote', '--heads', 'origin', branch, cwd=root).stdout.strip()
-    if number and remote:
-        git('fetch', '-q', 'origin',
-            '+refs/heads/%s:refs/remotes/origin/%s' % (branch, branch), cwd=root)
-        git('checkout', '-q', '-B', branch, 'origin/' + branch, cwd=root)
-        merged = git('-c', 'user.name=' + BOT_NAME, '-c', 'user.email=' + BOT_EMAIL,
-                     'merge', '-q', '--no-edit', 'origin/' + base, cwd=root, check=False)
-        if merged.returncode != 0:
-            git('merge', '--abort', cwd=root, check=False)
-            raise Refusal('merging %s into %s conflicts; resolve it on #%s by hand'
-                          % (base, branch, number))
-    else:
-        if remote:
-            # A stale bot branch with no open pull request: delete it (never
-            # force-push over it) and start again from the base branch.
-            git('push', '-q', 'origin', '--delete', branch, cwd=root)
-        git('checkout', '-q', '-B', branch, 'origin/' + base, cwd=root)
-    if apply(root, upstream, p.target):
-        git('-c', 'user.name=' + BOT_NAME, '-c', 'user.email=' + BOT_EMAIL,
-            'commit', '-q', '-m', commit_message(p), '--', CONTAINERFILE, MIRROR_TEST,
-            cwd=root)
-    head = git('rev-parse', 'HEAD', cwd=root).stdout.strip()
-    published = ''
-    if number and remote:
-        published = git('rev-parse', 'origin/' + branch, cwd=root).stdout.strip()
-    if head != published:
-        # A fast-forward of the bump branch, or its first push.
-        git('push', '-q', 'origin', 'HEAD:refs/heads/' + branch, cwd=root)
-    with tempfile.NamedTemporaryFile('w', suffix='.md', delete=False,
-                                     encoding='utf-8') as f:
-        f.write(body(p, upstream.url))
+    if remote_tip(root, new_branch):
+        # A stale bot branch for this target with no open bump: delete it
+        # (never force-push over it) and start again from the base branch.
+        git('push', '-q', 'origin', '--delete', new_branch, cwd=root)
+    git('checkout', '-q', '-B', new_branch, 'origin/' + base, cwd=root)
+    if not apply(root, upstream, p.target):
+        raise Refusal('the pin did not change on %s' % new_branch)
+    git('-c', 'user.name=' + BOT_NAME, '-c', 'user.email=' + BOT_EMAIL,
+        'commit', '-q', '-m', commit_message(p), '--', CONTAINERFILE, MIRROR_TEST,
+        cwd=root)
+    git('push', '-q', 'origin', 'HEAD:refs/heads/' + new_branch, cwd=root)
+    path = _write_body(body(p, upstream.url))
     try:
-        if number and published_target == p.target:
-            # Same target: keep the checklist and gate results a reviewer
-            # recorded in the body.
-            log('#%s already targets %s; body left as recorded' % (number, p.target))
-        elif number:
-            gh('pr', 'edit', number, '-R', repo, '--title', title(p.target),
-               '--body-file', f.name)
-            gh('pr', 'comment', number, '-R', repo, '--body',
-               'The bump target moved from `%s` to `%s`. The checklist and gates '
-               'were reset: results recorded before applied to the previous target.'
-               % (published_target or 'unknown', p.target))
-            log('updated #%s to %s' % (number, p.target))
-        else:
-            gh('pr', 'create', '-R', repo, '--base', base, '--head', branch,
-               '--title', title(p.target), '--body-file', f.name)
-            log('opened a bump pull request to %s' % p.target)
+        url = gh('pr', 'create', '-R', repo, '--base', base, '--head', new_branch,
+                 '--title', title(p.target), '--body-file', path).strip()
     finally:
-        os.unlink(f.name)
+        os.unlink(path)
+    log('opened %s for %s' % (url, p.target))
+    if old:
+        gh('pr', 'close', number, '-R', repo, '--delete-branch', '--comment',
+           'Superseded by %s, which targets `%s`. The checklist and gate results '
+           'recorded here applied to `%s` and must be redone there.'
+           % (url, p.target, old['target']))
+        log('closed #%s as superseded' % number)
     return p
 
 
@@ -402,7 +444,8 @@ def main(argv=None):
     p_sync.add_argument('--sha', default='')
     p_sync.add_argument('--repo', required=True)
     p_sync.add_argument('--base', default='main')
-    p_sync.add_argument('--branch', default=BRANCH)
+    p_sync.add_argument('--branch', default=BRANCH,
+                        help='prefix of the per-target bump branches')
     args = parser.parse_args(argv)
     sha = args.sha.strip() or None
     try:
