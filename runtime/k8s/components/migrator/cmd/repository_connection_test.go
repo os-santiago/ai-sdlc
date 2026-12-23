@@ -134,3 +134,25 @@ func TestRepositoryConnectionAgainstRealDatabase(t *testing.T) {
 		t.Fatal("the newest connected row does not name the rebind")
 	}
 }
+
+// The rotation tests' stubbed migrator (tools/fixtures/rotation_fake_tools.py)
+// connects only policies this command would accept: their policy fixture,
+// with the repositories, environment, autonomy, freeze and project digest
+// they substitute, must pass authority.Policy.Validate.
+func TestRotationPolicyFixtureIsValid(t *testing.T) {
+	raw, err := os.ReadFile("../../../../../tools/fixtures/rotation_policy.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, repository := range []string{"os-santiago/quarkus-super-heroes", "os-santiago/ai-sdlc-eval-go-20261222a", "os-santiago/other"} {
+		var policy authority.Policy
+		if err := authority.DecodeStrict(raw, &policy); err != nil {
+			t.Fatal(err)
+		}
+		policy.Repository, policy.Environment, policy.Autonomy, policy.Freeze = repository, "ai-sdlc-production", "auto-merge-low", false
+		policy.ProjectSHA256 = strings.Repeat("d", 64)
+		if err := policy.Validate(); err != nil {
+			t.Fatal(repository, err)
+		}
+	}
+}

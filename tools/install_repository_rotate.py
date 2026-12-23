@@ -62,6 +62,7 @@ import tempfile
 import urllib.parse
 
 import github_client
+import install_options
 import install_repository_drain as repository_drain
 import install_rotation
 import project_install
@@ -216,14 +217,18 @@ def read_intent(state):
 
 
 @contextlib.contextmanager
-def rotation_lock(state):
-    private_dir(state)
+def rotation_lock(state, private=True):
+    """The installation's rotation lock (non-blocking). private=False is the
+    plain local run's hold: it takes the same lock in the state directory the
+    installer created, without the rotation's own private-directory check."""
+    if private:
+        private_dir(state)
     fd = os.open(Path(state) / LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Refused('Another repository rotation of this installation is running') from None
+            raise Refused('A repository rotation or installer run of this installation is running') from None
         yield
     finally:
         os.close(fd)
@@ -448,6 +453,17 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
                       + ' or ' + home.split('/')[0] + '/' + EVAL_PREFIX + '*')
     if target == source:
         raise Refused('The installation already serves ' + target)
+    # A built-in reference home has no project manifest to return to
+    # (project_install.REFERENCES): rotating away would strand the
+    # installation on the evaluation repository, so it is refused up front.
+    if home.lower() in project_install.REFERENCES:
+        raise Refused('Repository rotation is refused for a built-in reference installation (' + home + '): it has no '
+                      'project manifest to rotate back to')
+    # --project-manifest needs the verification profile; refusing here keeps
+    # a profile the installer would reject in phase 4 from stranding a drained
+    # installation.
+    if adapter.options.get('--profile', install_options.BY_FLAG['--profile'].value) != 'verification':
+        raise Refused('Repository rotation needs the verification profile: a project manifest is only accepted with it')
     try:
         manifest = project_install.load(manifest_path, target)
     except ValueError as error:
@@ -818,11 +834,17 @@ class Rotation:
         write_state(self.state / INTENT, self.intent)
 
 
-def local_gate(state, args):
+def local_gate(state, args, stack=None):
     """install.py local: the Rotation under --rotation-intent, or None.
     Refuses a plain local run while a rotation is interrupted, and an intent
-    that is not this state's live one in phase 4 or 5."""
+    that is not this state's live one in phase 4 or 5. stack (an ExitStack):
+    a plain local run holds the rotation lock for its whole run, so a
+    rotation cannot start under it and it cannot start under a running
+    rotation (whose own installer run, under --rotation-intent, is inside
+    the rotation's lock)."""
     token = getattr(args, 'rotation_intent', None)
+    if token is None and args.command == 'local' and stack is not None:
+        stack.enter_context(rotation_lock(state, private=False))
     intent = read_intent(state)
     if token is None:
         if intent is not None and args.command == 'local':
@@ -936,6 +958,14 @@ def local_adapter(config_path, extra=()):
 
     def variant(target, manifest, home):
         document = install_config.rotation_variant(config, target, manifest, home)
+        # The installer's own contract, checked at plan time on a private copy.
+        with tempfile.TemporaryDirectory() as scratch:
+            checked = Path(scratch) / 'variant.json'
+            checked.write_text(json.dumps(document))
+            try:
+                install_config.load(checked)
+            except ValueError as error:
+                raise Refused('The rotation variant is not a valid installation: ' + str(error)) from None
         flags_ = {flags[key]: value for key, value in config.items() if key in flags}
         return document, install_rotation.rotation_variant(flags_, target, manifest, home)
 

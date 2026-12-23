@@ -1253,14 +1253,14 @@ class HardeningTests(Base):
             oc.ensure(credential)
         self.assertGreaterEqual(oc.MIN_USABLE_SECONDS, 4 * 3600)
 
-    def test_status_and_down_plan_are_read_only(self):
+    def test_status_down_plan_and_rotate_plan_are_read_only(self):
         config, credential, _ = self.bootstrap()
         self.api.now += 4 * DAY  # renewal due
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in credential.directory.iterdir()}
         calls = len(self.api.calls)
         err = io.StringIO()
         with redirect_stderr(err):
-            for action, plan in (('status', False), ('down', True)):
+            for action, plan in (('status', False), ('down', True), ('rotate', True)):
                 effective = up.activate_operator_credential(config, SimpleNamespace(action=action, plan=plan,
                                                                                     config=self.config_path),
                                                             {'kubectl': 'kubectl'}, self.api)

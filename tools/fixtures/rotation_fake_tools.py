@@ -105,7 +105,11 @@ def podman(state, args):
     if operation == 'record-repository-connection':
         policy = json.loads(request['policyJSON'])
         config = json.loads(request['intakeConfigJSON'])
-        if config['repository'] != policy['repository']:
+        # The real command validates the policy first (authority.Policy.Validate):
+        # mirror its structural refusal of a policy with no keys, grants or
+        # project binding, so a malformed request never "connects" here.
+        if (not policy.get('keys') or not policy.get('grants') or len(policy.get('projectSHA256', '')) != 64
+                or config['repository'] != policy['repository']):
             sys.stderr.write('Error: repository connection denied\n')
             raise SystemExit(1)
         row = {'repository': policy['repository'], 'authorityRevision': 'a' * 64, 'projectSHA256': policy['projectSHA256'],

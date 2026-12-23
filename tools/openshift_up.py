@@ -1686,7 +1686,8 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     config = load(args.config, 'up')
     installer = installer or run_installer
     binaries = binaries or cluster_tools(False)
-    config = activate_operator_credential(config, argparse.Namespace(action='rotate', config=args.config), binaries, runner)
+    config = activate_operator_credential(config, argparse.Namespace(action='rotate', config=args.config, plan=args.plan),
+                                         binaries, runner)
     options = install_section_options(config)
 
     def adapter(bound):
@@ -1698,7 +1699,10 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
             return document, install_rotation.rotation_variant(options, target, manifest, home)
 
         def run_variant(document_path, token):
-            document = json.loads(Path(document_path).read_text())
+            # The variant was written by the session that validated it; on
+            # --resume that session's temporary kubeconfig is gone, so the
+            # run binds to this session's (the reviewed inputs are unchanged).
+            document = dict(json.loads(Path(document_path).read_text()), kubeconfig=bound['kubeconfig'])
             result = installer(installer_args(document, 'local') + ['--rotation-intent', token])
             if result.returncode != 0:
                 raise ValueError('./install.sh local failed under the rotation (exit %d); resume once the cause is '
@@ -5199,8 +5203,9 @@ def activate_operator_credential(config, args, binaries, runner, sleep=time.slee
             report = operator_credential.bootstrap(credential, config['kubeconfig'], args.config,
                                                    recorded_cluster_uid(config), sleep=sleep, clock=clock)
     else:
-        # status and down --plan are read-only: no TokenRequest, no write.
-        read_only = args.action == 'status' or (args.action == 'down' and getattr(args, 'plan', False))
+        # status, down --plan and repository rotate --plan are read-only: no
+        # TokenRequest, no write.
+        read_only = args.action == 'status' or (args.action in ('down', 'rotate') and getattr(args, 'plan', False))
         report = operator_credential.ensure(credential, args.config, read_only=read_only)
     print(json.dumps({'operatorCredential': report}, indent=2), file=sys.stderr, flush=True)
     return dict(config, kubeconfig=str(credential.kubeconfig))

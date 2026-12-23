@@ -717,7 +717,11 @@ installation at another repository, with `--plan` (read-only, deterministic) and
 
 - **Shared base:** `tools/install_repository_rotate.py` runs every phase and every refusal. Each phase is recorded
   in the intent file `<state>/repository-rotation.json` before the next starts. An interrupted rotation refuses a
-  new one, and a plain `local` run, until `--resume --confirm <its digest>`.
+  new one, and a plain `local` run, until `--resume --confirm <its digest>`. A plain `local` run holds the same
+  lock (`<state>/repository-rotation.lock`) for its whole run, so a rotation and an installer run never overlap.
+  The plan refuses a profile other than `verification` (a project manifest needs it) and a built-in reference home
+  (`os-santiago/homedir`, `os-santiago/saferus`, which have no manifest to rotate back to). The local overlay also
+  checks the variant against the installer's own contract (`install_config.load`) before any effect.
   - Phase 0 (validate) changes nothing in the cluster. It checks the target name strictly and against the allowlist:
     the recorded home repository (`<state>/repository-home.json`, written once from the served repository) or
     `<home owner>/ai-sdlc-eval-*`. No input widens it. It refuses a source-reader Secret of another repository and

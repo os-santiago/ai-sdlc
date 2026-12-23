@@ -1761,7 +1761,7 @@ def _main(argv, stack):
     # Before any effect: a plain local run is refused while a repository
     # rotation is interrupted, and --rotation-intent binds this run to it.
     import install_repository_rotate
-    rotation = install_repository_rotate.local_gate(state, args)
+    rotation = install_repository_rotate.local_gate(state, args, stack)
     if args.platform != 'openshift':
         openshift_install.refuse_other_platform(state)
     provider = args.provider

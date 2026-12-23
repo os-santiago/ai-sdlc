@@ -64,10 +64,15 @@ def credential(repository, actor=7, login='operator'):
                        'actorID': actor, 'actorLogin': login, 'token': TOKEN}, sort_keys=True)
 
 
+# A policy authority.Policy.Validate accepts (public keys and grants of
+# authority.Bootstrap); runtime/k8s/components/migrator/cmd keeps it valid
+# for the substitutions below (TestRotationPolicyFixtureIsValid).
+POLICY_FIXTURE = json.loads((ROOT / 'tools/fixtures/rotation_policy.json').read_text())
+
+
 def policy(repository, project='d' * 64, environment=ENVIRONMENT):
-    return {'version': '1', 'repository': repository, 'environment': environment, 'autonomy': 'auto-merge-low',
-            'freeze': False, 'keys': {'intake-1': {'role': 'intake', 'value': 'public-intake'}}, 'grants': [],
-            'projectSHA256': project}
+    return dict(copy.deepcopy(POLICY_FIXTURE), repository=repository, environment=environment, autonomy='auto-merge-low',
+                freeze=False, projectSHA256=project)
 
 
 def intake_config(repository):
@@ -387,6 +392,22 @@ class PlanTests(RotationHarness):
 
 
 class RefusalTests(RotationHarness):
+    def test_a_profile_other_than_verification_is_refused_in_the_plan(self):
+        config = local_home(profile='candidate')
+        del config['projectManifest']
+        self.config = config
+        self.assert_refused('needs the verification profile')
+        self.assertIsNone(rotation.read_state(self.state / rotation.INTENT))
+
+    def test_a_built_in_reference_home_is_refused_in_the_plan(self):
+        reference = 'os-santiago/homedir'
+        config = local_home(repository=reference)
+        del config['projectManifest']
+        self.config = config
+        self.update(lambda c: c['configmaps']['ai-sdlc-authority']['data'].update(
+            {'policy.json': json.dumps(policy(reference), sort_keys=True)}))
+        self.assert_refused('built-in reference installation')
+
     def test_the_konflux_platform(self):
         with self.assertRaisesRegex(rotation.Refused, 'refused on konflux'):
             self.run_rotation(adapter=self.adapter(platform='konflux'), show_plan=True)
@@ -555,7 +576,18 @@ class DefenceInDepthTests(RotationHarness):
             rotation.migrator(adapter, 'inspect-repository-quiescence',
                               {'databaseURL': 'postgresql://ai_sdlc:x@127.0.0.1:1/x', 'repository': HOME})
 
-    def test_the_verify_phase_refuses_a_revision_the_rotation_did_not_install(self):
+    def test_the_stubbed_migrator_refuses_what_the_real_one_refuses(self):
+        # Keeps the double honest (TestRotationPolicyFixtureIsValid keeps the
+        # fixture valid for the real command): no grants, no connection.
+        adapter = self.adapter()
+        request = {'databaseURL': 'postgresql://ai_sdlc:x@127.0.0.1:15432/ai_sdlc', 'actor': rotation.ACTOR,
+                   'reason': 'r', 'intakeConfigJSON': intake_config(TARGET)}
+        self.assertEqual(rotation.migrator(adapter, 'record-repository-connection',
+                                           dict(request, policyJSON=json.dumps(policy(TARGET))))['repository'], TARGET)
+        with self.assertRaisesRegex(ValueError, 'migrator refused'):
+            rotation.migrator(adapter, 'record-repository-connection',
+                              dict(request, policyJSON=json.dumps(dict(policy(TARGET), grants=[]))))
+
         token = self.planned()['confirm']
         original = rotation.PHASE_FUNCTIONS['verify']
 
@@ -888,7 +920,29 @@ class LocalGateWiringTests(unittest.TestCase):
                     install.main(['local', '--cluster', 'rot', '--repository', HOME, '--profile', 'maintenance',
                                   '--rotation-intent', rotation.digest(plan)])
 
-    def test_the_repository_command_is_dispatched(self):
+    def test_a_plain_local_run_and_a_rotation_exclude_each_other(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            plain = SimpleNamespace(command='local', rotation_intent=None)
+            with contextlib.ExitStack() as stack:
+                self.assertIsNone(rotation.local_gate(state, plain, stack))
+                with self.assertRaisesRegex(rotation.Refused, 'installer run of this installation is running'):
+                    with rotation.rotation_lock(state):
+                        pass
+            with rotation.rotation_lock(state), contextlib.ExitStack() as stack:
+                with self.assertRaisesRegex(rotation.Refused, 'is running'):
+                    rotation.local_gate(state, plain, stack)
+
+    def test_install_local_holds_the_rotation_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'ai-sdlc' / 'rot'
+            with patch.dict(os.environ, {'XDG_STATE_HOME': directory}), \
+                 patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}), \
+                 patch.object(install, 'run', side_effect=self.render_only), \
+                 rotation.rotation_lock(state):
+                with self.assertRaisesRegex(rotation.Refused, 'is running'):
+                    install.main(['local', '--cluster', 'rot', '--repository', HOME, '--profile', 'maintenance'])
+
         with self.assertRaisesRegex(ValueError, 'Usage: ./install.sh repository rotate'):
             install.main(['repository', 'list'])
 
@@ -928,8 +982,14 @@ class OpenShiftOverlayTests(unittest.TestCase):
             def installer(argv, capture=False):
                 argvs.append(argv)
                 return SimpleNamespace(returncode=0)
+            activations = []
+
+            def activate(config, args, binaries, runner):
+                activations.append(args)
+                return config
             with patch.dict(os.environ, {'XDG_STATE_HOME': str(root / 'state')}), \
                  patch.object(rotation, 'rotate', fake_rotate), \
+                 patch.object(openshift_up, 'activate_operator_credential', activate), \
                  contextlib.redirect_stdout(io.StringIO()):
                 code = openshift_up.main(['repository', 'rotate', '--config', str(path), '--to', TARGET,
                                           '--project-manifest', str(manifest), '--plan'],
@@ -939,6 +999,8 @@ class OpenShiftOverlayTests(unittest.TestCase):
         self.assertEqual((adapter.platform, adapter.marker), ('openshift', openshift_install.MARKER))
         self.assertEqual(adapter.kubectl[1:5], ['--kubeconfig', str(kubeconfig), '--context', config['context']])
         self.assertTrue(seen['show_plan'])
+        # --plan activates the operator credential read-only (no renewal).
+        self.assertEqual([(a.action, a.plan) for a in activations], [('rotate', True)])
         # production.* travels untouched in the document, and only the
         # installer runs (once): never up's production role.
         self.assertEqual({k: v for k, v in seen['document']['production'].items() if k != 'bootstrap'},
@@ -948,6 +1010,46 @@ class OpenShiftOverlayTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--repository') + 1], TARGET)
         self.assertFalse([a for a in argv if a.startswith('--delivery') or a.startswith('--vulnerability-intake')])
         self.assertFalse(set(install_rotation.DELIVERY_FLAGS) & set(seen['variant'].options))
+
+
+    def test_a_resumed_installer_run_binds_this_session_kubeconfig(self):
+        import openshift_up
+        import test_install_rotation
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kubeconfig = root / 'kubeconfig'
+            kubeconfig.write_text('{}')
+            config = test_install_rotation.openshift_home()
+            config['kubeconfig'] = str(kubeconfig)
+            upstream = root / 'upstream.json'
+            upstream.write_text('{}')
+            config['install']['modelUpstream'] = str(upstream)
+            path = root / 'openshift.json'
+            path.write_text(json.dumps(config))
+            manifest = root / 'go.project.json'
+            manifest.write_text(json.dumps(eval_repos.fill(eval_repos.load_template('go'), TARGET)))
+            argvs = []
+
+            def fake_rotate(adapter, target, manifest_path, confirm, show_plan, resume, park, timeout):
+                document, _ = adapter.variant(target, Path(manifest_path).resolve(), HOME)
+                # Written by an earlier session whose temporary kubeconfig is gone.
+                document['kubeconfig'] = str(root / 'gone' / 'kubeconfig')
+                document_path = root / 'variant.json'
+                document_path.write_text(json.dumps(document))
+                adapter.install(document_path, 'f' * 64)
+                return {}
+
+            def installer(argv, capture=False):
+                argvs.append(argv)
+                return SimpleNamespace(returncode=0)
+            with patch.dict(os.environ, {'XDG_STATE_HOME': str(root / 'state')}), \
+                 patch.object(rotation, 'rotate', fake_rotate), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                openshift_up.main(['repository', 'rotate', '--config', str(path), '--to', TARGET,
+                                   '--project-manifest', str(manifest), '--plan'],
+                                  binaries={'kubectl': 'kubectl', 'helm': 'helm'}, installer=installer)
+        argv, = argvs
+        self.assertEqual(argv[argv.index('--kubeconfig') + 1], str(kubeconfig))
 
 
 class LocalOverlayTests(unittest.TestCase):
@@ -967,7 +1069,19 @@ class LocalOverlayTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_the_adapter_binds_the_kind_installation(self):
+    def test_the_local_variant_is_checked_against_the_installer_contract(self):
+        import install_config
+        adapter = rotation.local_adapter(self.config, ('--github-auth', 'gh-cli'))
+        original = install_config.rotation_variant
+
+        def candidate(*args, **kwargs):
+            return dict(original(*args, **kwargs), profile='candidate')
+        with patch.object(install_config, 'rotation_variant', candidate), \
+             self.assertRaisesRegex(rotation.Refused, 'not a valid installation'):
+            adapter.variant(TARGET, self.manifest.resolve(), HOME)
+        document, _ = adapter.variant(TARGET, self.manifest.resolve(), HOME)
+        self.assertEqual(document['repository'], TARGET)
+
         adapter = rotation.local_adapter(self.config, ('--github-auth', 'gh-cli'))
         state = self.root / 'state' / 'ai-sdlc' / 'rot'
         self.assertEqual((adapter.platform, adapter.cluster, adapter.state, adapter.marker), ('kind', 'rot', state, 'ownership.json'))
