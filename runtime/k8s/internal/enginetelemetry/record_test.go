@@ -249,6 +249,10 @@ func TestSummarizeTakesIdentityAndReasonFromTheDecidingRun(t *testing.T) {
 	if m := Summarize(Record{Runs: []Run{missing, forged}}, "none"); m.Status != AttemptTampered || m.Reason != ReasonInvalid {
 		t.Fatalf("got %s/%s", m.Status, m.Reason)
 	}
+	held := Run{Status: StatusTampered, Reason: ReasonHeldOpen}
+	if m := Summarize(Record{Runs: []Run{forged, held}}, "none"); m.Status != AttemptTampered || m.Reason != ReasonInvalid {
+		t.Fatalf("the first tampered run's reason must win: %s/%s", m.Status, m.Reason)
+	}
 	if m := Summarize(Record{Runs: []Run{validRun(t, nil), missing}, RunsDropped: 2}, "none"); m.Status != AttemptPartial || m.Reason != ReasonNoLine {
 		t.Fatalf("got %s/%s", m.Status, m.Reason)
 	}

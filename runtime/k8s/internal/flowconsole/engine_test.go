@@ -2,6 +2,9 @@ package flowconsole
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -241,5 +244,45 @@ func TestEngineTotalsSaturate(t *testing.T) {
 	}
 	if totals.ModelCalls != top || totals.ToolCalls != top || totals.MCPCalls != top || totals.UsageInput != top || totals.UsageOutput != top || totals.ModelWaitMs != top || totals.TotalMs != top {
 		t.Fatalf("%+v", totals)
+	}
+}
+
+// A lane whose only retained events are engine self-reports (the hub evicted
+// the rest) has no flow: FactoryLane reports it not found, and
+// /api/factory?lane= answers 404 instead of failing; the lane with its other
+// events still reads, with its engine block.
+func TestAnEngineOnlyLaneIsNotFound(t *testing.T) {
+	j, base := engineJournal(true)
+	events := Derive(j, DeriveOptions{})
+	var engines []flowevent.Event
+	for _, e := range events {
+		if engineEvent(e) {
+			engines = append(engines, e)
+		}
+	}
+	if len(engines) == 0 {
+		t.Fatal("no engine event")
+	}
+	lane := engines[0].Lane()
+	now := base.Add(time.Hour)
+	if _, found := FactoryLane(engines, lane, Status{}, now, DeriveOptions{}); found {
+		t.Fatal("an engine-only lane has a flow")
+	}
+	flow, found := FactoryLane(events, lane, Status{}, now, DeriveOptions{})
+	if !found || len(flow.Flow.Engine) != 2 {
+		t.Fatalf("the lane did not read: %v %+v", found, flow.Flow.Engine)
+	}
+	hub := NewHub(1000, "journal")
+	hub.Publish(engines)
+	hub.SetStatus(Status{Source: "journal", Healthy: true, ObservedAt: now, Window: "24h0m0s"})
+	server := httptest.NewServer((&Server{Hub: hub}).Handler())
+	defer server.Close()
+	resp, err := http.Get(server.URL + "/api/factory?lane=" + url.QueryEscape(lane))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status %d", resp.StatusCode)
 	}
 }

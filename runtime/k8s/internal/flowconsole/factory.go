@@ -1995,18 +1995,25 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 
 // FactoryLane is the factory flow of one lane (flowevent.Event.Lane) over
 // events, with the window of that lane's events, or false when no retained
-// event belongs to it.
+// event other than an engine self-report belongs to it: a lane whose only
+// retained events are engine self-reports (the hub evicted the rest) has no
+// flow, as FactoryFor derives none from them.
 func FactoryLane(events []flowevent.Event, lane string, status Status, now time.Time, options DeriveOptions) (FactoryFlowDocument, bool) {
 	var own []flowevent.Event
+	flow := false
 	for _, e := range events {
 		if e.Lane() == lane {
 			own = append(own, e)
+			flow = flow || !engineEvent(e)
 		}
 	}
-	if len(own) == 0 {
+	if !flow {
 		return FactoryFlowDocument{}, false
 	}
 	doc := FactoryFor(own, status, now, options)
+	if len(doc.Flows) == 0 {
+		return FactoryFlowDocument{}, false
+	}
 	return FactoryFlowDocument{Version: FactoryVersion, Window: doc.Window, OuterLoop: doc.OuterLoop, Flow: doc.Flows[0]}, true
 }
 
