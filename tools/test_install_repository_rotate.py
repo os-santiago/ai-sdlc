@@ -1365,9 +1365,9 @@ class RestoreTests(RotationHarness):
         (self.state / openshift_install.MARKER).write_text(json.dumps({'clusterUID': UID}))
         self.assertEqual(rotation.served_repository(self.state), TARGET)
 
-    def test_a_pre_1644_intent_resumes_with_the_disconnect(self):
-        # An intent written by #1643 (no phases in its plan) interrupted
-        # before verify of an eval -> eval rotation still disconnects.
+    def resume_pre_1644_intent(self, shape):
+        # An intent written by #1643 interrupted before verify of an
+        # eval -> eval rotation still disconnects.
         self.confirmed()
         self.push[SECOND] = True
         second = self.root / 'go-b.project.json'
@@ -1376,7 +1376,7 @@ class RestoreTests(RotationHarness):
         with ResumeTests.crash_at(self, 'disconnect', False), self.assertRaises(Crash):
             self.run_rotation(target=SECOND, manifest=second, confirm=token)
         intent = rotation.read_intent(self.state)
-        intent['plan'].pop('phases')
+        shape(intent['plan'])
         intent['phase'] = 'verify'
         old, intent['planDigest'] = intent['planDigest'], rotation.digest(intent['plan'])
         rotation.write_state(self.state / rotation.INTENT, intent)
@@ -1388,6 +1388,36 @@ class RestoreTests(RotationHarness):
         result = self.run_rotation(target=SECOND, manifest=second, resume=True, confirm=intent['planDigest'])
         self.assertEqual(result['disconnected']['repository'], TARGET)
         self.assertEqual(result['target'], SECOND)
+
+    def test_a_pre_1644_intent_without_phases_resumes_with_the_disconnect(self):
+        self.resume_pre_1644_intent(lambda plan: (plan.pop('phases'), plan.pop('restore')))
+
+    def test_a_1678_intent_naming_its_seven_phases_resumes_with_the_disconnect(self):
+        # The exact shape #1678's plan() wrote: 'phases': list(PHASES) with
+        # the seven pre-#1644 phases (equal to FROM_HOME_PHASES), no restore.
+        def shape(plan):
+            plan.pop('restore')
+            plan['phases'] = ['validate', 'snapshot', 'drain', 'credentials', 'identities', 'upgrade', 'verify']
+        self.resume_pre_1644_intent(shape)
+
+    def test_pre_1644_plans_are_recognized_only_where_they_lack_the_disconnect(self):
+        seven = list(rotation.PRE_1644_PHASES)
+        self.assertEqual(tuple(seven), rotation.FROM_HOME_PHASES)
+        away = {'home': HOME, 'source': {'repository': TARGET}}
+        at_home = {'home': HOME, 'source': {'repository': HOME}}
+        self.assertTrue(rotation.pre_1644_plan(dict(away, phases=seven)))
+        self.assertTrue(rotation.pre_1644_plan(dict(away)))
+        self.assertTrue(rotation.pre_1644_plan(dict(at_home)))
+        self.assertEqual(rotation.intent_phases({'plan': dict(away, phases=seven)}), rotation.PHASES)
+        self.assertEqual(rotation.intent_phases({'plan': dict(at_home, phases=seven)}), rotation.FROM_HOME_PHASES)
+        # A current plan from home, a current eval plan and a restore keep their phases.
+        self.assertFalse(rotation.pre_1644_plan(dict(at_home, phases=seven, restore=None)))
+        self.assertFalse(rotation.pre_1644_plan(dict(away, phases=list(rotation.PHASES), restore=None)))
+        self.assertFalse(rotation.pre_1644_plan(dict(away, phases=seven, restore={'home': HOME})))
+        self.assertEqual(rotation.intent_phases({'plan': dict(away, phases=seven, restore={'home': HOME})}),
+                         rotation.FROM_HOME_PHASES)
+        with self.assertRaisesRegex(rotation.Refused, 'Unsupported rotation intent'):
+            rotation.intent_phases({'plan': dict(away, restore={'home': HOME})})
 
     def test_a_rotation_and_an_evaluation_run_exclude_each_other(self):
         import kit
