@@ -3,8 +3,10 @@ package enginetelemetry
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -231,5 +233,57 @@ func TestWriteRecordReplacesPlantedEntriesAndReadRecordRefusesSpecialFiles(t *te
 	}
 	if err := WriteRecord(runLink, r); err == nil {
 		t.Fatal("wrote through a symlinked run directory")
+	}
+}
+
+// The engine identity is the latest valid run's, both fields together, even
+// when that run reported none; the reason is that of the run whose status
+// the attempt takes.
+func TestSummarizeTakesIdentityAndReasonFromTheDecidingRun(t *testing.T) {
+	anonymous := validRun(t, func(s *Summary) { s.Engine.Version, s.Engine.Revision = nil, nil })
+	if m := Summarize(Record{Runs: []Run{validRun(t, nil), anonymous}}, "none"); m.EngineVersion != "" || m.EngineRevision != "" {
+		t.Fatalf("identity kept from an earlier run: %q %q", m.EngineVersion, m.EngineRevision)
+	}
+	missing := Run{Status: StatusUnavailable, Reason: ReasonNoLine}
+	forged := Run{Status: StatusTampered, Reason: ReasonInvalid}
+	if m := Summarize(Record{Runs: []Run{missing, forged}}, "none"); m.Status != AttemptTampered || m.Reason != ReasonInvalid {
+		t.Fatalf("got %s/%s", m.Status, m.Reason)
+	}
+	if m := Summarize(Record{Runs: []Run{validRun(t, nil), missing}, RunsDropped: 2}, "none"); m.Status != AttemptPartial || m.Reason != ReasonNoLine {
+		t.Fatalf("got %s/%s", m.Status, m.Reason)
+	}
+}
+
+// Runs with distinct tool names merge into at most MaxTools names, the rest
+// folded into _other, with every count kept.
+func TestSummarizeFoldsTheMergedToolsToTheBound(t *testing.T) {
+	var r Record
+	var want int64
+	for run := 0; run < MaxRuns; run++ {
+		r.Add(validRun(t, func(s *Summary) {
+			s.Tools.ByTool = map[string]ToolCounts{"_mcp": {OK: 1}}
+			for i := 0; len(s.Tools.ByTool) < MaxTools; i++ {
+				s.Tools.ByTool[fmt.Sprintf("t%d_%060d", run, i)] = ToolCounts{OK: 1, Error: 1, Refused: 1}
+			}
+		}))
+		want += 1 + 3*(MaxTools-1)
+	}
+	m := Summarize(r, "none")
+	if len(m.ByTool) != MaxTools || m.MCPCalls != MaxRuns {
+		t.Fatalf("%d names, %d mcp", len(m.ByTool), m.MCPCalls)
+	}
+	var got int64
+	for name, c := range m.ByTool {
+		if !ToolNameAllowed(name) {
+			t.Fatal("name", name)
+		}
+		got += c.OK + c.Error + c.Refused
+	}
+	raw, _ := json.Marshal(m.ByTool)
+	if got != want || m.ByTool["_other"].OK == 0 || len(raw) > 16384 {
+		t.Fatalf("counts %d want %d, %d bytes", got, want, len(raw))
+	}
+	if again := Summarize(r, "none"); !reflect.DeepEqual(again.ByTool, m.ByTool) {
+		t.Fatal("folding is not deterministic")
 	}
 }

@@ -57,12 +57,18 @@ func engineAttributes(e *store.FlowEngine) map[string]string {
 	if reported == "" {
 		reported = engineUnreported
 	}
+	// Without a valid run there is no usage or time to show, only zeros:
+	// they are omitted, and the counts keep the runs seen.
+	usage, timing := "", ""
+	if e.ValidRuns > 0 {
+		usage = packCounts(engineUsageKeys, e.PromptTokens, e.CompletionTokens, e.Cached, e.MaxRequestBytes)
+		timing = packCounts(engineTimeKeys, e.ModelWaitMs, e.RunMs, e.TotalMs)
+	}
 	return attrs("status", e.Status, "reason", e.Reason, "revision", revision, AttributeEngineExit, strings.ReplaceAll(e.ExitKind, "_", "-"),
 		AttributeEngineBudget, reported+"."+e.LauncherBudget+"."+e.BudgetAgreement,
 		AttributeEngineCounts, packCounts(engineCountKeys, int64(e.Runs), int64(e.ValidRuns), e.Iterations, e.ModelCalls, e.FailedModelCalls,
 			e.ToolCalls, e.ToolOK, e.ToolErrors, e.ToolRefused, e.MCPCalls, e.RefusedWrites, e.Files),
-		AttributeEngineUsage, packCounts(engineUsageKeys, e.PromptTokens, e.CompletionTokens, e.Cached, e.MaxRequestBytes),
-		AttributeEngineTime, packCounts(engineTimeKeys, e.ModelWaitMs, e.RunMs, e.TotalMs))
+		AttributeEngineUsage, usage, AttributeEngineTime, timing)
 }
 
 func packCounts(keys []string, values ...int64) string {
@@ -151,7 +157,8 @@ type FactoryEngineTime struct {
 // FactoryEngineTotals are the window's engine self-reports over every
 // flow's attempts: how many attempts carry one per status, how often the
 // reported budget agreed with the launcher's, and the totals of the counts
-// the valid and partial attempts reported. SelfReported is always true.
+// every attempt's valid runs reported (a tampered attempt's valid runs
+// included). SelfReported is always true.
 type FactoryEngineTotals struct {
 	SelfReported bool           `json:"selfReported"`
 	Attempts     int            `json:"attempts"`
@@ -203,7 +210,7 @@ func (t *FactoryEngineTotals) add(e FactoryEngine) {
 // form is left out on its own.
 func engineOf(e flowevent.Event) (FactoryEngine, bool) {
 	status := e.Attributes["status"]
-	if e.Stage != "execution" || e.Step != "engine" || !slices.Contains(attemptStatuses, status) {
+	if !engineEvent(e) || !slices.Contains(attemptStatuses, status) {
 		return FactoryEngine{}, false
 	}
 	out := FactoryEngine{SelfReported: true, Attempt: e.Attempt, Status: status}
@@ -260,6 +267,23 @@ func enginesOf(lane []flowevent.Event) []FactoryEngine {
 	for _, e := range lane {
 		if engine, ok := engineOf(e); ok {
 			out = append(out, engine)
+		}
+	}
+	return out
+}
+
+// engineEvent reports an execution/engine event: an engine self-report,
+// read only through enginesOf and never by a derivation of the flow.
+func engineEvent(e flowevent.Event) bool { return e.Stage == "execution" && e.Step == "engine" }
+
+// withoutEngine is events without the engine self-report events, so that no
+// figure, outcome, incident, window or timing derived from a flow depends
+// on them; the self-reports stay readable through enginesOf.
+func withoutEngine(events []flowevent.Event) []flowevent.Event {
+	out := make([]flowevent.Event, 0, len(events))
+	for _, e := range events {
+		if !engineEvent(e) {
+			out = append(out, e)
 		}
 	}
 	return out

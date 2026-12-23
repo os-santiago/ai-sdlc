@@ -60,7 +60,8 @@ type Read struct {
 	Bytes []byte
 	// EOF: every write end was closed.
 	EOF bool
-	// Overflow: more than MaxLineBytes bytes arrived; reading stopped.
+	// Overflow: more than MaxLineBytes bytes arrived; the rest was drained
+	// and discarded.
 	Overflow bool
 	// TimedOut: no EOF within the grace after SCC exited.
 	TimedOut bool
@@ -69,8 +70,8 @@ type Read struct {
 }
 
 // Collector reads a telemetry pipe concurrently with the run, so a writer
-// never waits on a full pipe, and stops at a bound: MaxLineBytes+1 bytes or
-// the grace after the run ended (Finish).
+// never waits on a full pipe: it keeps MaxLineBytes+1 bytes, drains the
+// rest, and stops at EOF or the grace after the run ended (Finish).
 type Collector struct {
 	r    *os.File
 	done chan struct{}
@@ -90,14 +91,17 @@ func (c *Collector) loop() {
 	buf := make([]byte, 4096)
 	for {
 		n, err := c.r.Read(buf)
-		if n > 0 {
-			if len(c.read.Bytes)+n > MaxLineBytes {
-				// Keep one byte past the bound to tell an oversize line
-				// apart from a full one; never keep reading.
-				c.read.Bytes = append(c.read.Bytes, buf[:MaxLineBytes+1-len(c.read.Bytes)]...)
-				c.read.Overflow = true
-				return
-			}
+		switch {
+		case n == 0 || c.read.Overflow:
+			// Past the bound the pipe is still drained, and discarded, so
+			// a writer that keeps writing never blocks on a full pipe and
+			// the self-report cannot hold up SCC's exit.
+		case len(c.read.Bytes)+n > MaxLineBytes:
+			// Keep one byte past the bound to tell an oversize line apart
+			// from a full one.
+			c.read.Bytes = append(c.read.Bytes, buf[:MaxLineBytes+1-len(c.read.Bytes)]...)
+			c.read.Overflow = true
+		default:
 			c.read.Bytes = append(c.read.Bytes, buf[:n]...)
 		}
 		switch {

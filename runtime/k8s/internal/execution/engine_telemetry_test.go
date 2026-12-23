@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -22,10 +23,16 @@ type reportingEnd struct {
 	*fakeEnd
 	record  *enginetelemetry.Record
 	reports int
+	// hang makes the read run until its context ends.
+	hang bool
 }
 
-func (e *reportingEnd) EngineTelemetry(context.Context) (enginetelemetry.Record, bool) {
+func (e *reportingEnd) EngineTelemetry(ctx context.Context) (enginetelemetry.Record, bool) {
 	e.reports++
+	if e.hang {
+		<-ctx.Done()
+		return enginetelemetry.Record{}, false
+	}
 	if e.record == nil {
 		return enginetelemetry.Record{}, false
 	}
@@ -130,6 +137,22 @@ func TestTheEngineSelfReportNeverGatesTheCapture(t *testing.T) {
 			}
 			return r
 		}(), "partial", "unknown"},
+		{"distinct tool names in every run", func() *enginetelemetry.Record {
+			r := &enginetelemetry.Record{}
+			for run := range enginetelemetry.MaxRuns {
+				r.Add(engineRecord(t, func(s *enginetelemetry.Summary) {
+					s.ExitCode, s.ExitKind, s.BudgetKind = 22, "budget_exceeded", "steps"
+					s.Tools.ByTool = map[string]enginetelemetry.ToolCounts{}
+					for i := 0; len(s.Tools.ByTool) < enginetelemetry.MaxTools; i++ {
+						s.Tools.ByTool[fmt.Sprintf("t%d_%060d", run, i)] = enginetelemetry.ToolCounts{OK: 1}
+					}
+				}).Runs[0])
+			}
+			if _, err := r.Encode(); err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}(), "valid", "agree"},
 		{"tampered", &enginetelemetry.Record{Version: enginetelemetry.RecordVersion, Runs: []enginetelemetry.Run{{Status: enginetelemetry.StatusTampered, Reason: enginetelemetry.ReasonMultiple}}}, "tampered", "unknown"},
 		{"no record", nil, "unavailable", "unknown"},
 	}
@@ -388,6 +411,38 @@ func TestEngineMetricsAreInsertOnlyAndReadOnlyByTheObserver(t *testing.T) {
 		}
 		tx.Rollback()
 	}
+	// A claim that lapsed while still claimed admits no insert either.
+	if _, err := f.Admin.Pool.Exec(`DELETE FROM execution_engine_metrics`); err != nil {
+		t.Fatal(err)
+	}
+	var until time.Time
+	if err := f.Admin.Pool.QueryRow(`SELECT claim_until FROM execution_requests WHERE id=$1`, l.durable.Claim.ID).Scan(&until); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{`ALTER TABLE execution_requests DISABLE TRIGGER USER`, `UPDATE execution_requests SET claim_until=clock_timestamp()-interval '1 second' WHERE id=$1`} {
+		args := []any{}
+		if strings.Contains(statement, "$1") {
+			args = append(args, l.durable.Claim.ID)
+		}
+		if _, err := f.Admin.Pool.Exec(statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rawInsert(pod) == nil {
+		t.Error("the worker inserted a self-report under a lapsed claim")
+	}
+	for _, statement := range []string{`UPDATE execution_requests SET claim_until=$2 WHERE id=$1`, `ALTER TABLE execution_requests ENABLE TRIGGER USER`} {
+		args := []any{}
+		if strings.Contains(statement, "$1") {
+			args = append(args, l.durable.Claim.ID, until)
+		}
+		if _, err := f.Admin.Pool.Exec(statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rawInsert(pod); err != nil {
+		t.Fatal("the restored claim refuses the insert", err)
+	}
 	if err := f.db.StopExecutionClaim(ctx, l.durable.Claim, "uncertain"); err != nil {
 		t.Fatal(err)
 	}
@@ -399,5 +454,18 @@ func TestEngineMetricsAreInsertOnlyAndReadOnlyByTheObserver(t *testing.T) {
 	}
 	if rawInsert(pod) == nil {
 		t.Fatal("the worker inserted a self-report under a stopped claim")
+	}
+}
+
+// A read that runs out of time still leaves the store room: the attempt is
+// recorded as no-record rather than left without a row.
+func TestATimedOutReadIsStoredAsNoRecord(t *testing.T) {
+	f, l, _, _, pod := exitedWorkerFixture(t)
+	candidatePrivileges(t, f.preparationFixture.fixture)
+	end := &reportingEnd{fakeEnd: &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64)}, hang: true}
+	recordEngineTelemetry(context.Background(), f.db, l, end, 0, time.Now().Add(engineTelemetryRoom+500*time.Millisecond))
+	row, ok := readEngineRow(t, f)
+	if !ok || end.reports != 1 || row.status != "unavailable" || row.reason != store.EngineMetricsNoRecord || row.hasRecord {
+		t.Fatalf("stored %v %+v", ok, row)
 	}
 }

@@ -93,7 +93,7 @@ func TestEvaluateAppliesTheConsumerContract(t *testing.T) {
 	}
 }
 
-func TestCollectorStopsAtTheBoundAndReadsWhileTheWriterRuns(t *testing.T) {
+func TestCollectorKeepsTheBoundAndDrainsWhileTheWriterRuns(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -109,15 +109,25 @@ func TestCollectorStopsAtTheBoundAndReadsWhileTheWriterRuns(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	// Past the bound the collector keeps draining: a writer that goes on
+	// far beyond the pipe capacity finishes before anyone calls Finish, so
+	// the self-report can never block SCC's exit.
 	go func() {
-		_, err := w.Write(bytes.Repeat([]byte("x"), 4*MaxLineBytes))
+		_, err := w.Write(bytes.Repeat([]byte("x"), 16*MaxLineBytes))
 		done <- err
 	}()
-	read := c.Finish(time.Second)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the writer blocked on a full pipe past the bound")
+	}
 	w.Close()
-	<-done
-	if !read.Overflow || len(read.Bytes) != MaxLineBytes+1 {
-		t.Fatalf("overflow %v after %d bytes", read.Overflow, len(read.Bytes))
+	read := c.Finish(time.Second)
+	if !read.Overflow || !read.EOF || len(read.Bytes) != MaxLineBytes+1 {
+		t.Fatalf("overflow %v eof %v after %d bytes", read.Overflow, read.EOF, len(read.Bytes))
 	}
 }
 

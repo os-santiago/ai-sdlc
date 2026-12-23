@@ -1830,7 +1830,15 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		staleWait = DefaultStaleWait
 	}
 	now = now.UTC()
-	list := append([]flowevent.Event(nil), events...)
+	// The engine self-reports (issue #1670) are read per lane on their own:
+	// the flow is derived from every other event, exactly as without them.
+	engines := map[string][]flowevent.Event{}
+	for _, e := range events {
+		if engineEvent(e) {
+			engines[e.Lane()] = append(engines[e.Lane()], e)
+		}
+	}
+	list := withoutEngine(events)
 	flowevent.Sort(list)
 	doc := FactoryDocument{Version: FactoryVersion, Failures: []FactoryFailure{}, Flows: []FactoryFlow{}, OuterLoop: options.OuterLoop,
 		Window: FactoryWindow{Now: now, Events: len(list), Source: status.Source, Span: status.Window, Truncated: status.Truncated},
@@ -1863,7 +1871,8 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		f.Milestones, f.Progress, f.Modules = progress(f, lane, options.OuterLoop)
 		f.Production = productionOf(f, options.OuterLoop)
 		f.ReviewFindings = reviewFindingsOf(f, lane)
-		f.Engine = enginesOf(lane)
+		flowevent.Sort(engines[k])
+		f.Engine = enginesOf(engines[k])
 		for _, e := range f.Engine {
 			doc.Engine.add(e)
 		}

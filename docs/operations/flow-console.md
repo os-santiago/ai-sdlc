@@ -1081,7 +1081,10 @@ classifies, stops or ranks a flow. Its attributes are:
   request in bytes, as `p10700.c120.x0.b38890`;
 - `engineTime`: model wait, run and total milliseconds, as `w500.r840.t853`.
 
-A value longer than 64 characters is omitted. `engineExit`, `engineBudget`,
+A value longer than 64 characters is omitted, and `engineUsage` and
+`engineTime` are omitted for an attempt without a valid run. These events
+feed only the engine blocks of `/api/factory`: the factory, work and funnel
+documents derive every other figure without them. `engineExit`, `engineBudget`,
 `engineCounts`, `engineUsage` and `engineTime` are v3 attributes added by
 #1670, so a console that predates them rejects a line carrying them.
 

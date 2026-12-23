@@ -26,6 +26,10 @@ func (e sessionEnd) EngineTelemetry(ctx context.Context) (enginetelemetry.Record
 // must have before its deadline; with less it is skipped.
 var engineTelemetryRoom = 2 * time.Second
 
+// engineStoreRoom is the part of that room kept for the store: the read
+// must end that long before the deadline.
+var engineStoreRoom = time.Second
+
 // launcherBudget is the budget the launcher's own exit code names (its
 // inference from its clocks, executor.budgetExitCode): authoritative, and
 // what the self-report's budgetKind is only compared with.
@@ -52,9 +56,13 @@ func recordEngineTelemetry(ctx context.Context, db *store.DB, l *Lifecycle, end 
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	// The read ends engineStoreRoom before the deadline, so a read that runs
+	// out of time still leaves the store room to record it as no-record.
+	readCtx, cancelRead := context.WithDeadline(ctx, deadline.Add(-engineStoreRoom))
+	defer cancelRead()
 	budget := launcherBudget(workerExit)
 	e := store.EngineMetrics{WorkerExitCode: workerExit}
-	if record, ok := reporter.EngineTelemetry(ctx); ok {
+	if record, ok := reporter.EngineTelemetry(readCtx); ok {
 		e.Record, e.Metrics = &record, enginetelemetry.Summarize(record, budget)
 	} else {
 		e.Metrics = enginetelemetry.Metrics{Status: enginetelemetry.AttemptUnavailable, Reason: store.EngineMetricsNoRecord, LauncherBudget: budget, Agreement: enginetelemetry.BudgetUnknown}

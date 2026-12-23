@@ -3,6 +3,7 @@ package flowconsole
 import (
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,7 +59,8 @@ func TestEngineSelfReportReachesTheFactoryMarkedSelfReported(t *testing.T) {
 	if !reflect.DeepEqual(engines[0].Attributes, want) || engines[0].Kind != flowevent.KindProgressed || engines[0].Diagnostic != "" || engines[0].Stage != "execution" {
 		t.Fatalf("engine event %+v", engines[0])
 	}
-	if engines[1].Attributes["status"] != "tampered" || engines[1].Attributes["reason"] != "exit-mismatch" || engines[1].Attributes["engineBudget"] != "unreported.none.unknown" {
+	if engines[1].Attributes["status"] != "tampered" || engines[1].Attributes["reason"] != "exit-mismatch" || engines[1].Attributes["engineBudget"] != "unreported.none.unknown" ||
+		engines[1].Attributes["engineCounts"] != "u1.v0.i0.m0.f0.t0.o0.e0.r0.c0.w0.n0" || engines[1].Attributes["engineUsage"] != "" || engines[1].Attributes["engineTime"] != "" {
 		t.Fatalf("tampered event %+v", engines[1])
 	}
 	doc := Factory(events, Status{}, base.Add(time.Hour))
@@ -70,7 +72,8 @@ func TestEngineSelfReportReachesTheFactoryMarkedSelfReported(t *testing.T) {
 		a.Counts == nil || a.Counts.MCPCalls != 9 || a.Counts.ModelCalls != 40 || a.Usage == nil || a.Usage.Input != 120000 || a.Time == nil || a.Time.ModelWaitMs != 50000 || a.Revision != "abababababab" {
 		t.Fatalf("attempt 1 %+v", a)
 	}
-	if !b.SelfReported || b.Attempt != 2 || b.Status != "tampered" || b.Reason != "exit-mismatch" || b.BudgetKind != "" || b.LauncherBudget != "none" {
+	if !b.SelfReported || b.Attempt != 2 || b.Status != "tampered" || b.Reason != "exit-mismatch" || b.BudgetKind != "" || b.LauncherBudget != "none" ||
+		b.Counts == nil || b.Counts.Runs != 1 || b.Usage != nil || b.Time != nil {
 		t.Fatalf("attempt 2 %+v", b)
 	}
 	totals := doc.Engine
@@ -134,7 +137,7 @@ func TestEngineAttributesAreReadStrictly(t *testing.T) {
 	if _, read := parseCounts(engineTimeKeys, "w1.r2.t9007199254740992"); read {
 		t.Error("read a count beyond the bound")
 	}
-	huge := &store.FlowEngine{Status: enginetelemetry.AttemptValid, LauncherBudget: "none", BudgetAgreement: "agree", ModelWaitMs: 1<<53 - 1, RunMs: 1<<53 - 1, TotalMs: 1<<53 - 1,
+	huge := &store.FlowEngine{Status: enginetelemetry.AttemptValid, Runs: 1, ValidRuns: 1, LauncherBudget: "none", BudgetAgreement: "agree", ModelWaitMs: 1<<53 - 1, RunMs: 1<<53 - 1, TotalMs: 1<<53 - 1,
 		Iterations: 1<<53 - 1, ModelCalls: 1<<53 - 1}
 	a := engineAttributes(huge)
 	if _, present := a["engineCounts"]; present {
@@ -142,5 +145,101 @@ func TestEngineAttributesAreReadStrictly(t *testing.T) {
 	}
 	if a["engineTime"] != "w9007199254740991.r9007199254740991.t9007199254740991" || a["engineBudget"] != "unreported.none.agree" {
 		t.Errorf("%+v", a)
+	}
+}
+
+// withEngineEvents adds one execution/engine event per execution attempt of
+// events: just before the attempt's last execution event (where the
+// controller writes it, before the stop or capture), and also one after the
+// whole history for an attempt still in flight.
+func withEngineEvents(t *testing.T, events []flowevent.Event) []flowevent.Event {
+	t.Helper()
+	type key struct {
+		item    string
+		attempt int
+	}
+	last := map[key]flowevent.Event{}
+	var newest time.Time
+	for _, e := range events {
+		if e.Time.After(newest) {
+			newest = e.Time
+		}
+		if e.Stage == "execution" {
+			k := key{e.WorkItem, e.Attempt}
+			if prev, ok := last[k]; !ok || !e.Time.Before(prev.Time) {
+				last[k] = e
+			}
+		}
+	}
+	out := append([]flowevent.Event(nil), events...)
+	n := 0
+	for k, e := range last {
+		at := e.Time.Add(-time.Millisecond)
+		if e.Kind != flowevent.KindStoppedSafely && e.Kind != flowevent.KindCompleted && e.Kind != flowevent.KindFailed {
+			at = newest.Add(time.Second)
+		}
+		v := flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID("execution", flowevent.KindProgressed, "engine", k.item, strconv.Itoa(k.attempt)), Time: at,
+			Component: flowevent.ComponentOf("execution"), Repository: e.Repository, Issue: e.Issue, WorkItem: k.item, Attempt: k.attempt,
+			Stage: "execution", Step: "engine", Kind: flowevent.KindProgressed, Work: flowevent.Classify("execution", "engine"),
+			Attributes: map[string]string{"status": "valid", "engineBudget": "steps.none.disagree", "engineCounts": "u1.v1.i3.m3.f1.t4.o2.e1.r1.c1.w0.n1", "engineTime": "w1.r2.t3"}}
+		if err := v.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, v)
+		n++
+	}
+	if n == 0 {
+		t.Fatal("no execution attempt")
+	}
+	return out
+}
+
+// No figure derived from the flow depends on the engine self-reports: the
+// factory (outcomes, stations, incidents, lots, funnel, window), the work
+// split and the funnel are the same with one engine event per attempt,
+// placed before the terminal event or after an attempt still in flight,
+// once the engine blocks themselves are blanked.
+func TestNoDerivedFigureDependsOnTheEngineSelfReports(t *testing.T) {
+	end := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	plain := Synthetic(400, end)
+	with := withEngineEvents(t, plain)
+	now := end.Add(time.Minute)
+	for _, outer := range []bool{false, true} {
+		a := FactoryFor(with, Status{}, now, DeriveOptions{OuterLoop: outer})
+		b := FactoryFor(plain, Status{}, now, DeriveOptions{OuterLoop: outer})
+		if a.Engine.Attempts == 0 {
+			t.Fatal("no engine block read")
+		}
+		a.Engine = FactoryEngineTotals{}
+		b.Engine = FactoryEngineTotals{}
+		for i := range a.Flows {
+			a.Flows[i].Engine = nil
+		}
+		ra, _ := json.Marshal(a)
+		rb, _ := json.Marshal(b)
+		if string(ra) != string(rb) {
+			t.Fatalf("the factory (outer loop %v) depends on the engine self-reports", outer)
+		}
+	}
+	if wa, wb := Work(with), Work(plain); !reflect.DeepEqual(wa, wb) {
+		t.Fatalf("the work split depends on the engine self-reports: %+v vs %+v", wa.Overall, wb.Overall)
+	}
+	fa, _ := json.Marshal(Funnel(with, Status{}, now, FunnelFilter{}))
+	fb, _ := json.Marshal(Funnel(plain, Status{}, now, FunnelFilter{}))
+	if string(fa) != string(fb) {
+		t.Fatal("the funnel depends on the engine self-reports")
+	}
+}
+
+// Totals saturate at the self-report bound rather than wrap.
+func TestEngineTotalsSaturate(t *testing.T) {
+	top := int64(1<<53 - 1)
+	totals := newEngineTotals()
+	for range 2 {
+		totals.add(FactoryEngine{Status: "valid", Counts: &FactoryEngineCounts{ModelCalls: top, ToolCalls: top, MCPCalls: top},
+			Usage: &FactoryEngineUsage{Input: top, Output: top}, Time: &FactoryEngineTime{ModelWaitMs: top, TotalMs: top}})
+	}
+	if totals.ModelCalls != top || totals.ToolCalls != top || totals.MCPCalls != top || totals.UsageInput != top || totals.UsageOutput != top || totals.ModelWaitMs != top || totals.TotalMs != top {
+		t.Fatalf("%+v", totals)
 	}
 }

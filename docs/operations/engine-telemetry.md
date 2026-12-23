@@ -22,10 +22,15 @@ launcher's own inference from the worker's exit code stays authoritative.
   soon as SCC has started, so SCC and its descendants hold the only writers.
   SCC refuses a descriptor that equals its configuration descriptor or that
   is a pipe read end.
-- **Read.** The launcher reads the pipe concurrently while SCC runs, up to
-  32,769 bytes. After SCC exits it waits at most 2 seconds for end of file,
-  then stops reading and closes its end. A run cut by the launcher's own
-  context is killed with its process group, as before.
+- **Read.** The launcher reads the pipe concurrently while SCC runs. It
+  keeps the first 32,769 bytes and drains and discards the rest, so a writer
+  never blocks on a full pipe. After SCC exits, the collection waits at most
+  2 seconds for end of file, then stops reading and closes its end. That
+  wait runs in the background: the launcher decides the generation's exit
+  code, its budget classification and every continuation on its own clocks
+  first, and collects the runs' self-reports only after that decision. A run
+  cut by the launcher's own context is killed with its process group, as
+  before.
 - **Judgement per run** (`runtime/k8s/internal/enginetelemetry`). Exactly one
   newline-terminated line of at most 32,768 bytes is accepted, and only when
   it is valid against the pinned schema
@@ -72,9 +77,10 @@ controller observed:
     counted.
   - `unavailable`: there was no record, or no run was valid and none was
     tampered.
-  - `reason` holds the first non-valid run's reason. It is `runs-dropped`
-    when every kept run was valid but some were dropped, and `no-record`
-    when there was no record.
+  - `reason` comes from the run that set the status: the first tampered
+    run's reason for `tampered`, otherwise the first unavailable run's. It is
+    `runs-dropped` when every kept run was valid but some were dropped, and
+    `no-record` when there was no record.
 - **Totals over the valid runs only.** `iterations`, `model_calls`,
   `failed_model_calls`, `tool_calls`, `tool_ok`, `tool_errors`,
   `tool_refused`, `mcp_calls`, `refused_writes`, `prompt_tokens`,
@@ -82,11 +88,15 @@ controller observed:
   `total_ms` and `files_written`. Additions saturate at 2^53-1.
   `max_request_bytes` is a maximum, not a total. Per-tool outcomes are kept
   in `tools`, by registered tool name, with `_mcp`, `_unknown` and `_other`.
+  The attempt's merged names are bounded like one run's (51): `_mcp`,
+  `_unknown` and `_other` are kept, other names in sorted order while room
+  is left, and the rest are added to `_other`.
   Rewrite buckets are kept in `rewrites`.
 - **Facts from the last run.** `exit_kind`, `budget_kind`, `no_change_cause`
   and `error_class` come only from the last run, and only when it is valid
   and no run was dropped. `engine_version` and `engine_revision` come from
-  the latest valid run.
+  the latest valid run, both together, and are empty when that run reported
+  none.
 - **Budget.**
   - `launcher_budget` is the launcher's authoritative inference from the
     worker exit code: exit 25 is `steps`, exit 26 is `seconds`, anything
@@ -117,7 +127,11 @@ Attempts before the migration have no row.
   - `engineBudget`, written as `<reported>.<launcher>.<agreement>`;
   - `engineCounts`, `engineUsage` and `engineTime`.
 
-  See [flow console](flow-console.md#event-contract-ai-sdlcflow-eventv3).
+  `engineUsage` and `engineTime` are omitted when the attempt has no valid
+  run. See [flow console](flow-console.md#event-contract-ai-sdlcflow-eventv3).
+  The console reads these events only for the engine blocks below: every
+  other factory, work and funnel figure (outcomes, incidents, stations,
+  timings, windows) is derived without them.
 - **`/api/factory`.**
   - Each flow carries `engine`: one block per attempt that carries a
     self-report, each marked `"selfReported": true`, with the launcher's
@@ -136,6 +150,15 @@ Attempts before the migration have no row.
   cross-checks catch an inconsistent forgery (a wrong exit code, an
   impossible time, a second line, a held pipe), not a consistent one.
 - **Review generations.** Independent review runs are not covered yet.
+- **Attempts without a row.** The row is written under the attempt's live
+  claim. An attempt whose export fails has its claim stopped by the failed
+  effect, so it gets no row. So does a model-stopped attempt with less than
+  1 second of capture reserve left, or one whose claim lapses first.
+- **Inherited descriptor.** At the pin, SCC writes through a private copy
+  but leaves descriptor 4 open without close-on-exec, so its tool and MCP
+  children inherit the write end. A detached child that outlives SCC makes
+  the run `tampered`/`held-open`, and any child can write to it. Closing the
+  original descriptor is an sc-agent-cli follow-up.
 - **Engine identity.** The engine's identity is its self-reported revision.
   An attested engine digest is E3 (#1662).
 

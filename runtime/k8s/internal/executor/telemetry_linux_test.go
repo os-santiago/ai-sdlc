@@ -3,8 +3,11 @@ package executor
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -54,7 +57,12 @@ func runFake(t *testing.T, ctx context.Context, body string, record *enginetelem
 	}
 	defer c.file.Close()
 	env := []string{"PATH=/usr/bin:/bin", "WANT_CONFIG=" + string(want), "LINE=" + engineLine(t)}
-	return runTelemetered(ctx, "/bin/sh", t.TempDir(), env, []string{"-c", fakeSCC + body, "scc", "chat", "-yq"}, c.file, nil, record)
+	runs := &telemetryRuns{}
+	label, err := runTelemetered(ctx, "/bin/sh", t.TempDir(), env, []string{"-c", fakeSCC + body, "scc", "chat", "-yq"}, c.file, nil, runs)
+	for _, run := range runs.record().Runs {
+		record.Add(run)
+	}
+	return label, err
 }
 
 // The executor hands SCC a write-only pipe on descriptor 4 next to the
@@ -102,12 +110,23 @@ func TestTheExecutorRecordsTheEngineSelfReportOfEveryRun(t *testing.T) {
 // past SCC's exit: the launcher stops reading at its grace, records the run
 // as tampered (held-open), and returns SCC's own end unchanged.
 func TestAHeldOpenPipeIsBoundedAndTampered(t *testing.T) {
-	record := &enginetelemetry.Record{}
-	start := time.Now()
-	label, err := runFake(t, context.Background(), `printf '%s\n' "$LINE" >&4; setsid sleep 6 4>&4 >/dev/null 2>&1 & sleep 0.5; exit 0`, record)
-	if label != "exit:0" || err != nil {
-		t.Fatal(label, err)
+	want := SCCConfiguration(profileFixture(), nil)
+	c := &configCopy{want: want}
+	if err := c.refresh(); err != nil {
+		t.Fatal(err)
 	}
+	defer c.file.Close()
+	env := []string{"PATH=/usr/bin:/bin", "WANT_CONFIG=" + string(want), "LINE=" + engineLine(t)}
+	runs := &telemetryRuns{}
+	start := time.Now()
+	label, err := runTelemetered(context.Background(), "/bin/sh", t.TempDir(), env,
+		[]string{"-c", fakeSCC + `printf '%s\n' "$LINE" >&4; setsid sleep 6 4>&4 >/dev/null 2>&1 & sleep 0.5; exit 0`, "scc", "chat", "-yq"}, c.file, nil, runs)
+	// SCC's end returns without waiting for the held pipe: the launcher
+	// decides how the generation ended before the collection's grace.
+	if returned := time.Since(start); label != "exit:0" || err != nil || returned > enginetelemetry.DefaultGrace {
+		t.Fatal(label, err, returned)
+	}
+	record := runs.record()
 	if took := time.Since(start); took > enginetelemetry.DefaultGrace+3*time.Second {
 		t.Fatalf("the read was not bounded: %v", took)
 	}
@@ -134,20 +153,24 @@ func TestACancelledRunIsUnavailable(t *testing.T) {
 // A binary that does not start is recorded as not started; without a record
 // the launch is runObserved unchanged, with no extra descriptor or argument.
 func TestTelemetryNeverChangesTheLaunch(t *testing.T) {
-	record := &enginetelemetry.Record{}
+	runs := &telemetryRuns{}
 	c := &configCopy{want: []byte("{}")}
 	if err := c.refresh(); err != nil {
 		t.Fatal(err)
 	}
 	defer c.file.Close()
-	label, err := runTelemetered(context.Background(), "/nonexistent/scc", t.TempDir(), nil, nil, c.file, nil, record)
+	label, err := runTelemetered(context.Background(), "/nonexistent/scc", t.TempDir(), nil, nil, c.file, nil, runs)
+	record := runs.record()
 	if label != SCCStartFailed || err != ErrProcess || len(record.Runs) != 1 || record.Runs[0].Reason != enginetelemetry.ReasonNotStarted {
 		t.Fatal(label, err, record.Runs)
 	}
 	var out bytes.Buffer
 	label, err = runTelemetered(context.Background(), "/bin/sh", t.TempDir(), []string{"PATH=/usr/bin:/bin"},
-		[]string{"-c", `printf '%s|' "$@" >&2; cat /proc/self/fd/3 >&2`, "scc", "chat"}, c.file, &out, nil)
-	if label != "exit:0" || err != nil || out.String() != "chat|{}" {
+		[]string{"-c", `printf '%s|' "$@" >&2; cat /proc/self/fd/3 >&2; printf '|%s' "$(readlink /proc/self/fd/4 2>/dev/null)" >&2`, "scc", "chat"}, c.file, &out, nil)
+	// Descriptor 4, if present at all, is one this test process inherited
+	// (a CI runner's), never one the launch added.
+	inherited := inheritedDescriptor(t, 4)
+	if label != "exit:0" || err != nil || out.String() != "chat|{}|"+inherited {
 		t.Fatalf("launch without a record changed: %s %v %q", label, err, out.String())
 	}
 }
@@ -175,4 +198,27 @@ func TestTheRecordOfAGenerationReadsBack(t *testing.T) {
 	if m := enginetelemetry.Summarize(back, "none"); m.Status != enginetelemetry.AttemptPartial || m.ModelCalls != 4 {
 		t.Fatalf("%+v", m)
 	}
+}
+
+// inheritedDescriptor is where this process's descriptor fd points when a
+// child inherits it (it lacks close-on-exec), or "".
+func inheritedDescriptor(t *testing.T, fd int) string {
+	t.Helper()
+	info, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(info), "\n") {
+		if flags, ok := strings.CutPrefix(line, "flags:"); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(flags), 8, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n&syscall.O_CLOEXEC != 0 {
+				return ""
+			}
+		}
+	}
+	target, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	return target
 }

@@ -328,28 +328,31 @@ func Summarize(r Record, launcherBudget string) Metrics {
 		launcherBudget = "none"
 	}
 	m := Metrics{Runs: len(r.Runs) + r.RunsDropped, LauncherBudget: launcherBudget, Agreement: BudgetUnknown, ByTool: map[string]ToolCounts{}, Rewrites: map[string]int64{}}
+	// The reason is that of the first run with the status the attempt takes:
+	// its first tampered run, else its first unavailable one.
+	tamperedReason, unavailableReason := "", ""
 	tampered, unavailable := false, r.RunsDropped > 0
 	for i, run := range r.Runs {
 		switch run.Status {
 		case StatusTampered:
+			if !tampered {
+				tamperedReason = run.Reason
+			}
 			tampered = true
 		case StatusUnavailable:
+			if unavailableReason == "" {
+				unavailableReason = run.Reason
+			}
 			unavailable = true
 		}
 		if run.Status != StatusValid {
-			if m.Reason == "" {
-				m.Reason = run.Reason
-			}
 			continue
 		}
 		s := run.Summary
 		m.ValidRuns++
-		if s.Engine.Version != nil {
-			m.EngineVersion = *s.Engine.Version
-		}
-		if s.Engine.Revision != nil {
-			m.EngineRevision = *s.Engine.Revision
-		}
+		// The engine identity of the latest valid run, both fields from the
+		// same run, empty where it reported none.
+		m.EngineVersion, m.EngineRevision = deref(s.Engine.Version), deref(s.Engine.Revision)
 		m.Iterations = sat(m.Iterations, s.Iterations)
 		m.ModelCalls = sat(m.ModelCalls, s.StepCount)
 		m.FailedModelCalls = sat(m.FailedModelCalls, s.FailedSteps)
@@ -380,9 +383,15 @@ func Summarize(r Record, launcherBudget string) Metrics {
 			m.Agreement = agreement(*s, launcherBudget)
 		}
 	}
-	if m.Reason == "" && r.RunsDropped > 0 {
+	switch {
+	case tampered:
+		m.Reason = tamperedReason
+	case unavailableReason != "":
+		m.Reason = unavailableReason
+	case r.RunsDropped > 0:
 		m.Reason = ReasonRunsDropped
 	}
+	m.ByTool = foldTools(m.ByTool)
 	if c, ok := m.ByTool["_mcp"]; ok {
 		m.MCPCalls = sat(sat(c.OK, c.Error), c.Refused)
 	}
@@ -400,6 +409,47 @@ func Summarize(r Record, launcherBudget string) Metrics {
 		m.Status = AttemptValid
 	}
 	return m
+}
+
+// foldTools bounds an attempt's merged per-tool counts to MaxTools names,
+// as one run's are: the folded names _mcp, _unknown and _other are kept, the
+// other names in sorted order while room is left (one entry kept for
+// _other), and the rest are added to _other. Without it, runs with distinct
+// names could merge into more names than the store and the console admit.
+func foldTools(by map[string]ToolCounts) map[string]ToolCounts {
+	if len(by) <= MaxTools {
+		return by
+	}
+	names := make([]string, 0, len(by))
+	for name := range by {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := map[string]ToolCounts{}
+	for _, name := range []string{"_mcp", "_unknown", "_other"} {
+		if c, ok := by[name]; ok {
+			out[name] = c
+		}
+	}
+	other := out["_other"]
+	for _, name := range names {
+		if name == "_mcp" || name == "_unknown" || name == "_other" {
+			continue
+		}
+		_, hasOther := out["_other"]
+		room := MaxTools - len(out)
+		if !hasOther {
+			room--
+		}
+		c := by[name]
+		if room > 0 {
+			out[name] = c
+			continue
+		}
+		other.OK, other.Error, other.Refused = sat(other.OK, c.OK), sat(other.Error, c.Error), sat(other.Refused, c.Refused)
+		out["_other"] = other
+	}
+	return out
 }
 
 // agreement compares the last run's budgetKind with the launcher's
