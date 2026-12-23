@@ -69,7 +69,7 @@ func TestStrandingInspectionPreconditions(t *testing.T) {
 		return &closingInspector{fakeInspector{report: store.StrandingInspection{Candidates: []int{}, Superseding: []int{}}}}, nil
 	}
 	var out bytes.Buffer
-	for _, args := range [][]string{nil, {}, {"owner/repo", "x"}} {
+	for _, args := range [][]string{{"owner/repo", "x"}, nil, {}} {
 		if e := runStrandingInspectionWith(args, "postgres://component", &out, open); e == nil || opened != 0 || out.Len() != 0 {
 			t.Fatal("wrong arguments opened the database", args, e, opened)
 		}
