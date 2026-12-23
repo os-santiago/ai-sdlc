@@ -312,6 +312,23 @@ class HappyPathTests(RotationHarness):
         self.assertEqual(cluster['database']['connections'][-1]['actor'], 'repository-rotate')
         self.assert_no_sentinel()
 
+    def test_effects_happen_in_the_safe_order(self):
+        # Intake is paused before the drain inspects the source, the source is
+        # quiescent before any credential is re-scoped, and the connection is
+        # recorded only after the credentials point at the target.
+        self.confirmed()
+        log = self.cluster()['log']
+
+        def first(predicate):
+            return next(index for index, call in enumerate(log) if predicate(call))
+        paused = first(lambda c: c[0] == 'helm' and 'upgrade' in c)
+        drained = first(lambda c: c[0] == 'podman' and c[-1] == 'inspect-repository-quiescence')
+        rescoped = first(lambda c: c[0] == 'kubectl' and 'replace' in c)
+        recorded = first(lambda c: c[0] == 'podman' and c[-1] == 'record-repository-connection')
+        self.assertLess(paused, drained)
+        self.assertLess(drained, rescoped)
+        self.assertLess(rescoped, recorded)
+
     def test_delivery_is_dropped_for_an_evaluation_repository_and_recorded(self):
         self.config = local_home(delivery=True)
         planned = self.planned()
