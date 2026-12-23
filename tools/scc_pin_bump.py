@@ -25,13 +25,15 @@ Commands:
   - the target moves: a new branch ``<prefix>-<sha12>`` from the base branch
     plus one pin-only commit (no merge of the base branch, so the push never
     carries a workflow change GITHUB_TOKEN may not write), a new pull request,
-    then the old one is closed as superseded with its branch deleted;
+    then the old one is closed as superseded, and its branch deleted only if
+    its tip, read again after the close, is still the checked head;
   - the base branch already pins a commit at or after the open bump's target:
     the bump is closed;
   - a bump that holds human work is never closed, superseded or deleted: its
     branch must still be exactly the workflow's one pin-only commit (parent on
     the base branch, only the two pin sites changed, the workflow's identity)
-    and no person may have reviewed it. Otherwise the run leaves it open and
+    and no person may have reviewed, commented on or edited it (bots such as
+    CodeRabbit aside). Otherwise the run leaves it open and
     says why once in a comment; a maintainer updates or closes it;
   - a branch for the target with no open bump (a pull request creation that
     failed after the push) is reused when it is exactly the workflow's pin
@@ -105,6 +107,19 @@ MARKER = re.compile(r'<!-- scc-pin-bump-target: ([0-9a-f]{40}) -->')
 # close failed.
 SUPERSEDES = re.compile(r'<!-- scc-pin-bump-supersedes: #([0-9]+) -->')
 MAX_LISTED_COMMITS = 50
+HUMAN_WORK = ("commits beyond the workflow's pin commit, or a review, comment or body "
+              "edit by a person")
+# One "<type> <login>" line per actor (a review or conversation comment).
+ACTORS_JQ = '.[] | .user.type + " " + .user.login'
+# The editors of a pull request's body: "<type> <login>" per edit, and MORE
+# when there are more edits than one page.
+EDITS_QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    userContentEdits(first: 100) { pageInfo { hasNextPage }
+      nodes { editor { __typename login } } } } } }'''
+EDITS_JQ = ('.data.repository.pullRequest.userContentEdits | '
+            '(.nodes[] | (.editor.__typename // "None") + " " + (.editor.login // "")), '
+            '(if .pageInfo.hasNextPage then "MORE" else empty end)')
 MAX_SUBJECT = 200  # characters per listed upstream subject
 
 
@@ -127,6 +142,15 @@ def git(*args, cwd=None, check=True, env=None):
     if check and result.returncode != 0:
         raise Refusal('git %s failed: %s' % (' '.join(args), result.stderr.strip()))
     return result
+
+
+def git_blob(root, rev, name):
+    """A file at a revision, byte for byte (no newline translation), as text."""
+    result = subprocess.run(['git', 'show', '%s:%s' % (rev, name)], cwd=root,
+                            capture_output=True, check=False)
+    if result.returncode != 0:
+        raise Refusal('git show %s:%s failed' % (rev, name))
+    return result.stdout.decode('utf-8', 'surrogateescape')
 
 
 def _read(path):
@@ -426,14 +450,13 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
                     and bot_only(root, base, new['ref'], new['sha'], new['target'])):
                 if not _closable(root, gh, repo, base, prev):
                     _hold(gh, repo, prev['number'], 'superseded:#%s' % new['number'],
-                          'Superseded by #%s, but this pull request holds human work '
-                          '(commits beyond the workflow\'s pin commit, or a review), so the '
-                          'workflow leaves it open; it makes no further bumps until a '
-                          'maintainer closes one of the two.' % new['number'])
+                          'Superseded by #%s, but this pull request holds human work (%s), '
+                          'so the workflow leaves it open; it makes no further bumps until a '
+                          'maintainer closes one of the two.' % (new['number'], HUMAN_WORK))
                     log('#%s is superseded by #%s but holds human work; stopping'
                         % (prev['number'], new['number']))
                     return p
-                _close_superseded(gh, repo, prev, new)
+                _close_superseded(root, gh, repo, prev, new, log)
                 log('closed #%s, superseded by #%s' % (prev['number'], new['number']))
                 bumps = [new]
                 break
@@ -453,14 +476,13 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
             if not _closable(root, gh, repo, base, old):
                 _hold(gh, repo, number, 'current:' + p.current,
                       '%s already pins sc-agent-cli %s, at or after this bump\'s target, '
-                      'but this pull request holds human work (commits beyond the '
-                      'workflow\'s pin commit, or a review), so it is left open for a '
-                      'maintainer to close.' % (base, p.current))
+                      'but this pull request holds human work (%s), so it is left open '
+                      'for a maintainer to close.' % (base, p.current, HUMAN_WORK))
                 log('#%s is obsolete but holds human work; left open' % number)
                 return p
-            gh('pr', 'close', number, '-R', repo, '--delete-branch', '--comment',
-               '%s already pins sc-agent-cli %s, at or after this bump\'s target; '
-               'closing it.' % (base, p.current))
+            _close(root, gh, repo, old,
+                   '%s already pins sc-agent-cli %s, at or after this bump\'s target; '
+                   'closing it.' % (base, p.current), log)
             log('closed #%s: %s already pins %s' % (number, base, p.current))
         elif old:
             # A manual run for the current pin must not close a newer bump.
@@ -479,9 +501,9 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     if old and not _closable(root, gh, repo, base, old):
         _hold(gh, repo, number, 'moved:' + p.target,
               'sc-agent-cli main moved to `%s`, but this pull request holds human work '
-              '(commits beyond the workflow\'s pin commit, or a review), so the workflow '
-              'does not supersede it. Update the pin here by hand, or close this pull '
-              'request to let the next run open a bump to the new target.' % p.target)
+              '(%s), so the workflow does not supersede it. Update the pin here by hand, '
+              'or close this pull request to let the next run open a bump to the new '
+              'target.' % (p.target, HUMAN_WORK))
         log('#%s holds human work; not superseding it' % number)
         return p
     new_branch = branch_for(prefix, p.target)
@@ -532,7 +554,7 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
                   'was being opened, so the workflow leaves it open.' % url)
             log('#%s gained human work; left open beside %s' % (number, url))
             return p
-        _close_superseded(gh, repo, old, {'url': url, 'target': p.target})
+        _close_superseded(root, gh, repo, old, {'url': url, 'target': p.target}, log)
         log('closed #%s as superseded' % number)
     return p
 
@@ -563,8 +585,8 @@ def bot_only(root, base, branch, sha, target):
         return False
     for name, pattern, _ in SITES:
         # The file must be its parent's with only the pin rewritten to target.
-        before = git('show', '%s:%s' % (parents[0], name), cwd=root).stdout
-        after = git('show', '%s:%s' % (sha, name), cwd=root).stdout
+        before = git_blob(root, parents[0], name)
+        after = git_blob(root, sha, name)
         if len(pattern.findall(before)) != 1:
             return False
         expected = pattern.sub(lambda m: m.group(1) + target + ''.join(m.groups()[2:]), before)
@@ -573,19 +595,47 @@ def bot_only(root, base, branch, sha, target):
     return True
 
 
-def human_reviews(gh, repo, number):
-    """Reviews of the pull request by a person (bots such as CodeRabbit aside)."""
-    out = gh('api', '--paginate', 'repos/%s/pulls/%s/reviews?per_page=100' % (repo, number),
-             '--jq', '.[] | .user.login')
-    return [u for u in out.split() if not u.endswith('[bot]')]
+def _people(out):
+    """Logins of the "<type> <login>" lines whose actor is not a Bot."""
+    people = []
+    for line in out.splitlines():
+        kind, _, login = line.strip().partition(' ')
+        if line.strip() and kind != 'Bot':
+            people.append(login or kind)
+    return people
+
+
+def human_work(gh, repo, number):
+    """What people recorded on the pull request outside its commits: reviews,
+    conversation comments ("please hold"), and edits of its body (checklist
+    ticks, gate results). Bots, such as CodeRabbit editing in its summary or
+    this workflow's own hold comments, do not count. An edit history longer
+    than one page, or an editor GitHub no longer resolves, counts (fail
+    closed)."""
+    found = []
+    for kind, path in (('review', 'pulls/%s/reviews' % number),
+                       ('comment', 'issues/%s/comments' % number)):
+        out = gh('api', '--paginate', 'repos/%s/%s?per_page=100' % (repo, path),
+                 '--jq', ACTORS_JQ)
+        found += ['%s by %s' % (kind, who) for who in _people(out)]
+    owner, name = repo.split('/', 1)
+    out = gh('api', 'graphql', '-f', 'query=' + EDITS_QUERY, '-F', 'owner=' + owner,
+             '-F', 'name=' + name, '-F', 'number=%s' % number, '--jq', EDITS_JQ)
+    lines = out.splitlines()
+    if 'MORE' in lines:
+        found.append('body edits beyond one page')
+    editors = _people('\n'.join(line for line in lines if line != 'MORE'))
+    found += ['body edit by %s' % who for who in editors]
+    return found
 
 
 def _closable(root, gh, repo, base, bump):
     """The workflow may close a bump (and delete its branch) only when the
-    branch is still exactly its own pin commit and no person reviewed it; the
-    small window between this check and the close is accepted."""
+    branch is still exactly its own pin commit and no person reviewed,
+    commented on or edited it; the small window between this check and the
+    close is accepted."""
     return (bot_only(root, base, bump['ref'], bump['sha'], bump['target'])
-            and not human_reviews(gh, repo, bump['number']))
+            and not human_work(gh, repo, bump['number']))
 
 
 def _hold(gh, repo, number, key, text):
@@ -597,12 +647,23 @@ def _hold(gh, repo, number, key, text):
         gh('pr', 'comment', str(number), '-R', repo, '--body', marker + '\n' + text)
 
 
-def _close_superseded(gh, repo, old, new):
+def _close(root, gh, repo, bump, comment, log=print):
+    """Close a bump, then delete its branch only if its tip, read again right
+    after the close, is still the head that was checked; a branch that moved
+    meanwhile (a maintainer's push) is kept."""
+    gh('pr', 'close', str(bump['number']), '-R', repo, '--comment', comment)
+    if remote_tip(root, bump['ref']) == bump['sha']:
+        git('push', '-q', 'origin', '--delete', bump['ref'], cwd=root)
+    else:
+        log('%s moved after #%s was checked; branch kept' % (bump['ref'], bump['number']))
+
+
+def _close_superseded(root, gh, repo, old, new, log=print):
     where = new.get('url') or '#%s' % new['number']
-    gh('pr', 'close', str(old['number']), '-R', repo, '--delete-branch', '--comment',
-       'Superseded by %s, which targets `%s`. The checklist and gate results '
-       'recorded here applied to `%s` and must be redone there.'
-       % (where, new['target'], old['target']))
+    _close(root, gh, repo, old,
+           'Superseded by %s, which targets `%s`. The checklist and gate results '
+           'recorded here applied to `%s` and must be redone there.'
+           % (where, new['target'], old['target']), log)
 
 
 def main(argv=None):
