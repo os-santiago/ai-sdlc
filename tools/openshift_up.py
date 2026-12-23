@@ -1615,19 +1615,9 @@ def dependency_and_repair_args(spec, skip=()):
     return argv
 
 
-def rotation_variant(config, target, manifest):
-    """The openshift-beta configuration of this installation re-pointed at the
-    target repository (the OpenShift overlay of
-    install_rotation.rotation_variant, issue #1640). Only the install section
-    changes: install.repository and install.projectManifest (absolute) bound
-    to the target, install.tektonCIRepositories to the target alone when set,
-    and every top-level install field the rotation drops removed whole. The
-    environment, production.*, console, storage and the rest are kept as
-    given. The result is installer_args' input; up's own cross-check of the
-    production role (production.bootstrap requires install.delivery) is not
-    re-run, because a rotation never runs that role. Offline; it applies
-    nothing (`repository rotate`, #1643)."""
-    import install_rotation
+def install_section_options(config):
+    """The registry options the configuration's install section sets, as
+    {flag: value} (the rotation's view of the installation)."""
     spec, missing, options = config['install'], object(), {}
     for option in install_options.OPTIONS:
         path = option.openshift or ''
@@ -1638,7 +1628,25 @@ def rotation_variant(config, target, manifest):
             value = value.get(key, missing) if isinstance(value, dict) else missing
         if value is not missing:
             options[option.flag] = value
-    variant = install_rotation.rotation_variant(options, target, manifest)
+    return options
+
+
+def rotation_variant(config, target, manifest, home=None):
+    """The openshift-beta configuration of this installation re-pointed at the
+    target repository (the OpenShift overlay of
+    install_rotation.rotation_variant, issue #1640). Only the install section
+    changes: install.repository and install.projectManifest (absolute) bound
+    to the target, install.tektonCIRepositories to the target alone when set,
+    and every top-level install field the rotation drops removed whole. The
+    environment, production.*, console, storage and the rest are kept as
+    given. The result is installer_args' input; up's own cross-check of the
+    production role (production.bootstrap requires install.delivery) is not
+    re-run, because a rotation never runs that role. Offline; it applies
+    nothing (`repository rotate`, #1643). home: the recorded home repository
+    (delivery is kept only for it)."""
+    import install_rotation
+    options = install_section_options(config)
+    variant = install_rotation.rotation_variant(options, target, manifest, home)
     result = copy.deepcopy(config)
     section = result['install']
     for flag in variant.dropped:
@@ -1652,6 +1660,66 @@ def rotation_variant(config, target, manifest):
             value = variant.options[option.flag]
             section[install_options.install_field(option)] = str(value) if isinstance(value, Path) else value
     return result
+
+
+def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
+    """./install.sh openshift repository rotate --config FILE --to OWNER/NAME
+    --project-manifest F [--plan | --confirm TOKEN [--resume]]: the OpenShift
+    overlay of the audited repository rotation (#1643). The shared base
+    (install_repository_rotate) does every phase; this only reads the
+    configuration, derives the variant (rotation_variant), runs the installer
+    with installer_args under --rotation-intent (never up's production
+    phase), and binds kubectl and helm to the installation, through the
+    installer identity's session when the configuration uses one."""
+    import install_repository_rotate as rotation
+    selected = list(argv)
+    if not selected or selected[0] != 'rotate':
+        raise ValueError('Usage: ./install.sh openshift repository rotate --config FILE --to OWNER/NAME '
+                         '--project-manifest FILE [--plan | --confirm TOKEN [--resume]]')
+    parser = argparse.ArgumentParser(prog='install.sh openshift repository rotate',
+                                     description=rotation.__doc__.split('\n\n')[0])
+    parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration of the installation')
+    rotation.add_arguments(parser)
+    args = parser.parse_args(selected[1:])
+    raw = Path(args.config).read_bytes()
+    config = load(args.config, 'up')
+    installer = installer or run_installer
+    binaries = binaries or cluster_tools(False)
+    config = activate_operator_credential(config, argparse.Namespace(action='rotate', config=args.config), binaries, runner)
+    options = install_section_options(config)
+
+    def adapter(bound):
+        cluster = Cluster(bound, binaries, runner)
+
+        def variant(target, manifest, home):
+            import install_rotation
+            document = rotation_variant(bound, target, manifest, home)
+            return document, install_rotation.rotation_variant(options, target, manifest, home)
+
+        def run_variant(document_path, token):
+            document = json.loads(Path(document_path).read_text())
+            result = installer(installer_args(document, 'local') + ['--rotation-intent', token])
+            if result.returncode != 0:
+                raise ValueError('./install.sh local failed under the rotation (exit %d); resume once the cause is '
+                                 'fixed' % result.returncode)
+
+        return rotation.Adapter('openshift', config['cluster'], install.state_dir(config['cluster']), openshift_install.MARKER,
+                                options, rotation.digest(raw), cluster.kubectl, cluster.helm,
+                                rotation.container_provider(config['install'].get('provider')), install.run,
+                                rotation.database(cluster.kubectl), variant, run_variant, ())
+
+    def rotate(bound):
+        return rotation.report(rotation.rotate(adapter(bound), args.to, args.project_manifest, args.confirm, args.plan,
+                                               args.resume, args.park_awaiting_merge, args.drain_timeout))
+
+    with session_lock(config):
+        if not service_account_mode(config) or args.plan:
+            return rotate(config)
+        with installer_session(Cluster(config, binaries, runner), config) as session:
+            try:
+                return rotate(dict(config, kubeconfig=str(session.kubeconfig)))
+            finally:
+                restore_state_kubeconfig(config)
 
 
 def installer_args(config, command='local'):
@@ -4898,6 +4966,9 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
 
 
 def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
+    if argv and argv[0] == 'repository':
+        # The audited repository rotation (#1643), the OpenShift overlay.
+        return repository_rotate(argv[1:], binaries, runner, installer)
     parser = argparse.ArgumentParser(prog='install.sh openshift', description=__doc__.split('\n\n')[0])
     parser.add_argument('action', choices=['up', 'down', 'status', 'bridge-sync', 'credentials'],
                         help='bridge-sync: only re-measure the node egress and correct the modelBridge allowlist (#1264); '

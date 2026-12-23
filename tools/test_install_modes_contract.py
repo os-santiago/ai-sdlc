@@ -692,6 +692,7 @@ def quickstart_options():
 DOCUMENT = 'the configuration document itself (--config)'
 HOST = 'the host subcommand (inotify sysctl), not an installation option'
 ROTATION = 'a one-off credential rotation, never recorded as desired state'
+REPOSITORY_ROTATION = 'the internal installer run of repository rotate, bound to its live intent file (#1643)'
 KONFLUX = 'the frozen Konflux/Saferus prepared path (E4), outside the installation modes of #1597'
 KIND_PROVISIONING = 'kind cluster provisioning or the host model bridge (F12; step 9 moves it to cluster kind up)'
 LOCAL_NO_OPENSHIFT = 'LocalInstallation v1 refuses platform openshift (F1; step 8, installation document v2)'
@@ -734,7 +735,7 @@ LOCAL_FEATURE_GAPS = ('--admission-feedback', '--delivery-approval', '--delivery
 # the surface reaches, or that install.py no longer has, fails.
 UNREACHABLE = {
     'LocalInstallation (install_config)': {
-        '--config': DOCUMENT, '--configure-host': HOST,
+        '--config': DOCUMENT, '--configure-host': HOST, '--rotation-intent': REPOSITORY_ROTATION,
         '--refresh-github-credential': ROTATION, '--refresh-model-credential': ROTATION,
         **dict.fromkeys(set(KONFLUX_OPTIONS) - {'--build-bundle'}, KONFLUX),
         '--bridge-config': KIND_PROVISIONING, '--node-pids-limit': KIND_PROVISIONING, '--node-memory': KIND_PROVISIONING,
@@ -747,11 +748,12 @@ UNREACHABLE = {
     },
     'openshift-beta install (openshift_up.installer_args)': {
         '--config': DOCUMENT, '--configure-host': HOST, '--refresh-github-credential': ROTATION,
+        '--rotation-intent': REPOSITORY_ROTATION,
         **dict.fromkeys(KONFLUX_OPTIONS, KONFLUX),
         **dict.fromkeys(KIND_OPTIONS, KIND_PROVISIONING),
     },
     'quickstart (install.json + cli_options)': {
-        '--config': DOCUMENT, '--configure-host': HOST,
+        '--config': DOCUMENT, '--configure-host': HOST, '--rotation-intent': REPOSITORY_ROTATION,
         '--refresh-github-credential': ROTATION, '--refresh-model-credential': ROTATION,
         **dict.fromkeys(KONFLUX_OPTIONS, KONFLUX),
         '--node-pids-limit': KIND_PROVISIONING, '--node-memory': KIND_PROVISIONING, '--node-cpus': KIND_PROVISIONING,

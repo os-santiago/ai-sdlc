@@ -383,6 +383,19 @@ from a read-only observation), `retiredBranchDeletions` (a branch deletion
 that keeps failing) and `outbox` (plain outbox rows, which no deployed relay
 publishes today). A drain that times out names them.
 
+`repository rotate` (#1643) records the connection once the rebind is
+observed, as the maintenance identity, with the connection on stdin only:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","policyJSON":"...","intakeConfigJSON":"...","actor":"repository-rotate","reason":"..."}' | migrator record-repository-connection
+```
+
+The migrator takes the repository and every digest from the installed
+documents themselves (the policy's revision and project digest, the intake
+configuration's digest), so the row cannot name a binding the installation
+does not hold. Any refusal is the single message `repository connection
+denied`.
+
 Every connection change is one row in `repository_connections` (migration
 0092): the repository, `connected` or `disconnected`, the authority revision,
 project manifest digest and intake configuration digest it names, the actor,

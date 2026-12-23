@@ -1,0 +1,976 @@
+"""The audited repository rotation (issue #1643, epic #1639).
+
+Every phase runs against stubbed kubectl, helm, podman and gh
+(fixtures/rotation_fake_tools.py, linked under each name on PATH) serving one
+JSON cluster document; github.com's API is a patched github_client.request.
+The tests cover every refusal, the happy path, a crash and resume at each
+phase, a canary sentinel that must never reach any output, argument, log or
+state file, and the plan's determinism.
+"""
+import base64
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import github_client
+import github_merge_install
+import install
+import install_config
+import install_repository_drain as repository_drain
+import install_repository_rotate as rotation
+import install_rotation
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'evaluation'))
+import eval_repos  # noqa: E402
+
+ROOT = install.ROOT
+FAKE = Path(__file__).resolve().parent / 'fixtures' / 'rotation_fake_tools.py'
+HOME = 'os-santiago/quarkus-super-heroes'
+HOME_MANIFEST = ROOT / 'examples/quarkus-super-heroes-rest-villains.project.json'
+TARGET = 'os-santiago/ai-sdlc-eval-go-20261222a'
+ENVIRONMENT = 'ai-sdlc-production'
+UID = 'cluster-uid-1'
+# Canary sentinels: Secret values that must never leave their Secret.
+TOKEN = 'CANARYSENTINELTOKEN0123456789abcdef'
+DATABASE_PASSWORD = 'CANARYDBPASSWORDSENTINEL0123456789abcdefghij'
+READER_TOKEN = 'CANARYREADERSENTINEL0123456789'
+SENTINELS = (TOKEN, DATABASE_PASSWORD, READER_TOKEN)
+KUBECTL = ['kubectl', '--kubeconfig', '/nonexistent/kubeconfig', '--context', 'kind-rot']
+HELM = ['helm', '--kubeconfig', '/nonexistent/kubeconfig', '--kube-context', 'kind-rot']
+
+
+def b64(value):
+    return base64.b64encode(value.encode()).decode()
+
+
+def secret(name, data, uid=UID, version='10'):
+    return {'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
+            'metadata': {'name': name, 'namespace': 'ai-sdlc-runtime', 'resourceVersion': version, 'uid': name + '-uid',
+                         'annotations': {'ai-sdlc.io/cluster-uid': uid}},
+            'data': {key: b64(value) for key, value in data.items()}}
+
+
+def credential(repository, actor=7, login='operator'):
+    return json.dumps({'version': 1, 'mode': 'gh-cli', 'host': 'github.com', 'repository': repository,
+                       'actorID': actor, 'actorLogin': login, 'token': TOKEN}, sort_keys=True)
+
+
+def policy(repository, project='d' * 64, environment=ENVIRONMENT):
+    return {'version': '1', 'repository': repository, 'environment': environment, 'autonomy': 'auto-merge-low',
+            'freeze': False, 'keys': {'intake-1': {'role': 'intake', 'value': 'public-intake'}}, 'grants': [],
+            'projectSHA256': project}
+
+
+def intake_config(repository):
+    return json.dumps({'version': 1, 'repository': repository, 'baseBranch': 'main', 'triggerLabel': 'ai-sdlc:ready',
+                       'authorizedActorIDs': [7], 'pollSeconds': 60, 'maxPages': 2}, sort_keys=True)
+
+
+def deployment(name):
+    return {'metadata': {'name': 'ai-sdlc-' + name, 'generation': 1}, 'spec': {'replicas': 1},
+            'status': {'observedGeneration': 1, 'updatedReplicas': 1, 'availableReplicas': 1}}
+
+
+def cluster_document(live=HOME):
+    return {
+        'uid': UID,
+        'configmaps': {
+            'ai-sdlc-authority': {'metadata': {'name': 'ai-sdlc-authority', 'annotations': {'ai-sdlc.io/cluster-uid': UID}},
+                                  'data': {'policy.json': json.dumps(policy(live), sort_keys=True)}},
+            'ai-sdlc-intake': {'metadata': {'name': 'ai-sdlc-intake'}, 'data': {'config.json': intake_config(live)}}},
+        'secrets': {
+            'ai-sdlc-github-client': secret('ai-sdlc-github-client', {'credential.json': credential(live)}),
+            'ai-sdlc-publication-client': secret('ai-sdlc-publication-client', {'credential.json': credential(live)}),
+            'ai-sdlc-postgres-app': secret('ai-sdlc-postgres-app', {
+                'password': DATABASE_PASSWORD,
+                'uri': 'postgresql://ai_sdlc:' + DATABASE_PASSWORD + '@ai-sdlc-postgres:5432/ai_sdlc?sslmode=disable'})},
+        'pods': {'ai-sdlc-postgres-0': {'metadata': {'name': 'ai-sdlc-postgres-0', 'uid': 'pod-uid-1'},
+                                        'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]}}},
+        'deployments': {'ai-sdlc-' + name: deployment(name) for name in rotation.DEPLOYMENTS},
+        'release': {'runtime': {'mode': 'verification'}, 'image': {'repository': 'quay.io/os-santiago/ai-sdlc'},
+                    'migrator': {'digest': 'sha256:' + 'e' * 64}, 'project': {'manifestJSON': '{"m":"home"}'}},
+        'database': {'busy': {}, 'connections': []},
+        'github': {'user': {'id': 7, 'login': 'operator'}, 'rulesets': {}, 'nextRuleset': 501},
+        'fail': {},
+        'log': [],
+    }
+
+
+def local_home(**extra):
+    return {'apiVersion': 'ai-sdlc.io/local-install/v1', 'kind': 'LocalInstallation', 'cluster': 'rot',
+            'provider': 'podman', 'repository': HOME, 'environment': ENVIRONMENT, 'profile': 'verification',
+            'images': 'images.lock.json', 'projectManifest': str(HOME_MANIFEST), 'independentReview': True,
+            'reviewRepair': True, 'publication': True, 'merge': True, **extra}
+
+
+class Crash(BaseException):
+    """A simulated crash (not an Exception, so nothing handles it)."""
+
+
+class RotationHarness(unittest.TestCase):
+    """A temporary state directory, the stubbed tools on PATH and the patched
+    github.com API around one installation of HOME."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.state = self.root / 'state'
+        self.state.mkdir(mode=0o700)
+        (self.state / 'ownership.json').write_text(json.dumps({'cluster': 'rot', 'provider': 'podman', 'clusterUID': UID}))
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        script = bin_dir / 'rotation_fake_tools.py'
+        script.write_text('#!' + sys.executable + '\n' + FAKE.read_text())
+        script.chmod(0o755)
+        for tool in ('kubectl', 'helm', 'podman', 'gh'):
+            (bin_dir / tool).symlink_to(script)
+        self.fake = self.root / 'cluster.json'
+        self.write_cluster(cluster_document())
+        environment = patch.dict(os.environ, {'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
+                                              'ROTATION_FAKE_STATE': str(self.fake)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.accounts = {'/user': {'id': 7, 'login': 'operator'}}
+        self.push = {TARGET: True, HOME: True}
+        request = patch.object(github_client, 'request', side_effect=self.github)
+        request.start()
+        self.addCleanup(request.stop)
+        # The home repository's native protection, as the first install left it.
+        home = json.loads(HOME_MANIFEST.read_text())
+        import project_install
+        receipt = {'repository': HOME, 'manifestSHA256': github_merge_install.body_sha256(project_install.ruleset_body(home)),
+                   'state': 'ready', 'id': home['merge']['rulesetID']}
+        (self.state / 'merge-protection.json').write_text(json.dumps(receipt))
+        self.manifest = self.root / 'go.project.json'
+        self.manifest.write_text(json.dumps(eval_repos.fill(eval_repos.load_template('go'), TARGET)))
+        self.config = local_home()
+        self.installs = []
+        self.install_failure = None
+
+    # --- the stubs ------------------------------------------------------------
+
+    def write_cluster(self, document):
+        self.fake.write_text(json.dumps(document))
+
+    def cluster(self):
+        return json.loads(self.fake.read_text())
+
+    def update(self, change):
+        document = self.cluster()
+        change(document)
+        self.write_cluster(document)
+
+    def github(self, token, path, headers=False):
+        if token != TOKEN:
+            raise ValueError('GitHub client validation failed; check authentication and repository access')
+        if path == '/user':
+            return self.accounts['/user']
+        name = path[len('/repos/'):]
+        return {'full_name': name, 'permissions': {'push': self.push.get(name, False)}, 'archived': False, 'private': False}
+
+    def variant(self, target, manifest, home):
+        document = install_config.rotation_variant(self.config, target, manifest, home)
+        flags = {option.local: option.flag for option in __import__('install_options').OPTIONS if option.local}
+        options = {flags[key]: value for key, value in self.config.items() if key in flags}
+        return document, install_rotation.rotation_variant(options, target, manifest, home)
+
+    def install(self, document_path, token):
+        """What install.py local does under --rotation-intent, on the stubs:
+        the gate, configure_identities' scope check and phase 4 record, then
+        the Helm upgrade with intake paused."""
+        self.installs.append(token)
+        if self.install_failure is not None:
+            failure, self.install_failure = self.install_failure, None
+            raise failure
+        document = json.loads(Path(document_path).read_text())
+        args = SimpleNamespace(command='local', rotation_intent=token, repository=document['repository'],
+                               project_manifest=Path(document['projectManifest']), refresh_github_credential=False)
+        gate = rotation.local_gate(self.state, args)
+        live = json.loads(self.cluster()['configmaps']['ai-sdlc-authority']['data']['policy.json'])
+        manifest = json.loads(Path(document['projectManifest']).read_text())
+        if live['repository'] != document['repository']:
+            self.assertTrue(gate.allows_scope(live, document['repository'], ENVIRONMENT))
+            self.assertTrue(gate.allows_project(live, manifest))
+            live = dict(live, repository=document['repository'],
+                        projectSHA256=hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest())
+        policy_json = json.dumps(live, sort_keys=True)
+        gate.identities(policy_json)
+
+        def helm_upgrade(cluster):
+            cluster['configmaps']['ai-sdlc-authority']['data']['policy.json'] = policy_json
+            cluster['configmaps']['ai-sdlc-intake']['data']['config.json'] = intake_config(document['repository'])
+            cluster['release']['runtime']['intakePaused'] = True
+            cluster['release']['project'] = {'manifestJSON': json.dumps(manifest)}
+            cluster['deployments']['ai-sdlc-intake']['spec']['replicas'] = 0
+            cluster['deployments']['ai-sdlc-intake']['status'].update(updatedReplicas=0, availableReplicas=0)
+        self.update(helm_upgrade)
+
+    def adapter(self, **override):
+        values = dict(platform='kind', cluster='rot', state=self.state, marker='ownership.json',
+                      options={flag: value for flag, value in self.flags().items()},
+                      configuration=rotation.digest(self.config), kubectl=KUBECTL, helm=HELM, provider='podman',
+                      run=install.run, database=rotation.database(KUBECTL), variant=self.variant, install=self.install,
+                      extra=())
+        values.update(override)
+        return rotation.Adapter(**values)
+
+    def flags(self):
+        flags = {option.local: option.flag for option in __import__('install_options').OPTIONS if option.local}
+        return {flags[key]: value for key, value in self.config.items() if key in flags}
+
+    # --- running the command ----------------------------------------------------
+
+    def run_rotation(self, adapter=None, **kwargs):
+        adapter = adapter or self.adapter()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                result = rotation.rotate(adapter, kwargs.pop('target', TARGET), kwargs.pop('manifest', self.manifest),
+                                         **kwargs)
+            finally:
+                self.outputs = getattr(self, 'outputs', '') + stdout.getvalue() + stderr.getvalue()
+        return result
+
+    def planned(self, **kwargs):
+        return self.run_rotation(show_plan=True, **kwargs)
+
+    def confirmed(self, **kwargs):
+        token = self.planned(**{k: v for k, v in kwargs.items() if k in ('target', 'manifest', 'park', 'timeout')})['confirm']
+        return self.run_rotation(confirm=token, **kwargs)
+
+    def assert_refused(self, pattern, **kwargs):
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, pattern):
+            self.confirmed(**kwargs)
+        after = self.cluster()
+        for document in (before, after):
+            document['log'] = []
+        self.assertEqual(after, before, 'a refusal changed the cluster')
+        self.assertIsNone(rotation.read_intent(self.state), 'a refusal left an intent')
+
+    def assert_rotated(self, result):
+        cluster = self.cluster()
+        live = json.loads(cluster['configmaps']['ai-sdlc-authority']['data']['policy.json'])
+        self.assertEqual(live['repository'], TARGET)
+        self.assertEqual(live['environment'], ENVIRONMENT)
+        self.assertEqual(live['keys'], policy(HOME)['keys'], 'keys are kept')
+        annotations = cluster['configmaps']['ai-sdlc-authority']['metadata']['annotations']
+        self.assertEqual(annotations[rotation.SERVED_ANNOTATION], TARGET)
+        self.assertEqual(cluster['release']['runtime']['intakePaused'], False, 'intake resumed')
+        for name in rotation.CREDENTIALS:
+            stored = json.loads(base64.b64decode(cluster['secrets'][name]['data']['credential.json']))
+            self.assertEqual((stored['repository'], stored['actorID'], stored['token']), (TARGET, 7, TOKEN))
+        self.assertEqual(cluster['database']['connections'][-1]['repository'], TARGET)
+        self.assertEqual(result['target'], TARGET)
+        self.assertIsNone(rotation.read_intent(self.state))
+        self.assertTrue((self.state / rotation.HISTORY / (result['planDigest'] + '.json')).is_file())
+
+    def assert_no_sentinel(self):
+        """No Secret value in any output, argument, log or state file."""
+        found = [self.outputs, json.dumps(self.cluster()['log'])]
+        for path in self.state.rglob('*'):
+            if path.is_file():
+                found.append(path.read_text(errors='replace'))
+        for sentinel in SENTINELS:
+            for text in found:
+                self.assertNotIn(sentinel, text)
+
+
+class HappyPathTests(RotationHarness):
+    def test_a_confirmed_rotation_rebinds_the_installation(self):
+        result = self.confirmed()
+        self.assert_rotated(result)
+        self.assertEqual(result['revision'], 'a' * 64)
+        self.assertTrue(result['intakeResumed'])
+        cluster = self.cluster()
+        # The target got its own ruleset and receipt; the home receipt stays.
+        self.assertEqual([r['id'] for r in cluster['github']['rulesets'][TARGET]], [501])
+        receipt = github_merge_install.read_receipt(self.state / 'merge-protection' / (TARGET.replace('/', '__') + '.json'))
+        self.assertEqual((receipt['repository'], receipt['id'], receipt['state']), (TARGET, 501, 'ready'))
+        self.assertEqual(github_merge_install.read_receipt(self.state / 'merge-protection.json')['repository'], HOME)
+        # The manifest was filled with the target's rule before the upgrade.
+        filled = json.loads((self.state / 'repository-bindings/manifests' / (TARGET.replace('/', '__') + '.project.json')).read_text())
+        self.assertEqual(filled['merge']['rulesetID'], 501)
+        # The home binding was snapshot with references and digests only.
+        binding = json.loads((self.state / 'repository-bindings' / (HOME.replace('/', '__') + '.json')).read_text())
+        self.assertEqual(binding['repository'], HOME)
+        self.assertEqual(binding['credentials']['ai-sdlc-github-client']['resourceVersion'], '10')
+        self.assertNotIn('token', json.dumps(binding['credentials']))
+        self.assertEqual(binding['mergeReceipt']['repository'], HOME)
+        self.assertEqual(json.loads((self.state / rotation.HOME).read_text())['repository'], HOME)
+        # The connection row names the rotation.
+        self.assertEqual(cluster['database']['connections'][-1]['actor'], 'repository-rotate')
+        self.assert_no_sentinel()
+
+    def test_delivery_is_dropped_for_an_evaluation_repository_and_recorded(self):
+        self.config = local_home(delivery=True)
+        planned = self.planned()
+        self.assertEqual(planned['plan']['delivery'], 'dropped')
+        for flag in install_rotation.DELIVERY_FLAGS:
+            self.assertNotIn(flag, planned['plan']['variant']['options'])
+            self.assertIn(flag, planned['plan']['variant']['dropped'])
+        self.assert_rotated(self.confirmed())
+        variant = json.loads((self.state / 'repository-bindings/variants' / (TARGET.replace('/', '__') + '.json')).read_text())
+        self.assertFalse([key for key in variant if key.startswith('delivery')])
+
+    def test_a_dropped_intake_is_reported_as_still_running(self):
+        self.config = local_home(vulnerabilityIntake=True, vulnerabilityIntakeLogin='intake-bot')
+        self.assertTrue(any(note.startswith('vulnerability-intake') for note in self.planned()['plan']['residual']))
+
+    def test_parking_awaiting_merge_publications_lets_the_drain_finish(self):
+        self.update(lambda c: c['database']['busy'].update({HOME: {'awaitingMerge': 2}}))
+        result = self.confirmed(park=True)
+        self.assertEqual(result['drain'], {'quiescent': True, 'parkedAwaitingMerge': 2})
+
+    def test_an_intake_paused_before_the_rotation_stays_paused(self):
+        self.update(lambda c: c['release']['runtime'].update(intakePaused=True))
+        result = self.confirmed()
+        self.assertFalse(result['intakeResumed'])
+        self.assertTrue(self.cluster()['release']['runtime']['intakePaused'])
+
+
+class PlanTests(RotationHarness):
+    def test_the_plan_is_deterministic_and_read_only(self):
+        before = self.cluster()
+        first, second = self.planned(), self.planned()
+        self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
+        self.assertEqual(first['confirm'], rotation.digest(first['plan']))
+        after = self.cluster()
+        self.assertEqual({k: v for k, v in after.items() if k != 'log'}, {k: v for k, v in before.items() if k != 'log'})
+        writes = [call for call in after['log'] if call[0] in ('kubectl', 'helm') and call[1:2] != ['get']
+                  and 'get' not in call] + [call for call in after['log'] if call[0] == 'gh' and 'POST' in call]
+        self.assertEqual(writes, [])
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), ['merge-protection.json', 'ownership.json',
+                                                                        rotation.LOCK])
+        self.assert_no_sentinel()
+
+    def test_the_plan_names_every_decision(self):
+        plan = self.planned()['plan']
+        self.assertEqual((plan['home'], plan['target'], plan['source']['repository']), (HOME, TARGET, HOME))
+        self.assertEqual(plan['ruleset'], {'action': 'create'})
+        self.assertEqual(plan['account'], {'credentials': list(rotation.CREDENTIALS), 'actorID': 7})
+        self.assertEqual(plan['phases'], list(rotation.PHASES))
+
+    def test_the_plan_changes_with_its_inputs(self):
+        first = self.planned()['confirm']
+        self.assertNotEqual(first, self.planned(park=True)['confirm'])
+        self.assertNotEqual(first, self.planned(timeout=60)['confirm'])
+        self.update(lambda c: c['github']['rulesets'].update({TARGET: [{'id': 77, 'name': github_merge_install.NAME}]}))
+        self.assertNotEqual(first, self.planned()['confirm'])
+
+
+class RefusalTests(RotationHarness):
+    def test_the_konflux_platform(self):
+        with self.assertRaisesRegex(rotation.Refused, 'refused on konflux'):
+            self.run_rotation(adapter=self.adapter(platform='konflux'), show_plan=True)
+
+    def test_a_build_bundle(self):
+        with self.assertRaisesRegex(rotation.Refused, 'build bundle'):
+            self.run_rotation(adapter=self.adapter(options=dict(self.flags(), **{'--build-bundle': '/x'})), show_plan=True)
+
+    def test_a_target_outside_the_allowlist(self):
+        for target in ('os-santiago/homedir', 'other-owner/ai-sdlc-eval-go', 'os-santiago/ai-sdlc-eval-',
+                       'os-santiago/ai-sdlc-evaluation', 'os-santiago/eval-ai-sdlc-eval-x'):
+            with self.subTest(target=target):
+                self.assert_refused('outside the rotation allowlist', target=target)
+
+    def test_the_allowlist_is_not_widened_by_the_configuration(self):
+        # A configuration naming another repository is no home record.
+        self.config = local_home(repository='os-santiago/other')
+        self.assert_refused('not the configuration\'s repository')
+
+    def test_a_recorded_home_cannot_be_replaced(self):
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION, 'repository': 'os-santiago/elsewhere'})
+        self.assert_refused('outside the rotation allowlist')
+
+    def test_invalid_repository_names(self):
+        for target in ('OS-SANTIAGO/ai-sdlc-eval-go', 'os-santiago/-rf', '-o/ai-sdlc-eval-x', 'os-santiago/..',
+                       'os-santiago/ai-sdlc-eval-go/x', 'os-santiago/ai-sdlc-eval-go;rm', 'os-santiago/ai sdlc',
+                       'os-santiago/.hidden', 'os-santiago/ai-sdlc-eval-go.git', 'os--santiago/ai-sdlc-eval-go', ''):
+            with self.subTest(target=target):
+                self.assert_refused('Invalid repository', target=target)
+
+    def test_the_served_repository(self):
+        self.assert_refused('already serves', target=HOME)
+
+    def test_a_manifest_of_another_repository(self):
+        other = self.root / 'other.project.json'
+        other.write_text(json.dumps(eval_repos.fill(eval_repos.load_template('go'), 'os-santiago/ai-sdlc-eval-go-other')))
+        self.assert_refused('installation repository', manifest=other)
+
+    def test_a_source_reader_secret_for_another_repository(self):
+        document = json.dumps({'version': 1, 'host': 'github.com', 'repository': HOME, 'access': 'read', 'token': READER_TOKEN})
+        self.update(lambda c: c['secrets'].update({rotation.SOURCE_READER: secret(rotation.SOURCE_READER, {'credential.json': document})}))
+        self.assert_refused('source read credential Secret ai-sdlc-source-reader belongs to another repository')
+        self.assert_no_sentinel()
+
+    def test_a_source_reader_secret_for_the_target_is_kept(self):
+        document = json.dumps({'version': 1, 'host': 'github.com', 'repository': TARGET, 'access': 'read', 'token': READER_TOKEN})
+        self.update(lambda c: c['secrets'].update({rotation.SOURCE_READER: secret(rotation.SOURCE_READER, {'credential.json': document})}))
+        self.assert_rotated(self.confirmed())
+        self.assert_no_sentinel()
+
+    def test_delivery_without_a_target_delivery_section(self):
+        # Back home with delivery enabled, the home manifest must declare it.
+        self.update(lambda c: c['configmaps']['ai-sdlc-authority']['data'].update({'policy.json': json.dumps(policy(TARGET))}))
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION, 'repository': HOME})
+        bare = json.loads(HOME_MANIFEST.read_text())
+        bare.pop('delivery', None)
+        path = self.root / 'home-bare.project.json'
+        path.write_text(json.dumps(bare))
+        self.config = local_home(delivery=True)
+        self.assert_refused('Delivery is enabled but the target manifest has no delivery section', target=HOME, manifest=path)
+
+    def test_a_plan_digest_that_does_not_match(self):
+        before = self.cluster()
+        for token in (None, '0' * 64, self.planned(park=True)['confirm']):
+            with self.subTest(token=token):
+                with self.assertRaisesRegex(rotation.Refused, 'plan-digest token does not match'):
+                    self.run_rotation(confirm=token)
+        self.assertEqual(self.cluster()['secrets'], before['secrets'])
+        self.assertIsNone(rotation.read_intent(self.state))
+
+    def test_the_plan_digest_binds_the_live_binding(self):
+        token = self.planned()['confirm']
+        self.update(lambda c: c['configmaps']['ai-sdlc-authority']['data'].update(
+            {'policy.json': json.dumps(policy(HOME, project='f' * 64), sort_keys=True)}))
+        with self.assertRaisesRegex(rotation.Refused, 'plan-digest token does not match'):
+            self.run_rotation(confirm=token)
+
+    def test_an_interrupted_rotation(self):
+        self.update(lambda c: c['database'].update(denied=True))
+        with self.assertRaises(repository_drain.InspectionDenied):
+            self.confirmed()
+        intent = rotation.read_intent(self.state)
+        self.assertEqual(intent['phase'], 'drain')
+        with self.assertRaisesRegex(rotation.Refused, 'must be resumed first'):
+            self.confirmed()
+        with self.assertRaisesRegex(rotation.Refused, 'must be resumed first'):
+            self.planned()
+        # A plain local run is refused too.
+        with self.assertRaisesRegex(rotation.Refused, 'repository rotation is interrupted'):
+            rotation.local_gate(self.state, SimpleNamespace(command='local', rotation_intent=None))
+        # Resuming needs the intent's own token and inputs.
+        with self.assertRaisesRegex(rotation.Refused, 'plan-digest token does not match'):
+            self.run_rotation(resume=True, confirm='0' * 64)
+        with self.assertRaisesRegex(rotation.Refused, 'same inputs'):
+            self.run_rotation(resume=True, confirm=intent['planDigest'], park=True)
+
+    def test_nothing_to_resume(self):
+        with self.assertRaisesRegex(rotation.Refused, 'No interrupted repository rotation'):
+            self.run_rotation(resume=True, confirm='0' * 64)
+
+    def test_another_gh_account(self):
+        self.update(lambda c: c['github'].update(user={'id': 8, 'login': 'someone'}))
+        self.assert_refused('gh CLI acts as another account')
+
+    def test_an_account_without_write_access_to_the_target(self):
+        self.push[TARGET] = False
+        with self.assertRaisesRegex(ValueError, 'write access to the configured repository'):
+            self.confirmed()
+
+    def test_a_credential_whose_account_changed(self):
+        self.accounts['/user'] = {'id': 9, 'login': 'renamed'}
+        self.assert_refused('account of the installed credentials changed')
+
+    def test_credentials_of_two_accounts(self):
+        self.update(lambda c: c['secrets'].update({'ai-sdlc-publication-client': secret(
+            'ai-sdlc-publication-client', {'credential.json': credential(HOME, actor=8, login='other')})}))
+        self.assert_refused('one account')
+
+    def test_another_cluster(self):
+        self.update(lambda c: c.update(uid='cluster-uid-2'))
+        self.assert_refused('Cluster identity differs')
+
+    def test_an_environment_change_is_refused_by_the_identities(self):
+        gate = SimpleNamespace(source=HOME, target=TARGET, home=HOME)
+        self.assertFalse(rotation.Rotation.allows_scope(gate, policy(HOME), TARGET, 'ai-sdlc-elsewhere'))
+        self.assertFalse(rotation.Rotation.allows_scope(gate, policy('os-santiago/other'), TARGET, ENVIRONMENT))
+        self.assertFalse(rotation.Rotation.allows_scope(gate, policy(HOME), 'os-santiago/ai-sdlc-eval-other', ENVIRONMENT))
+        self.assertTrue(rotation.Rotation.allows_scope(gate, policy(HOME), TARGET, ENVIRONMENT))
+
+    def test_the_rotation_intent_flag_needs_the_live_intent(self):
+        args = SimpleNamespace(command='local', rotation_intent='0' * 64, repository=TARGET, project_manifest=self.manifest,
+                               refresh_github_credential=False)
+        with self.assertRaisesRegex(rotation.Refused, 'only for the installer run'):
+            rotation.local_gate(self.state, args)
+
+    def test_a_drain_that_times_out_restores_intake(self):
+        self.update(lambda c: c['database']['busy'].update({HOME: {'executions': 1}}))
+        with self.assertRaisesRegex(repository_drain.DrainTimeout, 'executions=1'):
+            self.confirmed(timeout=1)
+        self.assertEqual(self.cluster()['release']['runtime']['intakePaused'], False)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'drain')
+
+    def test_awaiting_merge_blocks_without_parking(self):
+        self.update(lambda c: c['database']['busy'].update({HOME: {'awaitingMerge': 1}}))
+        with self.assertRaisesRegex(repository_drain.DrainTimeout, 'awaitingMerge=1'):
+            self.confirmed(timeout=1)
+
+
+class DefenceInDepthTests(RotationHarness):
+    def test_a_variant_that_keeps_delivery_for_an_evaluation_repository_is_refused(self):
+        def leaky(target, manifest, home):
+            document, variant = self.variant(target, manifest, home)
+            return document, variant._replace(options=dict(variant.options, **{'--delivery-registry-push-secret': 'home-push'}))
+        with self.assertRaisesRegex(rotation.Refused, 'never cross repositories'):
+            self.run_rotation(adapter=self.adapter(variant=leaky), show_plan=True)
+
+    def test_the_migrator_reaches_only_the_forwarded_database_and_two_operations(self):
+        adapter = self.adapter()
+        with self.assertRaisesRegex(rotation.Refused, 'only the forwarded database'):
+            rotation.migrator(adapter, 'inspect-repository-quiescence',
+                              {'databaseURL': 'postgresql://ai_sdlc:x@ai-sdlc-postgres:5432/ai_sdlc', 'repository': HOME})
+        with self.assertRaisesRegex(rotation.Refused, 'Unsupported migrator operation'):
+            rotation.migrator(adapter, 'disconnect-repository', {'databaseURL': 'postgresql://ai_sdlc:x@127.0.0.1:1/x'})
+        self.update(lambda c: c['release'].update(migrator={'digest': 'latest'}))
+        with self.assertRaisesRegex(rotation.Refused, 'pinned reviewed migrator image'):
+            rotation.migrator(adapter, 'inspect-repository-quiescence',
+                              {'databaseURL': 'postgresql://ai_sdlc:x@127.0.0.1:1/x', 'repository': HOME})
+
+    def test_the_verify_phase_refuses_a_revision_the_rotation_did_not_install(self):
+        token = self.planned()['confirm']
+        original = rotation.PHASE_FUNCTIONS['verify']
+
+        def tampered(adapter, intent, context):
+            self.update(lambda c: c['configmaps']['ai-sdlc-authority']['data'].update(
+                {'policy.json': json.dumps(policy(TARGET, project='0' * 64), sort_keys=True)}))
+            return original(adapter, intent, context)
+        with patch.dict(rotation.PHASE_FUNCTIONS, {'verify': tampered}):
+            with self.assertRaisesRegex(rotation.Refused, 'does not report the rotated revision'):
+                self.run_rotation(confirm=token)
+        self.assertTrue(self.cluster()['release']['runtime']['intakePaused'], 'intake stays paused')
+
+    def test_the_verify_phase_waits_for_the_rollout(self):
+        token = self.planned()['confirm']
+        original = rotation.PHASE_FUNCTIONS['verify']
+
+        def stale(adapter, intent, context):
+            self.update(lambda c: c['deployments']['ai-sdlc-worker']['status'].update(observedGeneration=0))
+            return original(adapter, intent, context)
+        with patch.dict(rotation.PHASE_FUNCTIONS, {'verify': stale}):
+            with self.assertRaisesRegex(rotation.Refused, 'has not rolled out'):
+                self.run_rotation(confirm=token)
+
+    def test_the_gate_binds_the_installer_run_to_the_intent(self):
+        token = self.planned()['confirm']
+        seen = []
+
+        def mismatched(document_path, digest):
+            document = json.loads(Path(document_path).read_text())
+            for change in ({'repository': 'os-santiago/ai-sdlc-eval-other'}, {'project_manifest': self.manifest},
+                           {'refresh_github_credential': True}, {'command': 'plan'}):
+                args = dict(command='local', rotation_intent=digest, repository=document['repository'],
+                            project_manifest=Path(document['projectManifest']), refresh_github_credential=False)
+                args.update(change)
+                with self.assertRaises(rotation.Refused):
+                    rotation.local_gate(self.state, SimpleNamespace(**args))
+                seen.append(change)
+            raise Crash('checked')
+        with self.assertRaises(Crash):
+            self.run_rotation(adapter=self.adapter(install=mismatched), confirm=token)
+        self.assertEqual(len(seen), 4)
+
+
+class ResumeTests(RotationHarness):
+    """A crash at each phase, before and after its work, then --resume."""
+
+    def crash_at(self, phase, after):
+        original = rotation.PHASE_FUNCTIONS[phase]
+        state = {'crashed': False}
+
+        def crashing(adapter, intent, context):
+            if not after and not state['crashed']:
+                state['crashed'] = True
+                raise Crash(phase)
+            result = original(adapter, intent, context)
+            if after and not state['crashed']:
+                state['crashed'] = True
+                raise Crash(phase)
+            return result
+        return patch.dict(rotation.PHASE_FUNCTIONS, {phase: crashing})
+
+    def test_resume_after_a_crash_at_each_phase(self):
+        for phase in rotation.PHASES:
+            if phase == 'upgrade':
+                continue  # phases 4 and 5 are one installer run (identities_crash below)
+            for after in (False, True):
+                with self.subTest(phase=phase, after=after):
+                    self.setUp()
+                    token = self.planned()['confirm']
+                    with self.crash_at(phase, after):
+                        with self.assertRaises(Crash):
+                            self.run_rotation(confirm=token)
+                        # The installer run records phase 4 itself (Rotation.identities).
+                        expected = 'upgrade' if phase == 'identities' and after else phase
+                        self.assertEqual(rotation.read_intent(self.state)['phase'], expected)
+                        with self.assertRaisesRegex(rotation.Refused, 'must be resumed first'):
+                            self.run_rotation(confirm=token)
+                        self.assert_rotated(self.run_rotation(resume=True, confirm=token))
+                    self.assert_no_sentinel()
+
+    def test_resume_after_the_installer_failed_between_phases_4_and_5(self):
+        token = self.planned()['confirm']
+        original = self.install
+
+        def configured_then_crashed(document_path, digest):
+            original(document_path, digest)
+            raise Crash('after the identities, before the connection record')
+        self.install = configured_then_crashed
+        with self.assertRaises(Crash):
+            self.run_rotation(adapter=self.adapter(install=configured_then_crashed), confirm=token)
+        intent = rotation.read_intent(self.state)
+        self.assertEqual(intent['phase'], 'upgrade', 'phase 4 was recorded by the installer run')
+        self.install = original
+        self.assert_rotated(self.run_rotation(resume=True, confirm=token))
+        self.assertEqual(len(self.installs), 2)
+
+    def test_resume_after_the_installer_failed_before_the_identities(self):
+        token = self.planned()['confirm']
+        self.install_failure = rotation.Refused('./install.sh local failed under the rotation (exit 1)')
+        with self.assertRaisesRegex(rotation.Refused, 'failed under the rotation'):
+            self.run_rotation(confirm=token)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'identities')
+        self.assert_rotated(self.run_rotation(resume=True, confirm=token))
+
+    def test_a_crash_in_the_drain_after_pausing_resumes_intake_at_the_end(self):
+        token = self.planned()['confirm']
+
+        def drain_then_crash(*args, **kwargs):
+            repository_drain.drain(*args, **kwargs)
+            raise Crash('after pausing')
+        with self.assertRaises(Crash):
+            self.run_rotation(confirm=token, context={'drain': drain_then_crash})
+        self.assertTrue(self.cluster()['release']['runtime']['intakePaused'])
+        result = self.run_rotation(resume=True, confirm=token)
+        self.assert_rotated(result)
+        self.assertTrue(result['intakeResumed'])
+
+
+class CredentialRescopeTests(RotationHarness):
+    def intent(self, phase='credentials'):
+        return {'phase': phase, 'plan': {'source': {'repository': HOME}, 'target': TARGET}}
+
+    def test_rescope_refuses_outside_the_credentials_phase(self):
+        api = rotation.secrets_api(self.adapter())
+        for intent in (self.intent('drain'), {'phase': 'credentials', 'plan': {'source': {'repository': HOME}, 'target': HOME}},
+                       {'phase': 'credentials', 'plan': {'source': {'repository': 'os-santiago/other'}, 'target': TARGET}}, None):
+            with self.subTest(intent=intent):
+                with self.assertRaisesRegex(ValueError, 'only by the rotation'):
+                    github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, intent)
+
+    def test_rescope_keeps_the_token_and_checks_the_account(self):
+        api = rotation.secrets_api(self.adapter())
+        result = github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, self.intent())
+        self.assertEqual(result, {'name': 'ai-sdlc-github-client', 'repository': TARGET, 'actorID': 7, 'rescoped': True})
+        again = github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, self.intent())
+        self.assertFalse(again['rescoped'])
+        self.accounts['/user'] = {'id': 9, 'login': 'other'}
+        with self.assertRaisesRegex(ValueError, 'account of the installed credential changed'):
+            github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-publication-client', HOME, TARGET, self.intent())
+
+    def test_rescope_refuses_a_credential_of_a_third_repository(self):
+        self.update(lambda c: c['secrets'].update({'ai-sdlc-github-client': secret(
+            'ai-sdlc-github-client', {'credential.json': credential('os-santiago/other')})}))
+        with self.assertRaisesRegex(ValueError, 'neither repository'):
+            github_client.rescope(rotation.secrets_api(self.adapter()), KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET,
+                                  self.intent())
+
+    def test_only_the_rotation_calls_rescope(self):
+        import ast
+        callers = []
+        for path in Path(__file__).resolve().parent.glob('*.py'):
+            if path.name.startswith('test_'):
+                continue
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Call) and getattr(node.func, 'attr', getattr(node.func, 'id', None)) == 'rescope':
+                    callers.append(path.name)
+        self.assertEqual(callers, ['install_repository_rotate.py'])
+
+    def test_the_normal_path_still_refuses_another_repository(self):
+        api = rotation.secrets_api(self.adapter())
+        with self.assertRaisesRegex(ValueError, 'scope or mode differs'):
+            github_client.configure(api, KUBECTL, UID, TARGET)
+
+
+class MergeReceiptTests(unittest.TestCase):
+    def test_a_scoped_receipt_is_created_only_by_the_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            legacy = state / 'merge-protection.json'
+            self.assertEqual(github_merge_install.receipt_path(state, HOME), legacy)
+            legacy.write_text(json.dumps({'repository': HOME}))
+            self.assertEqual(github_merge_install.receipt_path(state, HOME), legacy)
+            # Without a rotation, another repository meets the original receipt (refused later).
+            self.assertEqual(github_merge_install.receipt_path(state, TARGET), legacy)
+            scoped = state / 'merge-protection' / (TARGET.replace('/', '__') + '.json')
+            self.assertEqual(github_merge_install.receipt_path(state, TARGET, create=True), scoped)
+            scoped.parent.mkdir()
+            scoped.write_text('{}')
+            self.assertEqual(github_merge_install.receipt_path(state, TARGET), scoped)
+
+
+class DrainDenialTests(RotationHarness):
+    def test_maintenance_identity_denial_fails_fast(self):
+        self.update(lambda c: c['database'].update(denied=True))
+        token = self.planned()['confirm']
+        polls = []
+        with patch.object(rotation, 'migrator', wraps=rotation.migrator) as migrator:
+            with self.assertRaises(repository_drain.InspectionDenied):
+                self.run_rotation(confirm=token)
+            polls = [call for call in migrator.call_args_list if call.args[1] == 'inspect-repository-quiescence']
+        self.assertEqual(len(polls), 1, 'no polling after a permanent identity refusal')
+        self.assertEqual(self.cluster()['release']['runtime']['intakePaused'], False, 'intake restored')
+        self.assert_no_sentinel()
+
+
+class LocalArgumentsTests(unittest.TestCase):
+    def test_only_installation_arguments_pass_through(self):
+        self.assertEqual(rotation.extra_arguments(['--tekton-ci', '--github-auth', 'gh-cli']),
+                         ('--tekton-ci', '--github-auth', 'gh-cli'))
+        for refused in (['--repository', 'x/y'], ['--delivery'], ['--project-manifest', 'f'], ['--rotation-intent', 'x'],
+                        ['--refresh-github-credential'], ['--github-auth'], ['--github-auth', '--tekton-ci'],
+                        ['--github-auth', 'token'], ['--tekton-ci-repository', 'a/b'], ['--external-review-repair']):
+            with self.subTest(refused=refused):
+                with self.assertRaises(rotation.Refused):
+                    rotation.extra_arguments(refused)
+
+
+class StateFileTests(unittest.TestCase):
+    def test_state_files_are_private_and_never_followed_through_a_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'state'
+            rotation.write_state(state / 'a.json', {'k': 1})
+            self.assertEqual(oct((state / 'a.json').stat().st_mode & 0o777), '0o600')
+            (state / 'b.json').symlink_to(state / 'a.json')
+            with self.assertRaisesRegex(rotation.Refused, 'owned regular file'):
+                rotation.read_state(state / 'b.json')
+
+    def test_a_tampered_intent_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            plan = {'target': TARGET}
+            intent = {'version': rotation.VERSION, 'planDigest': rotation.digest(plan), 'plan': plan, 'phase': 'drain',
+                      'completed': {}}
+            rotation.write_state(state / rotation.INTENT, intent)
+            self.assertEqual(rotation.read_intent(state)['phase'], 'drain')
+            intent['plan'] = {'target': 'os-santiago/ai-sdlc-eval-other'}
+            rotation.write_state(state / rotation.INTENT, intent)
+            with self.assertRaisesRegex(rotation.Refused, 'Invalid repository rotation intent'):
+                rotation.read_intent(state)
+
+
+class AllowlistTests(unittest.TestCase):
+    def test_the_allowlist(self):
+        self.assertTrue(rotation.allowed(HOME, HOME))
+        self.assertTrue(rotation.allowed(TARGET, HOME))
+        self.assertTrue(rotation.allowed('os-santiago/ai-sdlc-eval-python-1', HOME))
+        for target in ('os-santiago/ai-sdlc-eval-', 'os-santiago/ai-sdlc-eval--x', 'other/ai-sdlc-eval-go',
+                       'os-santiago/ai-sdlc', 'os-santiago/xai-sdlc-eval-go'):
+            with self.subTest(target=target):
+                self.assertFalse(rotation.allowed(target, HOME))
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class IdentityRotationTests(unittest.TestCase):
+    """Phase 4: configure_identities accepts only the change the intent names."""
+
+    SOURCE, ROTATED = 'example/project', 'example/ai-sdlc-eval-x'
+
+    def setUp(self):
+        import test_install_identities
+        self.material, self.secrets, self.resource = test_install_identities.fixture()
+        bound = json.loads(self.resource['data']['policy.json'])
+        bound['projectSHA256'] = 'p' * 64
+        self.resource['data']['policy.json'] = json.dumps(bound)
+        self.manifest = {'version': 'ai-sdlc.project/v1', 'repository': self.ROTATED, 'merge': {'rulesetID': 5}}
+        self.intent = {'plan': {'source': {'repository': self.SOURCE, 'projectSHA256': 'p' * 64}, 'target': self.ROTATED,
+                                'home': self.SOURCE},
+                       'completed': {'validate': {'manifestSHA256': rotation.manifest_digest(self.manifest)}}}
+
+    def configure(self, rotation_=None, environment='production-test', manifest=None):
+        lock = {'image': {'repository': 'quay.io/os-santiago/ai-sdlc'}, 'migrator': {'digest': 'sha256:' + 'a' * 64}}
+        compiled = hashlib.sha256(b'{"m":2}').hexdigest()
+
+        def run(args, **kwargs):
+            if args[-1] == 'compile-project-installation':
+                return SimpleNamespace(stdout=json.dumps({'version': 'ai-sdlc.project-installation/v1',
+                                                          'manifestJSON': '{"m":2}', 'manifestSHA256': compiled}))
+            return SimpleNamespace(stdout='')
+        with patch.object(install, 'identity_material', return_value=self.material), \
+             patch.object(install, 'owned_secret', side_effect=lambda k, name, uid: self.secrets.get(name)), \
+             patch.object(install, 'read_resource', return_value=self.resource), \
+             patch.object(install, 'run', side_effect=run), \
+             patch.object(install, 'create_owned_secret') as create:
+            result = install.configure_identities(['kubectl'], 'podman', lock, 'owned-uid', self.ROTATED, environment,
+                                                  project_manifest=manifest or self.manifest, rotation=rotation_)
+            create.assert_not_called()
+        return json.loads(result['authority']['policyJSON']), compiled
+
+    def test_the_intended_rebind_keeps_keys_and_environment(self):
+        before = json.loads(self.resource['data']['policy.json'])
+        rotated, compiled = self.configure(rotation.Rotation(Path('/nonexistent'), self.intent))
+        self.assertEqual(rotated['repository'], self.ROTATED)
+        self.assertEqual(rotated['projectSHA256'], compiled)
+        self.assertEqual((rotated['keys'], rotated['environment']), (before['keys'], before['environment']))
+
+    def test_every_other_change_is_refused(self):
+        cases = {'no intent': (None, {}),
+                 'environment': (rotation.Rotation(Path('/nonexistent'), self.intent), {'environment': 'elsewhere'}),
+                 'manifest': (rotation.Rotation(Path('/nonexistent'), self.intent),
+                              {'manifest': dict(self.manifest, merge={'rulesetID': 6})})}
+        other = copy.deepcopy(self.intent)
+        other['plan']['source']['repository'] = 'example/other'
+        cases['source'] = (rotation.Rotation(Path('/nonexistent'), other), {})
+        stale = copy.deepcopy(self.intent)
+        stale['plan']['source']['projectSHA256'] = 'q' * 64
+        cases['source project'] = (rotation.Rotation(Path('/nonexistent'), stale), {})
+        for name, (rotation_, options) in cases.items():
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, 'authority scope differs|not the one its intent names'):
+                    self.configure(rotation_, **options)
+
+
+class LocalGateWiringTests(unittest.TestCase):
+    """install.py local consults the rotation gate before any effect."""
+
+    @staticmethod
+    def render_only(args, **kwargs):
+        # The offline chart render (helm template) precedes the gate; nothing else may.
+        if 'template' not in [str(a) for a in args]:
+            raise AssertionError('an effect before the gate: ' + str(args[:2]))
+        return SimpleNamespace(stdout='', returncode=0)
+
+    def test_a_plain_local_run_is_refused_while_a_rotation_is_interrupted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'ai-sdlc' / 'rot'
+            plan = {'target': TARGET}
+            rotation.write_state(state / rotation.INTENT, {'version': rotation.VERSION, 'planDigest': rotation.digest(plan),
+                                                          'plan': plan, 'phase': 'drain', 'completed': {}})
+            with patch.dict(os.environ, {'XDG_STATE_HOME': directory}), \
+                 patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}), \
+                 patch.object(install, 'run', side_effect=self.render_only):
+                with self.assertRaisesRegex(rotation.Refused, 'repository rotation is interrupted'):
+                    install.main(['local', '--cluster', 'rot', '--repository', HOME, '--profile', 'maintenance'])
+                with self.assertRaisesRegex(rotation.Refused, 'only for the installer run'):
+                    install.main(['local', '--cluster', 'rot', '--repository', HOME, '--profile', 'maintenance',
+                                  '--rotation-intent', rotation.digest(plan)])
+
+    def test_the_repository_command_is_dispatched(self):
+        with self.assertRaisesRegex(ValueError, 'Usage: ./install.sh repository rotate'):
+            install.main(['repository', 'list'])
+
+
+class OpenShiftOverlayTests(unittest.TestCase):
+    """openshift repository rotate is a thin overlay of the same base: its
+    adapter derives the variant through openshift_up.rotation_variant and
+    runs installer_args under --rotation-intent, never up's production phase."""
+
+    def test_the_overlay_drives_the_shared_base(self):
+        import openshift_install
+        import openshift_up
+        import test_install_rotation
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kubeconfig = root / 'kubeconfig'
+            kubeconfig.write_text('{}')
+            config = test_install_rotation.openshift_home()
+            config['kubeconfig'] = str(kubeconfig)
+            upstream = root / 'upstream.json'
+            upstream.write_text('{}')
+            config['install']['modelUpstream'] = str(upstream)
+            path = root / 'openshift.json'
+            path.write_text(json.dumps(config))
+            manifest = root / 'go.project.json'
+            manifest.write_text(json.dumps(eval_repos.fill(eval_repos.load_template('go'), TARGET)))
+            seen, argvs = {}, []
+
+            def fake_rotate(adapter, target, manifest_path, confirm, show_plan, resume, park, timeout):
+                document, variant = adapter.variant(target, Path(manifest_path).resolve(), HOME)
+                document_path = root / 'variant.json'
+                document_path.write_text(json.dumps(document))
+                adapter.install(document_path, 'f' * 64)
+                seen.update(adapter=adapter, variant=variant, document=document, show_plan=show_plan)
+                return {'planned': True}
+
+            def installer(argv, capture=False):
+                argvs.append(argv)
+                return SimpleNamespace(returncode=0)
+            with patch.dict(os.environ, {'XDG_STATE_HOME': str(root / 'state')}), \
+                 patch.object(rotation, 'rotate', fake_rotate), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                code = openshift_up.main(['repository', 'rotate', '--config', str(path), '--to', TARGET,
+                                          '--project-manifest', str(manifest), '--plan'],
+                                         binaries={'kubectl': 'kubectl', 'helm': 'helm'}, installer=installer)
+        self.assertEqual(code, 0)
+        adapter = seen['adapter']
+        self.assertEqual((adapter.platform, adapter.marker), ('openshift', openshift_install.MARKER))
+        self.assertEqual(adapter.kubectl[1:5], ['--kubeconfig', str(kubeconfig), '--context', config['context']])
+        self.assertTrue(seen['show_plan'])
+        # production.* travels untouched in the document, and only the
+        # installer runs (once): never up's production role.
+        self.assertEqual({k: v for k, v in seen['document']['production'].items() if k != 'bootstrap'},
+                         {k: v for k, v in config['production'].items() if k != 'bootstrap'})
+        argv, = argvs
+        self.assertEqual(argv[-2:], ['--rotation-intent', 'f' * 64])
+        self.assertEqual(argv[argv.index('--repository') + 1], TARGET)
+        self.assertFalse([a for a in argv if a.startswith('--delivery') or a.startswith('--vulnerability-intake')])
+        self.assertFalse(set(install_rotation.DELIVERY_FLAGS) & set(seen['variant'].options))
+
+
+class LocalOverlayTests(unittest.TestCase):
+    """repository rotate --config LOCAL.json: the kind overlay of the base."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.config = self.root / 'local.json'
+        (self.root / 'images.lock.json').write_text((install.LOCAL / 'images.lock.json').read_text())
+        self.config.write_text(json.dumps(local_home(images='images.lock.json', delivery=True)))
+        self.manifest = self.root / 'go.project.json'
+        self.manifest.write_text(json.dumps(eval_repos.fill(eval_repos.load_template('go'), TARGET)))
+        for patcher in (patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')}),
+                        patch.object(install, 'tools', return_value={'kubectl': '/bin/kubectl', 'helm': '/bin/helm'})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_the_adapter_binds_the_kind_installation(self):
+        adapter = rotation.local_adapter(self.config, ('--github-auth', 'gh-cli'))
+        state = self.root / 'state' / 'ai-sdlc' / 'rot'
+        self.assertEqual((adapter.platform, adapter.cluster, adapter.state, adapter.marker), ('kind', 'rot', state, 'ownership.json'))
+        self.assertEqual(adapter.kubectl, ['/bin/kubectl', '--kubeconfig', str(state / 'kubeconfig'), '--context', 'kind-rot'])
+        self.assertEqual(adapter.helm[1:], ['--kubeconfig', str(state / 'kubeconfig'), '--kube-context', 'kind-rot'])
+        self.assertEqual(adapter.configuration, rotation.digest(self.config.read_bytes()))
+        document, variant = adapter.variant(TARGET, self.manifest.resolve(), HOME)
+        self.assertEqual((document['repository'], document['projectManifest']), (TARGET, str(self.manifest.resolve())))
+        self.assertNotIn('delivery', document)
+        self.assertIn('--delivery', variant.dropped)
+        # The document is written to the state directory: its paths are absolute.
+        self.assertEqual(document['images'], str(self.root / 'images.lock.json'))
+        with patch.object(install, 'main', return_value=0) as main:
+            adapter.install(self.root / 'variant.json', 'f' * 64)
+        main.assert_called_once_with(['local', '--config', str(self.root / 'variant.json'), '--rotation-intent', 'f' * 64,
+                                      '--github-auth', 'gh-cli'])
+        with patch.object(install, 'main', return_value=1):
+            with self.assertRaisesRegex(rotation.Refused, 'resume once the cause is fixed'):
+                adapter.install(self.root / 'variant.json', 'f' * 64)
+
+    def test_publication_without_the_gh_cli_credential_path_is_refused_first(self):
+        with patch.object(rotation, 'rotate', side_effect=AssertionError('planned')):
+            with self.assertRaisesRegex(rotation.Refused, '--github-auth gh-cli'):
+                install.main(['repository', 'rotate', '--config', str(self.config), '--to', TARGET,
+                              '--project-manifest', str(self.manifest), '--plan'])
