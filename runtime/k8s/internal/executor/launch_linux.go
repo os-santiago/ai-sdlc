@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/engine"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/enginetelemetry"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"golang.org/x/sys/unix"
@@ -312,6 +313,9 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	started := time.Now()
 	tail := &stderrTail{}
 	stop := ends{stop: Stop{StopVersion, start.PodUID, assignmentDigest}, config: sccConfig}
+	if p.Version == ProfileVersion {
+		stop.telemetry = &enginetelemetry.Record{Version: enginetelemetry.RecordVersion}
+	}
 	if calls := CallLimit(a); calls > 0 {
 		stop.calls = CallBudget{CallBudgetVersion, start.PodUID, calls}
 	}
@@ -341,6 +345,13 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		termination.Tail = tail.Text()
 	}
 	writeSCCTermination(termination)
+	// Every run's engine self-report (issue #1670), for the controller to
+	// read after the worker terminated (workspace-transfer engine-telemetry).
+	// Written after SCC's process group was killed; best effort, and nothing
+	// below depends on it.
+	if stop.telemetry != nil {
+		_ = enginetelemetry.WriteRecord(stateDirectory, *stop.telemetry)
+	}
 	// SCC measures its time budget on the wall clock; the monotonic reading
 	// stops during a host suspend, and the wall clock can be stepped. Both
 	// are kept and the classification uses the larger.
@@ -439,6 +450,9 @@ type ends struct {
 	// every run (issue #1330). It travels with the markers because every
 	// run of the generation, continuations included, receives them.
 	config *configCopy
+	// telemetry collects every run's engine self-report (issue #1670) when
+	// it is not nil: generations only. Evaluation data, never a decision.
+	telemetry *enginetelemetry.Record
 }
 
 // runGeneration runs SCC once with args. A generation can be stopped by the
@@ -455,9 +469,53 @@ func runGeneration(runCtx context.Context, p Profile, stop ends, env, args []str
 	defer stopSCC()
 	stopped := watchStop(sccCtx, p, stop.stop, stopSCC)
 	spent := watchCallBudget(sccCtx, p, stop.calls, stopSCC)
-	label, err := runObserved(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, []*os.File{stop.config.file}, tail)
+	label, err := runTelemetered(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, stop.config.file, tail, stop.telemetry)
 	byStop, byCallBudget := collectEnds(p, stop, stopped, spent)
 	return sccRun{label: label, byStop: byStop, byCallBudget: byCallBudget, err: err}
+}
+
+// TelemetryDescriptor is SCC's descriptor for the run summary v2 (issue
+// #1670): ExtraFiles' second entry, after the configuration on descriptor 3
+// (sccConfigEnvPath), which SCC refuses to share with telemetry.
+const TelemetryDescriptor = 4
+
+// runTelemetered runs SCC like runObserved with config as descriptor 3. When
+// record is not nil it also hands SCC the write end of a fresh pipe as
+// TelemetryDescriptor, named by --telemetry-fd, reads the pipe while SCC
+// runs and for at most enginetelemetry.DefaultGrace after it exits, and adds
+// the run's self-report, judged against the launcher's own observation of
+// the process (enginetelemetry.Evaluate), to record. The pipe's read end
+// never reaches SCC (os.Pipe descriptors are close-on-exec and only the
+// write end, which is write-only, is in ExtraFiles), and the launcher closes
+// its copy of the write end once SCC started, so SCC's exit ends every write
+// end the launcher granted. Nothing about the run's outcome depends on the
+// self-report: a pipe that cannot be created runs SCC without it.
+func runTelemetered(ctx context.Context, binary, dir string, env, args []string, config *os.File, tail io.Writer, record *enginetelemetry.Record) (string, error) {
+	if record == nil {
+		return runObserved(ctx, binary, dir, env, args, []*os.File{config}, tail)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		end, err := runObservedEnd(ctx, binary, dir, env, args, []*os.File{config}, tail, nil)
+		record.Add(enginetelemetry.Evaluate(enginetelemetry.Read{Failed: true}, observation(end, 0)))
+		return end.label, err
+	}
+	collector := enginetelemetry.Collect(r)
+	args = append(slices.Clone(args), "--telemetry-fd", strconv.Itoa(TelemetryDescriptor))
+	begun := time.Now()
+	end, runErr := runObservedEnd(ctx, binary, dir, env, args, []*os.File{config, w}, tail, func() { _ = w.Close() })
+	elapsed := max(time.Since(begun), time.Now().Round(0).Sub(begun.Round(0)))
+	_ = w.Close() // SCC never started: close it here instead.
+	read := collector.Finish(enginetelemetry.DefaultGrace)
+	record.Add(enginetelemetry.Evaluate(read, observation(end, elapsed)))
+	return end.label, runErr
+}
+
+// observation is the launcher's own observation of an SCC process for the
+// self-report's cross-check.
+func observation(end processEnd, elapsed time.Duration) enginetelemetry.Observation {
+	code, exited := end.exited()
+	return enginetelemetry.Observation{Started: end.started, Exited: exited, ExitCode: code, Elapsed: elapsed}
 }
 
 // collectEnds ends both watches once SCC has ended and reports which markers

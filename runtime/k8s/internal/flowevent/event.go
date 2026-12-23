@@ -173,6 +173,13 @@ var attributeKeys = map[string]bool{
 	// (for example criterion-unmet.blocking:missing-test.major). Neither
 	// carries reviewer text.
 	"criteria": true, "findings": true,
+	// v3: an execution attempt's engine self-report (issue #1670; the
+	// execution/engine event, flowconsole engine.go): the engine's exit
+	// kind, its reported budget beside the launcher's own and whether they
+	// agree, and its bounded counts, usage and time split. Unauthenticated
+	// self-reports, never a decision input; status, reason and revision
+	// carry the attempt's validation status and the engine commit.
+	"engineExit": true, "engineBudget": true, "engineCounts": true, "engineUsage": true, "engineTime": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.
