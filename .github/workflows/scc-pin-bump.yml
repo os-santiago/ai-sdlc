@@ -1,0 +1,62 @@
+name: scc pin bump
+# Opens or updates the one pull request that moves the worker's scc engine pin
+# (ARG SCC_ENGINE_PIN and mirroredSCCPin) to os-santiago/sc-agent-cli main
+# (issue #1659, the stopgap of epic #1658). Deterministic: tools/scc_pin_bump.py
+# refuses a commit not reachable from sc-agent-cli main and never rolls back.
+# It never pushes to main, never force-pushes and never merges: a human reviews
+# the coupling checklist in the pull request body.
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'sc-agent-cli main commit (full SHA) to pin; empty for the tip of main'
+        required: false
+        default: ''
+  pull_request:
+    paths: ['tools/scc_pin_bump.py', 'tools/test_scc_pin_bump.py', '.github/workflows/scc-pin-bump.yml', 'runtime/k8s/components/worker/Containerfile', 'runtime/k8s/internal/modelmailbox/tool_surface_linux_test.go']
+permissions:
+  contents: read
+concurrency:
+  group: scc-pin-bump-${{ github.event_name == 'pull_request' && github.ref || 'bump' }}
+  cancel-in-progress: false
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Unit tests of the bump script
+        run: python3 -m unittest discover -s tools -p test_scc_pin_bump.py -v
+  bump:
+    # Only the scheduled run and a manual run from main in this repository
+    # (never a fork or another branch) may write the bump branch.
+    if: >-
+      github.repository == 'os-santiago/ai-sdlc'
+      && github.ref == 'refs/heads/main'
+      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Open or update the scc pin-bump pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_SHA: ${{ inputs.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          # The token reaches git only through gh's credential helper in this step.
+          gh auth setup-git --hostname github.com
+          python3 tools/scc_pin_bump.py sync --repo "$REPOSITORY" --base main --sha "$REQUESTED_SHA"
