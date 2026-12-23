@@ -609,6 +609,12 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
             manifest = project_install.load(manifest_path, target)
         except ValueError as error:
             raise Refused(str(error)) from None
+    # Phase 0 writes the (filled) manifest to the state as write_state renders
+    # it, and loads it back under project_install.MAX_BYTES: refused here,
+    # before any intent exists (64 bytes leave room for the ruleset ID).
+    if len(json.dumps(manifest, sort_keys=True, indent=2).encode()) + 1 + 64 > project_install.MAX_BYTES:
+        raise Refused('The target manifest is too large for the installer state copy (over 16 KiB once rendered); '
+                      'shorten it')
     if target == home and adapter.options.get('--delivery') and not project_install.has_delivery(manifest):
         raise Refused('Delivery is enabled but the target manifest has no delivery section')
     reader = source_reader_repository(adapter, uid)
@@ -919,11 +925,22 @@ CURSOR_MISSING = ('The home repository\'s intake cursor for the restored configu
                   'start over (and could admit old issues again); intake stays paused')
 
 
-def require_home_cursor(adapter, home, intake_json):
-    """Read-only: the home intake cursor for this configuration exists, so
-    intake resumes from it instead of rescanning the repository."""
+def require_home_cursor(adapter, home, intake_json, pause=False):
+    """The home intake cursor for this configuration exists, so intake
+    resumes from it instead of rescanning the repository. pause: when it is
+    missing, pause intake first (verify: intake may already run, after an
+    earlier verify or on resume); the plan only reads."""
     if inspect_binding(adapter, home, intake_json)['cursor'].get('present') is not True:
+        if pause:
+            pause_intake(adapter)
         raise Refused(CURSOR_MISSING)
+
+
+def pause_intake(adapter):
+    values = helm_values(adapter)
+    if values['runtime']['intakePaused'] is not True:
+        values['runtime']['intakePaused'] = True
+        apply_values(adapter, values)
 
 
 def restored_home(adapter, intent, context):
@@ -939,6 +956,7 @@ def restored_home(adapter, intent, context):
     while True:
         report = inspect_binding(adapter, plan_['target'], binding['intake']['configJSON'])
         if report['cursor'].get('present') is not True:
+            pause_intake(adapter)
             raise Refused(CURSOR_MISSING)
         stranded = {reason: report['stranded'].get(reason, 0) for reason in CONFIGURATION_STRANDINGS
                     if report['stranded'].get(reason, 0)}
@@ -980,7 +998,7 @@ def phase_verify(adapter, intent, context):
                 or text_digest(project) != restored['manifestSHA256']):
             raise Refused('The runtime does not serve the recorded home binding byte for byte')
         # Before intake resumes: a missing cursor keeps it paused.
-        require_home_cursor(adapter, target, binding['intake']['configJSON'])
+        require_home_cursor(adapter, target, binding['intake']['configJSON'], pause=True)
     rolled_out(adapter)
     resumed = False
     if intent['completed']['snapshot']['intakePaused'] is False:
@@ -1089,7 +1107,7 @@ def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume
     restore: return to the recorded home binding (target and manifest None)."""
     if show_plan and (confirm is not None or resume):
         raise Refused('--plan is read-only; it takes no --confirm or --resume')
-    with rotation_lock(adapter.state):
+    with rotation_lock(adapter.state), evaluation_exclusion(adapter.state):
         intent = read_intent(adapter.state)
         if intent is not None and not resume:
             raise Refused('An interrupted repository rotation (plan ' + intent['planDigest'] + ', phase '
@@ -1176,6 +1194,29 @@ class Rotation:
         if not isinstance(project, str) or text_digest(project) != self.restore['manifestSHA256']:
             raise Refused('The restored project manifest is not byte-identical to the recorded home binding; nothing '
                           'was upgraded')
+
+
+# The evaluation kit's per-cluster lock (tools/evaluation/kit.py
+# ClusterLock), held for a whole evaluation cell (recreate, install, run).
+EVALUATION_LOCK = 'eval-kit.lock'
+
+
+@contextlib.contextmanager
+def evaluation_exclusion(state):
+    """A rotation holds the evaluation kit's cluster lock for its whole run:
+    an evaluation run of the cluster (its recreate included) and a rotation
+    never overlap, and the kit checks for an interrupted rotation inside its
+    lock. Only the rotation takes it: the installer run the kit starts
+    (WRITES, under the rotation lock) does not, so it never refuses itself."""
+    fd = os.open(Path(state) / EVALUATION_LOCK, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused('An evaluation run (./install.sh eval) of this cluster is running; rotate after it ends') from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def lock_held(state):

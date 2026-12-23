@@ -1697,7 +1697,8 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     args = parser.parse_args(selected[1:])
     read_only = command == 'status' or args.plan
     raw = read_configuration(args.config)
-    config = load(args.config, 'up', raw=raw)
+    # status needs only what a read needs (no model or bootstrap write checks).
+    config = load(args.config, 'status' if command == 'status' else 'up', raw=raw)
     installer = installer or run_installer
     binaries = binaries or cluster_tools(False)
     config = activate_operator_credential(config, argparse.Namespace(action='rotate', config=args.config, plan=read_only),
@@ -1717,6 +1718,10 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
             checked.get('production', {}).pop('bootstrap', None)
             if not checked.get('production', True):
                 checked.pop('production')
+            # Prerequisites are up's, never a rotation's: configuring the
+            # image registry is checked against a delivery registry the
+            # variant may drop.
+            checked.pop('configureImageRegistry', None)
             try:
                 validate(checked)
                 require_model(document)
@@ -4877,10 +4882,14 @@ def status(config, cluster, installer=None):
         # connection history is ./install.sh openshift repository status.
         import install_repository_rotate as rotation
         state = install.state_dir(config['cluster'])
+        # The served repository is the live policy's (an interrupted
+        # rotation may already serve its target); the local record gives
+        # the home, the history and an interrupted rotation.
+        authority = cluster.get('configmap', rotation.AUTHORITY, rotation.NAMESPACE) or {}
         try:
-            served = rotation.served_repository(state) or rotation.recorded_home(state) or config['install']['repository']
-        except rotation.Refused:
-            served = 'unreadable'
+            served = json.loads(authority.get('data', {}).get('policy.json', '{}')).get('repository')
+        except ValueError:
+            served = None
         report['repository'] = rotation.binding_summary(state, served)
     report['installerIdentity'] = installer_identity_status(cluster, config, cluster_uid, recorded)
     if config['install'].get('tektonCI'):
@@ -5146,6 +5155,9 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         # starts as a child takes the rotation lock itself. Checked again
         # once the session lock is held (a rotation holds it too).
         refuse_interrupted_rotation(config)
+        if args.action == 'up':
+            # Before the operator credential bootstrap (an effect) too.
+            refuse_other_repository(config)
     if args.refresh_model_credential:
         if not config['install'].get('modelCredentialFile'):
             raise ValueError('--refresh-model-credential needs install.modelCredentialFile: the file with the new token')

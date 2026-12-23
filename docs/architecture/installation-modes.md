@@ -725,7 +725,9 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   `runtime-upgrade` and the other cluster writers) also hold the same lock (`<state>/repository-rotation.lock`)
   for their whole run, so a rotation and such a command never overlap; `openshift up|down|bridge-sync` refuse an
   interrupted rotation too, before and again inside their session lock. `eval` refuses an interrupted rotation
-  before every phase, and its cluster role before it deletes a cluster. A test keeps the table complete over every
+  before every phase, and its cluster role before it deletes a cluster. A rotation also holds the evaluation
+  kit's cluster lock (`<state>/eval-kit.lock`) for its whole run, so an evaluation run (its recreate included)
+  and a rotation never overlap; the installer run the kit starts does not take it. A test keeps the table complete over every
   command. Before every phase after phase 3,
   including on `--resume`, the rotation re-verifies that each credential still names the target, the planned
   account and the resourceVersion phase 3 left. Phase 3 re-scopes only a credential of the account the plan
@@ -772,7 +774,8 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   not byte-identical to the binding; the project ConfigMap name follows the manifest digest, so it is the same
   name. The home intake cursor for the restored configuration must exist (the migrator's read-only
   `inspect-repository-binding`): the plan checks it, and phase 7 checks it again before intake resumes, so a
-  missing cursor never lets intake rescan the home repository from the start (it stays paused). Phase 7 also
+  missing cursor never lets intake rescan the home repository from the start (it stays paused, and is paused
+  again if the cursor is found missing after intake resumed or on a resumed verify). Phase 7 also
   checks the live bytes, and after intake resumes waits up to 600 s for the home repository's configuration
   strandings to clear; a timeout stops the rotation resumably. A→B→A gives the same policy.json
   digest, intake digest and project ConfigMap name, and B's work is terminal.
@@ -786,6 +789,8 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   now: one leaving an evaluation repository still disconnects it, also when it was interrupted before verify. `repository status` reports the served repository, the recorded home, an interrupted rotation, the
   newest finished rotations, and the database's newest connection records with the served repository's intake
   cursor and strandings; `./install.sh status` and `openshift status` include the local part.
+- **Home-only options:** the vulnerability intake and external review options are dropped for every target but
+  the recorded home; back home (`--restore`) they are kept, so the restored policy is the recorded one.
 - **Delivery never crosses repositories:** `install_rotation.rotation_variant(..., home)` drops every delivery
   option (approval, registry and its push secret, images) for any target other than the recorded home, whatever the
   target manifest declares. Back home, delivery enabled with a manifest that has no delivery section is refused.

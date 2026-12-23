@@ -423,8 +423,8 @@ class PlanTests(RotationHarness):
         writes = [call for call in after['log'] if call[0] in ('kubectl', 'helm') and call[1:2] != ['get']
                   and 'get' not in call] + [call for call in after['log'] if call[0] == 'gh' and 'POST' in call]
         self.assertEqual(writes, [])
-        self.assertEqual(sorted(p.name for p in self.state.iterdir()), ['merge-protection.json', 'ownership.json',
-                                                                        rotation.LOCK])
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), sorted([
+            'merge-protection.json', 'ownership.json', rotation.LOCK, rotation.EVALUATION_LOCK]))
         self.assert_no_sentinel()
 
     def test_the_plan_names_every_decision(self):
@@ -491,7 +491,7 @@ class RefusalTests(RotationHarness):
         for document in (before, after):
             document['log'] = []
         self.assertEqual(after, before)
-        self.assertEqual(sorted(p.name for p in state.iterdir()), sorted(set(files) | {rotation.LOCK}))
+        self.assertEqual(sorted(p.name for p in state.iterdir()), sorted(set(files) | {rotation.LOCK, rotation.EVALUATION_LOCK}))
         self.assertIsNone(rotation.read_state(state / rotation.INTENT))
         self.assert_no_sentinel()
 
@@ -1389,6 +1389,59 @@ class RestoreTests(RotationHarness):
         self.assertEqual(result['disconnected']['repository'], TARGET)
         self.assertEqual(result['target'], SECOND)
 
+    def test_a_rotation_and_an_evaluation_run_exclude_each_other(self):
+        import kit
+        plan = {'stateRoot': str(self.state.parent), 'config': {'cluster': {'name': self.state.name}}}
+        with kit.ClusterLock(plan):
+            self.assert_refused(r'An evaluation run \(\./install\.sh eval\) of this cluster is running')
+        with rotation.evaluation_exclusion(self.state), self.assertRaisesRegex(kit.KitError, 'another evaluation holds'):
+            with kit.ClusterLock(plan):
+                pass
+        self.assertEqual(rotation.EVALUATION_LOCK, Path(kit.ClusterLock(plan).path).name)
+        # The installer run the kit starts (WRITES) does not take it.
+        with kit.ClusterLock(plan), contextlib.ExitStack() as stack:
+            rotation.local_gate(self.state, SimpleNamespace(command='local', repository=HOME), stack)
+
+    def test_a_cursor_lost_after_intake_resumed_pauses_it_again(self):
+        self.confirmed()
+        original = rotation.inspect_binding
+        calls = {'verify': False, 'n': 0}
+
+        def lossy(adapter, repository_, intake_json):
+            if calls['verify']:
+                calls['n'] += 1
+                if calls['n'] == 2:  # after the pre-resume check, once intake runs
+                    self.update(lambda c: c['database'].update(cursors={}))
+            return original(adapter, repository_, intake_json)
+        verify = rotation.PHASE_FUNCTIONS['verify']
+
+        def flagged(adapter, intent, context):
+            calls['verify'] = True
+            return verify(adapter, intent, context)
+        with patch.object(rotation, 'inspect_binding', lossy), patch.dict(rotation.PHASE_FUNCTIONS, {'verify': flagged}), \
+                self.assertRaisesRegex(rotation.Refused, 'intake stays paused'):
+            self.restored()
+        self.assertIs(self.cluster()['release']['runtime']['intakePaused'], True, 'paused again')
+        token = rotation.read_intent(self.state)['planDigest']
+        # A crash between resuming intake and pausing it again: the resumed
+        # verify's first check pauses it.
+        self.update(lambda c: c['release']['runtime'].update(intakePaused=False))
+        with self.assertRaisesRegex(rotation.Refused, 'intake stays paused'):
+            self.run_rotation(target=None, manifest=None, restore=True, resume=True, confirm=token)
+        self.assertIs(self.cluster()['release']['runtime']['intakePaused'], True)
+        self.update(lambda c: c['database'].update(cursors={HOME: [rotation.text_digest(intake_config(HOME))]}))
+        result = self.run_rotation(target=None, manifest=None, restore=True, resume=True, confirm=token)
+        self.assertIs(self.cluster()['release']['runtime']['intakePaused'], False)
+        self.assertEqual(result['home'], {'intakeCursor': 'resumed', 'strandingsCleared': True})
+
+    def test_a_manifest_too_large_for_the_state_copy_is_refused_in_the_plan(self):
+        compact = len(self.manifest.read_bytes())
+        rendered = len(json.dumps(json.loads(self.manifest.read_text()), sort_keys=True, indent=2).encode()) + 1
+        self.assertLess(compact + 10, rendered + 64)
+        import project_install
+        with patch.object(project_install, 'MAX_BYTES', compact + 10):
+            self.assert_refused('too large for the installer state copy')
+
     def test_an_invalid_served_record_is_refused(self):
         for record in ({'version': 'x', 'repository': HOME},
                        # Unbound to a cluster (no clusterUID): refused, never trusted.
@@ -1799,7 +1852,8 @@ class LocalGateWiringTests(unittest.TestCase):
                 def lock(config_, wait=True):
                     yield True
                 with patch.object(openshift_up, 'session_lock', lock), \
-                        patch.object(openshift_up, 'activate_operator_credential', lambda c, *a, **k: c), \
+                        patch.object(openshift_up, 'activate_operator_credential',
+                                     side_effect=AssertionError('the credential bootstrap is an effect')), \
                         patch.object(openshift_up, 'up', side_effect=AssertionError('an effect')), \
                         self.assertRaisesRegex(rotation.Refused, 'serves ' + TARGET + r' \(repository rotate\), not '
                                                + config['install']['repository']):
@@ -1970,6 +2024,31 @@ class OpenShiftStatusAndContractTests(unittest.TestCase):
                                    session_lock=no_lock), 0)
         self.assertEqual(seen['adapter'].platform, 'openshift')
         self.assertEqual([(a.action, a.plan) for a in self.activations], [('rotate', True)])
+
+    def test_status_needs_only_what_a_read_needs(self):
+        # A read configuration without the model a write needs.
+        del self.config['install']['modelUpstream']
+        self.path.write_text(json.dumps(self.config))
+        self.assertEqual(self.main(['repository', 'status', '--config', str(self.path)],
+                                   repository_status=lambda adapter: {'served': HOME}), 0)
+        with self.assertRaisesRegex(ValueError, 'model'):
+            self.main(['repository', 'rotate', '--config', str(self.path), '--to', TARGET, '--project-manifest',
+                       str(self.manifest), '--plan'], rotate=lambda *a, **k: {})
+
+    def test_the_contract_check_skips_the_image_registry_prerequisite(self):
+        # up's prerequisite, checked against a delivery registry the variant
+        # drops for an evaluation repository.
+        self.config['configureImageRegistry'] = True
+        self.path.write_text(json.dumps(self.config))
+        seen = {}
+
+        def fake_rotate(adapter, target, manifest_path, confirm, show_plan, resume, park, timeout, context=None,
+                        restore=False):
+            seen['variant'] = adapter.variant(target, Path(manifest_path).resolve(), HOME)
+            return {}
+        self.main(['repository', 'rotate', '--config', str(self.path), '--to', TARGET, '--project-manifest',
+                   str(self.manifest), '--plan'], rotate=fake_rotate)
+        self.assertNotIn('deliveryRegistry', seen['variant'][0]['install'])
 
     def test_the_configuration_is_read_once(self):
         import openshift_up

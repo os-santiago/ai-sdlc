@@ -121,6 +121,10 @@ def rotation_variant(options, target, manifest, home=None):
             continue
         if rule.flags == DELIVERY_FLAGS and target != home:
             dropped.extend(rule.flags)
+        elif rule.action == DROP and home is not None and target == home:
+            # Back home (repository rotate --restore): the home's own
+            # settings, so the restored policy is the recorded one.
+            variant.update((flag, options[flag]) for flag in rule.flags if flag in options)
         elif rule.action != DROP and rule.action(document):
             variant.update((flag, options[flag]) for flag in rule.flags if flag in options)
         else:
