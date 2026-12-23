@@ -127,6 +127,39 @@ branch, so it never collides with the closed pull request. An issue whose work
 merged is not delivered again. To keep a stranded pull request instead, merge
 it by hand before the settle period ends, or roll back the upgrade.
 
+### Orphaned publication pull requests
+
+The merge controller strands and supersedes only the publications of running
+work items, and retried publications whose replacement has been published.
+An open pull request on a publication branch (`ai-sdlc/issue-N-…`) can also
+be out of its reach. For example:
+
+- the issue was closed, or its work item was withdrawn or blocked (the work
+  item is no longer `running`);
+- a newer generation of the issue was recorded but has not published (the
+  pull request is no longer the current generation and has no replacement
+  yet);
+- its merge stopped terminally (for example `required-check-failed`) and the
+  issue was not retried;
+- it belongs to another repository after a repository rotation.
+
+Nothing merges, strands or closes such a pull request, and an upgrade changes
+nothing for it. `openshift up` reports these as "orphaned publications, not
+affected by this upgrade" and does not block on them
+([upgrading with published pull requests](openshift.md#upgrading-with-published-pull-requests),
+issue #1674). To clean them up, close each one by hand once you have checked
+that it is not wanted:
+
+```bash
+gh pr close N --repo OWNER/REPO --delete-branch \
+  --comment "Closed by the operator: orphaned ai-sdlc publication (no running work item)."
+```
+
+To deliver the issue again instead, retry it: remove the trigger label, wait
+one intake poll and add the label again. Once the new generation publishes,
+the release manager supersedes the old pull request itself
+([retried publications](#retried-publications)).
+
 ### Retried publications
 
 A retry records the issue as a new intake generation (remove the trigger
@@ -226,10 +259,13 @@ A pull request whose merge stopped for good and that is never retried
 re-run or a person may still act on it. Closing such refused pull requests
 is tracked in issue #1590.
 
-`openshift up` refuses before any change while published ai-sdlc pull
-requests are still open (it lists them with the operator's `gh` credential,
-read-only), unless `--accept-stranding` acknowledges that they will be
-stranded; see [OpenShift](openshift.md#upgrading-with-published-pull-requests).
+`openshift up` refuses before any change while published pull requests of
+running work items are still open, unless `--accept-stranding` acknowledges
+that they will be stranded. It lists the open publication pull requests with
+the operator's `gh` credential, read-only, and asks the release manager which
+of them this selection covers (`inspect-stranding-candidates`, issue #1674).
+[Orphaned ones](#orphaned-publication-pull-requests) are reported but never
+block. See [OpenShift](openshift.md#upgrading-with-published-pull-requests).
 
 ### Repository scope
 

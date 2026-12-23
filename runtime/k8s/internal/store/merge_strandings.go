@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -130,7 +131,15 @@ var configurationStranded = `SELECT f.publication_id, e.repository, h.issue_numb
   (convert_from(f.proof,'UTF8')::jsonb->>'pullRequest')::integer AS pull_request,
   convert_from(f.proof,'UTF8')::jsonb->>'branch' AS branch,
   ` + mergeStrandingReason + ` AS reason, NULL::integer AS replacement
- ` + mergeSelectionFrom + `
+ ` + configurationScope
+
+// configurationScope is the selection-independent part of
+// configurationStranded: the publications of the policy repository ($7)
+// the merge loop may still merge (mergeSelectionBase, mergeStillOpen, the
+// issue's current generation). Any change of the selection strands exactly
+// these, so the upgrade preflight reads the same text
+// (InspectStrandingCandidates, issue #1674).
+var configurationScope = mergeSelectionFrom + `
  WHERE e.repository=$7 AND ` + mergeSelectionBase + ` AND ` + mergeStillOpen
 
 // retriedPublications selects the publications a retry left behind (issue
@@ -455,4 +464,105 @@ func StrandedIssueSuperseded(ctx context.Context, tx *sql.Tx, repository string,
 		return false, ErrLaneCheck
 	}
 	return superseded, nil
+}
+
+// StrandingInspection is what an upgrade does to the open publications of
+// one repository, as the release manager selects them (issue #1674): the
+// pull requests an upgrade that changes the merge selection strands
+// (Candidates, inspectionScope under any selection, so a publication
+// already stranded, or one whose live merge request may still lapse
+// unsent, is listed too) and those the release manager supersedes
+// whatever the upgrade (Superseding, retriedPublications). Every other open
+// publication pull request of the repository is out of the merge loop's
+// reach: an upgrade changes nothing for it. Pull request numbers only,
+// ascending.
+type StrandingInspection struct {
+	Candidates  []int
+	Superseding []int
+}
+
+// MaxStrandingInspection bounds the pull requests one inspection returns;
+// a larger set is refused rather than truncated.
+const MaxStrandingInspection = 1000
+
+// inspectionScope is configurationScope widened for the upgrade preflight
+// (issue #1674 audit): a publication with a queued or claimed merge request
+// is out of the merge loop's reach only while that request lives. The
+// expiry sweep turns a request with nothing sent into failed/not-sent, an
+// open reason, and the upgrade's own release manager restart drops the
+// claim, so the publication comes back into configurationScope and the
+// configuration change strands it. The preflight counts it as a candidate:
+// over-counting asks for an acknowledgement that may not be needed,
+// under-counting would hide a real stranding. The controller's
+// configurationScope is unchanged.
+var inspectionScope = mergeSelectionFrom + `
+ WHERE e.repository=$7 AND ` + mergeSelectionBase + ` AND (` + mergeStillOpen + `
+  OR EXISTS(SELECT 1 FROM merge_requests q WHERE q.publication_id=f.publication_id AND q.state IN ('queued','claimed')))`
+
+// strandingInspection lists inspectionScope and retriedPublications of one
+// repository ($1), with the row checks strandedPublications applies.
+var strandingInspection = strings.ReplaceAll(`SELECT 'candidate', c.pull_request FROM (SELECT
+  (convert_from(f.proof,'UTF8')::jsonb->>'pullRequest')::integer AS pull_request,
+  convert_from(f.proof,'UTF8')::jsonb->>'branch' AS branch
+ `+inspectionScope+`) c
+ WHERE c.pull_request BETWEEN 1 AND 2147483647 AND c.branch ~ '^ai-sdlc/issue-[1-9][0-9]{0,9}-[a-f0-9]{32}$'
+ UNION ALL SELECT 'superseding', r.pull_request FROM (`+retriedPublications+`) r
+ WHERE r.pull_request BETWEEN 1 AND 2147483647 AND r.branch ~ '^ai-sdlc/issue-[1-9][0-9]{0,9}-[a-f0-9]{32}$'
+  AND r.replacement BETWEEN 1 AND 2147483647 AND r.replacement<>r.pull_request
+ ORDER BY 2, 1`, "$7", "$1") + ` LIMIT $2`
+
+// InspectStrandingCandidates reads, as the release manager and in one
+// read-only transaction, the stranding candidates and the superseding pull
+// requests of repository (StrandingInspection). It writes nothing and reads
+// no other repository. Every refusal is ErrObservationUnavailable or
+// ErrExecution, never a driver error or row content.
+func (db *DB) InspectStrandingCandidates(ctx context.Context, repository string) (StrandingInspection, error) {
+	return db.InspectStrandingCandidatesWithin(ctx, repository, MaxStrandingInspection)
+}
+
+// InspectStrandingCandidatesWithin is InspectStrandingCandidates refusing
+// (ErrExecution) more than limit pull requests in all, 0 <= limit <=
+// MaxStrandingInspection: a set larger than the caller reads is refused,
+// never truncated.
+func (db *DB) InspectStrandingCandidatesWithin(ctx context.Context, repository string, limit int) (StrandingInspection, error) {
+	var report StrandingInspection
+	if db == nil || !laneRepository.MatchString(repository) || limit < 0 || limit > MaxStrandingInspection {
+		return report, ErrExecution
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := db.Pool.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return report, ErrObservationUnavailable
+	}
+	defer tx.Rollback()
+	if err := AssertComponent(ctx, tx, "release-manager"); err != nil {
+		return report, ErrObservationUnavailable
+	}
+	rows, err := tx.QueryContext(ctx, strandingInspection, repository, limit+1)
+	if err != nil {
+		return report, ErrObservationUnavailable
+	}
+	defer rows.Close()
+	report.Candidates, report.Superseding = []int{}, []int{}
+	total := 0
+	for rows.Next() {
+		var kind string
+		var pull int
+		if err := rows.Scan(&kind, &pull); err != nil {
+			return StrandingInspection{}, ErrObservationUnavailable
+		}
+		if total++; total > limit {
+			return StrandingInspection{}, ErrExecution
+		}
+		if kind == "candidate" {
+			report.Candidates = append(report.Candidates, pull)
+		} else {
+			report.Superseding = append(report.Superseding, pull)
+		}
+	}
+	if rows.Err() != nil || tx.Commit() != nil {
+		return StrandingInspection{}, ErrObservationUnavailable
+	}
+	return report, nil
 }

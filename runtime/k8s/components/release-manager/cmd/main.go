@@ -49,6 +49,17 @@ import (
 )
 
 func main() {
+	// The upgrade preflight's read-only inspection (issue #1674): any
+	// argument is a subcommand, never the component.
+	if len(os.Args) > 1 {
+		if os.Args[1] != StrandingInspectionCommand {
+			log.Fatal("unknown subcommand")
+		}
+		if e := runStrandingInspection(os.Args[2:], os.Stdout); e != nil {
+			log.Fatal(e)
+		}
+		return
+	}
 	// Large workspace trees: collect before the container limit (internal/memlimit).
 	memlimit.Apply()
 	c, e := bootstrap.Open(context.Background(), "release-manager")

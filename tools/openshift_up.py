@@ -96,6 +96,7 @@ import github_client
 import install
 import install_console
 import install_options
+import install_stranding_preflight
 import openshift_bridge_egress as bridge_egress
 import openshift_console_route_dns as route_dns
 import openshift_console_route_prerequisites as route_prerequisites
@@ -4118,18 +4119,34 @@ def stale_bridge_owners(cluster, owners, live_uid):
 STRANDING_GUIDE = 'docs/operations/merge-controller.md#stranded-publications'
 
 
-def stranding_check(config, installed, lookup=None):
-    """The published ai-sdlc pull requests still open in the repository,
-    read before up changes anything (#1508). An upgrade that changes the
-    worker or model mailbox image, the review or execution profile, the
-    verification recipe, the authority or the intake configuration strands
-    each of them: the merge controller can no longer merge it, records it
-    stranded and, after the settle period, closes it with a comment so the
-    intake delivers its issue again as a new generation. up refuses while
-    any is open unless --accept-stranding acknowledges that. None when the
-    check does not apply (merge off, or no installation of this cluster
-    yet). Read-only: the operator's gh credential lists open pull requests;
-    no Secret and no cluster object is read."""
+STRANDING_CLEANUP = 'docs/operations/merge-controller.md#orphaned-publication-pull-requests'
+
+
+def _listed(pulls):
+    return ', '.join('#%d (issue #%d)' % (p['pullRequest'], p['issue']) for p in pulls)
+
+
+def stranding_check(config, installed, lookup=None, inspect=None):
+    """The published ai-sdlc pull requests an upgrade strands, read before
+    up changes anything (#1508, #1674). The merge controller strands, and
+    after the settle period supersedes, only the publications of running
+    work items (the issue's current generation, a passed review, no merge
+    and no terminal merge stop); an upgrade that changes the worker or model
+    mailbox image, the review or execution profile, the verification recipe,
+    the authority or the intake configuration strands each of them. up
+    refuses while any is open unless --accept-stranding acknowledges that.
+
+    The open pull requests on publication branches come from GitHub
+    (lookup, the operator's gh credential); which of them the controller
+    would strand comes from the release manager itself (inspect, the store's
+    own selection; install_stranding_preflight). Open publication pull
+    requests out of the controller's reach are orphaned: reported, never blocking. When
+    inspect is None or cannot answer, every open publication pull request
+    is treated as a candidate, and the report says why (fallback).
+
+    None when the check does not apply (merge off, or no installation of
+    this cluster yet: a fresh install has nothing to strand). Read-only: no
+    Secret is read and no cluster object is created or changed."""
     if not installed or not config['install'].get('merge') or not config['install'].get('repository'):
         return None
     lookup = lookup or (lambda repository: github_client.open_publication_pulls(github_client.from_gh(), repository))
@@ -4140,21 +4157,53 @@ def stranding_check(config, installed, lookup=None):
         # The installer needs the same gh credential for merge, so it stops
         # on its own if gh is unusable; an unreadable list only warns.
         return {'checked': False, 'warning': 'cannot list the open ai-sdlc pull requests of ' + repository + ' (' + str(error)
-                + '); an upgrade that changes images or configuration strands those waiting for their merge ('
-                + STRANDING_GUIDE + ')'}
+                + '); an upgrade that changes images or configuration strands those of running work items still '
+                'waiting for their merge (' + STRANDING_GUIDE + ')'}
     if not pulls:
         return {'checked': True, 'open': []}
-    listed = ', '.join('#%d (issue #%d)' % (p['pullRequest'], p['issue']) for p in pulls)
-    if not config.get('acceptStranding'):
-        raise ValueError('Published ai-sdlc pull requests are still waiting for their merge in ' + repository + ': ' + listed
-                         + '. An upgrade that changes the worker or model mailbox image, the review or execution profile, '
-                         'the verification recipe, the authority or the intake configuration strands them: the merge '
-                         'controller can no longer merge them, closes each with a comment 30 minutes later and the '
-                         'issue is delivered again as a new generation (a new model run). Merge or close them first, '
-                         'or rerun with --accept-stranding to proceed (' + STRANDING_GUIDE + '). Nothing was changed')
-    return {'checked': True, 'open': pulls, 'accepted': True,
-            'warning': 'accepted stranding of the published pull requests waiting for their merge in ' + repository + ': '
-            + listed + ' (' + STRANDING_GUIDE + ')'}
+    report = {'checked': True, 'open': pulls}
+    try:
+        if inspect is None:
+            raise install_stranding_preflight.Unavailable('no cluster access to ask the release manager')
+        split = install_stranding_preflight.classify(pulls, inspect(repository))
+        report['source'] = 'release-manager'
+    except install_stranding_preflight.Unavailable as error:
+        # Fallback: without the controller's own answer, up cannot tell an
+        # orphan from a publication it would strand, so it keeps the
+        # conservative #1508 behavior for every open one.
+        split = {'candidates': list(pulls), 'superseding': [], 'orphaned': []}
+        report.update(source='fallback', fallback=str(error))
+    report.update(split)
+    warnings = []
+    if split['orphaned']:
+        warnings.append('orphaned publications, not affected by this upgrade, are open in ' + repository + ': '
+                        + _listed(split['orphaned']) + '. The merge controller no longer merges or closes them (closed '
+                        'or withdrawn work, an older generation of the issue or a terminal merge stop); close them by '
+                        'hand if they are not wanted (' + STRANDING_CLEANUP + ')')
+    if split['superseding']:
+        warnings.append('the merge controller is superseding these retried publications in ' + repository
+                        + ' whatever the upgrade: ' + _listed(split['superseding']) + ' (' + STRANDING_GUIDE + ')')
+    candidates = split['candidates']
+    if candidates:
+        fallback = ('' if report['source'] == 'release-manager' else
+                    ' (up could not ask the release manager which of them it would strand: ' + report['fallback']
+                    + '; every open publication pull request is listed)')
+        consequence = ('An upgrade that changes the worker or model mailbox image, the review or execution profile, '
+                       'the verification recipe, the authority or the intake configuration strands them: the merge '
+                       'controller can no longer merge them, records each stranded and, after a 30-minute settle '
+                       'period, closes it with a comment; the intake then delivers its issue again as a new '
+                       'generation (a new model run). A rerun that changes none of these strands nothing.')
+        if not config.get('acceptStranding'):
+            raise ValueError('Published ai-sdlc pull requests of running work items are still waiting for their merge in '
+                             + repository + ': ' + _listed(candidates) + fallback + '. ' + consequence + ' Merge or '
+                             'close them first, or rerun with --accept-stranding to proceed (' + STRANDING_GUIDE + ').'
+                             + (' Also: ' + '; '.join(warnings) + '.' if warnings else '') + ' Nothing was changed')
+        report['accepted'] = True
+        warnings.insert(0, 'accepted stranding of the published pull requests of running work items waiting for their '
+                        'merge in ' + repository + ': ' + _listed(candidates) + fallback + ' (' + STRANDING_GUIDE + ')')
+    if warnings:
+        report['warning'] = '; '.join(warnings)
+    return report
 
 
 def up(config, cluster, installer=run_installer, bootstrapper=None):
@@ -4181,8 +4230,14 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
     # Refused before any change (#1508): an upgrade strands the published
-    # pull requests still waiting for their merge.
-    stranding = stranding_check(config, recorded is not None)
+    # pull requests of running work items still waiting for their merge.
+    # The release manager says which those are (#1674): asked only once the
+    # cluster is proven to be the recorded installation's, read-only. The
+    # steps above change nothing in the cluster (the installer's plan
+    # validation, the bridge check, local session recovery).
+    stranding = stranding_check(config, recorded is not None,
+                                inspect=functools.partial(install_stranding_preflight.inspect, cluster.run,
+                                                          cluster.kubectl, RELEASE_NAMESPACE))
     planned = plan_admin_group(cluster, config, cluster_uid) if admin_group(config) else None
     # Planned (and refused) before any Subscription, so a refusal changes nothing.
     kata_plan = (plan_kata(cluster, config, cluster_uid)
@@ -4981,9 +5036,10 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser.add_argument('--remove-operators', action='store_true',
                         help='down: also remove the operators, KataConfig and RuntimeClass that up created (never others)')
     parser.add_argument('--accept-stranding', action='store_true',
-                        help='up: proceed although published pull requests still wait for their merge; an upgrade '
-                        'that changes images or configuration strands them, and each is closed and its issue '
-                        'delivered again (docs/operations/merge-controller.md#stranded-publications)')
+                        help='up: proceed although published pull requests of running work items still wait for '
+                        'their merge; an upgrade that changes images or configuration strands them, and after the '
+                        'settle period each is closed and its issue delivered again. Orphaned publications never '
+                        'need it (docs/operations/merge-controller.md#stranded-publications)')
     parser.add_argument('--refresh-model-credential', action='store_true',
                         help='up: replace the installed model endpoint token with install.modelCredentialFile '
                         '(rotation; docs/operations/bring-your-own-model.md#rotate-the-token)')
@@ -5051,13 +5107,14 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
             print(json.dumps(plan, indent=2))
         return 0
     binaries = binaries or cluster_tools(args.action == 'up')
-    # Refused before any change (#1508), so before the operator credential
-    # bootstrap too: a rerun of a recorded installation with published pull
-    # requests still open (the local installer record; no cluster read).
-    # Only the refusal matters here; up checks again (read-only) for its
-    # report once it knows the cluster.
-    if args.action == 'up':
-        stranding_check(config, ownership_record(config) is not None)
+    # Refused before any change (#1508), so before an operator credential
+    # bootstrap too: a recorded installation whose credential is not
+    # bootstrapped yet cannot ask its release manager which publications
+    # an upgrade strands (#1674), so every open one counts (the fallback).
+    # Otherwise up checks first thing, with the release manager's answer.
+    if (args.action == 'up' and operator_credential.enabled(config)
+            and not operator_credential.Credential(config, binaries['kubectl'], runner).exists()):
+        stranding_check(config, ownership_record(config) is not None, inspect=_credential_pending)
     config = activate_operator_credential(config, args, binaries, runner, sleep, clock)
     if not Path(config['kubeconfig']).is_file():
         raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'])
@@ -5114,6 +5171,11 @@ CREDENTIAL_OPERATIONS = ('bootstrap', 'refresh', 'status', 'revoke')
 def recorded_cluster_uid(config):
     recorded = ownership_record(config)
     return recorded.get('clusterUID') if isinstance(recorded, dict) else None
+
+
+def _credential_pending(repository):
+    raise install_stranding_preflight.Unavailable('the operator credential is not bootstrapped yet, so the release manager '
+                                          'cannot be asked before this change')
 
 
 def activate_operator_credential(config, args, binaries, runner, sleep=time.sleep, clock=time.monotonic):
