@@ -378,7 +378,11 @@ class HappyPathTests(RotationHarness):
         def first(predicate):
             return next(index for index, call in enumerate(log) if predicate(call))
         paused = first(lambda c: c[0] == 'helm' and 'upgrade' in c)
-        drained = first(lambda c: c[0] == 'podman' and c[-1] == 'inspect-repository-quiescence')
+        # The plan's read-only probe (#1686) inspects before anything changes.
+        probed = first(lambda c: c[0] == 'podman' and c[-1] == 'inspect-repository-quiescence')
+        self.assertLess(probed, paused)
+        drained = next(index for index, call in enumerate(log)
+                       if index > paused and call[0] == 'podman' and call[-1] == 'inspect-repository-quiescence')
         rescoped = first(lambda c: c[0] == 'kubectl' and 'replace' in c)
         recorded = first(lambda c: c[0] == 'podman' and c[-1] == 'record-repository-connection')
         self.assertLess(paused, drained)
@@ -420,9 +424,13 @@ class PlanTests(RotationHarness):
         self.assertEqual(first['confirm'], rotation.digest(first['plan']))
         after = self.cluster()
         self.assertEqual({k: v for k, v in after.items() if k != 'log'}, {k: v for k, v in before.items() if k != 'log'})
+        # The quiescence probe (#1686) opens a read tunnel and runs only the
+        # read-only inspection.
         writes = [call for call in after['log'] if call[0] in ('kubectl', 'helm') and call[1:2] != ['get']
-                  and 'get' not in call] + [call for call in after['log'] if call[0] == 'gh' and 'POST' in call]
+                  and 'get' not in call and 'port-forward' not in call] + [
+                      call for call in after['log'] if call[0] == 'gh' and 'POST' in call]
         self.assertEqual(writes, [])
+        self.assertEqual({call[-1] for call in after['log'] if call[0] == 'podman'}, {'inspect-repository-quiescence'})
         self.assertEqual(sorted(p.name for p in self.state.iterdir()), sorted([
             'merge-protection.json', 'ownership.json', rotation.LOCK, rotation.EVALUATION_LOCK]))
         self.assert_no_sentinel()
@@ -578,9 +586,17 @@ class RefusalTests(RotationHarness):
             self.run_rotation(confirm=token)
 
     def test_an_interrupted_rotation(self):
+        # Denied before the plan: refused with its reason, no intent (#1686).
         self.update(lambda c: c['database'].update(denied=True))
+        self.assert_refused(r'unavailable \(identity-refused: ', timeout=5)
+        self.update(lambda c: c['database'].update(denied=False))
+        token = self.planned(timeout=5)['confirm']
+
+        def denied_then_drain(*args, **kwargs):
+            self.update(lambda c: c['database'].update(denied=True))
+            return repository_drain.drain(*args, **kwargs)
         with self.assertRaises(repository_drain.InspectionDenied):
-            self.confirmed(timeout=5)
+            self.run_rotation(confirm=token, timeout=5, context={'drain': denied_then_drain})
         intent = rotation.read_intent(self.state)
         self.assertEqual(intent['phase'], 'drain')
         with self.assertRaisesRegex(rotation.Refused, 'must be resumed first'):
@@ -1559,16 +1575,20 @@ class MergeReceiptTests(unittest.TestCase):
 
 class DrainDenialTests(RotationHarness):
     def test_maintenance_identity_denial_fails_fast(self):
-        self.update(lambda c: c['database'].update(denied=True))
         # A short drain bound: without the mapping the drain would poll
         # until it and end in DrainTimeout instead.
         token = self.planned(timeout=5)['confirm']
         polls = []
+
+        def denied_then_drain(*args, **kwargs):
+            # Denied once the plan probe passed (#1686 refuses it there).
+            self.update(lambda c: c['database'].update(denied=True))
+            return repository_drain.drain(*args, **kwargs)
         with patch.object(rotation, 'migrator', wraps=rotation.migrator) as migrator:
             with self.assertRaises(repository_drain.InspectionDenied):
-                self.run_rotation(confirm=token, timeout=5)
+                self.run_rotation(confirm=token, timeout=5, context={'drain': denied_then_drain})
             polls = [call for call in migrator.call_args_list if call.args[1] == 'inspect-repository-quiescence']
-        self.assertEqual(len(polls), 1, 'no polling after a permanent identity refusal')
+        self.assertEqual(len(polls), 2, 'the plan probe, then no polling after a permanent identity refusal')
         self.assertEqual(self.cluster()['release']['runtime']['intakePaused'], False, 'intake restored')
         self.assert_no_sentinel()
 
@@ -2035,11 +2055,63 @@ class OpenShiftStatusAndContractTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(openshift_up, 'activate_operator_credential', activate))
             for name, value in patches.items():
-                target = rotation if name in ('rotate', 'repository_status') else openshift_up
+                target = rotation if name in ('rotate', 'repository_status', 'abandon') else openshift_up
                 stack.enter_context(patch.object(target, name, value))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             return openshift_up.main(argv, binaries={'kubectl': 'kubectl', 'helm': 'helm'},
                                      installer=lambda argv, capture=False: SimpleNamespace(returncode=0))
+
+    def session_patches(self, sessions):
+        """The installer identity's session, as up binds it (no cluster)."""
+        @contextlib.contextmanager
+        def session(cluster, config):
+            sessions.append(config)
+            yield SimpleNamespace(kubeconfig=self.root / 'installer-session' / 'kubeconfig')
+
+        @contextlib.contextmanager
+        def lock(config, wait=True):
+            yield
+        return dict(service_account_mode=lambda config: True, installer_session=session, session_lock=lock,
+                    restore_state_kubeconfig=lambda config: None)
+
+    def test_a_confirmed_rotation_forwards_the_database_as_the_installer_identity(self):
+        # #1686: the confirmed rotation's forward runs in the installer
+        # session, so that identity must hold pods/portforward on the
+        # database Pod (InstallerIdentityContractTests checks the grant).
+        import openshift_installer_identity
+        runtime_rules = openshift_installer_identity.LOCAL_RULES[openshift_installer_identity.RUNTIME_NAMESPACE]
+        self.assertEqual([rule[:4] for rule in runtime_rules if 'pods/portforward' in rule[1]],
+                         [(('',), ('pods/portforward',), ('create', 'get'), ('ai-sdlc-postgres-0',))])
+        seen, forwarded, sessions = {}, [], []
+
+        def database(kubectl):
+            forwarded.append(kubectl)
+            return lambda: None
+
+        def fake_rotate(adapter, *args, **kwargs):
+            seen['adapter'] = adapter
+            return {}
+        with patch.object(rotation, 'database', database):
+            self.main(['repository', 'rotate', '--config', str(self.path), '--to', TARGET, '--project-manifest',
+                       str(self.manifest), '--confirm', 'f' * 64], rotate=fake_rotate, **self.session_patches(sessions))
+        self.assertEqual(len(sessions), 1)
+        session = str(self.root / 'installer-session' / 'kubeconfig')
+        self.assertEqual(seen['adapter'].kubectl[1:3], ['--kubeconfig', session])
+        kubectl, = forwarded
+        self.assertEqual(kubectl[1:3], ['--kubeconfig', session])
+
+    def test_abandon_runs_without_the_installer_session(self):
+        seen, sessions = {}, []
+
+        def fake_abandon(adapter, confirm):
+            seen.update(adapter=adapter, confirm=confirm)
+            return {'abandoned': True}
+        self.assertEqual(self.main(['repository', 'rotate', '--config', str(self.path), '--abandon', '--confirm', 'f' * 64],
+                                   abandon=fake_abandon, **self.session_patches(sessions)), 0)
+        self.assertEqual((sessions, seen['confirm']), ([], 'f' * 64))
+        self.assertEqual(seen['adapter'].kubectl[1:3], ['--kubeconfig', self.config['kubeconfig']])
+        # Read-only for the operator credential: no renewal.
+        self.assertEqual([(a.action, a.plan) for a in self.activations], [('rotate', True)])
 
     def test_status_is_read_only_and_takes_no_session_lock(self):
         seen = {}
@@ -2064,6 +2136,9 @@ class OpenShiftStatusAndContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'model'):
             self.main(['repository', 'rotate', '--config', str(self.path), '--to', TARGET, '--project-manifest',
                        str(self.manifest), '--plan'], rotate=lambda *a, **k: {})
+        # --abandon only reads too (#1686): the model a write needs is not required.
+        self.assertEqual(self.main(['repository', 'rotate', '--config', str(self.path), '--abandon', '--confirm', 'f' * 64],
+                                   abandon=lambda adapter, confirm: {'abandoned': True}), 0)
 
     def test_the_contract_check_skips_the_image_registry_prerequisite(self):
         # up's prerequisite, checked against a delivery registry the variant
@@ -2228,3 +2303,522 @@ class LocalOverlayTests(unittest.TestCase):
             with self.assertRaisesRegex(rotation.Refused, '--github-auth gh-cli'):
                 install.main(['repository', 'rotate', '--config', str(self.config), '--to', TARGET,
                               '--project-manifest', str(self.manifest), '--plan'])
+
+
+class QuiescenceReasonTests(RotationHarness):
+    """Issue #1686: an inspection that produces no report names its reason
+    class; the plan probes it before any effect; a drain stops with it."""
+
+    def during_drain(self, change):
+        """A drain context that applies change to the stubbed cluster first."""
+        def drain(*args, **kwargs):
+            self.update(change)
+            return repository_drain.drain(*args, **kwargs)
+        return {'drain': drain}
+
+    def test_the_plan_probe_refuses_a_busy_maintenance_lock_before_any_effect(self):
+        self.update(lambda c: c['database'].update(refused='maintenance-lock-busy', stderrNoise=DATABASE_PASSWORD + '\n'))
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, r'unavailable \(maintenance-lock-busy: the maintenance advisory lock '
+                                                      r'is held exclusively.*nothing was paused or changed'):
+            self.planned()
+        after = self.cluster()
+        self.assertEqual(after['release'], before['release'])
+        self.assertFalse([entry for entry in after['log'] if entry[0] == 'helm' and 'upgrade' in entry])
+        # Confirming re-plans, so it is refused before the intent exists.
+        self.assert_refused('maintenance-lock-busy')
+        self.assert_no_sentinel()
+
+    def test_the_plan_probe_names_a_failed_port_forward(self):
+        self.update(lambda c: c['fail'].update({'port-forward': True}))
+        # The kubectl error class is kept (an identity without
+        # pods/portforward), never kubectl's text.
+        with self.assertRaisesRegex(rotation.Refused, r'\(port-forward-failed\(forbidden\): forwarding the maintenance '
+                                                      r'database'):
+            self.planned()
+        self.assert_refused(r'port-forward-failed\(forbidden\)')
+        self.assertNotIn('ai-sdlc-postgres-0" is forbidden', self.outputs)
+
+    def test_the_plan_probe_names_each_migrator_reason_and_never_its_stderr(self):
+        for refused, reason in (('statement-timeout', 'statement-timeout'), ('connection-failed', 'connection-failed'),
+                                ('query-failed', 'query-failed'), ('', 'unknown'), ('private-sentinel', 'unknown'),
+                                ('maintenance-identity', 'identity-refused'), ('invalid-request', 'invalid-request')):
+            with self.subTest(refused=refused):
+                self.update(lambda c: c['database'].update(refused=refused, stderrNoise=DATABASE_PASSWORD + '\n'))
+                with self.assertRaises(rotation.Refused) as raised:
+                    self.planned()
+                self.assertIn('(' + reason + ': ' + repository_drain.REASONS[reason], str(raised.exception))
+                self.assertNotIn('private-sentinel', str(raised.exception))
+        self.assert_no_sentinel()
+
+    def test_the_plan_probe_accepts_work_in_flight(self):
+        # The drain waits for work in flight; the probe checks only that the
+        # inspection works.
+        self.update(lambda c: c['database'].update(busy={HOME: {'executions': 2}}, quiescenceCalls=0))
+        self.assertIn('confirm', self.planned())
+        self.assertEqual(self.cluster()['database']['quiescenceCalls'], 1)
+
+    def test_a_drain_times_out_naming_the_reason(self):
+        token = self.planned(timeout=1)['confirm']
+        with self.assertRaises(repository_drain.DrainTimeout) as raised:
+            self.run_rotation(confirm=token, timeout=1, context=self.during_drain(
+                lambda c: c['database'].update(refused='maintenance-lock-busy')))
+        self.assertRegex(str(raised.exception), r'^Repository drain timed out: the quiescence inspection was unavailable '
+                                                r'\(maintenance-lock-busy x[0-9]+\): the maintenance advisory lock')
+        self.assertEqual(set(raised.exception.reasons), {'maintenance-lock-busy'})
+        self.assertIs(self.cluster()['release']['runtime']['intakePaused'], False, 'the drain restored intake')
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'drain')
+        self.assert_no_sentinel()
+
+    def test_a_port_forward_failure_during_the_drain_is_named(self):
+        token = self.planned(timeout=1)['confirm']
+        with self.assertRaisesRegex(repository_drain.DrainTimeout, r'unavailable \(port-forward-failed\(forbidden\) x[0-9]+\)'):
+            self.run_rotation(confirm=token, timeout=1, context=self.during_drain(
+                lambda c: c['fail'].update({'port-forward': True})))
+
+    def test_a_permanent_reason_stops_the_drain_at_once(self):
+        token = self.planned(timeout=60)['confirm']
+        calls, original = [], rotation.migrator
+
+        def counted(adapter, operation, payload):
+            calls.append(operation)
+            return original(adapter, operation, payload)
+        with patch.object(rotation, 'migrator', counted), \
+                self.assertRaisesRegex(repository_drain.InspectionDenied, r'denied: invalid-request'):
+            self.run_rotation(confirm=token, timeout=60, context=self.during_drain(
+                lambda c: c['database'].update(refused='invalid-request')))
+        # One by the confirm's plan probe, one by the drain: no polling.
+        self.assertEqual(calls, ['inspect-repository-quiescence'] * 2, 'no polling until the deadline')
+        self.assertIs(self.cluster()['release']['runtime']['intakePaused'], False)
+
+    def test_the_migrator_maps_its_own_failures_to_reasons(self):
+        adapter = self.adapter()
+        original = rotation.subprocess.run
+
+        def podman(result):
+            def run(argv, *args, **kwargs):
+                if argv[0] != 'podman':
+                    return original(argv, *args, **kwargs)
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return run
+        with patch.object(rotation.subprocess, 'run', podman(OSError('private-sentinel'))):
+            with self.assertRaises(repository_drain.InspectionUnavailable) as raised:
+                rotation.inspect_quiescence(adapter, HOME)
+        self.assertEqual(raised.exception.reason, 'migrator-unavailable')
+        for stdout in ('not json', 'x' * 65537):
+            with patch.object(rotation.subprocess, 'run', podman(SimpleNamespace(returncode=0, stdout=stdout, stderr=''))):
+                with self.assertRaises(repository_drain.InspectionUnavailable) as raised:
+                    rotation.inspect_quiescence(adapter, HOME)
+            self.assertEqual(raised.exception.reason, 'invalid-output')
+        # The other operations keep their plain errors.
+        with patch.object(rotation.subprocess, 'run', podman(OSError('private-sentinel'))):
+            with self.assertRaises(ValueError) as raised:
+                rotation.inspect_binding(adapter, HOME, intake_config(HOME))
+        self.assertNotIsInstance(raised.exception, repository_drain.InspectionUnavailable)
+
+    def test_a_forward_that_fails_while_closing_keeps_the_migrator_reason(self):
+        @contextlib.contextmanager
+        def closing_fails():
+            yield 'postgresql://ai_sdlc:x@127.0.0.1:15432/ai_sdlc?sslmode=disable'
+            raise ValueError('Original database Pod changed during read-only observation')
+        self.update(lambda c: c['database'].update(refused='statement-timeout'))
+        with self.assertRaises(repository_drain.InspectionUnavailable) as raised:
+            rotation.inspect_quiescence(self.adapter(database=closing_fails), HOME)
+        self.assertEqual(raised.exception.reason, 'statement-timeout')
+        self.update(lambda c: c['database'].update(refused=None))
+        with self.assertRaises(repository_drain.InspectionUnavailable) as raised:
+            rotation.inspect_quiescence(self.adapter(database=closing_fails), HOME)
+        self.assertEqual(raised.exception.reason, 'port-forward-failed')
+
+
+class AbandonTests(RotationHarness):
+    """Issue #1686: rotate --abandon archives an interrupted rotation that
+    changed nothing durable, and only that."""
+
+    def timed_out(self):
+        """A rotation whose drain timed out (and restored intake): the state
+        the I6 run left."""
+        self.update(lambda c: c['database']['busy'].update({HOME: {'executions': 1}}))
+        token = self.planned(timeout=1)['confirm']
+        with self.assertRaises(repository_drain.DrainTimeout):
+            self.run_rotation(confirm=token, timeout=1)
+        self.update(lambda c: c['database']['busy'].pop(HOME))
+        self.before = self.cluster()
+        return token
+
+    def abandoned(self, token, adapter=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                return rotation.abandon(adapter or self.adapter(), token)
+            finally:
+                self.outputs = getattr(self, 'outputs', '') + stdout.getvalue() + stderr.getvalue()
+
+    def assert_kept(self, token, pattern, kept=None, glob=True, **kwargs):
+        with self.assertRaisesRegex(rotation.Refused, pattern):
+            self.abandoned(token, **kwargs)
+        intent = rotation.read_intent(self.state)
+        self.assertIsNotNone(intent, 'a refused abandon removed the intent')
+        self.assertEqual(intent['planDigest'], kept or token)
+        if glob:
+            self.assertFalse(list((self.state / rotation.ABANDONED).glob((kept or token) + '*')))
+
+    def test_abandon_after_a_drain_timeout_releases_the_write_block(self):
+        token = self.timed_out()
+        with self.assertRaisesRegex(rotation.Refused, '--abandon --confirm ' + token), contextlib.ExitStack() as stack:
+            rotation.local_gate(self.state, SimpleNamespace(command='local', rotation_intent=None), stack)
+        calls = len(self.cluster()['log'])
+        result = self.abandoned(token)
+        self.assertEqual((result['abandoned'], result['planDigest'], result['phase'], result['completed']),
+                         (True, token, 'drain', ['snapshot', 'validate']))
+        self.assertTrue(result['checked']['snapshot'])
+        self.assertIs(result['checked']['intakePaused'], False)
+        # Host side only: it read the cluster and ran no migrator, Helm upgrade or gh.
+        tools = {entry[0] for entry in self.cluster()['log'][calls:]}
+        self.assertTrue(tools <= {'kubectl', 'helm'}, tools)
+        self.assertFalse([entry for entry in self.cluster()['log'][calls:] if 'upgrade' in entry or 'port-forward' in entry])
+        after = self.cluster()
+        self.assertEqual(after['release'], self.before['release'])
+        self.assertEqual(after['configmaps'], self.before['configmaps'])
+        self.assertEqual(after['secrets'], self.before['secrets'])
+        self.assertIsNone(rotation.read_intent(self.state))
+        # The audit record: the intent, archived as abandoned with what was checked.
+        record = json.loads(Path(result['record']).read_text())
+        self.assertEqual(Path(result['record']).parent, self.state / rotation.ABANDONED)
+        self.assertTrue(Path(result['record']).name.startswith(token + '-'))
+        self.assertEqual(record['planDigest'], token)
+        self.assertEqual(record['abandoned']['version'], rotation.ABANDON_VERSION)
+        self.assertEqual((record['abandoned']['actor'], record['abandoned']['phase'], record['abandoned']['completed']),
+                         (rotation.ACTOR, 'drain', ['snapshot', 'validate']))
+        self.assertEqual(record['abandoned']['checked'], result['checked'])
+        self.assertIn('abandoned plan ' + token, self.outputs)
+        # It is not a finished rotation: neither history nor a restore source.
+        self.assertEqual(rotation.archived(self.state), [])
+        self.assertIsNone(rotation.binding_summary(self.state, HOME)['interrupted'])
+        # Writes are allowed again, and a new rotation runs.
+        with contextlib.ExitStack() as stack:
+            rotation.local_gate(self.state, SimpleNamespace(command='local', rotation_intent=None), stack)
+        self.assert_rotated(self.confirmed())
+        self.assert_no_sentinel()
+
+    def test_abandon_after_a_crash_before_the_snapshot(self):
+        for phase, after in (('validate', False), ('validate', True), ('snapshot', False)):
+            with self.subTest(phase=phase, after=after):
+                self.setUp()
+                token = self.planned()['confirm']
+                with ResumeTests.crash_at(self, phase, after), self.assertRaises(Crash):
+                    self.run_rotation(confirm=token)
+                result = self.abandoned(token)
+                self.assertFalse(result['checked']['snapshot'])
+                self.assertIsNone(rotation.read_intent(self.state))
+
+    def test_abandon_after_a_crash_after_the_snapshot_checks_it(self):
+        # A crash at the start of the drain: the snapshot is recorded.
+        token = self.planned()['confirm']
+        with ResumeTests.crash_at(self, 'drain', False), self.assertRaises(Crash):
+            self.run_rotation(confirm=token)
+        self.assertTrue(self.abandoned(token)['checked']['snapshot'])
+
+    def test_abandon_refuses_once_a_durable_phase_may_have_run(self):
+        for phase, after in (('credentials', False), ('credentials', True), ('identities', False)):
+            with self.subTest(phase=phase, after=after):
+                self.setUp()
+                token = self.planned()['confirm']
+                with ResumeTests.crash_at(self, phase, after), self.assertRaises(Crash):
+                    self.run_rotation(confirm=token)
+                self.assert_kept(token, 'a durable phase may have run, so it cannot be abandoned; resume it')
+                # And the write refusal does not point to --abandon.
+                with self.assertRaises(rotation.Refused) as raised, contextlib.ExitStack() as stack:
+                    rotation.local_gate(self.state, SimpleNamespace(command='local', rotation_intent=None), stack)
+                self.assertNotIn('--abandon', str(raised.exception))
+        # A drain that finished (intake paused) but was not recorded: the
+        # live state differs from the snapshot.
+        self.setUp()
+        token = self.planned()['confirm']
+        with ResumeTests.crash_at(self, 'drain', True), self.assertRaises(Crash):
+            self.run_rotation(confirm=token)
+        self.assert_kept(token, 'Intake is paused, but it was running')
+
+    def test_abandon_refuses_a_completed_set_beyond_the_effect_free_phases(self):
+        token = self.timed_out()
+        intent = rotation.read_intent(self.state)
+        intent['completed']['drain'] = {'quiescent': True}
+        rotation.save(self.adapter(), intent)
+        self.assert_kept(token, 'completed: drain, snapshot, validate')
+
+    def test_abandon_refuses_an_interrupted_drain_that_left_intake_paused(self):
+        token = self.planned()['confirm']
+
+        def paused_then_killed(values, apply, *args, **kwargs):
+            apply(repository_drain.drain_values(values))
+            raise Crash('killed while draining')
+        with self.assertRaises(Crash):
+            self.run_rotation(confirm=token, context={'drain': paused_then_killed})
+        self.assert_kept(token, 'Intake is paused, but it was running when the rotation took its snapshot')
+
+    def test_abandon_refuses_any_difference_from_the_snapshot(self):
+        def changed_values(c):
+            c['release']['extra'] = {'changed': True}
+
+        def changed_policy(c):
+            c['configmaps']['ai-sdlc-authority']['data']['policy.json'] = json.dumps(policy(HOME, project='f' * 64),
+                                                                                     sort_keys=True)
+
+        def changed_intake(c):
+            c['configmaps']['ai-sdlc-intake']['data']['config.json'] = intake_config(TARGET)
+
+        def changed_credential(c):
+            c['secrets']['ai-sdlc-github-client']['metadata']['resourceVersion'] = '11'
+
+        def rescoped_credential(c):
+            c['secrets']['ai-sdlc-publication-client'] = secret('ai-sdlc-publication-client',
+                                                                {'credential.json': credential(TARGET)})
+
+        def intake_scaled_down(c):
+            c['deployments']['ai-sdlc-intake']['spec']['replicas'] = 0
+
+        def intake_missing(c):
+            del c['deployments']['ai-sdlc-intake']
+
+        def snapshot_tampered(c):
+            path = Path(rotation.read_intent(self.state)['completed']['snapshot']['path'])
+            binding = json.loads(path.read_text())
+            binding['intake']['configSHA256'] = '0' * 64
+            path.write_text(json.dumps(binding))
+
+        def snapshot_removed(c):
+            os.unlink(rotation.read_intent(self.state)['completed']['snapshot']['path'])
+        for change, pattern in ((changed_values, 'release values differ from the snapshot'),
+                                (changed_policy, 'no longer the one the rotation planned from'),
+                                (changed_intake, 'intake configuration differs from the snapshot'),
+                                (changed_credential, 'GitHub credentials changed since the snapshot'),
+                                (rescoped_credential, 'GitHub credentials changed since the snapshot'),
+                                (intake_scaled_down, 'intake deployment is scaled to zero'),
+                                (intake_missing, 'intake deployment is missing'),
+                                (snapshot_tampered, 'snapshot the rotation recorded is missing or changed'),
+                                (snapshot_removed, 'snapshot the rotation recorded is missing or changed')):
+            with self.subTest(change=change.__name__):
+                self.setUp()
+                token = self.timed_out()
+                self.update(change)
+                self.assert_kept(token, pattern)
+
+    def test_abandon_refuses_a_phase_beyond_the_drain_or_unknown_phases(self):
+        token = self.timed_out()
+        intent = rotation.read_intent(self.state)
+        # Interrupted at the credentials phase with only effect-free phases
+        # recorded (a lost record): a credential may be half re-scoped.
+        rotation.save(self.adapter(), dict(intent, phase='credentials'))
+        self.assert_kept(token, 'reached phase credentials')
+        # A plan whose phases do not start validate, snapshot, drain.
+        plan_ = dict(intent['plan'], phases=['snapshot', 'validate', 'drain'] + intent['plan']['phases'][3:])
+        changed = dict(intent, plan=plan_, planDigest=rotation.digest(plan_), phase='drain')
+        rotation.save(self.adapter(), changed)
+        self.assert_kept(changed['planDigest'], 'cannot be abandoned')
+
+    def test_abandon_refuses_another_cluster_than_the_planned_one(self):
+        token = self.timed_out()
+        # The cluster was recreated and re-owned: its identity is consistent,
+        # but not the one the rotation planned on.
+        self.update(lambda c: c.update(uid='cluster-uid-2'))
+        (self.state / 'ownership.json').write_text(json.dumps({'cluster': 'rot', 'provider': 'podman',
+                                                               'clusterUID': 'cluster-uid-2'}))
+        self.assert_kept(token, 'Cluster identity changed since the plan')
+
+    def test_each_attempt_keeps_its_own_record(self):
+        # The same inputs can give the same plan digest again: records are
+        # named by digest and the attempt's start.
+        with patch.object(rotation, 'utc_now', return_value='2026-12-23T16:00:00Z'):
+            token = self.timed_out()
+        first = self.abandoned(token)
+        self.assertTrue(first['record'].endswith(token + '-2026-12-23T160000Z.json'))
+        with patch.object(rotation, 'utc_now', return_value='2026-12-23T16:05:00Z'):
+            second_token = self.timed_out()
+        second = self.abandoned(second_token)
+        self.assertNotEqual(first['record'], second['record'])
+        self.assertEqual(len(list((self.state / rotation.ABANDONED).iterdir())), 2)
+
+    def test_an_abandon_interrupted_after_its_record_finishes_on_retry(self):
+        token = self.timed_out()
+        with patch.object(rotation.os, 'unlink', side_effect=Crash('after the record')), self.assertRaises(Crash):
+            self.abandoned(token)
+        record, = (self.state / rotation.ABANDONED).iterdir()
+        kept = record.read_text()
+        self.assertIsNotNone(rotation.read_intent(self.state))
+        result = self.abandoned(token)
+        self.assertEqual((result['record'], record.read_text()), (str(record), kept), 'the record is kept as written')
+        self.assertIsNone(rotation.read_intent(self.state))
+
+    def test_another_record_under_the_same_name_is_never_overwritten(self):
+        token = self.timed_out()
+        started = rotation.read_intent(self.state)['startedAt']
+        directory = rotation.private_dir(self.state / rotation.ABANDONED)
+        taken = directory / (token + '-' + started.replace(':', '') + '.json')
+        for other in ({'planDigest': token, 'startedAt': 'another attempt', 'abandoned': {}},
+                      {'planDigest': '0' * 64, 'startedAt': started, 'abandoned': {}},
+                      {'planDigest': token, 'startedAt': started}, ['not a record']):
+            with self.subTest(other=other):
+                taken.write_text(json.dumps(other))
+                self.assert_kept(token, 'Another abandoned rotation record has this name', glob=False)
+                self.assertEqual(json.loads(taken.read_text()), other)
+
+    def test_abandon_needs_the_interrupted_rotation_and_its_token(self):
+        with self.assertRaisesRegex(rotation.Refused, 'No interrupted repository rotation to abandon'):
+            self.abandoned('0' * 64)
+        token = self.timed_out()
+        self.assert_kept('0' * 64, 'plan-digest token does not match', kept=token)
+        self.update(lambda c: c.update(uid='another-cluster'))
+        self.assert_kept(token, 'Cluster identity differs')
+
+    def test_abandon_holds_the_rotation_lock(self):
+        token = self.timed_out()
+        with rotation.rotation_lock(self.state):
+            self.assert_kept(token, 'is running')
+
+    def test_the_front_door_takes_only_the_confirm_token(self):
+        token = self.timed_out()
+        base = dict(to=None, restore=False, abandon=True, project_manifest=None, plan=False, confirm=token, resume=False,
+                    park_awaiting_merge=False, drain_timeout=repository_drain.DEFAULT_TIMEOUT_SECONDS)
+        for override in ({'project_manifest': self.manifest}, {'plan': True}, {'resume': True},
+                         {'park_awaiting_merge': True}, {'drain_timeout': 5}, {'confirm': None}):
+            with self.subTest(override=override):
+                with self.assertRaisesRegex(rotation.Refused, '--abandon'):
+                    rotation.run_from_args(self.adapter(), SimpleNamespace(**dict(base, **override)))
+        self.assertIsNotNone(rotation.read_intent(self.state))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(rotation.run_from_args(self.adapter(), SimpleNamespace(**base))['abandoned'])
+        # --to, --restore and --abandon exclude each other.
+        import argparse
+        parser = argparse.ArgumentParser()
+        rotation.add_arguments(parser)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(['--abandon', '--restore', '--confirm', token])
+        self.assertTrue(parser.parse_args(['--abandon', '--confirm', token]).abandon)
+
+    def test_a_resume_refusal_points_to_abandon_only_when_it_applies(self):
+        token = self.timed_out()
+        with self.assertRaisesRegex(rotation.Refused, 'must be resumed first.*--abandon --confirm ' + token):
+            self.planned()
+
+
+class InstallerIdentityContractTests(RotationHarness):
+    """#1686: on OpenShift a confirmed rotation, a restore and an abandon run
+    their kubectl and Helm calls as the installer identity (the session
+    openshift_up binds; --abandon and --plan as the operator credential,
+    cluster-admin by default). Every call those paths issue, on the stubbed
+    cluster, is mapped (fail closed: an unmapped form fails) to its API
+    verb, resource, subresource and name, and must be granted by the
+    installer's rules in its scope."""
+
+    restore_plan = RestoreTests.restore_plan
+    restored = RestoreTests.restored
+
+    # kubectl get KIND -> (API group, resource)
+    KINDS = {'namespace': ('', 'namespaces'), 'configmap': ('', 'configmaps'), 'secret': ('', 'secrets'),
+             'deployment': ('apps', 'deployments'), 'pod': ('', 'pods')}
+
+    def requests(self, entry):
+        """[(group, resource, verb, namespace or None, name or None)] of one logged call."""
+        tool, args = entry[0], rotation_fake_strip(entry[1:])
+        if tool == 'helm':
+            if args[:3] == ['get', 'values', 'ai-sdlc']:
+                # Helm reads its release from Secrets in the namespace.
+                return [('', 'secrets', verb, 'ai-sdlc-runtime', None) for verb in ('get', 'list')]
+            if args[:2] == ['upgrade', 'ai-sdlc']:
+                # The chart's own objects are the install tier's grants (up
+                # runs the same upgrade as this identity); its storage:
+                return [('', 'secrets', verb, 'ai-sdlc-runtime', None) for verb in ('get', 'list', 'create', 'update')]
+            self.fail('unmapped helm call: %r' % (args,))
+        if tool == 'kubectl':
+            namespace = args[args.index('-n') + 1] if '-n' in args else None
+            words = [a for i, a in enumerate(args) if a != '-n' and (i == 0 or args[i - 1] != '-n')
+                     and not a.startswith('--')]
+            if words[0] == 'get' and words[1] in self.KINDS:
+                group, resource = self.KINDS[words[1]]
+                return [(group, resource, 'get', None if resource == 'namespaces' else namespace, words[2])]
+            if words[:2] == ['replace', '-f']:
+                # The credential Secret re-scope (github_client.rescope): the
+                # Secret on stdin is one of the runtime's credentials.
+                self.assertIn(namespace, (None, 'ai-sdlc-runtime'))
+                return [('', 'secrets', 'update', 'ai-sdlc-runtime', None)]
+            if words[0] == 'annotate' and words[1] == 'configmap':
+                return [('', 'configmaps', 'patch', namespace, words[2])]
+            if words[0] == 'port-forward':
+                kind, name = words[1].split('/', 1)
+                self.assertEqual(kind, 'pod')
+                return [('', 'pods/portforward', verb, namespace, name) for verb in ('create', 'get')]
+        self.fail('unmapped %s call: %r' % (tool, args))
+
+    def granted(self, request):
+        import openshift_installer_identity as identity
+        group, resource, verb, namespace, name = request
+        if namespace is None:
+            rules = identity.RULES
+        else:
+            self.assertEqual(namespace, identity.RUNTIME_NAMESPACE)
+            rules = identity.NAMESPACED_RULES + identity.LOCAL_RULES[identity.RUNTIME_NAMESPACE]
+        for groups, resources, verbs, names, _ in rules:
+            if (group in groups and resource in resources and verb in verbs
+                    and (not names or (isinstance(names, tuple) and name in names))):
+                return True
+        return False
+
+    def test_every_call_of_a_rotation_a_restore_and_an_abandon_is_granted_to_the_installer(self):
+        self.confirmed()
+        self.restored()
+        # An abandoned rotation after a drain timeout.
+        self.update(lambda c: c['database']['busy'].update({HOME: {'executions': 1}}))
+        token = self.planned(timeout=1)['confirm']
+        with self.assertRaises(repository_drain.DrainTimeout):
+            self.run_rotation(confirm=token, timeout=1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            rotation.abandon(self.adapter(), token)
+        seen = set()
+        for entry in self.cluster()['log']:
+            if entry[0] in ('podman', 'gh'):
+                continue  # not the cluster API
+            for request in self.requests(entry):
+                seen.add(request)
+                self.assertTrue(self.granted(request), 'not granted to the installer identity: %r' % (request,))
+        # The calls #1686 was about are among them.
+        self.assertIn(('', 'pods/portforward', 'create', 'ai-sdlc-runtime', 'ai-sdlc-postgres-0'), seen)
+        self.assertIn(('', 'secrets', 'get', 'ai-sdlc-runtime', 'ai-sdlc-postgres-app'), seen)
+        self.assertIn(('', 'pods', 'get', 'ai-sdlc-runtime', 'ai-sdlc-postgres-0'), seen)
+
+    def test_the_forward_grant_is_scoped_to_the_database_pod(self):
+        self.assertTrue(self.granted(('', 'pods/portforward', 'create', 'ai-sdlc-runtime', 'ai-sdlc-postgres-0')))
+        self.assertFalse(self.granted(('', 'pods/portforward', 'create', 'ai-sdlc-runtime', 'ai-sdlc-intake-0')))
+        self.assertFalse(self.granted(('', 'pods/portforward', 'delete', 'ai-sdlc-runtime', 'ai-sdlc-postgres-0')))
+
+
+def rotation_fake_strip(args):
+    """The fake tools' own flag stripping (the kubeconfig and context)."""
+    result, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in ('--kubeconfig', '--context', '--kube-context', '--request-timeout'):
+            skip = True
+        else:
+            result.append(arg)
+    return result
+
+
+class LocalAbandonFrontDoorTests(unittest.TestCase):
+    """#1686: the local front door's --abandon needs no gh CLI path (it
+    reaches no forge) and only its --confirm token."""
+
+    setUp = LocalOverlayTests.setUp
+
+    def test_abandon_skips_the_publication_credential_path_check(self):
+        seen = {}
+
+        def fake_abandon(adapter, confirm):
+            seen.update(confirm=confirm, cluster=adapter.cluster)
+            return {'abandoned': True}
+        with patch.object(rotation, 'abandon', fake_abandon), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(install.main(['repository', 'rotate', '--config', str(self.config), '--abandon',
+                                           '--confirm', 'f' * 64]), 0)
+        self.assertEqual(seen, {'confirm': 'f' * 64, 'cluster': 'rot'})

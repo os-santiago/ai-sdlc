@@ -29,13 +29,17 @@ per-platform overlays, wired by ``repository rotate``, #1643):
   returns once the upgrade is observed;
 - ``inspect()`` runs ``inspect-repository-quiescence`` with the database
   connection on private stdin and returns its decoded report. It raises
-  InspectionDenied for the migrator's permanent identity refusal (``:
-  maintenance-identity``) and ValueError when the inspection is unavailable
-  for now.
+  InspectionDenied for a permanent refusal (the migrator's ``:
+  maintenance-identity``, or an invalid request) and InspectionUnavailable
+  when the inspection is unavailable for now, each with one reason class of
+  REASONS (issue #1686); any other ValueError counts as ``unknown``.
 
-Refusals name counts only, never a payload, identifier or connection.
+A drain that times out names the reason classes of the inspections that
+failed, with their counts. Refusals name counts and reason classes only,
+never a payload, identifier, connection or a process's stderr.
 """
 import copy
+import re
 import time
 
 REPORT_VERSION = 'ai-sdlc.repository-quiescence/v1'
@@ -54,15 +58,85 @@ DEFAULT_TIMEOUT_SECONDS = 900
 DEFAULT_INTERVAL_SECONDS = 5
 
 
+# Why a quiescence inspection did not produce a report (issue #1686): a
+# fixed vocabulary with a fixed text each. The migrator's refusal suffixes
+# (store.QuiescenceReason*, plus ": maintenance-identity") map onto it; the
+# rest are the host side's own. Nothing else is ever shown.
+REASONS = {
+    'maintenance-lock-busy': 'the maintenance advisory lock is held exclusively (a migration, an upgrade fence or a '
+                             'repository connection change)',
+    'identity-refused': 'the database connection is not the maintenance identity on a primary',
+    'statement-timeout': 'the inspection exceeded its statement or lock timeout',
+    'connection-failed': 'the migrator could not reach the database or the connection broke',
+    'invalid-request': 'the migrator refused the request as malformed',
+    'query-failed': 'the database refused the inspection query',
+    'port-forward-failed': 'forwarding the maintenance database to this host failed',
+    'migrator-unavailable': 'the pinned migrator image could not run or timed out',
+    'invalid-output': 'the migrator output was oversized or not JSON',
+    'unknown': 'the migrator refused without a reason class (a migrator older than issue #1686)',
+}
+# Reasons retrying cannot fix: the drain stops at once.
+PERMANENT_REASONS = ('identity-refused', 'invalid-request')
+# The migrator's refusal suffix -> reason.
+MIGRATOR_REASONS = {'maintenance-identity': 'identity-refused', 'maintenance-lock-busy': 'maintenance-lock-busy',
+                    'statement-timeout': 'statement-timeout', 'connection-failed': 'connection-failed',
+                    'invalid-request': 'invalid-request', 'query-failed': 'query-failed'}
+_REFUSAL = re.compile(r'(?:[0-9/: ]+)?(?:Error: )?repository quiescence inspection denied: ([a-z-]{1,40})')
+
+
+def migrator_reason(stderr):
+    """The reason class of the migrator's refusal: its last stderr line must
+    be the fixed refusal with a known suffix, or it is ``unknown``. Only the
+    constant is returned, never the text."""
+    lines = (stderr or '').strip().splitlines()
+    match = _REFUSAL.fullmatch(lines[-1].strip()) if lines else None
+    return MIGRATOR_REASONS.get(match.group(1), 'unknown') if match else 'unknown'
+
+
 class DrainTimeout(ValueError):
-    """The repository did not become quiescent in time; nothing changed."""
+    """The repository did not become quiescent in time; nothing changed.
+    reasons: {label: count} of the inspections that were unavailable
+    (InspectionUnavailable.label)."""
+
+    def __init__(self, message, reasons=None):
+        super().__init__(message)
+        self.reasons = dict(reasons or {})
 
 
-class InspectionDenied(ValueError):
-    """The inspection can never succeed (the migrator refused the identity
-    with ``: maintenance-identity``): the drain stops at once instead of
-    polling until its deadline. ``inspect`` raises it; any other ValueError
-    from ``inspect`` is an inspection unavailable for now."""
+# The kubectl error class of a failed forward (bootstrap_database_forward.
+# FAILURES), shown with port-forward-failed.
+FORWARD_DETAILS = ('forbidden', 'unauthorized', 'not-found', 'timeout', 'pod-changed', 'error')
+
+
+class InspectionUnavailable(ValueError):
+    """The inspection produced no report, for one reason class of REASONS
+    (an unknown class becomes ``unknown``). detail: for port-forward-failed,
+    the kubectl error class (FORWARD_DETAILS); label names both, e.g.
+    ``port-forward-failed(forbidden)``."""
+
+    def __init__(self, reason, detail=None):
+        self.reason = reason if reason in REASONS else 'unknown'
+        self.detail = detail if self.reason == 'port-forward-failed' and detail in FORWARD_DETAILS else None
+        self.label = self.reason + ('(' + self.detail + ')' if self.detail else '')
+        super().__init__('The repository quiescence inspection is unavailable: %s (%s)'
+                         % (self.label, REASONS[self.reason]))
+
+
+class InspectionDenied(InspectionUnavailable):
+    """The inspection can never succeed (a reason of PERMANENT_REASONS, such
+    as the migrator's ``: maintenance-identity``): the drain stops at once
+    instead of polling until its deadline."""
+
+    def __init__(self, reason='identity-refused'):
+        super().__init__(reason)
+        ValueError.__init__(self, 'The repository quiescence inspection is denied: %s (%s); the drain cannot succeed'
+                            % (self.reason, REASONS[self.reason]))
+
+
+def reasons_summary(reasons):
+    """'maintenance-lock-busy x3, port-forward-failed x1', most frequent first."""
+    return ', '.join('%s x%d' % (reason, count) for reason, count in
+                     sorted(reasons.items(), key=lambda item: (-item[1], item[0])))
 
 
 class IntakeRestoreFailed(RuntimeError):
@@ -128,14 +202,19 @@ def drain(values, apply, inspect, repository, park_awaiting_merge=False, timeout
     try:
         if paused_here:
             apply(target)
-        last = None
+        last, reasons = None, {}
         while True:
             try:
                 report, available = inspect(), True
             except InspectionDenied:
                 raise
+            except InspectionUnavailable as failure:
+                # Unavailable for now: keep polling, and count its reason.
+                report, available = None, False
+                reasons[failure.label] = reasons.get(failure.label, 0) + 1
             except ValueError:
-                report, available = None, False  # the inspection is unavailable for now; keep polling
+                report, available = None, False
+                reasons['unknown'] = reasons.get('unknown', 0) + 1
             if available:
                 last = counts_of(report, repository)
                 # A report that arrives after the deadline is a timeout, not
@@ -148,10 +227,14 @@ def drain(values, apply, inspect, repository, park_awaiting_merge=False, timeout
                 break
             sleep(min(interval, max(0, deadline - clock())))
         if last is None:
-            message = 'Repository drain timed out: the quiescence inspection was unavailable'
+            top = min(reasons, key=lambda reason: (-reasons[reason], reason))
+            message = ('Repository drain timed out: the quiescence inspection was unavailable (' + reasons_summary(reasons)
+                       + '): ' + REASONS[top.split('(')[0]])
         else:
             message = 'Repository drain timed out with work in flight: ' + summary(last, blocking(last, park_awaiting_merge))
-        raise DrainTimeout(message)
+            if reasons:
+                message += '; the quiescence inspection was also unavailable (' + reasons_summary(reasons) + ')'
+        raise DrainTimeout(message, reasons)
     except BaseException as failure:
         if paused_here:
             try:

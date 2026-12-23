@@ -95,8 +95,17 @@ def podman(state, args):
         raise SystemExit('the migrator was not given the forwarded maintenance database')
     database = state['database']
     if operation == 'inspect-repository-quiescence':
+        if 'quiescenceCalls' in database:  # counted only when a test asks
+            database['quiescenceCalls'] += 1
         if database.get('denied'):
             sys.stderr.write('Error: repository quiescence inspection denied: maintenance-identity\n')
+            raise SystemExit(1)
+        if database.get('refused') is not None:
+            # The migrator's refusal with its reason class (#1686) after
+            # unrelated stderr (noise the installer must never show), or
+            # with no class at all (a migrator older than #1686).
+            sys.stderr.write(database.get('stderrNoise', '') + '2026/12/23 16:27:31 repository quiescence inspection denied'
+                             + (': ' + database['refused'] if database['refused'] else '') + '\n')
             raise SystemExit(1)
         counts = {name: 0 for name in CLASSES}
         counts.update(database.get('busy', {}).get(request['repository'], {}))
@@ -211,6 +220,10 @@ def main():
         if tool == 'kubectl' and 'port-forward' in sys.argv:
             STATE.write_text(json.dumps(state))
             fcntl.flock(lock, fcntl.LOCK_UN)
+            if state.get('fail', {}).get('port-forward'):
+                # As for an identity without pods/portforward: refused.
+                sys.stderr.write('Error from server (Forbidden): pods "ai-sdlc-postgres-0" is forbidden\n')
+                raise SystemExit(1)
             kubectl(state, sys.argv[1:])
             return
         failure = state.get('fail', {}).get(tool)
