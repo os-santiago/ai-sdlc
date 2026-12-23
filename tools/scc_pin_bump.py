@@ -61,7 +61,10 @@ SITES = (
      re.compile(r'^[ \t]*ARG[ \t]+SCC_ENGINE_PIN\b', re.M | re.I)),
     (MIRROR_TEST,
      re.compile(r'^(const mirroredSCCPin = ")([0-9a-f]{40})(")$', re.M),
-     re.compile(r'\bmirroredSCCPin\s*(?:string\s*)?=(?!=)')),
+     # At the start of a statement line, so a // comment that quotes it is
+     # not a declaration.
+     re.compile(r'^[ \t]*(?:(?:const|var)[ \t]+)?mirroredSCCPin\b[ \t]*'
+                r'(?:string[ \t]*)?:?=(?!=)', re.M)),
 )
 # Hidden marker in the bump body naming its target independently of the title.
 MARKER = re.compile(r'<!-- scc-pin-bump-target: ([0-9a-f]{40}) -->')

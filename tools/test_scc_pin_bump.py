@@ -154,8 +154,23 @@ class PlanApplyTest(Fixture):
                 path.write_text(mirror_test(self.c[0]) + extra)
                 with self.assertRaisesRegex(bump.Refusal, 'exactly one pin line'):
                     bump.read_pin(self.root)
-        # A comparison is a use, not a declaration.
-        path.write_text(mirror_test(self.c[0]) + 'func f(p string) bool { return p == mirroredSCCPin || mirroredSCCPin != p }\n')
+        for extra in ('const (\n\tmirroredSCCPin = "v1.2.3"\n)\n', 'mirroredSCCPin := "x"\n',
+                      'var  mirroredSCCPin="x"\n'):
+            with self.subTest(extra=extra):
+                path.write_text(mirror_test(self.c[0]) + extra)
+                with self.assertRaisesRegex(bump.Refusal, 'exactly one pin line'):
+                    bump.read_pin(self.root)
+        # Uses and comments are not declarations.
+        for extra in ('func f(p string) bool { return p == mirroredSCCPin || mirroredSCCPin != p }\n',
+                      '// mirroredSCCPin = "%s" was the old pin\n' % self.c[1],
+                      '\t// const mirroredSCCPin = "v1.2.3"\n',
+                      'var x = mirroredSCCPin\n'):
+            with self.subTest(extra=extra):
+                path.write_text(mirror_test(self.c[0]) + extra)
+                self.assertEqual(self.c[0], bump.read_pin(self.root))
+        containerfile_path = Path(self.root) / bump.CONTAINERFILE
+        containerfile_path.write_text(containerfile(self.c[0]) + '# ARG SCC_ENGINE_PIN=v1.2.3\n')
+        path.write_text(mirror_test(self.c[0]))
         self.assertEqual(self.c[0], bump.read_pin(self.root))
 
     def test_body_and_outputs(self):
