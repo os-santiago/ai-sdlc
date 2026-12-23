@@ -1702,7 +1702,9 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     read_only = command == 'status' or args.plan or args.abandon
     raw = read_configuration(args.config)
     # status needs only what a read needs (no model or bootstrap write checks).
-    config = load(args.config, 'status' if command == 'status' else 'up', raw=raw)
+    # --abandon only reads the cluster, so it needs only what a read needs
+    # (a model CA file gone since the interruption does not block it).
+    config = load(args.config, 'status' if command == 'status' or args.abandon else 'up', raw=raw)
     installer = installer or run_installer
     binaries = binaries or cluster_tools(False)
     config = activate_operator_credential(config, argparse.Namespace(action='rotate', config=args.config, plan=read_only),

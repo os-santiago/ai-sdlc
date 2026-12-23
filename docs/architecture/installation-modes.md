@@ -776,7 +776,7 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   intake setting, policy, intake configuration, credential resourceVersions, intake not scaled down), or, without a
   snapshot, the planned policy. It reads the cluster only (no migrator, no Helm upgrade, no gh; on OpenShift as the
   operator credential, no installer session), writes the intent with what it checked to
-  `<state>/repository-rotations-abandoned/<digest>.json` (the audit record; never a restore source) and removes the
+  `<state>/repository-rotations-abandoned/<digest>-<attempt start>.json` (one audit record per attempt; an abandon interrupted after writing it finishes on retry; never a restore source) and removes the
   intent, which releases the write block. Phase 0's target ruleset reconciliation and home record stay.
 - **Restore (#1644):** the home binding is the file the rotation that left home recorded, checked against that
   rotation's archived intent (`<state>/repository-rotations/<digest>.json`). The policy keeps its keys, environment

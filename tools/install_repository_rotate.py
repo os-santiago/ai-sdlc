@@ -1265,7 +1265,10 @@ def abandon_checks(adapter, intent, uid):
         raise Refused('The GitHub credentials changed since the snapshot (the credentials phase may have run); resume '
                       'the rotation instead')
     if snapshot['intakePaused'] is False:
-        intake_deployment = read_resource(adapter, 'deployment', 'ai-sdlc-intake') or {}
+        intake_deployment = read_resource(adapter, 'deployment', 'ai-sdlc-intake')
+        if intake_deployment is None:
+            raise Refused('The intake deployment is missing although the snapshot recorded intake running; it cannot be '
+                          'abandoned')
         if intake_deployment.get('spec', {}).get('replicas', 1) == 0:
             raise Refused('The intake deployment is scaled to zero although the snapshot recorded intake running; it '
                           'cannot be abandoned')
@@ -1282,7 +1285,7 @@ def abandon(adapter, confirm):
     snapshot alone, and only when the live installation equals the snapshot
     (abandon_checks). Host side only: it reads the cluster and runs no
     migrator. The archived intent, with what was checked, is the audit
-    record (<state>/repository-rotations-abandoned/<digest>.json)."""
+    record (<state>/repository-rotations-abandoned/<digest>-<attempt start>.json)."""
     with rotation_lock(adapter.state), evaluation_exclusion(adapter.state):
         intent = read_intent(adapter.state)
         if intent is None:
@@ -1300,13 +1303,25 @@ def abandon(adapter, confirm):
         if uid != intent['plan']['clusterUID']:
             raise Refused('Cluster identity changed since the plan')
         checked = abandon_checks(adapter, intent, uid)
-        at = utc_now()
-        record = dict(intent, abandoned={'version': ABANDON_VERSION, 'at': at, 'actor': ACTOR, 'phase': intent['phase'],
-                                         'completed': completed, 'checked': checked})
-        path = private_dir(Path(adapter.state) / ABANDONED) / (intent['planDigest'] + '.json')
-        if os.path.lexists(path):
-            raise Refused('An abandoned rotation with this digest is already archived: ' + str(path))
-        write_state(path, record)
+        # One record per attempt: the same inputs give the same plan digest,
+        # so the attempt's start names it too.
+        started = str(intent.get('startedAt', 'unknown'))
+        path = private_dir(Path(adapter.state) / ABANDONED) / (
+            intent['planDigest'] + '-' + re.sub(r'[^0-9A-Za-z-]', '', started) + '.json')
+        existing = read_state(path) if os.path.lexists(path) else None
+        if existing is not None:
+            # This attempt's abandon was archived and then interrupted before
+            # the intent was removed: keep that record, finish the removal.
+            if (not isinstance(existing, dict) or existing.get('planDigest') != intent['planDigest']
+                    or existing.get('startedAt') != intent.get('startedAt')
+                    or not isinstance(existing.get('abandoned'), dict)):
+                raise Refused('Another abandoned rotation record has this name; it is kept: ' + str(path))
+            at = existing['abandoned'].get('at')
+        else:
+            at = utc_now()
+            record = dict(intent, abandoned={'version': ABANDON_VERSION, 'at': at, 'actor': ACTOR, 'phase': intent['phase'],
+                                             'completed': completed, 'checked': checked})
+            write_state(path, record)
         os.unlink(Path(adapter.state) / INTENT)
     print('repository rotate: abandoned plan %s at phase %s (completed: %s); the live installation equals %s'
           % (intent['planDigest'], intent['phase'], ', '.join(completed) or 'none',

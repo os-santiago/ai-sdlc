@@ -2453,13 +2453,14 @@ class AbandonTests(RotationHarness):
             finally:
                 self.outputs = getattr(self, 'outputs', '') + stdout.getvalue() + stderr.getvalue()
 
-    def assert_kept(self, token, pattern, kept=None, **kwargs):
+    def assert_kept(self, token, pattern, kept=None, glob=True, **kwargs):
         with self.assertRaisesRegex(rotation.Refused, pattern):
             self.abandoned(token, **kwargs)
         intent = rotation.read_intent(self.state)
         self.assertIsNotNone(intent, 'a refused abandon removed the intent')
         self.assertEqual(intent['planDigest'], kept or token)
-        self.assertFalse((self.state / rotation.ABANDONED / ((kept or token) + '.json')).exists())
+        if glob:
+            self.assertFalse(list((self.state / rotation.ABANDONED).glob((kept or token) + '*')))
 
     def test_abandon_after_a_drain_timeout_releases_the_write_block(self):
         token = self.timed_out()
@@ -2481,7 +2482,9 @@ class AbandonTests(RotationHarness):
         self.assertEqual(after['secrets'], self.before['secrets'])
         self.assertIsNone(rotation.read_intent(self.state))
         # The audit record: the intent, archived as abandoned with what was checked.
-        record = json.loads((self.state / rotation.ABANDONED / (token + '.json')).read_text())
+        record = json.loads(Path(result['record']).read_text())
+        self.assertEqual(Path(result['record']).parent, self.state / rotation.ABANDONED)
+        self.assertTrue(Path(result['record']).name.startswith(token + '-'))
         self.assertEqual(record['planDigest'], token)
         self.assertEqual(record['abandoned']['version'], rotation.ABANDON_VERSION)
         self.assertEqual((record['abandoned']['actor'], record['abandoned']['phase'], record['abandoned']['completed']),
@@ -2573,6 +2576,9 @@ class AbandonTests(RotationHarness):
         def intake_scaled_down(c):
             c['deployments']['ai-sdlc-intake']['spec']['replicas'] = 0
 
+        def intake_missing(c):
+            del c['deployments']['ai-sdlc-intake']
+
         def snapshot_tampered(c):
             path = Path(rotation.read_intent(self.state)['completed']['snapshot']['path'])
             binding = json.loads(path.read_text())
@@ -2587,6 +2593,7 @@ class AbandonTests(RotationHarness):
                                 (changed_credential, 'GitHub credentials changed since the snapshot'),
                                 (rescoped_credential, 'GitHub credentials changed since the snapshot'),
                                 (intake_scaled_down, 'intake deployment is scaled to zero'),
+                                (intake_missing, 'intake deployment is missing'),
                                 (snapshot_tampered, 'snapshot the rotation recorded is missing or changed'),
                                 (snapshot_removed, 'snapshot the rotation recorded is missing or changed')):
             with self.subTest(change=change.__name__):
@@ -2616,6 +2623,43 @@ class AbandonTests(RotationHarness):
         (self.state / 'ownership.json').write_text(json.dumps({'cluster': 'rot', 'provider': 'podman',
                                                                'clusterUID': 'cluster-uid-2'}))
         self.assert_kept(token, 'Cluster identity changed since the plan')
+
+    def test_each_attempt_keeps_its_own_record(self):
+        # The same inputs can give the same plan digest again: records are
+        # named by digest and the attempt's start.
+        with patch.object(rotation, 'utc_now', return_value='2026-12-23T16:00:00Z'):
+            token = self.timed_out()
+        first = self.abandoned(token)
+        self.assertTrue(first['record'].endswith(token + '-2026-12-23T160000Z.json'))
+        with patch.object(rotation, 'utc_now', return_value='2026-12-23T16:05:00Z'):
+            second_token = self.timed_out()
+        second = self.abandoned(second_token)
+        self.assertNotEqual(first['record'], second['record'])
+        self.assertEqual(len(list((self.state / rotation.ABANDONED).iterdir())), 2)
+
+    def test_an_abandon_interrupted_after_its_record_finishes_on_retry(self):
+        token = self.timed_out()
+        with patch.object(rotation.os, 'unlink', side_effect=Crash('after the record')), self.assertRaises(Crash):
+            self.abandoned(token)
+        record, = (self.state / rotation.ABANDONED).iterdir()
+        kept = record.read_text()
+        self.assertIsNotNone(rotation.read_intent(self.state))
+        result = self.abandoned(token)
+        self.assertEqual((result['record'], record.read_text()), (str(record), kept), 'the record is kept as written')
+        self.assertIsNone(rotation.read_intent(self.state))
+
+    def test_another_record_under_the_same_name_is_never_overwritten(self):
+        token = self.timed_out()
+        started = rotation.read_intent(self.state)['startedAt']
+        directory = rotation.private_dir(self.state / rotation.ABANDONED)
+        taken = directory / (token + '-' + started.replace(':', '') + '.json')
+        for other in ({'planDigest': token, 'startedAt': 'another attempt', 'abandoned': {}},
+                      {'planDigest': '0' * 64, 'startedAt': started, 'abandoned': {}},
+                      {'planDigest': token, 'startedAt': started}, ['not a record']):
+            with self.subTest(other=other):
+                taken.write_text(json.dumps(other))
+                self.assert_kept(token, 'Another abandoned rotation record has this name', glob=False)
+                self.assertEqual(json.loads(taken.read_text()), other)
 
     def test_abandon_needs_the_interrupted_rotation_and_its_token(self):
         with self.assertRaisesRegex(rotation.Refused, 'No interrupted repository rotation to abandon'):
@@ -2757,3 +2801,21 @@ def rotation_fake_strip(args):
         else:
             result.append(arg)
     return result
+
+
+class LocalAbandonFrontDoorTests(unittest.TestCase):
+    """#1686: the local front door's --abandon needs no gh CLI path (it
+    reaches no forge) and only its --confirm token."""
+
+    setUp = LocalOverlayTests.setUp
+
+    def test_abandon_skips_the_publication_credential_path_check(self):
+        seen = {}
+
+        def fake_abandon(adapter, confirm):
+            seen.update(confirm=confirm, cluster=adapter.cluster)
+            return {'abandoned': True}
+        with patch.object(rotation, 'abandon', fake_abandon), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(install.main(['repository', 'rotate', '--config', str(self.config), '--abandon',
+                                           '--confirm', 'f' * 64]), 0)
+        self.assertEqual(seen, {'confirm': 'f' * 64, 'cluster': 'rot'})
