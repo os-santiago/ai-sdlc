@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""Open or update the one scc pin-bump pull request (issue #1659).
+
+Stopgap until the worker consumes a signed scc image by digest (epic #1658,
+E2). The worker image builds scc from source at the commit named by
+``ARG SCC_ENGINE_PIN`` in runtime/k8s/components/worker/Containerfile, and
+``mirroredSCCPin`` in internal/modelmailbox/tool_surface_linux_test.go names
+the revision the mailbox tool-surface check mirrors. When
+os-santiago/sc-agent-cli main moves past that pin, this script rewrites both
+sites to the new commit in one pin-only commit on top of the base branch, on
+a branch named for the target, and opens a pull request for it. A human
+reviews the coupling checklist in the body; nothing here merges.
+
+Commands:
+
+* ``plan``: report whether main pins the newest (or the requested) upstream
+  commit, without writing anything but the optional outputs.
+* ``apply --sha SHA``: rewrite both sites in the working tree to SHA.
+* ``sync``: ``plan`` on the base branch, then open, keep, supersede or close
+  the bump pull request through git and the gh CLI (used by
+  .github/workflows/scc-pin-bump.yml):
+
+  - the open bump already targets the plan's commit: nothing changes, so the
+    checklist and gate results a reviewer recorded in its body stay;
+  - the target moves: a new branch ``<prefix>-<sha12>`` from the base branch
+    plus one pin-only commit (no merge of the base branch, so the push never
+    carries a workflow change GITHUB_TOKEN may not write), a new pull request,
+    then the old one is closed as superseded with its branch deleted;
+  - the base branch already pins a commit at or after the open bump's target:
+    the bump is closed;
+  - a bump that holds human work is never closed, superseded or deleted: its
+    branch must still be exactly the workflow's one pin-only commit (parent on
+    the base branch, only the two pin sites changed, the workflow's identity)
+    and no person may have reviewed it. Otherwise the run leaves it open and
+    says why once in a comment; a maintainer updates or closes it;
+  - a branch for the target with no open bump (a pull request creation that
+    failed after the push) is reused when it is exactly the workflow's pin
+    commit for that target and no pull request uses it, and otherwise left
+    alone. The workflow deletes branches only by closing its own bump.
+
+  Residual risk, accepted: ownership is checked again right before each
+  close, but a maintainer push or review landing between that check and the
+  close (seconds) is not detected. GitHub offers "Restore branch" on a closed
+  pull request, but a commit pushed after the last recorded head may not be
+  recoverable that way. sync refuses a work tree with local
+  changes, so a bump commit carries the pin rewrite only.
+
+  Only pull requests from a branch of this repository with the prefix,
+  opened by github-actions[bot], whose head is that branch's current tip,
+  count as bumps; a fork's or a human's pull request with the same branch
+  name or a forged marker is ignored. Markers are read only from the first
+  lines of the body, and upstream subjects cannot open an HTML comment.
+
+Refusals (exit 1, nothing written): a SHA that is not a full lowercase
+40-character commit, one not reachable from sc-agent-cli main, one that is
+not a descendant of the current pin (a rollback or a divergent commit), one
+older than the open bump's target, the two sites disagreeing or not
+appearing exactly once, more than one open bump pull request, an open bump
+without a target marker, and an open bump whose head is not its branch tip.
+
+Deterministic, standard library only; network access is limited to fetching
+sc-agent-cli main (commits only, no trees or blobs; lazy fetching is off, so
+an object outside that fetch is never pulled in) and what git and gh do in
+``sync``. No force push, ever.
+"""
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+UPSTREAM = 'https://github.com/os-santiago/sc-agent-cli'
+UPSTREAM_BRANCH = 'main'
+CONTAINERFILE = 'runtime/k8s/components/worker/Containerfile'
+MIRROR_TEST = 'runtime/k8s/internal/modelmailbox/tool_surface_linux_test.go'
+BRANCH = 'automation/scc-pin-bump'
+BOT_NAME = 'github-actions[bot]'
+# The REST login of pull requests opened with a workflow's GITHUB_TOKEN.
+BOT_LOGIN = 'github-actions[bot]'
+BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
+FULL_SHA = re.compile(r'[0-9a-f]{40}')
+# One site each: (file, canonical whole-line pattern, any declaration). Every
+# declaration of the name is counted, whatever its value or indentation, and
+# the file is refused unless there is exactly one and it is the canonical
+# line; a comment that only quotes the name is not a declaration.
+SITES = (
+    (CONTAINERFILE,
+     re.compile(r'^(ARG SCC_ENGINE_PIN=)([0-9a-f]{40})$', re.M),
+     re.compile(r'^[ \t]*ARG[ \t]+SCC_ENGINE_PIN\b', re.M | re.I)),
+    (MIRROR_TEST,
+     re.compile(r'^(const mirroredSCCPin = ")([0-9a-f]{40})(")$', re.M),
+     # At the start of a statement line, so a // comment that quotes it is
+     # not a declaration.
+     re.compile(r'^[ \t]*(?:(?:const|var)[ \t]+)?mirroredSCCPin\b[ \t]*'
+                r'(?:string[ \t]*)?:?=(?!=)', re.M)),
+)
+# Hidden marker in the bump body naming its target independently of the title.
+MARKER = re.compile(r'<!-- scc-pin-bump-target: ([0-9a-f]{40}) -->')
+# Names the bump a new one replaces, so a run can finish a supersede whose
+# close failed.
+SUPERSEDES = re.compile(r'<!-- scc-pin-bump-supersedes: #([0-9]+) -->')
+MAX_LISTED_COMMITS = 50
+MAX_SUBJECT = 200  # characters per listed upstream subject
+
+
+class Refusal(Exception):
+    """A condition this script will not act on; the message says why."""
+
+
+@dataclass
+class Plan:
+    status: str  # 'current' or 'bump'
+    current: str
+    target: str
+    commits: list  # (sha, subject) from current (exclusive) to target
+
+
+def git(*args, cwd=None, check=True, env=None):
+    result = subprocess.run(
+        ['git', *args], cwd=cwd, text=True, capture_output=True, check=False,
+        env=None if env is None else {**os.environ, **env})
+    if check and result.returncode != 0:
+        raise Refusal('git %s failed: %s' % (' '.join(args), result.stderr.strip()))
+    return result
+
+
+def _read(path):
+    # newline='': the bytes as git stores them, so a CRLF pin line is refused
+    # (as the Go mirror check refuses it) rather than silently normalized.
+    with open(path, encoding='utf-8', newline='') as f:
+        return f.read()
+
+
+def read_pin(root):
+    """Return the pin both sites carry; refuse unless they agree."""
+    pins = []
+    for name, pattern, declaration in SITES:
+        text = _read(Path(root) / name)
+        matches = pattern.findall(text)
+        declared = len(declaration.findall(text))
+        if len(matches) != 1 or declared != 1:
+            raise Refusal('%s: expected exactly one pin line, found %d canonical '
+                          'of %d declarations' % (name, len(matches), declared))
+        pins.append(matches[0][1])
+    if len(set(pins)) != 1:
+        raise Refusal('the pin sites disagree: %s=%s, %s=%s'
+                      % (SITES[0][0], pins[0], SITES[1][0], pins[1]))
+    return pins[0]
+
+
+def write_pin(root, target):
+    """Rewrite both sites to target; return True when a file changed."""
+    if not FULL_SHA.fullmatch(target):
+        raise Refusal('%r is not a full 40-character lowercase commit SHA' % target)
+    read_pin(root)  # refuse before writing anything
+    changed = False
+    for name, pattern, _ in SITES:
+        path = Path(root) / name
+        text = _read(path)
+        new = pattern.sub(lambda m: m.group(1) + target + ''.join(m.groups()[2:]), text)
+        if new != text:
+            with open(path, 'w', encoding='utf-8', newline='') as out:
+                out.write(new)
+            changed = True
+    return changed
+
+
+class Upstream:
+    """sc-agent-cli main fetched commits-only into a temporary bare repo."""
+
+    def __init__(self, url, branch=UPSTREAM_BRANCH):
+        self.url = url
+        self.branch = branch
+        self._dir = tempfile.TemporaryDirectory(prefix='scc-upstream-')
+        self.path = self._dir.name
+        git('init', '-q', '--bare', self.path)
+        self.git('fetch', '-q', '--no-tags', '--filter=tree:0', url,
+                 '+refs/heads/%s:refs/heads/%s' % (branch, branch))
+        self.tip = self.git('rev-parse', 'refs/heads/' + branch).stdout.strip()
+
+    def git(self, *args, check=True):
+        # The filtered fetch makes this a partial clone whose promisor is the
+        # upstream URL: without GIT_NO_LAZY_FETCH, asking about any commit
+        # (cat-file, merge-base) would fetch it on demand, off main or not.
+        return git(*args, cwd=self.path, check=check, env={'GIT_NO_LAZY_FETCH': '1'})
+
+    def close(self):
+        self._dir.cleanup()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def has_commit(self, sha):
+        return self.git('cat-file', '-e', sha + '^{commit}', check=False).returncode == 0
+
+    def is_ancestor(self, older, newer):
+        return self.git('merge-base', '--is-ancestor', older, newer,
+                        check=False).returncode == 0
+
+    def on_main(self, sha):
+        return self.has_commit(sha) and self.is_ancestor(sha, 'refs/heads/' + self.branch)
+
+    def commits(self, older, newer):
+        out = self.git('log', '--format=%H %s', '%s..%s' % (older, newer)).stdout
+        return [tuple(line.split(' ', 1)) if ' ' in line else (line, '')
+                for line in out.splitlines()]
+
+
+def verify_target(upstream, current, target):
+    """Refuse a target off main or not after current; True when it moves."""
+    if not FULL_SHA.fullmatch(target):
+        raise Refusal('%r is not a full 40-character lowercase commit SHA' % target)
+    if not upstream.on_main(target):
+        raise Refusal('%s is not reachable from sc-agent-cli %s'
+                      % (target, upstream.branch))
+    if not upstream.on_main(current):
+        raise Refusal('the current pin %s is not reachable from sc-agent-cli %s'
+                      % (current, upstream.branch))
+    if current == target:
+        return False
+    if not upstream.is_ancestor(current, target):
+        raise Refusal('%s does not descend from the current pin %s (a rollback or '
+                      'a divergent commit needs a human change)' % (target, current))
+    return True
+
+
+def plan(root, upstream, sha=None):
+    current = read_pin(root)
+    target = sha or upstream.tip
+    if not verify_target(upstream, current, target):
+        return Plan('current', current, target, [])
+    return Plan('bump', current, target, upstream.commits(current, target))
+
+
+def apply(root, upstream, target):
+    """Rewrite the tree's pin to target after the same checks as plan."""
+    current = read_pin(root)
+    if not verify_target(upstream, current, target):
+        return False
+    return write_pin(root, target)
+
+
+def title(target):
+    return 'build(worker): bump the scc engine pin to sc-agent-cli main %s' % target[:12]
+
+
+def commit_message(p):
+    return '%s\n\nsc-agent-cli %s...%s (%d commits), opened by the scc pin-bump\nworkflow (#1659).\n' % (
+        title(p.target), p.current[:12], p.target[:12], len(p.commits))
+
+
+def _subject(text):
+    # Upstream text goes inside a fenced block: no Markdown, links or mentions,
+    # no control characters, and a bounded length.
+    text = ''.join(c if c.isprintable() else ' ' for c in text).replace('`', "'")
+    # No HTML comment can open or close inside the listing.
+    text = text.replace('<!--', '<! --').replace('-->', '-- >')
+    return text if len(text) <= MAX_SUBJECT else text[:MAX_SUBJECT - 3] + '...'
+
+
+def body(p, upstream_url=UPSTREAM, supersedes=None):
+    listed = p.commits[:MAX_LISTED_COMMITS]
+    lines = ''.join('%s %s\n' % (sha[:12], _subject(s)) for sha, s in listed)
+    if len(p.commits) > len(listed):
+        lines += '... %d more\n' % (len(p.commits) - len(listed))
+    head = '<!-- scc-pin-bump-supersedes: #%s -->\n' % supersedes if supersedes else ''
+    return head + '''<!-- scc-pin-bump-target: {target} -->
+Automated scc engine pin bump (#1659, the stopgap of epic #1658), opened by
+`.github/workflows/scc-pin-bump.yml`. Deterministic, no GenAI. It is never
+auto-merged: a human reviews the coupling checklist and records the gates.
+
+- From: `{current}`
+- To: `{target}` (verified reachable from sc-agent-cli `main`)
+- Upstream compare: {url}/compare/{current}...{target}
+
+Upstream commits ({count}):
+
+```text
+{lines}```
+
+Changed sites: `ARG SCC_ENGINE_PIN` in `{containerfile}` and `mirroredSCCPin` in `{mirror}`.
+
+## Pin-coupled sites to re-check against the new revision
+
+- [ ] Mailbox tool-call parsing and markup regex: `checkResponseTools` and `embeddedMarkup` in `runtime/k8s/internal/modelmailbox/tool_surface_linux.go`.
+- [ ] Budget check order and the shared exit 22: `budgetExitCode` in `runtime/k8s/internal/executor/assignment.go`.
+- [ ] Reviewview compression marker and limit: `compressedMarker` in `runtime/k8s/internal/reviewview/rewrite.go`.
+- [ ] MCP env scrubbing: `sccRunConfiguration` in `runtime/k8s/internal/executor/launch_linux.go` (sc-agent-cli `src/mcp/client.ts`).
+- [ ] The `files_changed` count of the run summary: `runtime/k8s/internal/engine/scc.go`.
+- [ ] The reviewed-default comment above `ARG SCC_ENGINE_PIN` and the reviewed default in `runtime/k8s/README.md` ("Engine source pin") describe the new revision.
+
+## Gates before merge (record the results here)
+
+- [ ] Full Go and Python CI green on the final head.
+- [ ] `tools/verify_model_mailbox.py` with the real engine.
+- [ ] SNO regression battery run (link the run record).
+- [ ] Rollout planned: a worker image change strands published pull requests waiting to merge (`stranding_check`, #1508).
+
+Note: a pull request opened or updated with the workflow's `GITHUB_TOKEN`
+does not start `pull_request` workflows. A maintainer closes and reopens it
+(or pushes a commit) to run CI.
+'''.format(current=p.current, target=p.target, url=upstream_url,
+           count=len(p.commits), lines=lines or '(none)\n',
+           containerfile=CONTAINERFILE, mirror=MIRROR_TEST)
+
+
+def write_outputs(path, p):
+    with open(path, 'a', encoding='utf-8') as out:
+        out.write('status=%s\ncurrent=%s\ntarget=%s\n' % (p.status, p.current, p.target))
+
+
+def gh_cli(*args):
+    result = subprocess.run(['gh', *args], text=True, capture_output=True, check=False)
+    if result.returncode != 0:
+        raise Refusal('gh %s failed: %s' % (args[0] if args else '', result.stderr.strip()))
+    return result.stdout
+
+
+def _markers(text):
+    """The (target, superseded number) markers on a bump body's first lines.
+
+    Only the leading marker lines the workflow writes are read (reading
+    stops at the first other line): a marker anywhere else, such as inside
+    an upstream subject, is ignored.
+    """
+    target = supersedes = None
+    for line in (text or '').splitlines():
+        if (m := MARKER.fullmatch(line)) and target is None:
+            target = m.group(1)
+        elif (m := SUPERSEDES.fullmatch(line)) and supersedes is None and target is None:
+            supersedes = m.group(1)
+        else:
+            break
+    return target, supersedes
+
+
+def _target_of(pr):
+    """The target a bump pull request names in its body marker, or None."""
+    return _markers(pr.get('body'))[0]
+
+
+def branch_for(prefix, target):
+    return '%s-%s' % (prefix, target[:12])
+
+
+def bot_bumps(gh, repo, base, prefix, state, head=None):
+    """Bump pull requests the workflow itself opened, from every page.
+
+    A pull request counts only when its head is a branch of repo itself (not
+    a fork, which can reuse any branch name) starting with ``<prefix>-``, it
+    targets base, and github-actions[bot] opened it: a fork's or a person's
+    pull request, with or without a forged marker, never blocks, receives or
+    closes a bump.
+    """
+    query = 'repos/%s/pulls?state=%s&base=%s&per_page=100' % (repo, state, base)
+    if head:
+        query += '&head=%s:%s' % (repo.split('/', 1)[0], head)
+    out = gh('api', '--paginate', query, '--jq',
+             '.[] | {number, body, merged_at, user: .user.login, ref: .head.ref,'
+             ' sha: .head.sha, repo: .head.repo.full_name}')
+    bumps = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        pr = json.loads(line)
+        if (str(pr.get('repo') or '').lower() == repo.lower()
+                and pr.get('user') == BOT_LOGIN
+                and str(pr.get('ref') or '').startswith(prefix + '-')):
+            bumps.append(dict(pr, target=_target_of(pr)))
+    return bumps
+
+
+def remote_tip(root, branch):
+    out = git('ls-remote', '--heads', 'origin', 'refs/heads/' + branch, cwd=root).stdout
+    return out.split()[0] if out.strip() else ''
+
+
+def _write_body(text):
+    with tempfile.NamedTemporaryFile('w', suffix='.md', delete=False,
+                                     encoding='utf-8') as f:
+        f.write(text)
+    return f.name
+
+
+def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
+         log=print):
+    """Bring the one bump pull request in line with sc-agent-cli main.
+
+    root is a full-history checkout of repo with an ``origin`` remote; its
+    work tree may be left on a bump branch. branch is the prefix of the
+    per-target bump branches.
+    """
+    prefix = branch
+    if prefix == base or base.startswith(prefix + '-'):
+        raise Refusal('the bump branch prefix %s must not name the base branch %s'
+                      % (prefix, base))
+    if git('status', '--porcelain', '--untracked-files=no', cwd=root).stdout.strip():
+        # The bump commit takes the pin files from the work tree: a local
+        # change would ride along in a pull request that claims pins only.
+        raise Refusal('the work tree has local changes; run sync on a clean checkout')
+    git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s' % (base, base), cwd=root)
+    git('checkout', '-q', '--detach', 'origin/' + base, cwd=root)
+    p = plan(root, upstream, sha)
+    bumps = bot_bumps(gh, repo, base, prefix, 'open')
+    if len(bumps) == 2:
+        # Finish a supersede whose close failed: the newer bump names the
+        # older one. Any other pair is refused below.
+        for new, prev in (bumps, bumps[::-1]):
+            named = _markers(new.get('body'))[1]
+            # The replacement must itself be a valid bump (target marker, head
+            # at its branch tip, the workflow's pin commit for a later target)
+            # before the old one is closed; otherwise both stay and the pair
+            # is refused below.
+            if (named == str(prev['number']) and new['target'] and prev['target']
+                    and new['target'] != prev['target']
+                    and upstream.has_commit(prev['target'])
+                    and upstream.is_ancestor(prev['target'], new['target'])
+                    and bot_only(root, base, new['ref'], new['sha'], new['target'])):
+                if not _closable(root, gh, repo, base, prev):
+                    _hold(gh, repo, prev['number'], 'superseded:#%s' % new['number'],
+                          'Superseded by #%s, but this pull request holds human work '
+                          '(commits beyond the workflow\'s pin commit, or a review), so the '
+                          'workflow leaves it open; it makes no further bumps until a '
+                          'maintainer closes one of the two.' % new['number'])
+                    log('#%s is superseded by #%s but holds human work; stopping'
+                        % (prev['number'], new['number']))
+                    return p
+                _close_superseded(gh, repo, prev, new)
+                log('closed #%s, superseded by #%s' % (prev['number'], new['number']))
+                bumps = [new]
+                break
+    if len(bumps) > 1:
+        raise Refusal('%d open bump pull requests (%s); close all but one'
+                      % (len(bumps), ', '.join('#%s' % b['number'] for b in bumps)))
+    old = bumps[0] if bumps else None
+    if old:
+        if not old['target']:
+            raise Refusal('open bump #%s has no target marker; fix it by hand' % old['number'])
+        if remote_tip(root, old['ref']) != old['sha']:
+            raise Refusal('open bump #%s: its head %s is not the tip of %s'
+                          % (old['number'], old['sha'], old['ref']))
+    number = str(old['number']) if old else None
+    if p.status == 'current':
+        if old and upstream.has_commit(old['target']) and upstream.is_ancestor(old['target'], p.current):
+            if not _closable(root, gh, repo, base, old):
+                _hold(gh, repo, number, 'current:' + p.current,
+                      '%s already pins sc-agent-cli %s, at or after this bump\'s target, '
+                      'but this pull request holds human work (commits beyond the '
+                      'workflow\'s pin commit, or a review), so it is left open for a '
+                      'maintainer to close.' % (base, p.current))
+                log('#%s is obsolete but holds human work; left open' % number)
+                return p
+            gh('pr', 'close', number, '-R', repo, '--delete-branch', '--comment',
+               '%s already pins sc-agent-cli %s, at or after this bump\'s target; '
+               'closing it.' % (base, p.current))
+            log('closed #%s: %s already pins %s' % (number, base, p.current))
+        elif old:
+            # A manual run for the current pin must not close a newer bump.
+            log('#%s targets %s, after %s; left open' % (number, old['target'], p.current))
+        else:
+            log('%s already pins %s; nothing to do' % (base, p.current))
+        return p
+    if old and old['target'] == p.target:
+        # Same target: the branch and the body (checklist and recorded gate
+        # results) stay as they are.
+        log('#%s already targets %s; left as is' % (number, p.target))
+        return p
+    if old and upstream.has_commit(old['target']) and upstream.is_ancestor(p.target, old['target']):
+        raise Refusal('open bump #%s already targets %s, after %s'
+                      % (number, old['target'], p.target))
+    if old and not _closable(root, gh, repo, base, old):
+        _hold(gh, repo, number, 'moved:' + p.target,
+              'sc-agent-cli main moved to `%s`, but this pull request holds human work '
+              '(commits beyond the workflow\'s pin commit, or a review), so the workflow '
+              'does not supersede it. Update the pin here by hand, or close this pull '
+              'request to let the next run open a bump to the new target.' % p.target)
+        log('#%s holds human work; not superseding it' % number)
+        return p
+    new_branch = branch_for(prefix, p.target)
+    if any(b['target'] == p.target and not b.get('merged_at')
+           for b in bot_bumps(gh, repo, base, prefix, 'closed', head=new_branch)):
+        log('a bump to %s was closed unmerged; not reopening it' % p.target)
+        return p
+    leftover = remote_tip(root, new_branch)
+    if leftover:
+        # A branch for this target with no open bump, typically left by a
+        # pull request creation that failed after the push. It is never
+        # deleted or rewritten: it is reused as is when it is exactly the
+        # workflow's pin commit for this target and no pull request uses it;
+        # otherwise it is a person's and the run stops.
+        users = gh('api', '--paginate', 'repos/%s/pulls?state=open&head=%s:%s&per_page=100'
+                   % (repo, repo.split('/', 1)[0], new_branch), '--jq', '.[] | .number')
+        if users.strip():
+            raise Refusal('%s has an open pull request not opened by the workflow (#%s); '
+                          'leaving it as is' % (new_branch, ', #'.join(users.split())))
+        if not bot_only(root, base, new_branch, leftover, p.target):
+            raise Refusal('%s holds more than the workflow\'s pin commit for %s; leaving it '
+                          'as is (delete it to let the workflow recreate it)'
+                          % (new_branch, p.target))
+        log('reusing %s at %s' % (new_branch, leftover))
+    else:
+        git('checkout', '-q', '-B', new_branch, 'origin/' + base, cwd=root)
+        if not apply(root, upstream, p.target):
+            raise Refusal('the pin did not change on %s' % new_branch)
+        git('-c', 'user.name=' + BOT_NAME, '-c', 'user.email=' + BOT_EMAIL,
+            'commit', '-q', '-m', commit_message(p), '--', CONTAINERFILE, MIRROR_TEST,
+            cwd=root)
+        git('push', '-q', 'origin', 'HEAD:refs/heads/' + new_branch, cwd=root)
+    path = _write_body(body(p, upstream.url, supersedes=number))
+    try:
+        url = gh('pr', 'create', '-R', repo, '--base', base, '--head', new_branch,
+                 '--title', title(p.target), '--body-file', path).strip()
+    finally:
+        os.unlink(path)
+    log('opened %s for %s' % (url, p.target))
+    if old:
+        # Check again right before closing: a maintainer may have pushed or
+        # reviewed while the new bump was being opened. A residual window
+        # between this check and the close remains (documented in the module
+        # docstring); the next run's resume path holds the pair if it fails.
+        if not _closable(root, gh, repo, base, old):
+            _hold(gh, repo, number, 'superseded:' + url,
+                  'Superseded by %s, but this pull request gained human work while it '
+                  'was being opened, so the workflow leaves it open.' % url)
+            log('#%s gained human work; left open beside %s' % (number, url))
+            return p
+        _close_superseded(gh, repo, old, {'url': url, 'target': p.target})
+        log('closed #%s as superseded' % number)
+    return p
+
+
+def bot_only(root, base, branch, sha, target):
+    """True when branch is at sha and sha is exactly the workflow's pin commit.
+
+    That is: the one commit in base..sha, with a single parent already on
+    base, authored and committed by the workflow, changing only the two pin
+    sites, and pinning target. A maintainer's extra commit, a merge of the
+    base branch, or any other change makes it human work.
+    """
+    git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s' % (branch, branch),
+        cwd=root)
+    if git('rev-parse', 'origin/' + branch, cwd=root).stdout.strip() != sha:
+        return False
+    if git('rev-list', 'origin/%s..%s' % (base, sha), cwd=root).stdout.split() != [sha]:
+        return False
+    # base..sha being sha alone means its parents are all on base; one parent
+    # rules out a merge (such as "Update branch").
+    parents = git('rev-list', '--parents', '-n', '1', sha, cwd=root).stdout.split()[1:]
+    if len(parents) != 1:
+        return False
+    if git('log', '-1', '--format=%ae %ce', sha, cwd=root).stdout.split() != [BOT_EMAIL, BOT_EMAIL]:
+        return False
+    changed = git('diff', '--name-only', parents[0], sha, cwd=root).stdout.split()
+    if sorted(changed) != sorted([CONTAINERFILE, MIRROR_TEST]):
+        return False
+    for name, pattern, _ in SITES:
+        # The file must be its parent's with only the pin rewritten to target.
+        before = git('show', '%s:%s' % (parents[0], name), cwd=root).stdout
+        after = git('show', '%s:%s' % (sha, name), cwd=root).stdout
+        if len(pattern.findall(before)) != 1:
+            return False
+        expected = pattern.sub(lambda m: m.group(1) + target + ''.join(m.groups()[2:]), before)
+        if after != expected or expected == before:
+            return False
+    return True
+
+
+def human_reviews(gh, repo, number):
+    """Reviews of the pull request by a person (bots such as CodeRabbit aside)."""
+    out = gh('api', '--paginate', 'repos/%s/pulls/%s/reviews?per_page=100' % (repo, number),
+             '--jq', '.[] | .user.login')
+    return [u for u in out.split() if not u.endswith('[bot]')]
+
+
+def _closable(root, gh, repo, base, bump):
+    """The workflow may close a bump (and delete its branch) only when the
+    branch is still exactly its own pin commit and no person reviewed it; the
+    small window between this check and the close is accepted."""
+    return (bot_only(root, base, bump['ref'], bump['sha'], bump['target'])
+            and not human_reviews(gh, repo, bump['number']))
+
+
+def _hold(gh, repo, number, key, text):
+    """Say once per key, on the pull request, why the workflow left it alone."""
+    marker = '<!-- scc-pin-bump-hold: %s -->' % key
+    said = gh('api', '--paginate', 'repos/%s/issues/%s/comments?per_page=100' % (repo, number),
+              '--jq', '.[] | select(.user.login == "%s") | .body' % BOT_LOGIN)
+    if marker not in said:
+        gh('pr', 'comment', str(number), '-R', repo, '--body', marker + '\n' + text)
+
+
+def _close_superseded(gh, repo, old, new):
+    where = new.get('url') or '#%s' % new['number']
+    gh('pr', 'close', str(old['number']), '-R', repo, '--delete-branch', '--comment',
+       'Superseded by %s, which targets `%s`. The checklist and gate results '
+       'recorded here applied to `%s` and must be redone there.'
+       % (where, new['target'], old['target']))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('--root', default=str(ROOT))
+    parser.add_argument('--upstream', default=UPSTREAM)
+    sub = parser.add_subparsers(dest='command', required=True)
+    p_plan = sub.add_parser('plan')
+    p_plan.add_argument('--sha', default='')
+    p_plan.add_argument('--body-file')
+    p_plan.add_argument('--github-output')
+    p_apply = sub.add_parser('apply')
+    p_apply.add_argument('--sha', required=True)
+    p_sync = sub.add_parser('sync')
+    p_sync.add_argument('--sha', default='')
+    p_sync.add_argument('--repo', required=True)
+    p_sync.add_argument('--base', default='main')
+    p_sync.add_argument('--branch', default=BRANCH,
+                        help='prefix of the per-target bump branches')
+    args = parser.parse_args(argv)
+    sha = args.sha.strip() or None
+    try:
+        if sha is not None and not FULL_SHA.fullmatch(sha):
+            raise Refusal('%r is not a full 40-character lowercase commit SHA' % sha)
+        with Upstream(args.upstream) as upstream:
+            if args.command == 'plan':
+                result = plan(args.root, upstream, sha)
+                print('%s: %s -> %s' % (result.status, result.current, result.target))
+                if args.body_file and result.status == 'bump':
+                    Path(args.body_file).write_text(body(result, upstream.url), encoding='utf-8')
+                if args.github_output:
+                    write_outputs(args.github_output, result)
+            elif args.command == 'apply':
+                print('changed' if apply(args.root, upstream, sha) else 'unchanged')
+            else:
+                sync(args.root, upstream, args.repo, args.base, args.branch, sha)
+    except Refusal as exc:
+        print('scc_pin_bump: refused: %s' % exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
