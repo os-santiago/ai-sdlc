@@ -39,6 +39,7 @@ HOME = 'os-santiago/quarkus-super-heroes'
 HOME_MANIFEST = ROOT / 'examples/quarkus-super-heroes-rest-villains.project.json'
 TARGET = 'os-santiago/ai-sdlc-eval-go-20261222a'
 ENVIRONMENT = 'ai-sdlc-production'
+ACCOUNT = (7, 'operator')
 UID = 'cluster-uid-1'
 # Canary sentinels: Secret values that must never leave their Secret.
 TOKEN = 'CANARYSENTINELTOKEN0123456789abcdef'
@@ -381,7 +382,7 @@ class PlanTests(RotationHarness):
         plan = self.planned()['plan']
         self.assertEqual((plan['home'], plan['target'], plan['source']['repository']), (HOME, TARGET, HOME))
         self.assertEqual(plan['ruleset'], {'action': 'create'})
-        self.assertEqual(plan['account'], {'credentials': list(rotation.CREDENTIALS), 'actorID': 7})
+        self.assertEqual(plan['account'], {'credentials': list(rotation.CREDENTIALS), 'actorID': 7, 'actorLogin': 'operator'})
         self.assertEqual(plan['phases'], list(rotation.PHASES))
 
     def test_the_plan_changes_with_its_inputs(self):
@@ -539,8 +540,8 @@ class RefusalTests(RotationHarness):
         with self.assertRaisesRegex(rotation.Refused, 'must be resumed first'):
             self.planned()
         # A plain local run is refused too.
-        with self.assertRaisesRegex(rotation.Refused, 'repository rotation is interrupted'):
-            rotation.local_gate(self.state, SimpleNamespace(command='local', rotation_intent=None))
+        with self.assertRaisesRegex(rotation.Refused, 'repository rotation is interrupted'), contextlib.ExitStack() as stack:
+            rotation.local_gate(self.state, SimpleNamespace(command='local', rotation_intent=None), stack)
         # Resuming needs the intent's own token and inputs.
         with self.assertRaisesRegex(rotation.Refused, 'plan-digest token does not match'):
             self.run_rotation(resume=True, confirm='0' * 64, timeout=5)
@@ -711,6 +712,84 @@ class ResumeTests(RotationHarness):
                         self.assert_rotated(self.run_rotation(resume=True, confirm=token))
                     self.assert_no_sentinel()
 
+    def swap_credentials(self, repository, actor=7, login='operator'):
+        def swap(cluster):
+            for name in rotation.CREDENTIALS:
+                version = str(int(cluster['secrets'][name]['metadata']['resourceVersion']) + 1)
+                cluster['secrets'][name] = secret(name, {'credential.json': credential(repository, actor, login)},
+                                                  version=version)
+        self.update(swap)
+
+    def test_credentials_swapped_to_another_account_during_the_drain_are_refused(self):
+        # The audit's reproduction: planned as account 7, both Secrets swapped
+        # to account 8 (whose token github.com reports as 8) during the drain.
+        token = self.planned()['confirm']
+        original = rotation.PHASE_FUNCTIONS['drain']
+
+        def drain_then_swap(adapter, intent, context):
+            result = original(adapter, intent, context)
+            self.swap_credentials(HOME, actor=8, login='other')
+            self.accounts['/user'] = {'id': 8, 'login': 'other'}
+            return result
+        with patch.dict(rotation.PHASE_FUNCTIONS, {'drain': drain_then_swap}):
+            with self.assertRaisesRegex(ValueError, 'not the account the rotation planned with'):
+                self.run_rotation(confirm=token)
+        cluster = self.cluster()
+        for name in rotation.CREDENTIALS:
+            stored = json.loads(base64.b64decode(cluster['secrets'][name]['data']['credential.json']))
+            self.assertEqual(stored['repository'], HOME, 'a swapped credential was re-scoped')
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'credentials')
+
+    def test_a_credential_replaced_by_the_same_account_during_the_drain_is_refused(self):
+        token = self.planned()['confirm']
+        original = rotation.PHASE_FUNCTIONS['drain']
+
+        def drain_then_replace(adapter, intent, context):
+            result = original(adapter, intent, context)
+            self.swap_credentials(HOME)
+            return result
+        with patch.dict(rotation.PHASE_FUNCTIONS, {'drain': drain_then_replace}):
+            with self.assertRaisesRegex(ValueError, 'replaced since the rotation'):
+                self.run_rotation(confirm=token)
+
+    def test_a_swap_between_the_plan_and_the_snapshot_is_refused(self):
+        token = self.planned()['confirm']
+        original = rotation.PHASE_FUNCTIONS['snapshot']
+
+        def swap_then_snapshot(adapter, intent, context):
+            self.swap_credentials(HOME, actor=8, login='other')
+            return original(adapter, intent, context)
+        with patch.dict(rotation.PHASE_FUNCTIONS, {'snapshot': swap_then_snapshot}):
+            with self.assertRaisesRegex(rotation.Refused, 'credentials changed since the plan'):
+                self.run_rotation(confirm=token)
+
+    def test_resume_re_verifies_the_re_scoped_credentials(self):
+        for repository in (HOME, TARGET):
+            with self.subTest(repository=repository):
+                self.setUp()
+                token = self.planned()['confirm']
+                with self.crash_at('identities', after=False):
+                    with self.assertRaises(Crash):
+                        self.run_rotation(confirm=token)
+                self.assertIn('credentials', rotation.read_intent(self.state)['completed'])
+                # Re-scoped back to the source (what credentials would do), or
+                # replaced at the target: either way phase 3's "done" no longer holds.
+                self.swap_credentials(repository)
+                with self.assertRaisesRegex(rotation.Refused, 'changed since the rotation re-scoped them'):
+                    self.run_rotation(resume=True, confirm=token)
+                self.assertEqual(rotation.read_intent(self.state)['phase'], 'identities')
+                self.assertEqual(self.installs, [], 'the installer ran on unverified credentials')
+
+    def test_a_home_record_changed_before_validate_is_refused_on_resume(self):
+        token = self.planned()['confirm']
+        with self.crash_at('validate', after=False):
+            with self.assertRaises(Crash):
+                self.run_rotation(confirm=token)
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION,
+                                                          'repository': 'os-santiago/other'})
+        with self.assertRaisesRegex(rotation.Refused, 'recorded home repository changed'):
+            self.run_rotation(resume=True, confirm=token)
+
     def test_resume_after_the_installer_failed_between_phases_4_and_5(self):
         token = self.planned()['confirm']
         original = self.install
@@ -759,24 +838,34 @@ class CredentialRescopeTests(RotationHarness):
                        {'phase': 'credentials', 'plan': {'source': {'repository': 'os-santiago/other'}, 'target': TARGET}}, None):
             with self.subTest(intent=intent):
                 with self.assertRaisesRegex(ValueError, 'only by the rotation'):
-                    github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, intent)
+                    github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, intent, ACCOUNT, '10')
 
     def test_rescope_keeps_the_token_and_checks_the_account(self):
         api = rotation.secrets_api(self.adapter())
-        result = github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, self.intent())
+        result = github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, self.intent(), ACCOUNT, '10')
         self.assertEqual(result, {'name': 'ai-sdlc-github-client', 'repository': TARGET, 'actorID': 7, 'rescoped': True})
-        again = github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, self.intent())
+        again = github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, self.intent(), ACCOUNT, '10')
         self.assertFalse(again['rescoped'])
         self.accounts['/user'] = {'id': 9, 'login': 'other'}
         with self.assertRaisesRegex(ValueError, 'account of the installed credential changed'):
-            github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-publication-client', HOME, TARGET, self.intent())
+            github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-publication-client', HOME, TARGET, self.intent(), ACCOUNT, '10')
 
     def test_rescope_refuses_a_credential_of_a_third_repository(self):
         self.update(lambda c: c['secrets'].update({'ai-sdlc-github-client': secret(
             'ai-sdlc-github-client', {'credential.json': credential('os-santiago/other')})}))
         with self.assertRaisesRegex(ValueError, 'neither repository'):
             github_client.rescope(rotation.secrets_api(self.adapter()), KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET,
-                                  self.intent())
+                                  self.intent(), ACCOUNT, '10')
+
+    def test_rescope_refuses_an_account_other_than_the_planned_one(self):
+        api = rotation.secrets_api(self.adapter())
+        with self.assertRaisesRegex(ValueError, 'not the account the rotation planned with'):
+            github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, self.intent(), (8, 'other'), '10')
+
+    def test_rescope_refuses_a_secret_replaced_since_the_snapshot(self):
+        api = rotation.secrets_api(self.adapter())
+        with self.assertRaisesRegex(ValueError, 'replaced since the rotation'):
+            github_client.rescope(api, KUBECTL, UID, 'ai-sdlc-github-client', HOME, TARGET, self.intent(), ACCOUNT, '9')
 
     def test_only_the_rotation_calls_rescope(self):
         import ast
@@ -986,6 +1075,92 @@ class LocalGateWiringTests(unittest.TestCase):
                 with self.assertRaisesRegex(rotation.Refused, 'is running'):
                     install.main(['local', '--cluster', 'rot', '--repository', HOME, '--profile', 'maintenance'])
 
+    # The argv that reaches the gate for each WRITES command (install.py
+    # COMMAND_EFFECTS); a new WRITES command needs an entry here, and the
+    # gate then applies to it (test_every_writing_command_is_gated).
+    GATED_ARGV = {
+        'local': ['--repository', HOME, '--profile', 'maintenance'],
+        'credentials': ['--repository', HOME, '--profile', 'maintenance', '--github-auth', 'gh-cli'],
+        'sandbox': ['--repository', HOME, '--profile', 'maintenance'],
+    }
+
+    def gated(self, command, directory, holding):
+        argv = [command, '--cluster', 'rot'] + self.GATED_ARGV.get(command, [])
+        with patch.dict(os.environ, {'XDG_STATE_HOME': directory}), \
+             patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}), \
+             patch.object(install, 'run', side_effect=self.render_only), \
+             contextlib.ExitStack() as stack:
+            if holding:
+                stack.enter_context(rotation.rotation_lock(Path(directory) / 'ai-sdlc' / 'rot'))
+            install.main(argv)
+
+    def test_every_writing_command_is_gated(self):
+        writers = sorted(name for name, effect in install.COMMAND_EFFECTS.items() if effect == install.WRITES)
+        self.assertTrue({'local', 'credentials', 'sandbox', 'uninstall', 'runtime-upgrade'} <= set(writers))
+        for command in writers:
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory) / 'ai-sdlc' / 'rot'
+                plan = {'target': TARGET}
+                rotation.write_state(state / rotation.INTENT, {'version': rotation.VERSION, 'planDigest': rotation.digest(plan),
+                                                              'plan': plan, 'phase': 'identities', 'completed': {}})
+                with self.assertRaisesRegex(rotation.Refused, 'repository rotation is interrupted'):
+                    self.gated(command, directory, holding=False)
+                with self.assertRaisesRegex(rotation.Refused, 'is running'):
+                    self.gated(command, directory, holding=True)
+
+    def test_the_command_table_classifies_every_command(self):
+        # Every command _main dispatches, and every argparse command, has an
+        # effect: a new command cannot bypass the gate by being left out.
+        import ast
+        import inspect
+        tree = ast.parse(inspect.getsource(install._main))
+        dispatched = set()
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Compare) and isinstance(node.left, ast.Subscript)
+                    and getattr(node.left.value, 'id', None) == 'selected'):
+                for comparator in node.comparators:
+                    for constant in ast.walk(comparator):
+                        if isinstance(constant, ast.Constant) and isinstance(constant.value, str):
+                            dispatched.add(constant.value)
+        self.assertTrue({'uninstall', 'runtime-upgrade', 'openshift', 'repository'} <= dispatched)
+        self.assertEqual(set(install.COMMAND_EFFECTS), dispatched | set(install.ARGPARSE_COMMANDS))
+        self.assertEqual(set(install.PARSED_COMMANDS), set(install.ARGPARSE_COMMANDS) - dispatched)
+        self.assertTrue(set(install.COMMAND_EFFECTS.values()) <= {install.WRITES, install.DELEGATES, install.READS})
+
+    def test_rotation_intent_is_only_accepted_inside_the_running_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            plan = {'target': TARGET}
+            token = rotation.digest(plan)
+            rotation.write_state(state / rotation.INTENT, {'version': rotation.VERSION, 'planDigest': token, 'plan': plan,
+                                                          'phase': 'identities', 'completed': {'validate': {}}})
+            args = SimpleNamespace(command='local', rotation_intent=token, repository=TARGET, project_manifest=None)
+            with self.assertRaisesRegex(rotation.Refused, 'inside a running repository rotation'):
+                rotation.local_gate(state, args, contextlib.ExitStack())
+
+    def test_openshift_actions_refuse_an_interrupted_rotation(self):
+        import openshift_up
+        import test_install_rotation
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = test_install_rotation.openshift_home()
+            config['kubeconfig'] = str(root / 'kubeconfig')
+            upstream = root / 'upstream.json'
+            upstream.write_text('{}')
+            config['install']['modelUpstream'] = str(upstream)
+            path = root / 'openshift.json'
+            path.write_text(json.dumps(config))
+            with patch.dict(os.environ, {'XDG_STATE_HOME': str(root / 'state')}):
+                state = install.state_dir(config['cluster'])
+                plan = {'target': TARGET}
+                rotation.write_state(state / rotation.INTENT, {'version': rotation.VERSION, 'planDigest': rotation.digest(plan),
+                                                              'plan': plan, 'phase': 'identities', 'completed': {}})
+                for argv in (['up'], ['down', '--yes'], ['down', '--yes', '--forget-state'], ['bridge-sync']):
+                    with self.subTest(argv=argv), self.assertRaisesRegex(rotation.Refused, 'interrupted'):
+                        openshift_up.main(argv + ['--config', str(path)], binaries={'kubectl': 'kubectl', 'helm': 'helm'},
+                                          runner=lambda *a, **k: (_ for _ in ()).throw(AssertionError('an effect')))
+
+    def test_the_repository_command_is_dispatched(self):
         with self.assertRaisesRegex(ValueError, 'Usage: ./install.sh repository rotate'):
             install.main(['repository', 'list'])
 

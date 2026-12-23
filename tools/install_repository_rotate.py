@@ -383,7 +383,7 @@ def check_account(adapter, uid, target, live):
     CLI, which reconciles the target ruleset, is the same account."""
     credentials, token = stored_credentials(adapter, uid, live)
     if not credentials:
-        return {'credentials': [], 'actorID': None}
+        return {'credentials': [], 'actorID': None, 'actorLogin': None}
     actors = {(c['actorID'], c['actorLogin']) for c in credentials.values()}
     if len(actors) != 1 or any(c['repository'] not in (live, target) for c in credentials.values()):
         raise Refused('The installed GitHub credentials must name the served repository and one account')
@@ -393,7 +393,7 @@ def check_account(adapter, uid, target, live):
         raise Refused('The GitHub account of the installed credentials changed; refusing to rotate')
     if gh_account() != actor_id:
         raise Refused('The gh CLI acts as another account than the installed credentials; use the same account')
-    return {'credentials': sorted(credentials), 'actorID': actor_id}
+    return {'credentials': sorted(credentials), 'actorID': actor_id, 'actorLogin': login}
 
 
 def manifest_digest(manifest):
@@ -593,6 +593,11 @@ def phase_snapshot(adapter, intent, context):
     receipt_path = github_merge_install.receipt_path(adapter.state, source)
     receipt = github_merge_install.read_receipt(receipt_path)
     credentials, _ = stored_credentials(adapter, uid, source)
+    planned = plan_['account']
+    if (sorted(credentials) != planned['credentials']
+            or any((found['repository'], found['actorID'], found['actorLogin'])
+                   != (source, planned['actorID'], planned['actorLogin']) for found in credentials.values())):
+        raise Refused('The installed GitHub credentials changed since the plan')
     binding = {'version': BINDING_VERSION, 'repository': source, 'clusterUID': uid,
                'authority': {'policyJSON': live['policyJSON'], 'policySHA256': text_digest(live['policyJSON']),
                              'projectSHA256': live['policy'].get('projectSHA256', '')},
@@ -604,7 +609,8 @@ def phase_snapshot(adapter, intent, context):
                'release': {'valuesSHA256': digest(values), 'intakePaused': values['runtime']['intakePaused']}}
     path = Path(adapter.state) / BINDINGS / (binding_name(source) + '.json')
     write_state(path, binding)
-    return {'path': str(path), 'sha256': digest(binding), 'intakePaused': values['runtime']['intakePaused']}
+    return {'path': str(path), 'sha256': digest(binding), 'intakePaused': values['runtime']['intakePaused'],
+            'credentialVersions': {name: found['resourceVersion'] for name, found in sorted(credentials.items())}}
 
 
 def migrator(adapter, operation, payload):
@@ -657,9 +663,15 @@ def phase_credentials(adapter, intent, context):
     plan_ = intent['plan']
     source, target, uid = plan_['source']['repository'], plan_['target'], plan_['clusterUID']
     api = secrets_api(adapter)
+    account = (plan_['account']['actorID'], plan_['account']['actorLogin'])
+    versions = intent['completed']['snapshot']['credentialVersions']
     rescoped = {}
     for name in plan_['account']['credentials']:
-        rescoped[name] = github_client.rescope(api, adapter.kubectl, uid, name, source, target, intent)
+        rescoped[name] = github_client.rescope(api, adapter.kubectl, uid, name, source, target, intent, account,
+                                               versions[name])
+        # The version the rotation left: later phases and --resume re-verify it.
+        rescoped[name]['resourceVersion'] = (read_resource(adapter, 'secret', name) or {}).get(
+            'metadata', {}).get('resourceVersion', '')
     receipt = None
     validated = intent['completed']['validate']
     if validated['rulesetID'] is not None:
@@ -743,12 +755,30 @@ PHASE_FUNCTIONS = {'validate': phase_validate, 'snapshot': phase_snapshot, 'drai
                    'verify': phase_verify}
 
 
+def verify_credentials(adapter, intent):
+    """Phase 3's result still holds: every planned credential names the
+    target, the planned account and the resourceVersion phase 3 left. Run
+    before every later phase, so a resumed rotation never trusts a stored
+    "done" (a credential re-scoped or replaced meanwhile is refused)."""
+    plan_ = intent['plan']
+    left = intent['completed']['credentials']['credentials']
+    found, _ = stored_credentials(adapter, plan_['clusterUID'], plan_['target'])
+    if sorted(found) != plan_['account']['credentials'] or any(
+            (current['repository'], current['actorID'], current['actorLogin'], current['resourceVersion'])
+            != (plan_['target'], plan_['account']['actorID'], plan_['account']['actorLogin'], left[name]['resourceVersion'])
+            for name, current in found.items()):
+        raise Refused('The GitHub credentials changed since the rotation re-scoped them; restore them for '
+                      + plan_['target'] + ' before resuming')
+
+
 def execute(adapter, intent, context=None):
     """Run the intent's remaining phases, saving it after each."""
     context = context or {}
     while intent['phase'] != DONE:
         phase = intent['phase']
         print('repository rotate: phase %d %s' % (PHASES.index(phase), phase), file=sys.stderr, flush=True)
+        if 'credentials' in intent['completed']:
+            verify_credentials(adapter, intent)
         if phase in ('identities', 'upgrade'):
             result = PHASE_FUNCTIONS[phase](adapter, intent, context)
             intent['completed']['upgrade'] = result
@@ -834,24 +864,78 @@ class Rotation:
         write_state(self.state / INTENT, self.intent)
 
 
-def local_gate(state, args, stack=None):
-    """install.py local: the Rotation under --rotation-intent, or None.
-    Refuses a plain local run while a rotation is interrupted, and an intent
-    that is not this state's live one in phase 4 or 5. stack (an ExitStack):
-    a plain local run holds the rotation lock for its whole run, so a
-    rotation cannot start under it and it cannot start under a running
-    rotation (whose own installer run, under --rotation-intent, is inside
-    the rotation's lock)."""
-    token = getattr(args, 'rotation_intent', None)
-    if token is None and args.command == 'local' and stack is not None:
-        stack.enter_context(rotation_lock(state, private=False))
+def lock_held(state):
+    """Whether another process (or open file) holds this installation's
+    rotation lock, without taking it."""
+    try:
+        fd = os.open(Path(state) / LOCK, os.O_RDWR | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def refuse_interrupted(state):
+    """A command that changes the installation is refused while a rotation
+    is interrupted: it could undo a completed phase (a credential re-scoped
+    back, a policy or intake restored) under the rotation's stored "done"."""
     intent = read_intent(state)
+    if intent is not None:
+        raise Refused('A repository rotation is interrupted (plan ' + intent['planDigest'] + ', phase '
+                      + intent['phase'] + '); resume it: ./install.sh repository rotate --resume --confirm '
+                      + intent['planDigest'])
+
+
+def writing_gate(state, stack):
+    """The gate of every command that changes an installation (install.py
+    COMMAND_EFFECTS WRITES): the rotation lock for the whole run, then no
+    interrupted rotation."""
+    stack.enter_context(rotation_lock(state, private=False))
+    refuse_interrupted(state)
+
+
+def front_gate(argv, stack):
+    """install.py's gate for the WRITES commands with their own front door:
+    their required --cluster names the installation. Without one (the
+    command refuses it itself) or before the installation has state, there
+    is no rotation to protect."""
+    import install
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--cluster')
+    known, _ = parser.parse_known_args(argv)
+    if not known.cluster:
+        return
+    try:
+        state = install.state_dir(known.cluster)
+    except ValueError:
+        return
+    if state.is_dir():
+        writing_gate(state, stack)
+
+
+def local_gate(state, args, stack=None):
+    """install.py's argparse commands: the Rotation under --rotation-intent,
+    or None. A command that changes the installation (install.COMMAND_EFFECTS
+    WRITES: local, credentials, sandbox) holds the rotation lock for its whole
+    run and is refused while a rotation is interrupted (writing_gate). Only
+    local takes --rotation-intent, only inside the running rotation that
+    holds the lock, and only for this state's live intent in phase 4 or 5."""
+    import install
+    token = getattr(args, 'rotation_intent', None)
     if token is None:
-        if intent is not None and args.command == 'local':
-            raise Refused('A repository rotation is interrupted (plan ' + intent['planDigest'] + ', phase '
-                          + intent['phase'] + '); resume it: ./install.sh repository rotate --resume --confirm '
-                          + intent['planDigest'])
+        if install.COMMAND_EFFECTS.get(args.command) == install.WRITES:
+            if stack is None:
+                raise Refused('A command that changes the installation runs under the rotation gate')
+            writing_gate(state, stack)
         return None
+    intent = read_intent(state)
+    if not lock_held(state):
+        raise Refused('--rotation-intent is only for the installer run inside a running repository rotation')
     if (args.command != 'local' or intent is None or intent['planDigest'] != token
             or intent['phase'] not in ('identities', 'upgrade') or 'validate' not in intent['completed']):
         raise Refused('--rotation-intent is only for the installer run of an interrupted or running repository rotation')
@@ -938,13 +1022,27 @@ def local_adapter(config_path, extra=()):
     import install_config
     import install_options
     path = Path(config_path).resolve()
-    install_config.load(path)  # The installer's own validation of the document.
-    config = json.loads(path.read_text())
+    # Read once: the bytes validated are the bytes digested and rotated.
+    with path.open('rb') as source:
+        raw = source.read(16385)
+    if len(raw) > 16384:
+        raise Refused('Installation configuration exceeds 16 KiB')
+    try:
+        config = json.loads(raw)
+    except ValueError:
+        raise Refused('Invalid installation configuration JSON') from None
+    if not isinstance(config, dict):
+        raise Refused('Invalid installation configuration JSON')
     # The variant document lives in the state directory: its paths become
     # absolute, resolved as the installer resolves them (beside the document).
     for option in install_options.OPTIONS:
-        if option.local in config and option.kind == install_options.PATH:
+        if option.local in config and option.kind == install_options.PATH and isinstance(config[option.local], str):
             config[option.local] = str((path.parent / config[option.local]).resolve())
+    # The installer's own validation of the document (on a private copy).
+    with tempfile.TemporaryDirectory() as scratch:
+        checked = Path(scratch) / 'configuration.json'
+        checked.write_text(json.dumps(config))
+        install_config.load(checked)
     platform = config.get('platform', 'kind')
     flags = {option.local: option.flag for option in install_options.OPTIONS if option.local}
     options = {flags[key]: value for key, value in config.items() if key in flags}
@@ -974,7 +1072,7 @@ def local_adapter(config_path, extra=()):
         if code:
             raise Refused('./install.sh local failed under the rotation (exit %d); resume once the cause is fixed' % code)
 
-    return Adapter(platform, cluster, state, 'ownership.json', options, digest(path.read_bytes()), kubectl, helm, provider,
+    return Adapter(platform, cluster, state, 'ownership.json', options, digest(raw), kubectl, helm, provider,
                    install.run, database(kubectl), variant, run_installer, tuple(extra))
 
 

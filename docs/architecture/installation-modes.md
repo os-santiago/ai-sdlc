@@ -717,8 +717,14 @@ installation at another repository, with `--plan` (read-only, deterministic) and
 
 - **Shared base:** `tools/install_repository_rotate.py` runs every phase and every refusal. Each phase is recorded
   in the intent file `<state>/repository-rotation.json` before the next starts. An interrupted rotation refuses a
-  new one, and a plain `local` run, until `--resume --confirm <its digest>`. A plain `local` run holds the same
-  lock (`<state>/repository-rotation.lock`) for its whole run, so a rotation and an installer run never overlap.
+  new one, and every command that changes the installation, until `--resume --confirm <its digest>`. Those
+  commands (`install.py` `COMMAND_EFFECTS` WRITES: `local`, `credentials`, `sandbox`, `uninstall`,
+  `runtime-upgrade` and the other cluster writers) also hold the same lock (`<state>/repository-rotation.lock`)
+  for their whole run, so a rotation and such a command never overlap; `openshift up|down|bridge-sync` refuse an
+  interrupted rotation too. A test keeps the table complete over every command. Before every phase after phase 3,
+  including on `--resume`, the rotation re-verifies that each credential still names the target, the planned
+  account and the resourceVersion phase 3 left. Phase 3 re-scopes only a credential of the account the plan
+  recorded, at the resourceVersion the snapshot recorded.
   The plan refuses a profile other than `verification` (a project manifest needs it) and a built-in reference home
   (`os-santiago/homedir`, `os-santiago/saferus`, which have no manifest to rotate back to). The local overlay also
   checks the variant against the installer's own contract (`install_config.load`) before any effect.

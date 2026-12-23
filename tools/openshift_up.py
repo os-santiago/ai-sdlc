@@ -5085,6 +5085,12 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     if args.forget_state and args.remove_operators:
         raise ValueError('--forget-state touches no cluster; it takes no --remove-operators')
     config = load(args.config, args.action)
+    if args.action in ('up', 'down', 'bridge-sync') and not args.plan:
+        # An interrupted repository rotation (#1643) is resumed before
+        # anything else changes this installation; the installer run up
+        # starts as a child takes the rotation lock itself.
+        import install_repository_rotate
+        install_repository_rotate.refuse_interrupted(install.state_dir(config['cluster']))
     if args.refresh_model_credential:
         if not config['install'].get('modelCredentialFile'):
             raise ValueError('--refresh-model-credential needs install.modelCredentialFile: the file with the new token')
