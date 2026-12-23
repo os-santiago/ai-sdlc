@@ -27,12 +27,22 @@ Commands:
     carries a workflow change GITHUB_TOKEN may not write), a new pull request,
     then the old one is closed as superseded with its branch deleted;
   - the base branch already pins a commit at or after the open bump's target:
-    the bump is closed.
+    the bump is closed;
+  - a bump that holds human work is never closed, superseded or deleted: its
+    branch must still be exactly the workflow's one pin-only commit (parent on
+    the base branch, only the two pin sites changed, the workflow's identity)
+    and no person may have reviewed it. Otherwise the run leaves it open and
+    says why once in a comment; a maintainer updates or closes it;
+  - a branch for the target with no open bump (a pull request creation that
+    failed after the push) is reused when it is exactly the workflow's pin
+    commit for that target and no pull request uses it, and otherwise left
+    alone. The workflow deletes branches only by closing its own bump.
 
   Only pull requests from a branch of this repository with the prefix,
   opened by github-actions[bot], whose head is that branch's current tip,
   count as bumps; a fork's or a human's pull request with the same branch
-  name or a forged marker is ignored.
+  name or a forged marker is ignored. Markers are read only from the first
+  lines of the body, and upstream subjects cannot open an HTML comment.
 
 Refusals (exit 1, nothing written): a SHA that is not a full lowercase
 40-character commit, one not reachable from sc-agent-cli main, one that is
@@ -244,6 +254,8 @@ def _subject(text):
     # Upstream text goes inside a fenced block: no Markdown, links or mentions,
     # no control characters, and a bounded length.
     text = ''.join(c if c.isprintable() else ' ' for c in text).replace('`', "'")
+    # No HTML comment can open or close inside the listing.
+    text = text.replace('<!--', '<! --').replace('-->', '-- >')
     return text if len(text) <= MAX_SUBJECT else text[:MAX_SUBJECT - 3] + '...'
 
 
@@ -305,10 +317,27 @@ def gh_cli(*args):
     return result.stdout
 
 
+def _markers(text):
+    """The (target, superseded number) markers on a bump body's first lines.
+
+    Only the leading marker lines the workflow writes are read (reading
+    stops at the first other line): a marker anywhere else, such as inside
+    an upstream subject, is ignored.
+    """
+    target = supersedes = None
+    for line in (text or '').splitlines():
+        if (m := MARKER.fullmatch(line)) and target is None:
+            target = m.group(1)
+        elif (m := SUPERSEDES.fullmatch(line)) and supersedes is None and target is None:
+            supersedes = m.group(1)
+        else:
+            break
+    return target, supersedes
+
+
 def _target_of(pr):
     """The target a bump pull request names in its body marker, or None."""
-    found = MARKER.search(pr.get('body') or '')
-    return found.group(1) if found else None
+    return _markers(pr.get('body'))[0]
 
 
 def branch_for(prefix, target):
@@ -374,10 +403,14 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         # Finish a supersede whose close failed: the newer bump names the
         # older one. Any other pair is refused below.
         for new, prev in (bumps, bumps[::-1]):
-            named = SUPERSEDES.search(new.get('body') or '')
-            if named and named.group(1) == str(prev['number']):
-                _close_superseded(gh, repo, prev, new)
-                log('closed #%s, superseded by #%s' % (prev['number'], new['number']))
+            named = _markers(new.get('body'))[1]
+            if named == str(prev['number']):
+                if _closable(root, gh, repo, base, prev):
+                    _close_superseded(gh, repo, prev, new)
+                    log('closed #%s, superseded by #%s' % (prev['number'], new['number']))
+                else:
+                    log('#%s is superseded by #%s but holds human work; left open'
+                        % (prev['number'], new['number']))
                 bumps = [new]
                 break
     if len(bumps) > 1:
@@ -393,6 +426,14 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     number = str(old['number']) if old else None
     if p.status == 'current':
         if old and upstream.has_commit(old['target']) and upstream.is_ancestor(old['target'], p.current):
+            if not _closable(root, gh, repo, base, old):
+                _hold(gh, repo, number, 'current:' + p.current,
+                      '%s already pins sc-agent-cli %s, at or after this bump\'s target, '
+                      'but this pull request holds human work (commits beyond the '
+                      'workflow\'s pin commit, or a review), so it is left open for a '
+                      'maintainer to close.' % (base, p.current))
+                log('#%s is obsolete but holds human work; left open' % number)
+                return p
             gh('pr', 'close', number, '-R', repo, '--delete-branch', '--comment',
                '%s already pins sc-agent-cli %s, at or after this bump\'s target; '
                'closing it.' % (base, p.current))
@@ -411,36 +452,44 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     if old and upstream.has_commit(old['target']) and upstream.is_ancestor(p.target, old['target']):
         raise Refusal('open bump #%s already targets %s, after %s'
                       % (number, old['target'], p.target))
+    if old and not _closable(root, gh, repo, base, old):
+        _hold(gh, repo, number, 'moved:' + p.target,
+              'sc-agent-cli main moved to `%s`, but this pull request holds human work '
+              '(commits beyond the workflow\'s pin commit, or a review), so the workflow '
+              'does not supersede it. Update the pin here by hand, or close this pull '
+              'request to let the next run open a bump to the new target.' % p.target)
+        log('#%s holds human work; not superseding it' % number)
+        return p
     new_branch = branch_for(prefix, p.target)
     if any(b['target'] == p.target and not b.get('merged_at')
            for b in bot_bumps(gh, repo, base, prefix, 'closed', head=new_branch)):
         log('a bump to %s was closed unmerged; not reopening it' % p.target)
         return p
-    if remote_tip(root, new_branch):
-        # A stale branch for this target with no open bump: delete it (never
-        # force-push over it) and start again from the base branch, but only
-        # when no pull request of anyone uses it and its tip is the bot's
-        # pin commit; a maintainer's pull request or commit stays untouched.
+    leftover = remote_tip(root, new_branch)
+    if leftover:
+        # A branch for this target with no open bump, typically left by a
+        # pull request creation that failed after the push. It is never
+        # deleted or rewritten: it is reused as is when it is exactly the
+        # workflow's pin commit for this target and no pull request uses it;
+        # otherwise it is a person's and the run stops.
         users = gh('api', '--paginate', 'repos/%s/pulls?state=open&head=%s:%s&per_page=100'
                    % (repo, repo.split('/', 1)[0], new_branch), '--jq', '.[] | .number')
         if users.strip():
             raise Refusal('%s has an open pull request not opened by the workflow (#%s); '
                           'leaving it as is' % (new_branch, ', #'.join(users.split())))
-        git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s'
-            % (new_branch, new_branch), cwd=root)
-        author = git('log', '-1', '--format=%ae %ce', 'origin/' + new_branch,
-                     cwd=root).stdout.split()
-        if author != [BOT_EMAIL, BOT_EMAIL]:
-            raise Refusal('%s ends in a commit not made by the workflow; leaving it as is'
-                          % new_branch)
-        git('push', '-q', 'origin', '--delete', new_branch, cwd=root)
-    git('checkout', '-q', '-B', new_branch, 'origin/' + base, cwd=root)
-    if not apply(root, upstream, p.target):
-        raise Refusal('the pin did not change on %s' % new_branch)
-    git('-c', 'user.name=' + BOT_NAME, '-c', 'user.email=' + BOT_EMAIL,
-        'commit', '-q', '-m', commit_message(p), '--', CONTAINERFILE, MIRROR_TEST,
-        cwd=root)
-    git('push', '-q', 'origin', 'HEAD:refs/heads/' + new_branch, cwd=root)
+        if not bot_only(root, base, new_branch, leftover, p.target):
+            raise Refusal('%s holds more than the workflow\'s pin commit for %s; leaving it '
+                          'as is (delete it to let the workflow recreate it)'
+                          % (new_branch, p.target))
+        log('reusing %s at %s' % (new_branch, leftover))
+    else:
+        git('checkout', '-q', '-B', new_branch, 'origin/' + base, cwd=root)
+        if not apply(root, upstream, p.target):
+            raise Refusal('the pin did not change on %s' % new_branch)
+        git('-c', 'user.name=' + BOT_NAME, '-c', 'user.email=' + BOT_EMAIL,
+            'commit', '-q', '-m', commit_message(p), '--', CONTAINERFILE, MIRROR_TEST,
+            cwd=root)
+        git('push', '-q', 'origin', 'HEAD:refs/heads/' + new_branch, cwd=root)
     path = _write_body(body(p, upstream.url, supersedes=number))
     try:
         url = gh('pr', 'create', '-R', repo, '--base', base, '--head', new_branch,
@@ -452,6 +501,62 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         _close_superseded(gh, repo, old, {'url': url, 'target': p.target})
         log('closed #%s as superseded' % number)
     return p
+
+
+def bot_only(root, base, branch, sha, target):
+    """True when branch is at sha and sha is exactly the workflow's pin commit.
+
+    That is: the one commit in base..sha, with a single parent already on
+    base, authored and committed by the workflow, changing only the two pin
+    sites, and pinning target. A maintainer's extra commit, a merge of the
+    base branch, or any other change makes it human work.
+    """
+    git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s' % (branch, branch),
+        cwd=root)
+    if git('rev-parse', 'origin/' + branch, cwd=root).stdout.strip() != sha:
+        return False
+    if git('rev-list', 'origin/%s..%s' % (base, sha), cwd=root).stdout.split() != [sha]:
+        return False
+    # base..sha being sha alone means its parents are all on base; one parent
+    # rules out a merge (such as "Update branch").
+    parents = git('rev-list', '--parents', '-n', '1', sha, cwd=root).stdout.split()[1:]
+    if len(parents) != 1:
+        return False
+    if git('log', '-1', '--format=%ae %ce', sha, cwd=root).stdout.split() != [BOT_EMAIL, BOT_EMAIL]:
+        return False
+    changed = git('diff', '--name-only', parents[0], sha, cwd=root).stdout.split()
+    if sorted(changed) != sorted([CONTAINERFILE, MIRROR_TEST]):
+        return False
+    for name, pattern, _ in SITES:
+        text = git('show', '%s:%s' % (sha, name), cwd=root).stdout
+        found = pattern.findall(text)
+        if len(found) != 1 or found[0][1] != target:
+            return False
+    return True
+
+
+def human_reviews(gh, repo, number):
+    """Reviews of the pull request by a person (bots such as CodeRabbit aside)."""
+    out = gh('api', '--paginate', 'repos/%s/pulls/%s/reviews?per_page=100' % (repo, number),
+             '--jq', '.[] | .user.login')
+    return [u for u in out.split() if not u.endswith('[bot]')]
+
+
+def _closable(root, gh, repo, base, bump):
+    """The workflow may close a bump (and delete its branch) only when the
+    branch is still exactly its own pin commit and no person reviewed it; the
+    small window between this check and the close is accepted."""
+    return (bot_only(root, base, bump['ref'], bump['sha'], bump['target'])
+            and not human_reviews(gh, repo, bump['number']))
+
+
+def _hold(gh, repo, number, key, text):
+    """Say once per key, on the pull request, why the workflow left it alone."""
+    marker = '<!-- scc-pin-bump-hold: %s -->' % key
+    said = gh('api', '--paginate', 'repos/%s/issues/%s/comments?per_page=100' % (repo, number),
+              '--jq', '.[] | select(.user.login == "%s") | .body' % BOT_LOGIN)
+    if marker not in said:
+        gh('pr', 'comment', str(number), '-R', repo, '--body', marker + '\n' + text)
 
 
 def _close_superseded(gh, repo, old, new):

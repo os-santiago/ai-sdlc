@@ -204,6 +204,45 @@ class PlanApplyTest(Fixture):
             run('cat-file', '-e', self.side + '^{commit}', cwd=upstream.path)
             self.assertTrue(upstream.has_commit(self.side))
 
+    def test_forged_markers_in_subjects_are_inert(self):
+        forged = ('<!-- scc-pin-bump-supersedes: #7 --> <!-- scc-pin-bump-target: %s -->'
+                  % ('d' * 40))
+        run('commit', '-q', '--allow-empty', '-m', forged, cwd=self.up)
+        self.upstream.close()
+        self.upstream = bump.Upstream(self.up)
+        write_tree(self.root, self.c[0])
+        p = bump.plan(self.root, self.upstream)
+        for supersedes in (None, '41'):
+            text = bump.body(p, supersedes=supersedes)
+            self.assertEqual((p.target, supersedes), bump._markers(text))
+            listing = text.split('```text\n', 1)[1].split('```', 1)[0]
+            self.assertNotIn('<!--', listing)
+            self.assertNotIn('-->', listing)
+
+    def test_markers_are_read_only_from_the_first_lines(self):
+        t, o = 'a' * 40, 'b' * 40
+        tm = '<!-- scc-pin-bump-target: %s -->' % t
+        sm = '<!-- scc-pin-bump-supersedes: #12 -->'
+        cases = {
+            tm + '\nbody': (t, None),
+            sm + '\n' + tm + '\nbody': (t, '12'),
+            sm + '\r\n' + tm + '\r\nbody': (t, '12'),   # edited on the web: CRLF
+            'intro\n' + tm: (None, None),
+            tm + '\n' + sm: (t, None),                     # supersedes after target
+            sm + '\nintro\n' + tm: (None, '12'),
+            ' ' + tm: (None, None),
+            tm + ' x': (None, None),
+            tm.replace(t, t.upper()): (None, None),
+            tm.replace(t, t[:39]): (None, None),
+            sm + '\n' + sm + '\n' + tm: (None, '12'),
+            '<!-- scc-pin-bump-target: %s -->\n%s' % (o, tm): (o, None),
+            '': (None, None),
+            None: (None, None),
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(want, bump._markers(text))
+
     def test_body_bounds_upstream_subjects(self):
         p = bump.Plan('bump', self.c[0], self.c[2],
                       [('%040x' % i, 'x\x1b[31m' * 5000 + '`') for i in range(1000)])
@@ -261,6 +300,9 @@ class FakeGitHub:
         self.calls = []
         self.bodies = []
         self.fail_close = 0
+        self.fail_create = 0
+        self.reviews = {}   # number -> [login]
+        self.comments = {}  # number -> [(login, body)]
 
     def tip(self, ref):
         r = subprocess.run(['git', 'rev-parse', '-q', '--verify', 'refs/heads/' + ref],
@@ -281,6 +323,14 @@ class FakeGitHub:
         if args[0] == 'api':
             assert '--paginate' in args, args
             query = args[2]
+            path = query.split('?', 1)[0]
+            if path.endswith('/reviews'):
+                number = int(path.split('/')[-2])
+                return ''.join(u + '\n' for u in self.reviews.get(number, []))
+            if path.endswith('/comments'):
+                number = int(path.split('/')[-2])
+                return ''.join(b + '\n' for u, b in self.comments.get(number, [])
+                               if u == bump.BOT_LOGIN)
             params = dict(kv.split('=', 1) for kv in query.split('?', 1)[1].split('&'))
             out = ''
             numbers_only = args[args.index('--jq') + 1] == '.[] | .number'
@@ -296,7 +346,14 @@ class FakeGitHub:
         verb = args[1]
         if '--body-file' in args:
             self.bodies.append(Path(args[args.index('--body-file') + 1]).read_text())
+        if verb == 'comment':
+            self.comments.setdefault(int(args[2]), []).append(
+                (bump.BOT_LOGIN, args[args.index('--body') + 1]))
+            return ''
         if verb == 'create':
+            if self.fail_create:
+                self.fail_create -= 1
+                raise bump.Refusal('gh create failed: transient')
             ref = args[args.index('--head') + 1]
             number = max([p['number'] for p in self.prs] + [100]) + 1
             self.add(number, ref, self.bodies[-1])
@@ -316,6 +373,10 @@ class FakeGitHub:
         def verb(c):
             if c[0] != 'api':
                 return c[1]
+            if c[2].split('?')[0].endswith('/reviews'):
+                return 'reviews'
+            if c[2].split('?')[0].endswith('/comments'):
+                return 'comments'
             name = 'list-' + c[2].split('state=')[1].split('&')[0]
             return name + '-users' if c[c.index('--jq') + 1] == '.[] | .number' else name
         return [verb(c) for c in self.calls]
@@ -345,6 +406,7 @@ class SyncTest(Fixture):
         # Every git call sync makes, to check none merges or force-pushes.
         self.git_calls = []
         real = bump.git
+        self._real_git = real
 
         def traced(*args, **kwargs):
             self.git_calls.append(args)
@@ -375,6 +437,8 @@ class SyncTest(Fixture):
         self.upstream = bump.Upstream(self.up)
 
     def move_main(self, text='v2\n', path='README'):
+        run('fetch', '-q', 'origin', cwd=self.seed)
+        run('checkout', '-q', '--detach', 'origin/main', cwd=self.seed)
         target = Path(self.seed, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
@@ -386,6 +450,7 @@ class SyncTest(Fixture):
         for call in self.git_calls:
             self.assertNotIn('merge', call)
             if call and call[0] == 'push':
+                self.assertNotIn('--delete', call)
                 self.assertFalse(any(a in ('-f', '--force', '--force-with-lease') or
                                      a.startswith('--force') or a.startswith('+')
                                      for a in call), call)
@@ -422,7 +487,8 @@ class SyncTest(Fixture):
         self.move_main('on: push\n', '.github/workflows/x.yml')
         self.advance_upstream()
         self.sync()
-        self.assertEqual(['list-open', 'list-closed', 'create', 'close'], self.gh.verbs())
+        self.assertEqual(['list-open', 'reviews', 'list-closed', 'create', 'close'],
+                         self.gh.verbs())
         new = self.gh.open()
         self.assertEqual(1, len(new))
         self.assertEqual(self.branch(self.c[3]), new[0]['ref'])
@@ -460,7 +526,7 @@ class SyncTest(Fixture):
         run('push', '-q', 'origin', 'HEAD:main', cwd=self.seed)
         p = self.sync()
         self.assertEqual('current', p.status)
-        self.assertEqual(['list-open', 'close'], self.gh.verbs())
+        self.assertEqual(['list-open', 'reviews', 'close'], self.gh.verbs())
         self.assertEqual('closed', pr['state'])
         self.sync()
         self.assertEqual(['list-open'], self.gh.verbs())
@@ -536,42 +602,217 @@ class SyncTest(Fixture):
         self.sync()
         self.assertEqual(['list-open', 'list-closed', 'create'], self.gh.verbs())
 
-    def push_stale(self, branch, bot=True):
-        Path(self.seed, 'README').write_text('stale\n')
+    def commit_on(self, branch, path='README', text='human\n', bot=False, start=None,
+                  merge_main=False):
+        """Push one more commit to branch in origin (a maintainer's by default)."""
+        run('fetch', '-q', 'origin', cwd=self.seed)
+        run('checkout', '-q', '-B', 'scratch', start or 'origin/' + branch, cwd=self.seed)
         ident = (['-c', 'user.name=' + bump.BOT_NAME, '-c', 'user.email=' + bump.BOT_EMAIL]
                  if bot else [])
-        subprocess.run(['git', *ident, 'commit', '-q', '-am', 'stale'], cwd=self.seed,
-                       check=True, env={k: v for k, v in ENV.items()
-                                        if not (bot and k.startswith('GIT_COMMITTER')
-                                                or bot and k.startswith('GIT_AUTHOR'))})
-        run('push', '-q', 'origin', 'HEAD:refs/heads/' + branch, cwd=self.seed)
-        run('reset', '-q', '--hard', 'HEAD^', cwd=self.seed)
+        env = {k: v for k, v in ENV.items() if not (bot and k.startswith(('GIT_AUTHOR', 'GIT_COMMITTER')))}
+        if merge_main:
+            subprocess.run(['git', *ident, 'merge', '-q', '--no-edit', 'origin/main'],
+                           cwd=self.seed, env=env, check=True, capture_output=True)
+        else:
+            target = Path(self.seed, path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+            run('add', '-A', cwd=self.seed)
+            subprocess.run(['git', *ident, 'commit', '-q', '-m', 'more'], cwd=self.seed,
+                           env=env, check=True)
+        # A fixture writing the local origin directly; a start other than the
+        # branch replaces it.
+        run('push', '-q', 'origin', ('+' if start else '') + 'HEAD:refs/heads/' + branch,
+            cwd=self.seed)
+        run('checkout', '-q', '--detach', 'origin/main', cwd=self.seed)
         return self.gh.tip(branch)
 
-    def test_stale_bot_branch_without_pr_is_replaced_not_forced(self):
+    def test_leftover_bot_branch_is_reused_not_rewritten(self):
+        self.gh.fail_create = 1
+        with self.assertRaisesRegex(bump.Refusal, 'transient'):
+            self.sync()
         branch = self.branch(self.c[2])
-        self.push_stale(branch)
+        tip = self.gh.tip(branch)
+        self.assertNotEqual('', tip)
+        pushes = len([c for c in self.git_calls if c[0] == 'push'])
         self.sync()
         self.assertEqual(['list-open', 'list-closed', 'list-open-users', 'create'],
                          self.gh.verbs())
-        self.assertEqual('v1', run('show', branch + ':README', cwd=self.origin))
-        self.assertIn(('push', '-q', 'origin', '--delete', branch), self.git_calls)
+        self.assertEqual(tip, self.gh.tip(branch))
+        self.assertEqual(pushes, len([c for c in self.git_calls if c[0] == 'push']))
+        self.assertEqual(branch, self.gh.open()[0]['ref'])
 
     def test_branch_with_a_maintainer_pr_or_commit_is_left_alone(self):
         branch = self.branch(self.c[2])
-        for bot, human_pr in ((True, True), (False, False)):
-            with self.subTest(bot=bot, human_pr=human_pr):
+        self.gh.fail_create = 1
+        with self.assertRaisesRegex(bump.Refusal, 'transient'):
+            self.sync()
+        for case in ('human-pr', 'human-commit'):
+            with self.subTest(case=case):
                 self.gh.prs.clear()
-                subprocess.run(['git', 'update-ref', '-d', 'refs/heads/' + branch],
-                               cwd=self.origin, env=ENV, check=True)
-                tip = self.push_stale(branch, bot=bot)
-                if human_pr:
+                if case == 'human-pr':
                     self.gh.add(70, branch, 'opened by hand', user='maintainer')
+                    tip = self.gh.tip(branch)
+                else:
+                    tip = self.commit_on(branch)
                 with self.assertRaisesRegex(bump.Refusal, 'leaving it as is'):
                     self.sync()
                 self.assertEqual(tip, self.gh.tip(branch))
-                self.assertNotIn(('push', '-q', 'origin', '--delete', branch), self.git_calls)
                 self.assertNotIn('create', self.gh.verbs())
+
+    def test_supersede_is_held_while_the_bump_holds_human_work(self):
+        for case in ('commit', 'update-branch', 'review'):
+            with self.subTest(case=case):
+                self.setUp_fresh()
+                self.sync()
+                pr = self.gh.open()[0]
+                if case == 'commit':
+                    pr['sha'] = self.commit_on(pr['ref'], bump.CONTAINERFILE,
+                                               containerfile(self.c[2]) + '# fix\n')
+                elif case == 'update-branch':
+                    self.move_main()
+                    pr['sha'] = self.commit_on(pr['ref'], merge_main=True)
+                else:
+                    self.gh.reviews[pr['number']] = ['coderabbitai[bot]', 'maintainer']
+                tip = self.gh.tip(pr['ref'])
+                self.advance_upstream()
+                self.sync()
+                self.assertNotIn('create', self.gh.verbs())
+                self.assertNotIn('close', self.gh.verbs())
+                self.assertEqual('comment', self.gh.verbs()[-1])
+                self.assertIn('holds human work', self.gh.comments[pr['number']][0][1])
+                self.assertEqual(tip, self.gh.tip(pr['ref']))
+                # Said once: the next run only reads the comments.
+                self.sync()
+                self.assertNotIn('comment', self.gh.verbs())
+                self.assertEqual(1, len(self.gh.comments[pr['number']]))
+                self.c.pop()
+
+    def setUp_fresh(self):
+        self.tearDown()
+        self.tmp.cleanup()
+        self.upstream.close()
+        bump.git = self._real_git
+        self.setUp()
+
+    def test_bot_review_alone_does_not_hold_a_supersede(self):
+        self.sync()
+        pr = self.gh.open()[0]
+        self.gh.reviews[pr['number']] = ['coderabbitai[bot]', 'github-actions[bot]']
+        self.advance_upstream()
+        self.sync()
+        self.assertEqual('closed', pr['state'])
+
+    def test_obsolete_bump_with_human_work_is_not_closed(self):
+        self.sync()
+        pr = self.gh.open()[0]
+        pr['sha'] = self.commit_on(pr['ref'], 'docs/note.md')
+        write_tree(self.seed, self.c[2])
+        run('commit', '-q', '-am', 'manual bump', cwd=self.seed)
+        run('push', '-q', 'origin', 'HEAD:main', cwd=self.seed)
+        self.sync()
+        self.assertEqual('open', pr['state'])
+        self.assertEqual(['list-open', 'comments', 'comment'], self.gh.verbs())
+
+    def test_bot_only_mutations(self):
+        """Each way a branch can differ from the workflow's own pin commit."""
+        self.sync()
+        pr = self.gh.open()[0]
+        good = pr['sha']
+        cases = {
+            'workflow commit': (lambda: good, True),
+            'extra maintainer commit': (lambda: self.commit_on(pr['ref']), False),
+            'extra bot-identity commit': (lambda: self.commit_on(pr['ref'], bot=True), False),
+            'bot commit touching a third file': (
+                lambda: self.commit_on(pr['ref'], 'README', 'x\n', bot=True, start='origin/main'), False),
+            'bot pin commit plus a third file': (
+                lambda: self._pin_commit(bot=True, start='origin/main', target=self.c[2],
+                                         extra='docs/extra.md'), False),
+            'bot pin commit already on main': (lambda: self._pin_on_main(pr), False),
+            'bot merge of two base commits': (lambda: self._bot_merge_of_base(pr), False),
+            'pin-only commit by a person': (
+                lambda: self._pin_commit(bot=False, start='origin/main', target=self.c[2]), False),
+            'bot pin commit to another target': (
+                lambda: self._pin_commit(bot=True, start='origin/main', target=self.c[1]), False),
+            'bot pin commit off the base branch': (
+                lambda: self._pin_commit(bot=True, start=self._side_base(), target=self.c[2]), False),
+            'bot merge of main': (lambda: self._merge_after_move(pr), False),
+        }
+        results = {}
+        main = run('rev-parse', 'main', cwd=self.origin)
+        for name, (make, want) in cases.items():
+            run('update-ref', 'refs/heads/' + pr['ref'], good, cwd=self.origin)
+            run('update-ref', 'refs/heads/main', main, cwd=self.origin)
+            run('fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main', cwd=self.root)
+            sha = make()
+            results[name] = bump.bot_only(self.root, 'main', pr['ref'], sha, self.c[2])
+            self.assertEqual(want, results[name], name)
+        # A sha that is not the branch tip is never the workflow's.
+        run('update-ref', 'refs/heads/' + pr['ref'], good, cwd=self.origin)
+        self.assertFalse(bump.bot_only(self.root, 'main', pr['ref'], 'c' * 40, self.c[2]))
+
+    def _pin_commit(self, bot, start, target, extra=None, push_to=None):
+        branch = push_to or self.gh.open()[0]['ref']
+        run('fetch', '-q', 'origin', cwd=self.seed)
+        run('checkout', '-q', '-B', 'scratch', start, cwd=self.seed)
+        write_tree(self.seed, target)
+        if extra:
+            Path(self.seed, extra).parent.mkdir(parents=True, exist_ok=True)
+            Path(self.seed, extra).write_text('extra\n')
+            run('add', '-A', cwd=self.seed)
+        ident = (['-c', 'user.name=' + bump.BOT_NAME, '-c', 'user.email=' + bump.BOT_EMAIL]
+                 if bot else [])
+        env = {k: v for k, v in ENV.items() if not (bot and k.startswith(('GIT_AUTHOR', 'GIT_COMMITTER')))}
+        subprocess.run(['git', *ident, 'commit', '-q', '-am', 'pin'], cwd=self.seed, env=env,
+                       check=True)
+        subprocess.run(['git', 'push', '-q', 'origin', '+HEAD:refs/heads/' + branch],
+                       cwd=self.seed, env=ENV, check=True)  # test fixture only
+        run('checkout', '-q', '--detach', 'origin/main', cwd=self.seed)
+        return self.gh.tip(branch)
+
+    def _pin_on_main(self, pr):
+        sha = self._pin_commit(bot=True, start='origin/main', target=self.c[2])
+        run('update-ref', 'refs/heads/main', sha, cwd=self.origin)
+        run('fetch', '-q', 'origin', cwd=self.root)  # sync fetches base first
+        return sha
+
+    def _bot_merge_of_base(self, pr):
+        # A merge whose parents are both on main, pinning the target against
+        # its first parent: one commit in main..sha, but two parents.
+        run('fetch', '-q', 'origin', cwd=self.seed)
+        base = run('rev-parse', 'origin/main', cwd=self.seed)
+        self.move_main('m\n', 'docs/m.md')
+        run('fetch', '-q', 'origin', cwd=self.seed)
+        run('checkout', '-q', '-B', 'scratch', base, cwd=self.seed)
+        env = {k: v for k, v in ENV.items() if not k.startswith(('GIT_AUTHOR', 'GIT_COMMITTER'))}
+        ident = ['-c', 'user.name=' + bump.BOT_NAME, '-c', 'user.email=' + bump.BOT_EMAIL]
+        subprocess.run(['git', *ident, 'merge', '-q', '--no-ff', '--no-commit', 'origin/main'],
+                       cwd=self.seed, env=env, check=True, capture_output=True)
+        subprocess.run(['git', 'rm', '-q', '-r', '--cached', 'docs/m.md'], cwd=self.seed, env=env,
+                       check=True)
+        os.unlink(os.path.join(self.seed, 'docs/m.md'))
+        write_tree(self.seed, self.c[2])
+        run('add', '-A', cwd=self.seed)
+        subprocess.run(['git', *ident, 'commit', '-q', '-m', 'merge'], cwd=self.seed, env=env,
+                       check=True)
+        subprocess.run(['git', 'push', '-q', 'origin', '+HEAD:refs/heads/' + pr['ref']],
+                       cwd=self.seed, env=ENV, check=True)  # test fixture only
+        run('checkout', '-q', '--detach', 'origin/main', cwd=self.seed)
+        run('fetch', '-q', 'origin', cwd=self.root)  # sync fetches base first
+        return self.gh.tip(pr['ref'])
+
+    def _side_base(self):
+        run('fetch', '-q', 'origin', cwd=self.seed)
+        run('checkout', '-q', '-B', 'side', 'origin/main', cwd=self.seed)
+        Path(self.seed, 'README').write_text('side\n')
+        run('commit', '-q', '-am', 'not on main', cwd=self.seed)
+        sha = run('rev-parse', 'HEAD', cwd=self.seed)
+        run('checkout', '-q', '--detach', 'origin/main', cwd=self.seed)
+        return sha
+
+    def _merge_after_move(self, pr):
+        self.move_main('v9\n', 'docs/moved.md')
+        return self.commit_on(pr['ref'], bot=True, merge_main=True)
 
     def test_resumes_a_supersede_whose_close_failed(self):
         self.sync()
@@ -584,7 +825,7 @@ class SyncTest(Fixture):
         newer = [p for p in self.gh.open() if p['number'] != first['number']][0]
         self.assertIn('<!-- scc-pin-bump-supersedes: #%d -->' % first['number'], newer['body'])
         self.sync()
-        self.assertEqual(['list-open', 'close'], self.gh.verbs())
+        self.assertEqual(['list-open', 'reviews', 'close'], self.gh.verbs())
         self.assertEqual([newer['number']], [p['number'] for p in self.gh.open()])
         self.assertEqual('', self.gh.tip(first['ref']))
 
