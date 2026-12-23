@@ -51,12 +51,20 @@ BRANCH = 'automation/scc-pin-bump'
 BOT_NAME = 'github-actions[bot]'
 BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
 FULL_SHA = re.compile(r'[0-9a-f]{40}')
-# One site each; the pattern is anchored to a whole line so a comment that
-# quotes the ARG or a second declaration is caught by the count check.
+# One site each: (file, canonical whole-line pattern, any declaration). Every
+# declaration of the name is counted, whatever its value or indentation, and
+# the file is refused unless there is exactly one and it is the canonical
+# line; a comment that only quotes the name is not a declaration.
 SITES = (
-    (CONTAINERFILE, re.compile(r'^(ARG SCC_ENGINE_PIN=)([0-9a-f]{40})$', re.M)),
-    (MIRROR_TEST, re.compile(r'^(const mirroredSCCPin = ")([0-9a-f]{40})(")$', re.M)),
+    (CONTAINERFILE,
+     re.compile(r'^(ARG SCC_ENGINE_PIN=)([0-9a-f]{40})$', re.M),
+     re.compile(r'^[ \t]*ARG[ \t]+SCC_ENGINE_PIN\b', re.M | re.I)),
+    (MIRROR_TEST,
+     re.compile(r'^(const mirroredSCCPin = ")([0-9a-f]{40})(")$', re.M),
+     re.compile(r'\bmirroredSCCPin\s*(?:string\s*)?=(?!=)')),
 )
+# Hidden marker in the bump body naming its target independently of the title.
+MARKER = re.compile(r'<!-- scc-pin-bump-target: ([0-9a-f]{40}) -->')
 MAX_LISTED_COMMITS = 50
 
 
@@ -83,12 +91,13 @@ def git(*args, cwd=None, check=True):
 def read_pin(root):
     """Return the pin both sites carry; refuse unless they agree."""
     pins = []
-    for name, pattern in SITES:
+    for name, pattern, declaration in SITES:
         text = (Path(root) / name).read_text(encoding='utf-8')
         matches = pattern.findall(text)
-        if len(matches) != 1:
-            raise Refusal('%s: expected exactly one pin line, found %d'
-                          % (name, len(matches)))
+        declared = len(declaration.findall(text))
+        if len(matches) != 1 or declared != 1:
+            raise Refusal('%s: expected exactly one pin line, found %d canonical '
+                          'of %d declarations' % (name, len(matches), declared))
         pins.append(matches[0][1])
     if len(set(pins)) != 1:
         raise Refusal('the pin sites disagree: %s=%s, %s=%s'
@@ -102,7 +111,7 @@ def write_pin(root, target):
         raise Refusal('%r is not a full 40-character lowercase commit SHA' % target)
     read_pin(root)  # refuse before writing anything
     changed = False
-    for name, pattern in SITES:
+    for name, pattern, _ in SITES:
         path = Path(root) / name
         text = path.read_text(encoding='utf-8')
         new = pattern.sub(lambda m: m.group(1) + target + ''.join(m.groups()[2:]), text)
@@ -205,7 +214,8 @@ def body(p, upstream_url=UPSTREAM):
     lines = ''.join('%s %s\n' % (sha[:12], _subject(s)) for sha, s in listed)
     if len(p.commits) > len(listed):
         lines += '... %d more\n' % (len(p.commits) - len(listed))
-    return '''Automated scc engine pin bump (#1659, the stopgap of epic #1658), opened by
+    return '''<!-- scc-pin-bump-target: {target} -->
+Automated scc engine pin bump (#1659, the stopgap of epic #1658), opened by
 `.github/workflows/scc-pin-bump.yml`. Deterministic, no GenAI. It is never
 auto-merged: a human reviews the coupling checklist and records the gates.
 
@@ -260,6 +270,28 @@ def _json(text):
     return json.loads(text or '[]')
 
 
+def _target_of(pr):
+    """The target a bump pull request names in its body marker, or None."""
+    found = MARKER.search(pr.get('body') or '')
+    return found.group(1) if found else None
+
+
+def _closed_unmerged_targets(gh, repo, base, branch):
+    """Every target of a bump pull request a human closed unmerged (all pages)."""
+    owner = repo.split('/', 1)[0]
+    out = gh('api', '--paginate',
+             'repos/%s/pulls?state=closed&base=%s&head=%s:%s&per_page=100'
+             % (repo, base, owner, branch),
+             '--jq', '.[] | {body, merged_at}')
+    targets = set()
+    for line in out.splitlines():
+        if line.strip():
+            pr = json.loads(line)
+            if not pr.get('merged_at') and _target_of(pr):
+                targets.add(_target_of(pr))
+    return targets
+
+
 def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
          log=print):
     """Bring the one bump pull request in line with sc-agent-cli main.
@@ -267,15 +299,18 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     root is a full-history checkout of repo with an ``origin`` remote; its
     work tree may be left on the bump branch.
     """
+    if branch == base:
+        raise Refusal('the bump branch must differ from the base branch %s' % base)
     git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s' % (base, base), cwd=root)
     git('checkout', '-q', '--detach', 'origin/' + base, cwd=root)
     p = plan(root, upstream, sha)
     prs = _json(gh('pr', 'list', '-R', repo, '--head', branch, '--base', base,
-                   '--state', 'open', '--json', 'number'))
+                   '--state', 'open', '--json', 'number,body'))
     if len(prs) > 1:
         raise Refusal('%d open pull requests from %s; close all but one'
                       % (len(prs), branch))
     number = str(prs[0]['number']) if prs else None
+    published_target = _target_of(prs[0]) if prs else None
     if p.status == 'current':
         if number:
             gh('pr', 'close', number, '-R', repo, '--delete-branch', '--comment',
@@ -285,12 +320,9 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         else:
             log('%s already pins %s; nothing to do' % (base, p.current))
         return p
-    if not number:
-        closed = _json(gh('pr', 'list', '-R', repo, '--head', branch, '--base', base,
-                          '--state', 'closed', '--json', 'title,mergedAt'))
-        if any(c.get('title') == title(p.target) and not c.get('mergedAt') for c in closed):
-            log('a bump to %s was closed unmerged; not reopening it' % p.target)
-            return p
+    if not number and p.target in _closed_unmerged_targets(gh, repo, base, branch):
+        log('a bump to %s was closed unmerged; not reopening it' % p.target)
+        return p
     remote = git('ls-remote', '--heads', 'origin', branch, cwd=root).stdout.strip()
     if number and remote:
         git('fetch', '-q', 'origin',
@@ -323,9 +355,17 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
                                      encoding='utf-8') as f:
         f.write(body(p, upstream.url))
     try:
-        if number:
+        if number and published_target == p.target:
+            # Same target: keep the checklist and gate results a reviewer
+            # recorded in the body.
+            log('#%s already targets %s; body left as recorded' % (number, p.target))
+        elif number:
             gh('pr', 'edit', number, '-R', repo, '--title', title(p.target),
                '--body-file', f.name)
+            gh('pr', 'comment', number, '-R', repo, '--body',
+               'The bump target moved from `%s` to `%s`. The checklist and gates '
+               'were reset: results recorded before applied to the previous target.'
+               % (published_target or 'unknown', p.target))
             log('updated #%s to %s' % (number, p.target))
         else:
             gh('pr', 'create', '-R', repo, '--base', base, '--head', branch,
