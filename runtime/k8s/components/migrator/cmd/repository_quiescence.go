@@ -29,15 +29,18 @@ type RepositoryQuiescenceReport struct {
 
 // inspectRepositoryQuiescence reads {"databaseURL","repository"} from
 // private stdin (the connection is never an argument, an environment value
-// or a diagnostic) and writes the report. Every refusal is the same
-// message, with no driver error or input echoed, except a connection as an
-// identity that can never inspect, which ends with ": maintenance-identity"
-// so a drain stops instead of polling.
+// or a diagnostic) and writes the report. Every refusal is the same message
+// ending with a fixed reason class (issue #1686), with no driver error or
+// input echoed: ": invalid-request", ": connection-failed",
+// ": maintenance-lock-busy", ": statement-timeout", ": query-failed" (the
+// store.QuiescenceReason constants), and ": maintenance-identity" for a
+// connection as an identity that can never inspect, so a drain stops
+// instead of polling.
 func inspectRepositoryQuiescence(input io.Reader, output io.Writer) error {
-	denied := errors.New("repository quiescence inspection denied")
+	denied := func(reason string) error { return errors.New("repository quiescence inspection denied: " + reason) }
 	raw, err := io.ReadAll(io.LimitReader(input, 16*1024+1))
 	if err != nil || len(raw) > 16*1024 {
-		return denied
+		return denied(store.QuiescenceReasonInvalidRequest)
 	}
 	var request struct {
 		DatabaseURL string `json:"databaseURL"`
@@ -45,22 +48,25 @@ func inspectRepositoryQuiescence(input io.Reader, output io.Writer) error {
 	}
 	if !exactInstallFields(raw, []string{"databaseURL", "repository"}, nil) || authority.DecodeStrict(raw, &request) != nil ||
 		request.DatabaseURL == "" || len(request.DatabaseURL) > 8192 || request.Repository == "" || len(request.Repository) > 201 {
-		return denied
+		return denied(store.QuiescenceReasonInvalidRequest)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	db, err := store.Open(ctx, request.DatabaseURL)
 	if err != nil {
-		return denied
+		if store.OpenFailure(err) == store.OpenInvalidConfiguration {
+			return denied(store.QuiescenceReasonInvalidRequest)
+		}
+		return denied(store.QuiescenceReasonConnectionFailed)
 	}
 	defer db.Close()
 	counts, err := db.InspectRepositoryQuiescence(ctx, request.Repository)
 	if errors.Is(err, store.ErrRepositoryMaintenanceIdentity) {
 		// The one refusal a drain must not retry; still nothing echoed.
-		return errors.New("repository quiescence inspection denied: maintenance-identity")
+		return denied("maintenance-identity")
 	}
 	if err != nil {
-		return denied
+		return denied(store.QuiescenceRefusalReason(err))
 	}
 	return json.NewEncoder(output).Encode(RepositoryQuiescenceReport{Version: RepositoryQuiescenceVersion, Repository: request.Repository,
 		Counts: counts, Busy: counts.Busy(), Quiescent: counts.Quiescent(false)})

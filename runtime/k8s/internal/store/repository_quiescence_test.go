@@ -3,13 +3,19 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // These tests cover the one quiescence definition of a repository (issue
@@ -578,8 +584,86 @@ func TestRepositoryQuiescenceInspectionRefusals(t *testing.T) {
 	if _, err = tx.Exec(`SELECT pg_advisory_xact_lock(73421019)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.InspectRepositoryQuiescence(ctx, "a/b"); !errors.Is(err, ErrRepositoryQuiescence) || errors.Is(err, ErrRepositoryMaintenanceIdentity) {
+	_, err = admin.InspectRepositoryQuiescence(ctx, "a/b")
+	if !errors.Is(err, ErrRepositoryQuiescence) || errors.Is(err, ErrRepositoryMaintenanceIdentity) {
 		t.Fatal("an inspection ran under an exclusive maintenance lock, or called it a permanent refusal", err)
+	}
+	// Issue #1686: the refusal names the lock, so a drain reports it.
+	if reason := QuiescenceRefusalReason(err); reason != QuiescenceReasonLockBusy || err.Error() != "repository quiescence inspection refused: maintenance-lock-busy" {
+		t.Fatal("an exclusive maintenance lock was not reported as maintenance-lock-busy", reason, err)
+	}
+}
+
+// Issue #1686: every refusal names a fixed reason class. The invalid
+// repository and the missing pool are told apart from the lock, and a
+// statement that waits past the lock timeout (a table the query reads held
+// ACCESS EXCLUSIVE) is a statement-timeout, not a busy lock.
+func TestRepositoryQuiescenceRefusalReasons(t *testing.T) {
+	admin := testDB(t)
+	ctx := context.Background()
+	if _, err := admin.InspectRepositoryQuiescence(ctx, "not a repository"); QuiescenceRefusalReason(err) != QuiescenceReasonInvalidRequest {
+		t.Fatal("an invalid repository was not an invalid request", err)
+	}
+	var nilDB *DB
+	if _, err := nilDB.InspectRepositoryQuiescence(ctx, "a/b"); QuiescenceRefusalReason(err) != QuiescenceReasonConnectionFailed {
+		t.Fatal("a missing database was not a failed connection", err)
+	}
+	conn, err := admin.Pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`LOCK TABLE public.outbox IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	_, err = admin.InspectRepositoryQuiescence(ctx, "a/b")
+	if reason := QuiescenceRefusalReason(err); reason != QuiescenceReasonStatementTimeout || !errors.Is(err, ErrRepositoryQuiescence) {
+		t.Fatal("a statement past its lock timeout was not a statement-timeout", reason, err)
+	}
+	if elapsed := time.Since(started); elapsed > 9*time.Second {
+		t.Fatal("the inspection waited past its own bounds", elapsed)
+	}
+	// The shared lock was granted: the timeout is not the maintenance lock.
+	if strings.Contains(err.Error(), QuiescenceReasonLockBusy) {
+		t.Fatal("a statement timeout was reported as a busy lock", err)
+	}
+}
+
+// The classifier reads only error types and SQLSTATE codes, and returns only
+// its fixed vocabulary.
+func TestQuiescenceRefusalReasonClassifies(t *testing.T) {
+	sentinel := "private-sentinel"
+	for _, c := range []struct {
+		err    error
+		reason string
+	}{
+		{RepositoryQuiescenceRefusal{Reason: QuiescenceReasonLockBusy}, QuiescenceReasonLockBusy},
+		{fmt.Errorf("wrapped: %w", RepositoryQuiescenceRefusal{Reason: QuiescenceReasonStatementTimeout}), QuiescenceReasonStatementTimeout},
+		{RepositoryQuiescenceRefusal{Reason: sentinel}, QuiescenceReasonQueryFailed},
+		{&pgconn.PgError{Code: "57014", Message: sentinel}, QuiescenceReasonStatementTimeout},
+		{&pgconn.PgError{Code: "55P03", Message: sentinel}, QuiescenceReasonStatementTimeout},
+		{&pgconn.PgError{Code: "08006", Message: sentinel}, QuiescenceReasonConnectionFailed},
+		{&pgconn.PgError{Code: "57P01", Message: sentinel}, QuiescenceReasonConnectionFailed},
+		{&pgconn.PgError{Code: "42P01", Message: sentinel}, QuiescenceReasonQueryFailed},
+		{fmt.Errorf("begin transaction: %w", context.DeadlineExceeded), QuiescenceReasonStatementTimeout},
+		{driver.ErrBadConn, QuiescenceReasonConnectionFailed},
+		{io.ErrUnexpectedEOF, QuiescenceReasonConnectionFailed},
+		{sql.ErrConnDone, QuiescenceReasonConnectionFailed},
+		{&net.OpError{Op: "dial", Err: errors.New(sentinel)}, QuiescenceReasonConnectionFailed},
+		{errors.New(sentinel), QuiescenceReasonQueryFailed},
+	} {
+		if got := QuiescenceRefusalReason(c.err); got != c.reason {
+			t.Errorf("%T classified as %q, want %q", c.err, got, c.reason)
+		}
+		if refusal := quiescenceRefusal(c.err); strings.Contains(refusal.Error(), sentinel) || !errors.Is(refusal, ErrRepositoryQuiescence) {
+			t.Errorf("a refusal echoed its cause or lost its kind: %v", refusal)
+		}
 	}
 }
 
