@@ -3,7 +3,9 @@
 Upstream (sc-agent-cli) and the ai-sdlc origin are real local git
 repositories; only the gh CLI is a recording fake.
 """
+import itertools
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -24,6 +26,14 @@ os.environ.update({k: ENV[k] for k in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM
 # included, for a literal SCC_ENGINE_PIN value and would read this one as a
 # pin, so it is joined at run time where no constant folding reaches it.
 SEMVER_ARG = '='.join(['ARG SCC_ENGINE_PIN', 'v1.2.3']) + '\n'
+
+
+# The GitHub App bot the workflow acts as (actions/create-github-app-token's
+# app-slug output, and the bot user's id).
+IDENT = bump.Identity('scc-pin-bump[bot]', '424242+scc-pin-bump[bot]@users.noreply.github.com')
+# The bot behind the workflow's own GITHUB_TOKEN, which no longer owns bumps.
+ACTIONS = bump.Identity('github-actions[bot]',
+                        '41898282+github-actions[bot]@users.noreply.github.com')
 
 
 def run(*args, cwd):
@@ -261,7 +271,7 @@ class PlanApplyTest(Fixture):
         for site in ('checkResponseTools', 'embeddedMarkup', 'budgetExitCode', 'exit 22',
                      'compressedMarker', 'MCP env scrubbing', 'files_changed',
                      'verify_model_mailbox.py', 'SNO regression battery', 'stranding_check',
-                     'never\nauto-merged', 'GITHUB_TOKEN'):
+                     'never\nauto-merged', 'CI runs on it'):
             self.assertIn(site, text)
         # Upstream subjects cannot break out of the fenced block.
         self.assertIn("upstream change 2 'tick' @someone", text)
@@ -312,7 +322,7 @@ class FakeGitHub:
                            cwd=self.origin, env=ENV, text=True, capture_output=True)
         return r.stdout.strip()
 
-    def add(self, number, ref, body, user=bump.BOT_LOGIN, repo='o/r', sha=None,
+    def add(self, number, ref, body, user=IDENT.login, repo='o/r', sha=None,
             state='open', merged_at=None):
         self.prs.append({'number': number, 'ref': ref, 'body': body, 'user': user,
                          'repo': repo, 'sha': sha or self.tip(ref), 'state': state,
@@ -345,8 +355,10 @@ class FakeGitHub:
                 if jq == bump.ACTORS_JQ:
                     return ''.join('%s %s\n' % (kind(u), u)
                                    for u, b in self.comments.get(number, []))
+                # Honour the select() the script asks for.
+                wanted = jq.split('select(.user.login == "', 1)[1].split('"', 1)[0]
                 return ''.join(b + '\n' for u, b in self.comments.get(number, [])
-                               if u == bump.BOT_LOGIN)
+                               if u == wanted)
             params = dict(kv.split('=', 1) for kv in query.split('?', 1)[1].split('&'))
             out = ''
             numbers_only = args[args.index('--jq') + 1] == '.[] | .number'
@@ -364,7 +376,7 @@ class FakeGitHub:
             self.bodies.append(Path(args[args.index('--body-file') + 1]).read_text())
         if verb == 'comment':
             self.comments.setdefault(int(args[2]), []).append(
-                (bump.BOT_LOGIN, args[args.index('--body') + 1]))
+                (IDENT.login, args[args.index('--body') + 1]))
             return ''
         if verb == 'create':
             if self.fail_create:
@@ -439,7 +451,7 @@ class SyncTest(Fixture):
     def sync(self, sha=None):
         self.gh.calls.clear()
         self.gh.bodies.clear()
-        return bump.sync(self.root, self.upstream, 'o/r', 'main', sha=sha, gh=self.gh,
+        return bump.sync(self.root, self.upstream, 'o/r', 'main', IDENT, sha=sha, gh=self.gh,
                          log=self.logs.append)
 
     def branch(self, target):
@@ -509,7 +521,7 @@ class SyncTest(Fixture):
     def test_moved_target_supersedes_without_merging_main(self):
         self.sync()
         first = self.gh.open()[0]
-        # main moves, including a workflow change GITHUB_TOKEN may not push,
+        # main moves, including a workflow change the App token may not push,
         # and upstream moves again.
         self.move_main('on: push\n', '.github/workflows/x.yml')
         self.advance_upstream()
@@ -589,7 +601,7 @@ class SyncTest(Fixture):
         newer = self.marker(self.c[1])
         branch = self.branch(self.c[2])
         self.gh.add(11, branch, forged, user='mallory', repo='mallory/r', sha='a' * 40)
-        self.gh.add(12, branch, forged, user=bump.BOT_LOGIN, repo='mallory/r', sha='a' * 40)
+        self.gh.add(12, branch, forged, user=IDENT.login, repo='mallory/r', sha='a' * 40)
         self.gh.add(13, branch, newer, user='mallory', repo='o/r', sha='a' * 40)
         self.gh.add(14, 'feature/scc-pin-bump-x', forged, sha='a' * 40)
         self.gh.add(15, branch, forged, user='mallory', repo='mallory/r', sha='a' * 40,
@@ -635,7 +647,7 @@ class SyncTest(Fixture):
         """Push one more commit to branch in origin (a maintainer's by default)."""
         run('fetch', '-q', 'origin', cwd=self.seed)
         run('checkout', '-q', '-B', 'scratch', start or 'origin/' + branch, cwd=self.seed)
-        ident = (['-c', 'user.name=' + bump.BOT_NAME, '-c', 'user.email=' + bump.BOT_EMAIL]
+        ident = (['-c', 'user.name=' + IDENT.name, '-c', 'user.email=' + IDENT.email]
                  if bot else [])
         env = {k: v for k, v in ENV.items() if not (bot and k.startswith(('GIT_AUTHOR', 'GIT_COMMITTER')))}
         if merge_main:
@@ -779,14 +791,14 @@ class SyncTest(Fixture):
             run('update-ref', 'refs/heads/main', main, cwd=self.origin)
             run('fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main', cwd=self.root)
             sha = make()
-            results[name] = bump.bot_only(self.root, 'main', pr['ref'], sha, self.c[2])
+            results[name] = bump.bot_only(self.root, 'main', pr['ref'], sha, self.c[2], IDENT)
             self.assertEqual(want, results[name], name)
         # A sha that is not the branch tip is never the workflow's.
         run('update-ref', 'refs/heads/' + pr['ref'], good, cwd=self.origin)
-        self.assertFalse(bump.bot_only(self.root, 'main', pr['ref'], 'c' * 40, self.c[2]))
+        self.assertFalse(bump.bot_only(self.root, 'main', pr['ref'], 'c' * 40, self.c[2], IDENT))
 
     def _pin_commit(self, bot, start, target, extra=None, push_to=None, extra_line=False,
-                    crlf=False):
+                    crlf=False, ident=IDENT):
         branch = push_to or self.gh.open()[0]['ref']
         run('fetch', '-q', 'origin', cwd=self.seed)
         run('checkout', '-q', '-B', 'scratch', start, cwd=self.seed)
@@ -801,10 +813,10 @@ class SyncTest(Fixture):
             Path(self.seed, extra).parent.mkdir(parents=True, exist_ok=True)
             Path(self.seed, extra).write_text('extra\n')
             run('add', '-A', cwd=self.seed)
-        ident = (['-c', 'user.name=' + bump.BOT_NAME, '-c', 'user.email=' + bump.BOT_EMAIL]
+        flags = (['-c', 'user.name=' + ident.name, '-c', 'user.email=' + ident.email]
                  if bot else [])
         env = {k: v for k, v in ENV.items() if not (bot and k.startswith(('GIT_AUTHOR', 'GIT_COMMITTER')))}
-        subprocess.run(['git', *ident, 'commit', '-q', '-am', 'pin'], cwd=self.seed, env=env,
+        subprocess.run(['git', *flags, 'commit', '-q', '-am', 'pin'], cwd=self.seed, env=env,
                        check=True)
         subprocess.run(['git', 'push', '-q', 'origin', '+HEAD:refs/heads/' + branch],
                        cwd=self.seed, env=ENV, check=True)  # test fixture only
@@ -826,7 +838,7 @@ class SyncTest(Fixture):
         run('fetch', '-q', 'origin', cwd=self.seed)
         run('checkout', '-q', '-B', 'scratch', base, cwd=self.seed)
         env = {k: v for k, v in ENV.items() if not k.startswith(('GIT_AUTHOR', 'GIT_COMMITTER'))}
-        ident = ['-c', 'user.name=' + bump.BOT_NAME, '-c', 'user.email=' + bump.BOT_EMAIL]
+        ident = ['-c', 'user.name=' + IDENT.name, '-c', 'user.email=' + IDENT.email]
         subprocess.run(['git', *ident, 'merge', '-q', '--no-ff', '--no-commit', 'origin/main'],
                        cwd=self.seed, env=env, check=True, capture_output=True)
         subprocess.run(['git', 'rm', '-q', '-r', '--cached', 'docs/m.md'], cwd=self.seed, env=env,
@@ -942,7 +954,7 @@ class SyncTest(Fixture):
         self.sync()
         pr = self.gh.open()[0]
         self.gh.comments[pr['number']] = [('coderabbitai[bot]', 'summary'),
-                                          (bump.BOT_LOGIN, '<!-- scc-pin-bump-hold: x -->')]
+                                          (IDENT.login, '<!-- scc-pin-bump-hold: x -->')]
         self.advance_upstream()
         self.sync()
         self.assertEqual('closed', pr['state'])
@@ -1002,6 +1014,48 @@ class SyncTest(Fixture):
         self.assertEqual('', self.gh.tip(pr['ref']))
         self.assertIn(('push', '-q', 'origin', '--delete', pr['ref']), self.git_calls)
 
+    def test_github_actions_bot_no_longer_owns_bumps(self):
+        # A pull request by the GITHUB_TOKEN bot, or a commit under its
+        # identity, is not the App's: it neither blocks nor is closed.
+        branch = self.branch(self.c[1])
+        sha = self._pin_commit(bot=True, start='origin/main', target=self.c[1], push_to=branch,
+                               ident=ACTIONS)
+        self.gh.add(30, branch, self.marker(self.c[1]), user=ACTIONS.login, sha=sha)
+        self.assertFalse(bump.bot_only(self.root, 'main', branch, sha, self.c[1], IDENT))
+        self.assertTrue(bump.bot_only(self.root, 'main', branch, sha, self.c[1], ACTIONS))
+        self.sync()
+        self.assertEqual(['list-open', 'list-closed', 'create'], self.gh.verbs())
+        self.assertEqual('open', self.gh.by_number(30)['state'])
+        new = self.gh.open()[-1]
+        self.assertEqual(IDENT.login, new['user'])
+        self.assertEqual('%s %s' % (IDENT.email, IDENT.email),
+                         run('log', '-1', '--format=%ae %ce', new['ref'], cwd=self.origin))
+
+    def test_legacy_bump_pr_is_named_not_touched(self):
+        branch = self.branch(self.c[1])
+        sha = self._pin_commit(bot=True, start='origin/main', target=self.c[1], push_to=branch,
+                               ident=ACTIONS)
+        self.gh.add(30, branch, self.marker(self.c[1]), user=ACTIONS.login, sha=sha)
+        self.sync()
+        warning = [l for l in self.logs if l.startswith('::warning::#30 ')]
+        self.assertEqual(1, len(warning), self.logs)
+        self.assertIn('github-actions[bot]', warning[0])
+        self.assertIn('close it', warning[0])
+        self.assertEqual('open', self.gh.by_number(30)['state'])
+        self.assertEqual(sha, self.gh.tip(branch))
+
+    def test_legacy_leftover_branch_is_named_in_the_refusal(self):
+        branch = self.branch(self.c[2])
+        self._pin_commit(bot=True, start='origin/main', target=self.c[2], push_to=branch,
+                         ident=ACTIONS)
+        with self.assertRaisesRegex(bump.Refusal, 'left by github-actions\\[bot\\], before the '
+                                    'move to the GitHub App; leaving it as is'):
+            self.sync()
+        human = self.branch(self.c[2])
+        self.commit_on(human)  # now a person's commit on top
+        with self.assertRaisesRegex(bump.Refusal, 'holds more than the workflow'):
+            self.sync()
+
     def test_unrelated_pair_of_bumps_is_still_refused(self):
         self.sync()
         self.advance_upstream()
@@ -1015,8 +1069,108 @@ class SyncTest(Fixture):
         for prefix, base in (('main', 'main'), ('release', 'release-abc')):
             with self.subTest(prefix=prefix):
                 with self.assertRaisesRegex(bump.Refusal, 'must not name the base'):
-                    bump.sync(self.root, self.upstream, 'o/r', base, branch=prefix, gh=self.gh)
+                    bump.sync(self.root, self.upstream, 'o/r', base, IDENT, branch=prefix,
+                              gh=self.gh)
         self.assertEqual([], self.gh.calls)
+
+
+class AppIdentityTest(unittest.TestCase):
+    def test_identity_follows_the_app_slug(self):
+        calls = []
+
+        def gh(*args):
+            calls.append(args)
+            return '424242\n'
+        self.assertEqual(IDENT, bump.app_identity(gh, 'scc-pin-bump'))
+        self.assertEqual([('api', 'users/scc-pin-bump%5Bbot%5D', '--jq', '.id')], calls)
+
+    def test_refuses_a_bad_slug_or_user_id(self):
+        for slug in ('', 'Scc', '-scc', 'scc-', 'scc pin', 'scc[bot]', 'a/b', 'x' * 65, None):
+            with self.subTest(slug=slug):
+                with self.assertRaisesRegex(bump.Refusal, 'not a GitHub App slug'):
+                    bump.app_identity(lambda *a: '1', slug)
+        for out in ('', 'null', '12a', '-1', '1 2'):
+            with self.subTest(out=out):
+                with self.assertRaisesRegex(bump.Refusal, 'cannot resolve the user id'):
+                    bump.app_identity(lambda *a, out=out: out, 'scc-pin-bump')
+
+
+class WorkflowContractTest(unittest.TestCase):
+    """The bump job authenticates as the GitHub App, with the narrow token."""
+
+    def setUp(self):
+        self.text = (bump.ROOT / '.github/workflows/scc-pin-bump.yml').read_text()
+        self.bump = self.text.split('\n  bump:\n', 1)[1]
+
+    def test_app_token_is_pinned_and_scoped(self):
+        self.assertRegex(self.bump, r'uses: actions/create-github-app-token@[0-9a-f]{40} # v\d')
+        for line in ('client-id: ${{ secrets.SCC_PIN_BUMP_CLIENT_ID }}',
+                     'private-key: ${{ secrets.SCC_PIN_BUMP_APP_PRIVATE_KEY }}',
+                     'owner: os-santiago', 'repositories: ai-sdlc',
+                     'permission-contents: write', 'permission-pull-requests: write'):
+            self.assertIn(line, self.bump)
+        self.assertEqual(2, self.bump.count('permission-'))
+        self.assertNotIn('create-github-app-token', self.text.split('\n  bump:\n', 1)[0])
+
+    def test_missing_secrets_fail_early_and_by_name(self):
+        check = self.bump.index('::error::')
+        self.assertLess(check, self.bump.index('create-github-app-token'))
+        message = self.bump[check:].split('\n', 1)[0]
+        for word in ('SCC_PIN_BUMP_CLIENT_ID', 'SCC_PIN_BUMP_APP_PRIVATE_KEY', 'Contents',
+                     'scc-pin-bump environment', 'main only',
+                     'Pull requests', 'read and write'):
+            self.assertIn(word, message)
+        # The check sees only whether the secrets are set, never their values.
+        head = self.bump[:check]
+        self.assertIn("secrets.SCC_PIN_BUMP_APP_PRIVATE_KEY != ''", head)
+        self.assertEqual(1, self.text.count('secrets.SCC_PIN_BUMP_APP_PRIVATE_KEY }}'))
+
+    def test_secret_check_step_runs_as_documented(self):
+        # Run the step's own script: it stops, naming both secrets, unless
+        # both are set.
+        step = self.bump.split('- name: Require the scc pin-bump GitHub App secrets', 1)[1]
+        block = step.split('        run: |\n', 1)[1]
+        script = ''
+        for line in block.splitlines():
+            if line.strip() and not line.startswith(' ' * 10):
+                break
+            script += line[10:] + '\n'
+        # None: the variable is not set at all (a renamed env key).
+        for has_id, has_key in itertools.product(('true', 'false', None), repeat=2):
+            with self.subTest(has_id=has_id, has_key=has_key):
+                env = {'PATH': os.environ['PATH']}
+                env.update({k: v for k, v in (('HAS_CLIENT_ID', has_id),
+                                              ('HAS_APP_KEY', has_key)) if v is not None})
+                r = subprocess.run(['bash', '-e', '-c', script], capture_output=True, text=True,
+                                   env=env)
+                ok = has_id == has_key == 'true'
+                self.assertEqual(0 if ok else 1, r.returncode)
+                self.assertEqual(not ok, r.stdout.startswith(
+                    '::error::Set the secrets SCC_PIN_BUMP_CLIENT_ID and '
+                    'SCC_PIN_BUMP_APP_PRIVATE_KEY'))
+
+    def test_secrets_come_from_the_main_only_environment(self):
+        # The bump job, and only it, runs in the scc-pin-bump environment
+        # whose secrets only main can read; no job reads repository secrets
+        # outside it.
+        jobs = self.text.split('\njobs:\n', 1)[1]
+        names = re.findall(r'^  ([A-Za-z0-9_-]+):\n', jobs, re.M)
+        self.assertEqual(['test', 'bump'], names)
+        self.assertEqual(1, self.text.count('environment:'))
+        self.assertRegex(self.bump, r'\n    environment: scc-pin-bump\n')
+        self.assertNotIn('environment:', self.text.split('\n  bump:\n', 1)[0])
+        self.assertNotIn('secrets.', self.text.split('\n  bump:\n', 1)[0])
+        self.assertNotIn('app-id:', self.bump)
+
+    def test_token_reaches_only_the_sync_step(self):
+        self.assertIn('persist-credentials: false', self.bump)
+        self.assertEqual(1, self.text.count('steps.app-token.outputs.token'))
+        sync = self.bump[self.bump.index('steps.app-token.outputs.token'):]
+        self.assertIn('--app-slug "$APP_SLUG"', sync)
+        self.assertNotIn('github.token', self.bump)
+        # GITHUB_TOKEN itself only reads.
+        perms = self.bump.split('permissions:', 1)[1].split('steps:', 1)[0]
+        self.assertEqual(['contents: read'], [l.strip() for l in perms.strip().splitlines()])
 
 
 class RepositoryTest(unittest.TestCase):
