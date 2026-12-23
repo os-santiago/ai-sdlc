@@ -785,7 +785,9 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   cluster (the cluster was recreated, so its ownership record is gone or names another UID) is ignored with a
   note. Without a record there is no early refusal; `configure_identities`' scope check still refuses another
   repository than the installed policy's, later in the run.
-- **Intents written before #1644:** their plan names no phases. They resume with the phases their rotation needs
+- **Intents written before #1644:** their plan names no phases, or (the shape #1678 wrote) names the seven phases
+  validate..verify for a rotation whose source is not the home repository (a current plan names the
+  disconnect there). They resume with the phases their rotation needs
   now: one leaving an evaluation repository still disconnects it, also when it was interrupted before verify. `repository status` reports the served repository, the recorded home, an interrupted rotation, the
   newest finished rotations, and the database's newest connection records with the served repository's intake
   cursor and strandings; `./install.sh status` and `openshift status` include the local part.
