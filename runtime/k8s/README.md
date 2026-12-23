@@ -242,9 +242,11 @@ older than the current pin, and lists the pin-coupled sites and gates a
 reviewer must check. It never merges.
 
 The workflow acts as a GitHub App, so the bump pull requests it opens start CI
-(pull requests opened with the workflow's own `GITHUB_TOKEN` do not). Without
-the App's secrets the job stops at its first step and names them. One-time
-setup by a repository administrator:
+(pull requests opened with the workflow's own `GITHUB_TOKEN` do not). The App's
+credentials are secrets of the `scc-pin-bump` environment, which only `main` may
+deploy to, so a workflow pushed on another branch cannot read them. Without
+them the job stops at its first step and names them. One-time setup by a
+repository administrator:
 
 1. Create a GitHub App owned by `os-santiago` (Organization settings >
    Developer settings > GitHub Apps > New GitHub App):
@@ -256,17 +258,24 @@ setup by a repository administrator:
      read and write, **Metadata** read (always selected). Nothing else, no
      organization or account permissions, no events;
    - Where can this GitHub App be installed: **Only on this account**.
-2. On the App's page, note the **App ID** and generate a **private key** (a
-   `.pem` file is downloaded).
+2. On the App's page, note the **Client ID** (not the App ID) and generate a
+   **private key** (a `.pem` file is downloaded).
 3. Install the App (Install App > `os-santiago`) with **Only select
    repositories** set to `os-santiago/ai-sdlc` alone.
-4. In this repository (Settings > Secrets and variables > Actions > New
-   repository secret) add:
-   - `SCC_PIN_BUMP_APP_ID`: the App ID;
-   - `SCC_PIN_BUMP_APP_PRIVATE_KEY`: the whole content of the `.pem` file.
+4. In this repository, create the environment (Settings > Environments > New
+   environment) named `scc-pin-bump`:
+   - Deployment branches and tags: **Selected branches and tags**, with the
+     single rule `main` (branch);
+   - Environment secrets: add `SCC_PIN_BUMP_CLIENT_ID` (the Client ID) and
+     `SCC_PIN_BUMP_APP_PRIVATE_KEY` (the whole content of the `.pem` file).
 
-   Then delete the local `.pem` copy.
-5. Run the workflow once (Actions > scc pin bump > Run workflow) to check it.
+   Do not store them as repository secrets. Then delete the local `.pem` copy.
+5. Migration from the `GITHUB_TOKEN` identity: before the first App run,
+   close any open pull request from an `automation/scc-pin-bump-*` branch
+   opened by `github-actions[bot]` and delete such branches. The workflow never
+   touches them: it names each one in a run warning, and refuses to reuse such
+   a branch, saying it was left by `github-actions[bot]`.
+6. Run the workflow once (Actions > scc pin bump > Run workflow) to check it.
 
 Each run mints an installation token scoped to `os-santiago/ai-sdlc` with
 only Contents and Pull requests write (`actions/create-github-app-token`,

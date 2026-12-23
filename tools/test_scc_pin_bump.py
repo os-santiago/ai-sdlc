@@ -5,6 +5,7 @@ repositories; only the gh CLI is a recording fake.
 """
 import itertools
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -1030,6 +1031,31 @@ class SyncTest(Fixture):
         self.assertEqual('%s %s' % (IDENT.email, IDENT.email),
                          run('log', '-1', '--format=%ae %ce', new['ref'], cwd=self.origin))
 
+    def test_legacy_bump_pr_is_named_not_touched(self):
+        branch = self.branch(self.c[1])
+        sha = self._pin_commit(bot=True, start='origin/main', target=self.c[1], push_to=branch,
+                               ident=ACTIONS)
+        self.gh.add(30, branch, self.marker(self.c[1]), user=ACTIONS.login, sha=sha)
+        self.sync()
+        warning = [l for l in self.logs if l.startswith('::warning::#30 ')]
+        self.assertEqual(1, len(warning), self.logs)
+        self.assertIn('github-actions[bot]', warning[0])
+        self.assertIn('close it', warning[0])
+        self.assertEqual('open', self.gh.by_number(30)['state'])
+        self.assertEqual(sha, self.gh.tip(branch))
+
+    def test_legacy_leftover_branch_is_named_in_the_refusal(self):
+        branch = self.branch(self.c[2])
+        self._pin_commit(bot=True, start='origin/main', target=self.c[2], push_to=branch,
+                         ident=ACTIONS)
+        with self.assertRaisesRegex(bump.Refusal, 'left by github-actions\\[bot\\], before the '
+                                    'move to the GitHub App; leaving it as is'):
+            self.sync()
+        human = self.branch(self.c[2])
+        self.commit_on(human)  # now a person's commit on top
+        with self.assertRaisesRegex(bump.Refusal, 'holds more than the workflow'):
+            self.sync()
+
     def test_unrelated_pair_of_bumps_is_still_refused(self):
         self.sync()
         self.advance_upstream()
@@ -1078,7 +1104,7 @@ class WorkflowContractTest(unittest.TestCase):
 
     def test_app_token_is_pinned_and_scoped(self):
         self.assertRegex(self.bump, r'uses: actions/create-github-app-token@[0-9a-f]{40} # v\d')
-        for line in ('app-id: ${{ secrets.SCC_PIN_BUMP_APP_ID }}',
+        for line in ('client-id: ${{ secrets.SCC_PIN_BUMP_CLIENT_ID }}',
                      'private-key: ${{ secrets.SCC_PIN_BUMP_APP_PRIVATE_KEY }}',
                      'owner: os-santiago', 'repositories: ai-sdlc',
                      'permission-contents: write', 'permission-pull-requests: write'):
@@ -1090,7 +1116,8 @@ class WorkflowContractTest(unittest.TestCase):
         check = self.bump.index('::error::')
         self.assertLess(check, self.bump.index('create-github-app-token'))
         message = self.bump[check:].split('\n', 1)[0]
-        for word in ('SCC_PIN_BUMP_APP_ID', 'SCC_PIN_BUMP_APP_PRIVATE_KEY', 'Contents',
+        for word in ('SCC_PIN_BUMP_CLIENT_ID', 'SCC_PIN_BUMP_APP_PRIVATE_KEY', 'Contents',
+                     'scc-pin-bump environment', 'main only',
                      'Pull requests', 'read and write'):
             self.assertIn(word, message)
         # The check sees only whether the secrets are set, never their values.
@@ -1108,16 +1135,32 @@ class WorkflowContractTest(unittest.TestCase):
             if line.strip() and not line.startswith(' ' * 10):
                 break
             script += line[10:] + '\n'
-        for has_id, has_key in itertools.product(('true', 'false'), repeat=2):
+        # None: the variable is not set at all (a renamed env key).
+        for has_id, has_key in itertools.product(('true', 'false', None), repeat=2):
             with self.subTest(has_id=has_id, has_key=has_key):
+                env = {'PATH': os.environ['PATH']}
+                env.update({k: v for k, v in (('HAS_CLIENT_ID', has_id),
+                                              ('HAS_APP_KEY', has_key)) if v is not None})
                 r = subprocess.run(['bash', '-e', '-c', script], capture_output=True, text=True,
-                                   env={'PATH': os.environ['PATH'], 'HAS_APP_ID': has_id,
-                                        'HAS_APP_KEY': has_key})
+                                   env=env)
                 ok = has_id == has_key == 'true'
                 self.assertEqual(0 if ok else 1, r.returncode)
                 self.assertEqual(not ok, r.stdout.startswith(
-                    '::error::Set the repository secrets SCC_PIN_BUMP_APP_ID and '
+                    '::error::Set the secrets SCC_PIN_BUMP_CLIENT_ID and '
                     'SCC_PIN_BUMP_APP_PRIVATE_KEY'))
+
+    def test_secrets_come_from_the_main_only_environment(self):
+        # The bump job, and only it, runs in the scc-pin-bump environment
+        # whose secrets only main can read; no job reads repository secrets
+        # outside it.
+        jobs = self.text.split('\njobs:\n', 1)[1]
+        names = re.findall(r'^  ([A-Za-z0-9_-]+):\n', jobs, re.M)
+        self.assertEqual(['test', 'bump'], names)
+        self.assertEqual(1, self.text.count('environment:'))
+        self.assertRegex(self.bump, r'\n    environment: scc-pin-bump\n')
+        self.assertNotIn('environment:', self.text.split('\n  bump:\n', 1)[0])
+        self.assertNotIn('secrets.', self.text.split('\n  bump:\n', 1)[0])
+        self.assertNotIn('app-id:', self.bump)
 
     def test_token_reaches_only_the_sync_step(self):
         self.assertIn('persist-credentials: false', self.bump)

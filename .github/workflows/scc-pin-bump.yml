@@ -37,13 +37,16 @@ jobs:
   bump:
     # Only the scheduled run and a manual run from main in this repository
     # (never a fork or another branch) may write the bump branch. It acts as
-    # the GitHub App behind SCC_PIN_BUMP_APP_ID: pull requests it opens start
+    # the GitHub App behind SCC_PIN_BUMP_CLIENT_ID: pull requests it opens start
     # CI, which those opened with GITHUB_TOKEN do not (runtime/k8s/README.md,
     # "Engine source pin", has the App setup).
     if: >-
       github.repository == 'os-santiago/ai-sdlc'
       && github.ref == 'refs/heads/main'
       && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    # The App's secrets live in this environment, which only main may deploy
+    # to: a workflow pushed on another branch cannot read them.
+    environment: scc-pin-bump
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -52,11 +55,11 @@ jobs:
       - name: Require the scc pin-bump GitHub App secrets
         env:
           # Only whether each secret is set reaches this step, not its value.
-          HAS_APP_ID: ${{ secrets.SCC_PIN_BUMP_APP_ID != '' }}
+          HAS_CLIENT_ID: ${{ secrets.SCC_PIN_BUMP_CLIENT_ID != '' }}
           HAS_APP_KEY: ${{ secrets.SCC_PIN_BUMP_APP_PRIVATE_KEY != '' }}
         run: |
-          if [ "$HAS_APP_ID" != true ] || [ "$HAS_APP_KEY" != true ]; then
-            echo "::error::Set the repository secrets SCC_PIN_BUMP_APP_ID and SCC_PIN_BUMP_APP_PRIVATE_KEY to a GitHub App installed only on os-santiago/ai-sdlc with repository permissions Contents read and write, Pull requests read and write, Metadata read (see runtime/k8s/README.md, Engine source pin)."
+          if [ "$HAS_CLIENT_ID" != true ] || [ "$HAS_APP_KEY" != true ]; then
+            echo "::error::Set the secrets SCC_PIN_BUMP_CLIENT_ID and SCC_PIN_BUMP_APP_PRIVATE_KEY in the scc-pin-bump environment (deployment branches: main only) to a GitHub App installed only on os-santiago/ai-sdlc with repository permissions Contents read and write, Pull requests read and write, Metadata read (see runtime/k8s/README.md, Engine source pin)."
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -67,7 +70,7 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.SCC_PIN_BUMP_APP_ID }}
+          client-id: ${{ secrets.SCC_PIN_BUMP_CLIENT_ID }}
           private-key: ${{ secrets.SCC_PIN_BUMP_APP_PRIVATE_KEY }}
           owner: os-santiago
           repositories: ai-sdlc

@@ -82,6 +82,9 @@ UPSTREAM_BRANCH = 'main'
 CONTAINERFILE = 'runtime/k8s/components/worker/Containerfile'
 MIRROR_TEST = 'runtime/k8s/internal/modelmailbox/tool_surface_linux_test.go'
 BRANCH = 'automation/scc-pin-bump'
+# The identity bumps had before the workflow moved to a GitHub App.
+LEGACY_LOGIN = 'github-actions[bot]'
+LEGACY_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
 APP_SLUG = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?')
 FULL_SHA = re.compile(r'[0-9a-f]{40}')
 # One site each: (file, canonical whole-line pattern, any declaration). Every
@@ -397,14 +400,16 @@ def branch_for(prefix, target):
     return '%s-%s' % (prefix, target[:12])
 
 
-def bot_bumps(gh, repo, base, prefix, state, ident, head=None):
+def bot_bumps(gh, repo, base, prefix, state, ident, head=None, others=None):
     """Bump pull requests the workflow itself opened, from every page.
 
     A pull request counts only when its head is a branch of repo itself (not
     a fork, which can reuse any branch name) starting with ``<prefix>-``, it
     targets base, and the workflow's App bot (ident, ``<slug>[bot]``) opened
     it: a fork's or a person's pull request, with or without a forged marker,
-    never blocks, receives or closes a bump.
+    never blocks, receives or closes a bump. Pull requests from a prefixed
+    branch of repo by anyone else (such as github-actions[bot] before the
+    move to the App) are appended to others when it is given.
     """
     query = 'repos/%s/pulls?state=%s&base=%s&per_page=100' % (repo, state, base)
     if head:
@@ -418,9 +423,11 @@ def bot_bumps(gh, repo, base, prefix, state, ident, head=None):
             continue
         pr = json.loads(line)
         if (str(pr.get('repo') or '').lower() == repo.lower()
-                and pr.get('user') == ident.login
                 and str(pr.get('ref') or '').startswith(prefix + '-')):
-            bumps.append(dict(pr, target=_target_of(pr)))
+            if pr.get('user') == ident.login:
+                bumps.append(dict(pr, target=_target_of(pr)))
+            elif others is not None:
+                others.append(pr)
     return bumps
 
 
@@ -455,7 +462,14 @@ def sync(root, upstream, repo, base, ident, branch=BRANCH, sha=None, gh=gh_cli,
     git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s' % (base, base), cwd=root)
     git('checkout', '-q', '--detach', 'origin/' + base, cwd=root)
     p = plan(root, upstream, sha)
-    bumps = bot_bumps(gh, repo, base, prefix, 'open', ident)
+    others = []
+    bumps = bot_bumps(gh, repo, base, prefix, 'open', ident, others=others)
+    for pr in others:
+        # Never touched, but named: typically a bump left by the
+        # github-actions[bot] identity before the move to the GitHub App.
+        log('::warning::#%s from %s was opened by %s, not by %s: it is not a bump this '
+            'workflow manages; close it (and delete its branch) if it is a leftover from '
+            'before the GitHub App' % (pr['number'], pr.get('ref'), pr.get('user'), ident.login))
     if len(bumps) == 2:
         # Finish a supersede whose close failed: the newer bump names the
         # older one. Any other pair is refused below.
@@ -546,9 +560,12 @@ def sync(root, upstream, repo, base, ident, branch=BRANCH, sha=None, gh=gh_cli,
             raise Refusal('%s has an open pull request not opened by the workflow (#%s); '
                           'leaving it as is' % (new_branch, ', #'.join(users.split())))
         if not bot_only(root, base, new_branch, leftover, p.target, ident):
-            raise Refusal('%s holds more than the workflow\'s pin commit for %s; leaving it '
-                          'as is (delete it to let the workflow recreate it)'
-                          % (new_branch, p.target))
+            author = git('log', '-1', '--format=%ae', leftover, cwd=root).stdout.strip()
+            why = ('it was left by %s, before the move to the GitHub App' % LEGACY_LOGIN
+                   if author == LEGACY_EMAIL else
+                   'it holds more than the workflow\'s pin commit for %s' % p.target)
+            raise Refusal('%s: %s; leaving it as is (delete it to let the workflow recreate '
+                          'it)' % (new_branch, why))
         log('reusing %s at %s' % (new_branch, leftover))
     else:
         git('checkout', '-q', '-B', new_branch, 'origin/' + base, cwd=root)
