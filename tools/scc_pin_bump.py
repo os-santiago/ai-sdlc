@@ -38,6 +38,13 @@ Commands:
     commit for that target and no pull request uses it, and otherwise left
     alone. The workflow deletes branches only by closing its own bump.
 
+  Residual risk, accepted: ownership is checked again right before each
+  close, but a maintainer push or review landing between that check and the
+  close (seconds) is not detected. GitHub offers "Restore branch" on a closed
+  pull request, but a commit pushed after the last recorded head may not be
+  recoverable that way. sync refuses a work tree with local
+  changes, so a bump commit carries the pin rewrite only.
+
   Only pull requests from a branch of this repository with the prefix,
   opened by github-actions[bot], whose head is that branch's current tip,
   count as bumps; a fork's or a human's pull request with the same branch
@@ -395,6 +402,10 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
     if prefix == base or base.startswith(prefix + '-'):
         raise Refusal('the bump branch prefix %s must not name the base branch %s'
                       % (prefix, base))
+    if git('status', '--porcelain', '--untracked-files=no', cwd=root).stdout.strip():
+        # The bump commit takes the pin files from the work tree: a local
+        # change would ride along in a pull request that claims pins only.
+        raise Refusal('the work tree has local changes; run sync on a clean checkout')
     git('fetch', '-q', 'origin', '+refs/heads/%s:refs/remotes/origin/%s' % (base, base), cwd=root)
     git('checkout', '-q', '--detach', 'origin/' + base, cwd=root)
     p = plan(root, upstream, sha)
@@ -404,13 +415,26 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         # older one. Any other pair is refused below.
         for new, prev in (bumps, bumps[::-1]):
             named = _markers(new.get('body'))[1]
-            if named == str(prev['number']):
-                if _closable(root, gh, repo, base, prev):
-                    _close_superseded(gh, repo, prev, new)
-                    log('closed #%s, superseded by #%s' % (prev['number'], new['number']))
-                else:
-                    log('#%s is superseded by #%s but holds human work; left open'
+            # The replacement must itself be a valid bump (target marker, head
+            # at its branch tip, the workflow's pin commit for a later target)
+            # before the old one is closed; otherwise both stay and the pair
+            # is refused below.
+            if (named == str(prev['number']) and new['target'] and prev['target']
+                    and new['target'] != prev['target']
+                    and upstream.has_commit(prev['target'])
+                    and upstream.is_ancestor(prev['target'], new['target'])
+                    and bot_only(root, base, new['ref'], new['sha'], new['target'])):
+                if not _closable(root, gh, repo, base, prev):
+                    _hold(gh, repo, prev['number'], 'superseded:#%s' % new['number'],
+                          'Superseded by #%s, but this pull request holds human work '
+                          '(commits beyond the workflow\'s pin commit, or a review), so the '
+                          'workflow leaves it open; it makes no further bumps until a '
+                          'maintainer closes one of the two.' % new['number'])
+                    log('#%s is superseded by #%s but holds human work; stopping'
                         % (prev['number'], new['number']))
+                    return p
+                _close_superseded(gh, repo, prev, new)
+                log('closed #%s, superseded by #%s' % (prev['number'], new['number']))
                 bumps = [new]
                 break
     if len(bumps) > 1:
@@ -498,6 +522,16 @@ def sync(root, upstream, repo, base, branch=BRANCH, sha=None, gh=gh_cli,
         os.unlink(path)
     log('opened %s for %s' % (url, p.target))
     if old:
+        # Check again right before closing: a maintainer may have pushed or
+        # reviewed while the new bump was being opened. A residual window
+        # between this check and the close remains (documented in the module
+        # docstring); the next run's resume path holds the pair if it fails.
+        if not _closable(root, gh, repo, base, old):
+            _hold(gh, repo, number, 'superseded:' + url,
+                  'Superseded by %s, but this pull request gained human work while it '
+                  'was being opened, so the workflow leaves it open.' % url)
+            log('#%s gained human work; left open beside %s' % (number, url))
+            return p
         _close_superseded(gh, repo, old, {'url': url, 'target': p.target})
         log('closed #%s as superseded' % number)
     return p
@@ -528,9 +562,13 @@ def bot_only(root, base, branch, sha, target):
     if sorted(changed) != sorted([CONTAINERFILE, MIRROR_TEST]):
         return False
     for name, pattern, _ in SITES:
-        text = git('show', '%s:%s' % (sha, name), cwd=root).stdout
-        found = pattern.findall(text)
-        if len(found) != 1 or found[0][1] != target:
+        # The file must be its parent's with only the pin rewritten to target.
+        before = git('show', '%s:%s' % (parents[0], name), cwd=root).stdout
+        after = git('show', '%s:%s' % (sha, name), cwd=root).stdout
+        if len(pattern.findall(before)) != 1:
+            return False
+        expected = pattern.sub(lambda m: m.group(1) + target + ''.join(m.groups()[2:]), before)
+        if after != expected or expected == before:
             return False
     return True
 

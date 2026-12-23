@@ -301,6 +301,7 @@ class FakeGitHub:
         self.bodies = []
         self.fail_close = 0
         self.fail_create = 0
+        self.on_create = None
         self.reviews = {}   # number -> [login]
         self.comments = {}  # number -> [(login, body)]
 
@@ -354,6 +355,8 @@ class FakeGitHub:
             if self.fail_create:
                 self.fail_create -= 1
                 raise bump.Refusal('gh create failed: transient')
+            if self.on_create:
+                self.on_create()
             ref = args[args.index('--head') + 1]
             number = max([p['number'] for p in self.prs] + [100]) + 1
             self.add(number, ref, self.bodies[-1])
@@ -487,7 +490,7 @@ class SyncTest(Fixture):
         self.move_main('on: push\n', '.github/workflows/x.yml')
         self.advance_upstream()
         self.sync()
-        self.assertEqual(['list-open', 'reviews', 'list-closed', 'create', 'close'],
+        self.assertEqual(['list-open', 'reviews', 'list-closed', 'create', 'reviews', 'close'],
                          self.gh.verbs())
         new = self.gh.open()
         self.assertEqual(1, len(new))
@@ -728,6 +731,9 @@ class SyncTest(Fixture):
             'bot pin commit plus a third file': (
                 lambda: self._pin_commit(bot=True, start='origin/main', target=self.c[2],
                                          extra='docs/extra.md'), False),
+            'bot pin commit with an extra Containerfile line': (
+                lambda: self._pin_commit(bot=True, start='origin/main', target=self.c[2],
+                                         extra_line=True), False),
             'bot pin commit already on main': (lambda: self._pin_on_main(pr), False),
             'bot merge of two base commits': (lambda: self._bot_merge_of_base(pr), False),
             'pin-only commit by a person': (
@@ -751,11 +757,14 @@ class SyncTest(Fixture):
         run('update-ref', 'refs/heads/' + pr['ref'], good, cwd=self.origin)
         self.assertFalse(bump.bot_only(self.root, 'main', pr['ref'], 'c' * 40, self.c[2]))
 
-    def _pin_commit(self, bot, start, target, extra=None, push_to=None):
+    def _pin_commit(self, bot, start, target, extra=None, push_to=None, extra_line=False):
         branch = push_to or self.gh.open()[0]['ref']
         run('fetch', '-q', 'origin', cwd=self.seed)
         run('checkout', '-q', '-B', 'scratch', start, cwd=self.seed)
         write_tree(self.seed, target)
+        if extra_line:
+            with open(Path(self.seed, bump.CONTAINERFILE), 'a') as f:
+                f.write('RUN extra\n')
         if extra:
             Path(self.seed, extra).parent.mkdir(parents=True, exist_ok=True)
             Path(self.seed, extra).write_text('extra\n')
@@ -828,6 +837,63 @@ class SyncTest(Fixture):
         self.assertEqual(['list-open', 'reviews', 'close'], self.gh.verbs())
         self.assertEqual([newer['number']], [p['number'] for p in self.gh.open()])
         self.assertEqual('', self.gh.tip(first['ref']))
+
+    def fail_first_close(self):
+        self.sync()
+        first = self.gh.open()[0]
+        self.advance_upstream()
+        self.gh.fail_close = 1
+        with self.assertRaisesRegex(bump.Refusal, 'transient'):
+            self.sync()
+        newer = [p for p in self.gh.open() if p['number'] != first['number']][0]
+        return first, newer
+
+    def test_resume_refuses_an_invalid_replacement(self):
+        for case in ('no-target', 'moved-head', 'human-commit'):
+            with self.subTest(case=case):
+                self.setUp_fresh()
+                first, newer = self.fail_first_close()
+                if case == 'no-target':
+                    newer['body'] = newer['body'].replace('scc-pin-bump-target', 'removed')
+                elif case == 'moved-head':
+                    newer['sha'] = 'e' * 40
+                else:
+                    newer['sha'] = self.commit_on(newer['ref'])
+                with self.assertRaisesRegex(bump.Refusal, '2 open bump pull requests'):
+                    self.sync()
+                self.assertEqual('open', first['state'])
+                self.assertNotIn('close', self.gh.verbs())
+                self.assertNotEqual('', self.gh.tip(first['ref']))
+                self.c.pop()
+
+    def test_resume_stops_while_the_old_bump_holds_human_work(self):
+        first, newer = self.fail_first_close()
+        self.gh.reviews[first['number']] = ['maintainer']
+        self.advance_upstream()  # upstream moves past the newer bump too
+        self.sync()
+        self.assertNotIn('create', self.gh.verbs())
+        self.assertNotIn('close', self.gh.verbs())
+        self.assertEqual(2, len(self.gh.open()))
+        self.assertIn('makes no further bumps', self.gh.comments[first['number']][0][1])
+
+    def test_supersede_rechecks_the_old_bump_right_before_closing(self):
+        self.sync()
+        first = self.gh.open()[0]
+        self.advance_upstream()
+
+        def maintainer_pushes():
+            first['sha'] = self.commit_on(first['ref'])
+        self.gh.on_create = maintainer_pushes
+        self.sync()
+        self.assertEqual('open', first['state'])
+        self.assertEqual(['create', 'comments', 'comment'], self.gh.verbs()[-3:])
+        self.assertNotEqual('', self.gh.tip(first['ref']))
+
+    def test_refuses_a_dirty_work_tree(self):
+        Path(self.root, bump.CONTAINERFILE).write_text(containerfile(self.c[0]) + 'RUN evil\n')
+        with self.assertRaisesRegex(bump.Refusal, 'local changes'):
+            self.sync()
+        self.assertEqual([], self.gh.calls)
 
     def test_unrelated_pair_of_bumps_is_still_refused(self):
         self.sync()
