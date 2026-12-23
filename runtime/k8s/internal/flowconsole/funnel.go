@@ -770,7 +770,7 @@ func withFunnel(flows []FactoryFlow, byLane map[string][]flowevent.Event) {
 // now: the flows the filter admits, classified as in the factory view.
 func Funnel(events []flowevent.Event, status Status, now time.Time, filter FunnelFilter) FunnelDocument {
 	now = now.UTC()
-	list := append([]flowevent.Event(nil), events...)
+	list := withoutEngine(events)
 	flowevent.Sort(list)
 	doc := FunnelDocument{Version: FunnelVersion, Filter: filter,
 		Window: FactoryWindow{Now: now, Events: len(list), Source: status.Source, Span: status.Window, Truncated: status.Truncated}}

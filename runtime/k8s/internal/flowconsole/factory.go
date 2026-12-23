@@ -100,6 +100,9 @@ type FactoryDocument struct {
 	// Funnel is the delivery funnel of every retained flow, in total and per
 	// repository (issue #1341; see funnel.go).
 	Funnel FactoryFunnels `json:"funnel"`
+	// Engine totals every flow's attempt engine self-reports (issue
+	// #1670): unauthenticated, marked selfReported, never a decision input.
+	Engine FactoryEngineTotals `json:"engine"`
 }
 
 // FactoryFlowDocument is the /api/factory?lane=<lane> body: one flow, with
@@ -263,6 +266,10 @@ type FactoryFlow struct {
 	// that refused a flow at review, when the review recorded any (issue
 	// #1504).
 	ReviewFindings *FactoryReviewFindings `json:"reviewFindings,omitempty"`
+	// Engine is each attempt's engine self-report, in attempt order, when
+	// any carries one (issue #1670; engine.go). Every entry is marked
+	// selfReported: shown for evaluation, never a classification input.
+	Engine []FactoryEngine `json:"engine,omitempty"`
 
 	// block is the event that blocks a flow in progress (State blocked).
 	block *flowevent.Event
@@ -1823,11 +1830,19 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		staleWait = DefaultStaleWait
 	}
 	now = now.UTC()
-	list := append([]flowevent.Event(nil), events...)
+	// The engine self-reports (issue #1670) are read per lane on their own:
+	// the flow is derived from every other event, exactly as without them.
+	engines := map[string][]flowevent.Event{}
+	for _, e := range events {
+		if engineEvent(e) {
+			engines[e.Lane()] = append(engines[e.Lane()], e)
+		}
+	}
+	list := withoutEngine(events)
 	flowevent.Sort(list)
 	doc := FactoryDocument{Version: FactoryVersion, Failures: []FactoryFailure{}, Flows: []FactoryFlow{}, OuterLoop: options.OuterLoop,
 		Window: FactoryWindow{Now: now, Events: len(list), Source: status.Source, Span: status.Window, Truncated: status.Truncated},
-		Lots:   FactoryLots{Buckets: []FactoryBucket{}, Deliveries: []FactoryDelivery{}}, Incidents: FactoryIncidents{Items: []FactoryIncident{}}}
+		Lots:   FactoryLots{Buckets: []FactoryBucket{}, Deliveries: []FactoryDelivery{}}, Incidents: FactoryIncidents{Items: []FactoryIncident{}}, Engine: newEngineTotals()}
 	if len(list) > 0 {
 		from, to := list[0].Time, list[len(list)-1].Time
 		doc.Window.From, doc.Window.To = &from, &to
@@ -1856,6 +1871,11 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		f.Milestones, f.Progress, f.Modules = progress(f, lane, options.OuterLoop)
 		f.Production = productionOf(f, options.OuterLoop)
 		f.ReviewFindings = reviewFindingsOf(f, lane)
+		flowevent.Sort(engines[k])
+		f.Engine = enginesOf(engines[k])
+		for _, e := range f.Engine {
+			doc.Engine.add(e)
+		}
 		if f.NoChange = noChangeOf(f, lane); f.NoChange != nil {
 			// The generating milestone, where the flow stopped, reads why.
 			for i := range f.Milestones {
@@ -1975,18 +1995,25 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 
 // FactoryLane is the factory flow of one lane (flowevent.Event.Lane) over
 // events, with the window of that lane's events, or false when no retained
-// event belongs to it.
+// event other than an engine self-report belongs to it: a lane whose only
+// retained events are engine self-reports (the hub evicted the rest) has no
+// flow, as FactoryFor derives none from them.
 func FactoryLane(events []flowevent.Event, lane string, status Status, now time.Time, options DeriveOptions) (FactoryFlowDocument, bool) {
 	var own []flowevent.Event
+	flow := false
 	for _, e := range events {
 		if e.Lane() == lane {
 			own = append(own, e)
+			flow = flow || !engineEvent(e)
 		}
 	}
-	if len(own) == 0 {
+	if !flow {
 		return FactoryFlowDocument{}, false
 	}
 	doc := FactoryFor(own, status, now, options)
+	if len(doc.Flows) == 0 {
+		return FactoryFlowDocument{}, false
+	}
 	return FactoryFlowDocument{Version: FactoryVersion, Window: doc.Window, OuterLoop: doc.OuterLoop, Flow: doc.Flows[0]}, true
 }
 

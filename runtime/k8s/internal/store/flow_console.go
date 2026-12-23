@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/enginetelemetry"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
@@ -101,13 +102,23 @@ var flowConsoleColumns = map[string][]string{
 	// severity from closed sets. The reviewer's text (review_feedback) is
 	// never granted.
 	"review_findings": {"review_id", "ordinal", "criterion", "category", "severity"},
+	// Engine self-reported metrics (0094, issue #1670): each attempt's
+	// status, closed enums, counts, durations, the engine version and
+	// commit and the per-tool outcomes by registered tool name. All of it
+	// is an unauthenticated self-report (self_reported). The pod identity
+	// and the full record are never granted.
+	"execution_engine_metrics": {"request_id", "worker_exit_code", "status", "reason", "runs", "valid_runs", "engine_version", "engine_revision",
+		"exit_kind", "budget_kind", "launcher_budget", "budget_agreement", "no_change_cause", "error_class", "iterations", "model_calls",
+		"failed_model_calls", "tool_calls", "tool_ok", "tool_errors", "tool_refused", "mcp_calls", "refused_writes", "prompt_tokens",
+		"completion_tokens", "cached_tokens", "model_wait_ms", "run_ms", "total_ms", "max_request_bytes", "files_written", "tools",
+		"rewrites", "self_reported", "observed_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings", "review_findings"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings", "review_findings", "execution_engine_metrics"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -217,6 +228,28 @@ type FlowExecution struct {
 	// one of ModelStops (migration 0091, issue #1634), empty when it has
 	// none.
 	ModelStop string
+	// Engine is the attempt's engine self-report (execution_engine_metrics,
+	// migration 0094, issue #1670) when the console may read it, nil when
+	// the attempt has none. It is an unauthenticated self-report.
+	Engine *FlowEngine
+}
+
+// FlowEngine is one attempt's engine self-report as the flow console reads
+// it: closed enums, counts and durations, the engine version and commit and
+// per-tool outcomes by registered tool name. Never the pod or the record.
+type FlowEngine struct {
+	WorkerExitCode                                        int
+	Status, Reason                                        string
+	Runs, ValidRuns                                       int
+	EngineVersion, EngineRevision                         string
+	ExitKind, BudgetKind, LauncherBudget, BudgetAgreement string
+	NoChangeCause, ErrorClass                             string
+	Iterations, ModelCalls, FailedModelCalls              int64
+	ToolCalls, ToolOK, ToolErrors, ToolRefused, MCPCalls  int64
+	RefusedWrites, PromptTokens, CompletionTokens, Cached int64
+	ModelWaitMs, RunMs, TotalMs, MaxRequestBytes, Files   int64
+	Tools                                                 map[string]enginetelemetry.ToolCounts
+	ObservedAt                                            time.Time
 }
 
 // FlowEffect is one durable external effect of a stage (a Kubernetes object,
@@ -510,6 +543,9 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	}
 	if readable["review_findings"] {
 		r.reviewFindings(&j)
+	}
+	if readable["execution_engine_metrics"] {
+		r.engineMetrics(&j)
 	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables) || (readable["intake_lane_holds"] && !heldDecision)
 	if r.err != nil {
@@ -961,6 +997,56 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 		}
 		return nil
 	})
+}
+
+// engineMetrics attaches each listed execution's engine self-report
+// (execution_engine_metrics, 0094). One row per execution at most, so the
+// read is bounded by the listed executions. A row whose tools do not decode
+// as per-tool counts of admitted names (never written by the worker) is
+// skipped.
+func (r *flowReader) engineMetrics(j *FlowJournal) {
+	if r.err != nil || len(j.Executions) == 0 {
+		return
+	}
+	index := make(map[string]int, len(j.Executions))
+	ids := make([]string, 0, len(j.Executions))
+	for i, v := range j.Executions {
+		index[v.ID] = i
+		ids = append(ids, v.ID)
+	}
+	rows, err := r.tx.QueryContext(r.ctx, `SELECT request_id,worker_exit_code,status,reason,runs,valid_runs,engine_version,engine_revision,exit_kind,budget_kind,
+ launcher_budget,budget_agreement,no_change_cause,error_class,iterations,model_calls,failed_model_calls,tool_calls,tool_ok,tool_errors,tool_refused,
+ mcp_calls,refused_writes,prompt_tokens,completion_tokens,cached_tokens,model_wait_ms,run_ms,total_ms,max_request_bytes,files_written,tools::text,observed_at
+ FROM execution_engine_metrics WHERE request_id=ANY($1::text[]) AND self_reported LIMIT $2`, ids, len(ids))
+	if err != nil {
+		r.err = err
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, tools string
+		var e FlowEngine
+		if err := rows.Scan(&id, &e.WorkerExitCode, &e.Status, &e.Reason, &e.Runs, &e.ValidRuns, &e.EngineVersion, &e.EngineRevision, &e.ExitKind, &e.BudgetKind,
+			&e.LauncherBudget, &e.BudgetAgreement, &e.NoChangeCause, &e.ErrorClass, &e.Iterations, &e.ModelCalls, &e.FailedModelCalls, &e.ToolCalls, &e.ToolOK, &e.ToolErrors, &e.ToolRefused,
+			&e.MCPCalls, &e.RefusedWrites, &e.PromptTokens, &e.CompletionTokens, &e.Cached, &e.ModelWaitMs, &e.RunMs, &e.TotalMs, &e.MaxRequestBytes, &e.Files, &tools, &e.ObservedAt); err != nil {
+			r.err = err
+			return
+		}
+		if json.Unmarshal([]byte(tools), &e.Tools) != nil || len(e.Tools) > enginetelemetry.MaxTools {
+			continue
+		}
+		admitted := true
+		for name := range e.Tools {
+			admitted = admitted && enginetelemetry.ToolNameAllowed(name)
+		}
+		if i, ok := index[id]; ok && admitted {
+			e.ObservedAt = e.ObservedAt.UTC()
+			j.Executions[i].Engine = &e
+		}
+	}
+	if err := rows.Err(); err != nil {
+		r.err = err
+	}
 }
 
 // reviewFindings attaches each listed review's enumerated findings

@@ -607,6 +607,12 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		// that call's stop with the observation (issue #1634), so the stop
 		// comment and the flow console can name the model provider.
 		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange, modelStopOf(modelStop))
+		// The engine self-report (issue #1670) of a worker whose exit was
+		// observed and that is not exported: an exported one is recorded
+		// with its export below. Evaluation data only, before the stop.
+		if observed && !(recorded && (candidate.ExportedExitCode(failure.code) || modelStop != nil)) {
+			recordEngineTelemetry(ctx, db, l, end, failure.code, claimDeadline(ctx, l).Add(-captureBound))
+		}
 		if modelStop != nil && !recorded {
 			return record, modelStop
 		}
@@ -677,6 +683,9 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		}
 		cancel()
 	}
+	// The engine self-report (issue #1670), best effort like the trace and
+	// within the same reserve: it never costs the capture margin.
+	recordEngineTelemetry(ctx, db, l, end, ended, reserve)
 	// A stopped generation that left no change stops as the failed model
 	// call it is, as before.
 	if modelStop != nil && l.Unchanged(exported) {

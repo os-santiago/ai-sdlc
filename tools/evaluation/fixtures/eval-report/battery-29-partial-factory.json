@@ -2026,5 +2026,18 @@
         ]
       }
     ]
+  },
+  "engine": {
+    "selfReported": true,
+    "attempts": 0,
+    "byStatus": {},
+    "agreement": {},
+    "modelCalls": 0,
+    "toolCalls": 0,
+    "mcpCalls": 0,
+    "usageInput": 0,
+    "usageOutput": 0,
+    "modelWaitMs": 0,
+    "totalMs": 0
   }
 }
