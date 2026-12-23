@@ -75,6 +75,16 @@ func run() error {
 			return errors.New("unexpected repository connection arguments")
 		}
 		return recordRepositoryConnection(os.Stdin, os.Stdout)
+	case "disconnect-repository":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository disconnect arguments")
+		}
+		return disconnectRepository(os.Stdin, os.Stdout)
+	case "inspect-repository-binding":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository binding arguments")
+		}
+		return inspectRepositoryBinding(os.Stdin, os.Stdout)
 	case "describe-release-specs":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected release observation arguments")

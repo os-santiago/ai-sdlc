@@ -1,4 +1,21 @@
 ---
+# An interrupted repository rotation (tools/install_repository_rotate.py,
+# issue #1644) is finished only by its own --resume: deleting the cluster
+# would leave its intent behind with nothing to resume.
+- name: Check for an interrupted repository rotation
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_state_root }}/{{ ai_sdlc_cluster }}/repository-rotation.json"
+    follow: false
+  register: ai_sdlc_rotation_intent
+
+- name: Refuse to recreate a cluster with an interrupted repository rotation
+  ansible.builtin.assert:
+    that: not ai_sdlc_rotation_intent.stat.exists
+    fail_msg: >-
+      A repository rotation of {{ ai_sdlc_cluster }} is interrupted; resume it with
+      ./install.sh repository rotate --resume before recreating the cluster.
+    quiet: true
+
 - name: Require the destructive-step confirmation
   ansible.builtin.assert:
     that: ai_sdlc_confirm_destroy == ai_sdlc_cluster

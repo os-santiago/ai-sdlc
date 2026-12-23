@@ -70,7 +70,11 @@ import project_install
 VERSION = 'ai-sdlc.repository-rotation/v1'
 BINDING_VERSION = 'ai-sdlc.repository-binding/v1'
 HOME_VERSION = 'ai-sdlc.repository-home/v1'
-PHASES = ('validate', 'snapshot', 'drain', 'credentials', 'identities', 'upgrade', 'verify')
+PHASES = ('validate', 'snapshot', 'drain', 'credentials', 'identities', 'upgrade', 'disconnect', 'verify')
+# A rotation that leaves the home repository keeps it connected (the
+# installation returns to it); every other departing repository is
+# disconnected once the target's connection is recorded.
+FROM_HOME_PHASES = tuple(phase for phase in PHASES if phase != 'disconnect')
 DONE = 'done'
 NAMESPACE = 'ai-sdlc-runtime'
 RELEASE = 'ai-sdlc'
@@ -83,12 +87,26 @@ EVAL_PREFIX = 'ai-sdlc-eval-'
 SERVED_ANNOTATION = 'ai-sdlc.io/served-repository'
 ROTATION_ANNOTATION = 'ai-sdlc.io/repository-rotation'
 CONNECTION_VERSION = 'ai-sdlc.repository-connection/v1'
+DISCONNECT_VERSION = 'ai-sdlc.repository-disconnect/v1'
+BINDING_INSPECTION_VERSION = 'ai-sdlc.repository-binding-inspection/v1'
+SERVED_VERSION = 'ai-sdlc.repository-served/v1'
+STATUS_VERSION = 'ai-sdlc.repository-status/v1'
+MAX_STATUS_ROTATIONS = 10
+# The stranding reasons a rotation can cause (a configuration the
+# publication no longer meets); a restored binding clears them. 'retried'
+# is not one: a newer generation replaced that publication.
+CONFIGURATION_STRANDINGS = ('authority', 'intake', 'execution-profile', 'review-profile', 'review-configuration', 'recipe')
+# How long a restore waits for the home repository's configuration
+# strandings to clear (the release manager's next observations).
+STRANDING_CLEAR_SECONDS = 600
+STRANDING_POLL_SECONDS = 10
 ACTOR = 'repository-rotate'
 INTENT = 'repository-rotation.json'
 LOCK = 'repository-rotation.lock'
 HOME = 'repository-home.json'
 BINDINGS = 'repository-bindings'
 HISTORY = 'repository-rotations'
+SERVED = 'repository-served.json'
 MAX_STATE_BYTES = 1024 * 1024
 DEPLOYMENTS = ('intake', 'admission-controller', 'orchestrator', 'worker', 'release-manager', 'relay')
 REFUSED_PLATFORMS = {'konflux': 'a Konflux installation is the reviewed Saferus build scope: it does not rotate'}
@@ -432,20 +450,125 @@ def residual(dropped):
     return notes
 
 
-def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DEFAULT_TIMEOUT_SECONDS):
+def binding_path(state, repository_):
+    return Path(state) / BINDINGS / (binding_name(repository_) + '.json')
+
+
+def restore_manifest_path(state, home):
+    return Path(state) / BINDINGS / 'manifests' / (binding_name(home) + '.restore.project.json')
+
+
+def archived(state):
+    """The archived rotations of this installation, oldest first."""
+    directory = Path(state) / HISTORY
+    records = []
+    if directory.is_dir():
+        for path in sorted(directory.glob('*.json')):
+            record = read_state(path)
+            if isinstance(record, dict) and isinstance(record.get('plan'), dict):
+                records.append(record)
+    return sorted(records, key=lambda record: str(record.get('finishedAt', '')))
+
+
+def home_binding(adapter, home, uid):
+    """The recorded binding of the home repository (phase 1 of the rotation
+    that left it) and that rotation's archived intent, or Refused. The file
+    must be the one that rotation recorded (its digest), complete, and of
+    this cluster."""
+    path = binding_path(adapter.state, home)
+    binding = read_state(path)
+    if (not isinstance(binding, dict) or binding.get('version') != BINDING_VERSION or binding.get('repository') != home
+            or binding.get('clusterUID') != uid):
+        raise Refused('No recorded binding of the home repository ' + home + ' to restore')
+    sha = digest(binding)
+    left = [record for record in archived(adapter.state)
+            if record['plan'].get('source', {}).get('repository') == home
+            and record.get('completed', {}).get('snapshot', {}).get('path') == str(path)
+            and record['completed']['snapshot'].get('sha256') == sha]
+    if not left:
+        raise Refused('The recorded home binding does not match the rotation that recorded it; it cannot be restored')
+    authority, intake, project = binding.get('authority'), binding.get('intake'), binding.get('project')
+    if (not isinstance(authority, dict) or not isinstance(intake, dict) or not isinstance(project, dict)
+            or not isinstance(authority.get('policyJSON'), str) or text_digest(authority['policyJSON']) != authority.get('policySHA256')
+            or not DIGEST.fullmatch(str(authority.get('projectSHA256')))
+            or not isinstance(project.get('manifestJSON'), str) or not project['manifestJSON']
+            or text_digest(project['manifestJSON']) != project.get('manifestSHA256')
+            or not isinstance(intake.get('configJSON'), str) or not intake['configJSON']
+            or text_digest(intake['configJSON']) != intake.get('configSHA256')):
+        raise Refused('The recorded home binding is incomplete; it cannot be restored byte for byte')
+    return path, binding, left[-1]
+
+
+def recorded_binding(restored):
+    """The home binding a restore plan named, refused unless unchanged."""
+    binding = read_state(restored['binding'])
+    if not isinstance(binding, dict) or digest(binding) != restored['bindingSHA256']:
+        raise Refused('The recorded home binding changed since the plan')
+    return binding
+
+
+def project_config_name(manifest_sha256):
+    """The chart's project ConfigMap name (projectConfigName): named by the
+    manifest JSON's digest."""
+    return RELEASE + '-project-' + manifest_sha256[:12]
+
+
+def restore_checks(adapter, home, uid, live, account):
+    """--restore, read-only: the home binding to return to, and the
+    refusals that keep a restore from changing anything it cannot reproduce
+    byte for byte. The policy keeps its keys, environment and version from
+    the live one; its grants, autonomy and freeze follow the configuration,
+    so the configuration and installer arguments must be the ones the
+    installation left home with; the intake configuration follows the
+    repository and the credentials' account."""
+    import install
+    path, binding, left = home_binding(adapter, home, uid)
+    if left['plan'].get('configurationSHA256') != adapter.configuration or \
+            left['plan'].get('variant', {}).get('extra') != list(adapter.extra):
+        raise Refused('Restore with the configuration and installer arguments the installation left home with')
+    recorded = json.loads(binding['authority']['policyJSON'])
+    if not isinstance(recorded, dict) or recorded.get('repository') != home \
+            or recorded.get('projectSHA256') != binding['authority']['projectSHA256']:
+        raise Refused('The recorded home binding is incomplete; it cannot be restored byte for byte')
+    kept = ('version', 'environment', 'keys')
+    differing = [key for key in kept if live['policy'].get(key) != recorded.get(key)]
+    if differing:
+        raise Refused('The restore would not reproduce the home authority policy (the installed ' + ', '.join(differing)
+                      + ' differ from the recorded home binding)')
+    if account.get('actorID') is None or text_digest(install.intake_config_json(home, account['actorID'])) != \
+            binding['intake']['configSHA256']:
+        raise Refused('The restore would not reproduce the home intake configuration (its account or reviewed intake '
+                      'policy changed since the installation left home)')
+    return {'binding': str(path), 'bindingSHA256': digest(binding), 'leftWith': left['planDigest'],
+            'policySHA256': binding['authority']['policySHA256'], 'projectSHA256': binding['authority']['projectSHA256'],
+            'intakeSHA256': binding['intake']['configSHA256'], 'manifestSHA256': binding['project']['manifestSHA256'],
+            'projectConfigMap': project_config_name(binding['project']['manifestSHA256'])}, binding
+
+
+def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DEFAULT_TIMEOUT_SECONDS, restore=False):
     """The rotation plan, read-only: every refusal that needs no change is
-    made here, and the plan's digest is the --confirm token."""
+    made here, and the plan's digest is the --confirm token. restore: return
+    to the recorded home binding byte for byte (target and manifest come
+    from it), or refuse."""
     if adapter.platform in REFUSED_PLATFORMS:
         raise Refused('Repository rotation is refused on ' + adapter.platform + ': ' + REFUSED_PLATFORMS[adapter.platform])
     if adapter.options.get('--build-bundle') not in (None, False):
         raise Refused('Repository rotation is refused with a build bundle: ' + install_rotation.RULES[3].reason)
-    target = repository(target)
+    if type(restore) is not bool or (restore and (target is not None or manifest_path is not None)):
+        raise Refused('--restore takes no --to and no --project-manifest: it returns to the recorded home binding')
+    if not restore:
+        target = repository(target)
     if type(park) is not bool or type(timeout) is not int or not 1 <= timeout <= repository_drain.MAX_TIMEOUT_SECONDS:
         raise Refused('Invalid drain bounds')
     uid = cluster_uid(adapter)
     live = live_binding(adapter, uid)
     source = repository(live['policy']['repository'])
     home = home_of(adapter, source)
+    if restore:
+        target = home
+    elif target == home and source != home:
+        raise Refused('Returning to the home repository is ./install.sh repository rotate --restore: it restores the '
+                      'recorded home binding byte for byte')
     if not allowed(source, home):
         raise Refused('The installation serves ' + source + ', which is outside the rotation allowlist of ' + home)
     if not allowed(target, home):
@@ -464,18 +587,36 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     # installation.
     if adapter.options.get('--profile', install_options.BY_FLAG['--profile'].value) != 'verification':
         raise Refused('Repository rotation needs the verification profile: a project manifest is only accepted with it')
-    try:
-        manifest = project_install.load(manifest_path, target)
-    except ValueError as error:
-        raise Refused(str(error)) from None
+    restored = None
+    if restore:
+        account = check_account(adapter, uid, target, source)
+        restored, binding = restore_checks(adapter, home, uid, live, account)
+        manifest_path = restore_manifest_path(adapter.state, home)
+        with tempfile.TemporaryDirectory() as scratch:
+            candidate = Path(scratch) / 'home.project.json'
+            candidate.write_text(binding['project']['manifestJSON'])
+            try:
+                manifest = project_install.load(candidate, target)
+            except ValueError as error:
+                raise Refused('The recorded home manifest is not a valid project manifest: ' + str(error)) from None
+            # The variant reads the manifest file: the candidate stands in
+            # for the path phase 1 writes (--project-manifest is compared
+            # without its path).
+            document, variant = adapter.variant(target, candidate.resolve(), home)
+    else:
+        try:
+            manifest = project_install.load(manifest_path, target)
+        except ValueError as error:
+            raise Refused(str(error)) from None
     if target == home and adapter.options.get('--delivery') and not project_install.has_delivery(manifest):
         raise Refused('Delivery is enabled but the target manifest has no delivery section')
     reader = source_reader_repository(adapter, uid)
     if reader is not None and reader != target:
         raise Refused('The source read credential Secret ' + SOURCE_READER + ' belongs to another repository; replace '
                       'it with one for ' + target + ' (or remove it) before rotating')
-    account = check_account(adapter, uid, target, source)
-    document, variant = adapter.variant(target, Path(manifest_path).resolve(), home)
+    if not restore:
+        account = check_account(adapter, uid, target, source)
+        document, variant = adapter.variant(target, Path(manifest_path).resolve(), home)
     if target != home and any(variant.options.get(flag) not in (None, False) for flag in install_rotation.DELIVERY_FLAGS):
         raise Refused('Delivery settings never cross repositories')
     ruleset = existing_ruleset(manifest) if _merge(variant.options) else None
@@ -487,13 +628,17 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
             'ruleset': ({'action': 'adopt', 'id': ruleset} if ruleset else {'action': 'create'}) if _merge(variant.options)
             else {'action': 'none'},
             'account': account,
-            'variant': {'options': {flag: plain(value) for flag, value in sorted(variant.options.items())},
+            # The manifest flag names the plan's manifest path (a restore's
+            # variant read a temporary copy): the --confirm token is stable.
+            'variant': {'options': {flag: (str(Path(manifest_path).resolve()) if flag == '--project-manifest' else
+                                           plain(value)) for flag, value in sorted(variant.options.items())},
                         'dropped': sorted(variant.dropped), 'extra': list(adapter.extra)},
             'delivery': ('kept' if variant.options.get('--delivery') else
                          'dropped' if adapter.options.get('--delivery') else 'off'),
             'residual': residual(variant.dropped),
             'drain': {'parkAwaitingMerge': park, 'timeoutSeconds': timeout},
-            'phases': list(PHASES)}
+            'restore': restored,
+            'phases': list(FROM_HOME_PHASES if source == home else PHASES)}
 
 
 # --- phases -----------------------------------------------------------------------
@@ -519,6 +664,11 @@ def phase_validate(adapter, intent, context):
     uid = cluster_uid(adapter)
     if uid != plan_['clusterUID']:
         raise Refused('Cluster identity changed since the plan')
+    if plan_.get('restore'):
+        # The home manifest is the recorded one, written from the binding
+        # the plan named (unchanged since).
+        binding = recorded_binding(plan_['restore'])
+        write_state(Path(plan_['manifest']['path']), json.loads(binding['project']['manifestJSON']))
     manifest = project_install.load(plan_['manifest']['path'], target)
     if manifest_digest(manifest) != plan_['manifest']['sha256']:
         raise Refused('The target manifest changed since the plan')
@@ -601,7 +751,9 @@ def phase_snapshot(adapter, intent, context):
     binding = {'version': BINDING_VERSION, 'repository': source, 'clusterUID': uid,
                'authority': {'policyJSON': live['policyJSON'], 'policySHA256': text_digest(live['policyJSON']),
                              'projectSHA256': live['policy'].get('projectSHA256', '')},
-               'project': {'manifestSHA256': text_digest(project) if project else ''},
+               # The installed project manifest (public configuration): a
+               # restore installs exactly this document again.
+               'project': {'manifestSHA256': text_digest(project) if project else '', 'manifestJSON': project},
                'intake': {'configJSON': intake, 'configSHA256': text_digest(intake) if intake else ''},
                'mergeReceipt': receipt if isinstance(receipt, dict) and receipt.get('repository') == source else None,
                # References only: name, version, scope and account; never a value.
@@ -617,7 +769,8 @@ def migrator(adapter, operation, payload):
     """One call of the pinned migrator with the database connection on
     private stdin. Its output is parsed, its stderr never shown: only the
     permanent identity refusal is told apart."""
-    if operation not in ('inspect-repository-quiescence', 'record-repository-connection'):
+    if operation not in ('inspect-repository-quiescence', 'record-repository-connection', 'disconnect-repository',
+                         'inspect-repository-binding'):
         raise Refused('Unsupported migrator operation')
     values = helm_values(adapter)
     image = str((values.get('image') or {}).get('repository', '')) + '@' + str((values.get('migrator') or {}).get('digest', ''))
@@ -636,6 +789,11 @@ def migrator(adapter, operation, payload):
         if operation == 'inspect-repository-quiescence' and result.stderr.rstrip().endswith(': maintenance-identity'):
             raise repository_drain.InspectionDenied('The repository quiescence inspection is denied for the database '
                                                     'identity (maintenance-identity); the drain cannot succeed')
+        if operation == 'disconnect-repository' and result.stderr.rstrip().endswith(': served'):
+            raise Refused('The departing repository is still the one the installation serves; it is disconnected only '
+                          'after the target connection is recorded')
+        if operation == 'disconnect-repository' and result.stderr.rstrip().endswith(': busy'):
+            raise Refused('The departing repository has work in flight again; drain it, then resume')
         raise ValueError('The migrator refused ' + operation)
     if len(result.stdout) > 65536:
         raise ValueError('The migrator output exceeds its bound')
@@ -718,6 +876,69 @@ def phase_install(adapter, intent, context):
             'policySHA256': text_digest(live['policyJSON'])}
 
 
+def phase_disconnect(adapter, intent, context):
+    """The departing repository (never the home one) is disconnected once the
+    target's connection is recorded: its remaining work ends terminally and
+    the disconnect is recorded (store.DisconnectRepository, as the
+    maintenance identity). Its binding is the one phase 1 recorded."""
+    plan_ = intent['plan']
+    departing = plan_['source']['repository']
+    if departing == plan_['home']:
+        raise Refused('The home repository is never disconnected')
+    snapshot = intent['completed']['snapshot']
+    binding = read_state(snapshot['path'])
+    if not isinstance(binding, dict) or digest(binding) != snapshot['sha256'] or binding.get('repository') != departing:
+        raise Refused('The departing repository\'s recorded binding changed since phase 1')
+    with adapter.database() as url:
+        report = migrator(adapter, 'disconnect-repository', {
+            'databaseURL': url, 'policyJSON': binding['authority']['policyJSON'],
+            'intakeConfigJSON': binding['intake']['configJSON'], 'actor': ACTOR,
+            'reason': 'repository rotate ' + departing + ' -> ' + plan_['target'] + ' plan ' + intent['planDigest'][:16]})
+    counts = ('workItems', 'executions', 'strandings', 'staleIntents')
+    if (not isinstance(report, dict) or report.get('version') != DISCONNECT_VERSION or report.get('state') != 'disconnected'
+            or report.get('repository') != departing
+            or report.get('projectSHA256') != binding['authority']['projectSHA256']
+            or not all(type(report.get(key)) is int and report[key] >= 0 for key in counts)):
+        raise Refused('The departing repository\'s disconnect was not recorded')
+    return {'repository': departing, **{key: report[key] for key in counts}}
+
+
+def inspect_binding(adapter, repository_, intake_json):
+    with adapter.database() as url:
+        report = migrator(adapter, 'inspect-repository-binding',
+                          {'databaseURL': url, 'repository': repository_, 'intakeConfigJSON': intake_json})
+    if (not isinstance(report, dict) or report.get('version') != BINDING_INSPECTION_VERSION
+            or report.get('repository') != repository_ or not isinstance(report.get('stranded'), dict)
+            or not isinstance(report.get('cursor'), dict) or not isinstance(report.get('connections'), list)):
+        raise Refused('The repository binding inspection is unreadable')
+    return report
+
+
+def restored_home(adapter, intent, context):
+    """A restore's last check, once intake runs again: the home repository's
+    intake cursor for the restored configuration exists (the intake resumes
+    from it, not from the start), and its configuration strandings clear
+    (the restored binding is the one they were generated for)."""
+    plan_ = intent['plan']
+    binding = recorded_binding(plan_['restore'])
+    sleep = context.get('sleep', __import__('time').sleep)
+    clock = context.get('clock', __import__('time').monotonic)
+    deadline = clock() + context.get('strandingSeconds', STRANDING_CLEAR_SECONDS)
+    while True:
+        report = inspect_binding(adapter, plan_['target'], binding['intake']['configJSON'])
+        if report['cursor'].get('present') is not True:
+            raise Refused('The home repository\'s intake cursor for the restored configuration is missing: its intake '
+                          'would start over')
+        stranded = {reason: report['stranded'].get(reason, 0) for reason in CONFIGURATION_STRANDINGS
+                    if report['stranded'].get(reason, 0)}
+        if not stranded:
+            return {'intakeCursor': 'resumed', 'strandingsCleared': True}
+        if clock() >= deadline:
+            raise Refused('The home repository still has stranded publications after the restore ('
+                          + ', '.join('%s %d' % item for item in sorted(stranded.items())) + '); resume to check again')
+        sleep(STRANDING_POLL_SECONDS)
+
+
 def rolled_out(adapter):
     for name in DEPLOYMENTS:
         resource = read_resource(adapter, 'deployment', 'ai-sdlc-' + name)
@@ -739,6 +960,14 @@ def phase_verify(adapter, intent, context):
             or live['annotations'].get(SERVED_ANNOTATION) != target
             or live['annotations'].get(ROTATION_ANNOTATION) != intent['planDigest']):
         raise Refused('The runtime does not report the rotated revision')
+    restored = plan_.get('restore')
+    if restored:
+        binding = recorded_binding(restored)
+        intake = (read_resource(adapter, 'configmap', INTAKE) or {}).get('data', {}).get('config.json', '')
+        project = (read_resource(adapter, 'configmap', restored['projectConfigMap']) or {}).get('data', {}).get('manifest.json', '')
+        if (live['policyJSON'] != binding['authority']['policyJSON'] or text_digest(intake) != restored['intakeSHA256']
+                or text_digest(project) != restored['manifestSHA256']):
+            raise Refused('The runtime does not serve the recorded home binding byte for byte')
     rolled_out(adapter)
     resumed = False
     if intent['completed']['snapshot']['intakePaused'] is False:
@@ -747,12 +976,15 @@ def phase_verify(adapter, intent, context):
             values['runtime']['intakePaused'] = False
             apply_values(adapter, values)
             resumed = True
-    return {'revision': upgraded['connection']['authorityRevision'], 'intakeResumed': resumed}
+    result = {'revision': upgraded['connection']['authorityRevision'], 'intakeResumed': resumed}
+    if restored:
+        result['home'] = restored_home(adapter, intent, context)
+    return result
 
 
 PHASE_FUNCTIONS = {'validate': phase_validate, 'snapshot': phase_snapshot, 'drain': phase_drain,
                    'credentials': phase_credentials, 'identities': phase_install, 'upgrade': phase_install,
-                   'verify': phase_verify}
+                   'disconnect': phase_disconnect, 'verify': phase_verify}
 
 
 def verify_credentials(adapter, intent):
@@ -771,35 +1003,56 @@ def verify_credentials(adapter, intent):
                       + plan_['target'] + ' before resuming')
 
 
+def utc_now():
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 def execute(adapter, intent, context=None):
-    """Run the intent's remaining phases, saving it after each."""
+    """Run the intent's remaining phases (its plan's), saving it after each."""
     context = context or {}
+    phases = intent['plan']['phases']
+    if tuple(phases) not in (PHASES, FROM_HOME_PHASES):
+        raise Refused('Unsupported rotation phases')
     while intent['phase'] != DONE:
         phase = intent['phase']
-        print('repository rotate: phase %d %s' % (PHASES.index(phase), phase), file=sys.stderr, flush=True)
+        print('repository rotate: phase %d %s' % (phases.index(phase), phase), file=sys.stderr, flush=True)
         if 'credentials' in intent['completed']:
             verify_credentials(adapter, intent)
         if phase in ('identities', 'upgrade'):
-            result = PHASE_FUNCTIONS[phase](adapter, intent, context)
-            intent['completed']['upgrade'] = result
-            intent['phase'] = 'verify'
+            # Phases 4 and 5 are one installer run.
+            intent['completed']['upgrade'] = PHASE_FUNCTIONS[phase](adapter, intent, context)
+            following = phases[phases.index('upgrade') + 1]
         else:
             intent['completed'][phase] = PHASE_FUNCTIONS[phase](adapter, intent, context)
-            intent['phase'] = PHASES[PHASES.index(phase) + 1] if phase != 'verify' else DONE
+            following = phases[phases.index(phase) + 1] if phase != phases[-1] else DONE
+        intent['phase'] = following
         save(adapter, intent)
+    intent['finishedAt'] = utc_now()
     history = private_dir(Path(adapter.state) / HISTORY)
     write_state(history / (intent['planDigest'] + '.json'), intent)
+    # What the installation serves now, for the installer's early refusal of
+    # a run for another repository (local_gate).
+    write_state(Path(adapter.state) / SERVED, {'version': SERVED_VERSION, 'repository': intent['plan']['target'],
+                                                'planDigest': intent['planDigest']})
     os.unlink(Path(adapter.state) / INTENT)
-    return {'version': VERSION, 'rotated': True, 'source': intent['plan']['source']['repository'],
-            'target': intent['plan']['target'], 'planDigest': intent['planDigest'],
-            'revision': intent['completed']['verify']['revision'],
-            'intakeResumed': intent['completed']['verify']['intakeResumed'],
-            'drain': {key: intent['completed']['drain'].get(key) for key in ('quiescent', 'parkedAwaitingMerge')}}
+    result = {'version': VERSION, 'rotated': True, 'source': intent['plan']['source']['repository'],
+              'target': intent['plan']['target'], 'planDigest': intent['planDigest'],
+              'revision': intent['completed']['verify']['revision'],
+              'intakeResumed': intent['completed']['verify']['intakeResumed'],
+              'drain': {key: intent['completed']['drain'].get(key) for key in ('quiescent', 'parkedAwaitingMerge')}}
+    if 'disconnect' in intent['completed']:
+        result['disconnected'] = intent['completed']['disconnect']
+    if intent['plan'].get('restore'):
+        result['restored'] = {key: intent['plan']['restore'][key] for key in ('policySHA256', 'intakeSHA256', 'projectConfigMap')}
+        result['home'] = intent['completed']['verify']['home']
+    return result
 
 
 def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume=False, park=False,
-           timeout=repository_drain.DEFAULT_TIMEOUT_SECONDS, context=None):
-    """The command: the plan, or the confirmed (or resumed) rotation."""
+           timeout=repository_drain.DEFAULT_TIMEOUT_SECONDS, context=None, restore=False):
+    """The command: the plan, or the confirmed (or resumed) rotation.
+    restore: return to the recorded home binding (target and manifest None)."""
     if show_plan and (confirm is not None or resume):
         raise Refused('--plan is read-only; it takes no --confirm or --resume')
     with rotation_lock(adapter.state):
@@ -809,7 +1062,10 @@ def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume
                           + intent['phase'] + ') must be resumed first: --resume --confirm ' + intent['planDigest'])
         if intent is not None:
             plan_ = intent['plan']
-            if (repository(target) != plan_['target'] or str(Path(manifest_path).resolve()) != plan_['manifest']['path']
+            if (restore != bool(plan_.get('restore'))
+                    or (not restore and (repository(target) != plan_['target']
+                                         or str(Path(manifest_path).resolve()) != plan_['manifest']['path']))
+                    or (restore and (target is not None or manifest_path is not None))
                     or adapter.configuration != plan_['configurationSHA256'] or list(adapter.extra) != plan_['variant']['extra']
                     or park != plan_['drain']['parkAwaitingMerge'] or timeout != plan_['drain']['timeoutSeconds']):
                 raise Refused('The resumed rotation must use the same inputs as its plan')
@@ -818,13 +1074,14 @@ def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume
             return execute(adapter, intent, context)
         if resume:
             raise Refused('No interrupted repository rotation to resume')
-        planned = plan(adapter, target, manifest_path, park, timeout)
+        planned = plan(adapter, target, manifest_path, park, timeout, restore)
         token = digest(planned)
         if show_plan:
             return {'plan': planned, 'confirm': token}
         if confirm != token:
             raise Refused('The plan-digest token does not match the current plan; review it again with --plan')
-        intent = {'version': VERSION, 'planDigest': token, 'plan': planned, 'phase': PHASES[0], 'completed': {}}
+        intent = {'version': VERSION, 'planDigest': token, 'plan': planned, 'phase': planned['phases'][0], 'completed': {},
+                  'startedAt': utc_now()}
         save(adapter, intent)
         return execute(adapter, intent, context)
 
@@ -841,6 +1098,7 @@ class Rotation:
         self.source, self.target, self.home = plan_['source']['repository'], plan_['target'], plan_['home']
         self.source_project = plan_['source']['projectSHA256']
         self.manifest_sha256 = intent['completed']['validate']['manifestSHA256']
+        self.restore = plan_.get('restore')
 
     def allows_scope(self, policy, repository_, environment):
         """The one scope change a rotation makes: the policy's repository
@@ -855,13 +1113,35 @@ class Rotation:
                 and manifest.get('repository') == self.target and manifest_digest(manifest) == self.manifest_sha256)
 
     def identities(self, policy_json):
-        """Phase 4 is done: record the rotated policy's digest."""
+        """Phase 4 is done: record the rotated policy's digest. A restore
+        accepts only the recorded home policy, byte for byte, before Helm
+        changes anything."""
         policy = json.loads(policy_json)
         if policy.get('repository') != self.target:
             raise Refused('The configured identities do not serve the rotation target')
+        if self.restore and policy_json != recorded_binding(self.restore)['authority']['policyJSON']:
+            raise Refused('The restored authority policy is not byte-identical to the recorded home binding; nothing '
+                          'was upgraded')
         self.intent['completed']['identities'] = {'policySHA256': text_digest(policy_json), 'repository': self.target}
         self.intent['phase'] = 'upgrade'
         write_state(self.state / INTENT, self.intent)
+
+    def release(self, values):
+        """The values the installer is about to upgrade the release with
+        (intake paused). A restore accepts only the recorded home intake
+        configuration and project manifest, byte for byte, so the project
+        ConfigMap keeps its name and the intake its cursor."""
+        values.setdefault('runtime', {})['intakePaused'] = True
+        if not self.restore:
+            return
+        intake = (values.get('intake') or {}).get('configJSON')
+        project = (values.get('project') or {}).get('manifestJSON')
+        if not isinstance(intake, str) or text_digest(intake) != self.restore['intakeSHA256']:
+            raise Refused('The restored intake configuration is not byte-identical to the recorded home binding; nothing '
+                          'was upgraded')
+        if not isinstance(project, str) or text_digest(project) != self.restore['manifestSHA256']:
+            raise Refused('The restored project manifest is not byte-identical to the recorded home binding; nothing '
+                          'was upgraded')
 
 
 def lock_held(state):
@@ -889,6 +1169,29 @@ def refuse_interrupted(state):
         raise Refused('A repository rotation is interrupted (plan ' + intent['planDigest'] + ', phase '
                       + intent['phase'] + '); resume it: ./install.sh repository rotate --resume --confirm '
                       + intent['planDigest'])
+
+
+def served_repository(state):
+    """The repository the last finished rotation left the installation
+    serving, or None before any rotation."""
+    record = read_state(Path(state) / SERVED)
+    if record is None:
+        return None
+    if not isinstance(record, dict) or set(record) != {'version', 'repository', 'planDigest'} or record['version'] != SERVED_VERSION:
+        raise Refused('Invalid served repository record: ' + str(Path(state) / SERVED))
+    return repository(record['repository'])
+
+
+def refuse_other_repository(state, repository_):
+    """After a rotation, an installer run for another repository than the
+    one served is refused before any effect (its scope check would refuse it
+    only after it reached the identities), with the way back."""
+    served = served_repository(state)
+    if served is not None and repository_ is not None and repository_ != served:
+        home = recorded_home(state)
+        raise Refused('The installation serves ' + served + ' (repository rotate), not ' + repository_ + '; '
+                      + ('return home with ./install.sh repository rotate --restore'
+                         if repository_ == home else 'rotate it with ./install.sh repository rotate'))
 
 
 def writing_gate(state, stack):
@@ -932,6 +1235,7 @@ def local_gate(state, args, stack=None):
             if stack is None:
                 raise Refused('A command that changes the installation runs under the rotation gate')
             writing_gate(state, stack)
+            refuse_other_repository(state, getattr(args, 'repository', None))
         return None
     intent = read_intent(state)
     if not lock_held(state):
@@ -950,9 +1254,11 @@ def local_gate(state, args, stack=None):
 # --- the local front door (thin overlay) ------------------------------------------
 
 def add_arguments(parser):
-    parser.add_argument('--to', required=True, help='The repository to serve: the recorded home repository or '
-                        'OWNER/ai-sdlc-eval-* of the home owner')
-    parser.add_argument('--project-manifest', required=True, type=Path, help='The target\'s reviewed project manifest')
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--to', help='The evaluation repository to serve: OWNER/ai-sdlc-eval-* of the home owner')
+    target.add_argument('--restore', action='store_true', help='Return to the recorded home binding byte for byte (or '
+                        'refuse) and disconnect the departing repository')
+    parser.add_argument('--project-manifest', type=Path, help='With --to: the target\'s reviewed project manifest')
     parser.add_argument('--plan', action='store_true', help='Print the plan and its --confirm token; read-only')
     parser.add_argument('--confirm', help='The plan digest --plan printed')
     parser.add_argument('--resume', action='store_true', help='Resume an interrupted rotation (with its --confirm)')
@@ -960,6 +1266,68 @@ def add_arguments(parser):
                         help='Let publications awaiting merge stay open (they resume when the repository is served again)')
     parser.add_argument('--drain-timeout', type=int, default=repository_drain.DEFAULT_TIMEOUT_SECONDS,
                         help='Seconds the drain waits for quiescence (1 to %d)' % repository_drain.MAX_TIMEOUT_SECONDS)
+
+
+def binding_summary(state, served=None):
+    """What the installation's local state records about its repository
+    binding (no cluster access): the served repository (as given, from the
+    installed policy), the recorded home, an interrupted rotation, and the
+    newest finished rotations. Public names and digests only."""
+    try:
+        home = recorded_home(state)
+    except Refused:
+        home = 'unreadable'
+    try:
+        intent = read_intent(state)
+    except Refused:
+        intent = {'planDigest': 'unreadable', 'phase': 'unreadable', 'plan': {}}
+    interrupted = None
+    if intent is not None:
+        interrupted = {'planDigest': intent['planDigest'], 'phase': intent['phase'],
+                       'source': intent['plan'].get('source', {}).get('repository'), 'target': intent['plan'].get('target'),
+                       'restore': bool(intent['plan'].get('restore'))}
+    rotations = []
+    try:
+        records = archived(state)
+    except Refused:
+        records = []
+    for record in records[-MAX_STATUS_ROTATIONS:]:
+        rotations.append({'planDigest': record.get('planDigest'), 'source': record['plan'].get('source', {}).get('repository'),
+                          'target': record['plan'].get('target'), 'restore': bool(record['plan'].get('restore')),
+                          'startedAt': record.get('startedAt'), 'finishedAt': record.get('finishedAt'),
+                          'disconnected': (record.get('completed', {}).get('disconnect') or {}).get('repository')})
+    return {'served': served, 'home': home, 'interrupted': interrupted, 'rotations': rotations}
+
+
+def repository_status(adapter):
+    """./install.sh repository status: the bound repository (the installed
+    policy, its digests and the serving annotation), the local rotation
+    record (binding_summary) and the database's connection history, newest
+    first, with the served repository's intake cursor and strandings.
+    Read-only."""
+    uid = cluster_uid(adapter)
+    live = live_binding(adapter, uid)
+    served = repository(live['policy']['repository'])
+    intake = (read_resource(adapter, 'configmap', INTAKE) or {}).get('data', {}).get('config.json', '')
+    summary = binding_summary(adapter.state, served)
+    result = {'version': STATUS_VERSION, 'cluster': adapter.cluster, **summary,
+              'policySHA256': text_digest(live['policyJSON']), 'projectSHA256': live['policy'].get('projectSHA256', ''),
+              'intakeSHA256': text_digest(intake) if intake else '',
+              'servedAnnotation': live['annotations'].get(SERVED_ANNOTATION)}
+    if intake:
+        report = inspect_binding(adapter, served, intake)
+        result.update(connections=report['connections'], intakeCursor=report['cursor'], stranded=report['stranded'])
+    return result
+
+
+def run_from_args(adapter, args, context=None):
+    """The rotate command of a front door's parsed arguments (add_arguments)."""
+    if args.restore and args.project_manifest is not None:
+        raise Refused('--restore takes no --project-manifest: it installs the recorded home manifest')
+    if not args.restore and args.project_manifest is None:
+        raise Refused('--to needs --project-manifest: the target\'s reviewed project manifest')
+    return rotate(adapter, None if args.restore else args.to, args.project_manifest, args.confirm, args.plan, args.resume,
+                  args.park_awaiting_merge, args.drain_timeout, context=context, restore=args.restore)
 
 
 def report(result):
@@ -1076,11 +1444,19 @@ def local_adapter(config_path, extra=()):
                    install.run, database(kubectl), variant, run_installer, tuple(extra))
 
 
+USAGE = ('Usage: ./install.sh repository rotate --config LOCAL.json (--to OWNER/NAME --project-manifest FILE | --restore) '
+         '[--plan | --confirm TOKEN [--resume]] [-- INSTALLER-ARGS], or ./install.sh repository status --config LOCAL.json')
+
+
 def main(argv=None):
     selected = list(sys.argv[1:] if argv is None else argv)
-    if not selected or selected[0] != 'rotate':
-        raise ValueError('Usage: ./install.sh repository rotate --config LOCAL.json --to OWNER/NAME '
-                         '--project-manifest FILE [--plan | --confirm TOKEN [--resume]] [-- INSTALLER-ARGS]')
+    if not selected or selected[0] not in ('rotate', 'status'):
+        raise ValueError(USAGE)
+    if selected[0] == 'status':
+        parser = argparse.ArgumentParser(prog='install.sh repository status', description=repository_status.__doc__.split('\n')[0])
+        parser.add_argument('--config', type=Path, required=True, help='The installation\'s reviewed LocalInstallation JSON')
+        args = parser.parse_args(selected[1:])
+        return report(repository_status(local_adapter(args.config)))
     selected = selected[1:]
     extra = []
     if '--' in selected:
@@ -1097,5 +1473,4 @@ def main(argv=None):
         # Refused before the plan: the installer run (phase 4) would refuse it
         # after the drain.
         raise Refused('Publication and merge need the GitHub CLI credential path: add -- --github-auth gh-cli')
-    return report(rotate(adapter, args.to, args.project_manifest, args.confirm, args.plan, args.resume,
-                         args.park_awaiting_merge, args.drain_timeout))
+    return report(run_from_args(adapter, args))

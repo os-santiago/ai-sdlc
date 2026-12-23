@@ -437,6 +437,34 @@ against the policy digest phase 4 recorded, because `DisconnectRepository` later
 trusts the newest `connected` row to know which repository is served. Any
 refusal is the single message `repository connection denied`.
 
+`repository rotate` disconnects the departing repository (never the home
+one) once the target's connection is recorded, with the departing binding
+the rotation recorded before it changed anything:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","policyJSON":"...","intakeConfigJSON":"...","actor":"repository-rotate","reason":"..."}' | migrator disconnect-repository
+```
+
+It validates the documents as `record-repository-connection` does and runs
+`DisconnectRepository`. Its refusals are `repository disconnect denied:
+served`, `repository disconnect denied: busy` and, for anything else,
+`repository disconnect denied`. Its report
+(`ai-sdlc.repository-disconnect/v1`) names the repository, its digests and
+the counts of work items failed, executions stopped, strandings dropped and
+intents recorded.
+
+A restore and `repository status` read a repository's binding without
+changing anything, as the maintenance identity in a read-only transaction:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","repository":"owner/name","intakeConfigJSON":"..."}' | migrator inspect-repository-binding
+```
+
+The report (`ai-sdlc.repository-binding-inspection/v1`) has the
+repository's `stranded` merge strandings by reason, whether its intake
+cursor for that configuration digest exists (and has a watermark), and the
+newest 20 `repository_connections` rows of the installation, newest first.
+
 Every connection change is one row in `repository_connections` (migration
 0092): the repository, `connected` or `disconnected`, the authority revision,
 project manifest digest and intake configuration digest it names, the actor,
