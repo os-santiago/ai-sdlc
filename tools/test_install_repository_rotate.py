@@ -2136,6 +2136,9 @@ class OpenShiftStatusAndContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'model'):
             self.main(['repository', 'rotate', '--config', str(self.path), '--to', TARGET, '--project-manifest',
                        str(self.manifest), '--plan'], rotate=lambda *a, **k: {})
+        # --abandon only reads too (#1686): the model a write needs is not required.
+        self.assertEqual(self.main(['repository', 'rotate', '--config', str(self.path), '--abandon', '--confirm', 'f' * 64],
+                                   abandon=lambda adapter, confirm: {'abandoned': True}), 0)
 
     def test_the_contract_check_skips_the_image_registry_prerequisite(self):
         # up's prerequisite, checked against a delivery registry the variant
