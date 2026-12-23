@@ -51,9 +51,34 @@ func TestStrandingInspectionRefusalEchoesNothing(t *testing.T) {
 		t.Fatal(e, out.String())
 	}
 	t.Setenv("DATABASE_URL", "")
-	for _, args := range [][]string{nil, {"owner/repo"}, {"owner/repo", "x"}} {
-		if e := runStrandingInspection(args, &out); e == nil || out.Len() != 0 {
-			t.Fatal("refused", args, e)
+	if e := runStrandingInspection([]string{"owner/repo"}, &out); e == nil || out.Len() != 0 {
+		t.Fatal("ran without a component credential", e)
+	}
+}
+
+type closingInspector struct{ fakeInspector }
+
+func (*closingInspector) Close() error { return nil }
+
+// Each precondition alone keeps the database closed: exactly one repository
+// argument, and a component credential.
+func TestStrandingInspectionPreconditions(t *testing.T) {
+	opened := 0
+	open := func(context.Context, string) (strandingStore, error) {
+		opened++
+		return &closingInspector{fakeInspector{report: store.StrandingInspection{Candidates: []int{}, Superseding: []int{}}}}, nil
+	}
+	var out bytes.Buffer
+	for _, args := range [][]string{nil, {}, {"owner/repo", "x"}} {
+		if e := runStrandingInspectionWith(args, "postgres://component", &out, open); e == nil || opened != 0 || out.Len() != 0 {
+			t.Fatal("wrong arguments opened the database", args, e, opened)
 		}
+	}
+	if e := runStrandingInspectionWith([]string{"owner/repo"}, "", &out, open); e == nil || opened != 0 || out.Len() != 0 {
+		t.Fatal("an empty credential opened the database", e, opened)
+	}
+	// Control: both met, the report is printed.
+	if e := runStrandingInspectionWith([]string{"owner/repo"}, "postgres://component", &out, open); e != nil || opened != 1 || out.Len() == 0 {
+		t.Fatal("the inspection did not run", e, opened)
 	}
 }

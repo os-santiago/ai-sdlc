@@ -632,21 +632,27 @@ change:
 1. lists the open pull requests of `install.repository` on publication
    branches (`ai-sdlc/issue-N-…`) with the operator's `gh` credential,
    read-only;
-2. asks the running release manager which of them it would strand. `up` runs
-   the release manager's read-only subcommand
+2. asks the running release manager which of them it would strand. This
+   happens only after `up` has proven that the cluster is the one the
+   installer state records, and before any change. `up` runs the release
+   manager's read-only subcommand
    `/component inspect-stranding-candidates OWNER/REPO` in its container with
-   `kubectl exec` (the installer identity's `pods/exec` in the runtime
-   namespace). The subcommand runs the store's own selection
-   (`store.InspectStrandingCandidates`, the same SQL the stranding journal
-   uses) as the release manager's database role in a read-only transaction,
-   and prints only counts and pull request numbers. The database credential
-   stays in the pod. `up` reads no Secret, creates no object and never echoes
-   the exec's output on failure. It runs the subcommand only in a ready pod
-   annotated `ai-sdlc.os-santiago.dev/stranding-inspection: "v1"`, because an
-   older image would start a second release manager instead of answering;
+   `kubectl exec`, using the credential `up` itself runs with: the operator
+   credential when `operatorCredential` is set, otherwise the configured
+   administrator kubeconfig. Either must allow `pods/exec` in the runtime
+   namespace. The subcommand runs the store's own selection
+   (`store.InspectStrandingCandidates`, built from the same SQL as the
+   stranding journal) as the release manager's database role, in a read-only
+   transaction, and prints only counts and pull request numbers. The
+   database credential stays in the pod. `up` reads no Secret, creates no
+   object and never echoes the exec's output on failure;
 3. splits the list into three groups:
    - **candidates**: publications of running work items. `up` refuses while
-     any is open, unless you pass `--accept-stranding`;
+     any is open, unless you pass `--accept-stranding`. A publication whose
+     merge request is still queued or claimed counts too: if that request
+     lapses with nothing sent (the upgrade's own release manager restart
+     drops its claim), the merge loop selects the publication again and the
+     configuration change strands it;
    - **superseding**: retried publications that the release manager closes
      whatever the upgrade
      ([retried publications](merge-controller.md#retried-publications));
@@ -668,6 +674,21 @@ Merge or close the candidates first, or acknowledge with
 and as a warning. A rerun that changes neither images nor configuration
 strands nothing, but `up` cannot tell that in advance, so it still asks for
 the acknowledgement when candidates exist.
+
+**Which pods are executed.** `up` runs the subcommand only in a ready,
+running pod that is not terminating and carries the annotation
+`ai-sdlc.os-santiago.dev/stranding-inspection: "v1"`. An older release
+manager image ignores arguments and would start a second release manager
+instead of answering. The annotation comes from the chart, not from the
+image: a chart from this release deployed with older release-manager image
+digests (an operator override of the image pins) carries the annotation
+although the image lacks the subcommand. Do not pin the release-manager
+image to a release older than the chart.
+
+The client gives the exec 45 seconds. If it times out, `up` falls back (see
+below), but the process in the container may run a little longer: it stops
+on its own 20-second deadline (a 10-second bound on its read-only
+transaction) and changes nothing.
 
 **Fallback.** If the release manager cannot answer, `up` cannot tell an
 orphan from a candidate. This happens when no release manager pod is ready,

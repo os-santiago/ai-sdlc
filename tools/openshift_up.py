@@ -4142,12 +4142,6 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
     require_files(config)
-    # Refused before any change (#1508): an upgrade strands the published
-    # pull requests of running work items still waiting for their merge.
-    # The release manager says which those are (#1674); read-only.
-    stranding = stranding_check(config, ownership_record(config) is not None,
-                                inspect=functools.partial(install_stranding_preflight.inspect, cluster.run,
-                                                          cluster.kubectl, RELEASE_NAMESPACE))
     check_route_ca(config)
     recover_previous_session(config)
     with validation_config(config) as checked:
@@ -4167,6 +4161,15 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
+    # Refused before any change (#1508): an upgrade strands the published
+    # pull requests of running work items still waiting for their merge.
+    # The release manager says which those are (#1674): asked only once the
+    # cluster is proven to be the recorded installation's, read-only. The
+    # steps above change nothing in the cluster (the installer's plan
+    # validation, the bridge check, local session recovery).
+    stranding = stranding_check(config, recorded is not None,
+                                inspect=functools.partial(install_stranding_preflight.inspect, cluster.run,
+                                                          cluster.kubectl, RELEASE_NAMESPACE))
     planned = plan_admin_group(cluster, config, cluster_uid) if admin_group(config) else None
     # Planned (and refused) before any Subscription, so a refusal changes nothing.
     kata_plan = (plan_kata(cluster, config, cluster_uid)

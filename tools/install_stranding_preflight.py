@@ -13,7 +13,11 @@ through a read-only subcommand of its image, executed in its running
 container with kubectl exec. The release manager's database credential stays
 in the pod; the installer reads no Secret and creates no object. Only a pod
 whose annotation says its image has the subcommand is ever executed: an
-older image would start a second release manager instead of answering.
+older image would start a second release manager instead of answering. The
+chart sets the annotation, so it holds only while the release-manager image
+is not pinned older than the chart (docs/operations/openshift.md). A
+publication whose merge request is still queued or claimed is a candidate:
+the request may lapse unsent and the publication be stranded.
 
 Shared by every install mode: a front door supplies its kubectl prefix and
 runner; classify() is pure.

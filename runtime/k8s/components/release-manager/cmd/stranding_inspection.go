@@ -57,12 +57,27 @@ func inspectStrandings(ctx context.Context, db strandingInspector, repository st
 
 // runStrandingInspection is the subcommand: args after the command name.
 func runStrandingInspection(args []string, output io.Writer) error {
-	if len(args) != 1 || os.Getenv("DATABASE_URL") == "" {
+	return runStrandingInspectionWith(args, os.Getenv("DATABASE_URL"), output, openStrandingStore)
+}
+
+type strandingStore interface {
+	strandingInspector
+	Close() error
+}
+
+func openStrandingStore(ctx context.Context, url string) (strandingStore, error) {
+	return store.Open(ctx, url)
+}
+
+// runStrandingInspectionWith opens the database only for exactly one
+// repository argument and a component credential.
+func runStrandingInspectionWith(args []string, databaseURL string, output io.Writer, open func(context.Context, string) (strandingStore, error)) error {
+	if len(args) != 1 || databaseURL == "" {
 		return errStrandingInspection
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	db, err := store.Open(ctx, os.Getenv("DATABASE_URL"))
+	db, err := open(ctx, databaseURL)
 	if err != nil {
 		return errStrandingInspection
 	}

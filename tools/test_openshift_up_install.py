@@ -1417,11 +1417,11 @@ class StrandingGuardTests(Base):
         message = str(refused.exception)
         for text in ('#7 (issue #5)', '#9 (issue #8)', '--accept-stranding', 'Nothing was changed', 'stranded-publications'):
             self.assertIn(text, message)
-        # Refused before anything ran (before the operator credential
-        # bootstrap and the installer's validation too): no cluster write,
-        # no installer call; GitHub was read once.
+        # Refused before any change: no cluster write, and no installer call
+        # but its read-only plan validation; GitHub was read once (#1674:
+        # the check runs once the recorded cluster identity is proven).
         self.assertEqual(fake.mutations, mutations)
-        self.assertEqual(installer.calls[len(calls):], [])
+        self.assertEqual([c[0] for c in installer.calls[len(calls):]], ['plan'])
         self.assertEqual(self.pull_lookups, ['OWNER/REPO'])
 
     def test_accepted_stranding_proceeds_and_reports_the_publications(self):
@@ -1508,7 +1508,7 @@ class StrandingGuardTests(Base):
         self.assertNotIn('every open publication pull request is listed', message)
         self.assertTrue(message.endswith('Nothing was changed'))
         self.assertEqual(fake.mutations, mutations)
-        self.assertEqual(installer.calls[len(calls):], [])
+        self.assertEqual([c[0] for c in installer.calls[len(calls):]], ['plan'])
         code, out = self.main(['up', '--accept-stranding', '--config', path], fake, installer)
         self.assertEqual(code, 0)
         stranded = json.loads(out)['strandedPublications']
@@ -1552,6 +1552,22 @@ class StrandingGuardTests(Base):
         stranded = json.loads(out)['strandedPublications']
         self.assertEqual((stranded['source'], stranded['candidates']), ('fallback', [{'pullRequest': 98, 'issue': 95}]))
         self.assertIn('invalid stranding report', stranded['fallback'])
+
+    def test_another_cluster_is_never_inspected(self):
+        # The release manager is asked only after the recorded cluster
+        # identity is proven: a kubeconfig pointing at another cluster is
+        # refused first, without GitHub, pods or exec.
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}]
+        self.release_manager(fake, report=([7], []))
+        self.record(uid='another-cluster-uid')
+        calls = len(fake.calls)
+        with self.assertRaises(ValueError) as refused:
+            self.main(['up', '--config', path], fake, installer)
+        self.assertNotIn('stranding', str(refused.exception))
+        self.assertEqual(fake.execs, [])
+        self.assertEqual(self.pull_lookups, [])
+        self.assertFalse(any('pods' in c for c in fake.calls[calls:]))
 
     def test_no_release_manager_pod_falls_back(self):
         fake, installer, path = self.installed()
