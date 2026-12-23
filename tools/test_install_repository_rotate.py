@@ -12,6 +12,7 @@ import contextlib
 import copy
 import hashlib
 import io
+import shutil
 import json
 import os
 from pathlib import Path
@@ -398,6 +399,48 @@ class RefusalTests(RotationHarness):
         self.config = config
         self.assert_refused('needs the verification profile')
         self.assertIsNone(rotation.read_state(self.state / rotation.INTENT))
+
+    def test_the_front_door_refuses_an_incompatible_profile_with_no_effect(self):
+        # Through the external entry (./install.sh repository rotate --config):
+        # the whole stub trace holds only reads, nothing in the cluster or the
+        # state changes, and no intent is written, for --plan and --confirm.
+        config = local_home(profile='candidate', images='images.lock.json')
+        for key in ('projectManifest', 'independentReview', 'reviewRepair', 'publication', 'merge'):
+            del config[key]
+        path = self.root / 'local.json'
+        path.write_text(json.dumps(config))
+        (self.root / 'images.lock.json').write_text((install.LOCAL / 'images.lock.json').read_text())
+        xdg = self.root / 'xdg'
+        state = xdg / 'ai-sdlc' / 'rot'
+        state.parent.mkdir(parents=True, mode=0o700)
+        shutil.copytree(self.state, state)
+        state.chmod(0o700)
+        before = self.cluster()
+        files = sorted(p.name for p in state.iterdir())
+        argv = ['rotate', '--config', str(path), '--to', TARGET, '--project-manifest', str(self.manifest)]
+        with patch.dict(os.environ, {'XDG_STATE_HOME': str(xdg)}), \
+             patch.object(install, 'tools', return_value={'kubectl': 'kubectl', 'helm': 'helm'}), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            for mode in (['--plan'], ['--confirm', 'f' * 64]):
+                with self.assertRaisesRegex(rotation.Refused, 'needs the verification profile'):
+                    rotation.main(argv + mode + ['--', '--github-auth', 'gh-cli'])
+        self.assertEqual(out.getvalue(), '')
+        self.outputs = out.getvalue()
+        after = self.cluster()
+        reads = {('kubectl', 'get'), ('helm', 'get'), ('gh', 'api')}
+        trace = [call for call in after['log'] if call not in before['log']]
+        self.assertTrue(trace, 'the refusal came from the front door, after reading the installation')
+        for call in trace:
+            words = [w for w in call[1:] if not w.startswith('-') and w not in ('kind-rot',)
+                     and not w.endswith('kubeconfig')]
+            self.assertIn((call[0], words[0]), reads, 'an effect before the refusal: ' + ' '.join(call[:3]))
+            self.assertNotIn('POST', call)
+        for document in (before, after):
+            document['log'] = []
+        self.assertEqual(after, before)
+        self.assertEqual(sorted(p.name for p in state.iterdir()), sorted(set(files) | {rotation.LOCK}))
+        self.assertIsNone(rotation.read_state(state / rotation.INTENT))
+        self.assert_no_sentinel()
 
     def test_a_built_in_reference_home_is_refused_in_the_plan(self):
         reference = 'os-santiago/homedir'
