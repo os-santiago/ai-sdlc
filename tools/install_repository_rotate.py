@@ -1039,17 +1039,36 @@ def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+# The phases #1643 (#1678) wrote into every plan: validate..verify without a
+# disconnect, identical to FROM_HOME_PHASES.
+PRE_1644_PHASES = ('validate', 'snapshot', 'drain', 'credentials', 'identities', 'upgrade', 'verify')
+
+
+def pre_1644_plan(plan_):
+    """Whether the plan was written before #1644: it names no phases, or
+    (#1678's shape) names the seven pre-#1644 phases for a rotation whose
+    source is not the home repository. A current plan never names those for
+    such a rotation (it needs the disconnect), and a restore never predates
+    #1644."""
+    if plan_.get('restore'):
+        return False
+    if 'phases' not in plan_:
+        return True
+    return (tuple(plan_['phases']) == PRE_1644_PHASES
+            and plan_['source']['repository'] != plan_['home'])
+
+
 def intent_phases(intent):
-    """The intent's phases. An intent written before #1644 (its plan names
-    no phases, and is never a restore) ran validate..verify without a
-    disconnect: it resumes with the phases its rotation needs now, so a
-    departing evaluation repository is still disconnected."""
+    """The intent's phases. An intent written before #1644 ran
+    validate..verify without a disconnect: it resumes with the phases its
+    rotation needs now, so a departing evaluation repository is still
+    disconnected."""
     plan_ = intent['plan']
+    if pre_1644_plan(plan_):
+        return FROM_HOME_PHASES if plan_['source']['repository'] == plan_['home'] else PHASES
     if 'phases' in plan_:
         return tuple(plan_['phases'])
-    if plan_.get('restore'):
-        raise Refused('Unsupported rotation intent')
-    return FROM_HOME_PHASES if plan_['source']['repository'] == plan_['home'] else PHASES
+    raise Refused('Unsupported rotation intent')
 
 
 def execute(adapter, intent, context=None):
@@ -1058,7 +1077,7 @@ def execute(adapter, intent, context=None):
     phases = intent_phases(intent)
     if phases not in (PHASES, FROM_HOME_PHASES):
         raise Refused('Unsupported rotation phases')
-    if ('phases' not in intent['plan'] and 'disconnect' in phases and intent['phase'] == 'verify'
+    if (pre_1644_plan(intent['plan']) and 'disconnect' in phases and intent['phase'] == 'verify'
             and 'disconnect' not in intent['completed']):
         # A pre-#1644 intent interrupted before verify: the departing
         # repository's disconnect comes first.
