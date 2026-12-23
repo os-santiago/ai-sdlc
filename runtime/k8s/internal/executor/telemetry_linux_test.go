@@ -27,8 +27,9 @@ func engineLine(t *testing.T) string {
 //   - its arguments end with --telemetry-fd 4;
 //   - descriptor 3 is the sealed configuration and reads back;
 //   - descriptor 4 is a pipe opened write-only (O_ACCMODE 1 in fdinfo);
-//   - it holds no other descriptor beyond 0-4 (no read end of the pipe):
-//     the listing's own descriptor is the only extra entry.
+//   - it holds no other descriptor of that pipe (no read end, no copy).
+//     Descriptors the test process itself inherited without close-on-exec
+//     (a CI runner's) may be present, so only the pipe's are checked.
 const fakeSCC = `
 set -u
 eval "last=\${$#}"; n=$(($# - 1)); eval "prev=\${$n}"
@@ -37,7 +38,11 @@ eval "last=\${$#}"; n=$(($# - 1)); eval "prev=\${$n}"
 case "$(readlink /proc/self/fd/4)" in pipe:*) ;; *) exit 97 ;; esac
 flags=$(sed -n 's/^flags:[[:space:]]*//p' /proc/self/fdinfo/4)
 [ $((0$flags & 3)) -eq 1 ] || exit 97
-[ "$(ls /proc/self/fd | wc -l)" -le 6 ] || exit 97
+pipe=$(readlink /proc/self/fd/4)
+for fd in /proc/self/fd/*; do
+	[ "${fd##*/}" = 4 ] && continue
+	[ "$(readlink "$fd" 2>/dev/null)" = "$pipe" ] && exit 97
+done
 `
 
 func runFake(t *testing.T, ctx context.Context, body string, record *enginetelemetry.Record) (string, error) {
@@ -141,8 +146,8 @@ func TestTelemetryNeverChangesTheLaunch(t *testing.T) {
 	}
 	var out bytes.Buffer
 	label, err = runTelemetered(context.Background(), "/bin/sh", t.TempDir(), []string{"PATH=/usr/bin:/bin"},
-		[]string{"-c", `printf '%s|' "$@" >&2; ls /proc/self/fd | wc -l >&2`, "scc", "chat"}, c.file, &out, nil)
-	if label != "exit:0" || err != nil || out.String() != "chat|5\n" {
+		[]string{"-c", `printf '%s|' "$@" >&2; cat /proc/self/fd/3 >&2`, "scc", "chat"}, c.file, &out, nil)
+	if label != "exit:0" || err != nil || out.String() != "chat|{}" {
 		t.Fatalf("launch without a record changed: %s %v %q", label, err, out.String())
 	}
 }
