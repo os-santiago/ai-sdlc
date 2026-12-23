@@ -336,14 +336,14 @@ func TestExternalRepairChildRunsOnItsOwnAllowance(t *testing.T) {
 		t.Fatal(e)
 	}
 	rejected := execution.RejectRepairReviewForTest(t, f, verificationID)
-	next, e := f.Verifier.NextRepairFeedback(ctx)
+	next, e := f.Verifier.NextRepairFeedback(ctx, f.Policy.Repository)
 	if e != nil || next == rejected.ID || next != f.Review.ID {
 		t.Fatal("external rejection entered the review repair queue", next, e)
 	}
 	if _, e = f.Admin.Pool.Exec(`INSERT INTO review_repair_handoffs(review_id,work_item_uuid,outcome) VALUES($1,$2,'not-authorized')`, f.Review.ID, f.Command.WorkItemID); e != nil {
 		t.Fatal(e)
 	}
-	if next, e = f.Verifier.NextRepairFeedback(ctx); e != nil || next != "" {
+	if next, e = f.Verifier.NextRepairFeedback(ctx, f.Policy.Repository); e != nil || next != "" {
 		t.Fatal("external rejection selected for review repair", next, e)
 	}
 	var work string

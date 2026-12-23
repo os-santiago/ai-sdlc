@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -26,9 +27,14 @@ const RepositoryDisconnectedStop = "repository-disconnected"
 var ErrRepositoryConnection = errors.New("repository connection refused")
 
 // ErrRepositoryBusy refuses a disconnect while the repository still has work
-// in flight: a claimed stage, a queued stage after generation, or a fresh
-// supersession intent. Draining the repository comes first (epic #1639).
+// in flight (RepositoryQuiescence.Busy). Draining the repository comes first
+// (epic #1639). A refusal is a RepositoryBusyError naming the counts.
 var ErrRepositoryBusy = errors.New("repository has work in flight")
+
+// ErrRepositoryServed refuses a disconnect of the repository the
+// installation serves: the rotation rebinds to another repository first, and
+// records that connection, before it disconnects the departing one.
+var ErrRepositoryServed = errors.New("repository is the one the installation serves; rebind first")
 
 // RepositoryConnection is one connection change: the repository, the binding
 // it names (public SHA-256 digests of the signed authority policy, the
@@ -115,10 +121,30 @@ func (db *DB) RecordRepositoryConnection(ctx context.Context, c RepositoryConnec
 //     uncertain, as an observation would; finished supersessions and their
 //     branch deletions stay as history.
 //
-// It refuses with ErrRepositoryBusy, changing nothing, while the repository
-// has work in flight: a claimed generation, verification, review,
-// publication, merge or delivery, a queued stage after generation, or a
-// fresh supersession intent. Rows of every other repository are untouched.
+// It refuses, changing nothing:
+//   - with ErrRepositoryServed unless the newest connection record names
+//     another repository: "rebind first" is enforced from the audit record,
+//     which the rotation writes once the rebind to that repository is
+//     observed. An installation with no connection record is refused too;
+//   - with a RepositoryBusyError (ErrRepositoryBusy) while the repository
+//     has work in flight by the one quiescence definition
+//     (RepositoryQuiescence.Busy) that the drain polls, read after the
+//     queued generations are stopped and the stale intents recorded.
+//     Publications awaiting merge do not refuse it: their work items are
+//     failed with the rest.
+//
+// Before it reads anything it locks every table the quiescence definition
+// reads in SHARE mode (repositoryQuiescenceTables). A writer at READ
+// COMMITTED that inserted or updated one of them (a handoff, a claim, an
+// intent) holds ROW EXCLUSIVE until it commits, so the lock waits for it
+// (bounded by lock_timeout) and the check, a later statement, sees its row;
+// a writer that starts later waits until the disconnect commits. A writer
+// that read before the disconnect and writes after it commits is not
+// stopped by the lock: the served refusal covers it, because the
+// installation was rebound away first and every stage selector is bound to
+// the current policy. Rows of every other repository are untouched; their
+// writers only wait, for up to the lock timeout, so a disconnect belongs
+// after the intake is paused and the drain is done.
 func (db *DB) DisconnectRepository(ctx context.Context, c RepositoryConnection) (RepositoryDisconnect, error) {
 	if !c.valid() {
 		return RepositoryDisconnect{}, ErrRepositoryConnection
@@ -139,6 +165,16 @@ func (db *DB) DisconnectRepository(ctx context.Context, c RepositoryConnection) 
 			}
 			return int(n), nil
 		}
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE `+strings.Join(repositoryQuiescenceTables, ",")+` IN SHARE MODE`); err != nil {
+			return ErrRepositoryConnection
+		}
+		var served sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT repository FROM public.repository_connections WHERE state='connected' ORDER BY at DESC,id LIMIT 1`).Scan(&served); err != nil && err != sql.ErrNoRows {
+			return ErrRepositoryConnection
+		}
+		if !served.Valid || served.String == c.Repository {
+			return ErrRepositoryServed
+		}
 		var err error
 		// Stopping the queued generations first locks them: a worker's claim
 		// waits for this transaction and then finds them stopped.
@@ -154,28 +190,24 @@ func (db *DB) DisconnectRepository(ctx context.Context, c RepositoryConnection) 
  WHERE repository=$1 AND state='intent' AND started_at<=clock_timestamp()-interval '` + strconv.Itoa(int(SupersessionIntentAge/time.Second)) + ` seconds'`); err != nil {
 			return err
 		}
-		var busy bool
-		if err = tx.QueryRowContext(ctx, `SELECT
- EXISTS(SELECT 1 FROM public.execution_requests WHERE repository=$1 AND state='claimed')
- OR EXISTS(SELECT 1 FROM public.verification_requests v JOIN public.execution_requests e ON e.id=v.candidate_id WHERE e.repository=$1 AND v.state IN ('queued','claimed'))
- OR EXISTS(SELECT 1 FROM public.review_runs r JOIN public.execution_requests e ON e.id=r.candidate_id WHERE e.repository=$1 AND r.state IN ('queued','claimed'))
- OR EXISTS(SELECT 1 FROM public.publication_requests p JOIN public.execution_requests e ON e.id=p.candidate_id WHERE e.repository=$1 AND p.state IN ('queued','claimed'))
- OR EXISTS(SELECT 1 FROM public.merge_requests m JOIN public.publication_requests p ON p.id=m.publication_id JOIN public.execution_requests e ON e.id=p.candidate_id
-   WHERE e.repository=$1 AND m.state IN ('queued','claimed'))
- OR EXISTS(SELECT 1 FROM public.delivery_runs d WHERE d.repository=$1 AND d.state IN ('queued','claimed'))
- OR EXISTS(SELECT 1 FROM public.merge_strandings s WHERE s.repository=$1 AND s.state='intent')`, c.Repository).Scan(&busy); err != nil {
+		counts, err := repositoryQuiescence(ctx, tx, c.Repository)
+		if err != nil {
 			return ErrRepositoryConnection
 		}
-		if busy {
-			return ErrRepositoryBusy
+		if counts.Busy() {
+			return RepositoryBusyError{Counts: counts}
 		}
 		if out.Strandings, err = count(`DELETE FROM public.merge_strandings WHERE repository=$1 AND state='stranded'`); err != nil {
 			return err
 		}
 		return insertRepositoryConnection(ctx, tx, c, RepositoryDisconnected)
 	})
-	if errors.Is(err, ErrRepositoryBusy) {
-		return RepositoryDisconnect{}, ErrRepositoryBusy
+	var busy RepositoryBusyError
+	if errors.As(err, &busy) {
+		return RepositoryDisconnect{}, busy
+	}
+	if errors.Is(err, ErrRepositoryServed) {
+		return RepositoryDisconnect{}, ErrRepositoryServed
 	}
 	if err != nil {
 		return RepositoryDisconnect{}, ErrRepositoryConnection

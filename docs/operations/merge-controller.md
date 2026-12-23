@@ -248,6 +248,83 @@ request numbers or branches. A selection without a valid repository reads
 nothing. Both write fences (supersession and branch deletion) also stop when
 the policy's repository changed during the send.
 
+### Repository quiescence and drain
+
+A repository is quiescent when none of its work can still produce an effect
+(issue #1642). One definition, `store.RepositoryQuiescence`, counts every
+class for one repository; the drain polls it and `store.DisconnectRepository`
+refuses on it, so they never disagree about what "busy" means:
+
+| Class | Counted rows of the repository |
+|---|---|
+| `outbox` | plain outbox rows not yet published whose payload, aggregate or work item names it |
+| `authorizedOutbox` | signed messages neither delivered nor exhausted |
+| `executions` | generations `queued` or `claimed` |
+| `verifications`, `reviews`, `publications` | requests `queued` or `claimed` |
+| `merges` | merge requests `queued` or `claimed` |
+| `deliveryRuns` | delivery runs `queued` or `claimed` |
+| `deliveryRequests` | build, provenance, promotion and deployment requests `queued` or `claimed` |
+| `terminalRequests` | terminal requests `queued` or `claimed` |
+| `strandingIntents` | supersession intents (a supersession may be mid-send) |
+| `retiredBranchDeletions` | retired branches whose deletion is still `pending` |
+| `uncertainEffects` | merge and publication effects begun and neither acknowledged nor known unsent |
+| `externalReviewRounds` | external review rounds still `planned` |
+| `externalReviewReplies` | external review replies or resolutions in `intent` |
+| `feedbackIntents` | stop, admission and readiness feedback comments in `intent`, or `pending` and younger than their pending age (`store.StopFeedbackPendingAge`, `store.AdmissionFeedbackPendingAge`, `store.ReadinessFeedbackPendingAge`): an older pending comment is only ever superseded, so a sender that is turned off holds a drain at most that long |
+| `verificationHandoffs` | verification handoffs `sent` with no verification request yet, while the generation is unexpired (a request can still appear) |
+| `pendingHandoffs` | unexpired results a stage reconciler can still hand on: a captured candidate with no verification handoff, a passed verification with no review, a passed review of a running work item with no publication handoff, a publication handoff with no publication request yet |
+| `cleanups` | ended generations, verifications and reviews whose pods and configuration are still to be cleaned up (`pending`); a failed or built build that holds a slot with no build cleanup (`NextBuildRecovery`); a sent deployment browser pod with no evidence and no browser cleanup (`NextBrowserCleanup`) |
+| `pendingRepairs` | repairs the verifier still has to act on: a `request-changes` review with no review repair handoff and a `comparison-failed` verification refusal with no verification repair handoff (also after the original expired: the reader then records an `expired` decision); a review or verification repair decision with no stop and, when `forwarded`, no child execution request yet (the derivation or the rejected-stop reader still acts) |
+| `releaseHandoffs` | release steps still to take for a running work item whose issue intake observation is at most 300 s old (the widest issue age a release selector admits): merged with no build request, built with no provenance request, verified with no promotion request, planned with no deployment request, deployed with no terminal request; and a completed terminal request with no production handoff |
+| `awaitingMerge` | work items with an open publication that has not merged, was not superseded, has no terminal merge failure and still has merge attempts left, as the intake lanes count it (separate class) |
+
+Every class but `awaitingMerge` is work in flight. The report holds counts
+only: no payload, identifier, branch or pull request number.
+
+The repair readers (`store.NextRepairFeedback`, `store.NextVerificationRefusal`)
+and the rejected-stop readers (`store.NextRejectedStop`,
+`store.NextVerificationRejectedStop`) read only the policy repository's generations, so after a rotation another
+repository's repair is never decided, or stopped, under
+this policy: it waits, counted as `pendingRepairs`, until the installation
+serves its repository again.
+
+The migrator reports it without changing anything:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","repository":"owner/name"}' | migrator inspect-repository-quiescence
+```
+
+The connection travels only on stdin, never in an argument or the
+environment. It runs as the maintenance identity (the migrator's database
+owner) in a read-only transaction with the maintenance advisory lock held
+shared, so it is refused, not blocked, while a migration, upgrade fence or
+disconnect runs. Any refusal is the single message `repository quiescence
+inspection denied`, except a connection as an identity that can never
+inspect (not the maintenance identity, or a standby), which ends with
+`: maintenance-identity` so a drain stops at once instead of polling. The
+report is versioned
+`ai-sdlc.repository-quiescence/v1`, with `counts`, `busy` (work in flight)
+and `quiescent` (nothing in flight and nothing awaiting merge).
+
+The drain (`tools/install_repository_drain.py`, the shared base for every
+install mode) upgrades the runtime release with `runtime.intakePaused=true`
+(every other stage keeps running, so in-flight work can finish) and polls the
+report until the repository is quiescent, within a bounded timeout (at most
+one hour). Publications awaiting merge block it unless they are parked
+explicitly (`--park-awaiting-merge` on `repository rotate`, #1643): parking
+writes nothing, the pull requests stay open and resume when the installation
+serves the repository again, and the drain records how many it parked. A
+drain that times out or fails changes nothing: when it paused the intake
+itself, it restores the original values before it reports the counts that
+still block; if that restore fails it raises `IntakeRestoreFailed`, which
+says the intake stays paused. A permanent identity refusal
+(`InspectionDenied`) stops the drain at once. A drain that succeeds leaves the
+intake paused for the rebind.
+Each front door supplies only how to upgrade its release and how to run the
+migrator.
+
+### Disconnecting a repository
+
 When an installation stops serving a repository for good,
 `store.DisconnectRepository` ends that repository's work in one maintenance
 transaction (the migrator's database owner, under the same advisory lock as
@@ -260,14 +337,56 @@ migrations and upgrade fences):
   `store.SupersessionIntentAge` are recorded `uncertain`, as an observation
   would. Finished supersessions and their branch deletions stay as history.
 
-It refuses with `store.ErrRepositoryBusy`, and changes nothing, while the
-repository still has work in flight: a claimed generation, verification,
-review, publication, merge or delivery; a queued stage after generation; or a
-fresh supersession intent. Drain the repository first. Every connection
-change is one row in `repository_connections` (migration 0092): the
-repository, `connected` or `disconnected`, the authority revision, project
-manifest digest and intake configuration digest it names, the actor, the
-reason and the time. The table is append-only for every role, the owner
+It refuses, and changes nothing:
+
+- with `store.ErrRepositoryServed` unless the newest `connected` record in
+  `repository_connections` names another repository. Rebind first: the
+  rotation records its connection to the repository it now serves once the
+  rebind is observed, and only then disconnects the departing one. An
+  installation with no connection record is refused too;
+- with `store.ErrRepositoryBusy` (a `store.RepositoryBusyError` that names the
+  counts, for example `repository has work in flight: feedbackIntents=1`)
+  while the repository is not quiescent by the definition above, read after
+  the queued generations are stopped and the stale intents recorded.
+  Publications awaiting merge do not refuse a disconnect: their work items
+  are failed with the rest.
+
+The check and the disconnect are atomic against concurrent writers, by two
+mechanisms:
+
+- **Single-statement writers.** Before it reads anything, the disconnect
+  locks every table the quiescence definition reads in `SHARE` mode (a unit
+  test keeps the lock list equal to the tables the query reads). A writer at
+  READ COMMITTED that already inserted or updated one of them (a handoff, a
+  claim, an intent) holds `ROW EXCLUSIVE` until it commits, so the lock waits
+  for it (at most the 2 s lock timeout, after which the disconnect is refused
+  unchanged) and the check, a later statement with a later snapshot, sees its
+  row; a writer that starts later waits until the disconnect commits.
+- **Read-then-write stragglers.** A writer that read its input before the
+  disconnect and writes after it commits is not caught by the lock. The
+  served refusal covers it: the installation was rebound away from the
+  repository first, every stage selector is bound to the current policy's
+  revision or repository, and a signed message under the old policy fails
+  closed at its receiver.
+
+SERIALIZABLE would not do: its conflict detection only covers transactions
+that are themselves SERIALIZABLE, and the stage writers run at READ
+COMMITTED. An advisory lock would need every writer to take it.
+
+Disconnect only after the intake is paused and the drain is done, at a quiet
+moment: the locked tables are held for the whole installation, every
+repository's writers included, for up to about 2 s.
+
+Some classes do not drain by themselves and need an operator:
+`uncertainEffects` (an effect the forge may hold; the reconcilers resolve it
+from a read-only observation), `retiredBranchDeletions` (a branch deletion
+that keeps failing) and `outbox` (plain outbox rows, which no deployed relay
+publishes today). A drain that times out names them.
+
+Every connection change is one row in `repository_connections` (migration
+0092): the repository, `connected` or `disconnected`, the authority revision,
+project manifest digest and intake configuration digest it names, the actor,
+the reason and the time. The table is append-only for every role, the owner
 included (a trigger refuses any update or delete). Row security is forced
 and no component role has a policy or grant on it.
 

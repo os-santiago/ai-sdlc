@@ -64,7 +64,7 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 	if e != nil || in.Identity.Role != "verifier" {
 		return false, staged("configuration", repair.ErrRepair)
 	}
-	stopID, reason, child, e := db.NextVerificationRejectedStop(ctx)
+	stopID, reason, child, e := db.NextVerificationRejectedStop(ctx, in.Policy.Repository)
 	if e != nil {
 		return false, staged("verification-refusal-read", e)
 	}
@@ -84,7 +84,7 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 		_, e = verificationStopHandoff(ctx, db, load, in, f, parent.WorkItem, reason, child, false)
 		return false, staged("verification-stop-record", e)
 	}
-	f, e := db.NextVerificationRefusal(ctx)
+	f, e := db.NextVerificationRefusal(ctx, in.Policy.Repository)
 	if e != nil || f.VerificationID == "" {
 		return false, staged("verification-refusal-read", e)
 	}

@@ -214,6 +214,11 @@ func TestDisconnectRepositoryEndsOnlyThatRepositorysWork(t *testing.T) {
 	if _, e := h.f.Admin.Pool.Exec(`TRUNCATE repository_connections`); e != nil {
 		t.Fatal(e)
 	}
+	// The installation serves A: a disconnect of B is admitted only once a
+	// connection to another repository is recorded (rebind first, #1642).
+	if e := h.f.Admin.RecordRepositoryConnection(ctx, disconnection(h.f.Policy.Repository)); e != nil {
+		t.Fatal(e)
+	}
 	h.review = strings.Repeat("d", 64)
 	h.step(t, false)
 	if h.rows(t) != 1 {
@@ -317,7 +322,7 @@ func TestDisconnectRepositoryEndsOnlyThatRepositorysWork(t *testing.T) {
 		t.Fatal("a component identity recorded a repository connection")
 	}
 	var recorded int
-	if e := h.f.Admin.Pool.QueryRow(`SELECT count(*) FROM repository_connections WHERE repository=$1 AND state='connected'`, h.f.Policy.Repository).Scan(&recorded); e != nil || recorded != 1 {
+	if e := h.f.Admin.Pool.QueryRow(`SELECT count(*) FROM repository_connections WHERE repository=$1 AND state='connected'`, h.f.Policy.Repository).Scan(&recorded); e != nil || recorded != 2 {
 		t.Fatal("connected record", recorded, e)
 	}
 }

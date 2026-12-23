@@ -694,6 +694,21 @@ serves. A repository rotation (epic #1639) keeps every `installation` option and
   effective installer options. `tools/test_install_rotation.py` covers the go and python evaluation
   variants.
 
+### 6.6 Repository drain (#1642)
+
+Before a rotation rebinds the installation, the departing repository is drained
+([merge controller: repository quiescence and drain](../operations/merge-controller.md#repository-quiescence-and-drain)).
+
+- **Shared base:** `install_repository_drain.drain(values, apply, inspect, repository, ...)` derives the
+  drain values from the installation's own chart values (only `runtime.intakePaused` changes, a setting the
+  shared chart already has), polls the migrator's `inspect-repository-quiescence` report within a bounded
+  timeout, and restores the original values when it times out or fails (`IntakeRestoreFailed` if that
+  restore fails too). A permanent identity refusal (`InspectionDenied`) stops it at once.
+- **Thin overlays:** each front door supplies `apply` (upgrade its runtime release to given values) and
+  `inspect` (run the migrator with the database connection on stdin). `repository rotate` (#1643) wires them;
+  no chart or schema change is per platform.
+- **Tests:** `tools/test_install_repository_drain.py` reads the report classes from the Go source it decodes.
+
 ---
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
