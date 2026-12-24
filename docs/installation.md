@@ -534,9 +534,11 @@ continue retrying pods after the installer exits with failure.
   `kubectl get pods`. Resolve the cause and rerun. A failed install exits nonzero
   and keeps its diagnostic state instead of deleting the cluster or data.
 - **Model upstream unavailable (`model-upstream-unavailable`):** with
-  `--model-upstream`, `./install.sh local` probes the model service once from
+  `--model-upstream`, `./install.sh local` probes the model service from
   the host before any cluster change. It refuses when the upstream does not
-  answer, for example HTTP 502 from a retired model. A rollout whose model
+  answer, for example HTTP 502 from a retired model; a timeout or a lost
+  connection is attempted again within the same 30-second window, up to 3
+  attempts, and the refusal lists each attempt. A rollout whose model
   gateways fail their startup benchmark is named the same way. Fix the
   upstream or select another model. On a host that cannot reach an upstream
   the cluster can, pass `--skip-model-probe`. See
