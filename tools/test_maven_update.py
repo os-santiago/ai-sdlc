@@ -302,6 +302,108 @@ class EditorTests(unittest.TestCase):
             with self.subTest(label):
                 self.refused(raw, edit)
 
+    def test_ambiguous_property_is_refused(self):
+        revision = POM.replace(b'<version>1.0.0</version>', b'<version>${jackson.version}</version>', 1)
+        parent = POM.replace(b'<modelVersion>4.0.0</modelVersion>',
+                             b'<modelVersion>4.0.0</modelVersion><parent><groupId>p</groupId><artifactId>p</artifactId>'
+                             b'<version>${jackson.version}</version></parent>')
+        extension = POM.replace(b'</build>', b'<extensions><extension><groupId>e</groupId><artifactId>e</artifactId>'
+                                             b'<version>${jackson.version}</version></extension></extensions></build>')
+        attribute = POM.replace(b'<build>', b'<build x="${jackson.version}">')
+        in_property = POM.replace(b'<!-- keep this comment -->', b'<other.version>${jackson.version}</other.version>')
+        only_in_profile = POM.replace(b'<jackson.version>2.17.0</jackson.version>', b'').replace(
+            b'</project>', b'<profiles><profile><id>x</id><properties><jackson.version>2.17.0</jackson.version>'
+                           b'</properties></profile></profiles></project>')
+        unread = POM.replace(b'<version>${jackson.version}</version>', b'<version>2.17.0</version>')
+        edit = {'kind': 'property', 'property': 'jackson.version', 'from': '2.17.0', 'to': '2.17.1'}
+        cases = {'the project version': revision, 'the parent version': parent, 'a build extension': extension,
+                 'an attribute': attribute, 'another property': in_property, 'defined only in a profile':
+                 only_in_profile, 'read nowhere': unread}
+        for label, raw in cases.items():
+            with self.subTest(label):
+                self.refused(raw, edit)
+
+    def test_property_read_by_a_dependency_and_a_plugin(self):
+        raw = POM.replace(b'</plugins>', b'<plugin><artifactId>x</artifactId><version>${jackson.version}</version>'
+                                         b'</plugin></plugins>')
+        after = self.edit(raw, {'kind': 'property', 'property': 'jackson.version', 'from': '2.17.0', 'to': '2.17.1'})
+        self.assertEqual(after, raw.replace(b'<jackson.version>2.17.0<', b'<jackson.version>2.17.1<'))
+
+    def test_multiple_matching_dependencies_are_refused(self):
+        commons = b'<groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId>'
+        anchor = b'<dependencies>\n        <dependency>\n          <groupId>io.quarkus.platform'
+        managed_and_direct = POM.replace(anchor, b'<dependencies><dependency>' + commons + b'<version>1.9</version>'
+                                         b'</dependency>' + anchor[len(b'<dependencies>'):])
+        plugin_dependency = POM.replace(b'<artifactId>quarkus-maven-plugin</artifactId>',
+                                        b'<artifactId>quarkus-maven-plugin</artifactId><dependencies><dependency>'
+                                        + commons + b'<version>1.9</version></dependency></dependencies>')
+        profile_managed = POM.replace(b'</project>', b'<profiles><profile><id>x</id><dependencyManagement>'
+                                                     b'<dependencies><dependency>' + commons + b'<version>1.9</version>'
+                                                     b'</dependency></dependencies></dependencyManagement></profile>'
+                                                     b'</profiles></project>')
+        classifier = POM.replace(b'</dependencies>\n\n    <build>',
+                                 b'<dependency>' + commons + b'<version>1.9</version><classifier>tests</classifier>'
+                                 b'</dependency></dependencies>\n\n    <build>')
+        only_in_plugin = POM.replace(b'<artifactId>quarkus-maven-plugin</artifactId>',
+                                     b'<artifactId>quarkus-maven-plugin</artifactId><dependencies><dependency>'
+                                     b'<groupId>a</groupId><artifactId>b</artifactId><version>1</version></dependency>'
+                                     b'</dependencies>')
+        edit = {'kind': 'dependency', 'coordinates': 'org.apache.commons:commons-text', 'from': '1.9', 'to': '1.10.0'}
+        cases = {'managed and direct': (managed_and_direct, edit), 'direct and in a plugin': (plugin_dependency, edit),
+                 'direct and in a profile': (profile_managed, edit), 'another classifier': (classifier, edit),
+                 'only in a plugin': (only_in_plugin, dict(edit, coordinates='a:b', **{'from': '1', 'to': '2'})),
+                 'a BOM import': (POM, {'kind': 'dependency', 'coordinates': 'io.quarkus.platform:quarkus-bom',
+                                        'from': '3.32.1', 'to': '3.33.5'})}
+        for label, (raw, change) in cases.items():
+            with self.subTest(label):
+                self.refused(raw, change)
+
+    def test_bom_ordering_refusals(self):
+        bom = {'kind': 'bom-import', 'coordinates': 'io.opentelemetry:opentelemetry-bom', 'to': '1.67.0',
+               'before': 'io.quarkus.platform:quarkus-bom'}
+        quarkus_import = (b'<dependency><groupId>io.quarkus.platform</groupId><artifactId>quarkus-bom</artifactId>'
+                          b'<version>3.32.1</version><type>pom</type><scope>import</scope></dependency>')
+        twice = POM.replace(b'</dependencies>\n    </dependencyManagement>',
+                            quarkus_import + b'</dependencies>\n    </dependencyManagement>')
+        in_profile = POM.replace(b'</project>', b'<profiles><profile><id>x</id><dependencyManagement><dependencies>'
+                                                b'<dependency><groupId>io.opentelemetry</groupId><artifactId>'
+                                                b'opentelemetry-bom</artifactId><version>1.60.0</version><type>pom'
+                                                b'</type><scope>import</scope></dependency></dependencies>'
+                                                b'</dependencyManagement></profile></profiles></project>')
+        same_line = POM.replace(b'<dependencies>\n        <dependency>\n          <groupId>io.quarkus.platform',
+                                b'<dependencies><dependency>\n          <groupId>io.quarkus.platform')
+        before_only_in_profile = POM.replace(b'<scope>import</scope>', b'<scope>compile</scope>', 1).replace(
+            b'</project>', b'<profiles><profile><id>x</id><dependencyManagement><dependencies>' + quarkus_import
+            + b'</dependencies></dependencyManagement></profile></profiles></project>')
+        not_a_bom = dict(bom, before='com.google.guava:guava')
+        platform = {'kind': 'platform', 'coordinates': 'io.quarkus.platform:quarkus-bom',
+                    'property': 'quarkus.platform.version', 'from': '3.32.1', 'to': '3.33.5'}
+        cases = {'before imported twice': (twice, bom), 'family BOM already in a profile': (in_profile, bom),
+                 'first entry shares a line': (same_line, bom), 'before only in a profile':
+                 (before_only_in_profile, bom), 'before not a BOM import': (POM, not_a_bom),
+                 'platform imported twice': (twice, platform)}
+        for label, (raw, change) in cases.items():
+            with self.subTest(label):
+                self.refused(raw, change)
+
+    def test_bom_import_goes_ahead_of_every_managed_entry(self):
+        raw = POM.replace(b'<dependencies>\n        <dependency>\n          <groupId>io.quarkus.platform',
+                          b'<dependencies>\n        <!-- first -->\n        <dependency><groupId>x</groupId>'
+                          b'<artifactId>y</artifactId><version>1</version></dependency>\n'
+                          b'        <dependency>\n          <groupId>io.quarkus.platform')
+        bom = {'kind': 'bom-import', 'coordinates': 'io.opentelemetry:opentelemetry-bom', 'to': '1.67.0',
+               'before': 'io.quarkus.platform:quarkus-bom'}
+        platform = {'kind': 'platform', 'coordinates': 'io.quarkus.platform:quarkus-bom',
+                    'property': 'quarkus.platform.version', 'from': '3.32.1', 'to': '3.33.5'}
+        after = self.edit(raw, bom, platform)
+        project = mu.parse_pom(after)
+        managed = mu._section(project, 'dependencyManagement', 'dependencies').named('dependency')
+        self.assertEqual([mu._coordinates(after, n) for n in managed][:3],
+                         ['io.opentelemetry:opentelemetry-bom', 'x:y', 'io.quarkus.platform:quarkus-bom'])
+        self.assertIn(b'<!-- first -->\n        <dependency>\n          <groupId>io.opentelemetry</groupId>', after)
+        self.assertIn(b'<quarkus.platform.version>3.33.5</quarkus.platform.version>', after)
+        self.assertEqual(after.count(b'\n'), raw.count(b'\n') + 7)
+
     def test_invalid_plan_is_refused_before_reading_the_pom(self):
         with self.assertRaises(mu.MarkerError):
             mu.apply_edits(b'not xml', plan({'kind': 'dependency', 'coordinates': 'a', 'from': '1', 'to': '2'}))

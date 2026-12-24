@@ -181,6 +181,82 @@
       "label": "bom-import before itself",
       "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"bom-import\",\"coordinates\":\"io.opentelemetry:opentelemetry-bom\",\"to\":\"1.67.0\",\"before\":\"io.opentelemetry:opentelemetry-bom\"}]} -->",
       "want": null
+    },
+    {
+      "label": "CRLF line endings",
+      "body": "Upgrade it.\r\n\r\n<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->\r\n<!-- ai-sdlc-finding: x -->\r\n",
+      "want": {
+        "pipeline": "ai-sdlc-maven-update",
+        "module": ".",
+        "edits": [
+          {
+            "kind": "dependency",
+            "coordinates": "a:b",
+            "from": "1",
+            "to": "2"
+          }
+        ]
+      }
+    },
+    {
+      "label": "near-miss second marker without the space",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->\n<!--ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"3\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "near-miss second marker in upper case",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->\n<!-- AI-SDLC-MAVEN-UPDATE: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "marker name quoted elsewhere in the body",
+      "body": "See ai-sdlc-maven-update: below.\n<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "truncated JSON",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"} -->",
+      "want": null
+    },
+    {
+      "label": "escaped characters are not canonical",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"\\u0061:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "numeric version",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":2}]} -->",
+      "want": null
+    },
+    {
+      "label": "trailing whitespace after the marker",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} --> \n",
+      "want": null
+    },
+    {
+      "label": "extra top-level key",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"x\":1,\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "nine edits",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b0\",\"from\":\"1\",\"to\":\"2\"},{\"kind\":\"dependency\",\"coordinates\":\"a:b1\",\"from\":\"1\",\"to\":\"2\"},{\"kind\":\"dependency\",\"coordinates\":\"a:b2\",\"from\":\"1\",\"to\":\"2\"},{\"kind\":\"dependency\",\"coordinates\":\"a:b3\",\"from\":\"1\",\"to\":\"2\"},{\"kind\":\"dependency\",\"coordinates\":\"a:b4\",\"from\":\"1\",\"to\":\"2\"},{\"kind\":\"dependency\",\"coordinates\":\"a:b5\",\"from\":\"1\",\"to\":\"2\"},{\"kind\":\"dependency\",\"coordinates\":\"a:b6\",\"from\":\"1\",\"to\":\"2\"},{\"kind\":\"dependency\",\"coordinates\":\"a:b7\",\"from\":\"1\",\"to\":\"2\"},{\"kind\":\"dependency\",\"coordinates\":\"a:b8\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "two bom-import edits",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"bom-import\",\"coordinates\":\"a:b\",\"to\":\"1\",\"before\":\"c:d\"},{\"kind\":\"bom-import\",\"coordinates\":\"e:f\",\"to\":\"1\",\"before\":\"c:d\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "platform property and the same property edit",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"platform\",\"coordinates\":\"a:b\",\"property\":\"p\",\"from\":\"1\",\"to\":\"2\"},{\"kind\":\"property\",\"property\":\"p\",\"from\":\"1\",\"to\":\"3\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "version range target",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"[2,3)\"}]} -->",
+      "want": null
     }
   ]
 }

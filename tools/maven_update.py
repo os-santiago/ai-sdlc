@@ -12,7 +12,8 @@ that applies it (apply_edits). The edit kinds:
 - dependency: {"kind","coordinates","from","to"}. The literal <version> of the one declaration of
   group:artifact that has a version, in <dependencies> or <dependencyManagement><dependencies>.
 - property: {"kind","property","from","to"}. The literal value of one <properties> entry that the
-  pom reads only as the whole text of <version> elements.
+  pom reads only as the whole text of the <version> of dependencies and plugins (never the
+  project's or the parent's own version).
 - platform: {"kind","coordinates","from","to"} or with "property". A platform BOM import's literal
   <version>, or the property that the import alone reads (and build plugins of the BOM's groupId,
   such as quarkus-maven-plugin, which must move with the platform).
@@ -41,6 +42,10 @@ import xml.parsers.expat
 PIPELINE = 'ai-sdlc-maven-update'
 MARKER_PREFIX = '<!-- ai-sdlc-maven-update: '
 MARKER_SUFFIX = ' -->'
+# The marker name followed by a colon. It occurs, in any letter case, exactly once in a body that
+# carries a marker, so a near-miss second marker (other spacing or case) refuses the body instead
+# of leaving a looser reader a different plan to find.
+MARKER_NAME = 'ai-sdlc-maven-update:'
 RESULT_SCHEMA = 'ai-sdlc.maven-update-result/v1'
 MAX_EDITS = 8
 MAX_POM_BYTES = 1024 * 1024
@@ -170,12 +175,13 @@ def _pairs(pairs):
 def parse_marker(body):
     """The canonical plan of the one marker in body, or MarkerError.
 
-    The prefix must occur exactly once, on a line of its own (a trailing CR is allowed), and the
-    line must be byte-identical to the marker rendered again from its plan."""
+    The prefix must occur exactly once, on a line of its own (a trailing CR is allowed), the marker
+    name must occur nowhere else in any letter case, and the line must be byte-identical to the
+    marker rendered again from its plan."""
     if not isinstance(body, str):
         raise MarkerError('the body is not text')
     head = MARKER_PREFIX.rstrip()
-    if body.count(head) != 1:
+    if body.count(head) != 1 or body.lower().count(MARKER_NAME) != 1:
         raise MarkerError('the body holds no maven-update marker, or more than one')
     line = next(line for line in body.split('\n') if head in line)
     line = line[:-1] if line.endswith('\r') else line
@@ -407,8 +413,10 @@ def _property_edit(raw, project, edit):
     if not readers:
         raise EditError(f'the property {name} is read nowhere')
     for node in readers:
-        if node.name != 'version' or _text(raw, node) != '${' + name + '}':
-            raise EditError(f'the property {name} is read other than as a whole <version> (in <{node.path()}>)')
+        if node.name != 'version' or _text(raw, node) != '${' + name + '}' or node.parent is None \
+                or node.parent.name not in ('dependency', 'plugin'):
+            raise EditError(f'the property {name} is read other than as the whole <version> of a dependency or '
+                            f'a plugin (in <{node.path()}>)')
     return [(span, edit['to'])]
 
 
