@@ -74,6 +74,17 @@ In progress when observed: os-santiago/ai-sdlc-sample#195.
 | generation-stopped/worker-exit-22 | 3 |
 | generation-stopped/uncertain | 2 |
 
+## Engine (self-reported)
+
+Unauthenticated engine self-reports (issue #1670) from the console's /api/factory; no figure above reads them. 0 of 11 triggered evaluation issues carry one, over 0 attempts.
+
+| Revision | Issues | Attempts | First-pass verification | Tokens per delivered change | Tool-call efficiency | No-change rate | Budget exhaustion |
+|---|---:|---:|---|---|---|---|---|
+| all | 11 | 0 | 100% (5/5) | - (0/5), 11 unavailable | - (0/0) | - (0/0) | - (0/0) |
+| none | 11 | 0 | 100% (5/5) | - (0/5), 11 unavailable | - (0/0) | - (0/0) | - (0/0) |
+
+No engine self-reports in these inputs (written before #1670, or no console document).
+
 ## Sources
 
 | Kind | Name | sha256 |

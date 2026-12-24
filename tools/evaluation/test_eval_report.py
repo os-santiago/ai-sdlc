@@ -54,6 +54,14 @@ SCENARIOS = {
     # run_battery.py writes for transient-retries-gateway.json
     # (test_run_battery checks it).
     'transient-retries': ['--battery', str(FIXTURES / 'transient-retries-battery.json')],
+    # quarkus-schema3 with the console's engine self-reports (issue #1671):
+    # quarkus-live-engine-factory.json is quarkus-live's snapshot with one
+    # execution/engine event per execution attempt, so every field but the
+    # engine view and section must equal quarkus-schema3's.
+    'quarkus-schema3-engine': ['--battery', str(FIXTURES / 'quarkus-schema3-battery.json'),
+                               '--factory', str(FIXTURES / 'quarkus-live-engine-factory.json'),
+                               '--work', str(FIXTURES / 'quarkus-live-engine-work.json'),
+                               '--seeded', 'os-santiago/quarkus-super-heroes#15=delivered'],
     'quarkus-timeouts': ['--battery', str(FIXTURES / 'quarkus-timeouts-battery.json'),
                          '--factory', str(FIXTURES / 'quarkus-live-factory.json'),
                          '--work', str(FIXTURES / 'quarkus-live-work.json')],
@@ -71,7 +79,8 @@ SCENARIOS = {
 # with --repository: report.yml always passes it.
 SCOPED = {name: SCENARIOS[name] + ['--repository', repository] for name, repository in (
     ('battery-35', 'os-santiago/ai-sdlc-sample'), ('battery-29-partial', 'os-santiago/ai-sdlc-sample'),
-    ('quarkus-schema3', 'os-santiago/quarkus-super-heroes'), ('run-battery-926', 'os-santiago/ai-sdlc-sample-python'),
+    ('quarkus-schema3', 'os-santiago/quarkus-super-heroes'), ('quarkus-schema3-engine', 'os-santiago/quarkus-super-heroes'),
+    ('run-battery-926', 'os-santiago/ai-sdlc-sample-python'),
     ('quarkus-timeouts', 'os-santiago/quarkus-super-heroes'))}
 
 REPO = 'o/r'
@@ -646,6 +655,255 @@ class Schema3(unittest.TestCase):
     def test_unknown_expectation_is_not_counted(self):
         r = build(battery(entry(attempt(1), expect='maybe'), schema=3))
         self.assertEqual(r['denominator']['expectedUnspecified'], 1)
+
+
+REV_A, REV_B = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+
+
+def engine_block(attempt=1, status='valid', revision=REV_A, exit_kind='success', budget='none', launcher='none', agreement='agree',
+                 steps=10, calls=8, ok=7, errors=1, refused=0, valid_runs=1, prompt=1000, completion=100, wait=4000, run=5000, **extra):
+    block = {'selfReported': True, 'attempt': attempt, 'status': status, 'revision': revision, 'exitKind': exit_kind,
+             'budgetKind': budget, 'launcherBudget': launcher, 'budgetAgreement': agreement,
+             'counts': {'runs': 1, 'validRuns': valid_runs, 'iterations': steps, 'modelCalls': steps, 'failedModelCalls': 0,
+                        'toolCalls': calls, 'toolOk': ok, 'toolErrors': errors, 'toolRefused': refused, 'mcpCalls': 0,
+                        'refusedWrites': 0, 'filesWritten': 1},
+             'usage': {'input': prompt, 'output': completion, 'cached': 0, 'maxRequestBytes': 2048},
+             'time': {'modelWaitMs': wait, 'runMs': run, 'totalMs': run + 100}}
+    block.update(extra)
+    return {k: v for k, v in block.items() if v is not None}
+
+
+def engine_flow(issue, *blocks, **kwargs):
+    kwargs.setdefault('decided', '2026-12-01T02:00:00Z')
+    data = flow(issue, **kwargs)
+    data['path'] = ['intake', 'admission', 'generation', 'verification', 'review', 'publication', 'merge']
+    data['engine'] = list(blocks)
+    return data
+
+
+def without_engine(report):
+    """The report without its engine section and row views."""
+    report = json.loads(json.dumps(report))
+    report.pop('engine')
+    for r in report['rows']:
+        r.pop('engine')
+    return report
+
+
+class Engine(unittest.TestCase):
+    """The engine self-report blocks (issue #1671): shown, counted, never read by any other figure."""
+
+    def test_before_d1_rows_have_engine_null_and_the_report_still_validates(self):
+        import trend
+        for name in SCENARIOS:
+            if name.endswith('-engine'):
+                continue
+            with self.subTest(name):
+                report = json.loads((EXPECTED / name / 'eval-report.json').read_text())
+                self.assertTrue(all(r['engine'] is None for r in report['rows']))
+                self.assertEqual((report['engine']['issuesWithEngine'], report['engine']['attempts']), (0, 0))
+                self.assertEqual([g['revision'] for g in report['engine']['byRevision']], ['none'])
+                trend.check_report(report, name)
+                self.assertIn('No engine self-reports in these inputs', (EXPECTED / name / 'eval-report.md').read_text())
+
+    def test_engine_blocks_change_no_other_field(self):
+        # The golden pair: the same console snapshot with and without the
+        # execution/engine events, compared field by field.
+        plain = json.loads((EXPECTED / 'quarkus-schema3' / 'eval-report.json').read_text())
+        engine = json.loads((EXPECTED / 'quarkus-schema3-engine' / 'eval-report.json').read_text())
+        self.assertTrue(any(r['engine'] for r in engine['rows']))
+        plain, engine = without_engine(plain), without_engine(engine)
+        for key in sorted(set(plain) | set(engine)):
+            if key == 'sources':
+                # Only the factory and work digests and names differ.
+                for a, b in zip(plain[key], engine[key]):
+                    self.assertEqual({k: v for k, v in a.items() if k not in ('name', 'sha256')},
+                                     {k: v for k, v in b.items() if k not in ('name', 'sha256')})
+                continue
+            self.assertEqual(plain.get(key), engine.get(key), key)
+        # Built directly: a factory with blocks stripped gives the same report.
+        battery_doc = battery(entry(attempt(1)), entry(attempt(2, 'failure')))
+        flows = [engine_flow(1, engine_block()), engine_flow(2, engine_block(exit_kind='no_changes'), outcome='failed', station='generation')]
+        stripped = [{k: v for k, v in f.items() if k != 'engine'} for f in flows]
+        self.assertEqual(without_engine(build(battery_doc, factory=factory(*flows))),
+                         without_engine(build(battery_doc, factory=factory(*stripped))))
+
+    def test_the_console_documents_differ_only_in_the_engine_blocks(self):
+        plain = json.loads((FIXTURES / 'quarkus-live-factory.json').read_text())
+        engine = json.loads((FIXTURES / 'quarkus-live-engine-factory.json').read_text())
+        self.assertEqual(engine['engine']['attempts'], 6)
+        for doc in (plain, engine):
+            doc.pop('engine')
+            for f in doc['flows']:
+                f.pop('engine', None)
+        self.assertEqual(plain, engine)
+        self.assertEqual((FIXTURES / 'quarkus-live-work.json').read_bytes(), (FIXTURES / 'quarkus-live-engine-work.json').read_bytes())
+
+    def test_attempt_block_fields(self):
+        a = eval_report.engine_attempt(engine_block(steps=4, calls=10, ok=6, errors=3, refused=1, prompt=1001, completion=99, wait=3000, run=4500))
+        self.assertEqual((a['steps'], a['toolCalls'], a['toolOk'], a['failedToolCalls'], a['promptTokensPerStep'],
+                          a['completionTokensPerStep'], a['engineMs'], a['maxRequestBytes'], a['byTool'], a['rewrites']),
+                         (4, 10, 6, 4, 250.2, 24.8, 1500, 2048, None, None))
+        # The engine's wait cannot exceed its run: no engine time is guessed.
+        self.assertIsNone(eval_report.engine_attempt(engine_block(wait=6000, run=5000))['engineMs'])
+        self.assertIsNone(eval_report.engine_attempt(engine_block(steps=0))['promptTokensPerStep'])
+
+    def test_malformed_blocks_are_refused_whole(self):
+        for name, block in (('not an object', 'x'), ('not self-reported', engine_block(selfReported=False)),
+                            ('self-reported missing', {k: v for k, v in engine_block().items() if k != 'selfReported'}),
+                            ('attempt 0', engine_block(attempt=0)), ('attempt bool', engine_block(attempt=True)),
+                            ('attempt string', engine_block(attempt='1')), ('status unknown', engine_block(status='great')),
+                            ('status missing', {k: v for k, v in engine_block().items() if k != 'status'})):
+            with self.subTest(name):
+                self.assertIsNone(eval_report.engine_attempt(block))
+
+    def test_fields_outside_their_form_are_left_out_alone(self):
+        bad = engine_block(revision='ABCDEF123456', exitKind='great', budgetKind='money', launcherBudget='tokens', budgetAgreement='maybe',
+                           reason='Not A Reason')
+        a = eval_report.engine_attempt(bad)
+        self.assertEqual([a[k] for k in ('revision', 'exitKind', 'budgetKind', 'launcherBudget', 'budgetAgreement', 'reason')], [None] * 6)
+        self.assertEqual(a['steps'], 10)
+        for name, counts in (('negative', -1), ('bool', True), ('float', 1.0), ('over the bound', 1 << 53)):
+            with self.subTest(name):
+                block = engine_block()
+                block['counts'] = dict(block['counts'], toolOk=counts)
+                a = eval_report.engine_attempt(block)
+                self.assertEqual((a['steps'], a['toolCalls'], a['failedToolCalls']), (None, None, None))
+                self.assertEqual(a['promptTokens'], 1000)
+        block = engine_block()
+        block['usage'] = dict(block['usage'], extra=1)
+        self.assertIsNone(eval_report.engine_attempt(block)['promptTokens'])
+        block = engine_block()
+        del block['time']['runMs']
+        self.assertEqual((eval_report.engine_attempt(block)['modelWaitMs'], eval_report.engine_attempt(block)['engineMs']), (None, None))
+
+    def test_an_attempt_without_a_valid_run_has_no_figures(self):
+        a = eval_report.engine_attempt(engine_block(status='tampered', valid_runs=0))
+        self.assertEqual((a['runs'], a['validRuns'], a['steps'], a['toolCalls'], a['promptTokens'], a['modelWaitMs']), (1, 0, None, None, None, None))
+
+    def test_a_flow_of_only_refused_blocks_has_no_engine_view(self):
+        report = build(battery(entry(attempt(1))), factory=factory(engine_flow(1, 'x', engine_block(status='great'))))
+        r = report['rows'][0]
+        self.assertIsNone(r['engine'])
+        e = report['engine']
+        self.assertEqual((e['issuesWithEngine'], e['attempts'], e['refusedBlocks']), (0, 0, 2))
+        self.assertEqual([(g['revision'], g['issues'], g['attempts']) for g in e['byRevision']], [('none', 1, 0)])
+        self.assertEqual(e['metrics']['tokensPerDeliveredChange'],
+                         {'unit': 'tokens per delivered issue', 'numerator': 0, 'denominator': 1, 'value': None, 'unavailable': 1})
+        self.assertEqual(e['metrics']['toolCallEfficiency']['denominator'], 0)
+        self.assertIsNone(e['metrics']['toolCallEfficiency']['value'])
+        self.assertIn('2 malformed blocks refused', eval_report.markdown(report))
+        # An empty list and a non-list are no view either, and refuse nothing.
+        for blocks in ([], None, {'attempt': 1}):
+            with self.subTest(blocks=blocks):
+                f = engine_flow(1)
+                f['engine'] = blocks
+                report = build(battery(entry(attempt(1))), factory=factory(f))
+                self.assertEqual((report['rows'][0]['engine'], report['engine']['refusedBlocks']), (None, 0))
+
+    def test_an_ignored_console_flow_gives_no_engine_view(self):
+        # The flow decided before the battery's attempt started: an earlier run's.
+        timeout = attempt(1, 'timeout', started='2026-12-01T03:00:00Z')
+        report = build(battery(entry(timeout)), factory=factory(engine_flow(1, engine_block(), decided='2026-12-01T02:00:00Z')))
+        r = report['rows'][0]
+        self.assertTrue(r['consoleIgnored'])
+        self.assertIsNone(r['engine'])
+        self.assertEqual(report['engine']['metrics']['firstPassVerification']['unavailable'], 1)
+
+    def test_rates_have_explicit_numerators_denominators_and_unavailable_counts(self):
+        report = build(battery(entry(attempt(1, stageReached='merge')), entry(attempt(2, 'failure', stageReached='verification')),
+                               entry(attempt(3, 'failure', stageReached='execution')), entry(attempt(4, 'failure'))),
+                       factory=factory(
+                           engine_flow(1, engine_block(calls=10, ok=9, prompt=1000, completion=100)),
+                           engine_flow(2, engine_block(exit_kind='no_changes', launcher='steps', calls=5, ok=1, prompt=500, completion=50),
+                                       engine_block(attempt=2, exit_kind=None, launcher=None, status='partial', calls=0, ok=0, errors=0),
+                                       outcome='failed', station='verification'),
+                           engine_flow(3, engine_block(status='unavailable', valid_runs=0, exit_kind=None, revision=None),
+                                       outcome='failed', station='generation')))
+        m = report['engine']['metrics']
+        self.assertEqual(m['firstPassVerification'], {'unit': 'issue', 'numerator': 1, 'denominator': 2, 'value': 0.5, 'unavailable': 1})
+        # Every attempt's tokens over the delivered issues; issue 3 (no usage) and 4 (no view) are unavailable.
+        self.assertEqual(m['tokensPerDeliveredChange'],
+                         {'unit': 'tokens per delivered issue', 'numerator': 1000 + 100 + 500 + 50 + 1000 + 100, 'denominator': 1,
+                          'value': 2750.0, 'unavailable': 2})
+        self.assertEqual(m['toolCallEfficiency'], {'unit': 'tool call', 'numerator': 10, 'denominator': 15, 'value': 0.6667, 'unavailable': 1})
+        self.assertEqual(m['noChangeRate'], {'unit': 'attempt', 'numerator': 1, 'denominator': 2, 'value': 0.5, 'unavailable': 2})
+        self.assertEqual(m['budgetExhaustionRate'], {'unit': 'attempt', 'numerator': 1, 'denominator': 3, 'value': 0.3333, 'unavailable': 1})
+        self.assertEqual([(g['revision'], g['issues'], g['attempts']) for g in report['engine']['byRevision']],
+                         [(REV_A, 2, 3), ('unknown', 1, 1), ('none', 1, 0)])
+
+    def test_not_triggered_and_outside_rows_are_not_counted(self):
+        report = build(battery(entry(attempt(1))), seeded=[('o/r#9', None)],
+                       factory=factory(engine_flow(1, engine_block()), engine_flow(5, engine_block(), 'x', repository='x/y')))
+        self.assertEqual((report['engine']['issues'], report['engine']['attempts'], report['engine']['refusedBlocks']), (1, 1, 0))
+        # The outside row still shows its view.
+        self.assertIsNotNone(rows(report)['x/y#5']['engine'])
+
+    def test_first_pass(self):
+        fp = eval_report.first_pass
+        for name, trial, flow_, want in (
+                ('merged', {'attempts': [{'stageReached': 'merge', 'outcome': 'success'}]}, None, True),
+                ('review stop', {'attempts': [{'stageReached': 'review', 'outcome': 'failure', 'stage': 'review'}]}, None, True),
+                ('verification stop', {'attempts': [{'stageReached': 'verification', 'outcome': 'failure', 'stage': 'verification'}]}, None, False),
+                ('stopped at verification past it', {'attempts': [{'stageReached': 'review', 'outcome': 'failure', 'stage': 'verification'}]}, None, False),
+                ('only the first attempt counts', {'attempts': [{'stageReached': 'verification', 'outcome': 'failure', 'stage': 'verification'},
+                                                                 {'stageReached': 'merge', 'outcome': 'success'}]}, None, False),
+                ('a verification repair', {'attempts': [{'stageReached': 'merge', 'outcome': 'success'}]}, {'repairOrigins': ['verification']}, False),
+                ('a review repair', {'attempts': [{'stageReached': 'merge', 'outcome': 'success'}]}, {'repairOrigins': ['review']}, True),
+                ('never reached', {'attempts': [{'stageReached': 'execution'}]}, None, None),
+                ('stage unknown', {'attempts': [{'outcome': 'success'}]}, None, 'unavailable'),
+                ('console passed', None, {'path': ['generation', 'verification', 'review'], 'attempts': 1}, True),
+                ('console second attempt', None, {'path': ['generation', 'verification', 'review'], 'attempts': 2}, False),
+                ('console repaired', None, {'path': ['generation', 'verification', 'review'], 'attempts': 1, 'repairOrigins': ['verification']}, False),
+                ('console stopped', None, {'path': ['generation', 'verification'], 'attempts': 1}, False),
+                ('console repair only', None, {'path': ['generation', 'verification', 'repair'], 'attempts': 1}, False),
+                ('console never reached', None, {'path': ['generation'], 'attempts': 1}, None),
+                ('console no path', None, {'path': [], 'attempts': 1}, 'unavailable'),
+                ('nothing', None, None, 'unavailable')):
+            with self.subTest(name):
+                self.assertEqual(fp(trial, flow_), want)
+
+    def test_revisions_mixed_and_the_breakdown_bound(self):
+        flows = [engine_flow(n, engine_block(revision='%012x' % n)) for n in range(1, 19)]
+        flows.append(engine_flow(19, engine_block(revision=REV_A), engine_block(attempt=2, revision=REV_B)))
+        report = build(battery(*[entry(attempt(n)) for n in range(1, 20)]), factory=factory(*flows))
+        labels = [g['revision'] for g in report['engine']['byRevision']]
+        self.assertEqual(len(labels), eval_report.MAX_ENGINE_REVISIONS + 2)
+        self.assertEqual(labels[-2:], ['other', 'mixed'])
+        self.assertEqual(labels[:eval_report.MAX_ENGINE_REVISIONS], ['%012x' % n for n in range(1, 17)])
+        groups = {g['revision']: g for g in report['engine']['byRevision']}
+        self.assertEqual((groups['other']['issues'], groups['mixed']['issues']), (2, 1))
+        self.assertEqual(sum(g['issues'] for g in groups.values()), report['engine']['issues'])
+        self.assertEqual(rows(report)['o/r#19']['engine']['revisions'], [REV_A, REV_B])
+
+    def test_listed_attempts_are_bounded_and_every_attempt_counts(self):
+        limit = eval_report.MAX_ENGINE_ATTEMPTS
+        blocks = [engine_block(attempt=n, calls=1, ok=1, errors=0) for n in range(limit + 1, 0, -1)]
+        report = build(battery(entry(attempt(1))), factory=factory(engine_flow(1, *blocks)))
+        view = report['rows'][0]['engine']
+        self.assertEqual((len(view['attempts']), view['attemptCount'], view['attemptsOmitted']), (limit, limit + 1, 1))
+        self.assertEqual([a['attempt'] for a in view['attempts']], list(range(1, limit + 1)))
+        self.assertEqual(view['totals']['toolCalls'], limit + 1)
+        self.assertEqual(report['engine']['metrics']['toolCallEfficiency']['denominator'], limit + 1)
+        self.assertIn('Attempts not listed (counted above): o/r#1 1.', eval_report.markdown(report))
+
+    def test_sums_saturate_at_the_self_report_bound(self):
+        top = eval_report.ENGINE_MAX
+        report = build(battery(entry(attempt(1))), factory=factory(engine_flow(1, engine_block(calls=top, ok=top, errors=0, prompt=top),
+                                                                                engine_block(attempt=2, calls=top, ok=top, errors=0, prompt=top))))
+        self.assertEqual(report['rows'][0]['engine']['totals']['toolCalls'], top)
+        m = report['engine']['metrics']
+        self.assertEqual((m['toolCallEfficiency']['numerator'], m['toolCallEfficiency']['denominator']), (top, top))
+        self.assertEqual(m['tokensPerDeliveredChange']['numerator'], top)
+
+    def test_the_engine_section_is_deterministic(self):
+        args = SCENARIOS['quarkus-schema3-engine']
+        outputs = []
+        for _ in range(2):
+            with tempfile.TemporaryDirectory() as out:
+                eval_report.main(args + ['--output', out])
+                outputs.append((Path(out) / 'eval-report.json').read_bytes())
+        self.assertEqual(outputs[0], outputs[1])
 
 
 class Errors(unittest.TestCase):

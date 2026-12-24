@@ -244,6 +244,51 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
 - the wall time, from the first attempt's start to the last attempt's end;
 - the cell: release, image lock digest, model alias and corpus. Batteries
   from different cells are refused.
+- `engine` (issue #1671): the coding engine's self-reports, which
+  `/api/factory` carries per execution attempt (issue #1670,
+  [engine telemetry](../../docs/operations/engine-telemetry.md)). Every
+  figure is an unauthenticated self-report. No other figure in the report
+  reads them: observed state, verdict, score, funnel, stop reasons and the
+  denominator are the same with or without them. Details:
+  - **Per row.** Each row's `engine` is null when its console flow carries no
+    accepted block (a console before #1670, no console document, a flow
+    ignored as an earlier run's, or only malformed blocks). Otherwise it
+    lists the attempts in attempt order (at most 32, the rest counted in
+    `attemptsOmitted`). Each attempt has its revision, status and reason,
+    exit kind, reported and launcher budget, steps, model calls, tool calls
+    with `toolOk`, `toolErrors`, `toolRefused` and `failedToolCalls`
+    (errors + refused), prompt and completion tokens with their per-step
+    averages, `maxRequestBytes`, `modelWaitMs`, `runMs`, `totalMs` and
+    `engineMs` (`runMs - modelWaitMs`, null if the wait exceeds the run).
+    The row also has the totals and its revision: the one revision its
+    attempts report, else `mixed` or `unknown`.
+  - **Unavailable, never zero.** An attempt without a valid run keeps only
+    `runs` and `validRuns`. A block that is not marked `selfReported`, or
+    whose attempt or status is outside its form, is refused and counted in
+    `refusedBlocks`. Any other field outside its form is null on its own.
+    `byTool` and `rewrites` are always null: the console's
+    `execution/engine` event carries no per-tool outcomes and no rewrite
+    buckets (it is at its attribute limit), so they are unavailable.
+  - **Derived rates.** These are taken over the evaluation's triggered
+    issues, each with its `numerator`, `denominator`, `value` (null when the
+    denominator is 0) and `unavailable` count:
+    - `firstPassVerification`, per issue: first attempts that passed
+      verification over those that reached it. The battery's first attempt
+      decides (`stageReached` past verification and no stop at
+      verification), else the console path on its first attempt. A
+      verification repair on the console flow fails it.
+    - `tokensPerDeliveredChange`: every engine attempt's prompt +
+      completion tokens, delivered or not, over the delivered issues. With
+      any unavailable issue it is a lower bound.
+    - `toolCallEfficiency`: successful tool calls over all tool calls.
+    - `noChangeRate`: attempts whose exit kind is `no_changes` over attempts
+      with an exit kind.
+    - `budgetExhaustionRate`: attempts whose launcher inference (the
+      authoritative one, not the self-report) names a steps or seconds
+      budget.
+  - **By revision.** `byRevision` repeats them per row revision: at most 16
+    named revisions by issue count, the rest merged into `other`, then
+    `mixed`, `unknown` and `none` (rows with no engine view).
 - `resumed`, only when a partial battery report is joined with another
   battery (an interrupted run resumed): the partial reports, and the issues
   run more than once. Each issue is scored by its latest run, and its

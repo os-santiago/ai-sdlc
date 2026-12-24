@@ -258,6 +258,95 @@
       }
     ]
   },
+  "engine": {
+    "selfReported": true,
+    "source": "factory",
+    "issues": 4,
+    "issuesWithEngine": 0,
+    "attempts": 0,
+    "refusedBlocks": 0,
+    "metrics": {
+      "firstPassVerification": {
+        "unit": "issue",
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5,
+        "unavailable": 0
+      },
+      "tokensPerDeliveredChange": {
+        "unit": "tokens per delivered issue",
+        "numerator": 0,
+        "denominator": 1,
+        "value": null,
+        "unavailable": 4
+      },
+      "toolCallEfficiency": {
+        "unit": "tool call",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "noChangeRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "budgetExhaustionRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      }
+    },
+    "byRevision": [
+      {
+        "revision": "none",
+        "issues": 4,
+        "attempts": 0,
+        "metrics": {
+          "firstPassVerification": {
+            "unit": "issue",
+            "numerator": 2,
+            "denominator": 4,
+            "value": 0.5,
+            "unavailable": 0
+          },
+          "tokensPerDeliveredChange": {
+            "unit": "tokens per delivered issue",
+            "numerator": 0,
+            "denominator": 1,
+            "value": null,
+            "unavailable": 4
+          },
+          "toolCallEfficiency": {
+            "unit": "tool call",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "noChangeRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "budgetExhaustionRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          }
+        }
+      }
+    ]
+  },
   "rows": [
     {
       "key": "os-santiago/quarkus-super-heroes#1",
@@ -372,7 +461,8 @@
         "automatedMs": 7719,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/quarkus-super-heroes#2",
@@ -486,7 +576,8 @@
         "automatedMs": 390675,
         "toolRuns": 3
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/quarkus-super-heroes#14",
@@ -590,7 +681,8 @@
         "automatedMs": 793863,
         "toolRuns": 2
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/quarkus-super-heroes#15",
@@ -626,7 +718,8 @@
       "battery": null,
       "factory": null,
       "work": null,
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/quarkus-super-heroes#16",
@@ -720,7 +813,8 @@
       },
       "factory": null,
       "work": null,
-      "measure": null
+      "measure": null,
+      "engine": null
     }
   ],
   "unjoined": {

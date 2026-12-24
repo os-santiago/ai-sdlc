@@ -140,9 +140,14 @@ Attempts before the migration have no row.
     agreement, model and tool calls including MCP, usage and time. These are
     also marked `"selfReported": true`.
   - The eval report and the daily recount read `/api/factory`, so the totals
-    reach their inputs. Per-attempt blocks in the eval report are D2 (#1671),
-    the console panel is D3 (#1672) and trend rules per engine revision are
-    D4 (#1673).
+    reach their inputs. The eval report shows each row's per-attempt blocks
+    and derives first-pass verification, tokens per delivered change,
+    tool-call efficiency, no-change and budget-exhaustion rates by engine
+    revision (#1671, see
+    [the evaluation tools](../../tools/evaluation/README.md#joined-evaluation-report)).
+    Per-tool outcomes and rewrite buckets are not in the event, so the report
+    marks them unavailable. The console panel is D3 (#1672) and trend rules
+    per engine revision are D4 (#1673).
 
 ## Limits
 
