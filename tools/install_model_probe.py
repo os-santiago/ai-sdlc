@@ -372,17 +372,18 @@ def _attempt(upstream, credential, budget, deadline, opener, clock):
     time.monotonic value), watched for budget seconds. The socket timeout
     bounds each wait, not a body dripped a byte at a time, so the exchange
     runs in a daemon thread that is abandoned (reported as a timeout) when
-    the watch ends. An attempt whose upstream has answered with a transient
-    status (a retry or its wait recorded) is watched to the window's end
-    instead (also while that answer's body is still being read): the budget
-    bounds a silent upstream, never the gateway's transient retry, which
+    the watch ends. An attempt whose upstream has answered with an HTTP
+    error status is watched to the window's end instead (also while that
+    answer's body is still being read): the budget bounds a silent
+    upstream, never a known refusal or the gateway's transient retry, which
     keeps the whole window as before #1696. The timeout keeps the retry
     accounting spent so far, its waits excluded from seconds as in every
     other result. An abandoned attempt starts no request after its watchdog
     gave up, except one whose open had already passed the cancellation check
     (a narrow race; its result is never read). A request already in flight
-    is not interrupted: its connection closes at its own socket timeout, at
-    the latest the window's end."""
+    is not interrupted: its connection closes at its socket timeout, or
+    later while the upstream keeps sending a byte within each timeout; the
+    probe's result and its window are unaffected."""
     outcome = []
     started = clock()
     spent = _Spent()
@@ -429,8 +430,10 @@ class _Spent:
         self.calls = []
         # Set when the watchdog abandons the attempt: no further request.
         self.cancelled = threading.Event()
-        # Set as soon as a transient HTTP status arrives, before its body is
-        # read: the attempt is then watched to the window's end.
+        # Set as soon as an HTTP error status arrives, before its body is
+        # read: the attempt is then watched to the window's end, so a known
+        # answer (a transient one under its retry, or a refusal such as 401)
+        # is reported as itself, never as a timeout that is sent again.
         self.answered = threading.Event()
 
     def attempts(self):
@@ -472,8 +475,7 @@ def _exchange(opener, request, upstream, deadline, read, spent):
                 return read(response)
         except urllib.error.HTTPError as error:
             code = error.code if type(error.code) is int else 0
-            if code in upstream_policy.TRANSIENT_STATUSES:
-                spent.answered.set()
+            spent.answered.set()
             raise _Refused(code, _error_body(error), upstream_policy.retry_after(error.headers)) from None
     result, _ = upstream_policy.call_with_retries(
         call, max(deadline - time.monotonic(), 0.001), True, PROBE_RETRY_MIN_SECONDS, _transient, _pause,

@@ -51,10 +51,11 @@ class Stub(BaseHTTPRequestHandler):
         delay = re.fullmatch(r'/delay-([0-9.]+)/v1/chat/completions', self.path)
         if delay and not body.get('stream'):
             time.sleep(float(delay.group(1)))
-        if self.path == '/slow-body-503/v1/chat/completions':
-            # A transient status at once, its body only after 2 s.
+        slow_body = re.fullmatch(r'/slow-body-(\d+)/v1/chat/completions', self.path)
+        if slow_body:
+            # An error status at once, its body only after 2 s.
             try:
-                self.send_response(503)
+                self.send_response(int(slow_body.group(1)))
                 self.send_header('Content-Length', '19')
                 self.end_headers()
                 self.wfile.flush()
@@ -609,6 +610,15 @@ class ProbeRetryTests(unittest.TestCase):
         # a timeout followed by a second attempt.
         result, _ = self.timed('/slow-body-503')
         self.assertEqual((result['errorClass'], result['httpStatus']), ('http-status', 503))
+        self.assertNotIn('attempts', result)
+        self.assertEqual(len(Stub.seen), 1)
+
+    def test_a_refusal_whose_body_is_slow_is_reported_as_itself(self):
+        # A 401 at once, its body after the attempt's 1.5 s: the known refusal
+        # is the result, never a timeout followed by a second credentialed
+        # request.
+        result, _ = self.timed('/slow-body-401')
+        self.assertEqual((result['errorClass'], result['httpStatus']), ('http-status', 401))
         self.assertNotIn('attempts', result)
         self.assertEqual(len(Stub.seen), 1)
 
