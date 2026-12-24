@@ -8,9 +8,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	core "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
@@ -114,5 +120,124 @@ func TestClientTokenFileConfiguration(t *testing.T) {
 	}
 	if _, err := NewClient(Config{APIServer: server.URL, CA: ca, BearerToken: token, TokenFile: "/" + strings.Repeat("p", 4096)}); err == nil {
 		t.Fatal("unbounded token file path accepted")
+	}
+}
+
+// authRecorder is an API server that records the Authorization values of
+// every request by path and answers 200 to the pod read and 403 otherwise
+// (the exec upgrades only need to have been sent).
+type authRecorder struct {
+	mu   sync.Mutex
+	seen map[string][][]string
+}
+
+func (a *authRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	a.seen[r.URL.Path] = append(a.seen[r.URL.Path], r.Header.Values("Authorization"))
+	a.mu.Unlock()
+	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods/executor") {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+		return
+	}
+	w.WriteHeader(http.StatusForbidden)
+}
+
+func (a *authRecorder) last(t *testing.T, path string) []string {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.seen[path]) == 0 {
+		t.Fatal("no request reached", path)
+	}
+	return a.seen[path][len(a.seen[path])-1]
+}
+
+// The requests that carried the incident after the token expired carry the
+// rotated token exactly once: a hand-built helper request (the pod read
+// every mailbox exchange starts with) and both pods/exec upgrades, WebSocket
+// and SPDY, through which tool answers are published (#1703). With a token
+// file the client-go configuration holds no static token, so a site that
+// read it would send none.
+func TestHelperAndExecRequestsCarryTheRotatedToken(t *testing.T) {
+	first, second := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	recorder := &authRecorder{seen: map[string][][]string{}}
+	server := httptest.NewTLSServer(recorder)
+	defer server.Close()
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	path := filepath.Join(t.TempDir(), "token")
+	writeToken(t, path, first)
+	client, err := NewClient(Config{APIServer: server.URL, CA: ca, BearerToken: first, TokenFile: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.config.BearerToken != "" {
+		t.Fatal("static token kept beside the token file")
+	}
+	writeToken(t, path, second)
+	want := []string{"Bearer " + second}
+	session := &Session{client: client, expected: core.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ai-sdlc-exec", Name: "executor"}}, expires: time.Now().Add(time.Minute)}
+	if _, _, err := session.readPod(context.Background()); err != nil {
+		t.Fatal("pod read", err)
+	}
+	if got := recorder.last(t, "/api/v1/namespaces/ai-sdlc-exec/pods/executor"); !slices.Equal(got, want) {
+		t.Fatal("pod read token", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	websocketWrapper, _, err := websocketRoundTripper(client.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/exec/websocket", nil)
+	request.Header.Set("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+	if response, err := websocketWrapper.RoundTrip(request); err == nil && response.Body != nil {
+		response.Body.Close()
+	}
+	if got := recorder.last(t, "/exec/websocket"); !slices.Equal(got, want) {
+		t.Fatal("websocket exec token", got)
+	}
+	spdyWrapper, _, err := boundedSPDY(client.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, _ = http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/exec/spdy", nil)
+	if response, err := spdyWrapper.RoundTrip(request); err == nil && response.Body != nil {
+		response.Body.Close()
+	}
+	if got := recorder.last(t, "/exec/spdy"); !slices.Equal(got, want) {
+		t.Fatal("spdy exec token", got)
+	}
+}
+
+// No hand-built request reads the client-go configuration's token, which is
+// empty when a token file is set: every site uses Client.bearer.
+func TestNoHelperRequestReadsTheStaticToken(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatal("sources", err)
+	}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "config.BearerToken") {
+			t.Fatal("static token read in", file)
+		}
+	}
+}
+
+// The token file path is never taken from decoded input (the migrator
+// strict-decodes a Config from stdin).
+func TestTokenFileIsNotDecodedFromInput(t *testing.T) {
+	decoder := json.NewDecoder(strings.NewReader(`{"APIServer":"https://example.invalid","TokenFile":"/etc/hostname"}`))
+	decoder.DisallowUnknownFields()
+	var c Config
+	if err := decoder.Decode(&c); err == nil || c.TokenFile != "" {
+		t.Fatal("token file decoded from input", err, c.TokenFile)
 	}
 }

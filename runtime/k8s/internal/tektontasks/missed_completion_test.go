@@ -3,6 +3,7 @@ package tektontasks
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +17,10 @@ const passingSummary = `{"module":"rest-villains","mavenExitCode":0,"reports":33
 // gapCluster reproduces the D1 first-run condition (#1703): the run is
 // observed running once, then every read fails (or, with stall, blocks until
 // its context ends) until the gap closes, while the PipelineRun has already
-// finished; reads after the gap see the finished run.
+// finished; reads after the gap see the finished run. A read bounded by a
+// deadline at or before the gap's end (the wait loop's own reads, when the
+// gap ends at the run's deadline) never sees it: only a read made with a
+// fresh bound after the deadline (the final read) can.
 type gapCluster struct {
 	*fakeCluster
 	gapEnds  time.Time
@@ -28,10 +32,15 @@ type gapCluster struct {
 
 func (g *gapCluster) Get(ctx context.Context, _ string) (map[string]any, error) {
 	g.reads++
+	// A read whose context has ended fails at once, as the dynamic client's
+	// does: only a read on a live context can see the finished run.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if g.reads == 1 {
 		return status("Unknown", ""), nil
 	}
-	if time.Now().Before(g.gapEnds) {
+	if deadline, bounded := ctx.Deadline(); time.Now().Before(g.gapEnds) || (bounded && !deadline.After(g.gapEnds)) {
 		if g.stall {
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -192,5 +201,24 @@ func TestToolRunCancelledForAnotherReasonSkipsTheFinalRead(t *testing.T) {
 	var timeout *ToolTimeoutError
 	if !errors.Is(err, ErrDeadline) || errors.As(err, &timeout) || cluster.cancelled != "run-1" || journal.finished[1].State != "error" {
 		t.Fatal("cancellation", err, cluster.cancelled, journal.finished)
+	}
+}
+
+// The final read's outcome is validated like any other: a finished run that
+// reports another commit is refused, never accepted as the run's outcome.
+func TestFinalReadOutcomeIsValidated(t *testing.T) {
+	request, err := FromTool(manifest(), "build_test", "rest-villains", nil, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	other := summaryStatus(passingSummary)
+	other["status"].(map[string]any)["results"].([]any)[0].(map[string]any)["value"] = strings.Repeat("0", 40)
+	cluster := &gapCluster{fakeCluster: &fakeCluster{}, gapEnds: deadline, failure: unauthorized(), finished: other}
+	outcome, err := Run(ctx, cluster, request, "", time.Millisecond)
+	if !errors.Is(err, ErrOutcome) || errors.Is(err, ErrDeadline) || outcome.Succeeded || cluster.reads < 3 {
+		t.Fatal("unvalidated final read", outcome, err, cluster.reads)
 	}
 }

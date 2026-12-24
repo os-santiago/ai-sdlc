@@ -40,7 +40,10 @@ type Config struct {
 	// expires during a long generation (with expirationSeconds 3600, as
 	// little as 12 minutes after it was read). A file that cannot be read,
 	// or that holds no well-formed token, falls back to BearerToken.
-	TokenFile string
+	//
+	// It is never decoded from input (json:"-"): every caller sets its own
+	// fixed mount path, so no request can point the client at another file.
+	TokenFile string `json:"-"`
 }
 
 type Client struct {
