@@ -842,7 +842,11 @@ then name, and at most 16 are listed. The rest are merged into `other`,
 followed by `mixed`, `unknown` and `none`. A group is listed only when it
 holds a flow, so a window without flows has an empty `byRevision`.
 
-`metrics` holds `flows`, `delivered` and `attempts` (the engine blocks). Each
+`metrics` holds `flows`, `delivered`, `attempts` (the engine blocks) and
+`withoutTelemetry`: the attempts without a valid run, including those
+stopped before their worker exited (#1702). They are counted there and in
+each rate's `unavailable`, never as zeros, and both pages add "N of them
+without telemetry" to the panel's note. Each
 rate is `{unit, numerator, denominator, value, unavailable}`, where `value`
 is `numerator / denominator` and null when the denominator is 0.
 `unavailable` counts the units that could not be counted.
@@ -865,10 +869,14 @@ is `numerator / denominator` and null when the denominator is 0.
   flow`): the provider's input and output units of every attempt, delivered
   or not, over the delivered flows. The UI labels it "tokens per delivered
   change". `unavailable` counts flows (not attempts) that started an
-  execution (their path reached `generation`) but carry no block, and flows
-  with an attempt whose usage is absent or covers only some of its runs. A
-  flow that never ran the engine (refused at admission, already satisfied,
-  still in intake) is not counted (#1698). With any, the value is a lower
+  execution but carry no block, flows without a block whose path is empty
+  (whether they ran is unknown), and flows with an attempt whose usage is
+  absent or covers only some of its runs. A flow started an execution when
+  its path holds any station at or past `generation` (`generation`,
+  `verification`, `review`, `publication`, `external-review`, `repair` or
+  `merge`): the hub may have evicted a long lane's generation events (#1702).
+  Only a flow whose path shows it never ran the engine (refused at
+  admission, already satisfied, still in intake) is not counted (#1698). With any, the value is a lower
   bound. `value` is null when no attempt reported
   usage.
 - `modelWaitShare` is `{unit, median, samples, unavailable}`. Its `median`
@@ -1166,10 +1174,17 @@ classifies, stops or ranks a flow. Its attributes are:
   written, as `u1.v1.i4.m4.f0.t5.o4.e0.r1.c0.w0.n1`;
 - `engineUsage`: provider input, output and cached units and the largest
   request in bytes, as `p10700.c120.x0.b38890`;
-- `engineTime`: model wait, run and total milliseconds, as `w500.r840.t853`.
+- `engineTime`: model wait, run and total milliseconds, as `w500.r840.t853`;
+- `generationEnded`, only for an attempt without a valid run: how the
+  launcher itself ended the generation when it was not a clean exit
+  (`step-budget`, `time-budget`, `livelock`, `model-failure` or
+  `unbuilt-final-edit`), from the worker's exit code (#1702).
 
-A value longer than 64 characters is omitted, and `engineUsage` and
-`engineTime` are omitted for an attempt without a valid run. These events
+A value longer than 64 characters is omitted. An attempt without a valid run
+has nothing counted (#1702): `engineUsage` and `engineTime` are omitted and
+`engineCounts` is only `u<runs>.v0` (a recorded full form with `v0` reads
+the same way, its zeros ignored). An attempt stopped before its worker
+exited (`reason` `stopped-before-exit`) carries only `status` and `reason`. These events
 feed only the engine blocks of `/api/factory`: the factory, work and funnel
 documents derive every other figure without them. `engineExit`, `engineBudget`,
 `engineCounts`, `engineUsage` and `engineTime` are v3 attributes added by

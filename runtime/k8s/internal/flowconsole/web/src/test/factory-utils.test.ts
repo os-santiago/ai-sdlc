@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Translate } from '../i18n';
-import { categoryLabel, deliveryStopNote, doraTiles, ENGINE_EFFICIENCY, ENGINE_GROUPS, engineEfficiency, engineRevisionLabel, engineTiles, engineUsage, flowOutcome, frequency, laneRoute, productionNote, progressBadge, progressSummary } from '../utils/factory';
+import { categoryLabel, deliveryStopNote, doraTiles, ENGINE_EFFICIENCY, ENGINE_GROUPS, engineEfficiency, engineNote, engineRevisionLabel, engineTiles, engineUsage, flowOutcome, frequency, laneRoute, productionNote, progressBadge, progressSummary } from '../utils/factory';
 
 let en: Translate;
 let es: Translate;
@@ -129,5 +129,14 @@ describe('engine efficiency panel', () => {
     expect(engineTiles(null, en).map((x) => x.value)).toEqual(['–', '–', '–', '–', '–']);
     expect(engineUsage({ value: null })).toBe('–');
     expect(engineUsage({ value: 2.5 })).toBe('3');
+  });
+
+  it('counts the attempts without telemetry in the note, never as zeros (#1702)', () => {
+    const panel = (metrics: object) => ({ version: ENGINE_EFFICIENCY, selfReported: true, metrics, byRevision: [] }) as any;
+    expect(engineNote(null, en)).toBe(en('fx.eng.unknown'));
+    expect(engineNote(panel({ attempts: 0 }), en)).toBe(en('fx.eng.none'));
+    expect(engineNote(panel({ attempts: 4, flows: 2 }), en)).toBe(en('fx.eng.note', { n: 4, f: 2 }));
+    expect(engineNote(panel({ attempts: 4, flows: 2, withoutTelemetry: 3 }), en)).toBe(en('fx.eng.note', { n: 4, f: 2 }) + en('fx.eng.notelemetry', { n: 3 }));
+    expect(engineNote(panel({ attempts: 4, flows: 2, withoutTelemetry: 3 }), es)).toContain('3 de ellos sin telemetría');
   });
 });

@@ -38,6 +38,12 @@ updates:
     groups:
       minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # TypeScript majors change compiler defaults (6.0 turned on
+      # noUncheckedSideEffectImports and broke the build, #1712); adopt them
+      # deliberately, like Node majors.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
     labels: [dependencies]
     commit-message:
       prefix: "chore(deps)"
@@ -45,6 +51,11 @@ updates:
   # (tools/check_base_image_pins.py); this refreshes the digest (and tag)
   # through reviewed pull requests. A digest-only pin is compared with
   # :latest, which is how #1690 proposed a Playwright downgrade (#1699).
+  # A playwright/python bump cannot merge on its own: the browser-verifier
+  # requirements.lock pins the same Playwright release with hashes, and
+  # Dependabot's Docker updater cannot edit it. Treat such a proposal as the
+  # signal to open one coordinated PR that moves the image and the lock
+  # together (#1713, tools/test_check_base_image_pins.py).
   - package-ecosystem: docker
     directories:
       - /runtime/k8s/components/*

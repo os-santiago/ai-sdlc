@@ -73,12 +73,14 @@ type FactoryEngineShare struct {
 }
 
 // FactoryEngineMetrics are the panel's rates over a set of flows: Flows of
-// which Delivered were delivered, and the Attempts their engine blocks
-// carry.
+// which Delivered were delivered, the Attempts their engine blocks carry,
+// and of those the WithoutTelemetry ones (no valid run, or stopped before
+// the worker exited: issue #1702), which no rate counts as zeros.
 type FactoryEngineMetrics struct {
 	Flows                   int                 `json:"flows"`
 	Delivered               int                 `json:"delivered"`
 	Attempts                int                 `json:"attempts"`
+	WithoutTelemetry        int                 `json:"withoutTelemetry"`
 	ToolCallEfficiency      FactoryEngineRate   `json:"toolCallEfficiency"`
 	BudgetExhaustionRate    FactoryEngineBudget `json:"budgetExhaustionRate"`
 	NoChangeRate            FactoryEngineRate   `json:"noChangeRate"`
@@ -111,6 +113,7 @@ const (
 // engineTally accumulates the panel's figures over flows.
 type engineTally struct {
 	flows, delivered, attempts                 int
+	withoutTelemetry                           int
 	toolOK, toolCalls                          int64
 	toolUnavailable                            int
 	budgets, steps, seconds, budgetUnavailable int
@@ -130,7 +133,7 @@ type engineTally struct {
 // contradicts itself is not counted, so one forged block cannot dominate a
 // rate.
 func consistentCounts(c *FactoryEngineCounts) *FactoryEngineCounts {
-	if c == nil || saturating(saturating(c.ToolOK, c.ToolErrors), c.ToolRefused) != c.ToolCalls || c.ValidRuns > c.Runs || c.FailedModelCalls > c.ModelCalls {
+	if !c.known() || saturating(saturating(*c.ToolOK, *c.ToolErrors), *c.ToolRefused) != *c.ToolCalls || c.ValidRuns > c.Runs || *c.FailedModelCalls > *c.ModelCalls {
 		return nil
 	}
 	return c
@@ -141,22 +144,27 @@ func (t *engineTally) addFlow(f FactoryFlow) {
 	if f.Outcome == OutcomeDelivered {
 		t.delivered++
 	}
-	// A flow that started an execution (its path reached generation) but
-	// carries no block, or a flow with an attempt whose usage is absent or
+	// A flow that started an execution (a station at or past generation on
+	// its path) but carries no block, a flow whose path is empty (whether
+	// it ran is unknown), or a flow with an attempt whose usage is absent or
 	// covers only some of its runs, leaves its usage unknown: the usage
-	// rate is then a lower bound. A flow that never ran the engine
-	// (refused at admission, already satisfied, still in intake) has no
-	// usage to miss (issue #1698).
-	usageKnown := len(f.Engine) > 0 || !slices.Contains(f.Path, "generation")
+	// rate is then a lower bound. Only a flow whose path shows it never ran
+	// the engine (refused at admission, already satisfied, still in intake)
+	// has no usage to miss (issues #1698, #1702). A lane the hub truncated
+	// may have lost its generation events but keeps the later stations.
+	usageKnown := len(f.Engine) > 0 || (len(f.Path) > 0 && !slices.ContainsFunc(f.Path, ranEngineStation))
 	for _, e := range f.Engine {
 		t.attempts++
+		if !e.telemetryKnown() {
+			t.withoutTelemetry++
+		}
 		counts, usage, timing := consistentCounts(e.Counts), e.Usage, e.Time
-		if counts != nil && counts.ValidRuns == 0 {
+		if e.Counts != nil && e.Counts.ValidRuns == 0 {
 			// Without a valid run the totals are zeros of nothing.
 			counts, usage, timing = nil, nil, nil
 		}
 		if counts != nil {
-			t.toolOK, t.toolCalls = saturating(t.toolOK, counts.ToolOK), saturating(t.toolCalls, counts.ToolCalls)
+			t.toolOK, t.toolCalls = saturating(t.toolOK, *counts.ToolOK), saturating(t.toolCalls, *counts.ToolCalls)
 		} else {
 			t.toolUnavailable++
 		}
@@ -200,10 +208,18 @@ func (t *engineTally) addFlow(f FactoryFlow) {
 	}
 }
 
+// ranEngineStation reports a station at or past generation: a flow whose
+// path holds one started an execution, even when the hub evicted its
+// earlier events (issue #1702).
+func ranEngineStation(station string) bool {
+	return station != "" && station != "intake" && station != "admission"
+}
+
 func (t *engineTally) merge(o engineTally) {
 	t.flows += o.flows
 	t.delivered += o.delivered
 	t.attempts += o.attempts
+	t.withoutTelemetry += o.withoutTelemetry
 	t.toolOK, t.toolCalls = saturating(t.toolOK, o.toolOK), saturating(t.toolCalls, o.toolCalls)
 	t.toolUnavailable += o.toolUnavailable
 	t.budgets += o.budgets
@@ -243,7 +259,7 @@ func (t engineTally) metrics() FactoryEngineMetrics {
 		share.Median = &m
 	}
 	return FactoryEngineMetrics{
-		Flows: t.flows, Delivered: t.delivered, Attempts: t.attempts,
+		Flows: t.flows, Delivered: t.delivered, Attempts: t.attempts, WithoutTelemetry: t.withoutTelemetry,
 		ToolCallEfficiency: engineRate(engineUnitToolCall, t.toolOK, t.toolCalls, t.toolUnavailable),
 		BudgetExhaustionRate: FactoryEngineBudget{
 			FactoryEngineRate: engineRate(engineUnitAttempt, int64(t.steps+t.seconds), int64(t.budgets), t.budgetUnavailable),

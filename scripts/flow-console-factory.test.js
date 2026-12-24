@@ -252,3 +252,14 @@ test('the engine panel is empty-safe without self-reports and refuses an unknown
   assert.strictEqual(factory.engineUsage({ value: null }), '–');
   assert.strictEqual(factory.engineUsage({ value: 1234.6 }), '1235');
 });
+
+test('the engine panel note counts the attempts without telemetry (#1702)', () => {
+  const t = translator('en');
+  const panel = (metrics) => ({ version: factory.ENGINE_EFFICIENCY, metrics, byRevision: [] });
+  assert.strictEqual(factory.engineNote(null, t), t('fx.eng.unknown'));
+  assert.strictEqual(factory.engineNote(panel({ attempts: 0 }), t), t('fx.eng.none'));
+  assert.strictEqual(factory.engineNote(panel({ attempts: 4, flows: 2 }), t), t('fx.eng.note', { n: 4, f: 2 }));
+  const note = factory.engineNote(panel({ attempts: 4, flows: 2, withoutTelemetry: 3 }), t);
+  assert.ok(note.startsWith(t('fx.eng.note', { n: 4, f: 2 })) && note.includes('3 of them without telemetry'), note);
+  assert.ok(factory.engineNote(panel({ attempts: 4, flows: 2, withoutTelemetry: 3 }), translator('es')).includes('3 de ellos sin telemetría'));
+});

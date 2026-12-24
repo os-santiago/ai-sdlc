@@ -63,12 +63,27 @@ launcher's own inference from the worker's exit code stays authoritative.
   `MaxRecordBytes`). It validates the record again, including every summary
   and each run's consistency. A record that is absent or refused is stored
   as `unavailable`/`no-record`.
+- **Attempts stopped before an export (#1702).** Every attempt whose worker
+  started gets a row, also when the controller stops it before the export:
+  - when the controller observed the worker's exit (for example a worker
+    that exits with another code after a model-failure stop), it reads the
+    record as above;
+  - when it stopped the attempt before it observed the worker's exit (for
+    example a tool call it could not publish, `execution-tool-publish`, or a
+    stop request the worker did not answer), it stores an `unavailable` row
+    with the reason `stopped-before-exit`: no record, no runs and no counts.
+
+  The fallback runs before the claim is released and the pod deleted, needs
+  the same 2-second room as any engine row, and changes nothing the run
+  returns.
 
 ## Data model
 
 Migration `0094_execution_engine_metrics.sql` creates
 `execution_engine_metrics`, with one row per attempt whose worker exit the
-controller observed:
+controller observed. Migration `0095_engine_metrics_stopped_before_exit.sql`
+(a relaxation of the reason and consistency checks) adds the row of an
+attempt stopped before its worker exited:
 
 - **When it is written.** The row is written once, under the attempt's live
   claim, before the candidate capture (lifecycle phase `start-ready` or
@@ -84,14 +99,21 @@ controller observed:
     tampered.
   - `reason` comes from the run that set the status: the first tampered
     run's reason for `tampered`, otherwise the first unavailable run's. It is
-    `runs-dropped` when every kept run was valid but some were dropped, and
-    `no-record` when there was no record.
+    `runs-dropped` when every kept run was valid but some were dropped,
+    `no-record` when there was no record, and `stopped-before-exit` for an
+    attempt stopped before its worker exited. A `stopped-before-exit` row has
+    no record, zero runs, `launcher_budget` `none`, agreement `unknown`, and
+    a `worker_exit_code` of 0 that carries no meaning; the table pins every
+    other column to its empty value.
 - **Totals over the valid runs only.** `iterations`, `model_calls`,
   `failed_model_calls`, `tool_calls`, `tool_ok`, `tool_errors`,
   `tool_refused`, `mcp_calls`, `refused_writes`, `prompt_tokens`,
   `completion_tokens`, `cached_tokens`, `model_wait_ms`, `run_ms`,
   `total_ms` and `files_written`. Additions saturate at 2^53-1.
-  `max_request_bytes` is a maximum, not a total. Per-tool outcomes are kept
+  `max_request_bytes` is a maximum, not a total. The columns are NOT NULL,
+  so an attempt without a valid run stores zeros there. Those zeros are not
+  data: every reader shows the counts of such an attempt as unknown, never
+  as zeros (#1702). Per-tool outcomes are kept
   in `tools`, by registered tool name, with `_mcp`, `_unknown` and `_other`.
   The attempt's merged names are bounded like one run's (51): `_mcp`,
   `_unknown` and `_other` are kept, other names in sorted order while room
@@ -132,18 +154,33 @@ Attempts before the migration have no row.
   - `engineBudget`, written as `<reported>.<launcher>.<agreement>`;
   - `engineCounts`, `engineUsage` and `engineTime`.
 
-  `engineUsage` and `engineTime` are omitted when the attempt has no valid
-  run. See [flow console](flow-console.md#event-contract-ai-sdlcflow-eventv3).
+  Without a valid run (#1702), nothing was counted:
+  - `engineUsage` and `engineTime` are omitted;
+  - `engineCounts` is `u<runs>.v0`, with only the runs. A recorded event in
+    the full form with `v0` is read the same way, its zeros ignored;
+  - `generationEnded` names how the launcher itself ended the generation
+    when it was not a clean exit (`step-budget`, `time-budget`, `livelock`,
+    `model-failure` or `unbuilt-final-edit`), from the worker's exit code.
+    An attempt with a valid run already uses all eight attributes and keeps
+    the launcher's budget in `engineBudget`;
+  - for `stopped-before-exit`, `engineBudget` and `engineCounts` are omitted
+    too: there is no launcher inference and the runs are unknown. See [flow console](flow-console.md#event-contract-ai-sdlcflow-eventv3).
   The console reads these events only for the engine blocks below: every
   other factory, work and funnel figure (outcomes, incidents, stations,
   timings, windows) is derived without them.
 - **`/api/factory`.**
   - Each flow carries `engine`: one block per attempt that carries a
     self-report, each marked `"selfReported": true`, with the launcher's
-    budget beside the reported one.
+    budget beside the reported one. Without a valid run the counts other
+    than `runs` and `validRuns` are `null`, `usage` and `time` are absent,
+    and `launcherEnd` names the launcher's end; a `stopped-before-exit`
+    block has no `counts` at all.
   - The document carries `engine` totals: attempts by status, budget
     agreement, model and tool calls including MCP, usage and time. These are
-    also marked `"selfReported": true`.
+    also marked `"selfReported": true`. An attempt without telemetry (no
+    valid run) is counted in `withoutTelemetry`, and by launcher end in
+    `byLauncherEnd` (`stopped-before-exit` included), and is never added as
+    zeros. A total that no attempt reported is `null`.
   - The eval report and the daily recount read `/api/factory`, so the totals
     reach their inputs. The eval report shows each row's per-attempt blocks
     and derives first-pass verification, tokens per delivered change,

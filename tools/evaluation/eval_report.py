@@ -415,6 +415,9 @@ ENGINE_EXIT_KINDS = ('success', 'no_changes', 'not_actionable', 'budget_exceeded
 ENGINE_BUDGET_KINDS = ('steps', 'seconds', 'tokens', 'none')
 LAUNCHER_BUDGET_KINDS = ('steps', 'seconds', 'none')
 BUDGET_AGREEMENTS = ('agree', 'disagree', 'unknown')
+# How the launcher itself ended a generation without a valid run (the
+# console's launcherEnd, candidate.GenerationEnded; issue #1702).
+LAUNCHER_ENDS = ('step-budget', 'time-budget', 'livelock', 'model-failure', 'unbuilt-final-edit')
 # Matched whole (fullmatch): `$` would also accept a trailing newline.
 ENGINE_REASON = re.compile(r'[a-z][a-z-]{0,31}')
 ENGINE_REVISION = re.compile(r'[0-9a-f]{12}')
@@ -454,6 +457,17 @@ def engine_group(value, keys):
     return None if any(v is None for v in values.values()) else values
 
 
+def engine_runs(value):
+    """The runs of a counts object without a valid run (issue #1702): its
+    runs, validRuns 0 and every other count null (unknown), or None."""
+    if not isinstance(value, dict) or set(value) != set(ENGINE_COUNTS):
+        return None
+    runs = engine_count(value['runs'])
+    if runs is None or number(value['validRuns']) != 0 or any(value[key] is not None for key in ENGINE_COUNTS[2:]):
+        return None
+    return {'runs': runs, 'validRuns': 0}
+
+
 def saturate(value):
     return min(value, ENGINE_MAX)
 
@@ -472,6 +486,13 @@ def engine_attempt(block):
     more failed model calls than model calls) are unavailable whole: a
     consistent count is the least a self-report must be to be counted.
 
+    An attempt without a valid run carries no telemetry (`telemetry` false,
+    issue #1702): its counts other than the runs are null in the console's
+    block (an attempt stopped before its worker exited has no counts at
+    all), its usage and time are absent, and `launcherEnd` names how the
+    launcher itself ended it when it was not a clean exit. Its counts are
+    unknown, never zero, and no sum adds them.
+
     Fields the console does not expose, the per-tool outcomes (`byTool`) and
     the rewrite buckets (`rewrites`), are null: unavailable, never empty."""
     if not isinstance(block, dict) or block.get('selfReported') is not True:
@@ -486,12 +507,13 @@ def engine_attempt(block):
     revision = block.get('revision')
     work_item = block.get('workItem')
     counts = engine_group(block.get('counts'), ENGINE_COUNTS) or {}
+    telemetry = bool(counts) and counts['validRuns'] > 0
     if counts and (counts['toolOk'] + counts['toolErrors'] + counts['toolRefused'] != counts['toolCalls']
                    or counts['validRuns'] > counts['runs'] or counts['failedModelCalls'] > counts['modelCalls']):
         counts = {}
     usage = engine_group(block.get('usage'), ENGINE_USAGE) or {}
     timing = engine_group(block.get('time'), ENGINE_TIME) or {}
-    runs = {key: counts[key] for key in ('runs', 'validRuns') if key in counts}
+    runs = {key: counts[key] for key in ('runs', 'validRuns') if key in counts} or engine_runs(block.get('counts')) or {}
     if counts and counts['validRuns'] == 0:
         # Without a valid run the totals are zeros of nothing: unavailable,
         # with the runs seen kept. Usage and time follow the counts.
@@ -513,6 +535,8 @@ def engine_attempt(block):
         'budgetKind': closed('budgetKind', ENGINE_BUDGET_KINDS),
         'launcherBudget': closed('launcherBudget', LAUNCHER_BUDGET_KINDS),
         'budgetAgreement': closed('budgetAgreement', BUDGET_AGREEMENTS),
+        'telemetry': telemetry,
+        'launcherEnd': None if telemetry else closed('launcherEnd', LAUNCHER_ENDS),
         'runs': runs.get('runs'),
         'validRuns': runs.get('validRuns'),
         'steps': steps,
@@ -592,7 +616,8 @@ def engine_row(flow):
         totals[field] = saturate(sum(values)) if values else None
     peaks = [a['maxRequestBytes'] for a in accepted if a['maxRequestBytes'] is not None]
     totals['maxRequestBytes'] = max(peaks) if peaks else None
-    totals.update(withoutCounts=sum(1 for a in accepted if a['steps'] is None),
+    totals.update(withoutTelemetry=sum(1 for a in accepted if not a['telemetry']),
+                  withoutCounts=sum(1 for a in accepted if a['steps'] is None),
                   withoutUsage=sum(1 for a in accepted if a['promptTokens'] is None),
                   # Usage over some runs only: the valid runs' tokens are
                   # known, the others' are not.
@@ -662,10 +687,17 @@ def first_pass(trial, flow):
 RAN_ENGINE_STAGES = frozenset(('execution', 'verification', 'review', 'publication', 'merge'))
 
 
+# Console flow stations before generation: a path of only these never
+# started an execution.
+PRE_GENERATION_STATIONS = frozenset(('intake', 'admission'))
+
+
 def ran_engine(attempts, flow):
     """Whether the row started an execution, so that it could carry engine
     usage: True when a battery attempt reached execution or later
-    (`stageReached`) or the console flow's path reached generation; False
+    (`stageReached`) or the console flow's path holds a station at or past
+    generation (verification, review, ... count too: the hub may have
+    evicted a long lane's generation events); False
     when the sources that can tell (every battery attempt's stage, or the
     flow's path) say it never did, for example a refusal at admission or an
     already satisfied issue; None when no source can tell. The console
@@ -674,7 +706,9 @@ def ran_engine(attempts, flow):
     path = (flow or {}).get('path')
     if any(s in RAN_ENGINE_STAGES for s in stages if isinstance(s, str)):
         return True
-    if isinstance(path, list) and 'generation' in path:
+    # Any station at or past generation: a lane the hub truncated keeps its
+    # later stations after losing its generation events (issue #1702).
+    if isinstance(path, list) and any(isinstance(s, str) and s not in PRE_GENERATION_STATIONS for s in path):
         return True
     if stages and all(isinstance(s, str) for s in stages):
         return False
@@ -756,10 +790,14 @@ def engine_summary(rows, source, refused):
         'issues': len(rows),
         'issuesWithEngine': sum(1 for r in rows if r['_engine']),
         'attempts': sum(r['_engine']['attemptCount'] for r in rows if r['_engine']),
+        # Attempts without a valid run (issue #1702): counted here, never
+        # added to a sum as zeros.
+        'attemptsWithoutTelemetry': sum(r['_engine']['totals']['withoutTelemetry'] for r in rows if r['_engine']),
         'refusedBlocks': refused,
         'metrics': engine_metrics(rows),
         'byRevision': [{'revision': label, 'issues': len(groups[label]),
                         'attempts': sum(r['_engine']['attemptCount'] for r in groups[label] if r['_engine']),
+                        'attemptsWithoutTelemetry': sum(r['_engine']['totals']['withoutTelemetry'] for r in groups[label] if r['_engine']),
                         'metrics': engine_metrics(groups[label])} for label in order],
     }
 
@@ -1336,8 +1374,9 @@ def engine_markdown(report):
     e = report['engine']
     lines = ['', '## Engine (self-reported)', '',
              'Unauthenticated engine self-reports (issue #1670) from the console\'s /api/factory; no figure above reads them. '
-             '%d of %d triggered evaluation issues carry one, over %d attempts%s.' % (
+             '%d of %d triggered evaluation issues carry one, over %d attempts%s%s.' % (
                  e['issuesWithEngine'], e['issues'], e['attempts'],
+                 '; %d attempts without telemetry (counted, never added as zeros)' % e['attemptsWithoutTelemetry'] if e['attemptsWithoutTelemetry'] else '',
                  '; %d malformed blocks refused' % e['refusedBlocks'] if e['refusedBlocks'] else ''), '',
              '| Revision | Issues | Attempts | First-pass verification | Tokens per delivered change | Tool-call efficiency | '
              'No-change rate | Budget exhaustion |', '|---|---:|---:|---|---|---|---|---|']
@@ -1358,7 +1397,7 @@ def engine_markdown(report):
         tokens = pair(a['promptTokens'], a['completionTokens'])
         if a['promptTokensPerStep'] is not None:
             tokens += ' (%s/%s)' % (a['promptTokensPerStep'], a['completionTokensPerStep'])
-        status = a['status'] + (': %s' % a['reason'] if a['reason'] else '')
+        status = a['status'] + (': %s' % a['reason'] if a['reason'] else '') + (' (launcher: %s)' % a['launcherEnd'] if a['launcherEnd'] else '')
         lines.append('| %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |' % (
             cell(r['key']), cell((a['workItem'] or '')[:8]), a['attempt'], status, cell(a['revision']), cell(a['exitKind']),
             pair(a['budgetKind'], a['launcherBudget']), cell(a['steps']), tools, tokens,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"reflect"
 	"slices"
 	"time"
 
@@ -13,6 +14,20 @@ import (
 // EngineMetricsNoRecord is the reason of an attempt whose engine self-report
 // record the controller could not read or validate (migration 0094).
 const EngineMetricsNoRecord = "no-record"
+
+// EngineMetricsStoppedBeforeExit is the reason of an attempt whose worker
+// started but which the controller stopped before it observed the worker's
+// exit (migration 0095, issue #1702): nothing of the engine was read, so the
+// row has no record, no runs and no counts, and readers show its counts as
+// unknown, never as zeros.
+const EngineMetricsStoppedBeforeExit = "stopped-before-exit"
+
+// StoppedBeforeExitMetrics are the Metrics of an EngineMetricsStoppedBeforeExit
+// row: unavailable, without runs, the launcher budget "none" (no exit to
+// infer one from) and the unknown agreement.
+func StoppedBeforeExitMetrics() enginetelemetry.Metrics {
+	return enginetelemetry.Metrics{Status: enginetelemetry.AttemptUnavailable, Reason: EngineMetricsStoppedBeforeExit, LauncherBudget: "none", Agreement: enginetelemetry.BudgetUnknown}
+}
 
 // EngineMetrics is one attempt's engine self-report as the controller stores
 // it (execution_engine_metrics, migration 0094, issue #1670): the launcher's
@@ -28,18 +43,25 @@ type EngineMetrics struct {
 // engineMetricsStatuses and engineMetricsReasons mirror the table's checks.
 var (
 	engineMetricsStatuses = []string{enginetelemetry.AttemptValid, enginetelemetry.AttemptPartial, enginetelemetry.AttemptTampered, enginetelemetry.AttemptUnavailable}
-	engineMetricsReasons  = append(append([]string{"", EngineMetricsNoRecord, enginetelemetry.ReasonRunsDropped}, enginetelemetry.UnavailableReasons...), enginetelemetry.TamperedReasons...)
+	engineMetricsReasons  = append(append([]string{"", EngineMetricsNoRecord, EngineMetricsStoppedBeforeExit, enginetelemetry.ReasonRunsDropped}, enginetelemetry.UnavailableReasons...), enginetelemetry.TamperedReasons...)
 )
 
 // RecordEngineMetrics stores an attempt's engine self-report once, under the
 // lifecycle's live claim, for the lifecycle's pod, whose worker exit the
 // controller observed, before the capture (phase start-ready, or
-// export-ready after the export). A repeated insert keeps the row first
+// export-ready after the export), or, with EngineMetricsStoppedBeforeExit,
+// whose worker started and which the controller stopped before observing
+// its exit. A repeated insert keeps the row first
 // written. The row grants and decides nothing: no stop, retry, capture, verification, review,
 // publication, merge or budget decision reads it.
 func (db *DB) RecordEngineMetrics(ctx context.Context, l Lifecycle, e EngineMetrics) error {
 	m := e.Metrics
-	if e.WorkerExitCode < 0 || e.WorkerExitCode > 255 || !slices.Contains(engineMetricsStatuses, m.Status) || !slices.Contains(engineMetricsReasons, m.Reason) || (e.Record == nil) != (m.Reason == EngineMetricsNoRecord) {
+	if e.WorkerExitCode < 0 || e.WorkerExitCode > 255 || !slices.Contains(engineMetricsStatuses, m.Status) || !slices.Contains(engineMetricsReasons, m.Reason) || (e.Record == nil) != (m.Reason == EngineMetricsNoRecord || m.Reason == EngineMetricsStoppedBeforeExit) {
+		return ErrExecution
+	}
+	// A stopped-before-exit row is exactly StoppedBeforeExitMetrics with the
+	// placeholder exit code 0 (the table's consistency check, 0095).
+	if m.Reason == EngineMetricsStoppedBeforeExit && (e.WorkerExitCode != 0 || !reflect.DeepEqual(m, StoppedBeforeExitMetrics())) {
 		return ErrExecution
 	}
 	tools, err := json.Marshal(nonNilTools(m.ByTool))

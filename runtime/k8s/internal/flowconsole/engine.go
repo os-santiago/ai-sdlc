@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/enginetelemetry"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -22,10 +23,20 @@ import (
 //   - engineBudget: <reported>.<launcher>.<agreement>, the budget the
 //     engine reported (or unreported), the launcher's own authoritative
 //     budget inference and whether they agree (for example
-//     seconds.steps.disagree);
+//     seconds.steps.disagree); omitted for an attempt stopped before its
+//     worker exited, which has no launcher inference;
 //   - engineCounts: u<runs>.v<valid runs>.i<iterations>.m<model calls>.
 //     f<failed model calls>.t<tool calls>.o<ok>.e<errors>.r<refused>.
-//     c<MCP tool calls>.w<refused writes>.n<files written>;
+//     c<MCP tool calls>.w<refused writes>.n<files written>; without a valid
+//     run only u<runs>.v0, the other counts being unknown (issue #1702), and
+//     omitted for an attempt stopped before its worker exited, whose runs
+//     are unknown too;
+//   - generationEnded: for an attempt without a valid run, how the launcher
+//     itself ended the generation when it was not a clean exit
+//     (candidate.GenerationEnded: step-budget, time-budget, livelock,
+//     model-failure or unbuilt-final-edit), from the worker's exit code; an
+//     attempt with a valid run has all eight other attributes and its
+//     launcher budget in engineBudget;
 //   - engineUsage: p<input>.c<output>.x<cached input>.b<largest request
 //     bytes>, the provider's usage counts;
 //   - engineTime: w<model wait ms>.r<run ms>.t<total ms>.
@@ -39,10 +50,15 @@ const (
 	AttributeEngineUsage  = "engineUsage"
 	AttributeEngineTime   = "engineTime"
 	engineUnreported      = "unreported"
+	// attributeGenerationEnded is the launcher's end of a generation, the
+	// same attribute as on the execution/candidate event.
+	attributeGenerationEnded = "generationEnded"
 )
 
 var (
 	engineCountKeys = []string{"u", "v", "i", "m", "f", "t", "o", "e", "r", "c", "w", "n"}
+	// engineRunKeys are the counts of an attempt without a valid run.
+	engineRunKeys   = []string{"u", "v"}
 	engineUsageKeys = []string{"p", "c", "x", "b"}
 	engineTimeKeys  = []string{"w", "r", "t"}
 )
@@ -57,18 +73,26 @@ func engineAttributes(e *store.FlowEngine) map[string]string {
 	if reported == "" {
 		reported = engineUnreported
 	}
-	// Without a valid run there is no usage or time to show, only zeros:
-	// they are omitted, and the counts keep the runs seen.
-	usage, timing := "", ""
-	if e.ValidRuns > 0 {
-		usage = packCounts(engineUsageKeys, e.PromptTokens, e.CompletionTokens, e.Cached, e.MaxRequestBytes)
-		timing = packCounts(engineTimeKeys, e.ModelWaitMs, e.RunMs, e.TotalMs)
+	budget := reported + "." + e.LauncherBudget + "." + e.BudgetAgreement
+	// Without a valid run nothing was counted: the stored zeros are not
+	// data (issue #1702). Usage and time are omitted, the counts keep only
+	// the runs seen, and the launcher's own end of the generation is named
+	// instead. An attempt stopped before its worker exited has no runs or
+	// launcher inference to show either.
+	if e.ValidRuns == 0 {
+		counts, ended := packCounts(engineRunKeys, int64(e.Runs), 0), generationEnded(&e.WorkerExitCode)
+		if e.Reason == store.EngineMetricsStoppedBeforeExit {
+			budget, counts, ended = "", "", ""
+		}
+		return attrs("status", e.Status, "reason", e.Reason, "revision", revision, AttributeEngineExit, strings.ReplaceAll(e.ExitKind, "_", "-"),
+			AttributeEngineBudget, budget, AttributeEngineCounts, counts, attributeGenerationEnded, ended)
 	}
 	return attrs("status", e.Status, "reason", e.Reason, "revision", revision, AttributeEngineExit, strings.ReplaceAll(e.ExitKind, "_", "-"),
-		AttributeEngineBudget, reported+"."+e.LauncherBudget+"."+e.BudgetAgreement,
+		AttributeEngineBudget, budget,
 		AttributeEngineCounts, packCounts(engineCountKeys, int64(e.Runs), int64(e.ValidRuns), e.Iterations, e.ModelCalls, e.FailedModelCalls,
 			e.ToolCalls, e.ToolOK, e.ToolErrors, e.ToolRefused, e.MCPCalls, e.RefusedWrites, e.Files),
-		AttributeEngineUsage, usage, AttributeEngineTime, timing)
+		AttributeEngineUsage, packCounts(engineUsageKeys, e.PromptTokens, e.CompletionTokens, e.Cached, e.MaxRequestBytes),
+		AttributeEngineTime, packCounts(engineTimeKeys, e.ModelWaitMs, e.RunMs, e.TotalMs))
 }
 
 func packCounts(keys []string, values ...int64) string {
@@ -101,8 +125,12 @@ func parseCounts(keys []string, raw string) ([]int64, bool) {
 // FactoryEngine is one attempt's engine self-report as /api/factory shows
 // it. SelfReported is always true: the coding engine wrote every figure and
 // same-uid code in its sandbox could have replaced it; LauncherBudget is the
-// launcher's own budget inference, which stays authoritative. Counts,
-// usage and time are absent when the attempt has no valid run or the event
+// launcher's own budget inference, which stays authoritative. Without a
+// valid run the counts other than runs and validRuns are null (unknown,
+// never zero), usage and time are absent, and LauncherEnd names how the
+// launcher itself ended the generation when it was not a clean exit; an
+// attempt stopped before its worker exited (reason stopped-before-exit) has
+// no counts at all. Counts, usage and time are also absent when the event
 // omitted them. WorkItem is the event's work item: a lane spans every work
 // item of its issue and each numbers its attempts from 1, so the attempt
 // alone does not identify a block (issue #1671).
@@ -117,6 +145,7 @@ type FactoryEngine struct {
 	BudgetKind      string               `json:"budgetKind,omitempty"`
 	LauncherBudget  string               `json:"launcherBudget,omitempty"`
 	BudgetAgreement string               `json:"budgetAgreement,omitempty"`
+	LauncherEnd     string               `json:"launcherEnd,omitempty"`
 	Counts          *FactoryEngineCounts `json:"counts,omitempty"`
 	Usage           *FactoryEngineUsage  `json:"usage,omitempty"`
 	Time            *FactoryEngineTime   `json:"time,omitempty"`
@@ -124,20 +153,33 @@ type FactoryEngine struct {
 
 // FactoryEngineCounts are an attempt's self-reported counts over its valid
 // runs; MCPCalls counts every MCP tool call (folded by the engine as _mcp).
+// Without a valid run every count but Runs and ValidRuns is nil (null):
+// nothing was counted, so the counts are unknown, never zero (issue #1702).
 type FactoryEngineCounts struct {
-	Runs             int64 `json:"runs"`
-	ValidRuns        int64 `json:"validRuns"`
-	Iterations       int64 `json:"iterations"`
-	ModelCalls       int64 `json:"modelCalls"`
-	FailedModelCalls int64 `json:"failedModelCalls"`
-	ToolCalls        int64 `json:"toolCalls"`
-	ToolOK           int64 `json:"toolOk"`
-	ToolErrors       int64 `json:"toolErrors"`
-	ToolRefused      int64 `json:"toolRefused"`
-	MCPCalls         int64 `json:"mcpCalls"`
-	RefusedWrites    int64 `json:"refusedWrites"`
-	FilesWritten     int64 `json:"filesWritten"`
+	Runs             int64  `json:"runs"`
+	ValidRuns        int64  `json:"validRuns"`
+	Iterations       *int64 `json:"iterations"`
+	ModelCalls       *int64 `json:"modelCalls"`
+	FailedModelCalls *int64 `json:"failedModelCalls"`
+	ToolCalls        *int64 `json:"toolCalls"`
+	ToolOK           *int64 `json:"toolOk"`
+	ToolErrors       *int64 `json:"toolErrors"`
+	ToolRefused      *int64 `json:"toolRefused"`
+	MCPCalls         *int64 `json:"mcpCalls"`
+	RefusedWrites    *int64 `json:"refusedWrites"`
+	FilesWritten     *int64 `json:"filesWritten"`
 }
+
+// known reports counts that carry data: a valid run, and every count set.
+func (c *FactoryEngineCounts) known() bool {
+	return c != nil && c.ValidRuns > 0 && c.Iterations != nil && c.ModelCalls != nil && c.FailedModelCalls != nil && c.ToolCalls != nil &&
+		c.ToolOK != nil && c.ToolErrors != nil && c.ToolRefused != nil && c.MCPCalls != nil && c.RefusedWrites != nil && c.FilesWritten != nil
+}
+
+// telemetryKnown reports an attempt whose engine telemetry carries data: its
+// counts are known (a valid run). Every other attempt is one without
+// telemetry, counted as such and never summed as zeros.
+func (e FactoryEngine) telemetryKnown() bool { return e.Counts.known() }
 
 // FactoryEngineUsage is an attempt's self-reported model usage: input
 // (prompt), output (completion) and cached input units as the provider
@@ -161,25 +203,32 @@ type FactoryEngineTime struct {
 // flow's attempts: how many attempts carry one per status, how often the
 // reported budget agreed with the launcher's, and the totals of the counts
 // every attempt's valid runs reported (a tampered attempt's valid runs
-// included). SelfReported is always true. Efficiency is the engine
-// efficiency panel over the same flows (issue #1672, engine_efficiency.go).
+// included). An attempt without telemetry (no valid run, including one
+// stopped before its worker exited) is counted in WithoutTelemetry and
+// never added as zeros; ByLauncherEnd counts those attempts by how the
+// launcher ended them (stopped-before-exit for the stopped ones). A total no
+// attempt reported is null, not zero. SelfReported is always true.
+// Efficiency is the engine efficiency panel over the same flows (issue
+// #1672, engine_efficiency.go).
 type FactoryEngineTotals struct {
-	SelfReported bool                    `json:"selfReported"`
-	Attempts     int                     `json:"attempts"`
-	ByStatus     map[string]int          `json:"byStatus"`
-	Agreement    map[string]int          `json:"agreement"`
-	ModelCalls   int64                   `json:"modelCalls"`
-	ToolCalls    int64                   `json:"toolCalls"`
-	MCPCalls     int64                   `json:"mcpCalls"`
-	UsageInput   int64                   `json:"usageInput"`
-	UsageOutput  int64                   `json:"usageOutput"`
-	ModelWaitMs  int64                   `json:"modelWaitMs"`
-	TotalMs      int64                   `json:"totalMs"`
-	Efficiency   FactoryEngineEfficiency `json:"efficiency"`
+	SelfReported     bool                    `json:"selfReported"`
+	Attempts         int                     `json:"attempts"`
+	WithoutTelemetry int                     `json:"withoutTelemetry"`
+	ByStatus         map[string]int          `json:"byStatus"`
+	ByLauncherEnd    map[string]int          `json:"byLauncherEnd"`
+	Agreement        map[string]int          `json:"agreement"`
+	ModelCalls       *int64                  `json:"modelCalls"`
+	ToolCalls        *int64                  `json:"toolCalls"`
+	MCPCalls         *int64                  `json:"mcpCalls"`
+	UsageInput       *int64                  `json:"usageInput"`
+	UsageOutput      *int64                  `json:"usageOutput"`
+	ModelWaitMs      *int64                  `json:"modelWaitMs"`
+	TotalMs          *int64                  `json:"totalMs"`
+	Efficiency       FactoryEngineEfficiency `json:"efficiency"`
 }
 
 func newEngineTotals() FactoryEngineTotals {
-	return FactoryEngineTotals{SelfReported: true, ByStatus: map[string]int{}, Agreement: map[string]int{}, Efficiency: engineEfficiency(nil)}
+	return FactoryEngineTotals{SelfReported: true, ByStatus: map[string]int{}, ByLauncherEnd: map[string]int{}, Agreement: map[string]int{}, Efficiency: engineEfficiency(nil)}
 }
 
 func saturating(a, b int64) int64 {
@@ -189,24 +238,42 @@ func saturating(a, b int64) int64 {
 	return a + b
 }
 
+// addTotal adds v to a total, which becomes known with its first value.
+func addTotal(total **int64, v int64) {
+	if *total == nil {
+		*total = new(int64)
+	}
+	**total = saturating(**total, v)
+}
+
 func (t *FactoryEngineTotals) add(e FactoryEngine) {
 	t.Attempts++
 	t.ByStatus[e.Status]++
 	if e.BudgetAgreement != "" {
 		t.Agreement[e.BudgetAgreement]++
 	}
-	if e.Counts != nil {
-		t.ModelCalls = saturating(t.ModelCalls, e.Counts.ModelCalls)
-		t.ToolCalls = saturating(t.ToolCalls, e.Counts.ToolCalls)
-		t.MCPCalls = saturating(t.MCPCalls, e.Counts.MCPCalls)
+	if !e.telemetryKnown() {
+		// Nothing was counted for it: it is one attempt without telemetry,
+		// never zeros in the totals (issue #1702).
+		t.WithoutTelemetry++
+		switch {
+		case e.Reason == store.EngineMetricsStoppedBeforeExit:
+			t.ByLauncherEnd[store.EngineMetricsStoppedBeforeExit]++
+		case e.LauncherEnd != "":
+			t.ByLauncherEnd[e.LauncherEnd]++
+		}
+		return
 	}
+	addTotal(&t.ModelCalls, *e.Counts.ModelCalls)
+	addTotal(&t.ToolCalls, *e.Counts.ToolCalls)
+	addTotal(&t.MCPCalls, *e.Counts.MCPCalls)
 	if e.Usage != nil {
-		t.UsageInput = saturating(t.UsageInput, e.Usage.Input)
-		t.UsageOutput = saturating(t.UsageOutput, e.Usage.Output)
+		addTotal(&t.UsageInput, e.Usage.Input)
+		addTotal(&t.UsageOutput, e.Usage.Output)
 	}
 	if e.Time != nil {
-		t.ModelWaitMs = saturating(t.ModelWaitMs, e.Time.ModelWaitMs)
-		t.TotalMs = saturating(t.TotalMs, e.Time.TotalMs)
+		addTotal(&t.ModelWaitMs, e.Time.ModelWaitMs)
+		addTotal(&t.TotalMs, e.Time.TotalMs)
 	}
 }
 
@@ -219,7 +286,7 @@ func engineOf(e flowevent.Event) (FactoryEngine, bool) {
 		return FactoryEngine{}, false
 	}
 	out := FactoryEngine{SelfReported: true, WorkItem: e.WorkItem, Attempt: e.Attempt, Status: status}
-	if r := e.Attributes["reason"]; r != "" && (slices.Contains(enginetelemetry.TamperedReasons, r) || slices.Contains(enginetelemetry.UnavailableReasons, r) || r == store.EngineMetricsNoRecord || r == enginetelemetry.ReasonRunsDropped) {
+	if r := e.Attributes["reason"]; r != "" && (slices.Contains(enginetelemetry.TamperedReasons, r) || slices.Contains(enginetelemetry.UnavailableReasons, r) || r == store.EngineMetricsNoRecord || r == store.EngineMetricsStoppedBeforeExit || r == enginetelemetry.ReasonRunsDropped) {
 		out.Reason = r
 	}
 	if r := e.Attributes["revision"]; hex12(r) {
@@ -236,8 +303,23 @@ func engineOf(e flowevent.Event) (FactoryEngine, bool) {
 		}
 		out.LauncherBudget, out.BudgetAgreement = parts[1], parts[2]
 	}
-	if v, ok := parseCounts(engineCountKeys, e.Attributes[AttributeEngineCounts]); ok {
-		out.Counts = &FactoryEngineCounts{v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]}
+	if k := e.Attributes[attributeGenerationEnded]; slices.Contains(launcherEnds, k) {
+		out.LauncherEnd = k
+	}
+	raw := e.Attributes[AttributeEngineCounts]
+	if v, ok := parseCounts(engineCountKeys, raw); ok && v[1] > 0 {
+		out.Counts = &FactoryEngineCounts{v[0], v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11]}
+	} else if ok {
+		// A recording's full form without a valid run: its zeros are not
+		// data, only the runs are known (issue #1702).
+		out.Counts = &FactoryEngineCounts{Runs: v[0]}
+	} else if v, ok := parseCounts(engineRunKeys, raw); ok && v[1] == 0 {
+		out.Counts = &FactoryEngineCounts{Runs: v[0]}
+	}
+	// Without a valid run, or stopped before its worker exited, nothing was
+	// counted: usage and time stay absent whatever the event carries.
+	if (out.Counts != nil && out.Counts.ValidRuns == 0) || out.Reason == store.EngineMetricsStoppedBeforeExit {
+		return out, true
 	}
 	if v, ok := parseCounts(engineUsageKeys, e.Attributes[AttributeEngineUsage]); ok {
 		out.Usage = &FactoryEngineUsage{v[0], v[1], v[2], v[3]}
@@ -247,6 +329,11 @@ func engineOf(e flowevent.Event) (FactoryEngine, bool) {
 	}
 	return out, true
 }
+
+// launcherEnds are the launcher's ends of a generation an engine event may
+// name (candidate.GenerationEnded).
+var launcherEnds = []string{candidate.GenerationEndedStepBudget, candidate.GenerationEndedTimeBudget, candidate.GenerationEndedLivelock,
+	candidate.GenerationEndedModelFailure, candidate.GenerationEndedUnbuiltFinalEdit}
 
 var (
 	attemptStatuses  = []string{enginetelemetry.AttemptValid, enginetelemetry.AttemptPartial, enginetelemetry.AttemptTampered, enginetelemetry.AttemptUnavailable}
