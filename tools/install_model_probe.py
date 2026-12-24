@@ -344,8 +344,12 @@ def probe(upstream, credential=None, seconds=None, opener=None, clock=time.monot
     attempts = []
     while True:
         remaining = deadline - time.monotonic()
+        # The first attempt is judged on the whole window, not on what is
+        # left of it a moment later: a window of exactly the reserve plus the
+        # minimum keeps its retry.
+        room = limit if not attempts else remaining
         final = (len(attempts) + 1 >= PROBE_ATTEMPTS
-                 or remaining - PROBE_ATTEMPT_RESERVE_SECONDS < PROBE_ATTEMPT_MIN_SECONDS)
+                 or room - PROBE_ATTEMPT_RESERVE_SECONDS < PROBE_ATTEMPT_MIN_SECONDS)
         budget = remaining if final else remaining - PROBE_ATTEMPT_RESERVE_SECONDS
         result = _attempt(upstream, credential, max(budget, 0.001), deadline, opener, clock)
         attempts.append({'outcome': result.get('errorClass') or result['status'],
@@ -356,6 +360,8 @@ def probe(upstream, credential=None, seconds=None, opener=None, clock=time.monot
         if deadline - time.monotonic() - backoff < PROBE_ATTEMPT_MIN_SECONDS:
             break
         time.sleep(backoff)
+        if deadline - time.monotonic() < PROBE_ATTEMPT_MIN_SECONDS:
+            break  # the wait overran: no attempt starts with less than the minimum
     if len(attempts) > 1:
         result = dict(result, attempts=attempts)
     return result
@@ -368,11 +374,15 @@ def _attempt(upstream, credential, budget, deadline, opener, clock):
     runs in a daemon thread that is abandoned (reported as a timeout) when
     the watch ends. An attempt whose upstream has answered with a transient
     status (a retry or its wait recorded) is watched to the window's end
-    instead: the budget bounds a silent upstream, never the gateway's
-    transient retry, which keeps the whole window as before #1696. The
-    timeout keeps the retry accounting spent so far, its waits excluded from
-    seconds as in every other result. An abandoned attempt sends no further
-    request."""
+    instead (also while that answer's body is still being read): the budget
+    bounds a silent upstream, never the gateway's transient retry, which
+    keeps the whole window as before #1696. The timeout keeps the retry
+    accounting spent so far, its waits excluded from seconds as in every
+    other result. An abandoned attempt starts no request after its watchdog
+    gave up, except one whose open had already passed the cancellation check
+    (a narrow race; its result is never read). A request already in flight
+    is not interrupted: its connection closes at its own socket timeout, at
+    the latest the window's end."""
     outcome = []
     started = clock()
     spent = _Spent()
@@ -381,7 +391,7 @@ def _attempt(upstream, credential, budget, deadline, opener, clock):
                                              clock, spent)), daemon=True)
     worker.start()
     worker.join(budget)
-    if not outcome and (spent.retries or spent.waited > 0):
+    if not outcome and (spent.answered.is_set() or spent.retries or spent.waited > 0):
         worker.join(max(deadline - time.monotonic(), 0.0))
     if not outcome:
         spent.cancelled.set()
@@ -419,6 +429,9 @@ class _Spent:
         self.calls = []
         # Set when the watchdog abandons the attempt: no further request.
         self.cancelled = threading.Event()
+        # Set as soon as a transient HTTP status arrives, before its body is
+        # read: the attempt is then watched to the window's end.
+        self.answered = threading.Event()
 
     def attempts(self):
         """A new upstream_policy.Attempts, counted from now on."""
@@ -451,13 +464,16 @@ def _exchange(opener, request, upstream, deadline, read, spent):
     connection-level failure is not retried: at install a wrong address or
     name must be named at once. Raises _Refused for an HTTP error answer."""
     def call(budget):
+        handler = opener or _opener(upstream)
         if spent.cancelled.is_set():
             raise _Abandoned()
         try:
-            with (opener or _opener(upstream)).open(request, timeout=budget) as response:
+            with handler.open(request, timeout=budget) as response:
                 return read(response)
         except urllib.error.HTTPError as error:
             code = error.code if type(error.code) is int else 0
+            if code in upstream_policy.TRANSIENT_STATUSES:
+                spent.answered.set()
             raise _Refused(code, _error_body(error), upstream_policy.retry_after(error.headers)) from None
     result, _ = upstream_policy.call_with_retries(
         call, max(deadline - time.monotonic(), 0.001), True, PROBE_RETRY_MIN_SECONDS, _transient, _pause,

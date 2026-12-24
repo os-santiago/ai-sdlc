@@ -51,6 +51,18 @@ class Stub(BaseHTTPRequestHandler):
         delay = re.fullmatch(r'/delay-([0-9.]+)/v1/chat/completions', self.path)
         if delay and not body.get('stream'):
             time.sleep(float(delay.group(1)))
+        if self.path == '/slow-body-503/v1/chat/completions':
+            # A transient status at once, its body only after 2 s.
+            try:
+                self.send_response(503)
+                self.send_header('Content-Length', '19')
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(2)
+                self.wfile.write(b'Service Unavailable')
+            except OSError:
+                pass
+            return
         if self.path == '/reset/v1/chat/completions' or (self.path == '/reset-once/v1/chat/completions'
                                                           and count == 1):
             self.close_connection = True
@@ -573,6 +585,32 @@ class ProbeRetryTests(unittest.TestCase):
         self.assertEqual(self.outcomes(result), [])
         self.assertEqual((result['errorClass'], len(Stub.seen)), ('connection-failed', 1))
         self.assertLess(elapsed, 1)
+
+    def test_a_window_of_exactly_the_reserve_and_the_minimum_keeps_its_retry(self):
+        # 2 s = 1.5 s reserve + 0.5 s minimum: a first attempt of 0.5 s, then
+        # the rest of the window.
+        result, _ = self.timed('/slow', window=2)
+        self.assertEqual(self.outcomes(result), ['timeout', 'timeout'])
+        self.assertAlmostEqual(result['attempts'][0]['seconds'], 0.5, delta=0.2)
+
+    def test_a_backoff_that_overruns_starts_no_attempt_under_the_minimum(self):
+        real = time.sleep
+
+        def overrun(seconds):
+            real(seconds + 2.6)  # planned 0.1 s, about 0.3 s of the window left after it
+        with patch.object(probe.time, 'sleep', side_effect=overrun):
+            result, _ = self.timed('/reset')
+        self.assertEqual((result['errorClass'], len(Stub.seen)), ('connection-failed', 1))
+        self.assertNotIn('attempts', result)
+
+    def test_a_transient_status_whose_body_is_slow_keeps_the_window(self):
+        # The 503 arrives at once and its body after the attempt's 1.5 s: the
+        # attempt is watched on, and the transient refusal is the result, not
+        # a timeout followed by a second attempt.
+        result, _ = self.timed('/slow-body-503')
+        self.assertEqual((result['errorClass'], result['httpStatus']), ('http-status', 503))
+        self.assertNotIn('attempts', result)
+        self.assertEqual(len(Stub.seen), 1)
 
     def test_every_other_class_refuses_at_once(self):
         result, _ = self.timed('/reject-shape')
