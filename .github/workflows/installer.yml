@@ -45,6 +45,14 @@ jobs:
           AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'
         run: |
           python3 -m unittest discover -s tools -p 'test_install_*.py' -v
+      - name: Run the model probe tests before the hosted ones in one process (issue #1708)
+        # The discovery above runs hosted first; this order once failed 6 of 6
+        # because a probe stub thread outlived its test. Class names run part
+        # of each file, so check_discover_split.py does not count them.
+        timeout-minutes: 5
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_model_probe.ProbeTests test_install_model_hosted.ProbeRetryTests -v
   installer-static:
     runs-on: ubuntu-latest
     # About 6 min of tests observed.
