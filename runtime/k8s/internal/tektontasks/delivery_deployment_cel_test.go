@@ -54,18 +54,17 @@ var (
 	retiredPodSpecFields = []string{"workloadRef"}
 	// The upcoming*Fields are compared before the vendored k8s.io/api has
 	// them, so the policy covers them on the API servers that serve them
-	// ahead of the module bump (#1714). Each names the k8s.io/api minor that
-	// introduces it: k8s.io/api 0.38 adds DeploymentSpec.scheduling (feature
-	// gate WorkloadWithDeployment), the Deployment's gang scheduling policy;
-	// PodSpec.podNetwork (NetworkIsolatedPods), the network the Pod joins; and
-	// Container.hostCgroupNamespace (CgroupNamespacesSupport), whether a
-	// container shares the host's cgroup namespace. None is the delivery
-	// controller's to set. The module bump to that minor must drop the entry
+	// ahead of the module bump. Each entry names the k8s.io/api minor that
+	// introduces the field. The module bump to that minor must drop the entry
 	// (the field stays in its compared list): TestDeliveryPolicyComparesEveryAPIField
 	// refuses an entry the module already has, or should have by its minor.
-	upcomingDeploymentSpecFields = []upcomingField{{"scheduling", 38}}
-	upcomingPodSpecFields        = []upcomingField{{"podNetwork", 38}}
-	upcomingContainerFields      = []upcomingField{{"hostCgroupNamespace", 38}}
+	// The k8s.io/api 0.38 bump (#1714) dropped DeploymentSpec.scheduling,
+	// PodSpec.podNetwork and Container.hostCgroupNamespace (#1719): they are
+	// API fields now, compared through dyn() while the oldest supported API
+	// lacks them.
+	upcomingDeploymentSpecFields []upcomingField
+	upcomingPodSpecFields        []upcomingField
+	upcomingContainerFields      []upcomingField
 	containerFields              = []string{"args", "command", "env", "envFrom", "hostCgroupNamespace", "imagePullPolicy", "lifecycle", "livenessProbe", "name", "ports",
 		"readinessProbe", "resizePolicy", "resources", "restartPolicy", "restartPolicyRules", "securityContext", "startupProbe", "stdin", "stdinOnce",
 		"terminationMessagePath", "terminationMessagePolicy", "tty", "volumeDevices", "volumeMounts", "workingDir"}
@@ -76,14 +75,6 @@ var (
 type upcomingField struct {
 	name  string
 	minor int
-}
-
-func upcomingNames(upcoming []upcomingField) []string {
-	out := make([]string, len(upcoming))
-	for i, u := range upcoming {
-		out[i] = u.name
-	}
-	return out
 }
 
 // expectedFields is the compared list a struct needs: its fields in the
@@ -458,20 +449,25 @@ func TestDeliveryPolicyReadsOnlyOldestAPIFieldsTyped(t *testing.T) {
 	if untyped < 4 {
 		t.Fatalf("only %d PodSpec fields compared through dyn()", untyped)
 	}
-	for _, field := range upcomingNames(upcomingDeploymentSpecFields) {
+	// Every deployment spec and container field the oldest supported API
+	// lacks (upcoming or newly vendored) is compared through dyn().
+	for _, field := range deploymentSpecFields {
 		if apifloor.Typed("DeploymentSpec", field) {
-			t.Fatalf("upcoming deployment spec field %s is typed in the oldest supported API", field)
+			continue
 		}
 		if !strings.Contains(text, "dyn(object.spec)."+field+" == dyn(oldObject.spec)."+field) {
 			t.Errorf("the policy does not compare deployment spec field %s through dyn()", field)
 		}
 	}
-	for _, field := range upcomingNames(upcomingContainerFields) {
+	for _, field := range containerFields {
 		if apifloor.Typed("Container", field) {
-			t.Fatalf("upcoming container field %s is typed in the oldest supported API", field)
+			continue
 		}
-		if !strings.Contains(text, "dyn(object.spec.template.spec.containers[0])."+field+" == dyn(oldObject.spec.template.spec.containers[0])."+field) {
-			t.Errorf("the policy does not compare container field %s through dyn()", field)
+		for i := 0; i < maxDeliveryContainers; i++ {
+			at := fmt.Sprintf(".containers[%d]).", i)
+			if !strings.Contains(text, "dyn(object.spec.template.spec"+at+field+" == dyn(oldObject.spec.template.spec"+at+field) {
+				t.Errorf("the policy does not compare container %d field %s through dyn()", i, field)
+			}
 		}
 	}
 }
