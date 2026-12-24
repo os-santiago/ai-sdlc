@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Tests for the tag@digest base image rule (issue #1699)."""
+import io
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_base_image_pins as lint  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+D = '@sha256:' + 'a' * 64
+GOLANG = 'docker.io/library/golang:1.27.5' + D
+PLAYWRIGHT_DIGEST_ONLY = 'mcr.microsoft.com/playwright/python' + D
+# CI sets this so a missing reference parser fails instead of skipping.
+ORACLE_REQUIRED = os.environ.get('BASE_IMAGE_PIN_ORACLE') == 'required'
+
+
+def messages(text):
+    return [message for _, _, message in lint.findings(text)]
+
+
+def lines(text):
+    return sorted(number for number, _, _ in lint.findings(text))
+
+
+class Repository:
+    def __init__(self, files, allowlist=None):
+        self.directory = tempfile.mkdtemp()
+        self.root = Path(self.directory)
+        for name, text in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        if allowlist is not None:
+            (self.root / '.github').mkdir(exist_ok=True)
+            (self.root / lint.ALLOWLIST).write_text(allowlist)
+
+    def __enter__(self):
+        return self.root
+
+    def __exit__(self, *_):
+        shutil.rmtree(self.directory)
+
+
+class Repo(unittest.TestCase):
+    def test_repository_passes(self):
+        self.assertEqual(lint.check(ROOT), [])
+
+    def test_main_reports_and_fails(self):
+        with Repository({'c/Containerfile': 'FROM %s\n' % PLAYWRIGHT_DIGEST_ONLY}) as root:
+            out = io.StringIO()
+            with mock.patch('sys.stdout', out), mock.patch('sys.stderr', io.StringIO()):
+                self.assertEqual(lint.main(['--root', str(root)]), 1)
+            self.assertIn('c/Containerfile:1: %s is pinned by digest only' % PLAYWRIGHT_DIGEST_ONLY, out.getvalue())
+
+    def test_browser_verifier_base_matches_playwright_lock(self):
+        # The base image ships the browsers for its Playwright release, and the
+        # hash-checked lock installs the Python package: they must move together.
+        component = ROOT / 'runtime/k8s/components/browser-verifier'
+        base = re.search(r'^FROM mcr\.microsoft\.com/playwright/python:v(\d+\.\d+\.\d+)-noble@sha256:[0-9a-f]{64}$',
+                         (component / 'Containerfile').read_text(), re.M)
+        self.assertIsNotNone(base, 'browser-verifier must be FROM playwright/python:v<version>-noble@sha256:...')
+        lock = re.search(r'^playwright==(\S+)', (component / 'requirements.lock').read_text(), re.M)
+        self.assertEqual(base[1], lock[1])
+
+    def test_dependabot_ignores_cover_docker_hub_library_names(self):
+        # Dependabot names official images library/<name> (#1690 proposed Node 22 -> 26).
+        text = (ROOT / '.github/dependabot.yml').read_text()
+        rules = re.findall(r'- dependency-name:\s*(\S+)\s*\n\s*update-types:\s*(\[[^\]]*\])', text)
+        self.assertIn(('node', '["version-update:semver-major"]'), rules)
+        for name, types in rules:
+            if '/' not in name and name in ('node', 'golang', 'eclipse-temurin'):
+                self.assertIn(('library/' + name, types), rules, name)
+
+
+class Rules(unittest.TestCase):
+    def test_accepted_pins(self):
+        for image in (GOLANG, 'golang:1.27.5' + D, 'mcr.microsoft.com/playwright/python:v1.65.2-noble' + D,
+                      'registry:5000/a/b:t' + D, 'localhost/x:1' + D, 'gcr.io/distroless/static:nonroot' + D,
+                      'quay.io/a__b/c-d.e:T_1.2-x' + D):
+            with self.subTest(image=image):
+                self.assertEqual(messages('FROM %s AS build\n' % image), [])
+
+    def test_rejected_pins(self):
+        cases = {
+            PLAYWRIGHT_DIGEST_ONLY: 'digest only',
+            'golang' + D: 'digest only',
+            'registry:5000/golang' + D: 'digest only',
+            'golang:1.27.5': 'no @sha256 digest',
+            'golang': 'no @sha256 digest',
+            'golang:latest' + D: 'latest tag',
+            'golang:1.27.5' + D[:-1]: 'no @sha256 digest',
+            'golang:1.27.5' + D + 'a': 'no @sha256 digest',
+            'golang:1.27.5' + D.upper().replace('SHA256', 'sha256'): 'no @sha256 digest',
+            'Golang:1.27.5' + D: 'not a valid',
+            'golang:' + D: 'not a valid',
+            'golang:1.27.5@sha512:' + 'a' * 128: 'no @sha256 digest',
+        }
+        for image, reason in cases.items():
+            with self.subTest(image=image):
+                found = messages('FROM %s\n' % image)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(reason, found[0])
+
+    def test_stages_and_scratch(self):
+        text = 'FROM %s AS Build\nFROM build AS second\nFROM SECOND\nFROM scratch\n' % GOLANG
+        self.assertEqual(messages(text), [])
+        # A later stage name does not cover an earlier reference.
+        self.assertEqual(lines('FROM later\nFROM %s AS later\n' % GOLANG), [1])
+        # A stage cannot name itself: FROM golang AS golang pulls the image.
+        self.assertEqual(lines('FROM golang AS golang\n'), [1])
+
+    def test_spacing_case_flags_and_continuations(self):
+        for text in ('fRoM %s aS b\n', '\tFROM   --platform=$BUILDPLATFORM   %s\n', 'FROM \\\n  %s\n',
+                     'FROM \\\n# comment\n  %s AS x\n', '\ufeffFROM %s\n', 'FROM %s\r\n'):
+            with self.subTest(text=text):
+                self.assertEqual(messages(text % GOLANG), [])
+                self.assertEqual(len(messages(text % PLAYWRIGHT_DIGEST_ONLY)), 1, text)
+
+    def test_escape_directive(self):
+        self.assertEqual(lines('# escape=`\nFROM `\n%s\n' % PLAYWRIGHT_DIGEST_ONLY), [2])
+        self.assertEqual(messages('# escape=`\nFROM `\n%s\n' % GOLANG), [])
+
+    def test_argument_defaults(self):
+        for ref in ('$BASE', '${BASE}'):
+            with self.subTest(ref=ref):
+                self.assertEqual(messages('ARG BASE=%s\nFROM %s AS b\n' % (GOLANG, ref)), [])
+                found = messages('ARG BASE=%s\nFROM %s\n' % (PLAYWRIGHT_DIGEST_ONLY, ref))
+                self.assertEqual(len(found), 1)
+                self.assertIn('digest only', found[0])
+                self.assertIn('(default of ARG BASE)', found[0])
+
+    def test_uncertain_arguments_fail_closed(self):
+        for text in ('FROM ${BASE}\n',  # no default
+                     'ARG BASE\nFROM ${BASE}\n',
+                     'ARG BASE=%s\nARG BASE=%s\nFROM ${BASE}\n' % (GOLANG, GOLANG),  # redeclared
+                     'ARG BASE="%s"\nFROM ${BASE}\n' % GOLANG,  # quoted
+                     'ARG OTHER="open BASE=%s\nFROM ${BASE}\n' % GOLANG,  # unterminated quote
+                     'FROM %s AS a\nARG BASE=%s\nFROM ${BASE}\n' % (GOLANG, GOLANG),  # stage-scoped ARG
+                     'ARG REGISTRY=docker.io\nFROM ${REGISTRY}/library/golang:1.27.5%s\n' % D,
+                     'FROM "%s"\n' % GOLANG, 'FROM {{ base }}\n', 'FROM\n'):
+            with self.subTest(text=text):
+                found = messages(text)
+                self.assertTrue(found, text)
+                self.assertTrue(any('unsupported' in m for m in found), found)
+
+    def test_unterminated_quote_in_argument_is_reported(self):
+        self.assertEqual(lines('ARG BASE=%s\nARG OTHER="open\nFROM ${BASE}\n' % GOLANG), [2])
+
+    def test_physical_backstop(self):
+        # Heredoc text is read as instructions (fail closed); the backstop reports a
+        # digest-only FROM-like physical line even when logical parsing joined it away.
+        self.assertEqual(lines('FROM %s\nRUN true \\\nFROM %s\n' % (GOLANG, PLAYWRIGHT_DIGEST_ONLY)), [3])
+
+
+class Allowlist(unittest.TestCase):
+    def test_entry_exempts_and_unused_entry_fails(self):
+        files = {'a/Containerfile.j2': 'FROM {{ base }}\n', 'b/Dockerfile': 'FROM %s\n' % GOLANG}
+        with Repository(files, 'a/Containerfile.j2:{{ base }}  # template\n') as root:
+            self.assertEqual(lint.check(root), [])
+        with Repository(files, 'a/Containerfile.j2:{{ base }}  # template\nb/Dockerfile:x  # stale\n') as root:
+            self.assertEqual([m for _, _, m in lint.check(root)], ['unused allowlist entry b/Dockerfile:x'])
+        with Repository(files) as root:
+            self.assertEqual([p for p, _, _ in lint.check(root)], ['a/Containerfile.j2'])
+
+    def test_entry_needs_reason(self):
+        with Repository({}, 'a/Containerfile:x\n') as root:
+            with self.assertRaises(ValueError):
+                lint.check(root)
+
+    def test_scanned_file_names(self):
+        bad = 'FROM %s\n' % PLAYWRIGHT_DIGEST_ONLY
+        names = ['Containerfile', 'Dockerfile', 'x/Containerfile.base', 'y/app.dockerfile', 'z/web.Containerfile',
+                 'node_modules/p/Dockerfile', '.git/Dockerfile', 'README.md']
+        with Repository({name: bad for name in names}) as root:
+            self.assertEqual(sorted(p for p, _, _ in lint.check(root)),
+                             ['Containerfile', 'Dockerfile', 'x/Containerfile.base', 'y/app.dockerfile',
+                              'z/web.Containerfile'])
+
+
+def mutations(text):
+    """Generated spellings of a build file: spacing, case, continuations, flags,
+    comments and line endings, plus pins with the tag or digest removed."""
+    yield text
+    yield re.sub(r'(?m)^FROM ', 'from ', text)
+    yield re.sub(r'(?m)^FROM ', 'FROM    ', text)
+    yield re.sub(r'(?m)^FROM ', '\tFROM\t', text)
+    yield re.sub(r'(?m)^FROM ', 'FROM \\\n    ', text)
+    yield re.sub(r'(?m)^FROM ', 'FROM --platform=$BUILDPLATFORM ', text)
+    yield re.sub(r'(?m)^FROM ', '# FROM golang@sha256:%s\nFROM ' % ('b' * 64), text)
+    yield re.sub(r' AS ', ' as ', text)
+    yield text.replace('\n', '\r\n')
+    yield re.sub(r':[A-Za-z0-9_.-]+(@sha256:)', r'\1', text)  # drop every tag
+    yield re.sub(r'@sha256:[0-9a-f]{64}', '', text)  # drop every digest
+    yield re.sub(r':[A-Za-z0-9_.-]+(@sha256:)', r':latest\1', text, count=1)
+
+
+class ReferenceParser(unittest.TestCase):
+    """dockerfile-parse (the parser of Red Hat's container build service) as an oracle."""
+
+    def setUp(self):
+        try:
+            from dockerfile_parse import DockerfileParser
+        except ImportError:
+            if ORACLE_REQUIRED:
+                raise
+            self.skipTest('dockerfile-parse is not installed (tools/base-image-pin-oracle-requirements.txt)')
+        self.parser = DockerfileParser
+
+    def oracle(self, text):
+        """Base images the reference parser resolves, without stage references and scratch."""
+        parser = self.parser(fileobj=io.BytesIO(text.encode()), env_replace=True)
+        stages, found = {'scratch'}, []
+        froms = [i for i in parser.structure if i['instruction'] == 'FROM']
+        for instruction, parent in zip(froms, parser.parent_images):
+            if parent.lower() not in stages:
+                found.append(parent)
+            words = instruction['value'].split()
+            if len(words) >= 2 and words[-2].lower() == 'as':
+                stages.add(words[-1].lower())
+        return found
+
+    def test_agrees_with_reference_parser(self):
+        corpus = [p.read_text() for p in lint.build_files(ROOT) if not p.name.endswith('.j2')]
+        self.assertGreater(len(corpus), 15)
+        compared = refused = rejected = 0
+        for source in corpus:
+            for text in mutations(source):
+                resolved = list(lint.bases(text))
+                if any(image is None for _, _, image, _ in resolved):
+                    refused += 1  # the lint refuses (fails closed); nothing to compare
+                    continue
+                compared += 1
+                ours = [image for _, _, image, _ in resolved]
+                self.assertEqual(ours, self.oracle(text), text)
+                verdict = [image for image in ours if lint.problem(image)]
+                self.assertEqual(verdict, [image for image in self.oracle(text) if lint.problem(image)])
+                rejected += bool(verdict)
+        print('\nreference parser: %d compared, %d with findings, %d refused' % (compared, rejected, refused))
+        self.assertGreater(compared, 100)
+        self.assertGreater(rejected, 30)
+
+
+if __name__ == '__main__':
+    unittest.main()

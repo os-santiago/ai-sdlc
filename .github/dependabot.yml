@@ -41,8 +41,10 @@ updates:
     labels: [dependencies]
     commit-message:
       prefix: "chore(deps)"
-  # Base images in the component Containerfiles are pinned as tag@digest;
-  # this refreshes the digest (and tag) through reviewed pull requests.
+  # Base images in the component Containerfiles are pinned as tag@digest
+  # (tools/check_base_image_pins.py); this refreshes the digest (and tag)
+  # through reviewed pull requests. A digest-only pin is compared with
+  # :latest, which is how #1690 proposed a Playwright downgrade (#1699).
   - package-ecosystem: docker
     directories:
       - /runtime/k8s/components/*
@@ -54,7 +56,10 @@ updates:
         patterns: ["*"]
     ignore:
       # Node majors change the worker runtime; adopt them deliberately.
+      # Dependabot names Docker Hub official images library/<name> (#1699).
       - dependency-name: node
+        update-types: ["version-update:semver-major"]
+      - dependency-name: library/node
         update-types: ["version-update:semver-major"]
     labels: [dependencies]
     commit-message:

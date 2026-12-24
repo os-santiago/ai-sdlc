@@ -19,7 +19,7 @@ class PlaywrightJavaImageTests(unittest.TestCase):
 
     def test_base_and_every_download_are_pinned(self):
         base = re.search(r'^ARG BASE=(\S+)$', self.containerfile, re.MULTILINE).group(1)
-        self.assertRegex(base, r'^docker\.io/library/eclipse-temurin@sha256:[0-9a-f]{64}$')
+        self.assertRegex(base, r'^docker\.io/library/eclipse-temurin:[0-9][^@:]*-jdk-noble@sha256:[0-9a-f]{64}$')
         froms = [line.split()[1] for line in self.instructions if line.startswith('FROM ')]
         self.assertEqual(froms, ['${BASE}', '${BASE}', 'toolchain', 'toolchain'])
         # Every file download is checksum-verified, and only in the build-only stage.
