@@ -968,6 +968,20 @@ class Engine(unittest.TestCase):
         self.assertEqual((m['numerator'], m['denominator'], m['value'], m['unavailable']), (110, 1, 110.0, 2))
         self.assertNotIn('_ranEngine', report['rows'][0])
 
+    def test_an_ignored_flow_never_says_an_unreadable_issue_did_not_run(self):
+        # The #1705 audit (P10): the battery's stage cannot be read and the
+        # console flow is an earlier run's (ignored), whose path stops at
+        # admission. Whether this run started an execution is unknown, so the
+        # issue stays counted in the usage lower bound.
+        unreadable = attempt(2, 'timeout', started='2026-12-01T03:00:00Z')
+        earlier = flow(2, outcome='failed', station='admission', decided='2026-12-01T02:00:00Z')
+        earlier['path'] = ['intake', 'admission']
+        report = build(battery(entry(attempt(1, stageReached='merge')), entry(unreadable)),
+                       factory=factory(engine_flow(1, engine_block(prompt=100, completion=10)), earlier))
+        self.assertTrue(rows(report)['o/r#2']['consoleIgnored'])
+        m = report['engine']['metrics']['tokensPerDeliveredChange']
+        self.assertEqual((m['numerator'], m['denominator'], m['unavailable']), (110, 1, 1))
+
     def test_ran_engine_reads_the_battery_then_the_console_path(self):
         ran = eval_report.ran_engine
         for stage in ('execution', 'verification', 'review', 'publication', 'merge'):
@@ -976,6 +990,10 @@ class Engine(unittest.TestCase):
         self.assertIs(ran([], {'path': ['intake', 'generation']}), True)
         self.assertIs(ran([{'stageReached': 'admission'}, {'stageReached': 'intake'}], None), False)
         self.assertIs(ran([], {'path': ['intake', 'admission']}), False)
+        # A lane the hub truncated keeps the stations past generation
+        # (issue #1702, the #1705 audit).
+        for path in (['verification', 'review'], ['merge'], ['repair'], ['publication', 'external-review']):
+            self.assertIs(ran([], {'path': path}), True, path)
         # A stage that cannot be read, an empty path or no source: unknown.
         self.assertIsNone(ran([{'stageReached': 'admission'}, {}], None))
         self.assertIsNone(ran([{'stageReached': 'admission'}, {'stageReached': 1}], {'path': []}))

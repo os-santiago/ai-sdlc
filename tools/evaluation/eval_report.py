@@ -687,10 +687,17 @@ def first_pass(trial, flow):
 RAN_ENGINE_STAGES = frozenset(('execution', 'verification', 'review', 'publication', 'merge'))
 
 
+# Console flow stations before generation: a path of only these never
+# started an execution.
+PRE_GENERATION_STATIONS = frozenset(('intake', 'admission'))
+
+
 def ran_engine(attempts, flow):
     """Whether the row started an execution, so that it could carry engine
     usage: True when a battery attempt reached execution or later
-    (`stageReached`) or the console flow's path reached generation; False
+    (`stageReached`) or the console flow's path holds a station at or past
+    generation (verification, review, ... count too: the hub may have
+    evicted a long lane's generation events); False
     when the sources that can tell (every battery attempt's stage, or the
     flow's path) say it never did, for example a refusal at admission or an
     already satisfied issue; None when no source can tell. The console
@@ -699,7 +706,9 @@ def ran_engine(attempts, flow):
     path = (flow or {}).get('path')
     if any(s in RAN_ENGINE_STAGES for s in stages if isinstance(s, str)):
         return True
-    if isinstance(path, list) and 'generation' in path:
+    # Any station at or past generation: a lane the hub truncated keeps its
+    # later stations after losing its generation events (issue #1702).
+    if isinstance(path, list) and any(isinstance(s, str) and s not in PRE_GENERATION_STATIONS for s in path):
         return True
     if stages and all(isinstance(s, str) for s in stages):
         return False

@@ -267,8 +267,14 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
     `engineMs` (`runMs - modelWaitMs`, null if the wait exceeds the run).
     The row also has the totals and its revision: the one revision its
     attempts report, else `mixed` or `unknown`.
-  - **Unavailable, never zero.** An attempt without a valid run keeps only
-    `runs` and `validRuns`. Counts that contradict themselves (ok + errors +
+  - **Unavailable, never zero.** An attempt without a valid run carries no
+    telemetry (`telemetry` false, #1702): it keeps only `runs` and
+    `validRuns` (none for an attempt stopped before its worker exited, whose
+    block has no counts), its `launcherEnd` names how the launcher itself
+    ended it when it was not a clean exit, and it is counted in the row's
+    `totals.withoutTelemetry` and the section's `attemptsWithoutTelemetry`
+    (in total and per revision), never added to a sum as zeros. The
+    Markdown says "N attempts without telemetry". Counts that contradict themselves (ok + errors +
     refused other than the tool calls, more valid runs than runs, or more
     failed model calls than model calls) are null whole. A block that is
     not marked `selfReported`, or whose attempt or status is outside its
@@ -294,7 +300,8 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
       issue is unavailable when it has an attempt without usage or with
       usage over only some of its runs, or when it has no engine view but
       started an execution (a battery attempt reached `execution` or later,
-      or the console path reached `generation`) or no source can tell. An
+      or the console path holds a station at or past `generation`, which a
+      lane the hub truncated still shows) or no source can tell (#1702). An
       issue that never ran the engine (refused at admission, already
       satisfied) is not (#1698). With any unavailable issue, the value is a
       lower bound.

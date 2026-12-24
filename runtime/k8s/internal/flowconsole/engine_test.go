@@ -414,3 +414,16 @@ func TestRecordedZeroCountsReadAsUnknown(t *testing.T) {
 		}
 	}
 }
+
+// An attempt whose counts are absent (malformed, or stopped before its
+// worker exited) adds nothing to any total, its usage and time included: it
+// is one attempt without telemetry.
+func TestAnAttemptWithoutCountsAddsNothing(t *testing.T) {
+	totals := newEngineTotals()
+	totals.add(FactoryEngine{Status: "valid", Usage: &FactoryEngineUsage{Input: 5, Output: 5}, Time: &FactoryEngineTime{ModelWaitMs: 1, TotalMs: 2}})
+	totals.add(FactoryEngine{Status: "unavailable", Counts: &FactoryEngineCounts{Runs: 1}, LauncherEnd: "time-budget"})
+	if totals.Attempts != 2 || totals.WithoutTelemetry != 2 || totals.ByLauncherEnd["time-budget"] != 1 || len(totals.ByLauncherEnd) != 1 ||
+		totals.UsageInput != nil || totals.ModelWaitMs != nil || totals.ModelCalls != nil {
+		t.Fatalf("%+v", totals)
+	}
+}

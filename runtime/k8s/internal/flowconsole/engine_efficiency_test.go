@@ -237,24 +237,35 @@ func TestEngineEfficiencyRevisionGroups(t *testing.T) {
 	}
 }
 
-// A flow without a block leaves its usage unknown only when it started an
-// execution (its path reached generation): a flow refused at admission,
-// already satisfied or still in intake never ran the engine (issue #1698).
+// A flow without a block leaves its usage unknown when it started an
+// execution (a station at or past generation on its path, also on a lane the
+// hub truncated) or when its path is empty (unknown); only a flow whose path
+// shows it never ran the engine (refused at admission, already satisfied,
+// still in intake) has no usage to miss (issues #1698, #1702).
 func TestEngineEfficiencyUsageUnknownOnlyForFlowsThatRan(t *testing.T) {
 	ran := FactoryEngine{Status: "valid", Counts: effCounts(1, 1, 1, 0, 0, 0, 0, 0), Usage: &FactoryEngineUsage{Input: 10, Output: 1}}
 	flows := []FactoryFlow{
 		{Outcome: OutcomeDelivered, Path: []string{"intake", "admission", "generation", "merge"}, Engine: []FactoryEngine{ran}},
+		// Never ran: not counted.
 		{Outcome: OutcomeFailed, Path: []string{"intake", "admission"}},
-		{Outcome: OutcomeDelivered, Path: []string{"intake", "admission", "merge"}},
 		{Outcome: OutcomeInProgress, Path: []string{"intake"}},
+		// Ran, or unknown: counted.
+		{Outcome: OutcomeDelivered, Path: []string{"intake", "admission", "merge"}},
 		{Outcome: OutcomeInProgress},
 		{Outcome: OutcomeFailed, Path: []string{"intake", "admission", "generation"}},
 		{Outcome: OutcomeFailed, Path: []string{"repair", "generation", "verification"}},
+		{Outcome: OutcomeFailed, Path: []string{"verification", "review"}},
 	}
 	got := engineEfficiency(flows).Metrics.UsagePerDeliveredChange
-	want := effRate("input+output units per delivered flow", 11, 2, 2)
+	want := effRate("input+output units per delivered flow", 11, 2, 5)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v want %+v", got, want)
+	}
+	for station, ran := range map[string]bool{"": false, "intake": false, "admission": false, "generation": true, "repair": true, "verification": true,
+		"review": true, "publication": true, "external-review": true, "merge": true} {
+		if ranEngineStation(station) != ran {
+			t.Errorf("station %q ran %v", station, !ran)
+		}
 	}
 }
 
