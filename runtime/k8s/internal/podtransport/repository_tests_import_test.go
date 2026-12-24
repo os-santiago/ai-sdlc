@@ -52,21 +52,21 @@ func TestImportBoundScalesWithBytesWithinTheRunnersWindow(t *testing.T) {
 	}{
 		{0, time.Time{}, 30 * time.Second},
 		{1<<20 - 1, time.Time{}, 30 * time.Second},
-		{36 << 20, time.Time{}, 66 * time.Second},                // the quarkus-super-heroes tree
-		{50 << 20, time.Time{}, importCeiling},                   // 80 s
-		{192 << 20, time.Time{}, importCeiling},                  // MaxWireBytes
-		{36 << 20, now, 66 * time.Second},                        // a fresh runner: the window is not the limit
-		{36 << 20, now.Add(-60 * time.Second), 45 * time.Second}, // 120-15-60
-		{0, now.Add(-100 * time.Second), 5 * time.Second},
-		{0, now.Add(-105 * time.Second), 0},
-		{0, now.Add(-300 * time.Second), 0},
+		{36 << 20, time.Time{}, 66 * time.Second},                 // the quarkus-super-heroes tree
+		{50 << 20, time.Time{}, importCeiling},                    // 80 s
+		{192 << 20, time.Time{}, importCeiling},                   // MaxWireBytes
+		{36 << 20, now, 66 * time.Second},                         // a fresh runner: the window is not the limit
+		{36 << 20, now.Add(-180 * time.Second), 45 * time.Second}, // 240-15-180
+		{0, now.Add(-220 * time.Second), 5 * time.Second},
+		{0, now.Add(-225 * time.Second), 0},
+		{0, now.Add(-600 * time.Second), 0},
 	} {
 		if got := importBound(tc.size, tc.started, now); got != tc.want {
 			t.Errorf("size %d started %v: got %v, want %v", tc.size, now.Sub(tc.started), got, tc.want)
 		}
 	}
 	// The ceiling plus the ready reserve fits Import's shared outer bound.
-	if importCeiling+importReadyReserve > (repositorytests.ReadySeconds-30)*time.Second || importCeiling != 75*time.Second {
+	if importCeiling+importReadyReserve > importStepsBound || importCeiling != 75*time.Second || importStepsBound != 90*time.Second {
 		t.Fatal("the ceiling must leave the ready reserve inside the import's outer bound", importCeiling)
 	}
 }
@@ -179,7 +179,7 @@ func TestNoImportAfterTheRunnersWindowClosed(t *testing.T) {
 		t.Fatal("helpers ran", c.execs)
 	}
 	if line := logged.only(t); !strings.Contains(line, "boundSeconds=0") || !strings.Contains(line, "outcome=import-window") ||
-		(!strings.Contains(line, "startedAgoSeconds=110 ") && !strings.Contains(line, "startedAgoSeconds=111 ")) {
+		(!strings.Contains(line, "startedAgoSeconds=230 ") && !strings.Contains(line, "startedAgoSeconds=231 ")) {
 		t.Fatalf("log %q", line)
 	}
 }
@@ -200,10 +200,10 @@ func TestTheRunnersStartCapsTheImportBound(t *testing.T) {
 	if err := run.Prepare(context.Background(), testsPodUID); err != nil {
 		t.Fatal(err)
 	}
-	// 120 - 15 reserve - 90 elapsed = 15 s, under the 30 s floor; allow
+	// 240 - 15 reserve - 210 elapsed = 15 s, under the 30 s floor; allow
 	// one second for the test's own clock.
 	if line := logged.only(t); (!strings.Contains(line, "boundSeconds=14") && !strings.Contains(line, "boundSeconds=15")) ||
-		(!strings.Contains(line, "startedAgoSeconds=90 ") && !strings.Contains(line, "startedAgoSeconds=91 ")) {
+		(!strings.Contains(line, "startedAgoSeconds=210 ") && !strings.Contains(line, "startedAgoSeconds=211 ")) {
 		t.Fatalf("log %q", line)
 	}
 }
@@ -249,5 +249,33 @@ func TestInterruptedReadsTheContextOnce(t *testing.T) {
 	// A live, unbounded ctx is an exec failure.
 	if err := s.interrupted(context.Background()); !errors.As(err, &failed) || failed.cause != "exec" {
 		t.Fatalf("live: got %v", err)
+	}
+}
+
+// Issue #1740: the three runs' pods start together and their runners wait
+// ReadySeconds concurrently, but the controller imports them one after
+// another. With imports of 35 s each (a 45 MiB tree at about 1.5 MiB/s
+// over SPDY exec into a Kata sandbox, as observed: 31 s, 30 s) and the
+// observed gaps between them, every run, the third included, must still get
+// a bound that holds its import. At ReadySeconds 120 the third got 13 s.
+func TestThreeSequentialImportsFitTheRunnersWindow(t *testing.T) {
+	const size = 45 << 20
+	const importTakes = 35 * time.Second
+	// From the zspv5 log: the first import began 2 s after the runners
+	// started, and each following one about 12 s after the previous import
+	// ended (the ready step, the observations and the 1 s poll).
+	const firstAt, gap = 2 * time.Second, 12 * time.Second
+	start := time.Unix(1_800_000_000, 0)
+	now := start.Add(firstAt)
+	for _, run := range repositorytests.RunNames() {
+		bound := importBound(size, start, now)
+		if bound < importTakes {
+			t.Fatalf("run %s, %v into its window: bound %v, the import needs %v", run, now.Sub(start), bound, importTakes)
+		}
+		// The ready step must also fit before the runner gives up.
+		if end := now.Add(importTakes + importReadyReserve); end.After(start.Add(repositorytests.ReadySeconds * time.Second)) {
+			t.Fatalf("run %s: import and ready end %v into a %d s window", run, end.Sub(start), repositorytests.ReadySeconds)
+		}
+		now = now.Add(importTakes + gap)
 	}
 }
