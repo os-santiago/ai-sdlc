@@ -11,8 +11,8 @@ in the workflow, and only in a step and job without an ``if:`` condition.
   matches none of them) is a finding: its tests would no longer run.
 * A file that two parts discover is a finding: it would run twice. The
   files in REPEATS, cheap ones that a narrower pattern of their own topic also
-  runs, are the exception; an entry that is no longer repeated is a finding,
-  so the list cannot rot.
+  runs, are the exception and run exactly twice; an entry that runs once or
+  three times is a finding, so the list cannot rot.
 * A part under an ``if:`` condition is a finding: a matrix value or an event
   could skip it silently.
 
@@ -104,10 +104,14 @@ def check(root, splits=None, repeats=None):
         for name, reason in sorted(allowed.items()):
             if not str(reason).strip():
                 findings.append(orphaned.Finding(name, 1, 'repeat entry has no reason'))
-            if len(runs.get(name, [])) < 2:
+            count = len(runs.get(name, []))
+            if count < 2:
                 findings.append(orphaned.Finding(
-                    name, 1, 'listed in REPEATS but runs %d time(s) in %s (remove the entry)'
-                    % (len(runs.get(name, [])), workflow)))
+                    name, 1, 'listed in REPEATS but runs %d time(s) in %s (remove the entry)' % (count, workflow)))
+            elif count > 2:
+                findings.append(orphaned.Finding(
+                    name, 1, 'listed in REPEATS (twice) but runs %d times in %s (lines %s)'
+                    % (count, workflow, ', '.join(map(str, runs[name])))))
     return findings
 
 

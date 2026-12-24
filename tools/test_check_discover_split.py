@@ -84,6 +84,14 @@ class RealWorkflowTests(unittest.TestCase):
             'listed in REPEATS but runs 1 time(s) in %s (remove the entry)' % WORKFLOW)])
 
 
+    def test_a_repeat_entry_that_runs_a_third_time_is_reported(self):
+        line = "          python3 -m unittest discover -s tools -p 'test_konflux*.py' -v\n"
+        found = self.findings(self.mutate(line, line + line))
+        self.assertEqual([path for path, _ in found], ['tools/test_konflux_runtime_install.py'])
+        self.assertRegex(found[0][1], r'^listed in REPEATS \(twice\) but runs 3 times in %s \(lines \d+, \d+, \d+\)$'
+                         % WORKFLOW)
+
+
 class FixtureTests(unittest.TestCase):
     def repository(self, root, run, files=('test_a_install.py', 'test_b_install.py')):
         (Path(root) / 'tools').mkdir()
