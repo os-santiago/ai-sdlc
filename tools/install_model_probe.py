@@ -391,7 +391,7 @@ def _attempt(upstream, credential, budget, deadline, opener, clock):
                                              clock, spent)), daemon=True)
     worker.start()
     worker.join(budget)
-    if not outcome and (spent.answered.is_set() or spent.retries or spent.waited > 0):
+    if not outcome and spent.answered.is_set():
         worker.join(max(deadline - time.monotonic(), 0.0))
     if not outcome:
         spent.cancelled.set()
