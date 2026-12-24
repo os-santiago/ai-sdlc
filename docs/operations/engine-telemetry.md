@@ -151,8 +151,10 @@ Attempts before the migration have no row.
     revision (#1671, see
     [the evaluation tools](../../tools/evaluation/README.md#joined-evaluation-report)).
     Per-tool outcomes and rewrite buckets are not in the event, so the report
-    marks them unavailable. The console panel is D3 (#1672) and trend rules
-    per engine revision are D4 (#1673).
+    marks them unavailable. The factory view's
+    [engine efficiency panel](flow-console.md#engine-efficiency-panel)
+    (`engine.efficiency`, #1672) rates the same blocks per engine revision.
+    Trend rules per engine revision are D4 (#1673).
 
 ## Limits
 
