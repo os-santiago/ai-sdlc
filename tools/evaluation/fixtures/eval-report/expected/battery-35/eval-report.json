@@ -233,6 +233,95 @@
     "attempts": [],
     "flows": []
   },
+  "engine": {
+    "selfReported": true,
+    "source": "factory",
+    "issues": 6,
+    "issuesWithEngine": 0,
+    "attempts": 0,
+    "refusedBlocks": 0,
+    "metrics": {
+      "firstPassVerification": {
+        "unit": "issue",
+        "numerator": 6,
+        "denominator": 6,
+        "value": 1.0,
+        "unavailable": 0
+      },
+      "tokensPerDeliveredChange": {
+        "unit": "tokens per delivered issue",
+        "numerator": 0,
+        "denominator": 6,
+        "value": null,
+        "unavailable": 6
+      },
+      "toolCallEfficiency": {
+        "unit": "tool call",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "noChangeRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "budgetExhaustionRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      }
+    },
+    "byRevision": [
+      {
+        "revision": "none",
+        "issues": 6,
+        "attempts": 0,
+        "metrics": {
+          "firstPassVerification": {
+            "unit": "issue",
+            "numerator": 6,
+            "denominator": 6,
+            "value": 1.0,
+            "unavailable": 0
+          },
+          "tokensPerDeliveredChange": {
+            "unit": "tokens per delivered issue",
+            "numerator": 0,
+            "denominator": 6,
+            "value": null,
+            "unavailable": 6
+          },
+          "toolCallEfficiency": {
+            "unit": "tool call",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "noChangeRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "budgetExhaustionRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          }
+        }
+      }
+    ]
+  },
   "rows": [
     {
       "key": "os-santiago/ai-sdlc-sample#276",
@@ -332,7 +421,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#277",
@@ -432,7 +522,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#278",
@@ -508,7 +599,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#279",
@@ -584,7 +676,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#280",
@@ -660,7 +753,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#281",
@@ -736,7 +830,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     }
   ],
   "unjoined": {

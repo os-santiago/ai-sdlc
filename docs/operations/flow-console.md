@@ -384,7 +384,9 @@ tooltips and the *Definitions* panel).
   A flow whose attempts carry an [engine self-report](engine-telemetry.md)
   (migration 0094, issue #1670) carries `engine`, with one block per attempt
   in event order. Each block is marked `"selfReported": true` and holds:
-  - `attempt`, `status`, `reason` and `revision`;
+  - `workItem` and `attempt` (a lane spans every work item of its issue,
+    and each work item numbers its attempts from 1), `status`, `reason`
+    and `revision`;
   - `exitKind`, `budgetKind`, and the authoritative `launcherBudget` with
     their `budgetAgreement`;
   - `counts` (including `mcpCalls`), `usage` and `time`.

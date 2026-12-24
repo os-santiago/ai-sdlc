@@ -247,6 +247,95 @@
       }
     ]
   },
+  "engine": {
+    "selfReported": true,
+    "source": "factory",
+    "issues": 11,
+    "issuesWithEngine": 0,
+    "attempts": 0,
+    "refusedBlocks": 0,
+    "metrics": {
+      "firstPassVerification": {
+        "unit": "issue",
+        "numerator": 5,
+        "denominator": 5,
+        "value": 1.0,
+        "unavailable": 0
+      },
+      "tokensPerDeliveredChange": {
+        "unit": "tokens per delivered issue",
+        "numerator": 0,
+        "denominator": 5,
+        "value": null,
+        "unavailable": 11
+      },
+      "toolCallEfficiency": {
+        "unit": "tool call",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "noChangeRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "budgetExhaustionRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      }
+    },
+    "byRevision": [
+      {
+        "revision": "none",
+        "issues": 11,
+        "attempts": 0,
+        "metrics": {
+          "firstPassVerification": {
+            "unit": "issue",
+            "numerator": 5,
+            "denominator": 5,
+            "value": 1.0,
+            "unavailable": 0
+          },
+          "tokensPerDeliveredChange": {
+            "unit": "tokens per delivered issue",
+            "numerator": 0,
+            "denominator": 5,
+            "value": null,
+            "unavailable": 11
+          },
+          "toolCallEfficiency": {
+            "unit": "tool call",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "noChangeRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "budgetExhaustionRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          }
+        }
+      }
+    ]
+  },
   "rows": [
     {
       "key": "os-santiago/ai-sdlc-sample#185",
@@ -337,7 +426,8 @@
         "automatedMs": 199814,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#186",
@@ -438,7 +528,8 @@
         "automatedMs": 135959,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#187",
@@ -539,7 +630,8 @@
         "automatedMs": 101915,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#188",
@@ -640,7 +732,8 @@
         "automatedMs": 84474,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#189",
@@ -741,7 +834,8 @@
         "automatedMs": 108119,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#190",
@@ -842,7 +936,8 @@
         "automatedMs": 94586,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#191",
@@ -933,7 +1028,8 @@
         "automatedMs": 172317,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#192",
@@ -1024,7 +1120,8 @@
         "automatedMs": 192235,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#193",
@@ -1115,7 +1212,8 @@
         "automatedMs": 179642,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#194",
@@ -1206,7 +1304,8 @@
         "automatedMs": 197313,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#195",
@@ -1295,7 +1394,8 @@
         "automatedMs": 22170,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     }
   ],
   "unjoined": {
