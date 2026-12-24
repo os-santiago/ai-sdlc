@@ -805,6 +805,82 @@ The console's `TestFunnelClassTableParity` and the Python
 `test_funnel.py` both run its examples, so a battery report
 (`eval_report.py`, *Delivery funnel*) uses the same classes.
 
+### Engine efficiency panel
+
+The factory view's *Engine efficiency (self-reported)* panel (issue #1672,
+epic #1658) rates the per-attempt [engine self-reports](engine-telemetry.md)
+that `/api/factory` already carries in `flows[].engine`. It reads no other
+data and adds no journal column, event or attribute. Like those blocks,
+every figure is an unauthenticated self-report of the coding engine, except
+budget exhaustion, which is the launcher's own inference. The panel is shown
+for evaluation only: no outcome, category, station, incident, funnel or work
+figure reads it, and no budget, retry, admission, verdict or score decision
+does either.
+
+It is served as `engine.efficiency` in `/api/factory`, inside
+`ai-sdlc.flow-factory/v1`, with its own version
+`ai-sdlc.flow-factory.engine-efficiency/v1`. Both web pages show the panel
+only in a version they know; otherwise they say it is not available. The
+fields are:
+
+- `version` and `selfReported` (always `true`);
+- `metrics`, over every flow of the window, counted before the flow list is
+  bounded, like the funnel;
+- `byRevision`, the same metrics per revision group, each `{revision,
+  metrics}`.
+
+A flow's revision group is the one 12-hex `revision` its blocks report.
+It is `mixed` when they report several, `unknown` when none reports one, and
+`none` when the flow has no block. Named revisions are listed by flow count,
+then name, and at most 16 are listed. The rest are merged into `other`,
+followed by `mixed`, `unknown` and `none`. A group is listed only when it
+holds a flow, so a window without flows has an empty `byRevision`.
+
+`metrics` holds `flows`, `delivered` and `attempts` (the engine blocks). Each
+rate is `{unit, numerator, denominator, value, unavailable}`, where `value`
+is `numerator / denominator` and null when the denominator is 0.
+`unavailable` counts the units that could not be counted.
+
+- `toolCallEfficiency` (unit `tool call`): successful tool calls over all
+  tool calls of the attempts whose counts are consistent, as the engine
+  writes them. Calls must equal ok + errors + refused, with the engine's
+  saturation at 2^53-1. Valid runs may not exceed runs, and failed model
+  calls may not exceed model calls. `unavailable` counts the attempts
+  without consistent counts, and those without a valid run (whose zeros,
+  usage and time are not counted anywhere).
+- `budgetExhaustionRate` (unit `attempt`): attempts whose
+  `launcherBudget` is `steps` or `seconds`, over the attempts with a
+  launcher budget. `byKind.steps` and `byKind.seconds` split it over the
+  same denominator. It is the launcher's inference from the worker exit,
+  never the self-reported budget kind.
+- `noChangeRate` (unit `attempt`): attempts whose `exitKind` is
+  `no_changes`, over the attempts that report an exit kind.
+- `usagePerDeliveredChange` (unit `input+output units per delivered
+  flow`): the provider's input and output units of every attempt, delivered
+  or not, over the delivered flows. The UI labels it "tokens per delivered
+  change". `unavailable` counts flows (not attempts) without a block, or with
+  an attempt whose usage is absent or covers only some of its runs. With
+  any, the value is a lower bound. `value` is null when no attempt reported
+  usage.
+- `modelWaitShare` is `{unit, median, samples, unavailable}`. Its `median`
+  is the nearest-rank median (the lower middle value for an even count) of
+  `modelWaitMs / runMs` over the attempts whose time split has `runMs > 0`
+  and `modelWaitMs <= runMs`. It is null without such an attempt.
+
+These definitions match the eval report's engine rates
+([evaluation tools](../../tools/evaluation/README.md#joined-evaluation-report),
+#1671), except that the report scopes them to a battery's triggered issues.
+Over the committed live fixture with engine events, both give the same tool,
+no-change, budget and usage figures.
+
+The panel shows only aggregates. Per-run summaries, per-step series,
+per-tool outcomes and rewrite buckets are not in the `execution/engine`
+event, which is at its contract's eight-attribute limit, so the panel cannot
+show them. Exposing per-tool outcomes would take an event contract change
+(a separate bounded event per attempt, with its own attribute patterns and
+a console read of the `tools` and `rewrites` columns). It is a proposed
+follow-up and not part of this panel.
+
 ### Limits of the factory view
 
 - A flow still in progress can briefly show as failed:
@@ -1201,7 +1277,7 @@ The console accepts only `GET` and `HEAD`:
 | `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
 | `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
 | `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
-| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts, the success, first-pass and repair recovery rates, and the delivered flows by production state `inProduction`, `deliveryInProgress` and `deliveryStopped`), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). `funnel` is the [delivery funnel](#delivery-funnel) of every retained flow (`total` and per repository `repositories`), counted before the flow list is bounded; each flow also carries its own `funnel` (`dispatched`, `reached`, and once decided `costMs`, `resolved`, and for a failed flow `class`, `phase` and the no-change `detail`). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`), a delivered flow with the outer loop its `production` state, an incident of a delivery stopped after the merge `deliveryStop: true`, and a flow that failed as `generation-no-change` its `noChange` diagnostic when the stop recorded one, and a flow refused at review its `reviewFindings` when the review recorded any, and a flow whose attempts carry an engine self-report its `engine` blocks (each `"selfReported": true`; the document's `engine` totals them); `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
+| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts, the success, first-pass and repair recovery rates, and the delivered flows by production state `inProduction`, `deliveryInProgress` and `deliveryStopped`), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). `funnel` is the [delivery funnel](#delivery-funnel) of every retained flow (`total` and per repository `repositories`), counted before the flow list is bounded; each flow also carries its own `funnel` (`dispatched`, `reached`, and once decided `costMs`, `resolved`, and for a failed flow `class`, `phase` and the no-change `detail`). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`), a delivered flow with the outer loop its `production` state, an incident of a delivery stopped after the merge `deliveryStop: true`, and a flow that failed as `generation-no-change` its `noChange` diagnostic when the stop recorded one, and a flow refused at review its `reviewFindings` when the review recorded any, and a flow whose attempts carry an engine self-report its `engine` blocks (each `"selfReported": true`; the document's `engine` totals them, and `engine.efficiency` is the [engine efficiency panel](#engine-efficiency-panel)); `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
 | `/api/funnel` | JSON (`ai-sdlc.flow-funnel/v1`): the [delivery funnel](#delivery-funnel) of the retained flows: `{version, window, filter, funnel}`. Optional parameters, each at most once: `repository` (`owner/name`, lowercase, as in a lane), `from` and `to` (RFC 3339; flows dispatched at or after `from` and before `to`; `from` must be before `to`). An invalid or unknown parameter is 400. `funnel` has the counts (`dispatched`, `delivered`, `alreadySatisfied`, `stopped`, `inProgress`, `held`, `decided`), the rates (`rate`, `decidedRate`, `earlyShare`), `earlyStops`, `lateStops`, `earlyCostMs`, `lateCostMs`, `stages` (each with `reached`) and `stops` (every class, in order, with `count`, `early`, `late`, `costTotalMs`, `costP50Ms`, `costP90Ms` and `causes`). It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
@@ -1704,6 +1780,12 @@ ready.
   `ai-sdlc.flow-factory/v1` and gains the optional `flows[].engine` and the
   document's `engine` totals. The eval-report factory fixtures and the
   input digests of their golden reports changed only by that block.
+- **Engine efficiency panel (issue #1672)** adds `engine.efficiency`
+  (`ai-sdlc.flow-factory.engine-efficiency/v1`) to `/api/factory`, derived
+  from the same engine blocks. It adds no migration, role, grant, event or
+  attribute. `/api/factory` stays `ai-sdlc.flow-factory/v1`. The
+  eval-report factory fixtures, regenerated by the console, and the input
+  digests of their golden reports changed only by that block.
 - **Migration `0091_model_stop_diagnostic.sql`** adds the nullable
   `model_stop` column to `execution_failures` (issue #1634): the model call
   stop a [model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27)

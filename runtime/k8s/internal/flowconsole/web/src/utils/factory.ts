@@ -1,4 +1,4 @@
-import type { FactoryBlockedModule, FactoryDORA, FactoryFlow, FactoryIncident, FactoryMilestone, FactoryModule, FactoryYield } from '../types';
+import type { FactoryBlockedModule, FactoryDocument, FactoryDORA, FactoryEngineEfficiency, FactoryEngineMetrics, FactoryEngineRate, FactoryFlow, FactoryIncident, FactoryMilestone, FactoryModule, FactoryYield } from '../types';
 import { dur, pct, secs } from '../format';
 import type { Translate } from '../i18n';
 
@@ -194,4 +194,49 @@ export function laneRoute(lane: string): string | null {
   const repository = /^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/;
   const match = /^([^#]+)#([1-9][0-9]{0,9})$/.exec(lane || '');
   return match && repository.test(match[1]) ? `#/flow/${match[1]}/${match[2]}` : null;
+}
+
+// Engine efficiency panel (engine.efficiency, issue #1672), as the legacy
+// factory.js shows it: read only in the version this build knows.
+export const ENGINE_EFFICIENCY = 'ai-sdlc.flow-factory.engine-efficiency/v1';
+export const ENGINE_GROUPS = ['mixed', 'unknown', 'none', 'other'];
+
+export function engineEfficiency(doc: FactoryDocument): FactoryEngineEfficiency | null {
+  const e = doc.engine?.efficiency;
+  return e && e.version === ENGINE_EFFICIENCY && e.metrics ? e : null;
+}
+
+export function engineRevisionLabel(revision: string, t: Translate): string {
+  return ENGINE_GROUPS.includes(revision) ? t(`fx.eng.rev.${revision}`) : String(revision || '');
+}
+
+export function engineUsage(rate: Partial<FactoryEngineRate> | undefined): string {
+  const v = rate?.value;
+  return v === null || v === undefined || !isFinite(v) ? '–' : String(Math.round(v));
+}
+
+export function engineTiles(m: Partial<FactoryEngineMetrics> | undefined | null, t: Translate): MetricTile[] {
+  const tool: Partial<FactoryEngineRate> = m?.toolCallEfficiency || {};
+  const budget: Partial<FactoryEngineMetrics['budgetExhaustionRate']> = m?.budgetExhaustionRate || {};
+  const noChange: Partial<FactoryEngineRate> = m?.noChangeRate || {};
+  const usage: Partial<FactoryEngineRate> = m?.usagePerDeliveredChange || {};
+  const wait: Partial<FactoryEngineMetrics['modelWaitShare']> = m?.modelWaitShare || {};
+  const skipped = (n: number | undefined) => (n ? t('fx.eng.unavailable', { n }) : '');
+  return [
+    { label: t('fx.eng.tools'), value: pct(tool.value), note: t('fx.eng.tools.note', { n: tool.numerator || 0, m: tool.denominator || 0 }) + skipped(tool.unavailable), help: t('fx.eng.tools.help') },
+    {
+      label: t('fx.eng.budget'),
+      value: pct(budget.value),
+      note: t('fx.eng.budget.note', { s: budget.byKind?.steps?.numerator || 0, c: budget.byKind?.seconds?.numerator || 0, m: budget.denominator || 0 }) + skipped(budget.unavailable),
+      help: t('fx.eng.budget.help')
+    },
+    { label: t('fx.eng.nochange'), value: pct(noChange.value), note: t('fx.eng.nochange.note', { n: noChange.numerator || 0, m: noChange.denominator || 0 }) + skipped(noChange.unavailable), help: t('fx.eng.nochange.help') },
+    {
+      label: t('fx.eng.usage'),
+      value: engineUsage(usage),
+      note: t('fx.eng.usage.note', { n: usage.denominator || 0 }) + (usage.unavailable ? t('fx.eng.usage.lower', { n: usage.unavailable }) : ''),
+      help: t('fx.eng.usage.help')
+    },
+    { label: t('fx.eng.wait'), value: pct(wait.median), note: t('fx.eng.wait.note', { n: wait.samples || 0 }) + skipped(wait.unavailable), help: t('fx.eng.wait.help') }
+  ];
 }
