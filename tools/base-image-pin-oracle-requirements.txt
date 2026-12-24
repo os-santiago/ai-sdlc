@@ -1,0 +1,6 @@
+# Hash-pinned reference parser for tools/test_check_base_image_pins.py (issue
+# #1699), installed in the actionlint workflow with pip --require-hashes
+# --only-binary :all: --no-deps. dockerfile-parse has no dependencies; the
+# hash is the py2.py3-none-any wheel on PyPI.
+dockerfile-parse==2.0.1 \
+    --hash=sha256:bdffd126d2eb26acf1066acb54cb2e336682e1d72b974a40894fac76a4df17f6

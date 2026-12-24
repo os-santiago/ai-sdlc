@@ -117,6 +117,14 @@ describe('engine efficiency panel', () => {
     expect(engineRevisionLabel('0123456789ab', en)).toBe('0123456789ab');
   });
 
+  it('names the steps and seconds budgets in their places', () => {
+    const rate = (numerator: number, denominator: number) => ({ unit: 'attempt', numerator, denominator, value: numerator / denominator, unavailable: 0 });
+    const budget = { ...rate(7, 9), byKind: { steps: rate(2, 9), seconds: rate(5, 9) } };
+    const tiles = engineTiles({ budgetExhaustionRate: budget } as any, en);
+    expect(tiles[1].value).toBe('78%');
+    expect(tiles[1].note).toBe('steps 2 · seconds 5 of 9 attempts');
+  });
+
   it('shows dashes, not zeros, without data', () => {
     expect(engineTiles(null, en).map((x) => x.value)).toEqual(['–', '–', '–', '–', '–']);
     expect(engineUsage({ value: null })).toBe('–');

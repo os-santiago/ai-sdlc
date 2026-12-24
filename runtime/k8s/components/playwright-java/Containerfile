@@ -2,7 +2,7 @@
 # (verification.image). Not a component: it runs no ai-sdlc code. It holds
 # JDK 25, Maven and the Chromium build that the Playwright Java driver below
 # expects, so a repository's Playwright tests launch a browser with no network.
-# No Firefox or WebKit. The base is pinned by digest; Maven, the Playwright
+# No Firefox or WebKit. The base is pinned by tag and digest; Maven, the Playwright
 # driver and the browser archives by version and SHA-256; the Ubuntu packages
 # (browser libraries, fonts, curl) by an archive snapshot date. See "The
 # factory Playwright Java toolchain image" in
@@ -13,7 +13,7 @@
 # Playwright looks up browsers by the revision that its driver pins.
 
 # Eclipse Temurin 25 JDK on Ubuntu 24.04 (noble), multi-arch index digest.
-ARG BASE=docker.io/library/eclipse-temurin@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f
+ARG BASE=docker.io/library/eclipse-temurin:25.0.5.1_2-jdk-noble@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f
 
 FROM ${BASE} AS driver
 # Build-only stage: nothing from it reaches the image except the verified
