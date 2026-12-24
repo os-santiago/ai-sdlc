@@ -91,14 +91,24 @@ FINDING = re.compile(
 # Any line that names an advisory and a package or a fix (any prefix: a list item, a full-width or
 # NBSP-prefixed quote, after NFKC normalization; any case or spacing) but does not match FINDING
 # refuses the body, so a finding in another shape never silently drops a package from the check.
-FINDING_LIKE = re.compile(r'.*(?:CVE|GHSA).*(?:package|fixed)', re.IGNORECASE | re.ASCII | re.DOTALL)
+# Two independent linear searches (no nested .*, which backtracks quadratically on 'CVE-' * 8192).
+FINDING_ID = re.compile(r'CVE|GHSA', re.IGNORECASE | re.ASCII)
+FINDING_WORD = re.compile(r'package|fixed', re.IGNORECASE | re.ASCII)
+
+
+def finding_like(line):
+    """Whether a line names an advisory followed by a package or a fix, in any shape."""
+    found = FINDING_ID.search(line)
+    return bool(found) and FINDING_WORD.search(line, found.end()) is not None
 # A Maven group:artifact named anywhere in an issue body, dotted or not (log4j:log4j,
 # commons-io:commons-io): an artifact that starts with a letter, not followed by another `:`, `/` or
 # `@` (an interpolation such as ${script:javascript:...}, a URL, a purl or an address), and not
 # preceded by `$`, `{` or a name character. Every one must be a package the advisory checks; prose
 # that happens to look like one only makes the result undetermined.
 NAMED_COORDINATE = re.compile(
-    r'(?<![\w.:/@${-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):([A-Za-z][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.:/@-])', re.ASCII)
+    r'(?<![\w.:/@${-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):'
+    r'((?=[A-Za-z0-9_.-]*[A-Za-z_])[A-Za-z0-9_][A-Za-z0-9_.-]*)'  # an artifact with a letter or _ (2fa, _core; not 16:36)
+    r'(?![A-Za-z0-9_.:/-]|@[^0-9])', re.ASCII)  # a version (@1) may follow; an address (@host) may not
 
 # One resolved artifact of `maven-dependency-plugin:list -DoutputFile=...`:
 # group:artifact:type[:classifier]:version:scope, then optionally " (optional)" and the JPMS module
@@ -274,7 +284,7 @@ def parse_findings(body):
         match = FINDING.fullmatch(line)
         if match and not opened:
             entries.append(match)
-        elif match or FINDING_LIKE.match(unicodedata.normalize('NFKC', line)):
+        elif match or finding_like(unicodedata.normalize('NFKC', line)):
             raise AdvisoryError('a line names a finding outside the visible finding grammar')
     if not entries:
         return None

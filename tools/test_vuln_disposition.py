@@ -387,8 +387,11 @@ class AuditTests(unittest.TestCase):
         # A finding split over two list lines names its package on the second one.
         split = body(124) + '\n- rest-villains: CVE-2021-44228 critical,\n  package log4j:log4j, fixed in 2.17.1.\n'
         self.assertEqual(run(split)['reason'], 'unchecked-package')
+        for named in ('g.b:other@1', 'g.b:2fa', 'g.b:_core'):
+            with self.subTest(named=named):
+                self.assertEqual(len(disposition.unchecked_packages(body(124) + '\n' + named + '\n', advisory)), 1)
         noise = ('${script:javascript:1+1} https://example.invalid/a pkg:maven/org.x/y@1 mailto:a@b.invalid '
-                 'urn:ai-sdlc:vex:00 at 16:36:48Z')
+                 'urn:ai-sdlc:vex:00 at 16:36:48Z, ratio 1:1, 12:30')
         self.assertEqual(disposition.unchecked_packages(body(124) + '\n' + noise + '\n', advisory), [])
 
     def test_a_present_package_next_to_its_relocation_is_undetermined(self):
@@ -478,13 +481,24 @@ class CommandLineTests(unittest.TestCase):
             self.assertTrue((out / 'vex.json').is_file())
 
     def test_the_cli_passes_unchecked_packages(self):
-        with tempfile.TemporaryDirectory() as directory:
-            issue = Path(directory) / 'issue.md'
-            issue.write_text(body(124) + '\nAlso named: `org.springframework:spring-webmvc`.\n')
-            code, out, _ = self.cli('decide', '--issue', str(issue), '--dependency-list', str(FIXTURES / 'rest-villains-cc84539e.list'),
-                                    '--module', 'rest-villains', '--repository', REPO, '--revision', SHA, '--timestamp', TIME,
-                                    '--out', directory)
-            self.assertEqual((code, json.loads(out)['reason']), (0, 'unchecked-package'))
+        # A versioned, digit-led or underscore-led coordinate is a named package too (end to end through the CLI).
+        for named in ('`org.springframework:spring-webmvc`', 'g.b:other@1', 'g.b:2fa', 'g.b:_core'):
+            with self.subTest(named=named), tempfile.TemporaryDirectory() as directory:
+                issue = Path(directory) / 'issue.md'
+                issue.write_text(body(124) + f'\nAlso named: {named}.\n')
+                code, out, _ = self.cli('decide', '--issue', str(issue), '--dependency-list',
+                                        str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains',
+                                        '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)
+                self.assertEqual((code, json.loads(out)['reason']), (0, 'unchecked-package'))
+
+    def test_the_finding_detector_is_linear(self):
+        import time
+        line = 'CVE-' * 8192 + ' ' + 'x' * 1000  # within the body bound, no package or fixed
+        started = time.monotonic()
+        self.assertFalse(disposition.finding_like(line * 8))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertTrue(disposition.finding_like('- m: CVE-2099-0001 high, package g:a, fixed in 2.'))
+        self.assertFalse(disposition.finding_like('fixed in 2, see CVE-2099-0001'))  # the word must follow the id
 
     def test_advisory_and_refusals(self):
         code, out, _ = self.cli('advisory', '--issue', str(FIXTURES / 'issue-125.md'))
