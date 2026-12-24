@@ -81,21 +81,23 @@ Unauthenticated engine self-reports (issue #1670) from the console's /api/factor
 | mixed | 1 | 3 | 0% (0/1) | - (357000/0), 1 unavailable | 88% (23/26), 1 unavailable | 0% (0/1), 2 unavailable | 0% (0/3) |
 | none | 1 | 0 | 100% (1/1) | - (0/0), 1 unavailable | - (0/0) | - (0/0) | - (0/0) |
 
-| Issue | Attempt | Status | Revision | Exit kind | Budget (reported/launcher) | Steps | Tool calls ok/total (failed) | Tokens prompt/completion (per step) | Model wait | Engine | Largest request |
-|---|---:|---|---|---|---|---:|---|---|---:|---:|---:|
-| os-santiago/quarkus-super-heroes#1 | 1 | valid | 86badd578a73 | budget_exceeded | steps/steps | 30 | 36/40 (4) | 600000/9000 (20000.0/300.0) | 4m 00s | 50s | 52000 |
-| os-santiago/quarkus-super-heroes#2 | 1 | tampered: exit-mismatch | - | - | -/none | - | - | - | - | - | - |
-| os-santiago/quarkus-super-heroes#2 | 1 | valid | 86badd578a73 | success | none/none | 12 | 14/16 (2) | 200000/4000 (16666.7/333.3) | 3m 20s | 50s | 45000 |
-| os-santiago/quarkus-super-heroes#2 | 2 | partial: no-line | 5f0c2e9d41ab | - | -/none | 8 | 9/10 (1) | 150000/3000 (18750.0/375.0) | 2m 30s | 50s | 47000 |
-| os-santiago/quarkus-super-heroes#14 | 1 | unavailable: no-record | - | - | -/none | - | - | - | - | - | - |
-| os-santiago/quarkus-super-heroes#14 | 1 | valid | 86badd578a73 | success | none/none | 22 | 30/30 (0) | 420000/7000 (19090.9/318.2) | 6m 20s | 2m 20s | 48000 |
+Attempts in the console's order; a lane spans every work item of its issue, each numbering its attempts from 1.
+
+| Issue | Work item | Attempt | Status | Revision | Exit kind | Budget (reported/launcher) | Steps | Tool calls ok/total (failed) | Tokens prompt/completion (per step) | Model wait | Engine | Largest request |
+|---|---|---:|---|---|---|---|---:|---|---|---:|---:|---:|
+| os-santiago/quarkus-super-heroes#1 | 7a1cb97d | 1 | valid | 86badd578a73 | budget_exceeded | steps/steps | 30 | 36/40 (4) | 600000/9000 (20000.0/300.0) | 4m 00s | 50s | 52000 |
+| os-santiago/quarkus-super-heroes#2 | fa3e8455 | 1 | tampered: exit-mismatch | - | - | -/none | - | - | - | - | - | - |
+| os-santiago/quarkus-super-heroes#2 | 52f160ec | 1 | valid | 86badd578a73 | success | none/none | 12 | 14/16 (2) | 200000/4000 (16666.7/333.3) | 3m 20s | 50s | 45000 |
+| os-santiago/quarkus-super-heroes#2 | 52f160ec | 2 | partial: no-line | 5f0c2e9d41ab | - | -/none | 8 | 9/10 (1) | 150000/3000 (18750.0/375.0) | 2m 30s | 50s | 47000 |
+| os-santiago/quarkus-super-heroes#14 | 50cdfffa | 1 | unavailable: no-record | - | - | -/none | - | - | - | - | - | - |
+| os-santiago/quarkus-super-heroes#14 | dfc10c3b | 1 | valid | 86badd578a73 | success | none/none | 22 | 30/30 (0) | 420000/7000 (19090.9/318.2) | 6m 20s | 2m 20s | 48000 |
 
 ## Sources
 
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | quarkus-schema3-battery.json | `sha256:ef1309fdb39a990b7f7775e46d073ac61cf3adc7f481b6fd41525e06f5260c10` |
-| factory | quarkus-live-engine-factory.json | `sha256:9dfc786e0f4209a0b58e25cc7f096446cd076704842c86265c4d344cdb5696b3` |
+| factory | quarkus-live-engine-factory.json | `sha256:b6f29c08858a3c74fa8c5c64c40df61e6a326153c03ab5058545825ce3253177` |
 | work | quarkus-live-engine-work.json | `sha256:529c41749ad3254afaa71f6f4dd7cc28fadb58aaf9065156ae4176e2be194444` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

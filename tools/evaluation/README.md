@@ -253,8 +253,13 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
   - **Per row.** Each row's `engine` is null when its console flow carries no
     accepted block (a console before #1670, no console document, a flow
     ignored as an earlier run's, or only malformed blocks). Otherwise it
-    lists the attempts in attempt order (at most 32, the rest counted in
-    `attemptsOmitted`). Each attempt has its revision, status and reason,
+    lists the attempts in the console's (event) order. A lane spans every
+    work item of its issue, earlier runs' included, and each work item
+    numbers its attempts from 1, so attempt numbers repeat. Each attempt
+    names its `workItem` when the console carries it (null before
+    #1671). At most 32 are listed, picked one per work item in turn, and
+    the rest are counted in `attemptsOmitted`; every attempt is counted in
+    the totals and rates. Each attempt has its revision, status and reason,
     exit kind, reported and launcher budget, steps, model calls, tool calls
     with `toolOk`, `toolErrors`, `toolRefused` and `failedToolCalls`
     (errors + refused), prompt and completion tokens with their per-step
@@ -263,9 +268,13 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
     The row also has the totals and its revision: the one revision its
     attempts report, else `mixed` or `unknown`.
   - **Unavailable, never zero.** An attempt without a valid run keeps only
-    `runs` and `validRuns`. A block that is not marked `selfReported`, or
-    whose attempt or status is outside its form, is refused and counted in
-    `refusedBlocks`. Any other field outside its form is null on its own.
+    `runs` and `validRuns`. Counts that contradict themselves (ok + errors +
+    refused other than the tool calls, more valid runs than runs, or more
+    failed model calls than model calls) are null whole. A block that is
+    not marked `selfReported`, or whose attempt or status is outside its
+    form, is refused and counted in `refusedBlocks`, as is an `engine` that
+    is not a list. Any other field outside its form (matched whole, so a
+    trailing newline is outside it) is null on its own.
     `byTool` and `rewrites` are always null: the console's
     `execution/engine` event carries no per-tool outcomes and no rewrite
     buckets (it is at its attribute limit), so they are unavailable.
@@ -275,9 +284,11 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
     - `firstPassVerification`, per issue: first attempts that passed
       verification over those that reached it. The battery's first attempt
       decides (`stageReached` past verification and no stop at
-      verification), else the console path on a flow of one attempt (a flow
-      of several is unavailable). A verification repair on the console flow
-      fails it.
+      verification). Otherwise the console path decides, on a flow of one
+      attempt whose path holds one verification. The path and attempt count
+      span the lane's work items, so a flow of several attempts, or with
+      several verifications, is unavailable. A verification repair on the
+      console flow fails it.
     - `tokensPerDeliveredChange`: every engine attempt's prompt +
       completion tokens, delivered or not, over the delivered issues. An
       issue is unavailable when it has no engine view, or an attempt

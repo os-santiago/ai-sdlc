@@ -793,13 +793,17 @@ class Engine(unittest.TestCase):
         self.assertEqual(e['metrics']['toolCallEfficiency']['denominator'], 0)
         self.assertIsNone(e['metrics']['toolCallEfficiency']['value'])
         self.assertIn('2 malformed blocks refused', eval_report.markdown(report))
-        # An empty list and a non-list are no view either, and refuse nothing.
-        for blocks in ([], None, {'attempt': 1}):
+        # An empty list is no view and refuses nothing; a present non-list
+        # is no view and one refused block; no engine key refuses nothing.
+        for blocks, refused in (([], 0), (None, 1), ({'attempt': 1}, 1), ('x', 1)):
             with self.subTest(blocks=blocks):
                 f = engine_flow(1)
                 f['engine'] = blocks
                 report = build(battery(entry(attempt(1))), factory=factory(f))
-                self.assertEqual((report['rows'][0]['engine'], report['engine']['refusedBlocks']), (None, 0))
+                self.assertEqual((report['rows'][0]['engine'], report['engine']['refusedBlocks']), (None, refused))
+        f = engine_flow(1)
+        del f['engine']
+        self.assertEqual(build(battery(entry(attempt(1))), factory=factory(f))['engine']['refusedBlocks'], 0)
 
     def test_an_ignored_console_flow_gives_no_engine_view(self):
         # The flow decided before the battery's attempt started: an earlier run's.
@@ -815,7 +819,7 @@ class Engine(unittest.TestCase):
                                entry(attempt(3, 'failure', stageReached='execution')), entry(attempt(4, 'failure'))),
                        factory=factory(
                            engine_flow(1, engine_block(calls=10, ok=9, prompt=1000, completion=100)),
-                           engine_flow(2, engine_block(exit_kind='no_changes', launcher='steps', calls=5, ok=1, prompt=500, completion=50),
+                           engine_flow(2, engine_block(exit_kind='no_changes', launcher='steps', calls=5, ok=1, errors=4, prompt=500, completion=50),
                                        engine_block(attempt=2, exit_kind=None, launcher=None, status='partial', calls=0, ok=0, errors=0),
                                        outcome='failed', station='verification'),
                            engine_flow(3, engine_block(status='unavailable', valid_runs=0, exit_kind=None, revision=None),
@@ -857,6 +861,14 @@ class Engine(unittest.TestCase):
                 ('console second attempt repaired', None, {'path': ['generation', 'verification', 'review'], 'attempts': 2,
                                                            'repairOrigins': ['verification']}, False),
                 ('console second attempt never reached', None, {'path': ['generation'], 'attempts': 2}, None),
+                # Two work items, each attempt 1: A fails verification, B passes.
+                ('console two work items verified', None, {'path': ['intake', 'admission', 'generation', 'verification', 'intake', 'admission',
+                                                                    'generation', 'verification', 'review', 'publication', 'merge'],
+                                                           'attempts': 1}, 'unavailable'),
+                # Two work items, only the second reached verification: its outcome is the first verification's.
+                ('console one verification over two work items', None, {'path': ['intake', 'admission', 'generation', 'intake', 'admission',
+                                                                                 'generation', 'verification', 'review', 'merge'],
+                                                                        'attempts': 1}, True),
                 ('console repaired', None, {'path': ['generation', 'verification', 'review'], 'attempts': 1, 'repairOrigins': ['verification']}, False),
                 ('console stopped', None, {'path': ['generation', 'verification'], 'attempts': 1}, False),
                 ('console repair only', None, {'path': ['generation', 'verification', 'repair'], 'attempts': 1}, False),
@@ -885,7 +897,8 @@ class Engine(unittest.TestCase):
         report = build(battery(entry(attempt(1))), factory=factory(engine_flow(1, *blocks)))
         view = report['rows'][0]['engine']
         self.assertEqual((len(view['attempts']), view['attemptCount'], view['attemptsOmitted']), (limit, limit + 1, 1))
-        self.assertEqual([a['attempt'] for a in view['attempts']], list(range(1, limit + 1)))
+        # The console's order is kept: the first limit blocks of one work item.
+        self.assertEqual([a['attempt'] for a in view['attempts']], list(range(limit + 1, 1, -1)))
         self.assertEqual(view['totals']['toolCalls'], limit + 1)
         self.assertEqual(report['engine']['metrics']['toolCallEfficiency']['denominator'], limit + 1)
         self.assertIn('Attempts not listed (counted above): o/r#1 1.', eval_report.markdown(report))
@@ -898,6 +911,62 @@ class Engine(unittest.TestCase):
         self.assertEqual(rows(report)['o/r#1']['engine']['totals']['partialUsage'], 1)
         m = report['engine']['metrics']['tokensPerDeliveredChange']
         self.assertEqual((m['numerator'], m['denominator'], m['value'], m['unavailable']), (330, 2, 165.0, 1))
+
+    def test_contradictory_counts_are_unavailable(self):
+        def counts(**change):
+            block = engine_block()
+            block['counts'] = dict(block['counts'], **change)
+            return block
+        consistent = eval_report.engine_attempt(counts())
+        self.assertEqual((consistent['toolCalls'], consistent['runs']), (8, 1))
+        for name, block in (('ok beyond calls', counts(toolOk=10 ** 15)), ('outcomes short of calls', counts(toolOk=6)),
+                            ('outcomes beyond calls', counts(toolRefused=1)), ('more valid runs than runs', counts(validRuns=2)),
+                            ('more failed model calls than calls', counts(failedModelCalls=11))):
+            with self.subTest(name):
+                a = eval_report.engine_attempt(block)
+                self.assertEqual((a['toolCalls'], a['toolOk'], a['steps'], a['runs'], a['validRuns'], a['failedToolCalls']), (None,) * 6)
+                self.assertEqual(a['promptTokens'], 1000)
+        # The forged block of the audit no longer dominates the efficiency.
+        report = build(battery(entry(attempt(1)), entry(attempt(2))),
+                       factory=factory(engine_flow(1, counts(toolOk=10 ** 15, toolCalls=1, toolErrors=0, toolRefused=0)),
+                                       engine_flow(2, engine_block(calls=10, ok=9, errors=1))))
+        self.assertEqual(report['engine']['metrics']['toolCallEfficiency'],
+                         {'unit': 'tool call', 'numerator': 9, 'denominator': 10, 'value': 0.9, 'unavailable': 1})
+
+    def test_trailing_newlines_are_refused_and_cells_escape_them(self):
+        a = eval_report.engine_attempt(engine_block(revision=REV_A + '\n', reason='exit-mismatch\n', status='tampered',
+                                                    workItem='0' * 8 + '-0000-0000-0000-' + '0' * 12 + '\n'))
+        self.assertEqual((a['revision'], a['reason'], a['workItem']), (None, None, None))
+        for revision in ('a' * 13, 'a' * 11, 'A' * 12, ' ' + 'a' * 12):
+            with self.subTest(revision=revision):
+                self.assertIsNone(eval_report.engine_attempt(engine_block(revision=revision))['revision'])
+        self.assertEqual(eval_report.cell('a\nb|c\rd'), 'a\\nb\\|c\\rd')
+
+    def test_revisions_are_listed_by_issue_count_then_name(self):
+        report = build(battery(*[entry(attempt(n)) for n in (1, 2, 3)]),
+                       factory=factory(engine_flow(1, engine_block(revision=REV_A)), engine_flow(2, engine_block(revision=REV_B)),
+                                       engine_flow(3, engine_block(revision=REV_B))))
+        self.assertEqual([(g['revision'], g['issues']) for g in report['engine']['byRevision']], [(REV_B, 2), (REV_A, 1)])
+
+    def test_attempts_keep_the_console_order_and_their_work_items(self):
+        w1, w2 = '1' * 8 + '-1111-1111-1111-' + '1' * 12, '2' * 8 + '-2222-2222-2222-' + '2' * 12
+        blocks = [engine_block(attempt=2, workItem=w1), engine_block(attempt=1, workItem=w2), engine_block(attempt=1, workItem='bad')]
+        report = build(battery(entry(attempt(1))), factory=factory(engine_flow(1, *blocks)))
+        view = report['rows'][0]['engine']
+        self.assertEqual([(a['workItem'], a['attempt']) for a in view['attempts']], [(w1, 2), (w2, 1), (None, 1)])
+        self.assertEqual(view['workItems'], 2)
+        self.assertIn('| o/r#1 | 11111111 | 2 | valid |', eval_report.markdown(report))
+
+    def test_the_listed_cut_is_fair_across_work_items(self):
+        limit = eval_report.MAX_ENGINE_ATTEMPTS
+        old, new = '1' * 8 + '-1111-1111-1111-' + '1' * 12, '2' * 8 + '-2222-2222-2222-' + '2' * 12
+        blocks = [engine_block(attempt=n, workItem=old) for n in range(1, limit + 5)] + [engine_block(attempt=n, workItem=new) for n in (1, 2)]
+        view = build(battery(entry(attempt(1))), factory=factory(engine_flow(1, *blocks)))['rows'][0]['engine']
+        got = [(a['workItem'], a['attempt']) for a in view['attempts']]
+        self.assertEqual(len(got), limit)
+        self.assertEqual(got[-2:], [(new, 1), (new, 2)])
+        self.assertEqual(got[:limit - 2], [(old, n) for n in range(1, limit - 1)])
+        self.assertEqual((view['attemptCount'], view['attemptsOmitted']), (limit + 6, 6))
 
     def test_sums_saturate_at_the_self_report_bound(self):
         top = eval_report.ENGINE_MAX

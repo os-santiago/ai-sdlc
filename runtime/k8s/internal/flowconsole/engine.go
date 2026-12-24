@@ -103,9 +103,12 @@ func parseCounts(keys []string, raw string) ([]int64, bool) {
 // same-uid code in its sandbox could have replaced it; LauncherBudget is the
 // launcher's own budget inference, which stays authoritative. Counts,
 // usage and time are absent when the attempt has no valid run or the event
-// omitted them.
+// omitted them. WorkItem is the event's work item: a lane spans every work
+// item of its issue and each numbers its attempts from 1, so the attempt
+// alone does not identify a block (issue #1671).
 type FactoryEngine struct {
 	SelfReported    bool                 `json:"selfReported"`
+	WorkItem        string               `json:"workItem,omitempty"`
 	Attempt         int                  `json:"attempt"`
 	Status          string               `json:"status"`
 	Reason          string               `json:"reason,omitempty"`
@@ -213,7 +216,7 @@ func engineOf(e flowevent.Event) (FactoryEngine, bool) {
 	if !engineEvent(e) || !slices.Contains(attemptStatuses, status) {
 		return FactoryEngine{}, false
 	}
-	out := FactoryEngine{SelfReported: true, Attempt: e.Attempt, Status: status}
+	out := FactoryEngine{SelfReported: true, WorkItem: e.WorkItem, Attempt: e.Attempt, Status: status}
 	if r := e.Attributes["reason"]; r != "" && (slices.Contains(enginetelemetry.TamperedReasons, r) || slices.Contains(enginetelemetry.UnavailableReasons, r) || r == store.EngineMetricsNoRecord || r == enginetelemetry.ReasonRunsDropped) {
 		out.Reason = r
 	}

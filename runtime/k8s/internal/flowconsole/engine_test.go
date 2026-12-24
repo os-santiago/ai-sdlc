@@ -71,7 +71,7 @@ func TestEngineSelfReportReachesTheFactoryMarkedSelfReported(t *testing.T) {
 		t.Fatalf("flows %+v", doc.Flows)
 	}
 	a, b := doc.Flows[0].Engine[0], doc.Flows[0].Engine[1]
-	if !a.SelfReported || a.Attempt != 1 || a.Status != "valid" || a.ExitKind != "budget_exceeded" || a.BudgetKind != "seconds" || a.LauncherBudget != "steps" || a.BudgetAgreement != "disagree" ||
+	if !a.SelfReported || a.WorkItem == "" || a.WorkItem != b.WorkItem || a.Attempt != 1 || a.Status != "valid" || a.ExitKind != "budget_exceeded" || a.BudgetKind != "seconds" || a.LauncherBudget != "steps" || a.BudgetAgreement != "disagree" ||
 		a.Counts == nil || a.Counts.MCPCalls != 9 || a.Counts.ModelCalls != 40 || a.Usage == nil || a.Usage.Input != 120000 || a.Time == nil || a.Time.ModelWaitMs != 50000 || a.Revision != "abababababab" {
 		t.Fatalf("attempt 1 %+v", a)
 	}
@@ -85,7 +85,7 @@ func TestEngineSelfReportReachesTheFactoryMarkedSelfReported(t *testing.T) {
 		t.Fatalf("totals %+v", totals)
 	}
 	raw, err := json.Marshal(doc)
-	if err != nil || !strings.Contains(string(raw), `"engine":[{"selfReported":true,"attempt":1,`) || !strings.Contains(string(raw), `"engine":{"selfReported":true,"attempts":2,`) {
+	if err != nil || !strings.Contains(string(raw), `"engine":[{"selfReported":true,"workItem":"`+a.WorkItem+`","attempt":1,`) || !strings.Contains(string(raw), `"engine":{"selfReported":true,"attempts":2,`) {
 		t.Fatal("engine blocks not served marked self-reported", err)
 	}
 	for _, forbidden := range []string{"prompt", "token", "0.4.2"} {
@@ -118,10 +118,10 @@ func TestEngineSelfReportNeverChangesTheFlow(t *testing.T) {
 // status outside the closed set drops the whole block; a value longer than
 // an attribute admits is omitted from the event.
 func TestEngineAttributesAreReadStrictly(t *testing.T) {
-	ok := flowevent.Event{Stage: "execution", Step: "engine", Attempt: 1, Attributes: map[string]string{"status": "partial", "reason": "no-line",
+	ok := flowevent.Event{Stage: "execution", Step: "engine", WorkItem: "w-1", Attempt: 1, Attributes: map[string]string{"status": "partial", "reason": "no-line",
 		"revision": "ABABABABABAB", "engineExit": "done", "engineBudget": "steps.steps", "engineCounts": "u1.v1.i1.m1.f0.t0.o0.e0.r0.c0.w0", "engineUsage": "p1.c1.x1.b01", "engineTime": "w1.r2.t3"}}
 	got, read := engineOf(ok)
-	if !read || got.Status != "partial" || got.Reason != "no-line" || got.Revision != "" || got.ExitKind != "" || got.LauncherBudget != "" || got.Counts != nil || got.Usage != nil ||
+	if !read || got.WorkItem != "w-1" || got.Status != "partial" || got.Reason != "no-line" || got.Revision != "" || got.ExitKind != "" || got.LauncherBudget != "" || got.Counts != nil || got.Usage != nil ||
 		got.Time == nil || got.Time.TotalMs != 3 {
 		t.Fatalf("%+v", got)
 	}

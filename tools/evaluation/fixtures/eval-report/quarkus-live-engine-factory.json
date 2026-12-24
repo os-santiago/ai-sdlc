@@ -145,6 +145,7 @@
       "engine": [
         {
           "selfReported": true,
+          "workItem": "50cdfffa-bc1f-4814-806d-94345433152d",
           "attempt": 1,
           "status": "unavailable",
           "reason": "no-record",
@@ -167,6 +168,7 @@
         },
         {
           "selfReported": true,
+          "workItem": "dfc10c3b-c25e-4699-b97c-568505b069f3",
           "attempt": 1,
           "status": "valid",
           "revision": "86badd578a73",
@@ -321,6 +323,7 @@
       "engine": [
         {
           "selfReported": true,
+          "workItem": "fa3e8455-3ddd-4149-bea3-ec99cc284296",
           "attempt": 1,
           "status": "tampered",
           "reason": "exit-mismatch",
@@ -343,6 +346,7 @@
         },
         {
           "selfReported": true,
+          "workItem": "52f160ec-6f5b-4ec9-870d-d90cab75df12",
           "attempt": 1,
           "status": "valid",
           "revision": "86badd578a73",
@@ -378,6 +382,7 @@
         },
         {
           "selfReported": true,
+          "workItem": "52f160ec-6f5b-4ec9-870d-d90cab75df12",
           "attempt": 2,
           "status": "partial",
           "reason": "no-line",
@@ -507,6 +512,7 @@
       "engine": [
         {
           "selfReported": true,
+          "workItem": "7a1cb97d-5a8a-4024-81e0-9b7a884ed4f2",
           "attempt": 1,
           "status": "valid",
           "revision": "86badd578a73",

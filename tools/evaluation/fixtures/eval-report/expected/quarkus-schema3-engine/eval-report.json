@@ -552,6 +552,7 @@
         "revisions": [
           "86badd578a73"
         ],
+        "workItems": 1,
         "attemptCount": 1,
         "attemptsOmitted": 0,
         "refused": 0,
@@ -573,6 +574,7 @@
         },
         "attempts": [
           {
+            "workItem": "7a1cb97d-5a8a-4024-81e0-9b7a884ed4f2",
             "attempt": 1,
             "status": "valid",
             "reason": null,
@@ -730,6 +732,7 @@
           "5f0c2e9d41ab",
           "86badd578a73"
         ],
+        "workItems": 2,
         "attemptCount": 3,
         "attemptsOmitted": 0,
         "refused": 0,
@@ -751,6 +754,7 @@
         },
         "attempts": [
           {
+            "workItem": "fa3e8455-3ddd-4149-bea3-ec99cc284296",
             "attempt": 1,
             "status": "tampered",
             "reason": "exit-mismatch",
@@ -786,6 +790,7 @@
             "rewrites": null
           },
           {
+            "workItem": "52f160ec-6f5b-4ec9-870d-d90cab75df12",
             "attempt": 1,
             "status": "valid",
             "reason": null,
@@ -821,6 +826,7 @@
             "rewrites": null
           },
           {
+            "workItem": "52f160ec-6f5b-4ec9-870d-d90cab75df12",
             "attempt": 2,
             "status": "partial",
             "reason": "no-line",
@@ -967,6 +973,7 @@
         "revisions": [
           "86badd578a73"
         ],
+        "workItems": 2,
         "attemptCount": 2,
         "attemptsOmitted": 0,
         "refused": 0,
@@ -988,6 +995,7 @@
         },
         "attempts": [
           {
+            "workItem": "50cdfffa-bc1f-4814-806d-94345433152d",
             "attempt": 1,
             "status": "unavailable",
             "reason": "no-record",
@@ -1023,6 +1031,7 @@
             "rewrites": null
           },
           {
+            "workItem": "dfc10c3b-c25e-4699-b97c-568505b069f3",
             "attempt": 1,
             "status": "valid",
             "reason": null,
@@ -1210,7 +1219,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-engine-factory.json",
-      "sha256": "sha256:9dfc786e0f4209a0b58e25cc7f096446cd076704842c86265c4d344cdb5696b3",
+      "sha256": "sha256:b6f29c08858a3c74fa8c5c64c40df61e6a326153c03ab5058545825ce3253177",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

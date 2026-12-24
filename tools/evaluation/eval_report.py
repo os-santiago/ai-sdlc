@@ -415,8 +415,10 @@ ENGINE_EXIT_KINDS = ('success', 'no_changes', 'not_actionable', 'budget_exceeded
 ENGINE_BUDGET_KINDS = ('steps', 'seconds', 'tokens', 'none')
 LAUNCHER_BUDGET_KINDS = ('steps', 'seconds', 'none')
 BUDGET_AGREEMENTS = ('agree', 'disagree', 'unknown')
-ENGINE_REASON = re.compile(r'^[a-z][a-z-]{0,31}$')
-ENGINE_REVISION = re.compile(r'^[0-9a-f]{12}$')
+# Matched whole (fullmatch): `$` would also accept a trailing newline.
+ENGINE_REASON = re.compile(r'[a-z][a-z-]{0,31}')
+ENGINE_REVISION = re.compile(r'[0-9a-f]{12}')
+ENGINE_WORK_ITEM = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 ENGINE_COUNTS = ('runs', 'validRuns', 'iterations', 'modelCalls', 'failedModelCalls', 'toolCalls', 'toolOk', 'toolErrors',
                  'toolRefused', 'mcpCalls', 'refusedWrites', 'filesWritten')
 ENGINE_USAGE = ('input', 'output', 'cached', 'maxRequestBytes')
@@ -465,7 +467,10 @@ def engine_attempt(block):
     is not one: not an object, not marked selfReported, without a positive
     attempt or with a status outside the closed set. Any other field outside
     its form is left out (null) on its own; counts, usage and time are taken
-    whole or not at all.
+    whole or not at all. Counts that contradict themselves (ok + errors +
+    refused tool calls other than the tool calls, more valid runs than runs,
+    more failed model calls than model calls) are unavailable whole: a
+    consistent count is the least a self-report must be to be counted.
 
     Fields the console does not expose, the per-tool outcomes (`byTool`) and
     the rewrite buckets (`rewrites`), are null: unavailable, never empty."""
@@ -479,7 +484,11 @@ def engine_attempt(block):
         return block.get(key) if block.get(key) in values else None
     reason = block.get('reason')
     revision = block.get('revision')
+    work_item = block.get('workItem')
     counts = engine_group(block.get('counts'), ENGINE_COUNTS) or {}
+    if counts and (counts['toolOk'] + counts['toolErrors'] + counts['toolRefused'] != counts['toolCalls']
+                   or counts['validRuns'] > counts['runs'] or counts['failedModelCalls'] > counts['modelCalls']):
+        counts = {}
     usage = engine_group(block.get('usage'), ENGINE_USAGE) or {}
     timing = engine_group(block.get('time'), ENGINE_TIME) or {}
     runs = {key: counts[key] for key in ('runs', 'validRuns') if key in counts}
@@ -495,10 +504,11 @@ def engine_attempt(block):
     if timing and timing['runMs'] >= timing['modelWaitMs']:
         engine_ms = timing['runMs'] - timing['modelWaitMs']
     return {
+        'workItem': work_item if isinstance(work_item, str) and ENGINE_WORK_ITEM.fullmatch(work_item) else None,
         'attempt': attempt,
         'status': status,
-        'reason': reason if isinstance(reason, str) and ENGINE_REASON.match(reason) else None,
-        'revision': revision if isinstance(revision, str) and ENGINE_REVISION.match(revision) else None,
+        'reason': reason if isinstance(reason, str) and ENGINE_REASON.fullmatch(reason) else None,
+        'revision': revision if isinstance(revision, str) and ENGINE_REVISION.fullmatch(revision) else None,
         'exitKind': closed('exitKind', ENGINE_EXIT_KINDS),
         'budgetKind': closed('budgetKind', ENGINE_BUDGET_KINDS),
         'launcherBudget': closed('launcherBudget', LAUNCHER_BUDGET_KINDS),
@@ -535,22 +545,46 @@ ENGINE_SUMS = ('steps', 'modelCalls', 'toolCalls', 'toolOk', 'failedToolCalls', 
                'modelWaitMs', 'engineMs')
 
 
+def listed(accepted, limit):
+    """At most limit attempts, fair across work items: one per work item in
+    turn (in order of first appearance; blocks without a work item are one
+    group), then listed in the console's order."""
+    if len(accepted) <= limit:
+        return accepted
+    groups = {}
+    for index, a in enumerate(accepted):
+        groups.setdefault(a['workItem'], []).append(index)
+    chosen, depth = [], 0
+    while len(chosen) < limit:
+        for indexes in groups.values():
+            if depth < len(indexes) and len(chosen) < limit:
+                chosen.append(indexes[depth])
+        depth += 1
+    return [accepted[i] for i in sorted(chosen)]
+
+
 def engine_row(flow):
     """The row's engine view from its console flow: (view or None, blocks refused).
 
     None when the flow carries no accepted engine block (a console before
     #1670, a flow without self-reports, or only refused blocks): the row's
-    engine data is unavailable, never zero. Attempts are listed in attempt
-    order, at most MAX_ENGINE_ATTEMPTS, and the totals count every accepted
-    attempt; a sum is null when no attempt reported it."""
-    blocks = (flow or {}).get('engine')
-    if not isinstance(blocks, list):
+    engine data is unavailable, never zero. A flow's blocks span every work
+    item of the issue's lane, each numbering its attempts from 1, so they
+    keep the console's (event) order and carry the work item when the
+    console names it. At most MAX_ENGINE_ATTEMPTS are listed, fairly across
+    work items (listed), and the totals count every accepted attempt; a sum
+    is null when no attempt reported it. An `engine` that is present but not
+    a list is one refused block."""
+    flow = flow or {}
+    if 'engine' not in flow:
         return None, 0
+    blocks = flow['engine']
+    if not isinstance(blocks, list):
+        return None, 1
     accepted = [a for a in (engine_attempt(b) for b in blocks) if a is not None]
     refused = len(blocks) - len(accepted)
     if not accepted:
         return None, refused
-    accepted.sort(key=lambda a: a['attempt'])
     revisions = sorted({a['revision'] for a in accepted if a['revision']})
     totals = {}
     for field in ENGINE_SUMS:
@@ -569,11 +603,12 @@ def engine_row(flow):
         'selfReported': True,
         'revision': revisions[0] if len(revisions) == 1 else REVISION_MIXED if revisions else REVISION_UNKNOWN,
         'revisions': revisions,
+        'workItems': len({a['workItem'] for a in accepted if a['workItem']}),
         'attemptCount': len(accepted),
         'attemptsOmitted': max(0, len(accepted) - MAX_ENGINE_ATTEMPTS),
         'refused': refused,
         'totals': totals,
-        'attempts': accepted[:MAX_ENGINE_ATTEMPTS],
+        'attempts': listed(accepted, MAX_ENGINE_ATTEMPTS),
         '_all': accepted,
     }, refused
 
@@ -589,7 +624,11 @@ def first_pass(trial, flow):
     the attempt did not stop at verification. Without a battery attempt the
     console flow decides: it reached verification when `verification` is on
     its path, and passed when a later station follows it on its first
-    attempt; on a flow of several attempts that is unknown (unavailable).
+    attempt. The console's path and attempt count span every work item of
+    the lane (each numbers its attempts from 1) and collapse repeated
+    stations, so on a flow of several attempts, or whose path holds more
+    than one verification (several work items or attempts verified), the
+    first verification's outcome is unknown (unavailable).
     Either way, a console flow whose repairs include a verification repair
     did not pass on the first pass (fail closed)."""
     repaired = 'verification' in ((flow or {}).get('repairOrigins') or [])
@@ -610,9 +649,10 @@ def first_pass(trial, flow):
         return None
     if repaired:
         return False
-    if number(flow.get('attempts')) != 1:
-        # The console keeps a flow's highest attempt and collapses repeated
-        # stations: which attempt reached or passed verification is unknown.
+    if number(flow.get('attempts')) != 1 or path.count('verification') > 1:
+        # The console keeps a flow's highest attempt, counts per work item
+        # and collapses repeated stations: which verification came first and
+        # how it ended is unknown.
         return 'unavailable'
     later = path[path.index('verification') + 1:]
     return any(s in STATIONS_AFTER_VERIFICATION for s in later)
@@ -680,7 +720,7 @@ def engine_summary(rows, source, refused):
     for r in rows:
         label = r['_engine']['revision'] if r['_engine'] else REVISION_NONE
         groups.setdefault(label, []).append(r)
-    named = sorted((k for k in groups if ENGINE_REVISION.match(k)), key=lambda k: (-len(groups[k]), k))
+    named = sorted((k for k in groups if ENGINE_REVISION.fullmatch(k)), key=lambda k: (-len(groups[k]), k))
     for label in named[MAX_ENGINE_REVISIONS:]:
         groups.setdefault(REVISION_OTHER, []).extend(groups.pop(label))
     order = named[:MAX_ENGINE_REVISIONS] + [k for k in (REVISION_OTHER, REVISION_MIXED, REVISION_UNKNOWN, REVISION_NONE) if k in groups]
@@ -1129,7 +1169,7 @@ def share(rate):
 
 
 def cell(value):
-    return '-' if value is None or value == '' else str(value).replace('|', '\\|')
+    return '-' if value is None or value == '' else str(value).replace('|', '\\|').replace('\r', '\\r').replace('\n', '\\n')
 
 
 def token_cell(t):
@@ -1282,17 +1322,18 @@ def engine_markdown(report):
     if not attempts:
         lines += ['', 'No engine self-reports in these inputs (written before #1670, or no console document).']
         return lines
-    lines += ['', '| Issue | Attempt | Status | Revision | Exit kind | Budget (reported/launcher) | Steps | Tool calls ok/total '
+    lines += ['', 'Attempts in the console\'s order; a lane spans every work item of its issue, each numbering its attempts from 1.',
+              '', '| Issue | Work item | Attempt | Status | Revision | Exit kind | Budget (reported/launcher) | Steps | Tool calls ok/total '
               '(failed) | Tokens prompt/completion (per step) | Model wait | Engine | Largest request |',
-              '|---|---:|---|---|---|---|---:|---|---|---:|---:|---:|']
+              '|---|---|---:|---|---|---|---|---:|---|---|---:|---:|---:|']
     for r, a in attempts:
         tools = '-' if a['toolCalls'] is None else '%d/%d (%d)' % (a['toolOk'], a['toolCalls'], a['failedToolCalls'])
         tokens = pair(a['promptTokens'], a['completionTokens'])
         if a['promptTokensPerStep'] is not None:
             tokens += ' (%s/%s)' % (a['promptTokensPerStep'], a['completionTokensPerStep'])
         status = a['status'] + (': %s' % a['reason'] if a['reason'] else '')
-        lines.append('| %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |' % (
-            cell(r['key']), a['attempt'], status, cell(a['revision']), cell(a['exitKind']),
+        lines.append('| %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |' % (
+            cell(r['key']), cell((a['workItem'] or '')[:8]), a['attempt'], status, cell(a['revision']), cell(a['exitKind']),
             pair(a['budgetKind'], a['launcherBudget']), cell(a['steps']), tools, tokens,
             duration(a['modelWaitMs']), duration(a['engineMs']), cell(a['maxRequestBytes'])))
     omitted = [(r['key'], r['engine']['attemptsOmitted']) for r in report['rows'] if r['engine'] and r['engine']['attemptsOmitted']]
