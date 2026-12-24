@@ -141,10 +141,13 @@ func (t *engineTally) addFlow(f FactoryFlow) {
 	if f.Outcome == OutcomeDelivered {
 		t.delivered++
 	}
-	// A flow without a block, or with an attempt whose usage is absent or
+	// A flow that started an execution (its path reached generation) but
+	// carries no block, or a flow with an attempt whose usage is absent or
 	// covers only some of its runs, leaves its usage unknown: the usage
-	// rate is then a lower bound.
-	usageKnown := len(f.Engine) > 0
+	// rate is then a lower bound. A flow that never ran the engine
+	// (refused at admission, already satisfied, still in intake) has no
+	// usage to miss (issue #1698).
+	usageKnown := len(f.Engine) > 0 || !slices.Contains(f.Path, "generation")
 	for _, e := range f.Engine {
 		t.attempts++
 		counts, usage, timing := consistentCounts(e.Counts), e.Usage, e.Time
