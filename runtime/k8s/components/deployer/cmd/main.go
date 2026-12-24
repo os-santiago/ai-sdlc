@@ -63,7 +63,7 @@ func run() error {
 		if e != nil {
 			return nil, e
 		}
-		client, e := podtransport.NewClient(podtransport.Config{APIServer: "https://kubernetes.default.svc:443", CA: ca, BearerToken: string(token)})
+		client, e := podtransport.NewClient(podtransport.Config{APIServer: "https://kubernetes.default.svc:443", CA: ca, BearerToken: string(token), TokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"})
 		if e != nil {
 			return nil, e
 		}

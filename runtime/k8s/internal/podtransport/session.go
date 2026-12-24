@@ -181,8 +181,8 @@ func (s *Session) readPod(ctx context.Context) ([]byte, int, error) {
 		return nil, 0, ErrTransport
 	}
 	req.Header.Set("Accept", "application/json")
-	if s.client.config.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+s.client.config.BearerToken)
+	if token := s.client.bearer(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := s.client.http.Do(req)
 	if err != nil {

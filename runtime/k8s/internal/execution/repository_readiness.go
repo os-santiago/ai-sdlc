@@ -67,7 +67,7 @@ func (r Runtime) PollReadiness(ctx context.Context) (repositoryreadiness.Report,
 		if e != nil {
 			return nil, e
 		}
-		client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token)})
+		client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token), TokenFile: r.TokenPath})
 		if e != nil {
 			return nil, ErrAuthority
 		}

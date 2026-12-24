@@ -380,8 +380,12 @@ func (d DynamicCluster) Get(ctx context.Context, name string) (map[string]any, e
 
 // Run creates the request's PipelineRun once and polls it until it finishes
 // or ctx ends, then cancels it so candidate code does not keep running
-// unobserved. A failed read is retried at the next poll; the deadline bounds
-// everything. A succeeded run must report exactly the requested commit, and a
+// unobserved. Each read has its own bound, and a failed read is retried at
+// the next poll; at the deadline one last bounded read accepts a run that
+// finished meanwhile, so a completion is not lost to a stalled or failed
+// read (#1703). The deadline bounds everything else. A cancelled run's
+// ErrDeadline is joined with a WaitError naming what the loop observed. A
+// succeeded run must report exactly the requested commit, and a
 // failed one may report none (checkout failed) but never another. Outcome
 // Succeeded is the pipeline's status; the tool's verdict is in the summary
 // (MavenSummary.Passed, NpmSummary.Passed).
@@ -453,36 +457,125 @@ func RunReporting(ctx context.Context, cluster Cluster, r Request, runtimeClass 
 		sum := sha256.Sum256(r.Candidate)
 		digest = hex.EncodeToString(sum[:])
 	}
+	var seen WaitObservations
+	// look reads the run once within its own bound, so one stalled read
+	// never consumes the rest of the window (#1703). A failed read is
+	// counted and retried at the next poll.
+	look := func(ctx context.Context, bound time.Duration) (Outcome, bool, error) {
+		readCtx, cancel := context.WithTimeout(ctx, bound)
+		current, err := cluster.Get(readCtx, name)
+		cancel()
+		seen.Reads++
+		if err != nil {
+			seen.ReadFailures++
+			seen.LastFailure = readFailureClass(err)
+			return Outcome{}, false, nil
+		}
+		seen.LastCondition = conditionStatus(current)
+		outcome, done, err := observe(current)
+		if err != nil || !done {
+			return Outcome{}, done, err
+		}
+		if outcome.Name != name || (outcome.Succeeded && outcome.Commit != r.Revision) ||
+			(outcome.Commit != "" && outcome.Commit != r.Revision) ||
+			(outcome.Succeeded && candidate && (outcome.Tree == "" || outcome.CandidateSHA256 == "")) ||
+			(outcome.CandidateSHA256 != "" && outcome.CandidateSHA256 != digest) {
+			return Outcome{Name: name}, true, ErrOutcome
+		}
+		return outcome, true, nil
+	}
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	for {
-		if current, err := cluster.Get(ctx, name); err == nil {
-			outcome, done, err := observe(current)
-			if err != nil {
-				return Outcome{}, err
-			}
-			if done {
-				if outcome.Name != name || (outcome.Succeeded && outcome.Commit != r.Revision) ||
-					(outcome.Commit != "" && outcome.Commit != r.Revision) ||
-					(outcome.Succeeded && candidate && (outcome.Tree == "" || outcome.CandidateSHA256 == "")) ||
-					(outcome.CandidateSHA256 != "" && outcome.CandidateSHA256 != digest) {
-					return Outcome{Name: name}, ErrOutcome
-				}
-				return outcome, nil
-			}
+		if outcome, done, err := look(ctx, observeTimeout); err != nil || done {
+			return outcome, err
 		}
 		select {
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				// One last bounded read before cancelling (#1703): a run
+				// that finished after the last observation, or while reads
+				// failed, finished within its bound and is not a timeout.
+				finalCtx, stop := context.WithTimeout(context.Background(), FinalObserveTimeout)
+				outcome, done, err := look(finalCtx, FinalObserveTimeout)
+				stop()
+				if err != nil || done {
+					return outcome, err
+				}
+			}
 			cancelCtx, cancel := cleanupContext()
 			err := cluster.Cancel(cancelCtx, name)
 			cancel()
 			if err != nil {
 				err = errors.Join(ErrCancelUnconfirmed, err)
 			}
-			return Outcome{Name: name}, errors.Join(ErrDeadline, err)
+			return Outcome{Name: name}, errors.Join(ErrDeadline, &WaitError{Observations: seen}, err)
 		case <-ticker.C:
 		}
 	}
+}
+
+// observeTimeout bounds one read of a running PipelineRun (a variable for
+// tests).
+var observeTimeout = 15 * time.Second
+
+// FinalObserveTimeout bounds the last read at the deadline. It runs after
+// the caller's deadline, so a caller that must answer by a later time (the
+// generator tool dispatch, before the request expires) sets the run's
+// deadline this much earlier, keeping its own margin for the cancellation
+// and the answer.
+const FinalObserveTimeout = 5 * time.Second
+
+// WaitObservations is what a run's wait loop observed, content-free: how
+// many reads it made and how many failed, the fixed class of the last
+// failure, and the last observed Succeeded condition status ("True",
+// "False", "Unknown", or "none" when the run had none).
+type WaitObservations struct {
+	Reads, ReadFailures int
+	LastFailure         string
+	LastCondition       string
+}
+
+// WaitError carries a cancelled run's observations; it accompanies
+// ErrDeadline.
+type WaitError struct{ Observations WaitObservations }
+
+func (e *WaitError) Error() string { return "tekton run wait observations" }
+
+// readFailureClass names a failed read by a fixed class, never its text.
+func readFailureClass(err error) string {
+	switch {
+	case apierrors.IsUnauthorized(err):
+		return "unauthorized"
+	case apierrors.IsForbidden(err):
+		return "forbidden"
+	case apierrors.IsNotFound(err):
+		return "not-found"
+	case apierrors.IsTooManyRequests(err):
+		return "throttled"
+	case errors.Is(err, context.DeadlineExceeded), apierrors.IsTimeout(err), apierrors.IsServerTimeout(err):
+		return "timeout"
+	case apierrors.IsServiceUnavailable(err), apierrors.IsInternalError(err):
+		return "unavailable"
+	}
+	return "other"
+}
+
+// conditionStatus is the run's Succeeded condition status, one of a fixed
+// set.
+func conditionStatus(object map[string]any) string {
+	conditions, _, _ := unstructured.NestedSlice(object, "status", "conditions")
+	for _, entry := range conditions {
+		condition, _ := entry.(map[string]any)
+		if condition["type"] == "Succeeded" {
+			switch status, _ := condition["status"].(string); status {
+			case "True", "False", "Unknown":
+				return status
+			}
+			return "other"
+		}
+	}
+	return "none"
 }
 
 // SweepCandidates deletes candidate ConfigMaps that no PipelineRun owns and

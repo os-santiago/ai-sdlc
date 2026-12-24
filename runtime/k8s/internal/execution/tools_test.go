@@ -158,10 +158,11 @@ func TestToolDispatchAcceptsForwardGapsAndUnreadCalls(t *testing.T) {
 	}
 }
 
-// The run's deadline comes from the request's expiry minus the answer margin.
+// The run's deadline comes from the request's expiry minus the answer margin
+// and the run's bounded last read (#1703).
 func TestToolDispatchRunsWithinTheRequestWindow(t *testing.T) {
 	request := toolRequest(1, `{"tool":"a","target":"b","diff":""}`)
-	request.ExpiresAt = time.Now().Add(toolAnswerMargin + 30*time.Second).UnixMilli()
+	request.ExpiresAt = time.Now().Add(toolRunMargin + 30*time.Second).UnixMilli()
 	var deadline time.Time
 	d := &toolDispatch{session: &fakeToolSession{requests: []modelmailbox.Envelope{request}}, run: func(ctx context.Context, _ tektontasks.ToolCall) (tektontasks.ToolResult, error) {
 		deadline, _ = ctx.Deadline()
@@ -170,7 +171,7 @@ func TestToolDispatchRunsWithinTheRequestWindow(t *testing.T) {
 	if err := d.poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if want := time.UnixMilli(request.ExpiresAt).Add(-toolAnswerMargin); !deadline.Equal(want) {
+	if want := time.UnixMilli(request.ExpiresAt).Add(-toolAnswerMargin - tektontasks.FinalObserveTimeout); !deadline.Equal(want) || toolRunMargin != 15*time.Second {
 		t.Fatal("deadline", deadline, want)
 	}
 }

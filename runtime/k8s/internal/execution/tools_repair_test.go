@@ -223,7 +223,7 @@ func callToolIn(t *testing.T, g toolGeneration, m project.Manifest, diff string,
 	}
 	request := toolRequest(1, string(payload))
 	// The fixture's runs never finish: the call ends at its deadline.
-	request.ExpiresAt = time.Now().Add(toolAnswerMargin + 300*time.Millisecond).UnixMilli()
+	request.ExpiresAt = time.Now().Add(toolRunMargin + 300*time.Millisecond).UnixMilli()
 	session := &fakeToolSession{requests: []modelmailbox.Envelope{request}}
 	cluster, journal := &candidateCluster{}, &digestJournal{}
 	hook, err := generatorTools(context.Background(), g.prepared, load, session, func() (tektontasks.Cluster, error) { return cluster, nil }, journal, nil)

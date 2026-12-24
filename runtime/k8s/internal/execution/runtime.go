@@ -119,7 +119,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token)})
+	client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token), TokenFile: r.TokenPath})
 	if e != nil {
 		return "", ErrAuthority
 	}
@@ -284,7 +284,7 @@ func (r Runtime) CheckSandbox(ctx context.Context) (string, error) {
 	if e != nil {
 		return name, ErrAuthority
 	}
-	client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token)})
+	client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token), TokenFile: r.TokenPath})
 	if e != nil {
 		return name, ErrAuthority
 	}

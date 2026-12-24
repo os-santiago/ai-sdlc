@@ -55,6 +55,12 @@ type toolDispatch struct {
 // stops a run, so its answer (or failure) reaches the mailbox in time.
 const toolAnswerMargin = 10 * time.Second
 
+// toolRunMargin is how long before the request expires a tool run's
+// deadline falls: the answer margin plus the bounded last read the run makes
+// after its deadline (tektontasks.FinalObserveTimeout), so that read never
+// eats into the time left for the cancellation and the answer (#1703).
+const toolRunMargin = toolAnswerMargin + tektontasks.FinalObserveTimeout
+
 // toolAuthorizeEvery is how often authority is rechecked while a tool runs.
 var toolAuthorizeEvery = 10 * time.Second
 
@@ -106,7 +112,7 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 	if request.Sequence <= d.previous.Sequence {
 		return driveStop{"execution-tool-sequence"}
 	}
-	runCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(request.ExpiresAt).Add(-toolAnswerMargin))
+	runCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(request.ExpiresAt).Add(-toolRunMargin))
 	defer cancel()
 	lost := d.watchAuthority(runCtx, cancel)
 	status, text, passed := 200, "", false
@@ -127,19 +133,51 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 			elapsed, deadline = d.elapsed(request, started), d.window
 		}
 		status, text, passed = 504, toolTimeoutText(call, timeout.PipelineRun, elapsed, deadline, timeout.Unconfirmed), false
+		seen := timeout.Observations
+		readLog("generator tool run timed out: sequence=%d elapsedSeconds=%d budgetSeconds=%d reads=%d readFailures=%d lastReadFailure=%s lastCondition=%s cancellation=%s",
+			request.Sequence, int64(elapsed/time.Second), int64(deadline/time.Second), seen.Reads, seen.ReadFailures, orNone(seen.LastFailure), orNone(seen.LastCondition),
+			map[bool]string{true: "unconfirmed", false: "requested"}[timeout.Unconfirmed])
 	} else if err != nil {
 		status, text = toolFailure(err)
 		passed = false
 	}
+	if !time.Now().Before(time.UnixMilli(request.ExpiresAt)) {
+		// The answer is ready only after the request expired (a slow
+		// cancellation or journal entry): the mailbox already answered the
+		// generator 504 when the window passed and removed the request, so
+		// the call ended unanswered, as for ErrToolNotPending. An expired
+		// envelope cannot be published (it fails validation), and that is
+		// not a publication failure (#1703).
+		readLog("generator tool answer expired before publication: sequence=%d status=%d", request.Sequence, status)
+		d.previous = request
+		d.previous.Payload = append([]byte(nil), request.Payload...)
+		return nil
+	}
 	response := modelmailbox.Envelope{Version: modelmailbox.Version, Kind: "tool-response", Attempt: request.Attempt, PodUID: request.PodUID,
 		Sequence: request.Sequence, RequestSHA256: request.RequestSHA256, ExpiresAt: request.ExpiresAt, Status: status, Payload: toolPayload(text, passed)}
 	if err := d.session.PublishToolResponse(ctx, response); err != nil && !errors.Is(err, podtransport.ErrToolNotPending) {
+		// The step is a fixed name (helper-transport, helper-exit-<code>,
+		// receipt), never the error's text (#1703).
+		step := "unclassified"
+		var staged interface{ PublicationStage() string }
+		if errors.As(err, &staged) {
+			step = staged.PublicationStage()
+		}
+		readLog("generator tool answer not published: sequence=%d status=%d step=%s", request.Sequence, status, step)
 		return driveStop{"execution-tool-publish"}
 	}
 	// A call no longer pending already ended for the generator (504).
 	d.previous = request
 	d.previous.Payload = append([]byte(nil), request.Payload...)
 	return nil
+}
+
+// orNone is value, or "none" when it is empty.
+func orNone(value string) string {
+	if value == "" {
+		return "none"
+	}
+	return value
 }
 
 // watchAuthority rechecks authority while a tool runs and cancels the run
