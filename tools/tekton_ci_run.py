@@ -460,15 +460,16 @@ def passed(observed, revision, registry=DELIVERY_REGISTRY, image_name=None):
     if 'applied' in summary:
         # maven-update passes only when the plan applied and Maven verified it
         # with tests: exit code 0, at least one test report and test, no
-        # failure or error, and a complete report scan. A pom-level
-        # testFailureIgnore or skipTests exits 0, so the code alone is not
-        # enough.
+        # failure or error, and a complete report scan (reportsTruncated; a
+        # trimmed edits echo is bound by diffSHA256 and does not matter). A
+        # pom-level testFailureIgnore or skipTests exits 0, so the code alone
+        # is not enough.
         code = summary.get('mavenExitCode')
         counts = {k: summary.get(k) for k in ('reports', 'tests', 'failures', 'errors')}
         return (observed.get('succeeded') is True and observed.get('commit') == revision and summary.get('applied') is True
                 and type(code) is int and code == 0 and all(type(v) is int for v in counts.values())
                 and counts['reports'] > 0 and counts['tests'] > 0 and counts['failures'] == 0 and counts['errors'] == 0
-                and summary.get('truncated') is False)
+                and summary.get('reportsTruncated') is False)
     if 'complete' in summary:
         # An audit passes when it completed; findings are its output, not a failure.
         return observed.get('succeeded') is True and observed.get('commit') == revision and summary.get('complete') is True

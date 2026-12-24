@@ -1204,6 +1204,7 @@ spec:
         # local repository, profile, reactor, fail-never and test-selection
         # switches, is refused.
         [ "$#" -le 3 ] || { echo 'at most 3 Maven arguments' >&2; exit 2; }
+        [ "$(printf '%s\n' "$@" | sort | uniq -d)" = '' ] || { echo 'a Maven argument is repeated' >&2; exit 2; }
         for arg in "$@"; do
           case "$arg" in
             -Dtest='!*IT'|-Dsurefire.failIfNoSpecifiedTests=false|-Dfailsafe.failIfNoSpecifiedTests=false) ;;
@@ -1213,6 +1214,11 @@ spec:
         # Switches that ignore, skip, select or rerun tests, or load other
         # Maven code, wherever they appear (the root .mvn files below).
         verdict='[Ff]ailure\.?[Ii]gnore|[Ss]kip[Tt]ests|skipITs|skipExec|maven\.test\.skip|-D(it\.)?test=|-D(groups|excludedGroups|includesFile|excludesFile)=|(surefire|failsafe)\.(includesFile|excludesFile|excludeJUnit5Engines|includeJUnit5Engines|groups|excludedGroups|rerunFailingTestsCount|skipAfterFailureCount)|excludeJUnit5Engines|rerunFailingTestsCount|maven\.repo\.local|maven\.ext\.class\.path|maven\.multiModuleProjectDirectory'
+        # A .mvn token must be plain: letters, digits and . _ : / = + , @ % -.
+        # Maven 3.9 strips quotes in maven.config ("--fail-never" works) and
+        # the mvn script evals jvm.config, so quoting, escapes, expansions and
+        # globs could hide a switch from the checks below.
+        plain='^[A-Za-z0-9._:/=+,@%-]+$'
         # A token of .mvn/maven.config is refused when it matches verdict or
         # is a switch that changes settings, the POM, offline mode, the
         # reactor, profiles or the failure policy (one argument per line in
@@ -1258,13 +1264,20 @@ spec:
         # every token of maven.config gets the switch refusal set, and every
         # token of jvm.config the verdict set (JVM options such as -server
         # are legitimate there).
+        # Core extensions in .mvn/extensions.xml load Maven code before the
+        # build and can change any of this; the catalog uses none, so a
+        # repository that declares them is refused rather than trusted.
+        if [ -e "$SOURCE/.mvn/extensions.xml" ] || [ -L "$SOURCE/.mvn/extensions.xml" ]; then
+          echo '.mvn/extensions.xml (Maven core extensions) is not accepted by maven-update' >&2; exit 2
+        fi
         for config in "$SOURCE/.mvn/maven.config" "$SOURCE/.mvn/jvm.config"; do
           if [ -e "$config" ] || [ -L "$config" ]; then
             [ -f "$config" ] && [ ! -L "$config" ] || { echo "${config#"$SOURCE"/} is not a regular file" >&2; exit 2; }
             [ "$(wc -c < "$config")" -le 65536 ] || { echo "${config#"$SOURCE"/} is larger than 64 KiB" >&2; exit 2; }
             while IFS= read -r token || [ -n "$token" ]; do
               [ -n "$token" ] || continue
-              if { [ "${config##*/}" = maven.config ] && config_refused "$token"; } \
+              if ! printf '%s' "$token" | grep -Eq -e "$plain" \
+                 || { [ "${config##*/}" = maven.config ] && config_refused "$token"; } \
                  || printf '%s' "$token" | grep -Eq -e "$verdict"; then
                 echo "${config#"$SOURCE"/} holds a switch maven-update does not accept: $token" >&2; exit 2
               fi
@@ -1349,7 +1362,10 @@ spec:
                'diffBytes': edit.get('diffBytes') if type(edit.get('diffBytes')) is int and 0 <= edit['diffBytes'] <= 2 ** 31 else 0,
                'diffSHA256': digest if isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest) else None,
                'mavenExitCode': None, 'reports': 0, 'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0,
-               'failingTests': [], 'compilerErrors': [], 'missingDependencies': False, 'truncated': False}
+               'failingTests': [], 'compilerErrors': [], 'missingDependencies': False, 'truncated': False,
+               # Only a capped report scan weakens the verdict; trimmed echoes
+               # (edits, bound by diffSHA256; failing tests) do not.
+               'reportsTruncated': False}
         out['truncated'] = len(out['edits']) != len((edit.get('edits') or [])[:8]) or len(edit.get('edits') or []) > 8
         if applied:
             code = read(os.environ['MAVEN_EXIT_CODE_PATH'], 16).strip()
@@ -1371,7 +1387,8 @@ spec:
                         found += [p for p in glob.glob(os.path.join(top, kind, 'TEST-*.xml')) if not os.path.islink(p)]
                 if len(found) > 500:
                     break
-            out['truncated'] = out['truncated'] or len(found) > 500
+            out['reportsTruncated'] = len(found) > 500
+            out['truncated'] = out['truncated'] or out['reportsTruncated']
             failing = []
             for report in sorted(found)[:500]:
                 text = read(report, 4 << 20)

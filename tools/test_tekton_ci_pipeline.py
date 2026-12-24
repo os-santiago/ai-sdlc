@@ -4417,6 +4417,10 @@ class MavenUpdateTaskTests(unittest.TestCase):
                 self.assertEqual((result.returncode, args, started), (2, None, False), bad)
             result, args, _ = self.maven(directory, list(runner.SPLIT_SWITCHES) + ['-Dtest=!*IT'])
             self.assertEqual((result.returncode, args), (2, None), 'at most the three split switches')
+            # A repeated split switch is refused, as in the run tool (audit round 2, L2).
+            result, args, _ = self.maven(directory, ['-Dtest=!*IT', '-Dtest=!*IT'])
+            self.assertEqual((result.returncode, args), (2, None), 'a repeated switch')
+            self.assertIn('repeated', result.stderr)
             # The catalog's reviewed Surefire/Failsafe split is accepted as is.
             split = ['-Dtest=!*IT', '-Dsurefire.failIfNoSpecifiedTests=false', '-Dfailsafe.failIfNoSpecifiedTests=false']
             result, args, _ = self.maven(directory, split)
@@ -4439,6 +4443,14 @@ class MavenUpdateTaskTests(unittest.TestCase):
             # A last token without a trailing newline is checked too.
             cases += [('maven.config', '-ntp --fail-never'), ('jvm.config', '-Xmx1g -DskipITs=true'),
                       ('maven.config', '-DskipTests')]
+            # Maven 3.9 strips quotes from maven.config entries and the mvn
+            # script evals jvm.config, so a token must be plain (audit round 2, M).
+            cases += [('maven.config', text) for text in (
+                '"--fail-never"\n', '"-f" other/pom.xml\n', '"-N"\n', '"-Pskip"\n', '"-o"\n', '"-s" .mvn/s.xml\n',
+                "'--fail-never'\n", '-D"skipTests"\n', '-Dskip"Tests"=true\n', '-\\fn\n', '--fail-$x\n', '-DskipIT?=true\n')]
+            cases += [('jvm.config', text) for text in (
+                '-Xmx1g "-DskipITs=true"\n', "-Dskip'ITs'=true\n", '-Dskip${x}ITs=true\n', '-Dskip\\ITs=true\n',
+                '-Dx=`id`\n', '-DskipIT*\n', '-Dx=a;b\n')]
             for name, text in cases:
                 config = Path(directory, 'source/.mvn', name)
                 config.write_text(text)
@@ -4448,6 +4460,30 @@ class MavenUpdateTaskTests(unittest.TestCase):
                 result, args, _ = self.maven(directory)
                 self.assertEqual(result.returncode, 0, (name, result.stderr))
                 config.unlink()
+            # Realistic configs pass.
+            Path(directory, 'source/.mvn/jvm.config').write_text(
+                '-Xmx2g -XX:+UseG1GC\n--add-opens java.base/java.lang=ALL-UNNAMED -Dfile.encoding=UTF-8\n')
+            Path(directory, 'source/.mvn/maven.config').write_text('-ntp\n-T 1C\n-Dstyle.color=always\n')
+            result, args, _ = self.maven(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            Path(directory, 'source/.mvn/maven.config').unlink()
+            # The 64 KiB bound (audit round 2, L3).
+            Path(directory, 'source/.mvn/jvm.config').write_text('-ea\n' * (65536 // 4))
+            result, args, _ = self.maven(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            Path(directory, 'source/.mvn/jvm.config').write_text('-ea\n' * (65536 // 4) + ' ')
+            result, args, started = self.maven(directory)
+            self.assertEqual((result.returncode, args, started), (2, None, False))
+            self.assertIn('larger than 64 KiB', result.stderr)
+            Path(directory, 'source/.mvn/jvm.config').unlink()
+            # Core extensions load Maven code before the build (audit round 2, L4).
+            for make in (lambda p: p.write_text('<extensions/>'), lambda p: p.symlink_to('/nonexistent')):
+                extensions = Path(directory, 'source/.mvn/extensions.xml')
+                make(extensions)
+                result, args, started = self.maven(directory)
+                self.assertEqual((result.returncode, args, started), (2, None, False))
+                self.assertIn('extensions.xml', result.stderr)
+                extensions.unlink()
             Path(directory, 'source/.mvn/jvm.config').symlink_to('/etc/hostname')
             result, args, _ = self.maven(directory)
             self.assertEqual((result.returncode, args), (2, None))
@@ -4567,7 +4603,20 @@ class MavenUpdateTaskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             summary = self.summarize(directory, applied, code=1, reports=[report], log=log)
             self.assertIs(summary['truncated'], True)
+            self.assertIs(summary['reportsTruncated'], False)
             self.assertEqual((summary['mavenExitCode'], summary['diffSHA256'], summary['failures']), (1, 'b' * 64, 40))
+            # An 8-edit plan with long coordinates trims the edits echo, yet a
+            # green run still passes: edits are bound by diffSHA256 (audit round 2, L1).
+            green = '<testsuite tests="3" failures="0" errors="0" skipped="0"><testcase name="t" classname="org.A"/></testsuite>\n'
+            summary = self.summarize(directory, applied, code=0, reports=[green])
+            self.assertIs(summary['truncated'], True)
+            self.assertLess(len(summary['edits']), 8)
+            self.assertIs(summary['reportsTruncated'], False)
+            self.assertTrue(runner.passed({'succeeded': True, 'commit': SHA, 'summary': summary}, SHA), summary)
+            # A capped report scan (over 500 reports) is what fails the verdict.
+            summary = self.summarize(directory, dict(applied, edits=[]), code=0, reports=[green] * 501)
+            self.assertEqual((summary['reportsTruncated'], summary['truncated'], summary['reports']), (True, True, 500))
+            self.assertFalse(runner.passed({'succeeded': True, 'commit': SHA, 'summary': summary}, SHA))
             refused = {'applied': False, 'edits': edits, 'refusal': 'ambiguous', 'reason': '<>&"' * 200}
             summary = self.summarize(directory, refused, code=0, started=False)
             self.assertEqual(summary['refusal'], 'ambiguous')
@@ -4693,14 +4742,17 @@ class MavenUpdateRunToolTests(unittest.TestCase):
     def test_passes_only_when_the_plan_applied_and_maven_verified_it(self):
         observed = {'succeeded': True, 'commit': SHA, 'summary': {'applied': True, 'mavenExitCode': 0, 'refusal': None,
                                                                   'reports': 4, 'tests': 12, 'failures': 0, 'errors': 0,
-                                                                  'truncated': False}}
+                                                                  'truncated': False, 'reportsTruncated': False}}
         self.assertTrue(runner.passed(observed, SHA))
+        # A trimmed edits echo is bound by diffSHA256 and does not fail the run;
+        # only a capped report scan does (audit round 2, L1).
+        self.assertTrue(runner.passed(dict(observed, summary=dict(observed['summary'], truncated=True)), SHA))
         # Audit M1: a pom-level testFailureIgnore or --fail-never exits 0 with
         # failures, and a pom-level skipTests exits 0 with no tests at all.
         for change in ({'applied': False, 'mavenExitCode': None, 'refusal': 'ambiguous'}, {'mavenExitCode': 1},
                        {'mavenExitCode': None}, {'applied': 'true'}, {'mavenExitCode': True},
                        {'failures': 3}, {'errors': 1}, {'failures': 3, 'errors': 1}, {'tests': 0, 'reports': 0}, {'reports': 0},
-                       {'tests': 0}, {'truncated': True}, {'truncated': None}, {'failures': None}, {'tests': '12'},
+                       {'tests': 0}, {'reportsTruncated': True}, {'reportsTruncated': None}, {'failures': None}, {'tests': '12'},
                        {'failures': False}):
             self.assertFalse(runner.passed(dict(observed, summary=dict(observed['summary'], **change)), SHA), change)
         self.assertFalse(runner.passed(dict(observed, commit='0' * 40), SHA))
