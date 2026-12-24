@@ -92,9 +92,13 @@ FINDING = re.compile(
 # NBSP-prefixed quote, after NFKC normalization; any case or spacing) but does not match FINDING
 # refuses the body, so a finding in another shape never silently drops a package from the check.
 FINDING_LIKE = re.compile(r'.*(?:CVE|GHSA).*(?:package|fixed)', re.IGNORECASE | re.ASCII | re.DOTALL)
-# A Maven group:artifact named anywhere in an issue body: a dotted group, an artifact that starts with
-# a letter, and no URL ("https://...") or port. Every one must be a package the advisory checks.
-NAMED_COORDINATE = re.compile(r'(?<![\w.:/@-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):([A-Za-z][A-Za-z0-9_.-]*)(?!//)', re.ASCII)
+# A Maven group:artifact named anywhere in an issue body, dotted or not (log4j:log4j,
+# commons-io:commons-io): an artifact that starts with a letter, not followed by another `:`, `/` or
+# `@` (an interpolation such as ${script:javascript:...}, a URL, a purl or an address), and not
+# preceded by `$`, `{` or a name character. Every one must be a package the advisory checks; prose
+# that happens to look like one only makes the result undetermined.
+NAMED_COORDINATE = re.compile(
+    r'(?<![\w.:/@${-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):([A-Za-z][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.:/@-])', re.ASCII)
 
 # One resolved artifact of `maven-dependency-plugin:list -DoutputFile=...`:
 # group:artifact:type[:classifier]:version:scope, then optionally " (optional)" and the JPMS module
@@ -133,8 +137,11 @@ REASONS = frozenset((
 RELEASE_ALIASES = frozenset(('', 'ga', 'final', 'release'))
 # Qualifiers Maven orders before the release: alpha, beta, milestone, rc (and cr), snapshot, and
 # their one-letter forms followed by a number.
-PRE_RELEASE = re.compile(r'(?:alpha|beta|milestone|rc|cr|snapshot|[abm](?=[0-9]))[0-9._-]*', re.ASCII)
+# `_` is no separator for Maven: rc_1, alpha_1 and snapshot_0 are unknown qualifiers that sort after
+# the release, so they never match here.
+PRE_RELEASE = re.compile(r'(?:alpha|beta|milestone|rc|cr|snapshot|[abm](?=[0-9]))[0-9.-]*', re.ASCII)
 NUMERIC = re.compile(r'[0-9]+(?:\.[0-9]+)*')
+DOUBLED_SEPARATOR = re.compile(r'[._+-]{2}')
 # Release tails Maven orders as the release itself whatever their separator (checked against
 # ComparableVersion in the differential test).
 RELEASE_TAILS = tuple(sep + alias for sep in ('.', '-') for alias in ('ga', 'final', 'release'))
@@ -386,6 +393,8 @@ def decide_version(resolved, fixed):
     version count as fixed."""
     if not (isinstance(resolved, str) and VERSION.fullmatch(resolved) and isinstance(fixed, str) and VERSION.fullmatch(fixed)):
         return None
+    if DOUBLED_SEPARATOR.search(resolved) or DOUBLED_SEPARATOR.search(fixed):
+        return None  # Maven reads "1..2" as 1.0.2; the numeric prefix here would stop at the first dot
     r_numbers, r_qualifier = _split(resolved)
     f_numbers, f_qualifier = _split(fixed)
     if r_numbers is None or f_numbers is None:
@@ -419,25 +428,34 @@ def _related_group(a, b):
     return a == b or a.endswith('.' + b) or b.endswith('.' + a) or a.startswith(b + '.') or b.startswith(a + '.')
 
 
-def related_artifacts(coordinates, artifacts):
-    """Resolved coordinates that could be the named package under another name: the same artifactId
-    in any group (a group relocation such as org.hibernate:hibernate-core to org.hibernate.orm), or
-    the same first artifactId segment in a related group (mysql:mysql-connector-java relocated to
-    com.mysql:mysql-connector-j; spring-webmvc next to an absent spring-beans). Sorted, unique."""
+def related_artifacts(coordinates, artifacts, present=False):
+    """Resolved coordinates that could be the named package under another name, sorted and unique:
+    the same artifactId in any group (a group relocation such as org.hibernate:hibernate-core to
+    org.hibernate.orm), or, in a related group, the same leading artifactId segments.
+
+    For an absent package one segment is enough (mysql:mysql-connector-java relocated to
+    com.mysql:mysql-connector-j; spring-webmvc next to an absent spring-beans). For a present
+    package, two are required, so that siblings such as commons-text and commons-lang3 do not count:
+    com.mysql:mysql-connector-j next to mysql:mysql-connector-java still does."""
     group, artifact = coordinates.split(':')
-    stem = artifact.split('-', 1)[0]
+    need = 2 if present else 1
+    prefix = artifact.split('-')[:need]
+    if len(prefix) < need:
+        prefix = None  # a one-segment name: only the same artifactId elsewhere counts
     return sorted({f'{a["group"]}:{a["artifact"]}' for a in artifacts
                    if (a['group'], a['artifact']) != (group, artifact)
-                   and (a['artifact'] == artifact or (_related_group(a['group'], group) and a['artifact'].split('-', 1)[0] == stem))})
+                   and (a['artifact'] == artifact
+                        or (prefix is not None and _related_group(a['group'], group) and a['artifact'].split('-')[:need] == prefix))})
 
 
-def decide(advisory, source, listing, *, repository, revision, module, resolver_exit=0, unchecked=()):
+def decide(advisory, source, listing, *, repository, revision, module, unchecked, resolver_exit=0):
     """The disposition record of advisory against the resolved listing of module at revision.
 
     resolver_exit is the resolver's exit code: anything but 0 is undetermined. The listing must
     have been resolved for the advisory's module; None stands for a listing that exceeded its bound
-    when it was read. unchecked are packages the issue names that the advisory does not check
-    (unchecked_packages): any makes the result undetermined. The record holds only validated tokens and
+    when it was read. unchecked is required (no default, so an embedder cannot forget it): the
+    packages the issue names that the advisory does not check (unchecked_packages); any makes the
+    result undetermined. The record holds only validated tokens and
     counts."""
     advisory = validate_advisory(advisory)
     if source not in ('marker', 'issue'):
@@ -448,6 +466,8 @@ def decide(advisory, source, listing, *, repository, revision, module, resolver_
         raise AdvisoryError('the revision must be a full commit SHA')
     if not valid_module(module):
         raise AdvisoryError('the resolved module is not a clean relative directory')
+    if not isinstance(unchecked, (list, tuple)):
+        raise AdvisoryError('unchecked must be the list unchecked_packages returns')
     record = {'schema': RESULT_SCHEMA, 'repository': repository, 'revision': revision, 'module': advisory['module'],
               'ecosystem': 'maven', 'advisories': advisory_ids(advisory), 'advisorySource': source,
               'outcome': UNDETERMINED, 'justification': None, 'reason': None, 'packages': [],
@@ -473,13 +493,13 @@ def decide(advisory, source, listing, *, repository, revision, module, resolver_
         found = sorted({(a['version'], a['scope'], a['type'], a['classifier']) for a in artifacts
                         if a['group'] == group and a['artifact'] == artifact})
         orders = [decide_version(version, package['fixed']) for version, _, _, _ in found]
-        related = related_artifacts(package['coordinates'], artifacts) if not found else []
-        if related:
+        related = related_artifacts(package['coordinates'], artifacts, present=bool(found))
+        if any(order is False for order in orders):
+            status = VULNERABLE  # affected either way: the flow continues
+        elif related:
             status = UNKNOWN
         elif not found:
             status = NOT_PRESENT
-        elif any(order is False for order in orders):
-            status = VULNERABLE
         elif all(order is True for order in orders):
             status = FIXED
         else:
@@ -526,7 +546,8 @@ def impact_statement(record, packages=None):
     if _justification(packages) == COMPONENT_NOT_PRESENT:
         names = ', '.join(p['coordinates'] for p in packages)
         return (f'Module {record["module"]} does not resolve {names} in any scope at revision {record["revision"]} '
-                f'({record["resolution"]["artifacts"]} resolved artifacts, {RESOLVER}).')
+                f'({record["resolution"]["artifacts"]} resolved artifacts, {RESOLVER}); these exact coordinates only: '
+                'a relocation to an unrelated name or a shaded copy is not detected.')
     parts = []
     for p in packages:
         if p['status'] == NOT_PRESENT:

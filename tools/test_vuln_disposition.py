@@ -180,6 +180,12 @@ class VersionOrderTests(unittest.TestCase):
         ('1.0-rc-1', '1.0.rc-1', None), ('1.0-beta-1', '1.0.beta-1', None), ('1.0-alpha-2', '1.0.alpha-2', None),
         ('1.0-beta.1', '1.0.beta.1', None), ('9.00-rc-1', '9.0.rc-1', None), ('1.0.rc-1', '1.0-rc-1', None),
         ('1.0-rc-1', '1.0-rc-1', True), ('1.0.Final', '1.0-final', True),
+        # `_` after a pre-release qualifier: Maven sorts rc_1, alpha_1, snapshot_0 after the release (delta re-audit).
+        ('1.0', '1.0-rc_1', None), ('1.0', '1.0-alpha_1', None), ('1.0', '1.0-snapshot_0', None), ('1.0-rc_1', '1.0', None),
+        # Doubled separators: Maven reads 1..2 as 1.0.2.
+        ('1.0.01.12.0', '1..20241201', None), ('1..20241201', '1.0.10', None), ('1.0--rc1', '1.0', None),
+        # Zero-padded numbers with an equal pre-release tail are not claimed equal.
+        ('0.2.9.rc.1', '0.2.9.0.0.rc.1', None), ('0.2.9.0.0.rc.1', '0.2.9.rc.1', None),
     ]
 
     def test_the_order_table(self):
@@ -299,10 +305,39 @@ class EvidenceTests(unittest.TestCase):
     def test_decide_refuses_invalid_identity(self):
         advisory, source = disposition.parse_advisory(body(124))
         for kwargs in ({'repository': 'not a repo'}, {'revision': 'cc84539e'}, {'module': '/abs'}):
-            args = dict(dict(repository=REPO, revision=SHA, module='rest-villains'), **kwargs)
+            args = dict(dict(repository=REPO, revision=SHA, module='rest-villains', unchecked=[]), **kwargs)
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(disposition.AdvisoryError):
                     disposition.decide(advisory, source, listing(), **args)
+        # unchecked has no default: an embedder must pass unchecked_packages' result.
+        with self.assertRaises(TypeError):
+            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains')
+        with self.assertRaises(disposition.AdvisoryError):
+            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=None)
+
+
+MAVEN_ORDER = FIXTURES / 'maven-version-order.tsv'
+MAVEN_ORDER_DECIDED = 3003
+
+
+class MavenOrderTests(unittest.TestCase):
+    """decide_version against Maven 3.9.16 ComparableVersion (maven-version-order.tsv, see its header)."""
+
+    def test_never_contradicts_maven_and_keeps_its_coverage(self):
+        decided, wrong = 0, []
+        for line in MAVEN_ORDER.read_text().splitlines():
+            if line.startswith('#'):
+                continue
+            resolved, fixed, sign = line.split('\t')
+            order = disposition.decide_version(resolved, fixed)
+            if order is None:
+                continue
+            decided += 1
+            if order != (int(sign) >= 0):
+                wrong.append((resolved, fixed, sign, order))
+        self.assertEqual(wrong, [])
+        # A rule that stops deciding (for example dropping the release-alias tails) shows as lost coverage.
+        self.assertEqual(decided, MAVEN_ORDER_DECIDED)
 
 
 class AuditTests(unittest.TestCase):
@@ -343,6 +378,29 @@ class AuditTests(unittest.TestCase):
         # URLs, times and interpolation are no coordinates.
         noise = body(125) + '\nhttps://example.invalid:8443/x at 16:36:48Z, ${script:javascript:1+1}\n'
         self.assertEqual(run(noise)['justification'], 'vulnerable_code_not_present')
+
+    def test_undotted_coordinates_count_as_named(self):
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in ('`log4j:log4j`', 'commons-io:commons-io.', 'see mysql:mysql-connector-java here'):
+            with self.subTest(named=named):
+                self.assertEqual(len(disposition.unchecked_packages(body(124) + '\n' + named + '\n', advisory)), 1)
+        # A finding split over two list lines names its package on the second one.
+        split = body(124) + '\n- rest-villains: CVE-2021-44228 critical,\n  package log4j:log4j, fixed in 2.17.1.\n'
+        self.assertEqual(run(split)['reason'], 'unchecked-package')
+        noise = ('${script:javascript:1+1} https://example.invalid/a pkg:maven/org.x/y@1 mailto:a@b.invalid '
+                 'urn:ai-sdlc:vex:00 at 16:36:48Z')
+        self.assertEqual(disposition.unchecked_packages(body(124) + '\n' + noise + '\n', advisory), [])
+
+    def test_a_present_package_next_to_its_relocation_is_undetermined(self):
+        record = run(finding('mysql:mysql-connector-java', '5.1.49'),
+                     tiny('mysql:mysql-connector-java:jar:5.1.49:runtime', 'com.mysql:mysql-connector-j:jar:8.2.0:runtime'))
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'related-package-present'))
+        # Siblings that share only the first segment do not count for a present package (#125 keeps its disposition).
+        self.assertEqual(run(125)['justification'], 'vulnerable_code_not_present')
+        # A vulnerable package stays affected whatever else resolves.
+        vulnerable = run(finding('mysql:mysql-connector-java', '8.0.0'),
+                         tiny('mysql:mysql-connector-java:jar:5.1.49:runtime', 'com.mysql:mysql-connector-j:jar:8.2.0:runtime'))
+        self.assertEqual(vulnerable['outcome'], 'affected')
 
     def test_findings_in_other_shapes_refuse(self):
         line = finding('org.springframework:spring-webmvc', '5.3.18', 'CVE-2022-22965')
@@ -418,6 +476,15 @@ class CommandLineTests(unittest.TestCase):
             out = Path(directory) / 'new' / 'out'
             self.assertEqual(self.decide(str(out), 125)[0], 0)
             self.assertTrue((out / 'vex.json').is_file())
+
+    def test_the_cli_passes_unchecked_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            issue = Path(directory) / 'issue.md'
+            issue.write_text(body(124) + '\nAlso named: `org.springframework:spring-webmvc`.\n')
+            code, out, _ = self.cli('decide', '--issue', str(issue), '--dependency-list', str(FIXTURES / 'rest-villains-cc84539e.list'),
+                                    '--module', 'rest-villains', '--repository', REPO, '--revision', SHA, '--timestamp', TIME,
+                                    '--out', directory)
+            self.assertEqual((code, json.loads(out)['reason']), (0, 'unchecked-package'))
 
     def test_advisory_and_refusals(self):
         code, out, _ = self.cli('advisory', '--issue', str(FIXTURES / 'issue-125.md'))
