@@ -169,7 +169,7 @@ func TestEngineEfficiencyIsEmptySafe(t *testing.T) {
 func TestEngineEfficiencyRevisionGroups(t *testing.T) {
 	var flows []FactoryFlow
 	block := func(rev string) FactoryEngine {
-		return FactoryEngine{Status: "valid", Revision: rev, LauncherBudget: "none", Counts: effCounts(1, 1, 1, 0, 2, 1, 1, 0)}
+		return FactoryEngine{Status: "valid", Revision: rev, LauncherBudget: "none", Counts: effCounts(1, 1, 1, 0, 2, 1, 1, 0), Time: &FactoryEngineTime{ModelWaitMs: 1, RunMs: 4}}
 	}
 	// Revisions 0x00..0x11 have one flow each, except 0x03 and 0x11 with
 	// two, and a flow reporting cccccccccccc beside an empty revision counts
@@ -209,7 +209,7 @@ func TestEngineEfficiencyRevisionGroups(t *testing.T) {
 	}
 	other := got.ByRevision[16].Metrics
 	// The cccccccccccc flow has two attempts.
-	if other.Flows != 3 || other.Attempts != 4 || other.ToolCallEfficiency.Denominator != 8 || other.ToolCallEfficiency.Numerator != 4 {
+	if other.Flows != 3 || other.Attempts != 4 || other.ToolCallEfficiency.Denominator != 8 || other.ToolCallEfficiency.Numerator != 4 || other.ModelWaitShare.Samples != 4 {
 		t.Fatalf("other %+v", other)
 	}
 	var flowsSum, attempts int
@@ -307,5 +307,19 @@ func TestEngineEfficiencyIsServedWithTheReviewedFieldsOnly(t *testing.T) {
 	sort.Strings(want)
 	if !slices.Equal(keys, want) {
 		t.Fatalf("served panel fields\n got %v\nwant %v", keys, want)
+	}
+}
+
+// Like the funnel, the panel counts every flow of the window, not only the
+// MaxFactoryFlows the document lists.
+func TestEngineEfficiencyCountsEveryFlowBeforeTheBound(t *testing.T) {
+	end := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	events := withEngineEvents(t, Synthetic(MaxFactoryFlows+20, end))
+	doc := FactoryFor(events, Status{}, end.Add(time.Minute), DeriveOptions{})
+	if len(doc.Flows) != MaxFactoryFlows || doc.Yield.Flows <= MaxFactoryFlows {
+		t.Fatalf("fixture lists %d of %d flows", len(doc.Flows), doc.Yield.Flows)
+	}
+	if m := doc.Engine.Efficiency.Metrics; m.Flows != doc.Yield.Flows || m.Attempts != doc.Engine.Attempts {
+		t.Fatalf("panel counted %d flows, %d attempts; window %d flows, %d attempts", m.Flows, m.Attempts, doc.Yield.Flows, doc.Engine.Attempts)
 	}
 }

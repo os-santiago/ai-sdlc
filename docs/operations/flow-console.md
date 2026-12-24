@@ -817,6 +817,12 @@ for evaluation only: no outcome, category, station, incident, funnel or work
 figure reads it, and no budget, retry, admission, verdict or score decision
 does either.
 
+![Engine efficiency panel on the live fixture with engine events](flow-console-engine-efficiency.png)
+
+The screenshot uses `-fixture components/flow-console/fixtures/factory-live-2026-12-01-engine.jsonl`
+(the 2026-12-01 live snapshot with one hand-written engine self-report per
+attempt).
+
 It is served as `engine.efficiency` in `/api/factory`, inside
 `ai-sdlc.flow-factory/v1`, with its own version
 `ai-sdlc.flow-factory.engine-efficiency/v1`. Both web pages show the panel
