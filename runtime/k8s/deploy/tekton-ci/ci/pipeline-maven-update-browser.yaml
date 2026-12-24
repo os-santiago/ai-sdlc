@@ -1,0 +1,79 @@
+# The browser variant of ai-sdlc-maven-update: the same pipeline with the
+# maven step in the pinned Playwright Java toolchain image (Chromium for
+# browser UI tests), for catalog modules with "browser": true.
+#
+# Check out one trusted commit (the current base-branch head), apply a
+# deterministic Maven update plan to it and verify the result with
+# `mvn -B verify` through the repository manager (#1570 stage 2). The Maven
+# analogue of ai-sdlc-npm-lock-update: the change comes back as a bounded
+# summary (edits, diff digest, refusal code, Maven verdict) and the diff under
+# maven-update/ in the source workspace. It holds no credential and publishes
+# nothing.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ai-sdlc-maven-update-browser
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  description: Check out a trusted commit, apply a deterministic Maven update plan and verify it through the repository manager, with Chromium for browser UI tests.
+  params:
+    - name: repository
+      type: string
+    - name: revision
+      type: string
+    - name: module
+      type: string
+      default: "."
+    - name: plan
+      type: string
+    - name: services
+      type: string
+      default: none
+    - name: maven-args
+      type: array
+      default: []
+  workspaces:
+    - name: source
+    - name: maven-cache
+    - name: maven-settings
+  tasks:
+    - name: checkout
+      taskRef:
+        name: source-checkout
+      params:
+        - name: repository
+          value: $(params.repository)
+        - name: revision
+          value: $(params.revision)
+      workspaces:
+        - name: output
+          workspace: source
+    - name: update
+      runAfter: [checkout]
+      taskRef:
+        name: maven-update
+      params:
+        - name: module
+          value: $(params.module)
+        - name: plan
+          value: $(params.plan)
+        - name: services
+          value: $(params.services)
+        - name: maven-args
+          value: ["$(params.maven-args[*])"]
+        - name: step-image
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+        - name: maven-settings
+          workspace: maven-settings
+  results:
+    - name: commit
+      value: $(tasks.checkout.results.commit)
+    - name: summary
+      value: $(tasks.update.results.summary)

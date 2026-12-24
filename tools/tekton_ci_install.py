@@ -51,13 +51,15 @@ CI_FILES = ('namespace.yaml', 'serviceaccount.yaml', 'admission-policy.yaml', 'n
             'pipeline-maven-dependencies.yaml', 'pipeline-npm-lock-update.yaml', 'pipeline-dependency-audit.yaml',
             'pipeline-maven-image.yaml', 'pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml',
             'task-maven-dependency-overlay.yaml', 'task-dependency-overlay-claim.yaml', 'pipeline-maven-dependency-overlay.yaml',
-            'pipeline-maven-dependency-cache.yaml', 'task-maven-update.yaml', 'pipeline-maven-update.yaml')
+            'pipeline-maven-dependency-cache.yaml', 'task-maven-update.yaml', 'pipeline-maven-update.yaml',
+            'pipeline-maven-update-browser.yaml')
 TASKS = ('source-checkout', 'apply-candidate', 'maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit',
          'oci-image-append', 'maven-dependency-overlay', 'dependency-overlay-claim', 'maven-update')
 # The reviewed catalog pipelines.
 PIPELINES = ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
              'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser',
-             'ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache', 'ai-sdlc-maven-update')
+             'ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache', 'ai-sdlc-maven-update',
+             'ai-sdlc-maven-update-browser')
 # The maven step of maven-build-test and maven-dependencies runs in the Task's
 # step-image parameter: the Maven image by default, or the factory's
 # playwright-java toolchain image (JDK 25, Maven and Chromium in
@@ -74,8 +76,9 @@ MAVEN_IMAGE = 'docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d90
 BROWSER_IMAGE = 'quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849'
 STEP_IMAGES = (MAVEN_IMAGE, BROWSER_IMAGE)
 STEP_IMAGE_REFERENCE = '$(params.step-image)'
-STEP_IMAGE_TASKS = ('task-maven-build-test.yaml', 'task-maven-dependencies.yaml')
-BROWSER_PIPELINES = ('pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml')
+STEP_IMAGE_TASKS = ('task-maven-build-test.yaml', 'task-maven-dependencies.yaml', 'task-maven-update.yaml')
+BROWSER_PIPELINES = ('pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml',
+                     'pipeline-maven-update-browser.yaml')
 # The dependency cache pipeline (issue #1057) pins the browser image on the
 # browser fill of each of its module slots.
 CACHE_PIPELINE_FILE, CACHE_PIPELINE_SLOTS = 'pipeline-maven-dependency-cache.yaml', 8

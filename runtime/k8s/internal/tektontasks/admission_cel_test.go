@@ -657,6 +657,19 @@ func TestCIAdmissionPoliciesLimitTheMavenUpdatePipelineToAdministrators(t *testi
 			t.Fatal("mutated maven-update run admitted:", name, got)
 		}
 	}
+	// The browser variant follows the same rules.
+	browser := plain(t, run)
+	browser["spec"].(map[string]any)["pipelineRef"] = map[string]any{"name": "ai-sdlc-maven-update-browser"}
+	if got := create(browser, "kubernetes-admin", "system:masters"); got != "admit" {
+		t.Fatal("the browser maven-update run is refused for an administrator", got)
+	}
+	if got := create(browser, controllerSA); got != "deny" {
+		t.Fatal("the browser maven-update run is admitted for a non-administrator", got)
+	}
+	browser["spec"].(map[string]any)["params"].([]any)[3].(map[string]any)["value"] = strings.Repeat("x", 4097)
+	if got := create(browser, "kubernetes-admin", "system:masters"); got != "deny" {
+		t.Fatal("an oversized plan is admitted on the browser variant", got)
+	}
 	// The repository manager settings stay limited to the overlay and
 	// maven-update pipelines.
 	settings := map[string]any{"name": "maven-settings", "configMap": map[string]any{"name": "ai-sdlc-maven-settings"}}

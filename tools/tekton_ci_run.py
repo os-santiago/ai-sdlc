@@ -11,7 +11,8 @@ Pipelines (installed by `./install.sh local --tekton-ci`, docs/operations/tekton
                       issue's maven-update marker, --marker-file or --plan) to
                       the current base-branch head and verify it with
                       mvn -B verify through the repository manager (cluster
-                      administrators; needs --repository-manager)
+                      administrators; needs --repository-manager); a
+                      "browser": true module runs its -browser pipeline
   dependency-audit    known vulnerabilities of an npm lockfile or Maven module
   maven-image         package one module offline and push its runtime image to
                       the delivery registry by digest (cluster administrators);
@@ -152,12 +153,17 @@ def validate_maven_args(values):
 # maven-update's verdict is Maven's exit code: a switch that ignores test
 # failures, skips tests or selects a subset would turn it green without the
 # tests (task-maven-update.yaml refuses the same switches).
-VERDICT_SWITCH = re.compile(r'.*(?:[Ff]ailure[Ii]gnore|failure\.ignore|[Ss]kip[Tt]ests|skipITs|maven\.test\.skip).*|-D(?:it\.)?test=.*')
+VERDICT_SWITCH = re.compile(r'.*(?:[Ff]ailure[Ii]gnore|failure\.ignore|[Ss]kip[Tt]ests|skipITs|maven\.test\.skip).*'
+                            r'|-D(?:it\.)?test=.*|-D(?:groups|excludedGroups|surefire\.includesFile|surefire\.excludesFile'
+                            r'|includesFile|excludesFile)=.*')
+# The catalog's reviewed Surefire/Failsafe split (docs/operations/tekton-ci.md):
+# Surefire runs every unit test and Failsafe every *IT, so no test is dropped.
+SPLIT_SWITCHES = ('-Dtest=!*IT', '-Dsurefire.failIfNoSpecifiedTests=false', '-Dfailsafe.failIfNoSpecifiedTests=false')
 
 
 def validate_update_maven_args(values):
     values = validate_maven_args(values)
-    if any(VERDICT_SWITCH.fullmatch(v) for v in values):
+    if any(v not in SPLIT_SWITCHES and VERDICT_SWITCH.fullmatch(v) for v in values):
         raise ValueError('maven-update Maven arguments must not ignore, skip or select tests')
     return values
 
@@ -374,14 +380,14 @@ def npm_lock_update(repository, revision, directory, mode, packages, registry_ur
                         [], directory)
 
 
-def maven_update_run(repository, revision, plan, services, maven_args):
+def maven_update_run(repository, revision, plan, services, maven_args, browser=False):
     """plan is the canonical plan JSON (update_plan); its module is the
     module the task edits and verifies. The repository's shared cache is a
     read-only tail; resolution goes through the repository manager settings."""
     module = json.loads(plan)['module']
     if update_plan(plan=plan) != plan:
         raise ValueError('The maven-update plan is not canonical')
-    return pipeline_run('ai-sdlc-maven-update', repository, revision,
+    return pipeline_run(browser_pipeline('ai-sdlc-maven-update', browser), repository, revision,
                         [{'name': 'module', 'value': validate_path(module)},
                          {'name': 'plan', 'value': plan},
                          {'name': 'services', 'value': validate_services(services)},
@@ -626,7 +632,7 @@ def render_from_args(args, project, browser=None):
         entry = module_entry(project, module, args.allow_unverified)
         services = args.services.split(',') if args.services else entry['services']
         maven_args = args.maven_arg if args.maven_arg is not None else entry['mavenArgs']
-        return maven_update_run(repository, args.revision, plan, services, maven_args)
+        return maven_update_run(repository, args.revision, plan, services, maven_args, bool(entry.get('browser', False)))
     entry = module_entry(project, args.module, args.allow_unverified) if project else None
     services = args.services.split(',') if args.services else (entry['services'] if entry else ['none'])
     maven_args = args.maven_arg if args.maven_arg is not None else (entry['mavenArgs'] if entry else [])

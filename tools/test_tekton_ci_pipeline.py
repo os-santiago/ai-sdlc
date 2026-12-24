@@ -266,12 +266,13 @@ class ManifestTests(unittest.TestCase):
         # defaults to the Maven image; only the -browser pipelines set it, to
         # the pinned Playwright image, and no pipeline lets a run set it.
         tasks, pipelines = by_kind('Task'), by_kind('Pipeline')
-        for name in ('maven-build-test', 'maven-dependencies'):
+        for name in ('maven-build-test', 'maven-dependencies', 'maven-update'):
             spec = tasks[name]['spec']
             param = next(p for p in spec['params'] if p['name'] == 'step-image')
             self.assertEqual((param['type'], param['default']), ('string', tekton.MAVEN_IMAGE), name)
             self.assertEqual([s['name'] for s in spec['steps'] if s['image'] == tekton.STEP_IMAGE_REFERENCE], ['maven'], name)
-            self.assertEqual({s['image'] for s in spec['steps'] if s['name'] != 'maven'}, {tekton.MAVEN_IMAGE}, name)
+            if name != 'maven-update':  # its edit and summarize steps run in the pinned Python image
+                self.assertEqual({s['image'] for s in spec['steps'] if s['name'] != 'maven'}, {tekton.MAVEN_IMAGE}, name)
             env = {e['name']: e['value'] for e in step(name, 'maven')['env']}
             self.assertEqual((env['PLAYWRIGHT_BROWSERS_PATH'], env['PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD']), ('/ms-playwright', '1'), name)
             # The Playwright driver and the Chromium profile go to /tmp.
@@ -284,10 +285,12 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(set_images, {('maven-build-test', tekton.BROWSER_IMAGE)})
             elif name in ('ai-sdlc-maven-dependencies-browser', CACHE_PIPELINE):
                 self.assertEqual(set_images, {('maven-dependencies', tekton.BROWSER_IMAGE)})
+            elif name == 'ai-sdlc-maven-update-browser':
+                self.assertEqual(set_images, {('maven-update', tekton.BROWSER_IMAGE)})
             else:
                 self.assertEqual(set_images, set(), name)
         # A browser pipeline is its plain pipeline plus the pinned image.
-        for plain in ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies'):
+        for plain in ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-maven-update'):
             browser = copy.deepcopy(pipelines[plain + '-browser'])
             for task in browser['spec']['tasks']:
                 task['params'] = [p for p in task.get('params', []) if p['name'] != 'step-image'] or task.get('params')
@@ -4267,8 +4270,7 @@ class MavenUpdateTaskTests(unittest.TestCase):
         # The same gate and test services as the other Maven tasks.
         self.assertEqual(steps['egress-gate'], step('maven-dependencies', 'egress-gate'))
         self.assertEqual(spec['sidecars'], by_kind('Task')['maven-dependencies']['spec']['sidecars'])
-        self.assertEqual(steps['maven']['image'], tekton.MAVEN_IMAGE, 'a pinned Maven image, no step-image parameter')
-        self.assertNotIn('step-image', {p['name'] for p in spec['params']})
+        self.assertEqual(steps['maven']['image'], tekton.STEP_IMAGE_REFERENCE, 'the reviewed step image (Maven, or the browser image)')
         self.assertEqual({w['name']: w.get('readOnly') for w in spec['workspaces']},
                          {'source': None, 'maven-cache': True, 'maven-settings': True})
         # No credential of any kind: no Secret volume, no valueFrom.
@@ -4390,11 +4392,33 @@ class MavenUpdateTaskTests(unittest.TestCase):
             self.assertIn('ai-sdlc-maven-settings', result.stderr)
             for bad in ('-Dmaven.test.failure.ignore=true', '-DtestFailureIgnore=true', '-DskipTests', '-DskipITs=true',
                         '-Dmaven.test.skip=true', '-Dtest=Only', '-Dit.test=Only', '-s/tmp/x.xml', '-o', '-fother.xml',
-                        '--settings=/x', '-Dmaven.repo.local=/x', 'verify', '-D$(id)', '-Da\nb'):
+                        '--settings=/x', '-Dmaven.repo.local=/x', 'verify', '-D$(id)', '-Da\nb', '-Dgroups=smoke',
+                        '-DexcludedGroups=slow', '-Dsurefire.excludesFile=x', '-Dtest=!*IT,!Other', '-Dtest=!*ITX'):
                 result, args, started = self.maven(directory, [bad])
                 self.assertEqual((result.returncode, args, started), (2, None, False), bad)
             result, args, _ = self.maven(directory, ['-Dx'] * 33)
             self.assertEqual((result.returncode, args), (2, None))
+            # The catalog's reviewed Surefire/Failsafe split is accepted as is.
+            split = ['-Dtest=!*IT', '-Dsurefire.failIfNoSpecifiedTests=false', '-Dfailsafe.failIfNoSpecifiedTests=false']
+            result, args, _ = self.maven(directory, split)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertLess(args.index('-Dtest=!*IT'), args.index('verify'))
+            # The root .mvn the launcher reads may not skip or ignore tests either.
+            Path(directory, 'source/.mvn').mkdir()
+            for name, text in (('maven.config', '-DskipTests=true\n'), ('jvm.config', '-Xmx1g -Dmaven.test.failure.ignore=true\n'),
+                               ('maven.config', '-Dgroups=fast\n')):
+                config = Path(directory, 'source/.mvn', name)
+                config.write_text(text)
+                result, args, started = self.maven(directory)
+                self.assertEqual((result.returncode, args, started), (2, None, False), (name, text))
+                config.write_text('-T 1C\n')  # control: an unrelated switch passes
+                result, args, _ = self.maven(directory)
+                self.assertEqual(result.returncode, 0, (name, result.stderr))
+                config.unlink()
+            Path(directory, 'source/.mvn/jvm.config').symlink_to('/etc/hostname')
+            result, args, _ = self.maven(directory)
+            self.assertEqual((result.returncode, args), (2, None))
+            Path(directory, 'source/.mvn/jvm.config').unlink()
             for module in ('../app', '/etc', 'app/../..', 'app\n../x', 'missing'):
                 result = self.unsafe_module(directory, module)
                 self.assertEqual(result.returncode, 2, module)
@@ -4417,7 +4441,7 @@ class MavenUpdateTaskTests(unittest.TestCase):
                'MODULE': module, 'SERVICES': 'none', 'MAVEN_SETTINGS_FILE': directory + '/settings/settings.xml'}
         return execute(script, env, directory + '/bin:')
 
-    def summarize(self, directory, edit, code=None, started=True, reports=(), log=''):
+    def summarize(self, directory, edit, code=None, started=True, reports=(), log='', child_reports=()):
         out = Path(directory, 'out')
         out.mkdir(exist_ok=True)
         out.joinpath('result.json').write_text(json.dumps(edit))
@@ -4431,6 +4455,11 @@ class MavenUpdateTaskTests(unittest.TestCase):
         surefire.mkdir(parents=True)
         for index, text in enumerate(reports):
             surefire.joinpath('TEST-%d.xml' % index).write_text(text)
+        child = Path(directory, 'source/child/target/failsafe-reports')
+        shutil.rmtree(Path(directory, 'source/child'), ignore_errors=True)
+        child.mkdir(parents=True)
+        for index, text in enumerate(child_reports):
+            child.joinpath('TEST-%d.xml' % index).write_text(text)
         script = isolated(step('maven-update', 'summarize')['script'], directory)
         result = run_python_step(script, {'OUTPUT': str(out), 'SOURCE': directory + '/source', 'MODULE': '.',
                                           'MAVEN_EXIT_CODE_PATH': directory + '/exit-code', 'RESULT': directory + '/summary'})
@@ -4469,6 +4498,16 @@ class MavenUpdateTaskTests(unittest.TestCase):
             self.assertEqual(summary['failingTests'], ['org.A.bad', 'org.B.boom'])
             self.assertEqual(summary['compilerErrors'], ['A.java:[12,5] cannot find symbol'])
             self.assertIs(summary['missingDependencies'], True)
+            # Reactor modules below an aggregator count too.
+            summary = self.summarize(directory, applied, code=1, reports=[report], child_reports=[report.replace('org.', 'kid.')])
+            self.assertEqual((summary['tests'], summary['reports']), (6, 2))
+            self.assertIn('kid.A.bad', summary['failingTests'])
+            # Coordinates are published whole (up to 201 characters), never cut.
+            long = dict(edit, coordinates='g' * 100 + ':' + 'a' * 100)
+            summary = self.summarize(directory, dict(applied, edits=[long]), code=0)
+            self.assertEqual((summary['edits'], summary['truncated']), ([long], False))
+            summary = self.summarize(directory, dict(applied, edits=[dict(edit, coordinates='x\u00e9')]), code=0)
+            self.assertEqual((summary['edits'], summary['truncated']), ([], True))
             # A zero exit without a Maven start is not a verdict.
             self.assertEqual(self.summarize(directory, applied, code=0, started=False)['mavenExitCode'], 255)
             self.assertEqual(self.summarize(directory, applied, code=None)['mavenExitCode'], 255)
@@ -4514,6 +4553,8 @@ class MavenUpdateRunToolTests(unittest.TestCase):
 
     def test_rendered_run_binds_the_read_only_cache_and_the_manager_settings(self):
         rendered = runner.maven_update_run('os-santiago/otel-example-quarkus', SHA, update_plan(), ['none'], [])
+        self.assertEqual(runner.maven_update_run('os-santiago/otel-example-quarkus', SHA, update_plan(), ['none'], [],
+                                                 browser=True)['spec']['pipelineRef'], {'name': 'ai-sdlc-maven-update-browser'})
         spec = rendered['spec']
         self.assertEqual(spec['pipelineRef'], {'name': 'ai-sdlc-maven-update'})
         self.assertEqual({p['name']: p['value'] for p in spec['params']}, {
@@ -4573,6 +4614,28 @@ class MavenUpdateRunToolTests(unittest.TestCase):
         self.assertEqual([c['spec']['pipelineRef']['name'] for c in created], ['ai-sdlc-maven-update'])
         self.assertIn({'name': 'revision', 'value': SHA}, created[0]['spec']['params'])
 
+    def test_browser_catalog_modules_run_the_browser_variant_with_their_reviewed_switches(self):
+        plan = update_plan('rest-villains')
+        created = []
+
+        def fake_run(argv, **kwargs):
+            if 'create' in argv:
+                created.append(json.loads(kwargs['input']))
+                return Mock(returncode=0, stdout=json.dumps({'metadata': {'name': 'run-1', 'namespace': 'ai-sdlc-ci'}}), stderr='')
+            return Mock(returncode=0, stdout='', stderr='')
+        with patch.object(runner, 'base_head', return_value=SHA), patch.object(runner, 'connect', return_value=['kubectl']), \
+                patch.object(runner, 'run', side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(runner.main(['maven-update', '--project', str(PROJECT), '--plan', plan]), 0)
+        spec = created[0]['spec']
+        params = {p['name']: p['value'] for p in spec['params']}
+        self.assertEqual(spec['pipelineRef'], {'name': 'ai-sdlc-maven-update-browser'})
+        self.assertEqual((params['module'], params['services']), ('rest-villains', 'postgres'))
+        self.assertEqual(params['maven-args'], json.loads(PROJECT.read_text())['modules']['rest-villains']['mavenArgs'])
+        for bad in (['-Dtest=!*IT,!UIResourceTests'], ['-Dgroups=fast'], ['-DexcludedGroups=slow']):
+            with self.assertRaises(ValueError, msg=bad):
+                runner.validate_update_maven_args(bad)
+
     def test_passes_only_when_the_plan_applied_and_maven_verified_it(self):
         observed = {'succeeded': True, 'commit': SHA, 'summary': {'applied': True, 'mavenExitCode': 0, 'refusal': None}}
         self.assertTrue(runner.passed(observed, SHA))
@@ -4584,13 +4647,14 @@ class MavenUpdateRunToolTests(unittest.TestCase):
 
     def test_admission_limits_the_pipeline_to_administrators_with_a_bounded_plan(self):
         rules = [v['expression'] for v in by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelineruns']['spec']['validations']]
-        mine = [r for r in rules if "'ai-sdlc-maven-update'" in r and 'pipelineRef.name !=' in r]
+        mine = [r for r in rules if r.startswith("!(object.spec.pipelineRef.name in ['ai-sdlc-maven-update', 'ai-sdlc-maven-update-browser'])")]
         self.assertEqual(len(mine), 2)
         self.assertIn("request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')", mine[0])
         self.assertNotIn('serviceaccount', mine[0], 'no controller identity until factory routing (#1570 stage 3)')
         self.assertIn("p.value.size() <= 4096", mine[1])
         workspaces = next(r for r in rules if "w.name == 'maven-settings'" in r)
-        self.assertIn("object.spec.pipelineRef.name in ['ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-update']", workspaces)
+        self.assertIn("object.spec.pipelineRef.name in ['ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-update', 'ai-sdlc-maven-update-browser']",
+                      workspaces)
 
 
 if __name__ == '__main__':

@@ -74,7 +74,8 @@ spec:
         has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) &&
         object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
                                          'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser',
-                                         'ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache', 'ai-sdlc-maven-update']
+                                         'ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache', 'ai-sdlc-maven-update',
+                                         'ai-sdlc-maven-update-browser']
       message: only the reviewed catalog pipelines may run
     # The maven step's image is a Task parameter that only the reviewed
     # Pipelines set (the -browser pipelines pin the Playwright image); a run
@@ -205,11 +206,11 @@ spec:
     # exactly one plan of at most 4096 printable ASCII characters, which the
     # task parses strictly (maven_update.parse_marker).
     - expression: >-
-        object.spec.pipelineRef.name != 'ai-sdlc-maven-update' ||
+        !(object.spec.pipelineRef.name in ['ai-sdlc-maven-update', 'ai-sdlc-maven-update-browser']) ||
         (request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') || request.userInfo.username in ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'])
-      message: only cluster administrators may run the maven-update pipeline
+      message: only cluster administrators may run the maven-update pipeline (and its browser variant)
     - expression: >-
-        object.spec.pipelineRef.name != 'ai-sdlc-maven-update' ||
+        !(object.spec.pipelineRef.name in ['ai-sdlc-maven-update', 'ai-sdlc-maven-update-browser']) ||
         (has(object.spec.params) &&
          object.spec.params.exists_one(p, has(p.name) && p.name == 'revision' && has(p.value) && type(p.value) == string &&
            p.value.matches('^[0-9a-f]{40}$')) &&
@@ -259,7 +260,7 @@ spec:
            object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay') ||
           (w.name == 'maven-settings' && w.all(k, k in ['name', 'configMap']) && w.configMap.all(k, k in ['name']) &&
            w.configMap.name == 'ai-sdlc-maven-settings' &&
-           object.spec.pipelineRef.name in ['ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-update']))
+           object.spec.pipelineRef.name in ['ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-update', 'ai-sdlc-maven-update-browser']))
       message: >-
         workspaces are a fresh source claim, a candidate ConfigMap, a repository cache (read-only except for
         maven-dependencies, which an administrator may also point at a deps-<key> verifier cache work claim, and the

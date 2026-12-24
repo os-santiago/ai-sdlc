@@ -123,6 +123,7 @@ and publishes `claim`.
 | `ai-sdlc-maven-dependency-overlay` | `dependency-overlay-claim` (prepare), `maven-dependency-overlay`, `dependency-overlay-claim` (seal) | the API server only (prepare, seal); the repository manager only (resolve) | no: release coordinates only ([candidate overlays](dependency-cache.md#candidate-overlays)) |
 | `ai-sdlc-maven-dependency-cache` | `dependency-overlay-claim` (prepare, kind `cache`), `source-checkout`, `maven-dependencies` per module slot (and its browser fill), `dependency-overlay-claim` (seal) | the API server only (prepare, seal); GitHub (checkout); the repository manager only (fills) | trusted base revision only ([automated refresh and seal](dependency-cache.md#automated-refresh-and-seal)) |
 | `ai-sdlc-maven-update` | `maven-update` (edit, then `mvn -B verify`) | the repository manager only | trusted base-branch head only, with the planned `pom.xml` edit (cluster administrators) |
+| `ai-sdlc-maven-update-browser` | `maven-update`, maven step in the pinned Playwright Java toolchain image | the repository manager only | as `ai-sdlc-maven-update`, for `"browser": true` modules |
 
 **Browser variants (`-browser`).** A module whose tests drive a browser (the
 Playwright `UIResourceTests` of quarkus-super-heroes) runs in the `-browser`
@@ -737,11 +738,19 @@ exactly in canonical form, and it must name the `module` parameter.
    pod. The repository's shared cache is mounted read-only as a
    local-repository tail, so no shared cache is ever written. `.mvn` is pinned
    to the checkout root. Switches that change settings, the POM, offline mode
-   or the local repository, or that ignore, skip or select tests, are refused.
+   or the local repository, or that ignore, skip or select tests (including
+   `-Dgroups` and `-DexcludedGroups`), are refused, in the arguments and in
+   the root `.mvn/maven.config` and `.mvn/jvm.config`. The one accepted
+   `-Dtest` is the catalog's Surefire/Failsafe split (`-Dtest=!*IT` with
+   `failIfNoSpecifiedTests=false`), under which every test still runs. A
+   `"browser": true` module runs `ai-sdlc-maven-update-browser`, whose maven
+   step uses the Playwright Java image, so its UI tests have Chromium.
 3. The summary carries `applied`, `refusal` and `reason`, the applied `edits`,
    `diffBytes` and `diffSHA256`, `mavenExitCode` (null when the edit was
-   refused), test counts, up to 10 failing test names, up to 5 compiler errors
-   and `missingDependencies`. It is trimmed to the termination message share
+   refused), test counts over the module and the reactor modules below it, up
+   to 10 failing test names, up to 5 compiler errors and
+   `missingDependencies`. Edit values are published whole or dropped, never
+   cut. It is trimmed to the termination message share
    of the pod's eight containers (`truncated`).
 
 The task holds no credential and publishes nothing. The candidate reaches
