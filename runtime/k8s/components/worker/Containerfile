@@ -39,7 +39,7 @@ RUN apk add --no-cache git
 # (`make containers SCC_ENGINE_PIN=<pin>` — see runtime/k8s/README.md).
 # init+fetch+checkout instead of `git clone --branch`: a bare SHA is a
 # valid fetch target but not a clone-able branch/tag name.
-ARG SCC_ENGINE_PIN=86badd578a73c30b898afd2687a55580af31d1b0
+ARG SCC_ENGINE_PIN=c095e13668f7fb68567525e37c71c1c1fc96fef7
 # Fail closed on anything but an immutable ref — the same check
 # this image build enforces. A mutable ref
 # (main, HEAD, …) would bake whatever lands upstream next into a
