@@ -677,11 +677,21 @@ serves. A repository rotation (epic #1639) keeps every `installation` option and
   - delivery options need a `delivery` section (`project_install.has_delivery`);
   - the dependency overlay needs `verification.dependencies.overlayPath`;
   - the cache fill and its warm run need `verification.dependencies` and `tekton.modules`;
-  - generator tools need `tekton.tools`;
+  - the generator tool budget is always kept as configured (#1689): the installer never lets a run change an
+    installed budget, so it stays installed for a target whose manifest has no `tekton.tools`, and that target's
+    generations are offered no tool (the installer accepts the budget without `tekton.tools` only in a rotation's
+    `--rotation-intent` run);
   - the vulnerability intake and external review repair are always dropped.
 
   A build bundle is refused. The derivation applies nothing; the audited rebind is `repository rotate`
   (#1643).
+- **Immutable options (#1689):** `candidate_install.INSTALLED_BOUNDS` (with `RUNTIME_CLASS_BOUND`) is the one
+  table of what no installer run changes in an installed execution configuration: the generation steps, time and
+  answer-token bounds, the model service, the generator tool budget, the model budget and the sandbox RuntimeClass,
+  each with the options that select it and the installer's refusal. `require_unchanged_tool_budget` checks that table.
+  A rule that would drop one of its options fails the module check, because each must be in a `keep` rule or be
+  `installation`-scoped. `ImmutableOptionContractTests` derives the refusals from the installer guard, so the two
+  cannot drift.
 - **Thin overlays:** `install_config.rotation_variant(config, target, manifest)` returns the
   LocalInstallation document, and `openshift_up.rotation_variant(config, target, manifest)` returns the
   openshift-beta configuration. The OpenShift overlay changes only the `install` section and removes
@@ -738,6 +748,21 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   checks the variant against the installer's own contract (`install_config.load`) before any effect; the OpenShift
   overlay checks it against up's validation (without the production role), the model requirement and
   `installer_args`, reading its configuration once.
+  Before any effect, the plan also compares the variant with what the installer treats as immutable (#1689). It
+  refuses `immutable-option-dropped` when the variant drops, adds or changes such an option compared with the
+  configuration. It refuses `installed-bound-differs` when the live execution ConfigMap holds a different value
+  than the installer run would select (`candidate_install.installed_bound_differences`). The selected values are
+  rendered by the installer's own functions (`budget_config`, `upstream_budget` over the model upstream document,
+  `set_tool_budget`) and compared field by field as the installer guard compares them. The options compared are
+  the run's effective arguments: the variant's, plus the immutable options passed through as installer arguments
+  (a local `-- --model-upstream F`). A model upstream document edited since the installation is therefore refused
+  here, not in phase 4. An omitted tool window on a Kata sandbox is checked in the installer's order: the computed
+  default's room first, then the recorded window. Phase 0 runs the same check again, and so does every `--resume`
+  whose installer run is still to come (phase 0 done, phase 5 not), so a mismatch stops the rotation before phase 3
+  re-scopes the credentials. After the installer run, no phase runs the installer again, so a resume is not
+  rechecked and an applied rotation is never stranded. Other installer-run refusals (storage class, model credential, image lock) still surface in
+  phase 4; the installer has no effect-free preflight mode for them yet, and the storage-class keep refusals are
+  not in the table.
   - Phase 0 (validate) changes nothing in the cluster. It checks the target name strictly and against the allowlist:
     the recorded home repository (`<state>/repository-home.json`, written once from the served repository) or
     `<home owner>/ai-sdlc-eval-*`. No input widens it. It refuses a source-reader Secret of another repository and
@@ -805,6 +830,18 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   now: one leaving an evaluation repository still disconnects it, also when it was interrupted before verify. `repository status` reports the served repository, the recorded home, an interrupted rotation, the
   newest finished rotations, and the database's newest connection records with the served repository's intake
   cursor and strandings; `./install.sh status` and `openshift status` include the local part.
+- **Intents written before #1689:** their plan drops `--generation-tool-calls` and `--generation-tool-seconds` for a
+  target without `tekton.tools`, so the installer refused phase 4 after phase 3 had re-scoped the credentials, and
+  `--abandon` does not apply. Such an intent resumes with its own token: `repository rotate --to B
+  --project-manifest F --resume --confirm <its full 64-character plan digest>` (the same inputs and drain flags as
+  its plan; `openshift repository rotate --config FILE ...` on OpenShift). An interrupted rotation is never
+  re-planned, so its plan and digest stay as confirmed. Before any phase runs, the resume corrects only its
+  variant. Every immutable option the plan dropped is restored with the configuration's value (the configuration
+  digest is the plan's). The variant document is derived again from the validated manifest, which must be
+  unchanged, and must equal the plan with those options restored. The live installation is checked against it.
+  The correction is recorded in the intent as `variantCorrection`, with the previous variant digest. The correction
+  is deterministic, so a crash part-way is corrected again on the next resume. The fixed derivation gives a new
+  plan, and so a new `--confirm` token, for the same inputs: a new rotation is planned again with `--plan`.
 - **Home-only options:** the vulnerability intake and external review options are dropped for every target but
   the recorded home; back home (`--restore`) they are kept, so the restored policy is the recorded one.
 - **Delivery never crosses repositories:** `install_rotation.rotation_variant(..., home)` drops every delivery
