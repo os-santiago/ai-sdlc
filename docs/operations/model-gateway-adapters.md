@@ -99,7 +99,34 @@ timed out, 25 minutes later. Three read-only checks now name it as
    seconds (or the document's `seconds`, if shorter), a total deadline that
    also cuts a body dripped slowly; a slow model that answers the streamed
    call only near the deadline is refused where the first request alone
-   passed. Like the gateway, it
+   passed.
+
+   *Bounded retry (#1696).* A probe that times out or loses its connection
+   (`timeout`, `connection-failed`) is attempted again inside the same
+   window, up to 3 attempts. Every attempt except the last stops waiting for an
+   upstream that has sent nothing 10 seconds before the window ends, so the
+   next one has room; when that would leave an attempt less than 5 seconds
+   (a document `seconds` under 15), there is one attempt with the whole
+   window. As soon as any response arrives (the status line of either
+   request, a 200 or an error), the attempt keeps the whole window, so a
+   slow but answering model passes as it did before this retry. A
+   retry waits 1 second, then 2, and starts only while at least 5 seconds of
+   the window remain after the wait. The last attempt ends at the window, so
+   the probe never runs longer than 30 seconds (or the document's
+   `seconds`). The trade-off: with the default window, an upstream that
+   sends no response at all for 20 seconds is attempted once more in the
+   remaining window instead of being waited for, and is refused if that
+   attempt also gets no answer; only a lost connection,
+   which fails fast, can use all 3 attempts. Every other class (an
+   HTTP answer, whose 429 and 5xx keep their own transient retry described
+   below, a refused connection, a name that does not resolve, TLS, an
+   invalid answer) is refused at once. When more than one attempt ran, the
+   refusal and `modelUpstreamProbe` list each attempt's outcome and seconds
+   in order, for example `timeout (2 attempts: timeout 20.0 s, timeout
+   8.9 s)`, and `seconds` is the last attempt's. `./install.sh plan` reports
+   the attempt bound as `attempts`.
+
+   Like the gateway, the probe
    uses no proxy and follows no redirect. HTTPS is verified against the host's
    system trust store. Only an HTTP 200 answer with a `choices` list passes.
    Anything else refuses the installation, for example:
@@ -135,7 +162,7 @@ timed out, 25 minutes later. Three read-only checks now name it as
    continues as before (the report records `probe-skipped-by-operator`).
    `./install.sh plan` sends no request. With `--model-upstream` it reports
    what `local` will do as `modelUpstream`: `probe: before-chart` (with its
-   window, and `credential: model-credential-file` when the document names the
+   window and attempt bound, and `credential: model-credential-file` when the document names the
    credential Secret) or `probe: skipped`.
 
 2. **Gateway exit reason.** When its five benchmark attempts fail, the gateway

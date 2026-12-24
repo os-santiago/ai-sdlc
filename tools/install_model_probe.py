@@ -15,7 +15,10 @@ configured model?":
   Both omit temperature when the document sets omitSamplingParameters, and
   a transient refusal (429, 502, 503, 504, 529) is retried with the
   gateway's own policy (runtime/k8s/tools/upstream_policy.py), its waits
-  excluded from the reported seconds (#1603, #1604). Before any request,
+  excluded from the reported seconds (#1603, #1604). A probe that times
+  out or loses its connection is attempted again inside the same window,
+  up to PROBE_ATTEMPTS attempts, each listed in the result (#1696). Before
+  any request,
   an https name is resolved and compared with the document's egress
   addresses (egress_check).
   Only a credential the operator passed to this process (--model-credential-file)
@@ -89,6 +92,28 @@ DOCS = 'docs/operations/model-gateway-adapters.md#model-upstream-availability'
 # ladder and the retry window are the gateway's (upstream_policy, issue
 # #1634).
 PROBE_RETRY_MIN_SECONDS = 5
+# A whole probe (both requests) that times out or loses its connection is
+# attempted again inside the same window (#1696): a provider that answers a
+# bare request slowly or drops one connection must not refuse an install,
+# or extend a repository rotation's outage, on its first slow answer. Up to
+# PROBE_ATTEMPTS attempts; every attempt but the last stops waiting for an
+# upstream that has sent nothing PROBE_ATTEMPT_RESERVE_SECONDS before the
+# window ends, so the next one has room (once any response arrives, the
+# attempt keeps the whole window), unless that would leave it less than
+# PROBE_ATTEMPT_MIN_SECONDS (a short window then gets one attempt, the
+# whole window). The wait before
+# retry n is PROBE_BACKOFF_SECONDS[n - 1], and a retry starts only while
+# PROBE_ATTEMPT_MIN_SECONDS of the window remain after it. Every other
+# class (an HTTP answer, a refused connection, a name that does not
+# resolve, TLS, an invalid answer) is refused at once, as before: it is not
+# a transient slowness. The last attempt still ends at the window, so the
+# probe never takes longer than before, and a provider that stays slow or
+# down is still refused with model-upstream-unavailable.
+PROBE_ATTEMPTS = 3
+PROBE_RETRY_CLASSES = frozenset({'timeout', 'connection-failed'})
+PROBE_ATTEMPT_RESERVE_SECONDS = 10
+PROBE_ATTEMPT_MIN_SECONDS = 5
+PROBE_BACKOFF_SECONDS = (1, 2)
 
 
 def _sampling(request, omit_sampling):
@@ -305,21 +330,74 @@ def _refusal(code, body, credential, seconds, spent):
     return _result('unavailable', 'http-status', seconds, httpStatus=code, message=message, **retried)
 
 
-def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=time.monotonic):
-    """``_probe`` under one total deadline for both requests: the socket
-    timeout bounds each wait, not a body dripped a byte at a time, so the
-    exchange runs in a daemon thread that is abandoned (reported as a
-    timeout) at the deadline. The timeout keeps the retry accounting spent
-    so far, its waits excluded from seconds as in every other result."""
+def probe(upstream, credential=None, seconds=None, opener=None, clock=time.monotonic):
+    """The probe within min(seconds, the upstream's window), PROBE_SECONDS by
+    default (read when called), as up to PROBE_ATTEMPTS bounded attempts
+    (#1696): an attempt that ends in a PROBE_RETRY_CLASSES class is attempted
+    again after its backoff while the window leaves room (see
+    PROBE_ATTEMPTS); any other result, or the last attempt's, is the
+    probe's. The total never exceeds the window. When more than one attempt
+    ran, the result lists them in order (attempts: [{'outcome': 'reachable'
+    or the error class, 'seconds': ...}, ...]) and seconds is the last
+    attempt's, so a refusal names each attempt's latency and outcome."""
+    seconds = PROBE_SECONDS if seconds is None else seconds
     limit = max(1, min(int(seconds), int(upstream.get('seconds') or seconds)))
+    deadline = time.monotonic() + limit
+    attempts = []
+    while True:
+        remaining = deadline - time.monotonic()
+        # The first attempt is judged on the whole window, not on what is
+        # left of it a moment later: a window of exactly the reserve plus the
+        # minimum keeps its retry.
+        room = limit if not attempts else remaining
+        final = (len(attempts) + 1 >= PROBE_ATTEMPTS
+                 or room - PROBE_ATTEMPT_RESERVE_SECONDS < PROBE_ATTEMPT_MIN_SECONDS)
+        budget = remaining if final else remaining - PROBE_ATTEMPT_RESERVE_SECONDS
+        result = _attempt(upstream, credential, max(budget, 0.001), deadline, opener, clock)
+        attempts.append({'outcome': result.get('errorClass') or result['status'],
+                         'seconds': result.get('seconds', 0.0)})
+        if final or result['status'] == 'reachable' or result.get('errorClass') not in PROBE_RETRY_CLASSES:
+            break
+        backoff = PROBE_BACKOFF_SECONDS[min(len(attempts), len(PROBE_BACKOFF_SECONDS)) - 1]
+        if deadline - time.monotonic() - backoff < PROBE_ATTEMPT_MIN_SECONDS:
+            break
+        time.sleep(backoff)
+        if deadline - time.monotonic() < PROBE_ATTEMPT_MIN_SECONDS:
+            break  # the wait overran: no attempt starts with less than the minimum
+    if len(attempts) > 1:
+        result = dict(result, attempts=attempts)
+    return result
+
+
+def _attempt(upstream, credential, budget, deadline, opener, clock):
+    """One attempt: ``_probe`` within the window (until deadline, a
+    time.monotonic value), watched for budget seconds. The socket timeout
+    bounds each wait, not a body dripped a byte at a time, so the exchange
+    runs in a daemon thread that is abandoned (reported as a timeout) when
+    the watch ends. An attempt whose upstream has answered (the status line
+    of any response, a 200 or an error, of either request) is watched to the
+    window's end instead: the budget bounds only an upstream that has sent
+    nothing yet, never a slow but answering model, a known refusal or the
+    gateway's transient retry, which keep the whole window as before #1696. The timeout keeps the retry
+    accounting spent so far, its waits excluded from seconds as in every
+    other result. An abandoned attempt starts no request after its watchdog
+    gave up, except one whose open had already passed the cancellation check
+    (a narrow race; its result is never read). A request already in flight
+    is not interrupted: its connection closes at its socket timeout, or
+    later while the upstream keeps sending a byte within each timeout; the
+    probe's result and its window are unaffected."""
     outcome = []
     started = clock()
     spent = _Spent()
     worker = threading.Thread(
-        target=lambda: outcome.append(_probe(upstream, credential, limit, opener, clock, spent)), daemon=True)
+        target=lambda: outcome.append(_probe(upstream, credential, max(deadline - time.monotonic(), 0.001), opener,
+                                             clock, spent)), daemon=True)
     worker.start()
-    worker.join(limit + 1)
+    worker.join(budget)
+    if not outcome and spent.answered.is_set():
+        worker.join(max(deadline - time.monotonic(), 0.0))
     if not outcome:
+        spent.cancelled.set()
         return _result('unavailable', 'timeout', max(clock() - started - spent.waited, 0.0), **spent.fields())
     return outcome[0]
 
@@ -331,6 +409,10 @@ class _Refused(Exception):
     def __init__(self, code, body, after):
         super().__init__('upstream refused')
         self.code, self.body, self.after = code, body, after
+
+
+class _Abandoned(Exception):
+    """The watchdog gave up on this attempt: its result is never read."""
 
 
 def _transient(error):
@@ -348,6 +430,15 @@ class _Spent:
 
     def __init__(self):
         self.calls = []
+        # Set when the watchdog abandons the attempt: no further request.
+        self.cancelled = threading.Event()
+        # Set as soon as any response's status line arrives (a 200 or an
+        # error), before its body is read: the attempt is then watched to the
+        # window's end, so a slow but answering model passes as before and a
+        # known refusal (a transient one under its retry, or a 401) is
+        # reported as itself, never as a timeout that is sent again. Only an
+        # upstream that has sent nothing yet is cut at the attempt budget.
+        self.answered = threading.Event()
 
     def attempts(self):
         """A new upstream_policy.Attempts, counted from now on."""
@@ -380,11 +471,19 @@ def _exchange(opener, request, upstream, deadline, read, spent):
     connection-level failure is not retried: at install a wrong address or
     name must be named at once. Raises _Refused for an HTTP error answer."""
     def call(budget):
+        handler = opener or _opener(upstream)
+        if spent.cancelled.is_set():
+            raise _Abandoned()
         try:
-            with (opener or _opener(upstream)).open(request, timeout=budget) as response:
+            with handler.open(request, timeout=budget) as response:
+                # The status line arrived: the upstream is answering, so the
+                # attempt keeps the whole window while the body is read and
+                # for the second request (a slow but healthy model).
+                spent.answered.set()
                 return read(response)
         except urllib.error.HTTPError as error:
             code = error.code if type(error.code) is int else 0
+            spent.answered.set()
             raise _Refused(code, _error_body(error), upstream_policy.retry_after(error.headers)) from None
     result, _ = upstream_policy.call_with_retries(
         call, max(deadline - time.monotonic(), 0.001), True, PROBE_RETRY_MIN_SECONDS, _transient, _pause,
@@ -694,6 +793,9 @@ def describe(result):
     if result.get('retries') or result.get('retryWaitSeconds'):
         line += ' (after %d transient retries, %.1f s waited)' % (result.get('retries', 0),
                                                                     result.get('retryWaitSeconds', 0))
+    if result.get('attempts'):
+        line += ' (%d attempts: %s)' % (len(result['attempts']), ', '.join(
+            '%s %.1f s' % (attempt['outcome'], attempt['seconds']) for attempt in result['attempts']))
     return line
 
 
@@ -849,7 +951,8 @@ def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=N
                          + '; the model gateways would fail their startup benchmark and the rollout would time out. '
                          'Fix the upstream or select another model (' + DOCS + '), or pass ' + SKIP_OPTION
                          + ' when this host cannot reach an upstream the cluster can')
-    return dict(base, result='reachable', **{k: result[k] for k in ('httpStatus', 'seconds', 'retries', 'retryWaitSeconds')
+    return dict(base, result='reachable', **{k: result[k] for k in ('httpStatus', 'seconds', 'retries', 'retryWaitSeconds',
+                                                                    'attempts')
                                              if k in result})
 
 
@@ -862,7 +965,8 @@ def plan_report(gateway_values, skip):
         report['caBundle'] = install_model_upstream_ca.report(upstream['caBundle'])
     if skip:
         return dict(report, probe='skipped', reason='probe-skipped-by-operator')
-    report.update(probe='before-chart', seconds=min(PROBE_SECONDS, int(upstream.get('seconds') or PROBE_SECONDS)))
+    report.update(probe='before-chart', seconds=min(PROBE_SECONDS, int(upstream.get('seconds') or PROBE_SECONDS)),
+                  attempts=PROBE_ATTEMPTS)
     if needs_credential:
         # plan takes no credential: local sends --model-credential-file, and
         # without it skips the probe (CREDENTIAL_UNAVAILABLE).
