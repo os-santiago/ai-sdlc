@@ -18,10 +18,22 @@ reuses): each ``FROM`` instruction after joining continuations, with the
 file's escape directive. ``FROM`` names a literal image, an earlier stage
 (``AS name``, case-insensitive), ``scratch``, or a single ``$VAR``/``${VAR}``
 whose global ``ARG`` declares one literal default; that default is checked
-as the image. Anything else is refused as an unsupported expression rather
-than expanded (fail closed). An independent backstop also reports any
-physical line that starts like ``FROM`` with a reference carrying a digest
-but no tag, whatever the logical parsing decided.
+as the image. ``COPY --from=`` and ``RUN --mount=...,from=`` pull an image
+too unless they name an earlier stage (or its index), so the same pin applies
+to them. Anything else is refused as an unsupported expression rather than
+expanded (fail closed). An independent backstop also reports any physical
+line that starts like ``FROM`` with a reference carrying a digest but no
+tag, whatever the logical parsing decided.
+
+Stage aliases need more care than findings. check_distroless reads heredoc
+bodies as instructions, which only costs it a false positive, but here a
+``FROM x AS name`` line in text the builder does not read as an instruction
+would register ``name`` and let a later ``FROM name`` (an unpinned image pull)
+pass. The same happens after a line ending in a doubled escape, which podman
+continues and BuildKit does not. So any instruction containing ``<<`` (a
+heredoc opener) and any line ending in a doubled escape is refused, and no
+alias declared after it is trusted: later stage references are checked as
+images.
 
 Exceptions live in .github/base-image-pin-allowlist.txt, one per line:
 ``<file>:<image expression>  # reason``. An entry that no longer matches a
@@ -53,6 +65,7 @@ PINNED = re.compile(r'(?P<name>%s?%s(?:/%s)*):(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]
 DIGEST = re.compile(r'@sha256:[0-9a-f]{64}$')
 PHYSICAL_STAGE = re.compile(r'(?i)\s*FROM(?:\s+--\S+)*\s+(\S+)')
 UNSUPPORTED = 'unsupported FROM expression; use a literal image or a single ${VAR} with one literal global ARG default'
+UNSUPPORTED_SOURCE = 'unsupported --from/--mount source; name an earlier stage or a literal pinned image'
 FIX = '; pin it as <image>:<tag>@sha256:<digest> (issue #1699)'
 
 
@@ -77,33 +90,93 @@ def problem(image):
     return '%s is not a valid <image>:<tag>@sha256:<digest> reference%s' % (image, FIX)
 
 
+HEREDOC = 'heredoc instruction; its body is not read here and could declare a stage alias (refused, issue #1699)'
+DOUBLE_ESCAPE = ('line ends in a doubled escape; podman continues the line and BuildKit does not, so the '
+                 'stages are uncertain (refused, issue #1699)')
+SOURCE_FLAG = re.compile(r'(?i)\s*(COPY|ADD|RUN)\s')
+
+
+def _stage_source(value, stages, stage_count):
+    """For a --from value: None when it names an earlier stage, else (image or None when refused)."""
+    if value.lower() in stages or (value.isdigit() and int(value) < stage_count - 1):
+        return None
+    if not LITERAL.fullmatch(value):  # no expansion, quote or escape; not empty
+        return (None,)
+    return (value,)
+
+
+def _sources(line, stages, stage_count):
+    """(expression, image or None) for each COPY --from / RUN --mount from= that names no earlier stage."""
+    words = line.split()
+    for word in words[1:]:
+        if not word.startswith('--'):
+            break
+        flag, eq, value = word.partition('=')
+        flag = flag.lower()
+        if flag == '--from':
+            values = [value] if eq else ['']
+        elif flag == '--mount':
+            if '"' in value or "'" in value:
+                if 'from' in value.lower():
+                    yield word, None
+                continue
+            values = [field.partition('=')[2] for field in value.split(',')
+                      if field.partition('=')[0].strip().lower() == 'from']
+        else:
+            continue
+        for item in values:
+            source = _stage_source(item, stages, stage_count)
+            if source is not None:
+                yield word, source[0]
+
+
 def bases(text):
-    """(line, expression, image, ARG name or None) for each FROM that names no
-    earlier stage, as BuildKit reads it. ``image`` is the literal image or the
-    ARG default it expands to, or None when the expression is refused."""
+    """(line, expression, image, ARG name or None, refusal or None) for each
+    image a build pulls by name, as BuildKit reads it: every FROM that names no
+    earlier stage, and every COPY --from / RUN --mount from= that names no
+    earlier stage. ``image`` is the literal image or the ARG default it expands
+    to, or None when the instruction is refused, with ``refusal`` saying why.
+
+    Heredoc bodies and doubled-escape line endings are not modelled, and text
+    there could declare a stage alias that hides a real image pull. Such input
+    is refused, and from that point no alias is trusted any more: later stage
+    references are checked as images (fail closed)."""
     lines = text.lstrip('\ufeff').splitlines()
     escape = escape_character(lines)
-    arguments, stages, global_scope = {}, {'scratch'}, True
+    doubled = [number for number, raw in enumerate(lines, 1) if raw.rstrip().endswith(escape * 2)]
+    for number in doubled:
+        yield number, lines[number - 1].strip(), None, None, DOUBLE_ESCAPE
+    arguments, stages, global_scope, stage_count = {}, {'scratch'}, True, 0
+    frozen = False
     for start, line in instructions(lines, escape):
+        if doubled and start > doubled[0]:
+            frozen = True
+        if '<<' in line and not line.lstrip().startswith('#'):
+            yield start, line.strip(), None, None, HEREDOC
+            frozen = True
+            continue
         stage = STAGE.fullmatch(line.strip())
         if stage:
             global_scope = False
+            stage_count += 1
             image = stage[1]
             alias = re.search(r'(?i)\s+AS\s+(\S+)$', line.strip())
             variable = VARIABLE.fullmatch(image)
             if variable:
                 name = variable[1] or variable[2]
-                yield start, image, arguments.get(name), name
+                value = arguments.get(name)
+                yield start, image, value, name, None if value else UNSUPPORTED
             elif escape in image or not LITERAL.fullmatch(image):
-                yield start, image, None, None
+                yield start, image, None, None, UNSUPPORTED
             elif image.lower() not in stages:
-                yield start, image, image, None
-            if alias:
+                yield start, image, image, None, None
+            if alias and not frozen:
                 stages.add(alias[1].lower())
         elif re.match(r'(?i)\s*FROM(?:\s|$)', line):
             # Whitespace or quoting inside the expression defeats the one-word grammar.
             global_scope = False
-            yield start, line.strip()[4:].strip(), None, None
+            stage_count += 1
+            yield start, line.strip()[4:].strip(), None, None, UNSUPPORTED
         elif re.match(r'(?i)\s*ARG\s', line) and global_scope:
             try:
                 for name, value, literal in defaults(line.split(None, 1)[1], escape):
@@ -111,14 +184,17 @@ def bases(text):
                     arguments[name] = value if literal and value and name not in arguments else None
             except ValueError:
                 # An unterminated quote could hide a default. Fail closed.
-                yield start, line.strip(), None, None
+                yield start, line.strip(), None, None, UNSUPPORTED
+        elif SOURCE_FLAG.match(line):
+            for expression, image in _sources(line.strip(), stages, stage_count):
+                yield start, expression, image, None, None if image else UNSUPPORTED_SOURCE
 
 
 def _logical(text):
-    """(line, expression, message) for each unacceptable FROM."""
-    for start, expression, image, argument in bases(text):
+    """(line, expression, message) for each unacceptable image reference."""
+    for start, expression, image, argument, refusal in bases(text):
         if image is None:
-            yield start, expression, UNSUPPORTED
+            yield start, expression, refusal
             continue
         reason = problem(image)
         if reason:

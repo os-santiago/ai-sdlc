@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -159,6 +160,124 @@ class Rules(unittest.TestCase):
         self.assertEqual(lines('FROM %s\nRUN true \\\nFROM %s\n' % (GOLANG, PLAYWRIGHT_DIGEST_ONLY)), [3])
 
 
+# Inputs where text the builder does not read as an instruction would declare a
+# stage alias (audit of #1701). Each builder verdict was recorded with the
+# real builders, not with dockerfile-parse, which shares the blind spot:
+# BuildKit's frontend parser (github.com/moby/buildkit v0.26.2,
+# parser.Parse + instructions.Parse) and podman 4.9.3 (buildah/imagebuilder),
+# `podman build --pull=never`. "image" means the builder pulls the name.
+HEREDOC_ALIAS = 'FROM scratch AS a\nRUN <<EOF\nFROM scratch AS tools\nEOF\nFROM tools\n'
+# BuildKit: 2 stages, the last FROM tools is an image. podman 4.9.3 has no
+# heredoc support ("Unknown instruction: EOF").
+HEREDOC_CONTROL = 'FROM scratch AS a\nFROM scratch AS tools\nFROM tools\n'
+# BuildKit: 3 stages, tools is a stage. podman: builds.
+DOUBLE_ESCAPE_ALIAS = 'FROM scratch AS a\nRUN echo \\\\\nFROM scratch AS evil\nFROM evil\n'
+# podman: "creating build container: evil: image not known" (it continues the
+# line and swallows the alias). BuildKit: 3 stages, evil is a stage. The
+# builders disagree, so the lint refuses.
+SINGLE_ESCAPE_ALIAS = 'FROM scratch AS a\nRUN echo \\\nFROM scratch AS evil\nFROM evil\n'
+# Both builders: evil is an image (the continuation swallows the alias line).
+COPY_FROM_IMAGE = 'FROM scratch AS a\nCOPY --from=tools /x /x\n'
+# BuildKit: COPY --from=tools is an image. podman: "COPY --from=tools: no stage or image found".
+COPY_FROM_STAGE = 'FROM scratch AS tools\nFROM scratch\nCOPY --from=tools /x /x\n'
+# BuildKit: tools is a stage. podman: resolves the stage (then fails on the missing /x).
+MOUNT_FROM_IMAGE = 'FROM scratch AS a\nRUN --mount=type=bind,from=tools,target=/m true\n'
+# BuildKit: the mount source tools is an image. podman: "from=tools: no stage or image found".
+
+
+class AliasesOutsideInstructions(unittest.TestCase):
+    def test_heredoc_is_refused_and_later_aliases_are_not_trusted(self):
+        found = list(lint.findings(HEREDOC_ALIAS))
+        self.assertIn((2, 'RUN <<EOF', lint.HEREDOC), found)
+        # The alias in the body is not trusted: FROM tools is checked as an image.
+        self.assertTrue(any(number == 5 and 'no @sha256 digest' in message for number, _, message in found), found)
+        self.assertEqual(messages(HEREDOC_CONTROL), [])
+
+    def test_heredoc_spellings_are_refused(self):
+        for opener in ('RUN <<-EOT', 'RUN <<"EOF"', "COPY <<'X' /x", 'run cat <<EOF', 'ADD <<A <<B /'):
+            with self.subTest(opener=opener):
+                text = 'FROM %s AS a\n%s\nbody\nEOF\n' % (GOLANG, opener)
+                self.assertIn(lint.HEREDOC, messages(text))
+
+    def test_aliases_before_a_refusal_stay_trusted(self):
+        text = 'FROM %s AS build\nRUN <<EOF\nx\nEOF\nFROM build\n' % GOLANG
+        self.assertEqual(messages(text), [lint.HEREDOC])
+        text = 'FROM %s AS build\nRUN echo \\\\\nFROM build\n' % GOLANG
+        self.assertEqual(messages(text), [lint.DOUBLE_ESCAPE])
+
+    def test_heredoc_line_declares_nothing(self):
+        # An ARG default on the heredoc line itself is not trusted either.
+        found = messages('ARG BASE=%s <<EOF\nEOF\nFROM ${BASE}\n' % GOLANG)
+        self.assertIn(lint.HEREDOC, found)
+        self.assertIn(lint.UNSUPPORTED, found)
+
+    def test_doubled_escape_is_refused_and_later_aliases_are_not_trusted(self):
+        found = list(lint.findings(DOUBLE_ESCAPE_ALIAS))
+        self.assertIn((2, 'RUN echo \\\\', lint.DOUBLE_ESCAPE), found)
+        self.assertTrue(any(number == 4 and 'no @sha256 digest' in message for number, _, message in found), found)
+        # With the escape directive, a doubled backtick is the same case.
+        self.assertIn(lint.DOUBLE_ESCAPE, messages('# escape=`\nFROM scratch AS a\nRUN echo ``\nFROM scratch AS e\n'))
+
+    def test_single_escape_continuation_swallows_the_alias(self):
+        self.assertEqual(lines(SINGLE_ESCAPE_ALIAS), [4])
+
+    def test_copy_and_mount_sources(self):
+        self.assertEqual(lines(COPY_FROM_IMAGE), [2])
+        self.assertEqual(lines(MOUNT_FROM_IMAGE), [2])
+        self.assertEqual(messages(COPY_FROM_STAGE), [])
+        ok = 'FROM %s AS b\nFROM scratch\n' % GOLANG
+        for instruction in ('COPY --from=b /x /x', 'COPY --from=B /x /x', 'COPY --from=0 /x /x',
+                            'COPY --link --from=%s /x /x' % GOLANG, 'COPY --chown=1 /x /x', 'COPY a b',
+                            'RUN --mount=type=bind,from=b,target=/m true', 'RUN --mount=type=cache,target=/c true',
+                            'RUN true --from=x'):
+            with self.subTest(instruction=instruction):
+                self.assertEqual(messages(ok + instruction + '\n'), [])
+        for instruction, reason in (('COPY --from=1 /x /x', 'no @sha256 digest'),  # the current stage
+                                    ('COPY --from=later /x /x', 'no @sha256 digest'),
+                                    ('COPY --from=golang' + D + ' /x /x', 'digest only'),
+                                    ('ADD --from=tools /x /x', 'no @sha256 digest'),
+                                    ('COPY --from=$X /x /x', 'unsupported'),
+                                    ('COPY --from /x /x', 'unsupported'),
+                                    ('RUN --mount=type=bind,from=tools true', 'no @sha256 digest'),
+                                    # BuildKit lower-cases mount keys.
+                                    ('RUN --mount=type=bind,source=/s,FROM=tools true', 'no @sha256 digest'),
+                                    ('RUN --mount="type=bind,from=b" true', 'unsupported')):
+            with self.subTest(instruction=instruction):
+                found = messages(ok + instruction + '\n')
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(reason, found[0])
+
+
+class RealBuilder(unittest.TestCase):
+    """podman decides which names are images; the lint must flag every one (#1701 audit)."""
+
+    def setUp(self):
+        if not shutil.which('podman'):
+            if os.environ.get('BASE_IMAGE_PIN_BUILDER') == 'required':
+                self.fail('podman is required (BASE_IMAGE_PIN_BUILDER=required)')
+            self.skipTest('podman is not installed')
+
+    def pulls_an_image(self, text):
+        """Whether podman, offline, fails because a name is neither a stage nor a local image."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'Containerfile'
+            path.write_text(text)
+            result = subprocess.run(['podman', 'build', '--pull=never', '-q', '-f', str(path), directory],
+                                    capture_output=True, text=True, timeout=120)
+        return bool(re.search(r'image not known|no stage or image found', result.stdout + result.stderr))
+
+    def test_lint_flags_every_name_podman_pulls(self):
+        for name, text in (('double escape', DOUBLE_ESCAPE_ALIAS), ('single escape', SINGLE_ESCAPE_ALIAS),
+                           ('copy from', COPY_FROM_IMAGE), ('mount from', MOUNT_FROM_IMAGE)):
+            with self.subTest(name=name):
+                self.assertTrue(self.pulls_an_image(text), 'podman resolved every name as a stage')
+                self.assertTrue(messages(text))
+        for name, text in (('stage control', HEREDOC_CONTROL), ('copy stage control', COPY_FROM_STAGE)):
+            with self.subTest(name=name):
+                self.assertFalse(self.pulls_an_image(text))
+                self.assertEqual(messages(text), [])
+
+
 class Allowlist(unittest.TestCase):
     def test_entry_exempts_and_unused_entry_fails(self):
         files = {'a/Containerfile.j2': 'FROM {{ base }}\n', 'b/Dockerfile': 'FROM %s\n' % GOLANG}
@@ -233,11 +352,11 @@ class ReferenceParser(unittest.TestCase):
         for source in corpus:
             for text in mutations(source):
                 resolved = list(lint.bases(text))
-                if any(image is None for _, _, image, _ in resolved):
+                if any(image is None for _, _, image, _, _ in resolved):
                     refused += 1  # the lint refuses (fails closed); nothing to compare
                     continue
                 compared += 1
-                ours = [image for _, _, image, _ in resolved]
+                ours = [image for _, expression, image, _, _ in resolved if not expression.startswith('--')]
                 self.assertEqual(ours, self.oracle(text), text)
                 verdict = [image for image in ours if lint.problem(image)]
                 self.assertEqual(verdict, [image for image in self.oracle(text) if lint.problem(image)])
