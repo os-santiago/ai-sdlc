@@ -237,8 +237,8 @@ func (c *Client) readRuntimeClass(ctx context.Context, name string) (RuntimeClas
 		return RuntimeClassAdmission{}, classFailure(RuntimeClassConfiguration)
 	}
 	req.Header.Set("Accept", "application/json")
-	if c.config.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.config.BearerToken)
+	if token := c.bearer(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := c.http.Do(req)
 	if err != nil {

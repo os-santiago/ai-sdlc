@@ -96,7 +96,7 @@ func main() {
 		if err != nil {
 			return nil, err
 		}
-		return podtransport.NewClient(podtransport.Config{APIServer: "https://kubernetes.default.svc", CA: ca, BearerToken: string(token)})
+		return podtransport.NewClient(podtransport.Config{APIServer: "https://kubernetes.default.svc", CA: ca, BearerToken: string(token), TokenFile: "/var/run/ai-sdlc/kubernetes/token"})
 	}
 	// Verification and reviewer pods run only in the installed sandbox
 	// RuntimeClass. Without it the verifier is not ready; each poll repeats the

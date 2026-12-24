@@ -127,6 +127,10 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 			elapsed, deadline = d.elapsed(request, started), d.window
 		}
 		status, text, passed = 504, toolTimeoutText(call, timeout.PipelineRun, elapsed, deadline, timeout.Unconfirmed), false
+		seen := timeout.Observations
+		readLog("generator tool run timed out: sequence=%d elapsedSeconds=%d budgetSeconds=%d reads=%d readFailures=%d lastReadFailure=%s lastCondition=%s cancellation=%s",
+			request.Sequence, int64(elapsed/time.Second), int64(deadline/time.Second), seen.Reads, seen.ReadFailures, orNone(seen.LastFailure), orNone(seen.LastCondition),
+			map[bool]string{true: "unconfirmed", false: "requested"}[timeout.Unconfirmed])
 	} else if err != nil {
 		status, text = toolFailure(err)
 		passed = false
@@ -134,12 +138,28 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 	response := modelmailbox.Envelope{Version: modelmailbox.Version, Kind: "tool-response", Attempt: request.Attempt, PodUID: request.PodUID,
 		Sequence: request.Sequence, RequestSHA256: request.RequestSHA256, ExpiresAt: request.ExpiresAt, Status: status, Payload: toolPayload(text, passed)}
 	if err := d.session.PublishToolResponse(ctx, response); err != nil && !errors.Is(err, podtransport.ErrToolNotPending) {
+		// The step is a fixed name (helper-transport, helper-exit-<code>,
+		// receipt), never the error's text (#1703).
+		step := "unclassified"
+		var staged interface{ PublicationStage() string }
+		if errors.As(err, &staged) {
+			step = staged.PublicationStage()
+		}
+		readLog("generator tool answer not published: sequence=%d status=%d step=%s", request.Sequence, status, step)
 		return driveStop{"execution-tool-publish"}
 	}
 	// A call no longer pending already ended for the generator (504).
 	d.previous = request
 	d.previous.Payload = append([]byte(nil), request.Payload...)
 	return nil
+}
+
+// orNone is value, or "none" when it is empty.
+func orNone(value string) string {
+	if value == "" {
+		return "none"
+	}
+	return value
 }
 
 // watchAuthority rechecks authority while a tool runs and cancels the run
