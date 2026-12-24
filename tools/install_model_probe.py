@@ -96,10 +96,12 @@ PROBE_RETRY_MIN_SECONDS = 5
 # attempted again inside the same window (#1696): a provider that answers a
 # bare request slowly or drops one connection must not refuse an install,
 # or extend a repository rotation's outage, on its first slow answer. Up to
-# PROBE_ATTEMPTS attempts; every attempt but the last ends
-# PROBE_ATTEMPT_RESERVE_SECONDS before the window does, so the next one has
-# room, unless that would leave it less than PROBE_ATTEMPT_MIN_SECONDS (a
-# short window then gets one attempt, the whole window). The wait before
+# PROBE_ATTEMPTS attempts; every attempt but the last stops waiting for an
+# upstream that has sent nothing PROBE_ATTEMPT_RESERVE_SECONDS before the
+# window ends, so the next one has room (once any response arrives, the
+# attempt keeps the whole window), unless that would leave it less than
+# PROBE_ATTEMPT_MIN_SECONDS (a short window then gets one attempt, the
+# whole window). The wait before
 # retry n is PROBE_BACKOFF_SECONDS[n - 1], and a retry starts only while
 # PROBE_ATTEMPT_MIN_SECONDS of the window remain after it. Every other
 # class (an HTTP answer, a refused connection, a name that does not
@@ -372,11 +374,11 @@ def _attempt(upstream, credential, budget, deadline, opener, clock):
     time.monotonic value), watched for budget seconds. The socket timeout
     bounds each wait, not a body dripped a byte at a time, so the exchange
     runs in a daemon thread that is abandoned (reported as a timeout) when
-    the watch ends. An attempt whose upstream has answered with an HTTP
-    error status is watched to the window's end instead (also while that
-    answer's body is still being read): the budget bounds a silent
-    upstream, never a known refusal or the gateway's transient retry, which
-    keeps the whole window as before #1696. The timeout keeps the retry
+    the watch ends. An attempt whose upstream has answered (the status line
+    of any response, a 200 or an error, of either request) is watched to the
+    window's end instead: the budget bounds only an upstream that has sent
+    nothing yet, never a slow but answering model, a known refusal or the
+    gateway's transient retry, which keep the whole window as before #1696. The timeout keeps the retry
     accounting spent so far, its waits excluded from seconds as in every
     other result. An abandoned attempt starts no request after its watchdog
     gave up, except one whose open had already passed the cancellation check
@@ -430,10 +432,12 @@ class _Spent:
         self.calls = []
         # Set when the watchdog abandons the attempt: no further request.
         self.cancelled = threading.Event()
-        # Set as soon as an HTTP error status arrives, before its body is
-        # read: the attempt is then watched to the window's end, so a known
-        # answer (a transient one under its retry, or a refusal such as 401)
-        # is reported as itself, never as a timeout that is sent again.
+        # Set as soon as any response's status line arrives (a 200 or an
+        # error), before its body is read: the attempt is then watched to the
+        # window's end, so a slow but answering model passes as before and a
+        # known refusal (a transient one under its retry, or a 401) is
+        # reported as itself, never as a timeout that is sent again. Only an
+        # upstream that has sent nothing yet is cut at the attempt budget.
         self.answered = threading.Event()
 
     def attempts(self):
@@ -472,6 +476,10 @@ def _exchange(opener, request, upstream, deadline, read, spent):
             raise _Abandoned()
         try:
             with handler.open(request, timeout=budget) as response:
+                # The status line arrived: the upstream is answering, so the
+                # attempt keeps the whole window while the body is read and
+                # for the second request (a slow but healthy model).
+                spent.answered.set()
                 return read(response)
         except urllib.error.HTTPError as error:
             code = error.code if type(error.code) is int else 0

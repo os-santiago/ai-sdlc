@@ -103,16 +103,20 @@ timed out, 25 minutes later. Three read-only checks now name it as
 
    *Bounded retry (#1696).* A probe that times out or loses its connection
    (`timeout`, `connection-failed`) is attempted again inside the same
-   window, up to 3 attempts. Every attempt except the last ends 10 seconds
-   before the window does, so the next one has room; when that would leave an
-   attempt less than 5 seconds (a document `seconds` under 15), there is one
-   attempt with the whole window. A retry waits 1 second, then 2, and
-   starts only while at least 5 seconds of the window remain after the wait.
-   The last attempt ends at the window, so the probe never runs longer than
-   30 seconds (or the document's `seconds`). With the default window a
-   first attempt therefore has 20 seconds: a model that needs longer for
-   both requests times out, is attempted once more in the remaining window,
-   and is refused if that attempt also times out; only a lost connection,
+   window, up to 3 attempts. Every attempt except the last stops waiting for an
+   upstream that has sent nothing 10 seconds before the window ends, so the
+   next one has room; when that would leave an attempt less than 5 seconds
+   (a document `seconds` under 15), there is one attempt with the whole
+   window. As soon as any response arrives (the status line of either
+   request, a 200 or an error), the attempt keeps the whole window, so a
+   slow but answering model passes as it did before this retry. A
+   retry waits 1 second, then 2, and starts only while at least 5 seconds of
+   the window remain after the wait. The last attempt ends at the window, so
+   the probe never runs longer than 30 seconds (or the document's
+   `seconds`). The trade-off: with the default window, an upstream that
+   sends no response at all for 20 seconds is attempted once more in the
+   remaining window instead of being waited for, and is refused if that
+   attempt also gets no answer; only a lost connection,
    which fails fast, can use all 3 attempts. Every other class (an
    HTTP answer, whose 429 and 5xx keep their own transient retry described
    below, a refused connection, a name that does not resolve, TLS, an

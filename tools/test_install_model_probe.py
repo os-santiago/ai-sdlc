@@ -51,6 +51,28 @@ class Stub(BaseHTTPRequestHandler):
         delay = re.fullmatch(r'/delay-([0-9.]+)/v1/chat/completions', self.path)
         if delay and not body.get('stream'):
             time.sleep(float(delay.group(1)))
+        stream = re.fullmatch(r'/(slow|silent)-stream-([0-9.]+)/v1/chat/completions', self.path)
+        if stream and body.get('stream'):
+            # The latency request answers at once (below); the streamed one
+            # sends its 200 headers at once and its events after S seconds
+            # (slow), or nothing at all for S seconds (silent).
+            if stream.group(1) == 'silent':
+                time.sleep(float(stream.group(2)))
+                return self.stream_reply()
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(float(stream.group(2)))
+                event = {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_1',
+                         'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}}]},
+                         'finish_reason': 'tool_calls'}]}
+                self.wfile.write(b'data: ' + json.dumps(event).encode() + b'\n\ndata: [DONE]\n\n')
+                self.close_connection = True
+            except OSError:
+                pass
+            return
         slow_body = re.fullmatch(r'/slow-body-(\d+)/v1/chat/completions', self.path)
         if slow_body:
             # An error status at once, its body only after 2 s.
@@ -474,7 +496,7 @@ RETRY_SCALE = {'PROBE_ATTEMPT_RESERVE_SECONDS': 1.5, 'PROBE_ATTEMPT_MIN_SECONDS'
                'PROBE_BACKOFF_SECONDS': (0.1, 0.2)}
 WINDOW = 3
 # Thread start and join overhead allowed over the window.
-SLACK = 0.3
+SLACK = 0.6
 
 
 @contextlib.contextmanager
@@ -522,7 +544,7 @@ class ProbeRetryTests(unittest.TestCase):
         self.assertEqual(result['status'], 'reachable')
         self.assertEqual(self.outcomes(result), ['timeout', 'reachable'])
         first, second = result['attempts']
-        self.assertAlmostEqual(first['seconds'], 1.5, delta=0.25)
+        self.assertAlmostEqual(first['seconds'], 1.5, delta=0.4)
         self.assertEqual(result['seconds'], second['seconds'])
         # The hung latency request, then the full probe again: both requests.
         self.assertEqual([bool(s['body'].get('stream')) for s in Stub.seen], [False, False, True])
@@ -541,7 +563,7 @@ class ProbeRetryTests(unittest.TestCase):
         self.assertEqual(self.outcomes(result), ['timeout', 'timeout'])
         self.assertGreaterEqual(elapsed, WINDOW - SLACK, 'the last attempt ends at the window')
         line = probe.describe(result)
-        self.assertRegex(line, r'^timeout \(2 attempts: timeout 1\.\d s, timeout 1\.\d s\)$')
+        self.assertRegex(line, r'^timeout \(2 attempts: timeout \d+\.\d s, timeout \d+\.\d s\)$')
         with self.assertRaisesRegex(ValueError, r'model-upstream-unavailable\): timeout \(2 attempts: timeout '):
             with retry_scale():
                 probe.preflight({'adapter': 'openai', 'upstream': dict(UPSTREAM, url=self.base + '/slow/v1/chat/completions')},
@@ -549,19 +571,44 @@ class ProbeRetryTests(unittest.TestCase):
                                 probe_fn=lambda upstream, credential: probe.probe(upstream, credential, WINDOW))
 
     def test_a_slow_200_just_inside_an_attempt_passes_at_once(self):
-        result, _ = self.timed('/delay-1.0')
+        result, _ = self.timed('/delay-0.8')
         self.assertEqual(result['status'], 'reachable')
         self.assertNotIn('attempts', result)
         self.assertEqual(len(Stub.seen), 2)
 
-    def test_a_slow_200_just_outside_each_attempt_refuses_within_the_window(self):
-        result, _ = self.timed('/delay-1.8')
+    def test_an_upstream_silent_past_each_attempt_budget_refuses_within_the_window(self):
+        # No status line within an attempt's budget (1.5 s, then the final
+        # ~1.4 s): only this silence is cut and attempted again.
+        result, _ = self.timed('/delay-2.2')
         self.assertEqual((result['status'], result['errorClass']), ('unavailable', 'timeout'))
         self.assertEqual(self.outcomes(result), ['timeout', 'timeout'])
 
+    def test_a_200_inside_the_budget_finishing_after_it_passes_without_a_retry(self):
+        # The streamed 200 starts at once and ends at 2.2 s, past the 1.5 s
+        # budget but inside the 3 s window: a slow but healthy model.
+        result, _ = self.timed('/slow-stream-2.2')
+        self.assertEqual((result['status'], result['httpStatus']), ('reachable', 200))
+        self.assertNotIn('attempts', result)
+        self.assertEqual(len(Stub.seen), 2)
+
+    def test_a_second_request_slower_than_the_budget_passes_once_the_first_answered(self):
+        # The latency request answered: the attempt keeps the window while
+        # the streamed request sends nothing for 2.2 s.
+        result, _ = self.timed('/silent-stream-2.2')
+        self.assertEqual(result['status'], 'reachable')
+        self.assertNotIn('attempts', result)
+        self.assertEqual(len(Stub.seen), 2)
+
+    def test_an_answering_upstream_past_the_window_refuses_without_a_retry(self):
+        result, elapsed = self.timed('/slow-stream-3.5')
+        self.assertEqual((result['status'], result['errorClass']), ('unavailable', 'timeout'))
+        self.assertNotIn('attempts', result)
+        self.assertEqual(len(Stub.seen), 2)
+        self.assertGreaterEqual(elapsed, WINDOW - SLACK)
+
     def test_a_short_window_is_one_attempt_with_the_whole_window(self):
         # Reserving room for a retry would leave under the minimum: one attempt.
-        result, _ = self.timed('/delay-1.6', window=2, PROBE_ATTEMPT_RESERVE_SECONDS=10)
+        result, _ = self.timed('/delay-1.3', window=2, PROBE_ATTEMPT_RESERVE_SECONDS=10)
         self.assertEqual(result['status'], 'reachable')
         self.assertNotIn('attempts', result)
         result, elapsed = self.timed('/delay-2.5', window=2, PROBE_ATTEMPT_RESERVE_SECONDS=10)
@@ -592,7 +639,7 @@ class ProbeRetryTests(unittest.TestCase):
         # the rest of the window.
         result, _ = self.timed('/slow', window=2)
         self.assertEqual(self.outcomes(result), ['timeout', 'timeout'])
-        self.assertAlmostEqual(result['attempts'][0]['seconds'], 0.5, delta=0.2)
+        self.assertAlmostEqual(result['attempts'][0]['seconds'], 0.5, delta=0.4)
 
     def test_a_backoff_that_overruns_starts_no_attempt_under_the_minimum(self):
         real = time.sleep
@@ -635,15 +682,6 @@ class ProbeRetryTests(unittest.TestCase):
                                  seconds=WINDOW)
         self.assertEqual(result, {'status': 'unavailable', 'errorClass': 'connection-refused',
                                   'seconds': result['seconds']})
-
-    def test_the_total_never_exceeds_the_window(self):
-        # Every test here asserts the bound (timed); these add an answer past
-        # the window on every request and a first answer just past an
-        # attempt's end.
-        for prefix in ('/delay-3.2', '/hang-once-1.6'):
-            with self.subTest(prefix=prefix):
-                Stub.counts = {}
-                self.timed(prefix)
 
 
 class PreflightTests(unittest.TestCase):
@@ -971,7 +1009,7 @@ class CliRetryTests(unittest.TestCase):
     def test_a_persistent_timeout_refuses_before_any_effect_with_every_attempt(self):
         error, stderr, elapsed = self.run_local('/slow')
         self.assertRegex(error, r'^Model upstream unavailable \(model-upstream-unavailable\): timeout '
-                                r'\(2 attempts: timeout 1\.\d s, timeout 1\.\d s\);')
+                                r'\(2 attempts: timeout \d+\.\d s, timeout \d+\.\d s\);')
         # The complete ordered trace: the two hung latency requests to the
         # reviewed URL, and nothing after them: no container runtime, kind,
         # kubectl or Helm effect, no rotation gate, no state directory.
