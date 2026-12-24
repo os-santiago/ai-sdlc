@@ -729,7 +729,11 @@ exactly in canonical form, and it must name the `module` parameter.
    repository code. It applies exactly the planned edits to `<module>/pom.xml`
    and writes the editor result and the unified diff under `maven-update/` in
    the run's source workspace, outside the checkout. A refusal records its
-   stable code (`maven_update.REFUSALS`), and Maven does not run.
+   stable code (`maven_update.REFUSALS`), and Maven does not run. The edit
+   step also writes its result to a small volume that only the edit and
+   summarize steps mount, and the summary reads that copy, so the Maven step,
+   which runs repository code, cannot change what the summary reports about
+   the edit.
 2. The egress gate runs, then `mvn -B verify` in the module. Tests run and are
    never ignored, so Maven's exit code is the verdict. The catalog services
    start as sidecars, as for `maven-dependencies`. Maven resolves only through
@@ -737,21 +741,35 @@ exactly in canonical form, and it must name the `module` parameter.
    ConfigMap, bound as a workspace) into a private local repository in the
    pod. The repository's shared cache is mounted read-only as a
    local-repository tail, so no shared cache is ever written. `.mvn` is pinned
-   to the checkout root. Switches that change settings, the POM, offline mode
-   or the local repository, or that ignore, skip or select tests (including
-   `-Dgroups` and `-DexcludedGroups`), are refused, in the arguments and in
-   the root `.mvn/maven.config` and `.mvn/jvm.config`. The one accepted
-   `-Dtest` is the catalog's Surefire/Failsafe split (`-Dtest=!*IT` with
-   `failIfNoSpecifiedTests=false`), under which every test still runs. A
-   `"browser": true` module runs `ai-sdlc-maven-update-browser`, whose maven
-   step uses the Playwright Java image, so its UI tests have Chromium.
+   to the checkout root. Maven arguments are an allowlist: the only accepted
+   arguments are the catalog's Surefire/Failsafe split (`-Dtest=!*IT` with
+   `-Dsurefire.failIfNoSpecifiedTests=false` and
+   `-Dfailsafe.failIfNoSpecifiedTests=false`), under which every test still
+   runs. Every token of the root `.mvn/maven.config` is refused when it
+   changes settings, the POM, the reactor (`-N`, `-pl`, `-rf`, `-am`, `-amd`),
+   profiles (`-P`), offline mode, failure handling (`--fail-never`, `-fn`,
+   `--fail-at-end`) or the local repository, or when it ignores, skips,
+   selects or reruns tests (including `-Dgroups`, `-DexcludedGroups`, test
+   include and exclude files, JUnit 5 engine filters and
+   `rerunFailingTestsCount`) or loads Maven extensions
+   (`-Dmaven.ext.class.path`). Every token of `.mvn/jvm.config` is checked
+   against the same property set. Each config must be a regular file of at
+   most 64 KiB, not a symbolic link. A `"browser": true` module runs
+   `ai-sdlc-maven-update-browser`, whose maven step uses the Playwright Java
+   image, so its UI tests have Chromium.
 3. The summary carries `applied`, `refusal` and `reason`, the applied `edits`,
-   `diffBytes` and `diffSHA256`, `mavenExitCode` (null when the edit was
-   refused), test counts over the module and the reactor modules below it, up
-   to 10 failing test names, up to 5 compiler errors and
+   `diffBytes` (a bounded integer) and `diffSHA256`, `mavenExitCode` (null
+   when the edit was refused), test counts over the module and the reactor
+   modules below it, up to 10 failing test names, up to 5 compiler errors and
    `missingDependencies`. Edit values are published whole or dropped, never
    cut. It is trimmed to the termination message share
    of the pod's eight containers (`truncated`).
+
+The summary and the files under `maven-update/` are evidence, not the
+candidate. They come from a pod that ran repository code, so factory routing
+(stage 3) must re-create the candidate from the marker with the trusted editor
+and require that its `diffSHA256` equals the run's, and it must never use
+`maven-update/` outputs written after the maven step.
 
 The task holds no credential and publishes nothing. The candidate reaches
 GitHub only through the factory's verification, review and publication path
@@ -761,8 +779,11 @@ pipeline needs a repository manager (`--repository-manager nexus` or
 credential cannot serve it, because no credential is mounted. Admission admits
 the pipeline only for cluster administrators until factory routing adds its
 own identity. `tools/tekton_ci_run.py` runs it only on the current base-branch
-head, for a catalog module, and only when the settings ConfigMap exists. A run
-passes only when `applied` is true and `mavenExitCode` is 0.
+head, for a catalog module, and only when the settings ConfigMap exists. That
+base-head check is client-side only, so factory routing must enforce it
+server-side or in the controller. A run passes only when `applied` is true,
+`mavenExitCode` is 0, at least one report and one test were counted, there are
+no failures or errors, and the summary is not `truncated`.
 
 **`dependency-audit`** reports known vulnerabilities of one npm lockfile or
 one Maven module (target must be a catalog npm directory or module). Neither

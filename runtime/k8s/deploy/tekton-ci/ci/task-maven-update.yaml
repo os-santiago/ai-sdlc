@@ -101,6 +101,13 @@ spec:
     - name: mongodb-data
       emptyDir:
         sizeLimit: 2Gi
+    # The editor result as the edit step wrote it, before any repository or
+    # dependency code runs. Only the edit (read-write) and summarize
+    # (read-only) steps mount it, so code the maven step runs cannot rewrite
+    # the edits or the diff digest the summary publishes.
+    - name: edit-result
+      emptyDir:
+        sizeLimit: 1Mi
   stepTemplate:
     securityContext:
       runAsNonRoot: true
@@ -251,6 +258,11 @@ spec:
           value: "1"
         - name: PLAN
           value: $(params.plan)
+        - name: EDIT_RESULT
+          value: /edit-result
+      volumeMounts:
+        - name: edit-result
+          mountPath: /edit-result
       script: |
         #!/bin/sh
         set -eu
@@ -1087,8 +1099,9 @@ spec:
             result, diff = mu.run(os.environ['SOURCE'], plan, write=True)
         with open(os.path.join(output, 'pom.diff'), 'wb') as handle:
             handle.write(diff)
-        with open(os.path.join(output, 'result.json'), 'w', encoding='utf-8') as handle:
-            json.dump(result, handle, separators=(',', ':'))
+        for directory in (output, os.environ['EDIT_RESULT']):
+            with open(os.path.join(directory, 'result.json'), 'w', encoding='utf-8') as handle:
+                json.dump(result, handle, separators=(',', ':'))
         if result['applied']:
             open('/tmp/maven-update/verify', 'w').close()
         print('Applied %d edit(s) to %s, diff SHA-256 %s' % (len(result['edits']), result['manifest'], result['diffSHA256'])
@@ -1184,24 +1197,33 @@ spec:
         esac
         matches "$SERVICES" '(none|postgres|mongodb)(,(none|postgres|mongodb))*' \
           || { echo 'unsupported services value' >&2; exit 2; }
-        # The verdict is Maven's exit code: reviewed switches only, and none
-        # that changes settings, the POM, offline mode or the local
-        # repository, or that ignores, skips or selects tests. The one
-        # accepted -Dtest is the catalog's Surefire/Failsafe split
-        # (-Dtest=!*IT: Surefire runs every unit test, Failsafe every *IT).
-        verdict='failure\.ignore|[Ff]ailure[Ii]gnore|[Ss]kip[Tt]ests|skipITs|maven\.test\.skip|-D(it\.)?test=|-D(groups|excludedGroups|surefire\.includesFile|surefire\.excludesFile|includesFile|excludesFile)='
-        [ "$#" -le 32 ] || { echo 'at most 32 Maven arguments' >&2; exit 2; }
+        # The verdict is Maven's exit code, so arguments are an allowlist: the
+        # catalog's Surefire/Failsafe split only (-Dtest=!*IT: Surefire runs
+        # every unit test, Failsafe every *IT; tools/tekton_ci_run.py
+        # SPLIT_SWITCHES). Anything else, including settings, POM, offline,
+        # local repository, profile, reactor, fail-never and test-selection
+        # switches, is refused.
+        [ "$#" -le 3 ] || { echo 'at most 3 Maven arguments' >&2; exit 2; }
         for arg in "$@"; do
-          matches "$arg" '-[A-Za-z][A-Za-z0-9_.:=,!*/@+-]{0,199}' || { echo "invalid Maven argument: $arg" >&2; exit 2; }
           case "$arg" in
-            -Dtest='!*IT'|-Dsurefire.failIfNoSpecifiedTests=false|-Dfailsafe.failIfNoSpecifiedTests=false) continue;;
-            -s*|-gs*|-f*|-o*|--settings*|--file*|--offline*|-Dmaven.repo.local*)
-              echo "Maven argument not accepted by maven-update: $arg" >&2; exit 2;;
+            -Dtest='!*IT'|-Dsurefire.failIfNoSpecifiedTests=false|-Dfailsafe.failIfNoSpecifiedTests=false) ;;
+            *) echo "Maven argument not accepted by maven-update: $arg" >&2; exit 2;;
           esac
-          if printf '%s' "$arg" | grep -Eq -e "$verdict"; then
-            echo "Maven argument not accepted by maven-update: $arg" >&2; exit 2
-          fi
         done
+        # Switches that ignore, skip, select or rerun tests, or load other
+        # Maven code, wherever they appear (the root .mvn files below).
+        verdict='[Ff]ailure\.?[Ii]gnore|[Ss]kip[Tt]ests|skipITs|skipExec|maven\.test\.skip|-D(it\.)?test=|-D(groups|excludedGroups|includesFile|excludesFile)=|(surefire|failsafe)\.(includesFile|excludesFile|excludeJUnit5Engines|includeJUnit5Engines|groups|excludedGroups|rerunFailingTestsCount|skipAfterFailureCount)|excludeJUnit5Engines|rerunFailingTestsCount|maven\.repo\.local|maven\.ext\.class\.path|maven\.multiModuleProjectDirectory'
+        # A token of .mvn/maven.config is refused when it matches verdict or
+        # is a switch that changes settings, the POM, offline mode, the
+        # reactor, profiles or the failure policy (one argument per line in
+        # Maven 3.9, whitespace-separated before: every token is checked).
+        config_refused() {
+          case "$1" in
+            -s*|-gs*|-f*|-o*|-N*|-pl*|-rf*|-P*|-am*|-amd*|--settings*|--global-settings*|--file*|--offline*|--fail-never*|\
+            --fail-at-end*|--non-recursive*|--projects*|--resume-from*|--activate-profiles*|--also-make*|*'!'*) return 0;;
+          esac
+          printf '%s' "$1" | grep -Eq -e "$verdict"
+        }
         # Invariant A: walked from the checkout root, every component of a
         # relative path is a real directory, never a symbolic link, and its name
         # has no control character (newlines included).
@@ -1233,13 +1255,20 @@ spec:
           || { echo "the module directory $MODULE is missing, crosses a symbolic link or has a control character" >&2; exit 2; }
         [ -f "$SOURCE/$MODULE/pom.xml" ] || { echo "no pom.xml in $MODULE" >&2; exit 2; }
         # The launcher also reads switches from the root .mvn (pinned below):
-        # the same verdict switches there are refused too.
+        # every token of maven.config gets the switch refusal set, and every
+        # token of jvm.config the verdict set (JVM options such as -server
+        # are legitimate there).
         for config in "$SOURCE/.mvn/maven.config" "$SOURCE/.mvn/jvm.config"; do
           if [ -e "$config" ] || [ -L "$config" ]; then
             [ -f "$config" ] && [ ! -L "$config" ] || { echo "${config#"$SOURCE"/} is not a regular file" >&2; exit 2; }
-            if grep -Eq -e "$verdict" "$config"; then
-              echo "${config#"$SOURCE"/} ignores, skips or selects tests; maven-update does not accept it" >&2; exit 2
-            fi
+            [ "$(wc -c < "$config")" -le 65536 ] || { echo "${config#"$SOURCE"/} is larger than 64 KiB" >&2; exit 2; }
+            while IFS= read -r token; do
+              [ -n "$token" ] || continue
+              if { [ "${config##*/}" = maven.config ] && config_refused "$token"; } \
+                 || printf '%s' "$token" | grep -Eq -e "$verdict"; then
+                echo "${config#"$SOURCE"/} holds a switch maven-update does not accept: $token" >&2; exit 2
+              fi
+            done < <(tr -s '[:space:]' '\n' < "$config")
           fi
         done
         # The repository manager's consumer settings are the only source; the
@@ -1282,6 +1311,12 @@ spec:
           value: $(steps.step-maven.exitCode.path)
         - name: RESULT
           value: $(results.summary.path)
+        - name: EDIT_RESULT
+          value: /edit-result
+      volumeMounts:
+        - name: edit-result
+          mountPath: /edit-result
+          readOnly: true
       script: |
         #!/usr/bin/env python3
         # The editor result, the Maven verdict and the test reports, bounded.
@@ -1298,7 +1333,9 @@ spec:
                     return handle.read(limit).decode('utf-8', 'replace')
             except OSError:
                 return ''
-        with open(os.path.join(output, 'result.json'), encoding='utf-8') as handle:
+        # The edit step's copy, which the maven step cannot reach; never the
+        # workspace copy under maven-update/, which repository code can rewrite.
+        with open(os.path.join(os.environ['EDIT_RESULT'], 'result.json'), encoding='utf-8') as handle:
             edit = json.load(handle)
         applied = edit.get('applied') is True
         digest = edit.get('diffSHA256')
@@ -1309,7 +1346,7 @@ spec:
                # 201 characters): published whole or not at all.
                'edits': [e for e in (edit.get('edits') or [])[:8] if isinstance(e, dict) and all(
                    isinstance(k, str) and isinstance(v, str) and len(v) <= 256 and clip(v, 256) == v for k, v in e.items())],
-               'diffBytes': edit.get('diffBytes') if type(edit.get('diffBytes')) is int else 0,
+               'diffBytes': edit.get('diffBytes') if type(edit.get('diffBytes')) is int and 0 <= edit['diffBytes'] <= 2 ** 31 else 0,
                'diffSHA256': digest if isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest) else None,
                'mavenExitCode': None, 'reports': 0, 'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0,
                'failingTests': [], 'compilerErrors': [], 'missingDependencies': False, 'truncated': False}

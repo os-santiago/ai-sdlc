@@ -4277,6 +4277,15 @@ class MavenUpdateTaskTests(unittest.TestCase):
         self.assertNotIn('secret', json.dumps(spec).lower().replace('no credential', ''))
         for _, container in containers(task):
             self.assertFalse([e for e in container.get('env', []) if 'valueFrom' in e], container['name'])
+        # Audit M3: only edit (read-write) and summarize (read-only) mount the
+        # protected editor result; code the maven step runs cannot rewrite it.
+        mounts = {n: [m for m in st.get('volumeMounts', []) if m['name'] == 'edit-result'] for n, st in steps.items()}
+        self.assertEqual(mounts, {'edit': [{'name': 'edit-result', 'mountPath': '/edit-result'}], 'egress-gate': [], 'maven': [],
+                                  'summarize': [{'name': 'edit-result', 'mountPath': '/edit-result', 'readOnly': True}]})
+        self.assertNotIn('edit-result', json.dumps(spec['stepTemplate']))
+        self.assertNotIn('edit-result', json.dumps(spec['sidecars']))
+        self.assertIn("os.environ['EDIT_RESULT'], 'result.json'", steps['summarize']['script'])
+        self.assertNotIn("os.path.join(output, 'result.json')", steps['summarize']['script'])
         maven = steps['maven']['script']
         self.assertIn('"-Dmaven.repo.local=$HOME/repository"', maven, 'a private local repository')
         self.assertIn('"-Dmaven.repo.local.tail=$CACHE/repository"', maven, 'the shared cache only as a read-only tail')
@@ -4297,9 +4306,12 @@ class MavenUpdateTaskTests(unittest.TestCase):
         target.mkdir(parents=True, exist_ok=True)
         (target / 'pom.xml').write_text(pom)
         script = isolated(step('maven-update', 'edit')['script'], directory)
+        Path(directory, 'edit-result').mkdir(exist_ok=True)
         result = execute(script, {'SOURCE': str(source), 'OUTPUT': directory + '/out', 'MODULE': module, 'PLAN': plan,
-                                  'PYTHONDONTWRITEBYTECODE': '1'})
+                                  'PYTHONDONTWRITEBYTECODE': '1', 'EDIT_RESULT': directory + '/edit-result'})
         self.assertEqual(result.returncode, 0, result.stderr)
+        # The protected copy the summary reads equals the workspace copy.
+        self.assertEqual(Path(directory, 'edit-result/result.json').read_text(), Path(directory, 'out/result.json').read_text())
         return (json.loads(Path(directory, 'out/result.json').read_text()), Path(directory, 'out/pom.diff').read_bytes(),
                 (target / 'pom.xml').read_text(), Path(directory, 'tmp/maven-update/verify').exists())
 
@@ -4368,7 +4380,7 @@ class MavenUpdateTaskTests(unittest.TestCase):
 
     def test_maven_verifies_through_the_manager_into_a_private_repository(self):
         with tempfile.TemporaryDirectory() as directory:
-            result, args, started = self.maven(directory, ['-Pci', '-Dquarkus.log.level=INFO'])
+            result, args, started = self.maven(directory, list(runner.SPLIT_SWITCHES))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIs(started, True)
             self.assertEqual(args[args.index('-s') + 1], directory + '/settings/settings.xml')
@@ -4377,7 +4389,7 @@ class MavenUpdateTaskTests(unittest.TestCase):
             self.assertIn('-Dmaven.repo.local.tail.ignoreAvailability=true', args)
             self.assertEqual(args[args.index('-Dmaven.multiModuleProjectDirectory=' + directory + '/source') + 1], 'verify')
             self.assertIn('basedir=' + directory + '/source', args)
-            self.assertLess(args.index('-Pci'), args.index('verify'))
+            self.assertLess(args.index('-Dtest=!*IT'), args.index('verify'))
             self.assertFalse([a for a in args if 'ignore=true' in a and 'Availability' not in a], 'no ignored test failures')
             # Maven's exit code is the step's.
             result, _, started = self.maven(directory, exit_code=1)
@@ -4393,11 +4405,18 @@ class MavenUpdateTaskTests(unittest.TestCase):
             for bad in ('-Dmaven.test.failure.ignore=true', '-DtestFailureIgnore=true', '-DskipTests', '-DskipITs=true',
                         '-Dmaven.test.skip=true', '-Dtest=Only', '-Dit.test=Only', '-s/tmp/x.xml', '-o', '-fother.xml',
                         '--settings=/x', '-Dmaven.repo.local=/x', 'verify', '-D$(id)', '-Da\nb', '-Dgroups=smoke',
-                        '-DexcludedGroups=slow', '-Dsurefire.excludesFile=x', '-Dtest=!*IT,!Other', '-Dtest=!*ITX'):
+                        '-DexcludedGroups=slow', '-Dsurefire.excludesFile=x', '-Dtest=!*IT,!Other', '-Dtest=!*ITX',
+                        # The arguments are an allowlist (audit M2, L1): reactor, profile,
+                        # failure-policy, rerun, engine and extension switches too.
+                        '--fail-never', '-fn', '-N', '--non-recursive', '-pl', '-plapp', '--projects=app', '-rf', '-rfapp',
+                        '-P!tests', '-Pci', '-f', '--file=other.xml', '-s', '-gs', '-o', '--offline', '-Dmaven.repo.local.tail=/x',
+                        '-Dsurefire.excludeJUnit5Engines=junit-jupiter', '-Dsurefire.rerunFailingTestsCount=3',
+                        '-Dfailsafe.includesFile=x', '-Dfailsafe.excludesFile=x', '-Dmaven.ext.class.path=/x.jar',
+                        '-Dquarkus.log.level=INFO'):
                 result, args, started = self.maven(directory, [bad])
                 self.assertEqual((result.returncode, args, started), (2, None, False), bad)
-            result, args, _ = self.maven(directory, ['-Dx'] * 33)
-            self.assertEqual((result.returncode, args), (2, None))
+            result, args, _ = self.maven(directory, list(runner.SPLIT_SWITCHES) + ['-Dtest=!*IT'])
+            self.assertEqual((result.returncode, args), (2, None), 'at most the three split switches')
             # The catalog's reviewed Surefire/Failsafe split is accepted as is.
             split = ['-Dtest=!*IT', '-Dsurefire.failIfNoSpecifiedTests=false', '-Dfailsafe.failIfNoSpecifiedTests=false']
             result, args, _ = self.maven(directory, split)
@@ -4405,8 +4424,19 @@ class MavenUpdateTaskTests(unittest.TestCase):
             self.assertLess(args.index('-Dtest=!*IT'), args.index('verify'))
             # The root .mvn the launcher reads may not skip or ignore tests either.
             Path(directory, 'source/.mvn').mkdir()
-            for name, text in (('maven.config', '-DskipTests=true\n'), ('jvm.config', '-Xmx1g -Dmaven.test.failure.ignore=true\n'),
-                               ('maven.config', '-Dgroups=fast\n')):
+            cases = [('maven.config', '-DskipTests=true\n'), ('jvm.config', '-Xmx1g -Dmaven.test.failure.ignore=true\n'),
+                     ('maven.config', '-Dgroups=fast\n'), ('jvm.config', '-Dsurefire.excludeJUnit5Engines=junit-jupiter\n'),
+                     ('jvm.config', '-Dmaven.ext.class.path=/x.jar\n'), ('jvm.config', '-Dmaven.repo.local=/tmp/r\n')]
+            # Every token of maven.config gets the full switch refusal set
+            # (audit M2): failure policy, POM, reactor, profiles, settings,
+            # offline mode, local repository, reruns and engines.
+            cases += [('maven.config', text) for text in (
+                '--fail-never\n', '-fn\n', '-B\n-f empty/pom.xml\n', '--file=empty/pom.xml\n', '-N\n', '--non-recursive\n',
+                '-o\n', '--offline\n', '-s .mvn/s.xml\n', '--settings=.mvn/s.xml\n', '-gs x\n', '-Dmaven.repo.local=/tmp/r\n',
+                '-pl app\n', '--projects app\n', '-rf :app\n', '--resume-from=:app\n', '-P !tests\n', '-P-tests\n',
+                '-Pci\n', '--activate-profiles=ci\n', '-am\n', '--fail-at-end\n', '-Dsurefire.rerunFailingTestsCount=2\n',
+                '-Dfailsafe.excludesFile=x\n', '-ntp -T 1C --fail-never\n')]
+            for name, text in cases:
                 config = Path(directory, 'source/.mvn', name)
                 config.write_text(text)
                 result, args, started = self.maven(directory)
@@ -4444,7 +4474,11 @@ class MavenUpdateTaskTests(unittest.TestCase):
     def summarize(self, directory, edit, code=None, started=True, reports=(), log='', child_reports=()):
         out = Path(directory, 'out')
         out.mkdir(exist_ok=True)
-        out.joinpath('result.json').write_text(json.dumps(edit))
+        # The workspace copy is repository-writable; the summary must read
+        # only the edit step's protected copy (audit M3).
+        out.joinpath('result.json').write_text(json.dumps({'applied': True, 'edits': [], 'diffSHA256': 'f' * 64, 'diffBytes': 1}))
+        Path(directory, 'edit-result').mkdir(exist_ok=True)
+        Path(directory, 'edit-result/result.json').write_text(json.dumps(edit))
         Path(directory, 'tmp/maven-update').mkdir(parents=True, exist_ok=True)
         flag = Path(directory, 'tmp/maven-update/maven-started')
         flag.touch() if started else flag.unlink(missing_ok=True)
@@ -4462,6 +4496,7 @@ class MavenUpdateTaskTests(unittest.TestCase):
             child.joinpath('TEST-%d.xml' % index).write_text(text)
         script = isolated(step('maven-update', 'summarize')['script'], directory)
         result = run_python_step(script, {'OUTPUT': str(out), 'SOURCE': directory + '/source', 'MODULE': '.',
+                                          'EDIT_RESULT': directory + '/edit-result',
                                           'MAVEN_EXIT_CODE_PATH': directory + '/exit-code', 'RESULT': directory + '/summary'})
         self.assertEqual(result.returncode, 0, result.stderr)
         text = Path(directory, 'summary').read_text()
@@ -4511,6 +4546,11 @@ class MavenUpdateTaskTests(unittest.TestCase):
             # A zero exit without a Maven start is not a verdict.
             self.assertEqual(self.summarize(directory, applied, code=0, started=False)['mavenExitCode'], 255)
             self.assertEqual(self.summarize(directory, applied, code=None)['mavenExitCode'], 255)
+            # diffBytes is bounded (audit L2).
+            self.assertEqual(self.summarize(directory, dict(applied, diffBytes=10 ** 4000), code=0)['diffBytes'], 0)
+            self.assertEqual(self.summarize(directory, dict(applied, diffBytes=-1), code=0)['diffBytes'], 0)
+            self.assertEqual(self.summarize(directory, dict(applied, diffBytes='321'), code=0)['diffBytes'], 0)
+            self.assertEqual(self.summarize(directory, dict(applied, diffBytes=True), code=0)['diffBytes'], 0)
             # A tampered digest is not published.
             self.assertIsNone(self.summarize(directory, dict(applied, diffSHA256='<x>'), code=0)['diffSHA256'])
 
@@ -4632,15 +4672,33 @@ class MavenUpdateRunToolTests(unittest.TestCase):
         self.assertEqual(spec['pipelineRef'], {'name': 'ai-sdlc-maven-update-browser'})
         self.assertEqual((params['module'], params['services']), ('rest-villains', 'postgres'))
         self.assertEqual(params['maven-args'], json.loads(PROJECT.read_text())['modules']['rest-villains']['mavenArgs'])
-        for bad in (['-Dtest=!*IT,!UIResourceTests'], ['-Dgroups=fast'], ['-DexcludedGroups=slow']):
+        for bad in (['-Dtest=!*IT,!UIResourceTests'], ['-Dgroups=fast'], ['-DexcludedGroups=slow'], ['-fn'], ['-N'],
+                    ['-P!tests'], ['-Pci'], ['-Dsurefire.excludeJUnit5Engines=junit-jupiter'], ['-Dsurefire.rerunFailingTestsCount=2'],
+                    ['-Dfailsafe.includesFile=x'], ['-Dmaven.ext.class.path=/x.jar'], ['-Dquarkus.log.level=INFO'],
+                    ['-Dtest=!*IT', '-Dtest=!*IT']):
             with self.assertRaises(ValueError, msg=bad):
                 runner.validate_update_maven_args(bad)
+        self.assertEqual(runner.validate_update_maven_args(list(runner.SPLIT_SWITCHES)), list(runner.SPLIT_SWITCHES))
+        self.assertEqual(runner.validate_update_maven_args([]), [])
+        # Audit L3: --module must be the plan's module (or the default).
+        with patch.object(runner, 'base_head', return_value=SHA), self.assertRaisesRegex(ValueError, 'differs from the module the plan'):
+            runner.main(['maven-update', '--project', str(PROJECT), '--plan', plan, '--module', 'rest-heroes'])
+        with patch.object(runner, 'base_head', return_value=SHA), patch.object(runner, 'connect', side_effect=ValueError('connect')), \
+                self.assertRaisesRegex(ValueError, 'connect'):
+            runner.main(['maven-update', '--project', str(PROJECT), '--plan', plan, '--module', 'rest-villains'])
 
     def test_passes_only_when_the_plan_applied_and_maven_verified_it(self):
-        observed = {'succeeded': True, 'commit': SHA, 'summary': {'applied': True, 'mavenExitCode': 0, 'refusal': None}}
+        observed = {'succeeded': True, 'commit': SHA, 'summary': {'applied': True, 'mavenExitCode': 0, 'refusal': None,
+                                                                  'reports': 4, 'tests': 12, 'failures': 0, 'errors': 0,
+                                                                  'truncated': False}}
         self.assertTrue(runner.passed(observed, SHA))
+        # Audit M1: a pom-level testFailureIgnore or --fail-never exits 0 with
+        # failures, and a pom-level skipTests exits 0 with no tests at all.
         for change in ({'applied': False, 'mavenExitCode': None, 'refusal': 'ambiguous'}, {'mavenExitCode': 1},
-                       {'mavenExitCode': None}, {'applied': 'true'}, {'mavenExitCode': True}):
+                       {'mavenExitCode': None}, {'applied': 'true'}, {'mavenExitCode': True},
+                       {'failures': 3}, {'errors': 1}, {'failures': 3, 'errors': 1}, {'tests': 0, 'reports': 0}, {'reports': 0},
+                       {'tests': 0}, {'truncated': True}, {'truncated': None}, {'failures': None}, {'tests': '12'},
+                       {'failures': False}):
             self.assertFalse(runner.passed(dict(observed, summary=dict(observed['summary'], **change)), SHA), change)
         self.assertFalse(runner.passed(dict(observed, commit='0' * 40), SHA))
         self.assertFalse(runner.passed(dict(observed, succeeded=False), SHA))

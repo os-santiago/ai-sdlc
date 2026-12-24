@@ -150,21 +150,21 @@ def validate_maven_args(values):
     return list(values)
 
 
-# maven-update's verdict is Maven's exit code: a switch that ignores test
-# failures, skips tests or selects a subset would turn it green without the
-# tests (task-maven-update.yaml refuses the same switches).
-VERDICT_SWITCH = re.compile(r'.*(?:[Ff]ailure[Ii]gnore|failure\.ignore|[Ss]kip[Tt]ests|skipITs|maven\.test\.skip).*'
-                            r'|-D(?:it\.)?test=.*|-D(?:groups|excludedGroups|surefire\.includesFile|surefire\.excludesFile'
-                            r'|includesFile|excludesFile)=.*')
-# The catalog's reviewed Surefire/Failsafe split (docs/operations/tekton-ci.md):
-# Surefire runs every unit test and Failsafe every *IT, so no test is dropped.
+# maven-update's verdict is Maven's exit code, so its Maven arguments are an
+# allowlist: the catalog's reviewed Surefire/Failsafe split
+# (docs/operations/tekton-ci.md), under which Surefire runs every unit test and
+# Failsafe every *IT. Everything else (settings, POM, offline, local
+# repository, profiles, reactor selection, fail-never, test selection, reruns,
+# extensions) is refused; task-maven-update.yaml applies the same allowlist.
 SPLIT_SWITCHES = ('-Dtest=!*IT', '-Dsurefire.failIfNoSpecifiedTests=false', '-Dfailsafe.failIfNoSpecifiedTests=false')
 
 
 def validate_update_maven_args(values):
     values = validate_maven_args(values)
-    if any(v not in SPLIT_SWITCHES and VERDICT_SWITCH.fullmatch(v) for v in values):
-        raise ValueError('maven-update Maven arguments must not ignore, skip or select tests')
+    refused = [v for v in values if v not in SPLIT_SWITCHES]
+    if refused or len(set(values)) != len(values):
+        raise ValueError('maven-update accepts only the catalog Surefire/Failsafe split as Maven arguments ('
+                         + ', '.join(SPLIT_SWITCHES) + '); refused: ' + ', '.join(refused[:3]))
     return values
 
 
@@ -458,10 +458,17 @@ def passed(observed, revision, registry=DELIVERY_REGISTRY, image_name=None):
         return (observed.get('succeeded') is True and observed.get('commit') == revision and built
                 and type(code) is int and code == 0)
     if 'applied' in summary:
-        # maven-update passes only when the plan applied and Maven verified it.
+        # maven-update passes only when the plan applied and Maven verified it
+        # with tests: exit code 0, at least one test report and test, no
+        # failure or error, and a complete report scan. A pom-level
+        # testFailureIgnore or skipTests exits 0, so the code alone is not
+        # enough.
         code = summary.get('mavenExitCode')
+        counts = {k: summary.get(k) for k in ('reports', 'tests', 'failures', 'errors')}
         return (observed.get('succeeded') is True and observed.get('commit') == revision and summary.get('applied') is True
-                and type(code) is int and code == 0)
+                and type(code) is int and code == 0 and all(type(v) is int for v in counts.values())
+                and counts['reports'] > 0 and counts['tests'] > 0 and counts['failures'] == 0 and counts['errors'] == 0
+                and summary.get('truncated') is False)
     if 'complete' in summary:
         # An audit passes when it completed; findings are its output, not a failure.
         return observed.get('succeeded') is True and observed.get('commit') == revision and summary.get('complete') is True
