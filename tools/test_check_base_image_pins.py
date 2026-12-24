@@ -179,13 +179,43 @@ SINGLE_ESCAPE_ALIAS = 'FROM scratch AS a\nRUN echo \\\nFROM scratch AS evil\nFRO
 # Both builders: evil is an image (the continuation swallows the alias line).
 COPY_FROM_IMAGE = 'FROM scratch AS a\nCOPY --from=tools /x /x\n'
 # BuildKit: COPY --from=tools is an image. podman: "COPY --from=tools: no stage or image found".
-COPY_FROM_STAGE = 'FROM scratch AS tools\nFROM scratch\nCOPY --from=tools /x /x\n'
-# BuildKit: tools is a stage. podman: resolves the stage (then fails on the missing /x).
+COPY_FROM_STAGE = 'FROM scratch AS tools\nCOPY x /x\nFROM scratch\nCOPY --from=tools /x /x\n'
+# BuildKit: tools is a stage. podman: builds (the context holds x).
 MOUNT_FROM_IMAGE = 'FROM scratch AS a\nRUN --mount=type=bind,from=tools,target=/m true\n'
 # BuildKit: the mount source tools is an image. podman: "from=tools: no stage or image found".
 
+# Whitespace and line breaks other than space, tab and newline (re-audit of
+# 552b125d). BuildKit v0.26.2 reads 'scratch<U+00A0>AS<U+00A0>evil' as one
+# image name and, in every case, FROM evil as an image; podman 4.9.3 fails
+# each with "evil: image not known". Python's \s/split()/splitlines() would
+# have split there and registered evil as a stage.
+UNUSUAL_ALIASES = {
+    'U+00A0': 'FROM scratch\u00a0AS\u00a0evil\nFROM evil\n',
+    'U+2003': 'FROM scratch\u2003AS\u2003evil\nFROM evil\n',
+    'U+0085': 'FROM scratch AS a\nRUN echo hi\u0085FROM scratch AS evil\nFROM evil\n',
+    'U+2028': 'FROM scratch AS a\nRUN echo hi\u2028FROM scratch AS evil\nFROM evil\n',
+    'lone CR': 'FROM scratch AS a\nRUN echo hi\rFROM scratch AS evil\nFROM evil\n',
+    'VT': 'FROM scratch AS a\nRUN echo hi\x0bFROM scratch AS evil\nFROM evil\n',
+}
+
 
 class AliasesOutsideInstructions(unittest.TestCase):
+    def test_unusual_whitespace_is_refused_and_no_alias_is_trusted(self):
+        for name, text in UNUSUAL_ALIASES.items():
+            with self.subTest(name=name):
+                found = messages(text)
+                self.assertTrue(any('whitespace or a line break' in m for m in found), found)
+                self.assertTrue(any(m.startswith('evil has no @sha256 digest') for m in found), found)
+        # Aliases earlier in the file are not trusted either: the line split itself is uncertain.
+        text = 'FROM %s AS build\nFROM build\n# note\u00a0here\n' % GOLANG
+        self.assertEqual(len(messages(text)), 2)
+        # CRLF line endings and non-ASCII text in comments stay accepted.
+        self.assertEqual(messages('# immutable ref \u2014 full SHA\r\nFROM %s AS b\r\nFROM b\r\n' % GOLANG), [])
+
+    def test_files_are_read_without_newline_translation(self):
+        with Repository({'Containerfile': UNUSUAL_ALIASES['lone CR']}) as root:
+            self.assertTrue(any('U+000D' in m for _, _, m in lint.check(root)))
+
     def test_heredoc_is_refused_and_later_aliases_are_not_trusted(self):
         found = list(lint.findings(HEREDOC_ALIAS))
         self.assertIn((2, 'RUN <<EOF', lint.HEREDOC), found)
@@ -241,7 +271,8 @@ class AliasesOutsideInstructions(unittest.TestCase):
                                     ('RUN --mount=type=bind,from=tools true', 'no @sha256 digest'),
                                     # BuildKit lower-cases mount keys.
                                     ('RUN --mount=type=bind,source=/s,FROM=tools true', 'no @sha256 digest'),
-                                    ('RUN --mount="type=bind,from=b" true', 'unsupported')):
+                                    ('RUN --mount="type=bind,from=b" true', 'unsupported'),
+                                    ('RUN --mount="type=bind,FROM=b" true', 'unsupported')):
             with self.subTest(instruction=instruction):
                 found = messages(ok + instruction + '\n')
                 self.assertEqual(len(found), 1, found)
@@ -257,24 +288,28 @@ class RealBuilder(unittest.TestCase):
                 self.fail('podman is required (BASE_IMAGE_PIN_BUILDER=required)')
             self.skipTest('podman is not installed')
 
-    def pulls_an_image(self, text):
-        """Whether podman, offline, fails because a name is neither a stage nor a local image."""
+    def pulls_an_image(self, text, name):
+        """Whether podman, offline, fails a build that names ``name`` as neither a stage nor a local image.
+        Wording-independent: a non-zero exit whose output names the image (a control must build)."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'Containerfile'
-            path.write_text(text)
+            path.write_bytes(text.encode())
+            (Path(directory) / 'x').write_text('x')
             result = subprocess.run(['podman', 'build', '--pull=never', '-q', '-f', str(path), directory],
                                     capture_output=True, text=True, timeout=120)
-        return bool(re.search(r'image not known|no stage or image found', result.stdout + result.stderr))
+        return result.returncode != 0 and re.search(r'\b%s\b' % name, result.stdout + result.stderr) is not None
 
     def test_lint_flags_every_name_podman_pulls(self):
-        for name, text in (('double escape', DOUBLE_ESCAPE_ALIAS), ('single escape', SINGLE_ESCAPE_ALIAS),
-                           ('copy from', COPY_FROM_IMAGE), ('mount from', MOUNT_FROM_IMAGE)):
+        cases = [('double escape', DOUBLE_ESCAPE_ALIAS, 'evil'), ('single escape', SINGLE_ESCAPE_ALIAS, 'evil'),
+                 ('copy from', COPY_FROM_IMAGE, 'tools'), ('mount from', MOUNT_FROM_IMAGE, 'tools')]
+        cases += [(name, text, 'evil') for name, text in UNUSUAL_ALIASES.items()]
+        for name, text, image in cases:
             with self.subTest(name=name):
-                self.assertTrue(self.pulls_an_image(text), 'podman resolved every name as a stage')
+                self.assertTrue(self.pulls_an_image(text, image), 'podman resolved %s as a stage' % image)
                 self.assertTrue(messages(text))
         for name, text in (('stage control', HEREDOC_CONTROL), ('copy stage control', COPY_FROM_STAGE)):
             with self.subTest(name=name):
-                self.assertFalse(self.pulls_an_image(text))
+                self.assertFalse(self.pulls_an_image(text, 'tools'))
                 self.assertEqual(messages(text), [])
 
 

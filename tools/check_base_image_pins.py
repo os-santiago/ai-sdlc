@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require every Containerfile/Dockerfile base image to be pinned as tag@digest (issue #1699).
+r"""Require every Containerfile/Dockerfile base image to be pinned as tag@digest (issue #1699).
 
 Dependabot keeps base images current by comparing the pinned tag with the
 newer tags of the same repository. A digest-only pin has no tag, so Dependabot
@@ -33,7 +33,11 @@ pass. The same happens after a line ending in a doubled escape, which podman
 continues and BuildKit does not. So any instruction containing ``<<`` (a
 heredoc opener) and any line ending in a doubled escape is refused, and no
 alias declared after it is trusted: later stage references are checked as
-images.
+images. For the same reason a line holding any whitespace or line break
+other than space, tab and newline (U+00A0, U+2003, \v, \f, \x85, U+2028, a
+lone \r, ...) is refused and no alias in that file is trusted: BuildKit and
+podman read such a character as part of a word or of the same line, while
+Python's splitlines() and \s would split there.
 
 Exceptions live in .github/base-image-pin-allowlist.txt, one per line:
 ``<file>:<image expression>  # reason``. An entry that no longer matches a
@@ -93,6 +97,8 @@ def problem(image):
 HEREDOC = 'heredoc instruction; its body is not read here and could declare a stage alias (refused, issue #1699)'
 DOUBLE_ESCAPE = ('line ends in a doubled escape; podman continues the line and BuildKit does not, so the '
                  'stages are uncertain (refused, issue #1699)')
+UNUSUAL_SPACE = ('holds U+%04X, whitespace or a line break other than space, tab and newline; Python and the '
+                 'builders split it differently, so the stages are uncertain (refused, issue #1699)')
 SOURCE_FLAG = re.compile(r'(?i)\s*(COPY|ADD|RUN)\s')
 
 
@@ -141,13 +147,25 @@ def bases(text):
     there could declare a stage alias that hides a real image pull. Such input
     is refused, and from that point no alias is trusted any more: later stage
     references are checked as images (fail closed)."""
+    # BuildKit and podman end a line only at \n and split words only at ASCII
+    # blanks; Python's splitlines() and \s also break at \v, \f, \x1c-\x1e,
+    # \x85, U+2028/9 or a lone \r, and treat U+00A0, U+2003 and the like as
+    # spaces. Any such character makes this reading diverge: refuse it, and
+    # trust no alias anywhere in the file.
+    unusual = []
+    for number, raw in enumerate(text.lstrip('\ufeff').split('\n'), 1):
+        raw = raw[:-1] if raw.endswith('\r') else raw
+        odd = next((c for c in raw if c.isspace() and c not in ' \t'), None)
+        if odd is not None:
+            unusual.append(number)
+            yield number, raw.strip(), None, None, UNUSUAL_SPACE % ord(odd)
     lines = text.lstrip('\ufeff').splitlines()
     escape = escape_character(lines)
     doubled = [number for number, raw in enumerate(lines, 1) if raw.rstrip().endswith(escape * 2)]
     for number in doubled:
         yield number, lines[number - 1].strip(), None, None, DOUBLE_ESCAPE
     arguments, stages, global_scope, stage_count = {}, {'scratch'}, True, 0
-    frozen = False
+    frozen = bool(unusual)
     for start, line in instructions(lines, escape):
         if doubled and start > doubled[0]:
             frozen = True
@@ -249,7 +267,8 @@ def check(root):
     found = []
     for path in build_files(root):
         relative = path.relative_to(root).as_posix()
-        for number, expression, message in findings(path.read_text(errors='surrogateescape')):
+        # Bytes, not read_text(): universal newlines would turn a lone \r into a line break.
+        for number, expression, message in findings(path.read_bytes().decode('utf-8', 'surrogateescape')):
             entry = relative + ':' + expression
             if entry in allowed:
                 allowed[entry] = True
