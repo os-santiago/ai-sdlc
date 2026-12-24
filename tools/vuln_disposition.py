@@ -20,15 +20,21 @@ version depends on a qualifier (decide_version).
 
 Advisory sources (parse_advisory):
 
-- the intake's machine-readable marker, one canonical line of its own in an intake issue:
+- a machine-readable marker, one canonical line of its own:
 
-      <!-- ai-sdlc-dependency-check: {"advisories":[...],"ecosystem":"maven","module":"...",
-           "packages":[{"coordinates":"group:artifact","fixed":"1.10.0","installed":"1.9"}]} -->
+      <!-- ai-sdlc-dependency-check: {"ecosystem":"maven","module":"...","packages":[{"advisories":[...],
+           "coordinates":"group:artifact","fixed":"1.10.0","installed":"1.9"}]} -->
 
-  (on one line; "installed" is optional);
+  (on one line; "installed" is optional). The intake does not file it yet: it keeps only the fix of
+  the affected range its finding matched, which is no global threshold (see below);
 - a plain issue's reported finding, one quoted line per package in a fixed grammar (FINDING):
 
       > rest-villains: CVE-2022-42889 critical, package org.apache.commons:commons-text@1.9, fixed in 1.10.0.
+
+"fixed" is read as a global threshold: every version at or above it is fixed. An advisory whose
+fixes are per release branch (for example Log4j's 2.3.1 and 2.12.2 next to 2.15.0) must state the
+lowest version from which every later version is fixed, or the check would count a later, still
+vulnerable branch as fixed. A source that cannot state that threshold must not name the package.
 
 Outputs (decide): a disposition record (RESULT_SCHEMA) with the evidence per package, an OpenVEX
 statement for a not_affected disposition (vex_document) and a fixed-template issue comment
@@ -38,6 +44,7 @@ Stdlib only and self-contained, like maven_update: a later catalog task can embe
 is.
 """
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -143,25 +150,22 @@ def valid_module(module):
 
 
 def validate_advisory(advisory):
-    """The canonical advisory (sorted advisories, packages sorted by coordinates) or AdvisoryError."""
-    if not isinstance(advisory, dict) or set(advisory) != {'advisories', 'ecosystem', 'module', 'packages'}:
-        raise AdvisoryError('the advisory must hold exactly advisories, ecosystem, module and packages')
+    """The canonical advisory (packages sorted by coordinates, each with sorted advisories) or
+    AdvisoryError."""
+    if not isinstance(advisory, dict) or set(advisory) != {'ecosystem', 'module', 'packages'}:
+        raise AdvisoryError('the advisory must hold exactly ecosystem, module and packages')
     if advisory['ecosystem'] != 'maven':
         raise AdvisoryError('only the maven ecosystem is checked')
     if not valid_module(advisory['module']):
         raise AdvisoryError('the module is not a clean relative directory')
-    ids = advisory['advisories']
-    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ADVISORIES
-            or not all(isinstance(i, str) and ADVISORY.fullmatch(i) for i in ids) or len(set(ids)) != len(ids)):
-        raise AdvisoryError('advisories must be 1 to 32 distinct CVE or GHSA identifiers')
     packages = advisory['packages']
     if not isinstance(packages, list) or not 1 <= len(packages) <= MAX_PACKAGES:
         raise AdvisoryError('packages must hold 1 to 16 entries')
-    seen = set()
-    canonical = []
+    seen, every, canonical = set(), set(), []
     for package in packages:
-        if not isinstance(package, dict) or not {'coordinates', 'fixed'} <= set(package) <= {'coordinates', 'fixed', 'installed'}:
-            raise AdvisoryError('a package holds exactly coordinates, fixed and optionally installed')
+        if (not isinstance(package, dict)
+                or not {'advisories', 'coordinates', 'fixed'} <= set(package) <= {'advisories', 'coordinates', 'fixed', 'installed'}):
+            raise AdvisoryError('a package holds exactly advisories, coordinates, fixed and optionally installed')
         coordinates = package['coordinates']
         parts = coordinates.split(':') if isinstance(coordinates, str) else []
         if len(parts) != 2 or not all(COORDINATE.fullmatch(p) for p in parts):
@@ -169,16 +173,28 @@ def validate_advisory(advisory):
         if coordinates in seen:
             raise AdvisoryError('a package is named twice')
         seen.add(coordinates)
+        ids = package['advisories']
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ADVISORIES
+                or not all(isinstance(i, str) and ADVISORY.fullmatch(i) for i in ids) or len(set(ids)) != len(ids)):
+            raise AdvisoryError('a package names 1 to 32 distinct CVE or GHSA identifiers')
+        every.update(ids)
         for key in ('fixed', 'installed'):
             if key in package and not (isinstance(package[key], str) and VERSION.fullmatch(package[key])):
                 raise AdvisoryError(f'{key} must be a release version')
-        canonical.append({key: package[key] for key in sorted(package)})
-    return {'advisories': sorted(ids), 'ecosystem': 'maven', 'module': advisory['module'],
+        canonical.append(dict({key: package[key] for key in sorted(package)}, advisories=sorted(ids)))
+    if len(every) > MAX_ADVISORIES:
+        raise AdvisoryError('the advisory names more than 32 identifiers')
+    return {'ecosystem': 'maven', 'module': advisory['module'],
             'packages': sorted(canonical, key=lambda p: p['coordinates'])}
 
 
+def advisory_ids(advisory):
+    """Every identifier an advisory or record names, sorted."""
+    return sorted({i for package in advisory['packages'] for i in package['advisories']})
+
+
 def render_marker(advisory):
-    """The intake's marker line for an advisory; AdvisoryError when it is invalid or too large."""
+    """The marker line for an advisory; AdvisoryError when it is invalid or too large."""
     canonical = validate_advisory(advisory)
     line = MARKER_PREFIX + json.dumps(canonical, separators=(',', ':'), sort_keys=True, ensure_ascii=True) + MARKER_SUFFIX
     if len(line.encode()) > MAX_MARKER_BYTES:
@@ -238,7 +254,7 @@ def parse_findings(body):
     modules = {m['module'].rstrip('/') for m in entries}
     if len(modules) != 1:
         raise AdvisoryError('the reported findings name more than one module')
-    packages = {}
+    packages, ids = {}, {}
     for m in entries:
         coordinates = f'{m["group"]}:{m["artifact"]}'
         package = {'coordinates': coordinates, 'fixed': m['fixed']}
@@ -247,8 +263,9 @@ def parse_findings(body):
         if packages.get(coordinates, package) != package:
             raise AdvisoryError('the reported findings give one package two fixed or installed versions')
         packages[coordinates] = package
-    return validate_advisory({'advisories': sorted({m['advisory'] for m in entries}), 'ecosystem': 'maven',
-                              'module': modules.pop(), 'packages': list(packages.values())})
+        ids.setdefault(coordinates, set()).add(m['advisory'])
+    return validate_advisory({'ecosystem': 'maven', 'module': modules.pop(),
+                              'packages': [dict(p, advisories=sorted(ids[c])) for c, p in packages.items()]})
 
 
 def parse_advisory(body):
@@ -293,6 +310,9 @@ def parse_listing(text):
         artifacts.append({key: match[key] or '' for key in ('group', 'artifact', 'type', 'classifier', 'version', 'scope')})
     if not header or (none and artifacts):
         raise ListingError('resolution-malformed', 'the dependency listing has no resolver header')
+    if not artifacts and not none:
+        # A listing cut after its header must never read as "nothing resolved".
+        raise ListingError('resolution-malformed', 'the dependency listing has neither artifacts nor none')
     return artifacts
 
 
@@ -305,7 +325,7 @@ def _split(version):
         return None, None
     numbers = [int(part) for part in match.group().split('.')]
     qualifier = version[match.end():].lower()
-    if qualifier[:1] in ('.', '-', '_'):
+    if qualifier[:1] in ('.', '-'):
         qualifier = qualifier[1:]
     return numbers, qualifier
 
@@ -359,7 +379,8 @@ def decide(advisory, source, listing, *, repository, revision, module, resolver_
     """The disposition record of advisory against the resolved listing of module at revision.
 
     resolver_exit is the resolver's exit code: anything but 0 is undetermined. The listing must
-    have been resolved for the advisory's module. The record holds only validated tokens and
+    have been resolved for the advisory's module; None stands for a listing that exceeded its bound
+    when it was read. The record holds only validated tokens and
     counts."""
     advisory = validate_advisory(advisory)
     if source not in ('marker', 'issue'):
@@ -371,7 +392,7 @@ def decide(advisory, source, listing, *, repository, revision, module, resolver_
     if not valid_module(module):
         raise AdvisoryError('the resolved module is not a clean relative directory')
     record = {'schema': RESULT_SCHEMA, 'repository': repository, 'revision': revision, 'module': advisory['module'],
-              'ecosystem': 'maven', 'advisories': advisory['advisories'], 'advisorySource': source,
+              'ecosystem': 'maven', 'advisories': advisory_ids(advisory), 'advisorySource': source,
               'outcome': UNDETERMINED, 'justification': None, 'reason': None, 'packages': [],
               'resolution': {'tool': RESOLVER, 'exitCode': resolver_exit if isinstance(resolver_exit, int) else None,
                              'artifacts': None, 'sha256': None}}
@@ -380,6 +401,8 @@ def decide(advisory, source, listing, *, repository, revision, module, resolver_
             raise ListingError('module-mismatch', 'the listing was resolved for another module')
         if resolver_exit != 0:
             raise ListingError('resolution-failed', 'the resolver did not complete')
+        if listing is None:
+            raise ListingError('resolution-too-large', 'the dependency listing exceeds its bound')
         artifacts = parse_listing(listing)
     except ListingError as error:
         record['reason'] = error.code
@@ -427,14 +450,20 @@ def product_id(record):
     return f'pkg:github/{record["repository"]}@{record["revision"]}{module}'
 
 
-def impact_statement(record):
-    """A fixed-template impact statement built from validated tokens only."""
-    if record['justification'] == COMPONENT_NOT_PRESENT:
-        names = ', '.join(p['coordinates'] for p in record['packages'])
+def _justification(packages):
+    return COMPONENT_NOT_PRESENT if all(p['status'] == NOT_PRESENT for p in packages) else VULNERABLE_CODE_NOT_PRESENT
+
+
+def impact_statement(record, packages=None):
+    """A fixed-template impact statement built from validated tokens only, for packages (default:
+    every package of the record)."""
+    packages = record['packages'] if packages is None else packages
+    if _justification(packages) == COMPONENT_NOT_PRESENT:
+        names = ', '.join(p['coordinates'] for p in packages)
         return (f'Module {record["module"]} does not resolve {names} in any scope at revision {record["revision"]} '
                 f'({record["resolution"]["artifacts"]} resolved artifacts, {RESOLVER}).')
     parts = []
-    for p in record['packages']:
+    for p in packages:
         if p['status'] == NOT_PRESENT:
             parts.append(f'{p["coordinates"]} is not resolved')
         else:
@@ -443,30 +472,45 @@ def impact_statement(record):
     return f'In module {record["module"]} at revision {record["revision"]}: ' + '; '.join(parts) + f' ({RESOLVER}).'
 
 
+def _timestamp(value):
+    if not (isinstance(value, str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', value)):
+        return False
+    try:
+        datetime.datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
+    except ValueError:
+        return False
+    return True
+
+
 def vex_document(record, timestamp):
-    """An OpenVEX 0.2.0 document with one statement per advisory for a not_affected record, or None.
-    The document id is derived from the record, so the same evidence yields the same id."""
+    """An OpenVEX 0.2.0 document for a not_affected record, or None. One statement per identifier,
+    naming only the packages that identifier concerns, with its own justification. The document id
+    is derived from the record and the timestamp, so one id and version always name one content."""
     if record['outcome'] != NOT_AFFECTED:
         return None
-    if not (isinstance(timestamp, str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', timestamp)):
-        raise AdvisoryError('the timestamp must be RFC 3339 UTC to the second')
-    subcomponents = []
-    for p in record['packages']:
-        if p['status'] == NOT_PRESENT:
-            subcomponents.append({'@id': _purl(p['coordinates'])})
-        else:
-            subcomponents.extend({'@id': _purl(p['coordinates'], v)} for v in sorted({r['version'] for r in p['resolved']}))
-    digest = _digest(json.dumps(record, sort_keys=True, separators=(',', ':')))
-    product = {'@id': product_id(record), 'subcomponents': subcomponents}
+    if not _timestamp(timestamp):
+        raise AdvisoryError('the timestamp must be a valid RFC 3339 UTC time to the second')
+    statements = []
+    for advisory in record['advisories']:
+        packages = [p for p in record['packages'] if advisory in p['advisories']]
+        subcomponents = []
+        for p in packages:
+            if p['status'] == NOT_PRESENT:
+                subcomponents.append({'@id': _purl(p['coordinates'])})
+            else:
+                subcomponents.extend({'@id': _purl(p['coordinates'], v)} for v in sorted({r['version'] for r in p['resolved']}))
+        statements.append({'vulnerability': {'name': advisory},
+                           'products': [{'@id': product_id(record), 'subcomponents': subcomponents}],
+                           'status': NOT_AFFECTED, 'justification': _justification(packages),
+                           'impact_statement': impact_statement(record, packages)})
+    digest = _digest(json.dumps({'record': record, 'timestamp': timestamp}, sort_keys=True, separators=(',', ':')))
     return {
         '@context': 'https://openvex.dev/ns/v0.2.0',
         '@id': f'urn:ai-sdlc:vex:{digest}',
         'author': 'ai-sdlc dependency disposition',
         'timestamp': timestamp,
         'version': 1,
-        'statements': [{'vulnerability': {'name': advisory}, 'products': [product], 'status': NOT_AFFECTED,
-                        'justification': record['justification'], 'impact_statement': impact_statement(record)}
-                       for advisory in record['advisories']],
+        'statements': statements,
     }
 
 
@@ -491,14 +535,15 @@ def render_comment(record):
         f'AI-SDLC resolved the dependencies of module `{record["module"]}` at `{revision}` before any generation. '
         f'For {", ".join(record["advisories"])}, no change is needed, so none was made.',
         '',
-        '| Package | Fixed in (advisory) | Resolved in the module | Result |',
-        '|---|---|---|---|',
+        '| Package | Advisories | Fixed in (advisory) | Resolved in the module | Result |',
+        '|---|---|---|---|---|',
     ]
     for p in record['packages']:
         resolved = ', '.join(f'{r["version"]} ({r["scope"]})' for r in p['resolved']) or 'none'
         if p.get('resolvedCount', 0) > len(p['resolved']):
             resolved += f', and {p["resolvedCount"] - len(p["resolved"])} more'
-        lines.append(f'| `{p["coordinates"]}` | {p["fixed"]} | {resolved} | {RESULT_WORDS[p["status"]]} |')
+        lines.append(f'| `{p["coordinates"]}` | {", ".join(p["advisories"])} | {p["fixed"]} | {resolved} | '
+                     f'{RESULT_WORDS[p["status"]]} |')
     lines += [
         '',
         f'Evidence: `{RESOLVER}` on the base revision resolved {record["resolution"]["artifacts"]} artifacts '
@@ -513,11 +558,15 @@ def render_comment(record):
 
 # -- CLI -----------------------------------------------------------------------------------------------
 
+class Oversized(AdvisoryError):
+    pass
+
+
 def _read(path, bound):
     with open(path, 'rb') as handle:
         data = handle.read(bound + 1)
     if len(data) > bound:
-        raise AdvisoryError(f'{os.path.basename(path)} exceeds its size bound')
+        raise Oversized(f'{os.path.basename(path)} exceeds its size bound')
     return data.decode('utf-8')
 
 
@@ -551,12 +600,22 @@ def main(argv=None):
         if found is None:
             print('the issue names no dependency advisory', file=sys.stderr)
             return 3
-        listing = _read(args.dependency_list, MAX_LIST_BYTES) if args.resolver_exit == 0 else ''
+        listing = ''
+        if args.resolver_exit == 0:
+            try:
+                listing = _read(args.dependency_list, MAX_LIST_BYTES)
+            except Oversized:
+                listing = None  # recorded as undetermined: resolution-too-large
         record = decide(found, source, listing, repository=args.repository, revision=args.revision,
                         module=args.module, resolver_exit=args.resolver_exit)
         vex = vex_document(record, args.timestamp)
         comment = render_comment(record)
     except (AdvisoryError, OSError, UnicodeDecodeError) as error:
+        print(f'refused: {error}', file=sys.stderr)
+        return 2
+    try:
+        os.makedirs(args.out, exist_ok=True)
+    except OSError as error:
         print(f'refused: {error}', file=sys.stderr)
         return 2
     _write(args.out, 'disposition.json', json.dumps(record, indent=2, sort_keys=True) + '\n')

@@ -38,7 +38,6 @@ import posixpath
 import re
 
 import maven_update
-import vuln_disposition
 import vuln_platform as platform_bom
 import vuln_schema as schema
 
@@ -579,49 +578,6 @@ def _markers(findings):
     return [f'<!-- ai-sdlc-finding: {f["fingerprint"]} -->' for f in findings]
 
 
-def dependency_check(manifest, findings):
-    """The marker line and canonical advisory of the deterministic dependency disposition check
-    (vuln_disposition, #1732) for Maven findings of one pom, or ([], None). The check resolves the
-    module's dependencies before any generation and ends a not-affected or already-fixed advisory
-    with evidence. Nothing is claimed (no marker) when a finding has no fixed version or no CVE or
-    GHSA identifier, when one package appears twice, or when the advisory falls outside the
-    marker's grammar or bounds."""
-    if not findings or manifest.rsplit('/', 1)[-1] != MANIFEST_UPGRADE['maven']:
-        return [], None
-    module = platform_bom.module_dir(manifest)
-    advisories, packages = set(), []
-    for f in findings:
-        c = f['component']
-        ids = f['identifiers']['cve'] + f['identifiers']['ghsa']
-        if c.get('ecosystem') != 'maven' or c.get('manifest') != manifest or not c.get('fixedVersion') or not ids:
-            return [], None
-        advisories.update(ids)
-        package = {'coordinates': c['name'], 'fixed': c['fixedVersion']}
-        if len(c.get('versions') or []) == 1:
-            package['installed'] = c['versions'][0]
-        packages.append(package)
-    try:
-        line = vuln_disposition.render_marker({'advisories': sorted(advisories), 'ecosystem': 'maven',
-                                               'module': module, 'packages': packages})
-    except vuln_disposition.AdvisoryError:
-        return [], None
-    return [line], vuln_disposition.parse_marker(line)
-
-
-def dependency_check_body(body, marker, advisory):
-    """body and its dependency-check advisory, or body without the marker when the whole body does
-    not parse back to exactly that advisory (vuln_disposition.parse_advisory is strict about any
-    other spelling of the marker name and about reported finding lines next to it)."""
-    if not marker:
-        return body, None
-    try:
-        if vuln_disposition.parse_advisory(body) == (advisory, 'marker'):
-            return body, advisory
-    except vuln_disposition.AdvisoryError:
-        pass
-    return body.replace(marker[0] + '\n', '', 1), None
-
-
 def _title(text):
     return schema.clean_text(text, 90)
 
@@ -703,7 +659,6 @@ def render_dependencies(manifest, ecosystem, findings, policy, part=None):
         handoff = [f'No deterministic update task exists yet for {ecosystem} manifests such as {_code(manifest)}; '
                    'a maintainer chooses how to apply the update.']
         marker = []
-    check, advisory = dependency_check(manifest, findings) if ecosystem == 'maven' else ([], None)
     lines = [
         f'{len(findings)} {ecosystem} package(s) resolved by {_code(manifest)} have published security advisories '
         f'(highest severity {severity}). Update each to at least its fixed version.',
@@ -723,15 +678,12 @@ def render_dependencies(manifest, ecosystem, findings, policy, part=None):
         *_references(findings),
         '',
         *marker,
-        *check,
         *_markers(findings),
     ]
     labels = list(policy['labels']['base']) + [policy['labels']['dependency']]
-    body, advisory = dependency_check_body('\n'.join(lines) + '\n', check, advisory)
-    return {'title': title, 'body': body, 'labels': labels, 'armed': False,
+    return {'title': title, 'body': '\n'.join(lines) + '\n', 'labels': labels, 'armed': False,
             'findings': [f['fingerprint'] for f in findings], 'severity': severity, 'kind': 'dependency-update',
-            'lockUpdate': json.loads(marker[0][len('<!-- ai-sdlc-lock-update: '):-4]) if marker else None,
-            'dependencyCheck': advisory}
+            'lockUpdate': json.loads(marker[0][len('<!-- ai-sdlc-lock-update: '):-4]) if marker else None}
 
 
 def render_dependency_upgrade(finding, policy, platform=None):
@@ -749,7 +701,6 @@ def render_dependency_upgrade(finding, policy, platform=None):
     sources = sorted({f'{s["provider"]}/{s["tool"]}' for s in finding['sources']})
     weakness = weakness_name(finding) if finding['identifiers']['cwe'] else 'not classified'
     marker, update = [], None
-    check, advisory = dependency_check(manifest, [finding])
     if declared_literally(platform, finding):
         marker, update = maven_update_plan(manifest, [{'kind': 'dependency', 'coordinates': name, 'from': installed,
                                                        'to': fixed}])
@@ -794,15 +745,13 @@ def render_dependency_upgrade(finding, policy, platform=None):
         *_references([finding]),
         '',
         *marker,
-        *check,
         *_markers([finding]),
     ]
     labels = list(policy['labels']['base']) + [policy['triggerLabel']]
     body, update = maven_update_body(lines, marker, update)
-    body, advisory = dependency_check_body(body, check, advisory)
     return {'title': _title(title), 'body': body, 'labels': labels, 'armed': True,
             'findings': [finding['fingerprint']], 'severity': finding['severity'], 'kind': 'dependency-upgrade',
-            'mavenUpdate': update, 'dependencyCheck': advisory}
+            'mavenUpdate': update}
 
 
 def platform_gates(findings, policy, min_severity=None):
