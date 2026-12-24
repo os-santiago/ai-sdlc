@@ -10,6 +10,7 @@ import type { FactoryDocument } from '../types';
 import battery29 from '../../../../../../../tools/evaluation/fixtures/eval-report/battery-29-partial-factory.json';
 import battery35 from '../../../../../../../tools/evaluation/fixtures/eval-report/battery-35-factory.json';
 import quarkusLive from '../../../../../../../tools/evaluation/fixtures/eval-report/quarkus-live-factory.json';
+import quarkusLiveEngine from '../../../../../../../tools/evaluation/fixtures/eval-report/quarkus-live-engine-factory.json';
 
 // Payloads produced by the Go factory builder; eval_report_fixture_test.go
 // keeps them in step with /api/factory, so these tests fail when the server
@@ -17,6 +18,7 @@ import quarkusLive from '../../../../../../../tools/evaluation/fixtures/eval-rep
 // PatternFly components are rendered, not mocks.
 const fixtures: Record<string, unknown> = {
   'quarkus-live-factory.json': quarkusLive,
+  'quarkus-live-engine-factory.json': quarkusLiveEngine,
   'battery-35-factory.json': battery35,
   'battery-29-partial-factory.json': battery29
 };
@@ -61,6 +63,19 @@ describe('PatternFly pages with Go-produced factory payloads', () => {
       });
     }
   }
+
+  it('shows the engine efficiency panel from the Go payload, empty-safe without self-reports', () => {
+    const html = render(load('quarkus-live-engine-factory.json'), FactoryPage);
+    expect(html).toContain(en('fx.eng.title'));
+    expect(html).toContain('1393000');
+    expect(html).toContain('89 of 96 tool calls succeeded');
+    expect(html).toContain(en('fx.eng.table'));
+    const empty = render(load('battery-35-factory.json'), FactoryPage);
+    expect(empty).toContain(en('fx.eng.none'));
+    const unknown = load('battery-35-factory.json') as any;
+    delete unknown.engine;
+    expect(render(unknown, FactoryPage)).toContain(en('fx.eng.unknown'));
+  });
 
   it('tolerates additive server fields and unknown enum values', () => {
     const doc = load('quarkus-live-factory.json') as any;

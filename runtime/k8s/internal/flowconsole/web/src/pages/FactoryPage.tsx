@@ -15,6 +15,7 @@ import {
   Title,
   Tooltip
 } from '@patternfly/react-core';
+import { EngineEfficiency } from '../components/factory/EngineEfficiency';
 import { FailureList } from '../components/factory/FailureList';
 import { IncidentList } from '../components/factory/IncidentList';
 import { StationTable } from '../components/factory/StationTable';
@@ -101,11 +102,14 @@ export function FactoryPage({ doc, failed, t }: FactoryPageProps) {
           </GridItem>
         )}
         <GridItem span={12}>
+          <EngineEfficiency doc={doc} t={t} renderTiles={(tiles) => <MetricList tiles={tiles} />} />
+        </GridItem>
+        <GridItem span={12}>
           <Card>
             <CardBody>
               <ExpandableSection toggleText={t('fx.defs')}>
                 <ul className="aisf-defs">
-                  {['flow', 'outcome', 'rates', 'cause', 'stations', 'times', 'bottleneck', 'lots', 'dora', 'incidents', 'window'].map((key) => (
+                  {['flow', 'outcome', 'rates', 'cause', 'stations', 'times', 'bottleneck', 'lots', 'dora', 'engine', 'incidents', 'window'].map((key) => (
                     <li key={key}>{t(`fx.def.${key}`)}</li>
                   ))}
                 </ul>

@@ -1397,6 +1397,183 @@
     "usageInput": 1370000,
     "usageOutput": 23000,
     "modelWaitMs": 970000,
-    "totalMs": 1332000
+    "totalMs": 1332000,
+    "efficiency": {
+      "version": "ai-sdlc.flow-factory.engine-efficiency/v1",
+      "selfReported": true,
+      "metrics": {
+        "flows": 3,
+        "delivered": 1,
+        "attempts": 6,
+        "toolCallEfficiency": {
+          "unit": "tool call",
+          "numerator": 89,
+          "denominator": 96,
+          "value": 0.9270833333333334,
+          "unavailable": 2
+        },
+        "budgetExhaustionRate": {
+          "unit": "attempt",
+          "numerator": 1,
+          "denominator": 6,
+          "value": 0.16666666666666666,
+          "unavailable": 0,
+          "byKind": {
+            "steps": {
+              "unit": "attempt",
+              "numerator": 1,
+              "denominator": 6,
+              "value": 0.16666666666666666,
+              "unavailable": 0
+            },
+            "seconds": {
+              "unit": "attempt",
+              "numerator": 0,
+              "denominator": 6,
+              "value": 0,
+              "unavailable": 0
+            }
+          }
+        },
+        "noChangeRate": {
+          "unit": "attempt",
+          "numerator": 0,
+          "denominator": 3,
+          "value": 0,
+          "unavailable": 3
+        },
+        "usagePerDeliveredChange": {
+          "unit": "input+output units per delivered flow",
+          "numerator": 1393000,
+          "denominator": 1,
+          "value": 1393000,
+          "unavailable": 2
+        },
+        "modelWaitShare": {
+          "unit": "attempt",
+          "median": 0.75,
+          "samples": 4,
+          "unavailable": 2
+        }
+      },
+      "byRevision": [
+        {
+          "revision": "86badd578a73",
+          "metrics": {
+            "flows": 2,
+            "delivered": 1,
+            "attempts": 3,
+            "toolCallEfficiency": {
+              "unit": "tool call",
+              "numerator": 66,
+              "denominator": 70,
+              "value": 0.9428571428571428,
+              "unavailable": 1
+            },
+            "budgetExhaustionRate": {
+              "unit": "attempt",
+              "numerator": 1,
+              "denominator": 3,
+              "value": 0.3333333333333333,
+              "unavailable": 0,
+              "byKind": {
+                "steps": {
+                  "unit": "attempt",
+                  "numerator": 1,
+                  "denominator": 3,
+                  "value": 0.3333333333333333,
+                  "unavailable": 0
+                },
+                "seconds": {
+                  "unit": "attempt",
+                  "numerator": 0,
+                  "denominator": 3,
+                  "value": 0,
+                  "unavailable": 0
+                }
+              }
+            },
+            "noChangeRate": {
+              "unit": "attempt",
+              "numerator": 0,
+              "denominator": 2,
+              "value": 0,
+              "unavailable": 1
+            },
+            "usagePerDeliveredChange": {
+              "unit": "input+output units per delivered flow",
+              "numerator": 1036000,
+              "denominator": 1,
+              "value": 1036000,
+              "unavailable": 1
+            },
+            "modelWaitShare": {
+              "unit": "attempt",
+              "median": 0.7307692307692307,
+              "samples": 2,
+              "unavailable": 1
+            }
+          }
+        },
+        {
+          "revision": "mixed",
+          "metrics": {
+            "flows": 1,
+            "delivered": 0,
+            "attempts": 3,
+            "toolCallEfficiency": {
+              "unit": "tool call",
+              "numerator": 23,
+              "denominator": 26,
+              "value": 0.8846153846153846,
+              "unavailable": 1
+            },
+            "budgetExhaustionRate": {
+              "unit": "attempt",
+              "numerator": 0,
+              "denominator": 3,
+              "value": 0,
+              "unavailable": 0,
+              "byKind": {
+                "steps": {
+                  "unit": "attempt",
+                  "numerator": 0,
+                  "denominator": 3,
+                  "value": 0,
+                  "unavailable": 0
+                },
+                "seconds": {
+                  "unit": "attempt",
+                  "numerator": 0,
+                  "denominator": 3,
+                  "value": 0,
+                  "unavailable": 0
+                }
+              }
+            },
+            "noChangeRate": {
+              "unit": "attempt",
+              "numerator": 0,
+              "denominator": 1,
+              "value": 0,
+              "unavailable": 2
+            },
+            "usagePerDeliveredChange": {
+              "unit": "input+output units per delivered flow",
+              "numerator": 357000,
+              "denominator": 0,
+              "value": null,
+              "unavailable": 1
+            },
+            "modelWaitShare": {
+              "unit": "attempt",
+              "median": 0.75,
+              "samples": 2,
+              "unavailable": 1
+            }
+          }
+        }
+      ]
+    }
   }
 }
