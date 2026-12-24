@@ -11,9 +11,17 @@ import (
 	"time"
 )
 
+// effCounts are an attempt's counts as engineOf reads them: without a valid
+// run only the runs (the other counts unknown).
 func effCounts(runs, valid, model, failed, calls, ok, errs, refused int64) *FactoryEngineCounts {
-	return &FactoryEngineCounts{Runs: runs, ValidRuns: valid, Iterations: model, ModelCalls: model, FailedModelCalls: failed, ToolCalls: calls, ToolOK: ok, ToolErrors: errs, ToolRefused: refused}
+	if valid == 0 {
+		return &FactoryEngineCounts{Runs: runs}
+	}
+	return &FactoryEngineCounts{Runs: runs, ValidRuns: valid, Iterations: n64(model), ModelCalls: n64(model), FailedModelCalls: n64(failed), ToolCalls: n64(calls), ToolOK: n64(ok),
+		ToolErrors: n64(errs), ToolRefused: n64(refused), MCPCalls: n64(0), RefusedWrites: n64(0), FilesWritten: n64(0)}
 }
+
+func n64(v int64) *int64 { return &v }
 
 func effRate(unit string, n, d int64, unavailable int) FactoryEngineRate {
 	r := FactoryEngineRate{Unit: unit, Numerator: n, Denominator: d, Unavailable: unavailable}
@@ -63,6 +71,9 @@ func TestEngineEfficiencyRatesAreExact(t *testing.T) {
 	got := engineEfficiency(flows)
 	want := FactoryEngineMetrics{
 		Flows: 3, Delivered: 1, Attempts: 6,
+		// c2 has no valid run: the one attempt without telemetry (c1 and c3
+		// have a valid run whose counts contradict themselves).
+		WithoutTelemetry: 1,
 		// Counted: a1 (15/20), a2 (10/10), b1 (1/4). c1 contradicts itself,
 		// c2 has no valid run, c3 has more failed than model calls.
 		ToolCallEfficiency: effRate("tool call", 26, 34, 3),
@@ -226,24 +237,35 @@ func TestEngineEfficiencyRevisionGroups(t *testing.T) {
 	}
 }
 
-// A flow without a block leaves its usage unknown only when it started an
-// execution (its path reached generation): a flow refused at admission,
-// already satisfied or still in intake never ran the engine (issue #1698).
+// A flow without a block leaves its usage unknown when it started an
+// execution (a station at or past generation on its path, also on a lane the
+// hub truncated) or when its path is empty (unknown); only a flow whose path
+// shows it never ran the engine (refused at admission, already satisfied,
+// still in intake) has no usage to miss (issues #1698, #1702).
 func TestEngineEfficiencyUsageUnknownOnlyForFlowsThatRan(t *testing.T) {
 	ran := FactoryEngine{Status: "valid", Counts: effCounts(1, 1, 1, 0, 0, 0, 0, 0), Usage: &FactoryEngineUsage{Input: 10, Output: 1}}
 	flows := []FactoryFlow{
 		{Outcome: OutcomeDelivered, Path: []string{"intake", "admission", "generation", "merge"}, Engine: []FactoryEngine{ran}},
+		// Never ran: not counted.
 		{Outcome: OutcomeFailed, Path: []string{"intake", "admission"}},
-		{Outcome: OutcomeDelivered, Path: []string{"intake", "admission", "merge"}},
 		{Outcome: OutcomeInProgress, Path: []string{"intake"}},
+		// Ran, or unknown: counted.
+		{Outcome: OutcomeDelivered, Path: []string{"intake", "admission", "merge"}},
 		{Outcome: OutcomeInProgress},
 		{Outcome: OutcomeFailed, Path: []string{"intake", "admission", "generation"}},
 		{Outcome: OutcomeFailed, Path: []string{"repair", "generation", "verification"}},
+		{Outcome: OutcomeFailed, Path: []string{"verification", "review"}},
 	}
 	got := engineEfficiency(flows).Metrics.UsagePerDeliveredChange
-	want := effRate("input+output units per delivered flow", 11, 2, 2)
+	want := effRate("input+output units per delivered flow", 11, 2, 5)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v want %+v", got, want)
+	}
+	for station, ran := range map[string]bool{"": false, "intake": false, "admission": false, "generation": true, "repair": true, "verification": true,
+		"review": true, "publication": true, "external-review": true, "merge": true} {
+		if ranEngineStation(station) != ran {
+			t.Errorf("station %q ran %v", station, !ran)
+		}
 	}
 }
 
@@ -313,7 +335,7 @@ func TestEngineEfficiencyIsServedWithTheReviewedFieldsOnly(t *testing.T) {
 		return []string{p, p + ".denominator", p + ".numerator", p + ".unavailable", p + ".unit", p + ".value"}
 	}
 	metrics := func(p string) []string {
-		out := []string{p, p + ".attempts", p + ".delivered", p + ".flows",
+		out := []string{p, p + ".attempts", p + ".delivered", p + ".flows", p + ".withoutTelemetry",
 			p + ".modelWaitShare", p + ".modelWaitShare.median", p + ".modelWaitShare.samples", p + ".modelWaitShare.unavailable", p + ".modelWaitShare.unit"}
 		out = append(out, rate(p+".budgetExhaustionRate")...)
 		out = append(out, p+".budgetExhaustionRate.byKind")

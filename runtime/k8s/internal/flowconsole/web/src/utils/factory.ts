@@ -210,6 +210,14 @@ export function engineRevisionLabel(revision: string, t: Translate): string {
   return ENGINE_GROUPS.includes(revision) ? t(`fx.eng.rev.${revision}`) : String(revision || '');
 }
 
+/** The panel's note: the attempts with a self-report and, of those, the attempts without telemetry (issue #1702), or why there is nothing. */
+export function engineNote(e: FactoryEngineEfficiency | null, t: Translate): string {
+  if (!e) return t('fx.eng.unknown');
+  const m: Partial<FactoryEngineMetrics> = e.metrics || {};
+  if (!m.attempts) return t('fx.eng.none');
+  return t('fx.eng.note', { n: m.attempts, f: m.flows ?? 0 }) + (m.withoutTelemetry ? t('fx.eng.notelemetry', { n: m.withoutTelemetry }) : '');
+}
+
 export function engineUsage(rate: Partial<FactoryEngineRate> | undefined): string {
   const v = rate?.value;
   return v === null || v === undefined || !isFinite(v) ? '–' : String(Math.round(v));

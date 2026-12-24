@@ -3,7 +3,7 @@ import { Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
 import type { ReactNode } from 'react';
 import type { Translate } from '../../i18n';
 import type { FactoryDocument } from '../../types';
-import { engineEfficiency, engineRevisionLabel, engineTiles, type MetricTile } from '../../utils/factory';
+import { engineEfficiency, engineNote, engineRevisionLabel, engineTiles, type MetricTile } from '../../utils/factory';
 
 interface EngineEfficiencyProps {
   doc: FactoryDocument;
@@ -21,7 +21,7 @@ interface EngineEfficiencyProps {
 export function EngineEfficiency({ doc, t, renderTiles }: EngineEfficiencyProps) {
   const e = engineEfficiency(doc);
   const m = e ? e.metrics : null;
-  const note = !e ? t('fx.eng.unknown') : m && m.attempts ? t('fx.eng.note', { n: m.attempts, f: m.flows }) : t('fx.eng.none');
+  const note = engineNote(e, t);
   const groups = e ? e.byRevision || [] : [];
   return (
     <Card>

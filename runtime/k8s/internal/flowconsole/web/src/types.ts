@@ -254,6 +254,8 @@ export interface FactoryEngineMetrics {
   budgetExhaustionRate: FactoryEngineRate & { byKind: { steps: FactoryEngineRate; seconds: FactoryEngineRate } };
   noChangeRate: FactoryEngineRate;
   usagePerDeliveredChange: FactoryEngineRate;
+  /** Attempts without a valid run, or stopped before the worker exited (issue #1702): counted, never as zeros. Absent from older servers. */
+  withoutTelemetry?: number;
   modelWaitShare: { unit: string; median: number | null; samples: number; unavailable: number };
 }
 

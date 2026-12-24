@@ -264,6 +264,7 @@
     "issues": 4,
     "issuesWithEngine": 0,
     "attempts": 0,
+    "attemptsWithoutTelemetry": 0,
     "refusedBlocks": 0,
     "metrics": {
       "firstPassVerification": {
@@ -307,6 +308,7 @@
         "revision": "none",
         "issues": 4,
         "attempts": 0,
+        "attemptsWithoutTelemetry": 0,
         "metrics": {
           "firstPassVerification": {
             "unit": "issue",
@@ -834,7 +836,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:a4a0c5d85d21ae3876ebb9ace8c6628007146d668ec360ca565b9a9da6c96995",
+      "sha256": "sha256:4e294d45549494a33a36328b5ecd2e39fa877127e0900345e23267e0a4da1355",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

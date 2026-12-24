@@ -781,6 +781,43 @@ class Engine(unittest.TestCase):
         a = eval_report.engine_attempt(engine_block(status='tampered', valid_runs=0))
         self.assertEqual((a['runs'], a['validRuns'], a['steps'], a['toolCalls'], a['promptTokens'], a['modelWaitMs']), (1, 0, None, None, None, None))
 
+    def test_attempts_without_telemetry_are_unknown_and_counted_never_zero(self):
+        # Issue #1702: a launcher-stopped attempt (null counts, its runs and
+        # the launcher's end) and an attempt stopped before its worker exited
+        # (no counts at all) carry no telemetry; neither adds a zero to a sum.
+        nulls = dict.fromkeys(eval_report.ENGINE_COUNTS[2:])
+        stopped_by_launcher = engine_block(status='unavailable', reason='no-line', revision=None, exit_kind=None, budget=None,
+                                           agreement='unknown', usage=None, time=None, launcherEnd='model-failure',
+                                           counts=dict(nulls, runs=1, validRuns=0))
+        stopped_before_exit = engine_block(status='unavailable', reason='stopped-before-exit', revision=None, exit_kind=None, budget=None,
+                                           launcher=None, agreement=None, usage=None, time=None, counts=None)
+        a = eval_report.engine_attempt(stopped_by_launcher)
+        self.assertEqual((a['telemetry'], a['launcherEnd'], a['runs'], a['validRuns'], a['steps'], a['modelCalls'], a['toolCalls'], a['promptTokens']),
+                         (False, 'model-failure', 1, 0, None, None, None, None))
+        b = eval_report.engine_attempt(stopped_before_exit)
+        self.assertEqual((b['telemetry'], b['launcherEnd'], b['reason'], b['runs'], b['launcherBudget'], b['steps']),
+                         (False, None, 'stopped-before-exit', None, None, None))
+        valid = engine_block(attempt=3, launcherEnd='model-failure')
+        c = eval_report.engine_attempt(valid)
+        self.assertEqual((c['telemetry'], c['launcherEnd'], c['steps']), (True, None, 10))
+        report = build(battery(entry(attempt(1))), factory=factory(engine_flow(1, 'x', stopped_by_launcher,
+                                                                           dict(stopped_before_exit, attempt=2), valid)))
+        row = report['rows'][0]['engine']
+        self.assertEqual((row['attemptCount'], row['totals']['withoutTelemetry'], row['totals']['steps'], row['totals']['promptTokens']), (3, 2, 10, 1000))
+        e = report['engine']
+        self.assertEqual((e['attempts'], e['attemptsWithoutTelemetry']), (3, 2))
+        self.assertEqual(e['metrics']['toolCallEfficiency']['unavailable'], 2)
+        self.assertEqual(e['metrics']['budgetExhaustionRate']['unavailable'], 1)
+        self.assertIn('3 attempts; 2 attempts without telemetry', eval_report.markdown(report))
+        self.assertIn('unavailable: no-line (launcher: model-failure)', eval_report.markdown(report))
+        # Counts without a valid run that carry a figure, a valid run with a
+        # null figure, or an unknown launcher end are not read as data.
+        for counts in (dict(nulls, runs=1, validRuns=0, modelCalls=0), dict(nulls, runs=1, validRuns=1), dict(nulls, runs=None, validRuns=0)):
+            with self.subTest(counts=counts):
+                a = eval_report.engine_attempt(dict(stopped_by_launcher, counts=counts))
+                self.assertEqual((a['runs'], a['steps'], a['telemetry']), (None, None, False))
+        self.assertIsNone(eval_report.engine_attempt(dict(stopped_by_launcher, launcherEnd='crashed'))['launcherEnd'])
+
     def test_a_flow_of_only_refused_blocks_has_no_engine_view(self):
         report = build(battery(entry(attempt(1))), factory=factory(engine_flow(1, 'x', engine_block(status='great'))))
         r = report['rows'][0]
@@ -931,6 +968,20 @@ class Engine(unittest.TestCase):
         self.assertEqual((m['numerator'], m['denominator'], m['value'], m['unavailable']), (110, 1, 110.0, 2))
         self.assertNotIn('_ranEngine', report['rows'][0])
 
+    def test_an_ignored_flow_never_says_an_unreadable_issue_did_not_run(self):
+        # The #1705 audit (P10): the battery's stage cannot be read and the
+        # console flow is an earlier run's (ignored), whose path stops at
+        # admission. Whether this run started an execution is unknown, so the
+        # issue stays counted in the usage lower bound.
+        unreadable = attempt(2, 'timeout', started='2026-12-01T03:00:00Z')
+        earlier = flow(2, outcome='failed', station='admission', decided='2026-12-01T02:00:00Z')
+        earlier['path'] = ['intake', 'admission']
+        report = build(battery(entry(attempt(1, stageReached='merge')), entry(unreadable)),
+                       factory=factory(engine_flow(1, engine_block(prompt=100, completion=10)), earlier))
+        self.assertTrue(rows(report)['o/r#2']['consoleIgnored'])
+        m = report['engine']['metrics']['tokensPerDeliveredChange']
+        self.assertEqual((m['numerator'], m['denominator'], m['unavailable']), (110, 1, 1))
+
     def test_ran_engine_reads_the_battery_then_the_console_path(self):
         ran = eval_report.ran_engine
         for stage in ('execution', 'verification', 'review', 'publication', 'merge'):
@@ -939,6 +990,10 @@ class Engine(unittest.TestCase):
         self.assertIs(ran([], {'path': ['intake', 'generation']}), True)
         self.assertIs(ran([{'stageReached': 'admission'}, {'stageReached': 'intake'}], None), False)
         self.assertIs(ran([], {'path': ['intake', 'admission']}), False)
+        # A lane the hub truncated keeps the stations past generation
+        # (issue #1702, the #1705 audit).
+        for path in (['verification', 'review'], ['merge'], ['repair'], ['publication', 'external-review']):
+            self.assertIs(ran([], {'path': path}), True, path)
         # A stage that cannot be read, an empty path or no source: unknown.
         self.assertIsNone(ran([{'stageReached': 'admission'}, {}], None))
         self.assertIsNone(ran([{'stageReached': 'admission'}, {'stageReached': 1}], {'path': []}))
