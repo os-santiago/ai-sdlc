@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -51,22 +53,85 @@ var (
 	// gate enabled cannot have it changed by the delivery controller (#1382).
 	retiredPodSpecFields = []string{"workloadRef"}
 	// The upcoming*Fields are compared before the vendored k8s.io/api has
-	// them, so the policy covers them on the API servers that serve them and
-	// the module bump needs no policy change of its own (#1714). k8s.io/api
-	// 0.38 adds DeploymentSpec.scheduling (feature gate
-	// WorkloadWithDeployment), the Deployment's gang scheduling policy;
+	// them, so the policy covers them on the API servers that serve them
+	// ahead of the module bump (#1714). Each names the k8s.io/api minor that
+	// introduces it: k8s.io/api 0.38 adds DeploymentSpec.scheduling (feature
+	// gate WorkloadWithDeployment), the Deployment's gang scheduling policy;
 	// PodSpec.podNetwork (NetworkIsolatedPods), the network the Pod joins; and
 	// Container.hostCgroupNamespace (CgroupNamespacesSupport), whether a
 	// container shares the host's cgroup namespace. None is the delivery
-	// controller's to set. Once the module has a field, its entry here is
-	// inert; drop it then.
-	upcomingDeploymentSpecFields = []string{"scheduling"}
-	upcomingPodSpecFields        = []string{"podNetwork"}
-	upcomingContainerFields      = []string{"hostCgroupNamespace"}
+	// controller's to set. The module bump to that minor must drop the entry
+	// (the field stays in its compared list): TestDeliveryPolicyComparesEveryAPIField
+	// refuses an entry the module already has, or should have by its minor.
+	upcomingDeploymentSpecFields = []upcomingField{{"scheduling", 38}}
+	upcomingPodSpecFields        = []upcomingField{{"podNetwork", 38}}
+	upcomingContainerFields      = []upcomingField{{"hostCgroupNamespace", 38}}
 	containerFields              = []string{"args", "command", "env", "envFrom", "hostCgroupNamespace", "imagePullPolicy", "lifecycle", "livenessProbe", "name", "ports",
 		"readinessProbe", "resizePolicy", "resources", "restartPolicy", "restartPolicyRules", "securityContext", "startupProbe", "stdin", "stdinOnce",
 		"terminationMessagePath", "terminationMessagePolicy", "tty", "volumeDevices", "volumeMounts", "workingDir"}
 )
+
+// upcomingField is a field compared before the vendored k8s.io/api has it;
+// minor is the k8s.io/api 0.<minor> release that introduces it.
+type upcomingField struct {
+	name  string
+	minor int
+}
+
+func upcomingNames(upcoming []upcomingField) []string {
+	out := make([]string, len(upcoming))
+	for i, u := range upcoming {
+		out[i] = u.name
+	}
+	return out
+}
+
+// expectedFields is the compared list a struct needs: its fields in the
+// vendored k8s.io/api (0.<moduleMinor>) plus the upcoming ones. It reports an
+// upcoming entry missing from the compared list, one the module already has
+// (stale: the bump must drop it) and one the module should have by its minor
+// but lacks (bogus).
+func expectedFields(list string, compared, api []string, upcoming []upcomingField, moduleMinor int) ([]string, []string) {
+	out := slices.Clone(api)
+	var problems []string
+	for _, u := range upcoming {
+		switch {
+		case u.name == "" || u.minor <= 0:
+			problems = append(problems, fmt.Sprintf("upcoming entry %+v has no field or minor", u))
+			continue
+		case !slices.Contains(compared, u.name):
+			problems = append(problems, fmt.Sprintf("upcoming field %s is not in %s", u.name, list))
+		}
+		switch {
+		case slices.Contains(api, u.name):
+			problems = append(problems, fmt.Sprintf("k8s.io/api 0.%d has %s: drop its upcoming entry", moduleMinor, u.name))
+		case moduleMinor >= u.minor:
+			problems = append(problems, fmt.Sprintf("upcoming field %s is due in k8s.io/api 0.%d, but 0.%d lacks it", u.name, u.minor, moduleMinor))
+		default:
+			out = append(out, u.name)
+		}
+	}
+	sort.Strings(out)
+	return out, problems
+}
+
+// k8sAPIMinor is the minor of the k8s.io/api release go.mod requires.
+func k8sAPIMinor(t *testing.T) int {
+	t.Helper()
+	raw, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^\s*k8s\.io/api v0\.(\d+)\.\d+`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("go.mod requires no k8s.io/api v0.x release")
+	}
+	minor, err := strconv.Atoi(string(m[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return minor
+}
 
 // same is the presence-safe equality of one field of object and oldObject.
 func same(path string) string { return sameAt("object.", "oldObject.", path) }
@@ -393,7 +458,7 @@ func TestDeliveryPolicyReadsOnlyOldestAPIFieldsTyped(t *testing.T) {
 	if untyped < 4 {
 		t.Fatalf("only %d PodSpec fields compared through dyn()", untyped)
 	}
-	for _, field := range upcomingDeploymentSpecFields {
+	for _, field := range upcomingNames(upcomingDeploymentSpecFields) {
 		if apifloor.Typed("DeploymentSpec", field) {
 			t.Fatalf("upcoming deployment spec field %s is typed in the oldest supported API", field)
 		}
@@ -401,7 +466,7 @@ func TestDeliveryPolicyReadsOnlyOldestAPIFieldsTyped(t *testing.T) {
 			t.Errorf("the policy does not compare deployment spec field %s through dyn()", field)
 		}
 	}
-	for _, field := range upcomingContainerFields {
+	for _, field := range upcomingNames(upcomingContainerFields) {
 		if apifloor.Typed("Container", field) {
 			t.Fatalf("upcoming container field %s is typed in the oldest supported API", field)
 		}
@@ -430,28 +495,16 @@ func TestDeliveryPolicyComparesEveryAPIField(t *testing.T) {
 		return out
 	}
 	sorted := func(v []string) []string { v = slices.Clone(v); sort.Strings(v); return v }
-	// An upcoming field is compared whether or not this k8s.io/api has it.
-	withUpcoming := func(fields, upcoming []string, list string) []string {
-		for _, field := range upcoming {
-			if !slices.Contains(fields, field) {
-				t.Fatalf("upcoming field %s is not in %s", field, list)
-			}
+	// An upcoming field is compared before this k8s.io/api has it.
+	minor := k8sAPIMinor(t)
+	expect := func(list string, compared, api []string, upcoming []upcomingField) []string {
+		want, problems := expectedFields(list, compared, api, upcoming, minor)
+		for _, problem := range problems {
+			t.Error(problem)
 		}
-		return upcoming
+		return want
 	}
-	expect := func(api, upcoming []string) []string {
-		out := slices.Clone(api)
-		for _, field := range upcoming {
-			if slices.Contains(api, field) {
-				t.Logf("k8s.io/api now has %s; drop its upcoming entry", field)
-			} else {
-				out = append(out, field)
-			}
-		}
-		sort.Strings(out)
-		return out
-	}
-	if got, want := sorted(podSpecFields), expect(tags(corev1.PodSpec{}, "containers"), withUpcoming(podSpecFields, upcomingPodSpecFields, "podSpecFields")); !slices.Equal(got, want) {
+	if got, want := sorted(podSpecFields), expect("podSpecFields", podSpecFields, tags(corev1.PodSpec{}, "containers"), upcomingPodSpecFields); !slices.Equal(got, want) {
 		t.Fatalf("pod spec fields\n got %v\nwant %v", got, want)
 	}
 	// A retired field is absent from the API type; if it returns, it moves
@@ -461,10 +514,42 @@ func TestDeliveryPolicyComparesEveryAPIField(t *testing.T) {
 			t.Fatalf("retired pod spec field %s is in the API type or the compared list", retired)
 		}
 	}
-	if got, want := sorted(containerFields), expect(tags(corev1.Container{}, "image"), withUpcoming(containerFields, upcomingContainerFields, "containerFields")); !slices.Equal(got, want) {
+	if got, want := sorted(containerFields), expect("containerFields", containerFields, tags(corev1.Container{}, "image"), upcomingContainerFields); !slices.Equal(got, want) {
 		t.Fatalf("container fields\n got %v\nwant %v", got, want)
 	}
-	if got, want := sorted(deploymentSpecFields), expect(tags(appsv1.DeploymentSpec{}, "template"), withUpcoming(deploymentSpecFields, upcomingDeploymentSpecFields, "deploymentSpecFields")); !slices.Equal(got, want) {
+	if got, want := sorted(deploymentSpecFields), expect("deploymentSpecFields", deploymentSpecFields, tags(appsv1.DeploymentSpec{}, "template"), upcomingDeploymentSpecFields); !slices.Equal(got, want) {
 		t.Fatalf("deployment spec fields\n got %v\nwant %v", got, want)
+	}
+}
+
+// The upcoming-field check refuses entries that would let the compared lists
+// drift: one that is not compared, one the module already has (stale after
+// the bump), one the module should have by its minor (bogus), and an
+// incomplete one. A real upcoming field ahead of the module passes.
+func TestUpcomingFieldEntriesAreChecked(t *testing.T) {
+	compared := []string{"a", "b", "next"}
+	api := []string{"a", "b"}
+	for name, c := range map[string]struct {
+		compared, api []string
+		upcoming      []upcomingField
+		minor         int
+		problem       string
+	}{
+		"not compared": {[]string{"a", "b"}, api, []upcomingField{{"next", 38}}, 37, "is not in list"},
+		"stale":        {compared, []string{"a", "b", "next"}, []upcomingField{{"next", 38}}, 38, "drop its upcoming entry"},
+		"stale early":  {compared, []string{"a", "b", "next"}, []upcomingField{{"next", 39}}, 38, "drop its upcoming entry"},
+		"bogus":        {append(slices.Clone(compared), "bogus"), api, []upcomingField{{"bogus", 38}}, 38, "but 0.38 lacks it"},
+		"bogus later":  {append(slices.Clone(compared), "bogus"), api, []upcomingField{{"bogus", 37}}, 38, "but 0.38 lacks it"},
+		"no minor":     {compared, api, []upcomingField{{"next", 0}}, 37, "has no field or minor"},
+		"no field":     {compared, api, []upcomingField{{"", 38}}, 37, "has no field or minor"},
+	} {
+		_, problems := expectedFields("list", c.compared, c.api, c.upcoming, c.minor)
+		if len(problems) == 0 || !strings.Contains(strings.Join(problems, "\n"), c.problem) {
+			t.Errorf("%s: problems %q, want one containing %q", name, problems, c.problem)
+		}
+	}
+	want, problems := expectedFields("list", compared, api, []upcomingField{{"next", 38}}, 37)
+	if len(problems) != 0 || !slices.Equal(want, []string{"a", "b", "next"}) {
+		t.Errorf("a field ahead of the module: %v %q", want, problems)
 	}
 }
