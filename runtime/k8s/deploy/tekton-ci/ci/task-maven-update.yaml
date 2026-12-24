@@ -1262,7 +1262,7 @@ spec:
           if [ -e "$config" ] || [ -L "$config" ]; then
             [ -f "$config" ] && [ ! -L "$config" ] || { echo "${config#"$SOURCE"/} is not a regular file" >&2; exit 2; }
             [ "$(wc -c < "$config")" -le 65536 ] || { echo "${config#"$SOURCE"/} is larger than 64 KiB" >&2; exit 2; }
-            while IFS= read -r token; do
+            while IFS= read -r token || [ -n "$token" ]; do
               [ -n "$token" ] || continue
               if { [ "${config##*/}" = maven.config ] && config_refused "$token"; } \
                  || printf '%s' "$token" | grep -Eq -e "$verdict"; then

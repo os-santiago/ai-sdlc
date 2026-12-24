@@ -4436,6 +4436,9 @@ class MavenUpdateTaskTests(unittest.TestCase):
                 '-pl app\n', '--projects app\n', '-rf :app\n', '--resume-from=:app\n', '-P !tests\n', '-P-tests\n',
                 '-Pci\n', '--activate-profiles=ci\n', '-am\n', '--fail-at-end\n', '-Dsurefire.rerunFailingTestsCount=2\n',
                 '-Dfailsafe.excludesFile=x\n', '-ntp -T 1C --fail-never\n')]
+            # A last token without a trailing newline is checked too.
+            cases += [('maven.config', '-ntp --fail-never'), ('jvm.config', '-Xmx1g -DskipITs=true'),
+                      ('maven.config', '-DskipTests')]
             for name, text in cases:
                 config = Path(directory, 'source/.mvn', name)
                 config.write_text(text)

@@ -783,7 +783,11 @@ head, for a catalog module, and only when the settings ConfigMap exists. That
 base-head check is client-side only, so factory routing must enforce it
 server-side or in the controller. A run passes only when `applied` is true,
 `mavenExitCode` is 0, at least one report and one test were counted, there are
-no failures or errors, and the summary is not `truncated`.
+no failures or errors, and the summary is not `truncated`. The verdict covers
+the tests the build runs. A POM that sets `skipTests` or a test filter in its
+own build configuration is reviewed repository code that the task does not
+detect, so one module's reports can still pass a run in which another module
+skipped its tests.
 
 **`dependency-audit`** reports known vulnerabilities of one npm lockfile or
 one Maven module (target must be a catalog npm directory or module). Neither
