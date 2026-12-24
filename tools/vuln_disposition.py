@@ -84,9 +84,9 @@ FINDING = re.compile(
     r'(?P<severity>critical|high|medium|low|unknown), package (?P<group>[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}):'
     r'(?P<artifact>[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})(?:@(?P<installed>[0-9][0-9A-Za-z._+-]{0,63}))?, '
     r'fixed in (?P<fixed>[0-9][0-9A-Za-z._+-]{0,63})\.')
-# A line that starts like a reported finding but does not match FINDING refuses the body, so a
-# near-miss never silently drops a package from the check.
-FINDING_LIKE = re.compile(r'>\s*[^\s:]+:\s*(?:CVE|GHSA)-', re.IGNORECASE)
+# A quoted line that names an advisory and a package or a fix, in any case or spacing, but does not
+# match FINDING refuses the body, so a near-miss never silently drops a package from the check.
+FINDING_LIKE = re.compile(r'\s*>.*(?:CVE|GHSA).*(?:package|fixed)', re.IGNORECASE | re.ASCII)
 
 # One resolved artifact of `maven-dependency-plugin:list -DoutputFile=...`:
 # group:artifact:type[:classifier]:version:scope, then optionally " (optional)" and the JPMS module

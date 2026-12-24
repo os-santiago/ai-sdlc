@@ -221,6 +221,10 @@ class AdvisoryTests(unittest.TestCase):
         for text in [
             line.replace('fixed in 1.10.0.', 'fixed in 1.10.0 or later.'),          # near miss
             line.replace('critical', 'severe'),                                     # unknown severity
+            line.replace('rest-villains', 'rest villains'),                         # space in the module
+            line.replace('villains:', 'villains'),                                  # no colon
+            line.replace('CVE-', 'CVE -'),                                          # broken identifier
+            '\t' + line.replace('package', 'PACKAGE'),                              # case
             line + '\n' + line.replace('rest-villains', 'rest-heroes'),             # two modules
             line + '\n' + line.replace('1.10.0', '1.11.0'),                         # one package, two fixes
             line + '\n' + marker_body([{'coordinates': TEXT, 'fixed': '1.10.0'}]),  # two sources
