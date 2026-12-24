@@ -157,7 +157,7 @@ func TestEngineEfficiencyIsEmptySafe(t *testing.T) {
 	if totals := newEngineTotals(); !reflect.DeepEqual(totals.Efficiency, empty) {
 		t.Fatalf("fresh totals %+v", totals.Efficiency)
 	}
-	plain := engineEfficiency([]FactoryFlow{{Outcome: OutcomeDelivered}, {Outcome: OutcomeFailed}})
+	plain := engineEfficiency([]FactoryFlow{{Outcome: OutcomeDelivered, Path: []string{"intake", "admission", "generation", "merge"}}, {Outcome: OutcomeFailed, Path: []string{"intake", "generation"}}})
 	m := plain.Metrics
 	if m.Flows != 2 || m.Delivered != 1 || m.Attempts != 0 || m.UsagePerDeliveredChange.Value != nil || m.UsagePerDeliveredChange.Denominator != 1 || m.UsagePerDeliveredChange.Unavailable != 2 ||
 		m.ToolCallEfficiency.Value != nil || m.ModelWaitShare.Median != nil {
@@ -180,7 +180,8 @@ func TestEngineEfficiencyIsEmptySafe(t *testing.T) {
 func TestEngineEfficiencyRevisionGroups(t *testing.T) {
 	var flows []FactoryFlow
 	block := func(rev string) FactoryEngine {
-		return FactoryEngine{Status: "valid", Revision: rev, LauncherBudget: "none", Counts: effCounts(1, 1, 1, 0, 2, 1, 1, 0), Time: &FactoryEngineTime{ModelWaitMs: 1, RunMs: 4}}
+		return FactoryEngine{Status: "valid", Revision: rev, LauncherBudget: "none", Counts: effCounts(1, 1, 1, 0, 2, 1, 1, 0), Time: &FactoryEngineTime{ModelWaitMs: 1, RunMs: 4},
+			Usage: &FactoryEngineUsage{Input: 3, Output: 2}}
 	}
 	// Revisions 0x00..0x11 have one flow each, except 0x03 and 0x11 with
 	// two, and a flow reporting cccccccccccc beside an empty revision counts
@@ -220,7 +221,8 @@ func TestEngineEfficiencyRevisionGroups(t *testing.T) {
 	}
 	other := got.ByRevision[16].Metrics
 	// The cccccccccccc flow has two attempts.
-	if other.Flows != 3 || other.Attempts != 4 || other.ToolCallEfficiency.Denominator != 8 || other.ToolCallEfficiency.Numerator != 4 || other.ModelWaitShare.Samples != 4 {
+	if other.Flows != 3 || other.Attempts != 4 || other.ToolCallEfficiency.Denominator != 8 || other.ToolCallEfficiency.Numerator != 4 || other.ModelWaitShare.Samples != 4 ||
+		other.UsagePerDeliveredChange.Numerator != 20 || other.UsagePerDeliveredChange.Unavailable != 0 {
 		t.Fatalf("other %+v", other)
 	}
 	var flowsSum, attempts int
@@ -232,6 +234,27 @@ func TestEngineEfficiencyRevisionGroups(t *testing.T) {
 	}
 	if flowsSum != got.Metrics.Flows || attempts != got.Metrics.Attempts || calls != got.Metrics.ToolCallEfficiency.Denominator || got.Metrics.Flows != len(flows) {
 		t.Fatalf("groups do not add up: %d %d %d vs %+v", flowsSum, attempts, calls, got.Metrics)
+	}
+}
+
+// A flow without a block leaves its usage unknown only when it started an
+// execution (its path reached generation): a flow refused at admission,
+// already satisfied or still in intake never ran the engine (issue #1698).
+func TestEngineEfficiencyUsageUnknownOnlyForFlowsThatRan(t *testing.T) {
+	ran := FactoryEngine{Status: "valid", Counts: effCounts(1, 1, 1, 0, 0, 0, 0, 0), Usage: &FactoryEngineUsage{Input: 10, Output: 1}}
+	flows := []FactoryFlow{
+		{Outcome: OutcomeDelivered, Path: []string{"intake", "admission", "generation", "merge"}, Engine: []FactoryEngine{ran}},
+		{Outcome: OutcomeFailed, Path: []string{"intake", "admission"}},
+		{Outcome: OutcomeDelivered, Path: []string{"intake", "admission", "merge"}},
+		{Outcome: OutcomeInProgress, Path: []string{"intake"}},
+		{Outcome: OutcomeInProgress},
+		{Outcome: OutcomeFailed, Path: []string{"intake", "admission", "generation"}},
+		{Outcome: OutcomeFailed, Path: []string{"repair", "generation", "verification"}},
+	}
+	got := engineEfficiency(flows).Metrics.UsagePerDeliveredChange
+	want := effRate("input+output units per delivered flow", 11, 2, 2)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v want %+v", got, want)
 	}
 }
 

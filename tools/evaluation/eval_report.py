@@ -683,6 +683,31 @@ def first_pass(trial, flow):
     return any(s in STATIONS_AFTER_VERIFICATION for s in later)
 
 
+# Battery stages (stageReached) at or past the engine's execution.
+RAN_ENGINE_STAGES = frozenset(('execution', 'verification', 'review', 'publication', 'merge'))
+
+
+def ran_engine(attempts, flow):
+    """Whether the row started an execution, so that it could carry engine
+    usage: True when a battery attempt reached execution or later
+    (`stageReached`) or the console flow's path reached generation; False
+    when the sources that can tell (every battery attempt's stage, or the
+    flow's path) say it never did, for example a refusal at admission or an
+    already satisfied issue; None when no source can tell. The console
+    panel uses the path rule (issue #1698)."""
+    stages = [a.get('stageReached') for a in attempts or []]
+    path = (flow or {}).get('path')
+    if any(s in RAN_ENGINE_STAGES for s in stages if isinstance(s, str)):
+        return True
+    if isinstance(path, list) and 'generation' in path:
+        return True
+    if stages and all(isinstance(s, str) for s in stages):
+        return False
+    if isinstance(path, list) and path:
+        return False
+    return None
+
+
 def rate(numerator, denominator, unit, unavailable, digits=4):
     return {'unit': unit, 'numerator': numerator, 'denominator': denominator,
             'value': round(numerator / denominator, digits) if denominator else None, 'unavailable': unavailable}
@@ -697,9 +722,10 @@ def engine_metrics(rows):
         unavailable counts issues whose stage is unknown;
       - tokensPerDeliveredChange: prompt + completion tokens of every engine
         attempt of the rows (delivered or not) over the delivered issues;
-        unavailable counts issues with no engine view or an attempt without
-        usage or with usage over only some of its runs, so with any, the
-        value is a lower bound;
+        unavailable counts issues with no engine view that started an
+        execution, or whose start is unknown (ran_engine is not False), and
+        issues with an attempt without usage or with usage over only some of
+        its runs, so with any, the value is a lower bound;
       - toolCallEfficiency, per tool call: successful calls over all calls of
         the attempts with counts; unavailable counts attempts without counts;
       - noChangeRate, per attempt: attempts whose exit kind is no_changes over
@@ -711,8 +737,8 @@ def engine_metrics(rows):
     passes = [r['_firstPass'] for r in rows]
     delivered = sum(1 for r in rows if r['observed'] == 'delivered')
     tokens_total = saturate(sum(a['promptTokens'] + a['completionTokens'] for a in attempts if a['promptTokens'] is not None))
-    tokens_unknown = sum(1 for r in rows if not r['_engine'] or r['_engine']['totals']['withoutUsage']
-                         or r['_engine']['totals']['partialUsage'])
+    tokens_unknown = sum(1 for r in rows if (r['_engine'] is None and r['_ranEngine'] is not False)
+                         or (r['_engine'] and (r['_engine']['totals']['withoutUsage'] or r['_engine']['totals']['partialUsage'])))
     tokens = rate(tokens_total, delivered, 'tokens per delivered issue', tokens_unknown, digits=1)
     if not any(a['promptTokens'] is not None for a in attempts):
         tokens['value'] = None
@@ -1020,13 +1046,14 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
             'engine': engine,
             '_engine': engine,
             '_firstPass': first_pass(trial, None if ignored else raw_flow),
+            '_ranEngine': ran_engine(attempts, None if ignored else raw_flow),
         })
     out.sort(key=lambda r: (not r['inEvaluation'], r['repository'].lower(), r['issue']))
     inside = [r for r in out if r['inEvaluation']]
     engine_section = engine_summary([r for r in inside if r['observed'] != 'not-triggered'],
                                     'factory' if factory is not None else None, refused)
     for r in out:
-        del r['_engine'], r['_firstPass']
+        del r['_engine'], r['_firstPass'], r['_ranEngine']
         if r['engine']:
             r['engine'] = {k: v for k, v in r['engine'].items() if k != '_all'}
 

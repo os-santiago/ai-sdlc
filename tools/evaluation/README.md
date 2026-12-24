@@ -291,9 +291,13 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
       console flow fails it.
     - `tokensPerDeliveredChange`: every engine attempt's prompt +
       completion tokens, delivered or not, over the delivered issues. An
-      issue is unavailable when it has no engine view, or an attempt
-      without usage or with usage over only some of its runs. With any
-      unavailable issue, the value is a lower bound.
+      issue is unavailable when it has an attempt without usage or with
+      usage over only some of its runs, or when it has no engine view but
+      started an execution (a battery attempt reached `execution` or later,
+      or the console path reached `generation`) or no source can tell. An
+      issue that never ran the engine (refused at admission, already
+      satisfied) is not (#1698). With any unavailable issue, the value is a
+      lower bound.
     - `toolCallEfficiency`: successful tool calls over all tool calls.
     - `noChangeRate`: attempts whose exit kind is `no_changes` over attempts
       with an exit kind.

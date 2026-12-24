@@ -949,6 +949,39 @@ class Engine(unittest.TestCase):
         m = report['engine']['metrics']['tokensPerDeliveredChange']
         self.assertEqual((m['numerator'], m['denominator'], m['value'], m['unavailable']), (330, 2, 165.0, 1))
 
+    def test_usage_lower_bound_counts_only_issues_that_started_an_execution(self):
+        # Issue 1 is delivered with usage. Issues 2-6 have no engine view:
+        # 2 was refused at admission and 3 already satisfied (the battery
+        # says neither reached execution), 4 reached execution, 5 has only a
+        # console path that stopped at admission, and 6 has no source that
+        # can tell. Only 4 and 6 leave the usage unknown (issue #1698).
+        stopped = flow(5, outcome='failed', station='admission')
+        stopped['path'] = ['intake', 'admission']
+        report = build(battery(entry(attempt(1, stageReached='merge')),
+                               entry(attempt(2, 'failure', stageReached='admission')),
+                               entry(attempt(3, 'failure', stageReached='intake')),
+                               entry(attempt(4, 'failure', stageReached='execution')),
+                               entry(attempt(5, 'failure')),
+                               entry(attempt(6, 'failure'))),
+                       factory=factory(engine_flow(1, engine_block(prompt=100, completion=10)), stopped))
+        m = report['engine']['metrics']['tokensPerDeliveredChange']
+        self.assertEqual((m['numerator'], m['denominator'], m['value'], m['unavailable']), (110, 1, 110.0, 2))
+        self.assertNotIn('_ranEngine', report['rows'][0])
+
+    def test_ran_engine_reads_the_battery_then_the_console_path(self):
+        ran = eval_report.ran_engine
+        for stage in ('execution', 'verification', 'review', 'publication', 'merge'):
+            self.assertIs(ran([{'stageReached': 'admission'}, {'stageReached': stage}], None), True, stage)
+        self.assertIs(ran([{'stageReached': 'admission'}], {'path': ['intake', 'admission', 'generation']}), True)
+        self.assertIs(ran([], {'path': ['intake', 'generation']}), True)
+        self.assertIs(ran([{'stageReached': 'admission'}, {'stageReached': 'intake'}], None), False)
+        self.assertIs(ran([], {'path': ['intake', 'admission']}), False)
+        # A stage that cannot be read, an empty path or no source: unknown.
+        self.assertIsNone(ran([{'stageReached': 'admission'}, {}], None))
+        self.assertIsNone(ran([{'stageReached': 'admission'}, {'stageReached': 1}], {'path': []}))
+        self.assertIsNone(ran([], {'path': 'generation'}))
+        self.assertIsNone(ran(None, None))
+
     def test_contradictory_counts_are_unavailable(self):
         def counts(**change):
             block = engine_block()

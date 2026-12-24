@@ -864,9 +864,12 @@ is `numerator / denominator` and null when the denominator is 0.
 - `usagePerDeliveredChange` (unit `input+output units per delivered
   flow`): the provider's input and output units of every attempt, delivered
   or not, over the delivered flows. The UI labels it "tokens per delivered
-  change". `unavailable` counts flows (not attempts) without a block, or with
-  an attempt whose usage is absent or covers only some of its runs. With
-  any, the value is a lower bound. `value` is null when no attempt reported
+  change". `unavailable` counts flows (not attempts) that started an
+  execution (their path reached `generation`) but carry no block, and flows
+  with an attempt whose usage is absent or covers only some of its runs. A
+  flow that never ran the engine (refused at admission, already satisfied,
+  still in intake) is not counted (#1698). With any, the value is a lower
+  bound. `value` is null when no attempt reported
   usage.
 - `modelWaitShare` is `{unit, median, samples, unavailable}`. Its `median`
   is the nearest-rank median (the lower middle value for an even count) of
