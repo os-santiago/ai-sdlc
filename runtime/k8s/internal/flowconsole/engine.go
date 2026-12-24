@@ -161,23 +161,25 @@ type FactoryEngineTime struct {
 // flow's attempts: how many attempts carry one per status, how often the
 // reported budget agreed with the launcher's, and the totals of the counts
 // every attempt's valid runs reported (a tampered attempt's valid runs
-// included). SelfReported is always true.
+// included). SelfReported is always true. Efficiency is the engine
+// efficiency panel over the same flows (issue #1672, engine_efficiency.go).
 type FactoryEngineTotals struct {
-	SelfReported bool           `json:"selfReported"`
-	Attempts     int            `json:"attempts"`
-	ByStatus     map[string]int `json:"byStatus"`
-	Agreement    map[string]int `json:"agreement"`
-	ModelCalls   int64          `json:"modelCalls"`
-	ToolCalls    int64          `json:"toolCalls"`
-	MCPCalls     int64          `json:"mcpCalls"`
-	UsageInput   int64          `json:"usageInput"`
-	UsageOutput  int64          `json:"usageOutput"`
-	ModelWaitMs  int64          `json:"modelWaitMs"`
-	TotalMs      int64          `json:"totalMs"`
+	SelfReported bool                    `json:"selfReported"`
+	Attempts     int                     `json:"attempts"`
+	ByStatus     map[string]int          `json:"byStatus"`
+	Agreement    map[string]int          `json:"agreement"`
+	ModelCalls   int64                   `json:"modelCalls"`
+	ToolCalls    int64                   `json:"toolCalls"`
+	MCPCalls     int64                   `json:"mcpCalls"`
+	UsageInput   int64                   `json:"usageInput"`
+	UsageOutput  int64                   `json:"usageOutput"`
+	ModelWaitMs  int64                   `json:"modelWaitMs"`
+	TotalMs      int64                   `json:"totalMs"`
+	Efficiency   FactoryEngineEfficiency `json:"efficiency"`
 }
 
 func newEngineTotals() FactoryEngineTotals {
-	return FactoryEngineTotals{SelfReported: true, ByStatus: map[string]int{}, Agreement: map[string]int{}}
+	return FactoryEngineTotals{SelfReported: true, ByStatus: map[string]int{}, Agreement: map[string]int{}, Efficiency: engineEfficiency(nil)}
 }
 
 func saturating(a, b int64) int64 {

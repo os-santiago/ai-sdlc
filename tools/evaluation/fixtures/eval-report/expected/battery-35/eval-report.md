@@ -76,7 +76,7 @@ No engine self-reports in these inputs (written before #1670, or no console docu
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | 2026-11-26-evaluation-battery-35.json | `sha256:bb26a6dd4412ca5e3ea58b82c3f2a837427ff7b114ce0cd9a02e35c85207fb08` |
-| factory | battery-35-factory.json | `sha256:0c934ff5dc4ef79253035eccd20d7535f33fd1a3622fe1c2ca9517de8d811708` |
+| factory | battery-35-factory.json | `sha256:38c2bbed8851191200d717f1c440e491fc50165fa18ee961f86037ed9bf9a34d` |
 | work | battery-35-work.json | `sha256:de0975398f1f740222115dad36dbd3056fa085f06181abffd550c97a62056923` |
 | measure | battery-35-measure.json | `sha256:430bda63b5baa00f546f31d5ecf45f920021bbd685e3e0c7afd8459df39b8d90` |
 

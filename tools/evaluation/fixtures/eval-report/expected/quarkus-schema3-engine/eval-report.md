@@ -97,7 +97,7 @@ Attempts in the console's order; a lane spans every work item of its issue, each
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | quarkus-schema3-battery.json | `sha256:ef1309fdb39a990b7f7775e46d073ac61cf3adc7f481b6fd41525e06f5260c10` |
-| factory | quarkus-live-engine-factory.json | `sha256:b6f29c08858a3c74fa8c5c64c40df61e6a326153c03ab5058545825ce3253177` |
+| factory | quarkus-live-engine-factory.json | `sha256:7343895d337e4683975119e3866829ac7c11855cad7553bd0bf0eeaddb9217cd` |
 | work | quarkus-live-engine-work.json | `sha256:529c41749ad3254afaa71f6f4dd7cc28fadb58aaf9065156ae4176e2be194444` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

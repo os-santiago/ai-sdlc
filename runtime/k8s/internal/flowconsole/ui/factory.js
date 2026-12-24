@@ -107,6 +107,41 @@
     return tiles;
   }
 
+  // Engine efficiency panel (/api/factory engine.efficiency, issue #1672):
+  // the coding engine's self-reports, rated by the server. The page reads the
+  // panel only in the version it knows, else shows it as unavailable.
+  const ENGINE_EFFICIENCY = 'ai-sdlc.flow-factory.engine-efficiency/v1';
+  const ENGINE_GROUPS = ['mixed', 'unknown', 'none', 'other'];
+  function engineEfficiency(d) {
+    const e = d && d.engine && d.engine.efficiency;
+    return e && e.version === ENGINE_EFFICIENCY && e.metrics ? e : null;
+  }
+  // A revision group: the 12-hex engine revision as is, the server's other
+  // groups by name.
+  function engineRevisionLabel(revision, t) {
+    return ENGINE_GROUPS.indexOf(revision) >= 0 ? t('fx.eng.rev.' + revision) : String(revision || '');
+  }
+  // Input + output units per delivered flow, whole, or a dash when unknown.
+  function engineUsage(rate) {
+    return !rate || rate.value === null || rate.value === undefined || !isFinite(rate.value) ? '–' : String(Math.round(rate.value));
+  }
+  // The panel's tiles for one metrics block: label, value, note and help.
+  function engineTiles(m, t) {
+    m = m || {};
+    const tool = m.toolCallEfficiency || {}, budget = m.budgetExhaustionRate || {}, kinds = budget.byKind || {};
+    const noChange = m.noChangeRate || {}, usage = m.usagePerDeliveredChange || {}, wait = m.modelWaitShare || {};
+    const skipped = (n) => (n ? t('fx.eng.unavailable', { n }) : '');
+    return [
+      { label: t('fx.eng.tools'), value: pct(tool.value), note: t('fx.eng.tools.note', { n: tool.numerator || 0, m: tool.denominator || 0 }) + skipped(tool.unavailable), help: t('fx.eng.tools.help') },
+      { label: t('fx.eng.budget'), value: pct(budget.value),
+        note: t('fx.eng.budget.note', { s: (kinds.steps || {}).numerator || 0, c: (kinds.seconds || {}).numerator || 0, m: budget.denominator || 0 }) + skipped(budget.unavailable), help: t('fx.eng.budget.help') },
+      { label: t('fx.eng.nochange'), value: pct(noChange.value), note: t('fx.eng.nochange.note', { n: noChange.numerator || 0, m: noChange.denominator || 0 }) + skipped(noChange.unavailable), help: t('fx.eng.nochange.help') },
+      { label: t('fx.eng.usage'), value: engineUsage(usage),
+        note: t('fx.eng.usage.note', { n: usage.denominator || 0 }) + (usage.unavailable ? t('fx.eng.usage.lower', { n: usage.unavailable }) : ''), help: t('fx.eng.usage.help') },
+      { label: t('fx.eng.wait'), value: pct(wait.median), note: t('fx.eng.wait.note', { n: wait.samples || 0 }) + skipped(wait.unavailable), help: t('fx.eng.wait.help') }
+    ];
+  }
+
   // Delivery funnel (/api/factory funnel, issue #1341). The stop classes
   // are the server's closed set (funnel.go); the page only labels them.
   const FUNNEL_CLASSES = ['already-satisfied', 'admission-refused', 'probe-refused', 'not-started', 'generation-no-change',
@@ -132,7 +167,8 @@
   }
 
   const api = { STATIONS, pct, deliveryStopNote, productionNote, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary, awaitingSummary,
-    FUNNEL_CLASSES, FUNNEL_STAGES, funnelClassLabel, funnelHeadline, funnelStops, funnelFor };
+    FUNNEL_CLASSES, FUNNEL_STAGES, funnelClassLabel, funnelHeadline, funnelStops, funnelFor,
+    ENGINE_EFFICIENCY, ENGINE_GROUPS, engineEfficiency, engineRevisionLabel, engineUsage, engineTiles };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_FACTORY = api;
   if (typeof document === 'undefined') return;
@@ -281,6 +317,29 @@
       el('td', 'num', String(s.late), tr);
       el('td', 'num', dur(s.costTotalMs) + ' · p50 ' + dur(s.costP50Ms), tr);
       el('td', 'fx-dfn-causes', (s.causes || []).map((c) => causeLabel(c.cause, t) + (c.detail ? ' (' + c.detail + ')' : '') + ' ×' + c.count).join(', '), tr);
+    }
+  }
+
+  // The engine efficiency panel: the window's tiles, a note saying the
+  // figures are self-reported (or that none was reported), and the rates
+  // per revision group.
+  function renderEngine(d) {
+    const e = engineEfficiency(d), box = $('fx-eng'), body = $('fx-eng-revisions');
+    box.textContent = '';
+    body.textContent = '';
+    const m = e ? e.metrics : null;
+    for (const x of engineTiles(m, t)) tile(box, x.label, x.value, x.note, x.help);
+    $('fx-eng-note').textContent = !e ? t('fx.eng.unknown') : m.attempts ? t('fx.eng.note', { n: m.attempts, f: m.flows }) : t('fx.eng.none');
+    const groups = e ? e.byRevision || [] : [];
+    $('fx-eng-more').hidden = groups.length === 0;
+    for (const g of groups) {
+      const tr = el('tr', null, null, body);
+      const th = el('th', null, engineRevisionLabel(g.revision, t), tr);
+      th.scope = 'row';
+      const x = engineTiles(g.metrics, t);
+      el('td', 'num', String(g.metrics.flows), tr);
+      el('td', 'num', String(g.metrics.attempts), tr);
+      for (const v of x) el('td', 'num', v.value, tr).title = v.note;
     }
   }
 
@@ -472,6 +531,7 @@
     renderFailures(doc);
     renderStations(doc);
     renderFunnel(doc);
+    renderEngine(doc);
     renderLots(doc);
     renderIncidents(doc);
     renderFlows(doc);

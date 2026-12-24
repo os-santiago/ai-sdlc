@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Translate } from '../i18n';
-import { categoryLabel, deliveryStopNote, doraTiles, flowOutcome, frequency, laneRoute, productionNote, progressBadge, progressSummary } from '../utils/factory';
+import { categoryLabel, deliveryStopNote, doraTiles, ENGINE_EFFICIENCY, ENGINE_GROUPS, engineEfficiency, engineRevisionLabel, engineTiles, engineUsage, flowOutcome, frequency, laneRoute, productionNote, progressBadge, progressSummary } from '../utils/factory';
 
 let en: Translate;
 let es: Translate;
@@ -105,5 +105,21 @@ describe('production state helpers (#1580)', () => {
     expect(deliveryStopNote({ resolved: true }, en)).toBe('delivery stopped after the merge, since restarted or carried by a later delivery');
     expect(deliveryStopNote({ resolved: true }, en)).not.toMatch(/not in production/);
     expect(deliveryStopNote({ resolved: true }, es)).not.toMatch(/no está en producción/);
+  });
+});
+
+describe('engine efficiency panel', () => {
+  it('reads only the known version and labels every server group', () => {
+    expect(engineEfficiency({ engine: { efficiency: { version: 'ai-sdlc.flow-factory.engine-efficiency/v2', metrics: {} } } } as any)).toBeNull();
+    expect(engineEfficiency({} as any)).toBeNull();
+    expect(engineEfficiency({ engine: { efficiency: { version: ENGINE_EFFICIENCY, metrics: {}, byRevision: [] } } } as any)).not.toBeNull();
+    for (const g of ENGINE_GROUPS) expect(engineRevisionLabel(g, en)).not.toBe(g);
+    expect(engineRevisionLabel('0123456789ab', en)).toBe('0123456789ab');
+  });
+
+  it('shows dashes, not zeros, without data', () => {
+    expect(engineTiles(null, en).map((x) => x.value)).toEqual(['–', '–', '–', '–', '–']);
+    expect(engineUsage({ value: null })).toBe('–');
+    expect(engineUsage({ value: 2.5 })).toBe('3');
   });
 });

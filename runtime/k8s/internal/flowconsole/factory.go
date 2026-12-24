@@ -1983,6 +1983,10 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 	doc.Lots = lots(doc.Lots.Deliveries, leads, doc.Window)
 	doc.Incidents = incidents(byLane, lanes)
 	doc.DORA = dora(list, byLane, lanes, doc.Window)
+	// The engine efficiency panel, like the funnel, reads every flow before
+	// the list is bounded; it reads the flows' engine blocks and outcomes and
+	// nothing reads it back.
+	doc.Engine.Efficiency = engineEfficiency(flows)
 	// The funnel counts every flow, before the list is bounded.
 	withFunnel(flows, byLane)
 	doc.Funnel = funnels(flows)

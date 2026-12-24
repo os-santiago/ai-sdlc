@@ -1219,7 +1219,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-engine-factory.json",
-      "sha256": "sha256:b6f29c08858a3c74fa8c5c64c40df61e6a326153c03ab5058545825ce3253177",
+      "sha256": "sha256:7343895d337e4683975119e3866829ac7c11855cad7553bd0bf0eeaddb9217cd",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,
