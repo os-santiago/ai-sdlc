@@ -230,6 +230,12 @@ func TestPodsWithoutAnalysisRenderExactlyAsBefore(t *testing.T) {
 		}
 		delete(spec, "dnsPolicy")
 		delete(spec, "dnsConfig")
+		// The runner's marker wait grew from 120 s to 240 s (issue 1740);
+		// the old deadline reproduces main.
+		if spec["activeDeadlineSeconds"] != float64(DeadlineSeconds(run, p.Verification)) || ReadySeconds != 240 {
+			t.Fatal(run, "deadline", spec["activeDeadlineSeconds"])
+		}
+		spec["activeDeadlineSeconds"] = float64(DeadlineSeconds(run, p.Verification) - 120)
 		raw, _ := json.Marshal(w)
 		if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != want[run] {
 			t.Fatalf("%s pod changed: %s", run, got)

@@ -1257,7 +1257,7 @@ container exits, so the pod still completes with the tests. Decisions:
   stays at 30–600 seconds. A manifest with services is refused
   (`ErrServiceBudget`) when the candidate run's deadline does not fit the
   signed command's 30-minute lifetime (`verification.MaxCommandAge`). That
-  deadline is 480 s of pulls, import wait and margin, plus the longest
+  deadline is 600 s of pulls, import wait and margin, plus the longest
   `readySeconds`, `repeat` × `timeoutSeconds` and the analysis. Otherwise
   a run that could still finish would end as a failure. Manifests without
   services are not bounded this way, so their validity is unchanged.

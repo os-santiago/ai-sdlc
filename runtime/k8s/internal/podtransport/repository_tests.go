@@ -385,9 +385,10 @@ func (t *TestsRun) Import(ctx context.Context, uid string) error {
 	if before.phase != core.PodRunning || before.transfer == "" || before.testsState != "running" {
 		return testsFailure("import-before-state", ErrTransport)
 	}
-	// The runner waits ReadySeconds from its own start; import and ready
-	// must finish well within that.
-	ctx, cancel := context.WithDeadline(ctx, minDeadline(time.Now().Add((repositorytests.ReadySeconds-30)*time.Second), t.resources.expires))
+	// The runner waits ReadySeconds from its own start; one run's import and
+	// ready share importStepsBound, and importBound keeps them inside the
+	// run's window.
+	ctx, cancel := context.WithDeadline(ctx, minDeadline(time.Now().Add(importStepsBound), t.resources.expires))
 	defer cancel()
 	session := &Session{client: t.resources.client, expected: t.resources.pod, identity: modelmailbox.Identity{Attempt: "repository-tests", PodUID: uid}, expires: t.resources.expires, helper: "transfer"}
 	// The wire encoding exists only for this exchange.
@@ -770,16 +771,19 @@ func exchangeStep(step string, ctx context.Context, err error) string {
 // the run's own marker window: the runner waits ReadySeconds from its start
 // for the marker, and importReadyReserve of that is kept for the ready
 // step. The ceiling keeps the same reserve inside Import's shared outer
-// bound (ReadySeconds-30). The floor is the previous fixed bound. importFloor and importRate
-// are variables for tests.
+// bound for one run's import and ready, importStepsBound (90 s, unchanged
+// when ReadySeconds grew to 240 s for the sequential imports, #1740). The
+// floor is the previous fixed bound. importFloor and importRate are
+// variables for tests.
 var (
 	importFloor = 30 * time.Second
 	importRate  = 1 << 20 // bytes per second
 )
 
 const (
+	importStepsBound   = 90 * time.Second
 	importReadyReserve = 15 * time.Second
-	importCeiling      = (repositorytests.ReadySeconds-30)*time.Second - importReadyReserve
+	importCeiling      = importStepsBound - importReadyReserve
 )
 
 // importLog records each import's size class and duration; tests replace it.
@@ -792,7 +796,7 @@ var importLog = log.Printf
 // its window on the node's clock alone. A node clock behind this one makes
 // the cap too short by the skew: an import may be cut, or refused as
 // import-window once the skew reaches ReadySeconds-importReadyReserve
-// (105 s); startedAgoSeconds in the log shows it. A node clock ahead makes
+// (225 s); startedAgoSeconds in the log shows it. A node clock ahead makes
 // the cap too long by the skew: the ceiling and Import's outer deadline
 // still bound the exchange, and the runner's own exit ends a late import.
 func importBound(size int, started, now time.Time) time.Duration {
