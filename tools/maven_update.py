@@ -652,7 +652,7 @@ def _read_pom(source, module):
 def _write_pom(path, edited, info):
     """Replace the pom atomically: a temporary file in its directory, then os.replace, which
     renames over the directory entry and never follows a link. The entry must still be the regular
-    file that was read (same device and inode), so a swap after the read refuses."""
+    file that was read (same device, inode and change time), so a swap after the read refuses."""
     directory = os.path.dirname(path)
     fd, temporary = tempfile.mkstemp(prefix='.pom.xml.', suffix='.tmp', dir=directory)
     try:
@@ -662,7 +662,8 @@ def _write_pom(path, edited, info):
             os.fchmod(handle.fileno(), stat.S_IMODE(info.st_mode))
             os.fsync(handle.fileno())
         current = os.lstat(path)
-        if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+        if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino, current.st_ctime_ns) != (
+                info.st_dev, info.st_ino, info.st_ctime_ns):
             raise EditError('unsafe-path', 'pom.xml changed after it was read')
         os.replace(temporary, path)
     except BaseException:

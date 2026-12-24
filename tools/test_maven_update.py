@@ -628,7 +628,8 @@ class RunTests(unittest.TestCase):
 
         def swapping(source, module):
             read = real(source, module)
-            path.unlink()
+            # Keep the read file alive under another name so its inode cannot be reused by the new one.
+            path.rename(path.with_name('kept.xml'))
             path.write_bytes(POM)
             return read
 
@@ -636,7 +637,7 @@ class RunTests(unittest.TestCase):
             result, _ = mu.run(str(self.source), self.plan, write=True)
         self.assertEqual((result['applied'], result['refusal']), (False, 'unsafe-path'))
         self.assertEqual(path.read_bytes(), POM)
-        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ['pom.xml'])
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ['kept.xml', 'pom.xml'])
 
     def test_a_fifo_is_refused_without_blocking(self):
         path = self.source / 'rest-villains' / 'pom.xml'
