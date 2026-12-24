@@ -39,6 +39,7 @@ import re
 import stat
 import sys
 import tempfile
+import unicodedata
 import xml.parsers.expat
 
 PIPELINE = 'ai-sdlc-maven-update'
@@ -53,6 +54,7 @@ RESULT_SCHEMA = 'ai-sdlc.maven-update-result/v1'
 MAX_EDITS = 8
 MAX_POM_BYTES = 1024 * 1024
 MAX_MARKER_BYTES = 4096
+MAX_BODY_BYTES = 256 * 1024
 
 # The intake's grammars (vuln_platform.COORDINATE/PACKAGE, the advised-override marker's version).
 COORDINATE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
@@ -352,16 +354,26 @@ def parse_pom(raw):
     return roots[0]
 
 
+# Maven trims values with Java's String.trim (code points up to U+0020); str.strip() would also
+# remove U+00A0, U+2007, U+3000 and others that Maven keeps (vuln_platform.JAVA_TRIM).
+JAVA_TRIM = ''.join(chr(c) for c in range(0x21))
+
+
 def _leaf(raw, node):
-    """The trimmed text of a leaf element and its byte span, or EditError."""
+    """The text of a leaf element as Maven reads it (Java trim) and its byte span, or EditError. A
+    value that still holds whitespace or a control, format or separator character after the trim
+    is refused rather than guessed (vuln_platform._strict)."""
     if node.children or node.close_start == node.open_end:
         raise EditError('unsupported-markup', f'<{node.path()}> is not a plain text element')
     content = raw[node.open_end:node.close_start]
     if b'<' in content or b'&' in content:
         raise EditError('unsupported-markup', f'<{node.path()}> holds markup, a comment or a reference')
     value = content.decode('utf-8')
-    stripped = value.strip()
-    lead = len(value) - len(value.lstrip())
+    stripped = value.strip(JAVA_TRIM)
+    if any(c.isspace() or unicodedata.category(c)[0] in 'CZ' for c in stripped):
+        raise EditError('unsupported-markup', f'<{node.path()}> holds whitespace or control characters that Maven '
+                                              'does not trim')
+    lead = len(value) - len(value.lstrip(JAVA_TRIM))
     start = node.open_end + len(value[:lead].encode())
     return stripped, (start, start + len(stripped.encode()))
 
@@ -371,9 +383,13 @@ def _text(raw, node):
 
 
 def _walk(node):
-    yield node
-    for child in node.children:
-        yield from _walk(child)
+    """Every element under node in document order, iteratively: a deep but size-bounded pom must
+    not exhaust the recursion limit."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        stack.extend(reversed(current.children))
 
 
 def _dependencies(project):
@@ -457,6 +473,35 @@ def _dependency_edit(raw, project, edit):
     return [(span, edit['to'])]
 
 
+# The model paths (below <project>, or below <project><profiles><profile>) whose <version> a
+# property edit may move: dependency and plugin versions. Anything else, such as a reader inside
+# a plugin's <configuration>, is foreign.
+READER_PATHS = frozenset((
+    ('dependencies', 'dependency', 'version'),
+    ('dependencyManagement', 'dependencies', 'dependency', 'version'),
+    ('build', 'plugins', 'plugin', 'version'),
+    ('build', 'pluginManagement', 'plugins', 'plugin', 'version'),
+    ('build', 'plugins', 'plugin', 'dependencies', 'dependency', 'version'),
+    ('build', 'pluginManagement', 'plugins', 'plugin', 'dependencies', 'dependency', 'version'),
+))
+
+
+def _model_path(node):
+    """The element names from below <project> down to node."""
+    names = []
+    while node is not None and node.parent is not None:
+        names.append(node.name)
+        node = node.parent
+    return tuple(reversed(names))
+
+
+def _version_reader(node):
+    path = _model_path(node)
+    if path[:2] == ('profiles', 'profile'):
+        path = path[2:]
+    return path in READER_PATHS
+
+
 def _property_edit(raw, project, edit):
     """Every reader must be the whole <version> of a dependency or a plugin. Readers in profiles
     (profile dependencies and plugins) are such readers too and move with the property: Maven
@@ -467,8 +512,7 @@ def _property_edit(raw, project, edit):
     if not readers:
         raise EditError('foreign-reader', f'the property {name} is read nowhere')
     for node in readers:
-        if node.name != 'version' or _text(raw, node) != '${' + name + '}' or node.parent is None \
-                or node.parent.name not in ('dependency', 'plugin'):
+        if _text(raw, node) != '${' + name + '}' or not _version_reader(node):
             raise EditError('foreign-reader', f'the property {name} is read other than as the whole <version> of a '
                                               f'dependency or a plugin (in <{node.path()}>)')
     return [(span, edit['to'])]
@@ -507,7 +551,9 @@ def _resolve(raw, project, node, default):
     return None if '$' in value else value
 
 
-def _platform_edit(raw, project, edit):
+def _platform_edit(raw, project, edit, final=False):
+    """final is set by the post-edit check: it re-reads the planned value without the plugin
+    precondition, which a plugin already at the target version would fail."""
     _managed, found = _imports(raw, project, edit['coordinates'])
     if len(found) != 1:
         raise EditError('not-imported', f'{edit["coordinates"]} is not imported exactly once as a BOM')
@@ -520,7 +566,7 @@ def _platform_edit(raw, project, edit):
             raise EditError('from-mismatch', f'the {edit["coordinates"]} import is at {value!r}, not {edit["from"]}')
         # A plugin of the BOM's groupId (such as quarkus-maven-plugin) pinned at the same version must
         # move with the platform; a literal edit cannot move it, so the build would mix versions.
-        for plugin in _walk(project):
+        for plugin in ([] if final else _walk(project)):
             if plugin.name == 'plugin' and plugin.child('version') is not None \
                     and _resolve(raw, project, plugin.child('groupId'), 'org.apache.maven.plugins') == group \
                     and _resolve(raw, project, plugin.child('version'), None) == edit['from']:
@@ -580,6 +626,8 @@ def _check(raw, plan):
             if len(found) != 1 or managed.named('dependency')[0] is not found[0] \
                     or _text(raw, found[0].child('version')) != edit['to']:
                 raise EditError('check-failed', 'the edited pom does not hold the planned BOM import first')
+        elif edit['kind'] == 'platform':
+            _platform_edit(raw, project, dict(edit, **{'from': edit['to'], 'to': '0'}), final=True)
         else:
             EDITORS[edit['kind']](raw, project, dict(edit, **{'from': edit['to'], 'to': '0'}))
 
@@ -708,7 +756,10 @@ def _plan_from_args(args):
         except (json.JSONDecodeError, RecursionError) as error:
             raise MarkerError('the plan is not valid JSON') from error
     with open(args.marker_file, 'rb') as handle:
-        body = handle.read(256 * 1024).decode('utf-8', 'strict')
+        body = handle.read(MAX_BODY_BYTES + 1)
+    if len(body) > MAX_BODY_BYTES:
+        raise MarkerError('the marker file exceeds its size bound')
+    body = body.decode('utf-8', 'strict')
     return parse_marker(body)
 
 

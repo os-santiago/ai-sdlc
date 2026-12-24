@@ -183,15 +183,16 @@ def maven_update_body(lines, marker, update):
 
 def declared_literally(platform, finding):
     """Whether the intake read the finding's pom (the platform context, vuln_platform.analyze_pom)
-    and the pom declares the package itself with a literal <version>, with no variant, exclusion,
-    extension or versionless management entry that the editor would refuse. Without that read
+    and the pom declares the package itself exactly once with a literal <version>, in
+    project/dependencies or project/dependencyManagement (vuln_platform 'editable'), with no variant,
+    exclusion, extension or versionless management entry that the editor would refuse. Without that read
     nothing deterministic is claimed: a version from a property, a parent or a BOM, or a
     transitive package, would only make the editor refuse."""
     if not platform or not platform_bom.eligible(finding):
         return False
     context = platform.get('manifests', {}).get(finding['component']['manifest'])
     name = finding['component']['name']
-    return bool(context) and name in context['declared'] and name not in context['refused']
+    return bool(context) and name in context.get('editable', ()) and name not in context['refused']
 
 
 def regression_criterion(finding, module):

@@ -534,6 +534,59 @@ class EditorTests(unittest.TestCase):
                 with self.subTest(name=name, kind=edit['kind']), self.assertRaises(mu.MarkerError):
                     self.edit(POM, edit)
 
+    def test_values_are_trimmed_as_maven_trims_them(self):
+        """Java trim removes code points up to U+0020 only; a value left with U+00A0 or another space
+        or control character is refused rather than read as Maven would not."""
+        commons = {'kind': 'dependency', 'coordinates': 'org.apache.commons:commons-text', 'from': '1.9', 'to': '2'}
+        tabs = POM.replace(b'<version>1.9</version>', b'<version>\t1.9\n </version>')
+        self.assertEqual(self.edit(tabs, commons), tabs.replace(b'\t1.9\n', b'\t2\n'))
+        for label, value in {'no-break space': '\u00a01.9\u00a0', 'ideographic space': '1.9\u3000',
+                             'inner space': '1 .9', 'format character': '1.9\u200b'}.items():
+            with self.subTest(label):
+                raw = POM.replace(b'<version>1.9</version>', f'<version>{value}</version>'.encode())
+                self.assertEqual(self.refusal(raw, commons), 'unsupported-markup')
+        group = POM.replace(b'<groupId>io.quarkus</groupId>', '<groupId>io.quarkus\u00a0</groupId>'.encode())
+        self.assertEqual(self.refusal(group, commons), 'unsupported-markup')
+
+    def test_a_deeply_nested_pom_does_not_exhaust_recursion(self):
+        depth = 5000
+        raw = POM.replace(b'<artifactId>quarkus-maven-plugin</artifactId>',
+                          b'<artifactId>quarkus-maven-plugin</artifactId><configuration>' + b'<a>' * depth
+                          + b'</a>' * depth + b'</configuration>')
+        commons = {'kind': 'dependency', 'coordinates': 'org.apache.commons:commons-text', 'from': '1.9',
+                   'to': '1.10.0'}
+        self.assertIn(b'<version>1.10.0</version>', self.edit(raw, commons))
+        self.assertEqual(self.refusal(raw, dict(commons, coordinates='a:b')), 'not-declared')
+
+    def test_property_readers_must_be_model_versions(self):
+        edit = {'kind': 'property', 'property': 'jackson.version', 'from': '2.17.0', 'to': '2.17.1'}
+        for label, nested in {'configuration dependency': b'<configuration><dependency><version>${jackson.version}'
+                                                          b'</version></dependency></configuration>',
+                              'configuration dependencies': b'<configuration><dependencies><dependency><version>'
+                                                            b'${jackson.version}</version></dependency></dependencies>'
+                                                            b'</configuration>',
+                              'configuration plugin': b'<configuration><plugin><version>${jackson.version}</version>'
+                                                      b'</plugin></configuration>'}.items():
+            with self.subTest(label):
+                raw = POM.replace(b'<artifactId>quarkus-maven-plugin</artifactId>',
+                                  b'<artifactId>quarkus-maven-plugin</artifactId>' + nested)
+                self.assertEqual(self.refusal(raw, edit), 'foreign-reader')
+        profile = POM.replace(b'</project>', b'<profiles><profile><id>x</id><dependencies><dependency><groupId>a'
+                                             b'</groupId><artifactId>b</artifactId><version>${jackson.version}'
+                                             b'</version></dependency></dependencies></profile></profiles></project>')
+        self.assertEqual(self.edit(profile, edit),
+                         profile.replace(b'<jackson.version>2.17.0<', b'<jackson.version>2.17.1<'))
+
+    def test_literal_platform_edit_to_the_version_a_plugin_already_has(self):
+        raw = POM.replace(b'<version>${quarkus.platform.version}</version>\n          <type>',
+                          b'<version>3.32.1</version>\n          <type>').replace(
+            b'<version>${quarkus.platform.version}</version>\n            </plugin>',
+            b'<version>3.33.5</version>\n            </plugin>')
+        after = self.edit(raw, {'kind': 'platform', 'coordinates': 'io.quarkus.platform:quarkus-bom',
+                                'from': '3.32.1', 'to': '3.33.5'})
+        self.assertEqual(after, raw.replace(b'<version>3.32.1</version>\n          <type>',
+                                            b'<version>3.33.5</version>\n          <type>'))
+
     def test_invalid_plan_is_refused_before_reading_the_pom(self):
         with self.assertRaises(mu.MarkerError):
             mu.apply_edits(b'not xml', plan({'kind': 'dependency', 'coordinates': 'a', 'from': '1', 'to': '2'}))
@@ -645,6 +698,21 @@ class RunTests(unittest.TestCase):
         os.mkfifo(path)
         result, _ = mu.run(str(self.source), self.plan)
         self.assertEqual((result['applied'], result['refusal']), (False, 'unsafe-path'))
+
+    def test_an_oversized_marker_file_is_refused(self):
+        line = mu.render_marker('rest-villains', self.plan['edits'])
+        body = pathlib.Path(self.work.name, 'body.md')
+        body.write_text(line + '\n' + 'x' * mu.MAX_BODY_BYTES + '\n' + line + '\n')
+        script = str(pathlib.Path(mu.__file__))
+        cli = subprocess.run([sys.executable, '-I', script, 'check', '--marker-file', str(body)],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(cli.returncode, 2)
+        self.assertEqual(json.loads(cli.stderr)['refusal'], 'invalid-plan')
+        body.write_text('x' * (mu.MAX_BODY_BYTES - len(line) - 2) + '\n' + line + '\n')
+        self.assertEqual(body.stat().st_size, mu.MAX_BODY_BYTES)
+        cli = subprocess.run([sys.executable, '-I', script, 'check', '--marker-file', str(body)],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
 
     def test_symbolic_links_are_not_followed(self):
         os.symlink(self.source / 'rest-villains', self.source / 'linked')

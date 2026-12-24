@@ -597,6 +597,15 @@ class PolicyTests(unittest.TestCase):
             'managed by a parent or BOM': VILLAINS_POM.replace(b'      <version>1.9</version>\n', b''),
             'transitive': VILLAINS_POM.replace(commons, b'<groupId>org.example</groupId>\n      '
                                                         b'<artifactId>other</artifactId>\n'),
+            'declared twice (ambiguous)': VILLAINS_POM.replace(
+                b'  <dependencies>', b'  <dependencyManagement><dependencies><dependency>' + commons
+                + b'<version>1.9</version></dependency></dependencies></dependencyManagement>\n  <dependencies>'),
+            'only in a plugin (outside-scope)': VILLAINS_POM.replace(
+                b'  <dependencies>\n    <dependency>\n      ' + commons + b'      <version>1.9</version>\n    '
+                b'</dependency>\n  </dependencies>\n',
+                b'  <build><plugins><plugin><groupId>p</groupId><artifactId>p</artifactId><version>1</version>'
+                b'<dependencies><dependency>' + commons + b'<version>1.9</version></dependency></dependencies>'
+                b'</plugin></plugins></build>\n'),
         }
         for label, pom in cases.items():
             with self.subTest(label):
