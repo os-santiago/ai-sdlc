@@ -11,6 +11,7 @@ No test touches the network.
 import contextlib
 import io
 import json
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -429,6 +430,74 @@ class AuditTests(unittest.TestCase):
     def test_the_product_purl_is_lower_case(self):
         record = dict(run(125), repository='Os-Santiago/Quarkus-Super-Heroes')
         self.assertEqual(disposition.product_id(record), f'pkg:github/os-santiago/quarkus-super-heroes@{SHA}#rest-villains')
+
+
+
+# The lookahead of NAMED_COORDINATE at 2f56c0f2, which refused any match followed by ':' (the mutant below).
+COLON_REFUSING_LOOKAHEAD = r'(?![A-Za-z0-9_.:/-]|@[^0-9])'
+CONFIGURATION2 = 'org.apache.commons:commons-configuration2:jar:2.7:compile'
+GAV_FORMS = ('org.apache.commons:commons-configuration2:2.7', 'org.apache.commons:commons-configuration2:jar:2.7',
+             'org.apache.commons:commons-configuration2:jar:tests:2.7', 'org.x:y:pom:1', 'org.x:y:war:1.0',
+             'org.x:y:test-jar:1', 'org.x:y:aar:1', 'org.x:y:zip:1', 'org.x:y:bundle:1', 'org.x:y:maven-plugin:1',
+             'log4j:log4j:1.2.17', '`log4j:log4j:jar:1.2.17`')
+
+
+class SecondDeltaAuditTests(unittest.TestCase):
+    """The second delta re-audit of #1739 (head 2f56c0f2): a GAV in the issue text is a named package."""
+
+    ISSUE = body(125) + '\nThe same issue affects org.apache.commons:commons-configuration2:2.7 here.\n'
+
+    def gav_repro(self):
+        return run(self.ISSUE, listing().rstrip('\n') + '\n   ' + CONFIGURATION2 + '\n')
+
+    def test_the_audit_repro_is_undetermined(self):
+        record = self.gav_repro()
+        self.assertEqual((record['outcome'], record['justification'], record['reason']),
+                         ('undetermined', None, 'unchecked-package'))
+        advisory = disposition.parse_advisory(self.ISSUE)[0]
+        self.assertEqual(disposition.unchecked_packages(self.ISSUE, advisory), ['org.apache.commons:commons-configuration2'])
+
+    def test_group_artifact_version_forms_are_named(self):
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in GAV_FORMS:
+            with self.subTest(named=named):
+                self.assertEqual(len(disposition.unchecked_packages(f'{body(124)}\nsee {named} here.\n', advisory)), 1)
+
+    def test_name_segments_after_a_coordinate_stay_noise(self):
+        advisory = disposition.parse_advisory(body(124))[0]
+        for noise in ('${script:javascript:1+1}', 'urn:ai-sdlc:vex:00', 'a:b:c', 'x:z:jarx:1',
+                      'https://example.invalid:8443/x', 'mailto:a@b.invalid', '16:36:48Z', 'pkg:maven/org.x/y@1'):
+            with self.subTest(noise=noise):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\n{noise}\n', advisory), [])
+
+    def test_a_dotted_coordinate_is_named_whatever_follows(self):
+        # Every form the first detector (3424d787) named: a dotted group is a coordinate before any suffix.
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in ('g.b:a:', 'g.b:a: it is affected', 'g.b:a:RELEASE', 'g.b:a:LATEST', 'g.b:a:[1.0,2.0)',
+                      'g.b:a:${v}', 'g.b:a:sources', 'g.b:a:jar', 'g.b:a/x', 'g.b:a@host', '$g.b:a', '{g.b:a}'):
+            with self.subTest(named=named):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here\n', advisory), ['g.b:a'])
+
+    def mutated(self, name, pattern):
+        current = getattr(disposition, name)
+        setattr(disposition, name, re.compile(pattern, current.flags))
+        self.addCleanup(setattr, disposition, name, current)
+
+    def test_the_colon_refusing_lookahead_is_killed(self):
+        pattern = disposition.NAMED_COORDINATE.pattern
+        self.assertIn(r'|:(?![0-9]|', pattern)
+        self.mutated('NAMED_COORDINATE', pattern[:pattern.index('(?![A-Za-z0-9_./-]|:')] + COLON_REFUSING_LOOKAHEAD)
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in ('log4j:log4j:1.2.17', '`log4j:log4j:jar:1.2.17`', 'x:y:pom:1'):
+            with self.subTest(named=named):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here.\n', advisory), [])
+
+    def test_dropping_the_dotted_detector_is_killed(self):
+        self.mutated('NAMED_DOTTED', r'(?!)(.)(.)')
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in ('g.b:a: it is affected', 'g.b:a:RELEASE', 'g.b:a:[1.0,2.0)', 'g.b:a@host'):
+            with self.subTest(named=named):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here\n', advisory), [])
 
 
 class CommandLineTests(unittest.TestCase):

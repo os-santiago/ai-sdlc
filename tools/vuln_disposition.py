@@ -100,15 +100,25 @@ def finding_like(line):
     """Whether a line names an advisory followed by a package or a fix, in any shape."""
     found = FINDING_ID.search(line)
     return bool(found) and FINDING_WORD.search(line, found.end()) is not None
-# A Maven group:artifact named anywhere in an issue body, dotted or not (log4j:log4j,
-# commons-io:commons-io): an artifact that starts with a letter, not followed by another `:`, `/` or
-# `@` (an interpolation such as ${script:javascript:...}, a URL, a purl or an address), and not
-# preceded by `$`, `{` or a name character. Every one must be a package the advisory checks; prose
-# that happens to look like one only makes the result undetermined.
+
+
+# A Maven group:artifact named anywhere in an issue body. Every one must be a package the advisory
+# checks; prose that happens to look like one only makes the result undetermined, so the detectors
+# err towards naming too much (a false name costs a disposition, a missed one would be unsafe).
+# NAMED_COORDINATE: dotted or not (log4j:log4j, g.b:2fa, g.b:_core): an artifact with a letter or _
+# (not a time such as 16:36), not preceded by `$`, `{` or a name character, and followed by neither
+# a name character, `/`, an address (@host) nor another name segment (urn:ai-sdlc:x,
+# ${script:javascript:x}); a version may follow (@1, :1, or :jar:1 as in group:artifact[:type]:version).
 NAMED_COORDINATE = re.compile(
     r'(?<![\w.:/@${-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):'
-    r'((?=[A-Za-z0-9_.-]*[A-Za-z_])[A-Za-z0-9_][A-Za-z0-9_.-]*)'  # an artifact with a letter or _ (2fa, _core; not 16:36)
-    r'(?![A-Za-z0-9_.:/-]|@[^0-9])', re.ASCII)  # a version (@1) may follow; an address (@host) may not
+    r'((?=[A-Za-z0-9_.-]*[A-Za-z_])[A-Za-z0-9_][A-Za-z0-9_.-]*)'
+    r'(?![A-Za-z0-9_./-]|:(?![0-9]|(?:jar|pom|war|test-jar|aar|zip|bundle|maven-plugin):)|@[^0-9])',
+    re.ASCII)
+# NAMED_DOTTED: any dotted group:artifact (artifact led by a letter) whatever follows it, except a URL's `//` (g.b:a: prose,
+# g.b:a:RELEASE, g.b:a:[1.0,2.0), g.b:a:${v}, g.b:a/..., g.b:a@host, $g.b:a). A dotted group is
+# rarely anything but a Maven coordinate, so it keeps every form the first detector named.
+NAMED_DOTTED = re.compile(
+    r'(?<![\w.:/@-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):([A-Za-z][A-Za-z0-9_.-]*)(?!//)', re.ASCII)
 
 # One resolved artifact of `maven-dependency-plugin:list -DoutputFile=...`:
 # group:artifact:type[:classifier]:version:scope, then optionally " (optional)" and the JPMS module
@@ -310,7 +320,8 @@ def unchecked_packages(body, advisory):
     A finding that names spring-beans while the issue also names another package of the same
     advisory must not read as the advisory's disposition."""
     checked = {p['coordinates'] for p in advisory['packages']}
-    named = {f'{g}:{a.rstrip(".")}' for g, a in NAMED_COORDINATE.findall(unicodedata.normalize('NFKC', body))}
+    text = unicodedata.normalize('NFKC', body)
+    named = {f'{g}:{a.rstrip(".")}' for rx in (NAMED_COORDINATE, NAMED_DOTTED) for g, a in rx.findall(text)}
     return sorted(c for c in named - checked if all(COORDINATE.fullmatch(part) for part in c.split(':')))
 
 
