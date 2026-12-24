@@ -4617,6 +4617,25 @@ class MavenUpdateTaskTests(unittest.TestCase):
             summary = self.summarize(directory, dict(applied, edits=[]), code=0, reports=[green] * 501)
             self.assertEqual((summary['reportsTruncated'], summary['truncated'], summary['reports']), (True, True, 500))
             self.assertFalse(runner.passed({'succeeded': True, 'commit': SHA, 'summary': summary}, SHA))
+            # A reactor module deeper than any fixed depth is still counted,
+            # and an uncountable report leaves the scan incomplete.
+            deep = Path(directory, 'source', *(['m'] * 12), 'target/surefire-reports')
+            deep.mkdir(parents=True)
+            deep.joinpath('TEST-deep.xml').write_text(green.replace('org.A', 'deep.A'))
+            summary = self.summarize(directory, dict(applied, edits=[]), code=0, reports=[green])
+            self.assertEqual((summary['reports'], summary['tests'], summary['reportsTruncated']), (2, 6, False))
+            deep.joinpath('TEST-deep.xml').write_text('<testsuites/>')
+            summary = self.summarize(directory, dict(applied, edits=[]), code=0, reports=[green])
+            self.assertEqual((summary['reports'], summary['reportsTruncated']), (1, True))
+            self.assertFalse(runner.passed({'succeeded': True, 'commit': SHA, 'summary': summary}, SHA))
+            shutil.rmtree(Path(directory, 'source/m'))
+            # An exhausted directory budget leaves the scan incomplete too.
+            wide = Path(directory, 'source/wide')
+            for index in range(20001):
+                wide.joinpath('d%05d' % index).mkdir(parents=True)
+            summary = self.summarize(directory, dict(applied, edits=[]), code=0, reports=[green])
+            self.assertIs(summary['reportsTruncated'], True)
+            shutil.rmtree(wide)
             refused = {'applied': False, 'edits': edits, 'refusal': 'ambiguous', 'reason': '<>&"' * 200}
             summary = self.summarize(directory, refused, code=0, started=False)
             self.assertEqual(summary['refusal'], 'ambiguous')

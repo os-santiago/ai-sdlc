@@ -770,8 +770,11 @@ exactly in canonical form, and it must name the `module` parameter.
    modules below it, up to 10 failing test names, up to 5 compiler errors and
    `missingDependencies`. Edit values are published whole or dropped, never
    cut. It is trimmed to the termination message share
-   of the pod's eight containers (`truncated`). `reportsTruncated` is set only
-   when the report scan hit its cap of 500 reports.
+   of the pod's eight containers (`truncated`). `reportsTruncated` is set when
+   the report scan is incomplete: more than 500 reports, more than 20000
+   visited directories, or a report without a countable `<testsuite>` header
+   in its first 4 MiB. The scan follows no symbolic links and skips `.git`
+   and `node_modules`, and it has no depth limit.
 
 The summary and the files under `maven-update/` are evidence, not the
 candidate. They come from a pod that ran repository code, so factory routing

@@ -1376,24 +1376,31 @@ spec:
             out['mavenExitCode'] = code
             base = source if module == '.' else os.path.join(source, module)
             # The module's reports and those of reactor modules below it
-            # (an aggregator), at most 8 levels deep, no symbolic links.
-            found = []
+            # (an aggregator), no symbolic links. A build output (target) is
+            # not descended further. The walk is bounded by a budget of
+            # visited directories, not a depth, and its exhaustion, like more
+            # than 500 reports, marks the scan incomplete.
+            found, visited, incomplete = [], 0, False
             for top, dirs, _ in os.walk(base):
-                depth = os.path.relpath(top, base).count(os.sep)
-                dirs[:] = sorted(d for d in dirs if d not in ('.git', 'node_modules') and depth < 8
-                                 and not os.path.islink(os.path.join(top, d)))
+                visited += 1
+                if visited > 20000 or len(found) > 500:
+                    incomplete = True
+                    break
                 if os.path.basename(top) == 'target':
+                    dirs[:] = []
                     for kind in ('surefire-reports', 'failsafe-reports'):
                         found += [p for p in glob.glob(os.path.join(top, kind, 'TEST-*.xml')) if not os.path.islink(p)]
-                if len(found) > 500:
-                    break
-            out['reportsTruncated'] = len(found) > 500
-            out['truncated'] = out['truncated'] or out['reportsTruncated']
+                    continue
+                dirs[:] = sorted(d for d in dirs if d not in ('.git', 'node_modules')
+                                 and not os.path.islink(os.path.join(top, d)))
+            incomplete = incomplete or len(found) > 500
             failing = []
             for report in sorted(found)[:500]:
                 text = read(report, 4 << 20)
                 header = re.search(r'<testsuite\s[^>]*>', text)
                 if not header:
+                    # A report the summary cannot count leaves the scan incomplete.
+                    incomplete = True
                     continue
                 out['reports'] += 1
                 for key in ('tests', 'failures', 'errors', 'skipped'):
@@ -1411,6 +1418,8 @@ spec:
                         failing.append(clip(case, 100))
                         case = None
             out['failingTests'] = sorted(set(failing))[:10]
+            out['reportsTruncated'] = incomplete
+            out['truncated'] = out['truncated'] or incomplete
             log = read('/tmp/maven.log', 32 << 20)
             errors = []
             for line in log.splitlines():
