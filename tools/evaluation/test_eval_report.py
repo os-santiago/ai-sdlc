@@ -853,7 +853,10 @@ class Engine(unittest.TestCase):
                 ('never reached', {'attempts': [{'stageReached': 'execution'}]}, None, None),
                 ('stage unknown', {'attempts': [{'outcome': 'success'}]}, None, 'unavailable'),
                 ('console passed', None, {'path': ['generation', 'verification', 'review'], 'attempts': 1}, True),
-                ('console second attempt', None, {'path': ['generation', 'verification', 'review'], 'attempts': 2}, False),
+                ('console second attempt', None, {'path': ['generation', 'verification', 'review'], 'attempts': 2}, 'unavailable'),
+                ('console second attempt repaired', None, {'path': ['generation', 'verification', 'review'], 'attempts': 2,
+                                                           'repairOrigins': ['verification']}, False),
+                ('console second attempt never reached', None, {'path': ['generation'], 'attempts': 2}, None),
                 ('console repaired', None, {'path': ['generation', 'verification', 'review'], 'attempts': 1, 'repairOrigins': ['verification']}, False),
                 ('console stopped', None, {'path': ['generation', 'verification'], 'attempts': 1}, False),
                 ('console repair only', None, {'path': ['generation', 'verification', 'repair'], 'attempts': 1}, False),
@@ -886,6 +889,15 @@ class Engine(unittest.TestCase):
         self.assertEqual(view['totals']['toolCalls'], limit + 1)
         self.assertEqual(report['engine']['metrics']['toolCallEfficiency']['denominator'], limit + 1)
         self.assertIn('Attempts not listed (counted above): o/r#1 1.', eval_report.markdown(report))
+
+    def test_usage_over_some_runs_only_is_a_lower_bound(self):
+        partial = engine_block(status='partial', prompt=100, completion=10)
+        partial['counts'] = dict(partial['counts'], runs=2, validRuns=1)
+        report = build(battery(entry(attempt(1)), entry(attempt(2))),
+                       factory=factory(engine_flow(1, partial), engine_flow(2, engine_block(prompt=200, completion=20))))
+        self.assertEqual(rows(report)['o/r#1']['engine']['totals']['partialUsage'], 1)
+        m = report['engine']['metrics']['tokensPerDeliveredChange']
+        self.assertEqual((m['numerator'], m['denominator'], m['value'], m['unavailable']), (330, 2, 165.0, 1))
 
     def test_sums_saturate_at_the_self_report_bound(self):
         top = eval_report.ENGINE_MAX

@@ -568,6 +568,7 @@
           "maxRequestBytes": 52000,
           "withoutCounts": 0,
           "withoutUsage": 0,
+          "partialUsage": 0,
           "withoutTime": 0
         },
         "attempts": [
@@ -745,6 +746,7 @@
           "maxRequestBytes": 47000,
           "withoutCounts": 1,
           "withoutUsage": 1,
+          "partialUsage": 1,
           "withoutTime": 1
         },
         "attempts": [
@@ -981,6 +983,7 @@
           "maxRequestBytes": 48000,
           "withoutCounts": 1,
           "withoutUsage": 1,
+          "partialUsage": 0,
           "withoutTime": 1
         },
         "attempts": [

@@ -275,11 +275,14 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
     - `firstPassVerification`, per issue: first attempts that passed
       verification over those that reached it. The battery's first attempt
       decides (`stageReached` past verification and no stop at
-      verification), else the console path on its first attempt. A
-      verification repair on the console flow fails it.
+      verification), else the console path on a flow of one attempt (a flow
+      of several is unavailable). A verification repair on the console flow
+      fails it.
     - `tokensPerDeliveredChange`: every engine attempt's prompt +
-      completion tokens, delivered or not, over the delivered issues. With
-      any unavailable issue it is a lower bound.
+      completion tokens, delivered or not, over the delivered issues. An
+      issue is unavailable when it has no engine view, or an attempt
+      without usage or with usage over only some of its runs. With any
+      unavailable issue, the value is a lower bound.
     - `toolCallEfficiency`: successful tool calls over all tool calls.
     - `noChangeRate`: attempts whose exit kind is `no_changes` over attempts
       with an exit kind.

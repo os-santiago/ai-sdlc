@@ -560,6 +560,10 @@ def engine_row(flow):
     totals['maxRequestBytes'] = max(peaks) if peaks else None
     totals.update(withoutCounts=sum(1 for a in accepted if a['steps'] is None),
                   withoutUsage=sum(1 for a in accepted if a['promptTokens'] is None),
+                  # Usage over some runs only: the valid runs' tokens are
+                  # known, the others' are not.
+                  partialUsage=sum(1 for a in accepted if a['promptTokens'] is not None and a['validRuns'] is not None
+                                   and a['runs'] is not None and a['validRuns'] < a['runs']),
                   withoutTime=sum(1 for a in accepted if a['modelWaitMs'] is None))
     return {
         'selfReported': True,
@@ -585,8 +589,9 @@ def first_pass(trial, flow):
     the attempt did not stop at verification. Without a battery attempt the
     console flow decides: it reached verification when `verification` is on
     its path, and passed when a later station follows it on its first
-    attempt. Either way, a console flow whose repairs include a verification
-    repair did not pass on the first pass (fail closed)."""
+    attempt; on a flow of several attempts that is unknown (unavailable).
+    Either way, a console flow whose repairs include a verification repair
+    did not pass on the first pass (fail closed)."""
     repaired = 'verification' in ((flow or {}).get('repairOrigins') or [])
     attempts = (trial or {}).get('attempts') or []
     if attempts:
@@ -603,8 +608,14 @@ def first_pass(trial, flow):
         return 'unavailable'
     if 'verification' not in path:
         return None
+    if repaired:
+        return False
+    if number(flow.get('attempts')) != 1:
+        # The console keeps a flow's highest attempt and collapses repeated
+        # stations: which attempt reached or passed verification is unknown.
+        return 'unavailable'
     later = path[path.index('verification') + 1:]
-    return any(s in STATIONS_AFTER_VERIFICATION for s in later) and not repaired and number(flow.get('attempts')) == 1
+    return any(s in STATIONS_AFTER_VERIFICATION for s in later)
 
 
 def rate(numerator, denominator, unit, unavailable, digits=4):
@@ -622,7 +633,8 @@ def engine_metrics(rows):
       - tokensPerDeliveredChange: prompt + completion tokens of every engine
         attempt of the rows (delivered or not) over the delivered issues;
         unavailable counts issues with no engine view or an attempt without
-        usage, so with any, the value is a lower bound;
+        usage or with usage over only some of its runs, so with any, the
+        value is a lower bound;
       - toolCallEfficiency, per tool call: successful calls over all calls of
         the attempts with counts; unavailable counts attempts without counts;
       - noChangeRate, per attempt: attempts whose exit kind is no_changes over
@@ -634,7 +646,8 @@ def engine_metrics(rows):
     passes = [r['_firstPass'] for r in rows]
     delivered = sum(1 for r in rows if r['observed'] == 'delivered')
     tokens_total = saturate(sum(a['promptTokens'] + a['completionTokens'] for a in attempts if a['promptTokens'] is not None))
-    tokens_unknown = sum(1 for r in rows if not r['_engine'] or r['_engine']['totals']['withoutUsage'])
+    tokens_unknown = sum(1 for r in rows if not r['_engine'] or r['_engine']['totals']['withoutUsage']
+                         or r['_engine']['totals']['partialUsage'])
     tokens = rate(tokens_total, delivered, 'tokens per delivered issue', tokens_unknown, digits=1)
     if not any(a['promptTokens'] is not None for a in attempts):
         tokens['value'] = None
