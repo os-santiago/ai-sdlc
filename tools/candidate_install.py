@@ -433,8 +433,6 @@ def installed_bound_differences(config, options, platform):
     if config is None:
         return []
     installed = installed_profile(config)
-    for bound in INSTALLED_BOUNDS:
-        bound_value(config, bound.name)  # refuses a malformed model section
     upstream = options.get('--model-upstream')
     expected = budget_config(options.get('--generation-seconds'), options.get('--generation-steps'), upstream is not None,
                              options.get('--generation-answer-tokens'))

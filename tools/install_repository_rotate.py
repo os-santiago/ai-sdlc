@@ -570,13 +570,11 @@ def effective_options(options, extra):
     result, immutable, extra = dict(options), set(candidate_install.immutable_flags()), list(extra)
     for index, word in enumerate(extra):
         option = install_options.BY_FLAG.get(word)
-        if word not in immutable or option is None:
+        # Every immutable option takes a value (none is a switch; a test pins it).
+        if word not in immutable or option is None or index + 1 >= len(extra):
             continue
-        if option.kind == install_options.FLAG:
-            result[word] = True
-        elif index + 1 < len(extra):
-            value = extra[index + 1]
-            result[word] = int(value) if option.kind == install_options.INT else value
+        value = extra[index + 1]
+        result[word] = int(value) if option.kind == install_options.INT else value
     return result
 
 

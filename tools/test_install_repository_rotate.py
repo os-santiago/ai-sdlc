@@ -3052,6 +3052,19 @@ class ToolBudgetRotationTests(RotationHarness):
         finished = json.loads((self.state / rotation.HISTORY / (token + '.json')).read_text())
         self.assertEqual(finished['variantCorrection'], first, 'the first correction, and its previous digest, stay')
 
+    def test_a_recorded_correction_that_differs_is_refused(self):
+        # Defence in depth: the same-inputs check makes the correction
+        # deterministic, so a recorded one that differs was edited.
+        token = self.old_release_intent()
+        self.install_failure = Crash('installer')
+        with self.assertRaises(Crash):
+            self.run_rotation(resume=True, confirm=token)
+        intent = rotation.read_intent(self.state)
+        intent['variantCorrection']['restored']['--generation-tool-calls'] = 2
+        rotation.write_state(self.state / rotation.INTENT, intent)
+        with self.assertRaisesRegex(rotation.Refused, 'records another variant correction'):
+            self.run_rotation(resume=True, confirm=token)
+
     def test_the_correction_needs_the_planned_configuration_and_manifest(self):
         token = self.old_release_intent()
         # Another configuration is another plan: refused by the input check.
@@ -3184,3 +3197,8 @@ class LocalModelUpstreamRotationTests(RotationHarness):
                          {'--model-upstream': '/b.json'})
         self.assertEqual(effective({}, ('--generation-steps', '32', '--codex-auth-file', '/c')), {'--generation-steps': 32})
         self.assertEqual(effective({}, ()), {})
+        self.assertEqual(effective({}, ('--model-upstream',)), {}, 'a flag without its value is not taken')
+        import candidate_install
+        import install_options
+        self.assertFalse([flag for flag in candidate_install.immutable_flags()
+                          if install_options.BY_FLAG[flag].kind == install_options.FLAG], 'every immutable option takes a value')

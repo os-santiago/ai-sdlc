@@ -471,6 +471,11 @@ class ImmutableOptionContractTests(unittest.TestCase):
         options = {flag: value for flag, value in home.items() if flag != '--generation-tool-seconds'}
         options['--runtime-class'] = 'kata'
         self.assertEqual(candidate_install.installed_bound_differences(config, options, 'openshift'), [])
+        # A recorded window other than the computed Kata default (600 s here) is kept too.
+        recorded = json.loads(self.render(dict(home, **{'--runtime-class': 'kata', '--generation-tool-seconds': 300}))
+                              ['candidate']['configJSON'])
+        self.assertEqual(candidate_install.sandbox_tool_seconds(recorded['profile']), 600)
+        self.assertEqual(candidate_install.installed_bound_differences(recorded, options, 'openshift'), [])
         self.assertEqual([bound.name for bound in candidate_install.installed_bound_differences(config, options, 'kind')],
                          ['tools'])
         self.assertEqual(candidate_install.installed_bound_differences(None, options, 'kind'), [])
