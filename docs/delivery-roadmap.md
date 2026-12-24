@@ -64,8 +64,8 @@ On a five-stage scale, ai-sdlc is between stages 2 and 3:
    failures came from the environment, not from the model's ability to solve
    the task:
    - model provider throttling (HTTP 429 and 502);
-   - a generator build tool call that timed out although its build had
-     passed, which discarded the generation
+   - a worker that read its service account token once per generation, so
+     the token expired mid-run and a passing build result was lost
      ([#1703](https://github.com/os-santiago/ai-sdlc/issues/1703));
    - model service addresses that drift outside an egress allowlist
      ([#1264](https://github.com/os-santiago/ai-sdlc/issues/1264));
