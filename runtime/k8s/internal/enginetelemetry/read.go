@@ -33,7 +33,7 @@ const (
 	ReasonOversize       = "oversize"        // more than MaxLineBytes bytes
 	ReasonPartial        = "partial"         // bytes without a trailing newline
 	ReasonMultiple       = "multiple"        // bytes after the first newline
-	ReasonInvalid        = "invalid"         // the line is not a schema-valid summary
+	ReasonInvalid        = "invalid"         // the line is not a schema-valid, self-consistent summary
 	ReasonExitMismatch   = "exit-mismatch"   // exitCode differs from the wait status
 	ReasonTimingMismatch = "timing-mismatch" // timing exceeds the launcher's clock
 )
@@ -210,7 +210,9 @@ func Evaluate(read Read, o Observation) Run {
 
 // crossCheck compares a schema-valid summary with the launcher's own
 // observation: the exit code must be the wait status, and no engine clock
-// may exceed the process lifetime the launcher measured.
+// may exceed the process lifetime the launcher measured. It also refuses a
+// summary whose counts contradict themselves (countsConsistent) as invalid:
+// the schema cannot state a sum, but the pinned engine guarantees it.
 func crossCheck(s Summary, observedExit *int, elapsedMs int64) string {
 	if observedExit == nil || s.ExitCode != *observedExit {
 		return ReasonExitMismatch
@@ -219,5 +221,18 @@ func crossCheck(s Summary, observedExit *int, elapsedMs int64) string {
 	if s.Timing.TotalMs > limit || s.Timing.RunMs > limit || s.Timing.ModelWaitMs > limit {
 		return ReasonTimingMismatch
 	}
+	if !countsConsistent(s) {
+		return ReasonInvalid
+	}
 	return ReasonNone
+}
+
+// countsConsistent holds the invariants the engine's summary keeps
+// (sc-agent-cli src/utils/telemetry.ts): its tool calls are its ok, error
+// and refused outcomes added with the same saturation at 2^53-1, and its
+// failed model calls (failedSteps) are among its model calls (stepCount).
+// A summary that breaks them is not a summary the engine wrote; counting it
+// would let one forged run dominate the attempt's rates (issue #1671 audit).
+func countsConsistent(s Summary) bool {
+	return s.Tools.Calls == sat(sat(s.Tools.OK, s.Tools.Error), s.Tools.Refused) && s.FailedSteps <= s.StepCount
 }

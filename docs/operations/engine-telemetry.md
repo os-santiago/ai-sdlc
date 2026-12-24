@@ -41,6 +41,11 @@ launcher's own inference from the worker's exit code stays authoritative.
     for. A signal death never matches.
   - The reported `totalMs`, `runMs` and `modelWaitMs` may not exceed the
     launcher's own elapsed time plus 1 second.
+  - The counts must be consistent, as the engine writes them
+    (sc-agent-cli `src/utils/telemetry.ts`): `tools.calls` equals `ok` +
+    `error` + `refused` (added with the same saturation at 2^53-1), and
+    `failedSteps` is at most `stepCount`. Otherwise the run is `tampered`
+    with reason `invalid`.
   - Each run is recorded with one status, and `reason` says why:
     - `valid`;
     - `tampered`: `held-open`, `oversize`, `partial`, `multiple`, `invalid`,
@@ -159,11 +164,18 @@ Attempts before the migration have no row.
   claim. An attempt whose export fails has its claim stopped by the failed
   effect, so it gets no row. So does a model-stopped attempt with less than
   1 second of capture reserve left, or one whose claim lapses first.
-- **Inherited descriptor.** At the pin, SCC writes through a private copy
-  but leaves descriptor 4 open without close-on-exec, so its tool and MCP
-  children inherit the write end. A detached child that outlives SCC makes
-  the run `tampered`/`held-open`, and any child can write to it. Closing the
-  original descriptor is an sc-agent-cli follow-up.
+- **Inherited descriptor.** SCC's tool and MCP children do not inherit the
+  telemetry pipe. ai-sdlc passes `--telemetry-fd 4`, and at startup Node's
+  libuv marks descriptors 0 to 15 close-on-exec unconditionally, so
+  descriptor 4 was never inherited, even at the earlier pin. A higher number
+  after a gap would have stayed inheritable. sc-agent-cli #653 (merged as
+  `c095e136`) fixes that general case by closing the number once SCC holds
+  its private close-on-exec copy, and the pin moved to it in #1693. The
+  executor names real paths for `--summary-file` and `--audit-log` (in the
+  worker's state directory), never `/dev/fd/4`, so closing the number takes
+  nothing from them. A detached process that reopens the pipe through
+  `/proc` still makes the run `tampered`/`held-open` (the trust boundary
+  above).
 - **Engine identity.** The engine's identity is its self-reported revision.
   An attested engine digest is E3 (#1662).
 
@@ -181,4 +193,11 @@ re-checks the pin-coupled list of #1659/#1679 against the engine diff:
 - the budget order and exit 22;
 - the review view compression marker;
 - MCP environment scrubbing;
-- the `files_changed` count.
+- the `files_changed` count;
+- the telemetry schema copy, byte-identical to sc-agent-cli's
+  `schemas/run-telemetry.v2.schema.json` at the pin (compare the sha256);
+- the telemetry consumer: descriptor 4 and `--telemetry-fd` in
+  `runTelemetered`, and the summary checks and count invariants in
+  `enginetelemetry` against sc-agent-cli `src/utils/telemetry.ts`.
+
+`tools/scc_pin_bump.py` lists all of them in every pin-bump pull request.

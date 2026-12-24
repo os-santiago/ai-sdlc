@@ -345,6 +345,8 @@ Changed sites: `ARG SCC_ENGINE_PIN` in `{containerfile}` and `mirroredSCCPin` in
 - [ ] Reviewview compression marker and limit: `compressedMarker` in `runtime/k8s/internal/reviewview/rewrite.go`.
 - [ ] MCP env scrubbing: `sccRunConfiguration` in `runtime/k8s/internal/executor/launch_linux.go` (sc-agent-cli `src/mcp/client.ts`).
 - [ ] The `files_changed` count of the run summary: `runtime/k8s/internal/engine/scc.go`.
+- [ ] The telemetry schema copy: `runtime/k8s/internal/enginetelemetry/testdata/run-telemetry.v2.schema.json` is byte-identical to sc-agent-cli's `schemas/run-telemetry.v2.schema.json` at the new revision (compare the sha256), and `TestValidatorMirrorsThePinnedSchema` passes.
+- [ ] The telemetry consumer: descriptor 4 and `--telemetry-fd` in `runTelemetered` (`runtime/k8s/internal/executor/launch_linux.go`), and the summary checks and count invariants in `runtime/k8s/internal/enginetelemetry` against sc-agent-cli `src/utils/telemetry.ts` (see `docs/operations/engine-telemetry.md`).
 - [ ] The reviewed-default comment above `ARG SCC_ENGINE_PIN` and the reviewed default in `runtime/k8s/README.md` ("Engine source pin") describe the new revision.
 
 ## Gates before merge (record the results here)
