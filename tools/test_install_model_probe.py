@@ -627,12 +627,13 @@ class ProbeRetryTests(unittest.TestCase):
                                   'seconds': result['seconds']})
 
     def test_the_total_never_exceeds_the_window(self):
-        # Answers before, at and past each attempt's end and the window's.
-        for delay in ('1.4', '1.6', '3.2'):
-            for prefix in ('/delay-' + delay, '/hang-once-' + delay):
-                with self.subTest(prefix=prefix):
-                    Stub.counts = {}
-                    self.timed(prefix)
+        # Every test here asserts the bound (timed); these add an answer past
+        # the window on every request and a first answer just past an
+        # attempt's end.
+        for prefix in ('/delay-3.2', '/hang-once-1.6'):
+            with self.subTest(prefix=prefix):
+                Stub.counts = {}
+                self.timed(prefix)
 
 
 class PreflightTests(unittest.TestCase):
