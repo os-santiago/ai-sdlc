@@ -90,9 +90,18 @@ On a five-stage scale, ai-sdlc is between stages 2 and 3:
 
 ## Phases
 
-Phases A and B run in parallel and come first: without a scenario catalog and
-a battery no coverage can be claimed, and today the failures come from the
-environment.
+**Priority: vulnerability remediation first.** Security needs are the
+strongest driver for adoption, so remediation scenarios lead every phase:
+
+- the Phase A catalog and battery start with the vulnerability classes, and
+  development scenarios are added after them;
+- Phase B reliability work is ordered by its impact on remediation runs;
+- Phase C starts as soon as its first class has a seeded battery case. It
+  does not wait for Phase A to finish the development catalog.
+
+Phases A and B run in parallel and come first otherwise: without a catalog
+and a battery no coverage can be claimed, and today the failures come from
+the environment. Phase D follows Phase C.
 
 ### Phase A: Measure
 
@@ -103,7 +112,8 @@ environment.
   - change type: feature, bug fix, refactor, schema migration, API contract
     change, infrastructure as code, dependency upgrade;
   - technology: Java (Quarkus and Spring), Go, Node and TypeScript, Python.
-- **Vulnerability class catalog** with seeded cases (see Phase C).
+- **Vulnerability class catalog first,** with seeded cases for every class in
+  Phase C, so the battery measures remediation from its first run.
 - **Recurring regression battery** on the single-node OpenShift test bed,
   built on the evaluation kit (M4)
   ([#1622](https://github.com/os-santiago/ai-sdlc/issues/1622), then
@@ -114,8 +124,8 @@ environment.
   - lead time from request to production;
   - cost per delivered change.
 
-**Exit criterion:** a measured baseline coverage, per catalog cell, published
-as an evidence record.
+**Exit criterion:** a measured baseline, first for every vulnerability class
+and then per development catalog cell, published as an evidence record.
 
 ### Phase B: Reliability floor
 
