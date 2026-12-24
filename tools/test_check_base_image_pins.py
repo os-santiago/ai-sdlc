@@ -110,7 +110,7 @@ class Rules(unittest.TestCase):
                 self.assertIn(reason, found[0])
 
     def test_stages_and_scratch(self):
-        text = 'FROM %s AS Build\nFROM build AS second\nFROM SECOND\nFROM scratch\n' % GOLANG
+        text = 'FROM %s AS build\nFROM build AS se_c.o-nd2\nFROM se_c.o-nd2\nFROM scratch\n' % GOLANG
         self.assertEqual(messages(text), [])
         # A later stage name does not cover an earlier reference.
         self.assertEqual(lines('FROM later\nFROM %s AS later\n' % GOLANG), [1])
@@ -153,6 +153,24 @@ class Rules(unittest.TestCase):
 
     def test_unterminated_quote_in_argument_is_reported(self):
         self.assertEqual(lines('ARG BASE=%s\nARG OTHER="open\nFROM ${BASE}\n' % GOLANG), [2])
+
+    def test_stage_names_are_ascii_lower_case_and_exact(self):
+        # podman 4.9.3 matches stage names case-sensitively (FROM evil after AS Evil:
+        # "evil: image not known"); BuildKit v0.26.2 case-insensitively. Python and Go
+        # both fold U+212A (Kelvin) to k.
+        for alias in ('Evil', 'EVIL', '\u212aali', 'e\u0301', '_x', '1x', 'a$b', 'build:1'):
+            with self.subTest(alias=alias):
+                found = list(lint.findings('FROM scratch AS %s\nFROM %s\n' % (alias, alias.lower())))
+                self.assertIn((1, 'AS ' + alias, lint.ALIAS_REFUSED % alias), found)
+                # The refused alias is never trusted: the reference is checked as an image.
+                self.assertTrue(any(number == 2 for number, _, _ in found), found)
+        # A refusal also stops later aliases from being trusted.
+        found = messages('FROM scratch AS Evil\nFROM scratch AS ok\nFROM ok\n')
+        self.assertEqual(len(found), 2, found)
+        # Aliases before it stay trusted.
+        self.assertEqual(len(messages('FROM %s AS ok\nFROM scratch AS Evil\nFROM ok\n' % GOLANG)), 1)
+        # A reference must equal the alias exactly (podman: "repository name must be lowercase").
+        self.assertEqual(lines('FROM %s AS build\nFROM BUILD\n' % GOLANG), [2])
 
     def test_physical_backstop(self):
         # Heredoc text is read as instructions (fail closed); the backstop reports a
@@ -212,6 +230,10 @@ class AliasesOutsideInstructions(unittest.TestCase):
         # CRLF line endings and non-ASCII text in comments stay accepted.
         self.assertEqual(messages('# immutable ref \u2014 full SHA\r\nFROM %s AS b\r\nFROM b\r\n' % GOLANG), [])
 
+    def test_cr_cr_lf_is_refused(self):
+        # Both builders read \r\r\n benignly; refusing it is stricter and keeps one rule.
+        self.assertTrue(any('U+000D' in m for m in messages('FROM %s AS b\r\r\nFROM b\n' % GOLANG)))
+
     def test_files_are_read_without_newline_translation(self):
         with Repository({'Containerfile': UNUSUAL_ALIASES['lone CR']}) as root:
             self.assertTrue(any('U+000D' in m for _, _, m in lint.check(root)))
@@ -256,13 +278,14 @@ class AliasesOutsideInstructions(unittest.TestCase):
         self.assertEqual(lines(MOUNT_FROM_IMAGE), [2])
         self.assertEqual(messages(COPY_FROM_STAGE), [])
         ok = 'FROM %s AS b\nFROM scratch\n' % GOLANG
-        for instruction in ('COPY --from=b /x /x', 'COPY --from=B /x /x', 'COPY --from=0 /x /x',
+        for instruction in ('COPY --from=b /x /x', 'COPY --from=0 /x /x',
                             'COPY --link --from=%s /x /x' % GOLANG, 'COPY --chown=1 /x /x', 'COPY a b',
                             'RUN --mount=type=bind,from=b,target=/m true', 'RUN --mount=type=cache,target=/c true',
                             'RUN true --from=x'):
             with self.subTest(instruction=instruction):
                 self.assertEqual(messages(ok + instruction + '\n'), [])
         for instruction, reason in (('COPY --from=1 /x /x', 'no @sha256 digest'),  # the current stage
+                                    ('COPY --from=B /x /x', 'no @sha256 digest'),  # exact match only (podman)
                                     ('COPY --from=later /x /x', 'no @sha256 digest'),
                                     ('COPY --from=golang' + D + ' /x /x', 'digest only'),
                                     ('ADD --from=tools /x /x', 'no @sha256 digest'),
@@ -303,6 +326,9 @@ class RealBuilder(unittest.TestCase):
         cases = [('double escape', DOUBLE_ESCAPE_ALIAS, 'evil'), ('single escape', SINGLE_ESCAPE_ALIAS, 'evil'),
                  ('copy from', COPY_FROM_IMAGE, 'tools'), ('mount from', MOUNT_FROM_IMAGE, 'tools')]
         cases += [(name, text, 'evil') for name, text in UNUSUAL_ALIASES.items()]
+        cases += [('capitalised alias', 'FROM scratch AS Evil\nFROM evil\n', 'evil'),
+                  ('capitalised alias, copy', 'FROM scratch AS Evil\nFROM scratch\nCOPY --from=evil /x /x\n', 'evil'),
+                  ('Kelvin sign alias', 'FROM scratch AS \u212aali\nFROM kali\n', 'kali')]
         for name, text, image in cases:
             with self.subTest(name=name):
                 self.assertTrue(self.pulls_an_image(text, image), 'podman resolved %s as a stage' % image)

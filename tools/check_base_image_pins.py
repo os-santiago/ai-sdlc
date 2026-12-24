@@ -16,7 +16,7 @@ together, and a rebuild of the same tag is a digest-only update.
 What is read (the grammar of tools/check_distroless.py, whose helpers this
 reuses): each ``FROM`` instruction after joining continuations, with the
 file's escape directive. ``FROM`` names a literal image, an earlier stage
-(``AS name``, case-insensitive), ``scratch``, or a single ``$VAR``/``${VAR}``
+(``AS name``, ASCII lower case, referenced exactly), ``scratch``, or a single ``$VAR``/``${VAR}``
 whose global ``ARG`` declares one literal default; that default is checked
 as the image. ``COPY --from=`` and ``RUN --mount=...,from=`` pull an image
 too unless they name an earlier stage (or its index), so the same pin applies
@@ -37,7 +37,10 @@ images. For the same reason a line holding any whitespace or line break
 other than space, tab and newline (U+00A0, U+2003, \v, \f, \x85, U+2028, a
 lone \r, ...) is refused and no alias in that file is trusted: BuildKit and
 podman read such a character as part of a word or of the same line, while
-Python's splitlines() and \s would split there.
+Python's splitlines() and \s would split there. Stage names are matched
+case-sensitively by podman and case-insensitively by BuildKit, so an alias
+must be ASCII lower case ([a-z][a-z0-9_.-]*) and a reference must equal it
+exactly; any other alias is refused and freezes the alias set the same way.
 
 Exceptions live in .github/base-image-pin-allowlist.txt, one per line:
 ``<file>:<image expression>  # reason``. An entry that no longer matches a
@@ -99,12 +102,18 @@ DOUBLE_ESCAPE = ('line ends in a doubled escape; podman continues the line and B
                  'stages are uncertain (refused, issue #1699)')
 UNUSUAL_SPACE = ('holds U+%04X, whitespace or a line break other than space, tab and newline; Python and the '
                  'builders split it differently, so the stages are uncertain (refused, issue #1699)')
+# podman matches stage names case-sensitively and BuildKit case-insensitively
+# (BuildKit and Python also fold U+212A to k), so only an ASCII lower-case alias
+# resolves the same way in both, and a reference must equal it exactly.
+ALIAS = re.compile(r'[a-z][a-z0-9_.-]*')
+ALIAS_REFUSED = ('stage name %s is not ASCII lower case ([a-z][a-z0-9_.-]*); podman matches stage names '
+                 'case-sensitively and BuildKit does not, so the stages are uncertain (refused, issue #1699)')
 SOURCE_FLAG = re.compile(r'(?i)\s*(COPY|ADD|RUN)\s')
 
 
 def _stage_source(value, stages, stage_count):
     """For a --from value: None when it names an earlier stage, else (image or None when refused)."""
-    if value.lower() in stages or (value.isdigit() and int(value) < stage_count - 1):
+    if value in stages or (value.isdigit() and int(value) < stage_count - 1):
         return None
     if not LITERAL.fullmatch(value):  # no expansion, quote or escape; not empty
         return (None,)
@@ -186,10 +195,13 @@ def bases(text):
                 yield start, image, value, name, None if value else UNSUPPORTED
             elif escape in image or not LITERAL.fullmatch(image):
                 yield start, image, None, None, UNSUPPORTED
-            elif image.lower() not in stages:
+            elif image not in stages:
                 yield start, image, image, None, None
-            if alias and not frozen:
-                stages.add(alias[1].lower())
+            if alias and not ALIAS.fullmatch(alias[1]):
+                yield start, 'AS ' + alias[1], None, None, ALIAS_REFUSED % alias[1]
+                frozen = True
+            elif alias and not frozen:
+                stages.add(alias[1])
         elif re.match(r'(?i)\s*FROM(?:\s|$)', line):
             # Whitespace or quoting inside the expression defeats the one-word grammar.
             global_scope = False
