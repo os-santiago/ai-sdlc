@@ -29,16 +29,17 @@ FROM docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64e
 RUN apk add --no-cache git
 # Engine source pin (issue #356): immutable ref — full commit SHA or
 # semver tag — baked into the image. The reviewed default is SCC main
-# 2026-11-22 (bounded reviewer verdict finalization, ambiguity controls and
-# final summaries after completed work without a self-heal livelock, and the
-# unredacted final-message digest in the run manifest). A contract
+# 2026-12-23 (bounded reviewer verdict finalization, ambiguity controls and
+# final summaries after completed work without a self-heal livelock, the
+# unredacted final-message digest in the run manifest, and the run telemetry
+# summary v2 on --telemetry-fd, sc-agent-cli #643). A contract
 # field does not rewrite an already-published image: pass its resolved
 # source pin explicitly when building a matching worker:
 #   podman build --build-arg SCC_ENGINE_PIN=<resolved engine.pin> ...
 # (`make containers SCC_ENGINE_PIN=<pin>` — see runtime/k8s/README.md).
 # init+fetch+checkout instead of `git clone --branch`: a bare SHA is a
 # valid fetch target but not a clone-able branch/tag name.
-ARG SCC_ENGINE_PIN=e3d15621e47f0aa48af23ef6144692241f282652
+ARG SCC_ENGINE_PIN=86badd578a73c30b898afd2687a55580af31d1b0
 # Fail closed on anything but an immutable ref — the same check
 # this image build enforces. A mutable ref
 # (main, HEAD, …) would bake whatever lands upstream next into a

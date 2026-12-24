@@ -14,6 +14,10 @@ var executionPrivileges = []string{
 	`GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON external_repair_model_budgets TO aisdlc_worker`,
 	`GRANT SELECT ON execution_failures TO aisdlc_worker`,
 	`GRANT INSERT(request_id,pod_uid,container_id,exit_code,no_change_cause,no_change_counts,model_stop) ON execution_failures TO aisdlc_worker`,
+	// Engine self-reported metrics (0094, issue #1670): insert-only, one row
+	// per attempt; read back by the worker only for its own idempotence.
+	`GRANT SELECT ON execution_engine_metrics TO aisdlc_worker`,
+	`GRANT INSERT(request_id,pod_uid,worker_exit_code,status,reason,runs,valid_runs,engine_version,engine_revision,exit_kind,budget_kind,launcher_budget,budget_agreement,no_change_cause,error_class,iterations,model_calls,failed_model_calls,tool_calls,tool_ok,tool_errors,tool_refused,mcp_calls,refused_writes,prompt_tokens,completion_tokens,cached_tokens,model_wait_ms,run_ms,total_ms,max_request_bytes,files_written,tools,rewrites,record) ON execution_engine_metrics TO aisdlc_worker`,
 	`GRANT SELECT ON execution_requests TO aisdlc_worker`,
 	`GRANT INSERT(id,work_item_uuid,attempt,repository,authority_revision,payload_digest,payload,receipt,expires_at) ON execution_requests TO aisdlc_worker`,
 	`GRANT UPDATE(state,claim_token,claim_until,stop_reason,updated_at) ON execution_requests TO aisdlc_worker`,

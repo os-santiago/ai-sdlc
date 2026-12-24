@@ -87,6 +87,9 @@ Start here:
   controlled Maven egress, and its consumer contract.
 - [Generation step trace](operations/generation-step-trace.md): a bounded,
   content-free record of what each generation did with its tool steps.
+- [Engine telemetry](operations/engine-telemetry.md): the coding engine's
+  self-reported run summary per attempt, how it is judged, stored and shown,
+  and why it never decides.
 - [Flow console](operations/flow-console.md): a read-only web timeline of the
   autonomous flow, derived from the journal, and its event contract.
 - [Database backup and restore](operations/backup-and-restore.md): the

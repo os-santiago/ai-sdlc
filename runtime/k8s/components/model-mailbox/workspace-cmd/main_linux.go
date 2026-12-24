@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/enginetelemetry"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
@@ -24,7 +25,7 @@ import (
 )
 
 func run(args []string, input io.Reader, output io.Writer, uidPath, parent string) error {
-	if len(args) == 0 || (args[0] != "import" && args[0] != "export" && args[0] != "review" && args[0] != "trace" && args[0] != "no-change-trace" && args[0] != "ready" && args[0] != "hold") {
+	if len(args) == 0 || (args[0] != "import" && args[0] != "export" && args[0] != "review" && args[0] != "trace" && args[0] != "no-change-trace" && args[0] != "engine-telemetry" && args[0] != "ready" && args[0] != "hold") {
 		return workspacebundle.ErrInvalid
 	}
 	flags := flag.NewFlagSet("workspace-transfer", flag.ContinueOnError)
@@ -114,6 +115,22 @@ func run(args []string, input io.Reader, output io.Writer, uidPath, parent strin
 			return workspacebundle.ErrInvalid
 		}
 		_, e = io.WriteString(output, encoded)
+		return e
+	}
+	if args[0] == "engine-telemetry" {
+		// The generation's engine self-report record (enginetelemetry,
+		// issue #1670): validated here and leaving the pod only in its
+		// canonical form, which holds counts, durations, closed enums and
+		// registered tool names, never a path, argument or model text.
+		record, e := enginetelemetry.ReadRecord(parent)
+		if e != nil {
+			return workspacebundle.ErrInvalid
+		}
+		encoded, e := record.Encode()
+		if e != nil {
+			return workspacebundle.ErrInvalid
+		}
+		_, e = output.Write(encoded)
 		return e
 	}
 	// Streamed one file at a time; a refusal reason is found before the first

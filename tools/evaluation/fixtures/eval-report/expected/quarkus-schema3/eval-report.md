@@ -75,7 +75,7 @@ Delivered (merged) or already satisfied: 1 of 4 triggered (25%; 25% of the 4 dec
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | quarkus-schema3-battery.json | `sha256:ef1309fdb39a990b7f7775e46d073ac61cf3adc7f481b6fd41525e06f5260c10` |
-| factory | quarkus-live-factory.json | `sha256:9712fe431f68d12c12b2ad0a6dca688260a6e837c383e8aadf75fe9ae9a13e3e` |
+| factory | quarkus-live-factory.json | `sha256:7fef29eb9335dc833637e8abe10f7bb070aee1c09f1bcc8c178444835fad4ca1` |
 | work | quarkus-live-work.json | `sha256:529c41749ad3254afaa71f6f4dd7cc28fadb58aaf9065156ae4176e2be194444` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

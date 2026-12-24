@@ -625,6 +625,11 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 		d.effects(l, "execution", effects[r.ID], key)
 		d.calls(l, "execution", calls[r.ID], r.UpdatedAt, key)
 		d.tools(l, tools[r.ID], key)
+		if r.Engine != nil {
+			// The attempt's engine self-report (engine.go): shown and
+			// counted, never a classification input.
+			d.emit(l, "execution", "engine", flowevent.KindProgressed, "", r.Engine.ObservedAt, 0, 0, engineAttributes(r.Engine), key)
+		}
 		exitCode, changes, modelCalls := "", "", ""
 		if r.ExitCode != nil {
 			exitCode = strconv.Itoa(*r.ExitCode)

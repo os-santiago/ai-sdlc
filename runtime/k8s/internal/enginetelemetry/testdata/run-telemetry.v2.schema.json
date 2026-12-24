@@ -1,0 +1,143 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/os-santiago/sc-agent-cli/schemas/run-telemetry.v2.schema.json",
+  "title": "scc run summary v2 (telemetry)",
+  "description": "Content-free run telemetry written once, as one JSON line, to the launcher-owned descriptor named by --telemetry-fd / SC_TELEMETRY_FD (#640). Carries only counts, durations, closed enums, the engine version/revision and registered tool names: never paths, arguments, file contents, prompts, model text, environment values or secrets. The serialized line is at most 32768 bytes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "engine", "exitCode", "exitKind", "budgetKind", "noChangeCause", "errorClass", "signal",
+    "runStarted", "iterations", "stepCount", "failedSteps", "stepsDropped", "steps", "tokens", "requestBytes",
+    "timing", "tools", "refusedWrites", "files", "truncated"
+  ],
+  "definitions": {
+    "count": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "toolCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "error", "refused"],
+      "properties": {
+        "ok": { "$ref": "#/definitions/count" },
+        "error": { "$ref": "#/definitions/count" },
+        "refused": { "$ref": "#/definitions/count" }
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["promptTokens", "completionTokens", "cachedTokens", "usageReported", "requestBytes", "modelWaitMs", "toolCalls", "failed"],
+      "properties": {
+        "promptTokens": { "$ref": "#/definitions/count", "description": "Provider-reported prompt tokens, or the chars/4 estimate when usageReported is false." },
+        "completionTokens": { "$ref": "#/definitions/count" },
+        "cachedTokens": { "$ref": "#/definitions/count", "description": "Cached prompt tokens when the provider reports them, else 0." },
+        "usageReported": { "type": "boolean" },
+        "requestBytes": { "$ref": "#/definitions/count", "description": "UTF-8 size of the request body sent for this model call." },
+        "modelWaitMs": { "$ref": "#/definitions/count", "description": "Wall-clock time waiting on the provider, including retries and failover." },
+        "toolCalls": { "$ref": "#/definitions/count" },
+        "failed": { "type": "boolean", "description": "The model call threw (provider error, exhausted failover, abort)." }
+      }
+    }
+  },
+  "properties": {
+    "schemaVersion": { "const": 2 },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "revision"],
+      "properties": {
+        "name": { "const": "scc" },
+        "version": { "type": ["string", "null"], "pattern": "^\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.-]{1,32})?$" },
+        "revision": {
+          "type": ["string", "null"],
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+          "description": "Git commit of the engine checkout when it runs from source; null otherwise."
+        }
+      }
+    },
+    "exitCode": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "exitKind": {
+      "enum": ["success", "no_changes", "not_actionable", "budget_exceeded", "livelock", "provider_error", "provider_exhausted", "auth_error", "error", "interrupted"],
+      "description": "Derived from exitCode per docs/exit-codes.md: 0, 10, 11, 22, 23, 20, 24, 21, 130/143; anything else is error."
+    },
+    "budgetKind": { "enum": ["steps", "seconds", "tokens", "none"], "description": "Which budget stopped the run. none unless exitKind is budget_exceeded, and also none on a budget exit whose budget was not recorded (never guessed)." },
+    "noChangeCause": {
+      "enum": ["not_actionable", "blocked", "review_completed", "explicit_verdict", "writes_refused", "writes_failed", "no_write_attempted", null],
+      "description": "Set only when exitKind is no_changes or not_actionable."
+    },
+    "errorClass": {
+      "enum": ["timeout", "transport", "rate_limit", "server_error", "auth", "client", "engine_protocol", "aborted", "unknown", "empty_response", null],
+      "description": "Closed error class on error exits (failover error class, empty_response, auth); null otherwise."
+    },
+    "signal": { "enum": ["SIGINT", "SIGTERM", null] },
+    "runStarted": { "type": "boolean", "description": "false when the process exited before the agent loop started (usage or configuration errors)." },
+    "iterations": { "$ref": "#/definitions/count" },
+    "stepCount": { "$ref": "#/definitions/count", "description": "Model calls made, including failed ones." },
+    "failedSteps": { "$ref": "#/definitions/count" },
+    "stepsDropped": { "$ref": "#/definitions/count", "description": "stepCount minus the per-step records kept." },
+    "steps": { "type": "array", "maxItems": 128, "items": { "$ref": "#/definitions/step" } },
+    "tokens": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prompt", "completion", "cached"],
+      "properties": {
+        "prompt": { "$ref": "#/definitions/count" },
+        "completion": { "$ref": "#/definitions/count" },
+        "cached": { "$ref": "#/definitions/count" }
+      }
+    },
+    "requestBytes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max", "p50", "total"],
+      "properties": {
+        "max": { "$ref": "#/definitions/count" },
+        "p50": { "$ref": "#/definitions/count" },
+        "total": { "$ref": "#/definitions/count" }
+      }
+    },
+    "timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modelWaitMs", "runMs", "totalMs"],
+      "properties": {
+        "modelWaitMs": { "$ref": "#/definitions/count", "description": "Sum of per-step modelWaitMs." },
+        "runMs": { "$ref": "#/definitions/count", "description": "Agent-loop wall clock (first run start to last run end)." },
+        "totalMs": { "$ref": "#/definitions/count", "description": "Engine wall clock from CLI start to the summary write." }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["calls", "ok", "error", "refused", "byTool"],
+      "properties": {
+        "calls": { "$ref": "#/definitions/count" },
+        "ok": { "$ref": "#/definitions/count" },
+        "error": { "$ref": "#/definitions/count" },
+        "refused": { "$ref": "#/definitions/count", "description": "Calls refused by policy: permission/deny rules, workspace boundary, read-only phase, git-mutation blocks, sandbox." },
+        "byTool": {
+          "type": "object",
+          "maxProperties": 51,
+          "propertyNames": { "pattern": "^((?!mcp__)[A-Za-z][A-Za-z0-9_.-]{0,63}|_unknown|_other|_mcp)$" },
+          "additionalProperties": { "$ref": "#/definitions/toolCounts" },
+          "description": "Registered built-in or plugin tool names only. Unregistered names fold into _unknown, every MCP tool (mcp__<server>__<tool>) into _mcp, and names beyond the first 48 into _other."
+        }
+      }
+    },
+    "refusedWrites": { "$ref": "#/definitions/count", "description": "Refused calls that were classified as workspace mutations." },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filesWritten", "rewritesPerFile"],
+      "properties": {
+        "filesWritten": { "$ref": "#/definitions/count", "description": "Distinct files written by successful write_file/edit_file calls." },
+        "rewritesPerFile": {
+          "type": "object",
+          "propertyNames": { "enum": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10+"] },
+          "additionalProperties": { "$ref": "#/definitions/count" },
+          "description": "Histogram: rewrite count (writes beyond the first) -> number of files. No paths."
+        }
+      }
+    },
+    "truncated": { "type": "boolean", "description": "true when per-step records or the per-tool breakdown were shed to respect the size bound." }
+  }
+}

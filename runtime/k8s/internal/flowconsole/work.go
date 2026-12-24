@@ -128,7 +128,7 @@ func before(e flowevent.Event, ms int64) span {
 // Work computes the split of each lane and their sum.
 func Work(events []flowevent.Event) WorkDocument {
 	byLane := map[string][]flowevent.Event{}
-	for _, e := range events {
+	for _, e := range withoutEngine(events) {
 		byLane[e.Lane()] = append(byLane[e.Lane()], e)
 	}
 	doc := WorkDocument{Version: WorkVersion, Lanes: make(map[string]WorkSplit, len(byLane))}
@@ -147,6 +147,7 @@ func Work(events []flowevent.Event) WorkDocument {
 
 // LaneWork computes the split of one lane's events (see WorkSplit).
 func LaneWork(events []flowevent.Event) WorkSplit {
+	events = withoutEngine(events)
 	var w WorkSplit
 	type segment struct {
 		first, last time.Time
