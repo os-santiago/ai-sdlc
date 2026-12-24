@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/url"
 	"regexp"
 	"strings"
@@ -173,6 +174,9 @@ type testsObservation struct {
 	transfer   string // container ID of the running sidecar, or ""
 	tests      string // container ID of the tests container, or ""
 	testsState string // "waiting", "running" or "completed"
+	// testsStarted is when the running tests container started, as the
+	// kubelet reports it (whole seconds, the node's clock), or zero.
+	testsStarted time.Time
 }
 
 // observe reads the pod by its compiled name and checks the exact template,
@@ -266,7 +270,7 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 		case "tests":
 			switch {
 			case running:
-				o.tests, o.testsState = s.ContainerID, "running"
+				o.tests, o.testsState, o.testsStarted = s.ContainerID, "running", s.State.Running.StartedAt.Time
 			case completed:
 				o.tests, o.testsState = s.ContainerID, "completed"
 				testsFinished = s.State.Terminated.FinishedAt
@@ -391,13 +395,32 @@ func (t *TestsRun) Import(ctx context.Context, uid string) error {
 		return testsFailure("import-encode", ErrTransport)
 	}
 	digest := workspacebundle.Digest(source)
+	size := len(source)
+	bound := importBound(size, before.testsStarted, time.Now())
+	if bound <= 0 {
+		// The runner's marker window has already closed: an import now
+		// could only lose the race with the runner's own exit.
+		importLog("repository tests import: run=%s bytes=%s boundSeconds=0 elapsedSeconds=0 outcome=import-transfer-timeout",
+			repositorytests.LedgerKind(t.run), sizeClass(size))
+		return testsFailure("import-transfer-timeout", ErrTransport)
+	}
+	started := time.Now()
 	raw, code, err := session.exchangeFixed(ctx, helperOperation{
 		command:    []string{"/workspace-transfer", "import", "--pod-uid", uid, "--source-sha", t.sourceSHA, "--digest", digest},
-		inputLimit: workspacebundle.MaxWireBytes, outputLimit: 2048, frames: 1024, timeout: 30 * time.Second, stdin: true,
+		inputLimit: workspacebundle.MaxWireBytes, outputLimit: 2048, frames: 1024, timeout: bound, stdin: true,
 	}, source)
 	source = nil
+	outcome := "ok"
 	if err != nil {
-		return testsFailure(exchangeStep("import-transfer", ctx, err), ErrTransport)
+		outcome = exchangeStep("import-transfer", ctx, err)
+	} else if code != 0 {
+		outcome = "import-exit"
+	}
+	// Sizes and durations only: never a path, a name or helper output.
+	importLog("repository tests import: run=%s bytes=%s boundSeconds=%d elapsedSeconds=%d outcome=%s",
+		repositorytests.LedgerKind(t.run), sizeClass(size), int64(bound/time.Second), int64(time.Since(started)/time.Second), outcome)
+	if err != nil {
+		return testsFailure(outcome, ErrTransport)
 	}
 	if code != 0 {
 		return testsFailure("import-exit", ErrTransport)
@@ -715,18 +738,70 @@ func ContainerFailureForTest(name string, s core.ContainerStatus) error {
 }
 
 // exchangeStep names a failed helper exchange: denied, timed out (its own
-// bound or the caller's deadline) or another transport failure.
+// bound or the caller's deadline) or another transport failure. The
+// exchange's own bound (helperOperation.timeout, or the session's expiry)
+// ends inside exchangeFixed, whose context the caller never sees: it is
+// recognized by the transport error it returns (#1731; before, such an
+// expiry was named -request, as if the stream had failed).
 func exchangeStep(step string, ctx context.Context, err error) string {
+	var failed transportError
 	switch {
 	case errors.Is(err, ErrPermission):
 		return step + "-permission"
-	case ctx.Err() != nil:
+	case ctx.Err() != nil, errors.As(err, &failed) && (failed.cause == "deadline" || failed.cause == "expired"):
 		return step + "-timeout"
 	case helperStep(err) == "helper-upgrade":
 		// The exec upgrade was refused on both protocols (#1168).
 		return step + "-upgrade"
 	}
 	return step + "-request"
+}
+
+// Import bounds (#1731). The import of a run's tree gets importFloor plus
+// one second per importRate bytes, at most importCeiling, and never past
+// the run's own marker window: the runner waits ReadySeconds from its start
+// for the marker, and importReadyReserve of that is kept for the ready
+// step. The floor is the previous fixed bound. importFloor and importRate
+// are variables for tests.
+var (
+	importFloor = 30 * time.Second
+	importRate  = 1 << 20 // bytes per second
+)
+
+const (
+	importCeiling      = (repositorytests.ReadySeconds - 40) * time.Second
+	importReadyReserve = 15 * time.Second
+)
+
+// importLog records each import's size class and duration; tests replace it.
+var importLog = log.Printf
+
+// importBound is the import exchange's bound for a tree of size wire bytes
+// into a run whose tests container started at started (zero when unknown),
+// observed at now. The window cap uses the kubelet's start time, so a node
+// clock behind the controller's shortens it (the run would fail anyway) and
+// one ahead lengthens it by the skew; the caller's own deadline
+// (ReadySeconds-30 from the import's start) still bounds the exchange.
+func importBound(size int, started, now time.Time) time.Duration {
+	bound := importFloor + time.Duration(size/importRate)*time.Second
+	bound = min(max(bound, importFloor), importCeiling)
+	if !started.IsZero() {
+		bound = min(bound, max(started.Add(repositorytests.ReadySeconds*time.Second-importReadyReserve).Sub(now), 0))
+	}
+	return bound
+}
+
+// sizeClass names a size by its power-of-two bucket, a bounded value.
+func sizeClass(size int) string {
+	for _, class := range []struct {
+		limit int
+		name  string
+	}{{1 << 20, "lt1MiB"}, {4 << 20, "lt4MiB"}, {16 << 20, "lt16MiB"}, {64 << 20, "lt64MiB"}} {
+		if size < class.limit {
+			return class.name
+		}
+	}
+	return "ge64MiB"
 }
 
 var testsSteps = regexp.MustCompile(`^((import-before|import-after|ready-after)-)?observe-(uid|request|permission|status|template|phase|container|progress|service)$|^(import-(repeat|encode|before-state|after-state|exit|receipt)|ready-(exit|after-state)|(import|ready)-transfer-(request|permission|timeout|upgrade))$`)
