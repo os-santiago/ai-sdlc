@@ -2991,6 +2991,75 @@ class ToolBudgetRotationTests(RotationHarness):
             stored = json.loads(base64.b64decode(self.cluster()['secrets'][name]['data']['credential.json']))
             self.assertEqual(stored['repository'], HOME, 'the credentials were not re-scoped')
 
+    def test_every_resume_rechecks_the_installation_until_the_installer_ran(self):
+        """CodeRabbit on #1691: an intent that dropped nothing is checked on
+        resume too, before any further phase, while its installer run is
+        still to come; after it, an applied rotation is never stranded."""
+        token = self.planned()['confirm']
+        with ResumeTests.crash_at(self, 'drain', True), self.assertRaises(Crash):
+            self.run_rotation(confirm=token)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'drain')
+        self.assertNotIn('variantCorrection', rotation.read_intent(self.state))
+        self.installed(execution_config(2, 600))
+        with self.assertRaisesRegex(rotation.Refused, r'installed-bound-differs: tools'):
+            self.run_rotation(resume=True, confirm=token)
+        intent = rotation.read_intent(self.state)
+        self.assertEqual(intent['phase'], 'drain')
+        self.assertNotIn('variantCorrection', intent, 'the recheck writes nothing')
+        for name in rotation.CREDENTIALS:
+            stored = json.loads(base64.b64decode(self.cluster()['secrets'][name]['data']['credential.json']))
+            self.assertEqual(stored['repository'], HOME, 'the credentials were not re-scoped')
+        self.assertEqual(self.budget_runs, [])
+        # Restored: the rotation resumes and completes.
+        self.installed(execution_config(4, 600))
+        self.assert_rotated(self.run_rotation(resume=True, confirm=token))
+
+    def test_the_resume_recheck_needs_the_validated_manifest_and_the_planned_variant(self):
+        token = self.planned()['confirm']
+        with ResumeTests.crash_at(self, 'drain', False), self.assertRaises(Crash):
+            self.run_rotation(confirm=token)
+        derive = self.variant
+
+        def widened(target, manifest, home):
+            document, variant = derive(target, manifest, home)
+            return document, variant._replace(options=dict(variant.options, **{'--independent-review': False}))
+        self.variant = widened
+        with self.assertRaisesRegex(rotation.Refused, 'rotation variant changed since the plan'):
+            self.run_rotation(resume=True, confirm=token)
+        self.variant = derive
+        validated = rotation.read_intent(self.state)['completed']['validate']
+        manifest = json.loads(Path(validated['manifestPath']).read_text())
+        manifest['merge']['requiredApprovals'] = 3
+        rotation.write_state(Path(validated['manifestPath']), manifest)
+        with self.assertRaisesRegex(rotation.Refused, 'validated target manifest changed since phase 0'):
+            self.run_rotation(resume=True, confirm=token)
+        self.assertEqual(self.budget_runs, [])
+
+    def test_a_resume_after_the_installer_ran_is_not_rechecked(self):
+        token = self.planned()['confirm']
+        with ResumeTests.crash_at(self, 'verify', False), self.assertRaises(Crash):
+            self.run_rotation(confirm=token)
+        self.assertIn('upgrade', rotation.read_intent(self.state)['completed'])
+        self.installed(execution_config(2, 600))
+        self.assert_rotated(self.run_rotation(resume=True, confirm=token))
+
+    def test_an_omitted_kata_window_without_room_is_refused_at_plan(self):
+        import test_install_rotation
+        upstream = self.root / 'upstream-480.json'
+        upstream.write_text(json.dumps(dict(test_install_rotation.UPSTREAM, callSeconds=480, seconds=300)))
+        self.openshift = openshift_tools_home(runtimeClass='kata', modelUpstream=str(upstream))
+        for key in ('generationToolSeconds', 'generationSeconds'):
+            del self.openshift['install'][key]
+        installed = execution_config(4, 120, 600)
+        config = json.loads(installed['candidate']['configJSON'])
+        config['profile']['callSeconds'] = 480
+        config['model']['Limits'] = {'Calls': 24, 'InputBytes': 4194304, 'OutputBytes': 24 * 262144}
+        config['placement'] = {'RuntimeClass': 'kata'}
+        self.installed({'candidate': {'configJSON': json.dumps(config)}})
+        self.assert_refused(r'cannot be compared .*installed-bound-differs\): A generator tool call of 300 s leaves '
+                            r'no room')
+        self.assertEqual(self.budget_runs, [])
+
     def old_release_intent(self):
         """Reproduce the live I6 state with the pre-#1689 release: its plan
         drops the budget, phases 0-3 pass, and the installer refuses phase 4

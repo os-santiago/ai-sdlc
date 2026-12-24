@@ -770,6 +770,29 @@ def same_variant(variant, intent):
 VARIANT_CORRECTION_ISSUE = 1689
 
 
+def recheck_validated_variant(adapter, intent):
+    """Before a resumed rotation runs another phase, while its installer run
+    is still to come (phase 0 done, phase 5 not): the variant derived again
+    from the validated manifest is still the plan's, and the live
+    installation still holds what it selects (require_immutable_kept). A
+    model upstream document edited during the pause is refused here, before
+    phase 3 re-scopes the credentials or phase 4 runs the installer. Writes
+    nothing. Once the installer run completed, no later phase runs the
+    installer again, so the check would only strand an applied rotation.
+    correct_dropped_immutables makes the same checks for a corrected intent."""
+    plan_ = intent['plan']
+    validated = intent['completed'].get('validate')
+    if validated is None or intent['phase'] == DONE or 'upgrade' in intent['completed']:
+        return
+    manifest = project_install.load(validated['manifestPath'], plan_['target'])
+    if manifest_digest(manifest) != validated['manifestSHA256']:
+        raise Refused('The validated target manifest changed since phase 0')
+    _, variant = adapter.variant(plan_['target'], Path(validated['manifestPath']), plan_['home'])
+    if not same_variant(variant, intent):
+        raise Refused('The rotation variant changed since the plan')
+    require_immutable_kept(adapter, variant.options)
+
+
 def correct_dropped_immutables(adapter, intent):
     """Correct a pre-#1689 intent's variant before it resumes (above). With
     phase 0 done, the variant document is derived again from the validated
@@ -1342,7 +1365,8 @@ def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume
                 raise Refused('The resumed rotation must use the same inputs as its plan')
             if confirm != intent['planDigest']:
                 raise Refused('The plan-digest token does not match the interrupted rotation')
-            correct_dropped_immutables(adapter, intent)
+            if correct_dropped_immutables(adapter, intent) is None:
+                recheck_validated_variant(adapter, intent)
             return execute(adapter, intent, context)
         if resume:
             raise Refused('No interrupted repository rotation to resume')

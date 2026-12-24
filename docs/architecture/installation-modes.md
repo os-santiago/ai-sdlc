@@ -756,8 +756,11 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   `set_tool_budget`) and compared field by field as the installer guard compares them. The options compared are
   the run's effective arguments: the variant's, plus the immutable options passed through as installer arguments
   (a local `-- --model-upstream F`). A model upstream document edited since the installation is therefore refused
-  here, not in phase 4. Phase 0 runs the same check again, so a mismatch stops the rotation before phase 3 re-scopes
-  the credentials. Other installer-run refusals (storage class, model credential, image lock) still surface in
+  here, not in phase 4. An omitted tool window on a Kata sandbox is checked in the installer's order: the computed
+  default's room first, then the recorded window. Phase 0 runs the same check again, and so does every `--resume`
+  whose installer run is still to come (phase 0 done, phase 5 not), so a mismatch stops the rotation before phase 3
+  re-scopes the credentials. After the installer run, no phase runs the installer again, so a resume is not
+  rechecked and an applied rotation is never stranded. Other installer-run refusals (storage class, model credential, image lock) still surface in
   phase 4; the installer has no effect-free preflight mode for them yet, and the storage-class keep refusals are
   not in the table.
   - Phase 0 (validate) changes nothing in the cluster. It checks the target name strictly and against the allowlist:

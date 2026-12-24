@@ -444,8 +444,14 @@ def installed_bound_differences(config, options, platform):
         seconds = tools[1]
         if options.get('--generation-tool-seconds') is None and vm_sandbox_runtime(
                 platform, explicit_class or DEFAULT_RUNTIME_CLASS):
+            # The installer's order: it first renders, and checks the room of,
+            # the computed Kata default, and only then keeps the recorded
+            # window (keep_recorded_tool_seconds). A default without room is
+            # refused there even when the recorded window fits, so here too.
+            seconds = sandbox_tool_seconds(expected['profile'])
+            set_tool_budget(expected['profile'], tools[0], seconds)
             recorded = (installed.get('tools') or {}).get('seconds')
-            seconds = recorded if recorded is not None else sandbox_tool_seconds(expected['profile'])
+            seconds = recorded if recorded is not None else seconds
         set_tool_budget(expected['profile'], tools[0], seconds)
     found = [bound for bound in INSTALLED_BOUNDS if bound_value(config, bound.name) != bound_value(expected, bound.name)]
     if explicit_class is None and installed_runtime_class(config) != DEFAULT_RUNTIME_CLASS:

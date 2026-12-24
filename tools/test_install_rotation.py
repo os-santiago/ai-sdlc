@@ -505,6 +505,53 @@ class ImmutableOptionContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'malformed'):
             candidate_install.installed_bound_differences(installed, self.home(), 'kind')
 
+    def upstream_document(self, **fields):
+        path = Path(self.upstream).with_name('upstream-%d.json' % len(list(Path(self.upstream).parent.iterdir())))
+        path.write_text(json.dumps(dict(UPSTREAM, **fields)))
+        return str(path)
+
+    def test_an_omitted_kata_window_is_checked_in_the_installer_order(self):
+        """CodeRabbit on #1691: the installer first renders the computed Kata
+        default and checks its room, then keeps the recorded window. With
+        maxSeconds 600 and a 480 s call window the default (300 s) has no
+        room, so the installer refuses even though the recorded 120 s fits:
+        the plan check refuses too."""
+        upstream = self.upstream_document(callSeconds=480, seconds=300)
+        recorded = self.render({'--model-upstream': upstream, '--generation-tool-calls': 4,
+                                '--generation-tool-seconds': 120, '--runtime-class': 'kata'}, 'openshift')
+        config = json.loads(recorded['candidate']['configJSON'])
+        self.assertEqual((config['profile']['maxSeconds'], config['profile']['callSeconds'], config['profile']['tools']),
+                         (600, 480, {'calls': 4, 'seconds': 120}))
+        options = {'--model-upstream': upstream, '--generation-tool-calls': 4, '--runtime-class': 'kata'}
+        with self.assertRaisesRegex(ValueError, 'A generator tool call of 300 s leaves no room'):
+            self.render(options, 'openshift')  # the installer run
+        with self.assertRaisesRegex(ValueError, 'A generator tool call of 300 s leaves no room'):
+            candidate_install.installed_bound_differences(config, options, 'openshift')
+        # With room for the default, the recorded window is kept, as the installer keeps it.
+        roomy = self.upstream_document(callSeconds=240, seconds=220)
+        recorded = json.loads(self.render(dict(options, **{'--model-upstream': roomy, '--generation-tool-seconds': 120}),
+                                          'openshift')['candidate']['configJSON'])
+        self.assertEqual(candidate_install.installed_bound_differences(recorded, dict(options, **{'--model-upstream': roomy}),
+                                                                       'openshift'), [])
+
+    def test_the_live_i6_installation_passes(self):
+        """The SNO intent's shape (#1645): 64 steps, a 330 s model call
+        window, 4 tool calls with an explicit 600 s window, within 1800 s;
+        with and without the kata RuntimeClass named."""
+        upstream = self.upstream_document(callSeconds=330, seconds=300)
+        for runtime_class in (None, 'kata'):
+            options = {'--generation-seconds': 1800, '--generation-steps': 64, '--model-upstream': upstream,
+                       '--generation-tool-calls': 4, '--generation-tool-seconds': 600}
+            if runtime_class:
+                options['--runtime-class'] = runtime_class
+            with self.subTest(runtime_class=runtime_class):
+                installed = self.render(options, 'openshift')
+                config = json.loads(installed['candidate']['configJSON'])
+                self.assertEqual((config['profile']['maxSteps'], config['profile']['callSeconds'],
+                                  config['profile']['tools']), (64, 330, {'calls': 4, 'seconds': 600}))
+                self.assertEqual(candidate_install.installed_bound_differences(config, options, 'openshift'), [])
+                self.assertIsNone(self.guard(installed, self.render(options, 'openshift')))
+
     def test_the_rotation_keeps_every_immutable_option(self):
         options = {'--repository': HOME, '--project-manifest': str(HOME_MANIFEST), **{
             flag: value for flag, value in self.home().items()}}
