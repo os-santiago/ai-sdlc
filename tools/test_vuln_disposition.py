@@ -34,9 +34,19 @@ def listing():
 
 
 def run(number_or_body, text=None, module='rest-villains', exit_code=0):
-    advisory, source = disposition.parse_advisory(body(number_or_body) if isinstance(number_or_body, int) else number_or_body)
+    issue = body(number_or_body) if isinstance(number_or_body, int) else number_or_body
+    advisory, source = disposition.parse_advisory(issue)
     return disposition.decide(advisory, source, listing() if text is None else text, repository=REPO, revision=SHA,
-                              module=module, resolver_exit=exit_code)
+                              module=module, resolver_exit=exit_code, unchecked=disposition.unchecked_packages(issue, advisory))
+
+
+def tiny(*lines):
+    return disposition.LIST_HEADER + '\n' + ''.join(f'   {line}\n' for line in lines)
+
+
+def finding(coordinates, fixed, advisory='CVE-2099-0001', installed=None):
+    return (f'> rest-villains: {advisory} high, package {coordinates}' + (f'@{installed}' if installed else '')
+            + f', fixed in {fixed}.')
 
 
 def marker_body(packages, module='rest-villains', advisories=('CVE-2022-42889',)):
@@ -166,6 +176,10 @@ class VersionOrderTests(unittest.TestCase):
         ('33.7.2-jre', '33.7.2-android', None), ('r09', '1.0', None), ('1.0', 'latest', None), (None, '1.0', None),
         # "_" is no separator: _final, _ga and _rc1 are unknown qualifiers, never aliases.
         ('1.0', '1.0_final', None), ('1.0_ga', '1.0', None), ('1.0_rc1', '1.0', None),
+        # Separators before a pre-release qualifier change Maven's order (independent audit of #1739).
+        ('1.0-rc-1', '1.0.rc-1', None), ('1.0-beta-1', '1.0.beta-1', None), ('1.0-alpha-2', '1.0.alpha-2', None),
+        ('1.0-beta.1', '1.0.beta.1', None), ('9.00-rc-1', '9.0.rc-1', None), ('1.0.rc-1', '1.0-rc-1', None),
+        ('1.0-rc-1', '1.0-rc-1', True), ('1.0.Final', '1.0-final', True),
     ]
 
     def test_the_order_table(self):
@@ -289,6 +303,71 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(disposition.AdvisoryError):
                     disposition.decide(advisory, source, listing(), **args)
+
+
+class AuditTests(unittest.TestCase):
+    """The independent audit of #1739 (head 2d6a81fc)."""
+
+    def test_the_separator_case_end_to_end_is_undetermined(self):
+        record = run(finding('g.x:a', '1.0.rc-1'), tiny('g.x:a:jar:1.0-rc-1:compile'))
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'version-order-unknown'))
+
+    def test_a_relocated_package_is_never_component_not_present(self):
+        record = run(finding('mysql:mysql-connector-java', '8.2.0', 'CVE-2023-22102', '8.0.33'),
+                     tiny('com.mysql:mysql-connector-j:jar:8.0.33:runtime -- module com.mysql.cj'))
+        self.assertEqual((record['outcome'], record['justification'], record['reason']),
+                         ('undetermined', None, 'related-package-present'))
+        self.assertEqual(record['packages'][0]['related'], ['com.mysql:mysql-connector-j'])
+        hibernate = run(finding('org.hibernate:hibernate-core', '6.0.0'), tiny('org.hibernate.orm:hibernate-core:jar:6.4.4.Final:compile'))
+        self.assertEqual(hibernate['reason'], 'related-package-present')
+        # The same artifactId in an unrelated group is a possible relocation too.
+        moved = run(finding('com.example:widget', '2.0'), tiny('org.other:widget:jar:1.0:compile'))
+        self.assertEqual((moved['reason'], moved['packages'][0]['related']), ('related-package-present', ['org.other:widget']))
+
+    def test_a_vulnerable_sibling_of_an_absent_package_is_not_hidden(self):
+        # The audit's repro: spring-beans quoted (absent), spring-webmvc 5.3.17 resolved.
+        record = run(body(124), tiny('org.springframework:spring-webmvc:jar:5.3.17:compile'))
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'related-package-present'))
+
+    def test_an_unrelated_listing_keeps_component_not_present(self):
+        self.assertEqual(run(124)['packages'][0].get('related'), None)
+        self.assertEqual(run(finding('org.springframework:spring-beans', '5.3.18'),
+                             tiny('io.quarkus:quarkus-spring-di:jar:3.40.1:compile'))['justification'], 'component_not_present')
+
+    def test_a_package_the_issue_names_but_does_not_quote_is_undetermined(self):
+        self.assertEqual(disposition.unchecked_packages(body(124), disposition.parse_advisory(body(124))[0]), [])
+        self.assertEqual(disposition.unchecked_packages(body(125), disposition.parse_advisory(body(125))[0]), [])
+        text = body(124).replace('## Context', '## Context\n\nAlso see `org.springframework:spring-webmvc`.')
+        record = run(text)
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'unchecked-package'))
+        # URLs, times and interpolation are no coordinates.
+        noise = body(125) + '\nhttps://example.invalid:8443/x at 16:36:48Z, ${script:javascript:1+1}\n'
+        self.assertEqual(run(noise)['justification'], 'vulnerable_code_not_present')
+
+    def test_findings_in_other_shapes_refuse(self):
+        line = finding('org.springframework:spring-webmvc', '5.3.18', 'CVE-2022-22965')
+        for shape in ('- ' + line[2:], '\u00a0' + line, '\uff1e' + line[1:], '* ' + line, '1. ' + line[2:],
+                      '<!--\n' + line + '\n-->', '<!-- ' + line + ' -->',
+                      line.replace('CVE', '\uff23\uff36\uff25').replace('package', '\uff50\uff41\uff43\uff4b\uff41\uff47\uff45')):
+            with self.subTest(shape=shape), self.assertRaises(disposition.AdvisoryError):
+                disposition.parse_advisory(body(124) + '\n' + shape + '\n')
+
+    def test_every_variant_must_be_orderable_and_fixed(self):
+        # all(...) not any(...): a fixed variant next to an unorderable one is undetermined.
+        record = run(finding('g.x:a', '1.10.0'), tiny('g.x:a:jar:1.10.0:compile', 'g.x:a:jar:tests:1.10.0.redhat-00001:test'))
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'version-order-unknown'))
+
+    def test_listing_integrity(self):
+        artifact = 'g.x:a:jar:1.0:compile'
+        self.assertEqual(disposition.parse_listing(tiny(artifact))[0]['artifact'], 'a')
+        for text in ('   ' + artifact + '\n' + disposition.LIST_HEADER + '\n',        # artifact before the header
+                     tiny(artifact) + tiny('g.y:b:jar:1.0:compile')):                  # two headers (an aggregator)
+            with self.subTest(text=text), self.assertRaises(disposition.ListingError):
+                disposition.parse_listing(text)
+
+    def test_the_product_purl_is_lower_case(self):
+        record = dict(run(125), repository='Os-Santiago/Quarkus-Super-Heroes')
+        self.assertEqual(disposition.product_id(record), f'pkg:github/os-santiago/quarkus-super-heroes@{SHA}#rest-villains')
 
 
 class CommandLineTests(unittest.TestCase):

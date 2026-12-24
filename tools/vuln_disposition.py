@@ -15,8 +15,11 @@ The advisory only says what to check. The decision comes from the resolved depen
 output of `maven-dependency-plugin:list` for the module on the base revision, which resolves the
 whole tree (transitive dependencies, BOM imports, parents, exclusions and every scope). Anything
 the check cannot prove ends as `undetermined`, never as not_affected: a failed or truncated
-resolution, a malformed listing, a module mismatch, or a version whose order against the fixed
-version depends on a qualifier (decide_version).
+resolution, a malformed listing, a module mismatch, a version whose order against the fixed
+version depends on a qualifier or a separator (decide_version), an absent package next to a
+possible relocation or sibling (related_artifacts), or a package the issue names but no finding
+states (unchecked_packages). Relocations to unrelated names and shaded copies are invisible to a
+dependency listing; the record claims nothing about them.
 
 Advisory sources (parse_advisory):
 
@@ -50,6 +53,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 
 RESULT_SCHEMA = 'ai-sdlc.dependency-disposition/v1'
 MARKER_PREFIX = '<!-- ai-sdlc-dependency-check: '
@@ -84,9 +88,13 @@ FINDING = re.compile(
     r'(?P<severity>critical|high|medium|low|unknown), package (?P<group>[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}):'
     r'(?P<artifact>[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})(?:@(?P<installed>[0-9][0-9A-Za-z._+-]{0,63}))?, '
     r'fixed in (?P<fixed>[0-9][0-9A-Za-z._+-]{0,63})\.')
-# A quoted line that names an advisory and a package or a fix, in any case or spacing, but does not
-# match FINDING refuses the body, so a near-miss never silently drops a package from the check.
-FINDING_LIKE = re.compile(r'\s*>.*(?:CVE|GHSA).*(?:package|fixed)', re.IGNORECASE | re.ASCII)
+# Any line that names an advisory and a package or a fix (any prefix: a list item, a full-width or
+# NBSP-prefixed quote, after NFKC normalization; any case or spacing) but does not match FINDING
+# refuses the body, so a finding in another shape never silently drops a package from the check.
+FINDING_LIKE = re.compile(r'.*(?:CVE|GHSA).*(?:package|fixed)', re.IGNORECASE | re.ASCII | re.DOTALL)
+# A Maven group:artifact named anywhere in an issue body: a dotted group, an artifact that starts with
+# a letter, and no URL ("https://...") or port. Every one must be a package the advisory checks.
+NAMED_COORDINATE = re.compile(r'(?<![\w.:/@-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):([A-Za-z][A-Za-z0-9_.-]*)(?!//)', re.ASCII)
 
 # One resolved artifact of `maven-dependency-plugin:list -DoutputFile=...`:
 # group:artifact:type[:classifier]:version:scope, then optionally " (optional)" and the JPMS module
@@ -117,6 +125,8 @@ REASONS = frozenset((
     'resolution-too-large',  # the listing exceeds its bound
     'module-mismatch',       # the listing was resolved for another module than the advisory names
     'version-order-unknown', # a resolved version cannot be ordered against the fixed version
+    'related-package-present',  # a named package is absent but a possible relocation or sibling resolves
+    'unchecked-package',     # the issue names a package that no reported finding states
 ))
 
 # Qualifiers Maven orders as the release itself (ComparableVersion aliases of "").
@@ -125,6 +135,9 @@ RELEASE_ALIASES = frozenset(('', 'ga', 'final', 'release'))
 # their one-letter forms followed by a number.
 PRE_RELEASE = re.compile(r'(?:alpha|beta|milestone|rc|cr|snapshot|[abm](?=[0-9]))[0-9._-]*', re.ASCII)
 NUMERIC = re.compile(r'[0-9]+(?:\.[0-9]+)*')
+# Release tails Maven orders as the release itself whatever their separator (checked against
+# ComparableVersion in the differential test).
+RELEASE_TAILS = tuple(sep + alias for sep in ('.', '-') for alias in ('ga', 'final', 'release'))
 
 
 class AdvisoryError(ValueError):
@@ -241,14 +254,21 @@ def parse_findings(body):
     """The advisory of a plain issue's reported finding lines (FINDING), None when it has none, or
     AdvisoryError. Every line must name the same module; a line that looks like a finding but does
     not match the grammar refuses the body."""
-    entries = []
+    entries, hidden = [], False
     for raw in body.split('\n'):
         line = raw.rstrip('\r').strip(' ')
+        opened = hidden  # inside an HTML comment: invisible when rendered
+        if '<!--' in line:
+            hidden = '-->' not in line.rsplit('<!--', 1)[-1]
+        elif hidden and '-->' in line:
+            hidden = False
+        if line.startswith(MARKER_PREFIX):
+            continue  # parse_marker reads the marker line
         match = FINDING.fullmatch(line)
-        if match:
+        if match and not opened:
             entries.append(match)
-        elif FINDING_LIKE.match(line):
-            raise AdvisoryError('a reported finding line does not follow the finding grammar')
+        elif match or FINDING_LIKE.match(unicodedata.normalize('NFKC', line)):
+            raise AdvisoryError('a line names a finding outside the visible finding grammar')
     if not entries:
         return None
     modules = {m['module'].rstrip('/') for m in entries}
@@ -266,6 +286,15 @@ def parse_findings(body):
         ids.setdefault(coordinates, set()).add(m['advisory'])
     return validate_advisory({'ecosystem': 'maven', 'module': modules.pop(),
                               'packages': [dict(p, advisories=sorted(ids[c])) for c, p in packages.items()]})
+
+
+def unchecked_packages(body, advisory):
+    """The group:artifact coordinates an issue body names that the advisory does not check, sorted.
+    A finding that names spring-beans while the issue also names another package of the same
+    advisory must not read as the advisory's disposition."""
+    checked = {p['coordinates'] for p in advisory['packages']}
+    named = {f'{g}:{a.rstrip(".")}' for g, a in NAMED_COORDINATE.findall(unicodedata.normalize('NFKC', body))}
+    return sorted(c for c in named - checked if all(COORDINATE.fullmatch(part) for part in c.split(':')))
 
 
 def parse_advisory(body):
@@ -299,6 +328,9 @@ def parse_listing(text):
         if not line.strip():
             continue
         if line == LIST_HEADER:
+            if header:
+                # An aggregator or appended run; the check binds one listing to one module.
+                raise ListingError('resolution-malformed', 'the dependency listing holds more than one resolver header')
             header = True
             continue
         if line == '   none':
@@ -340,6 +372,10 @@ def _release_rank(qualifier):
     return None
 
 
+def _numeric_text(version):
+    return NUMERIC.match(version).group()
+
+
 def decide_version(resolved, fixed):
     """True when resolved is at or above fixed in Maven's order, False when below, None when the
     order cannot be claimed. Conservative by construction: it compares the numeric release
@@ -364,9 +400,13 @@ def decide_version(resolved, fixed):
         return None
     if r_rank != f_rank:
         return r_rank > f_rank
-    if r_rank == 0:
+    # Equal ranks: Maven tokenizes "1.0-rc-1" and "1.0.rc-1" differently, so the raw tails after
+    # the numeric prefix, separators included, must be identical for an order to be claimed.
+    r_tail = resolved[NUMERIC.match(resolved).end():].lower()
+    f_tail = fixed[NUMERIC.match(fixed).end():].lower()
+    if r_rank == 0 and r_tail in ('', *RELEASE_TAILS) and f_tail in ('', *RELEASE_TAILS):
         return True
-    return True if r_qualifier == f_qualifier else None
+    return True if r_tail == f_tail and len(r_numbers) == len(f_numbers) and _numeric_text(resolved) == _numeric_text(fixed) else None
 
 
 # -- Decision ----------------------------------------------------------------------------------------
@@ -375,12 +415,29 @@ def _digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def decide(advisory, source, listing, *, repository, revision, module, resolver_exit=0):
+def _related_group(a, b):
+    return a == b or a.endswith('.' + b) or b.endswith('.' + a) or a.startswith(b + '.') or b.startswith(a + '.')
+
+
+def related_artifacts(coordinates, artifacts):
+    """Resolved coordinates that could be the named package under another name: the same artifactId
+    in any group (a group relocation such as org.hibernate:hibernate-core to org.hibernate.orm), or
+    the same first artifactId segment in a related group (mysql:mysql-connector-java relocated to
+    com.mysql:mysql-connector-j; spring-webmvc next to an absent spring-beans). Sorted, unique."""
+    group, artifact = coordinates.split(':')
+    stem = artifact.split('-', 1)[0]
+    return sorted({f'{a["group"]}:{a["artifact"]}' for a in artifacts
+                   if (a['group'], a['artifact']) != (group, artifact)
+                   and (a['artifact'] == artifact or (_related_group(a['group'], group) and a['artifact'].split('-', 1)[0] == stem))})
+
+
+def decide(advisory, source, listing, *, repository, revision, module, resolver_exit=0, unchecked=()):
     """The disposition record of advisory against the resolved listing of module at revision.
 
     resolver_exit is the resolver's exit code: anything but 0 is undetermined. The listing must
     have been resolved for the advisory's module; None stands for a listing that exceeded its bound
-    when it was read. The record holds only validated tokens and
+    when it was read. unchecked are packages the issue names that the advisory does not check
+    (unchecked_packages): any makes the result undetermined. The record holds only validated tokens and
     counts."""
     advisory = validate_advisory(advisory)
     if source not in ('marker', 'issue'):
@@ -403,6 +460,8 @@ def decide(advisory, source, listing, *, repository, revision, module, resolver_
             raise ListingError('resolution-failed', 'the resolver did not complete')
         if listing is None:
             raise ListingError('resolution-too-large', 'the dependency listing exceeds its bound')
+        if unchecked:
+            raise ListingError('unchecked-package', 'the issue names a package the advisory does not check')
         artifacts = parse_listing(listing)
     except ListingError as error:
         record['reason'] = error.code
@@ -414,7 +473,10 @@ def decide(advisory, source, listing, *, repository, revision, module, resolver_
         found = sorted({(a['version'], a['scope'], a['type'], a['classifier']) for a in artifacts
                         if a['group'] == group and a['artifact'] == artifact})
         orders = [decide_version(version, package['fixed']) for version, _, _, _ in found]
-        if not found:
+        related = related_artifacts(package['coordinates'], artifacts) if not found else []
+        if related:
+            status = UNKNOWN
+        elif not found:
             status = NOT_PRESENT
         elif any(order is False for order in orders):
             status = VULNERABLE
@@ -423,13 +485,16 @@ def decide(advisory, source, listing, *, repository, revision, module, resolver_
         else:
             status = UNKNOWN
         resolved = [{'version': v, 'scope': s, 'type': t, **({'classifier': c} if c else {})} for v, s, t, c in found]
-        record['packages'].append(dict(package, status=status, resolved=resolved[:MAX_RESOLVED_SHOWN],
-                                       resolvedCount=len(resolved)))
+        entry = dict(package, status=status, resolved=resolved[:MAX_RESOLVED_SHOWN], resolvedCount=len(resolved))
+        if related:
+            entry['related'] = related[:MAX_RESOLVED_SHOWN]
+        record['packages'].append(entry)
     statuses = {p['status'] for p in record['packages']}
     if VULNERABLE in statuses:
         record['outcome'] = AFFECTED
     elif UNKNOWN in statuses:
-        record['reason'] = 'version-order-unknown'
+        record['reason'] = ('related-package-present' if any('related' in p for p in record['packages'])
+                            else 'version-order-unknown')
     elif statuses == {NOT_PRESENT}:
         record.update(outcome=NOT_AFFECTED, justification=COMPONENT_NOT_PRESENT)
     else:
@@ -447,7 +512,7 @@ def _purl(coordinates, version=None):
 def product_id(record):
     """The product of a disposition: the repository at the revision, qualified by the module."""
     module = '' if record['module'] == '.' else '#' + record['module']
-    return f'pkg:github/{record["repository"]}@{record["revision"]}{module}'
+    return f'pkg:github/{record["repository"].lower()}@{record["revision"]}{module}'
 
 
 def _justification(packages):
@@ -593,7 +658,8 @@ def main(argv=None):
     check.add_argument('--out', required=True, help='directory for disposition.json, comment.md and vex.json')
     args = parser.parse_args(argv)
     try:
-        found, source = parse_advisory(_read(args.issue, MAX_BODY_BYTES))
+        body = _read(args.issue, MAX_BODY_BYTES)
+        found, source = parse_advisory(body)
         if args.command == 'advisory':
             print(json.dumps(found and dict(found, source=source), sort_keys=True))
             return 0
@@ -607,7 +673,7 @@ def main(argv=None):
             except Oversized:
                 listing = None  # recorded as undetermined: resolution-too-large
         record = decide(found, source, listing, repository=args.repository, revision=args.revision,
-                        module=args.module, resolver_exit=args.resolver_exit)
+                        module=args.module, resolver_exit=args.resolver_exit, unchecked=unchecked_packages(body, found))
         vex = vex_document(record, args.timestamp)
         comment = render_comment(record)
     except (AdvisoryError, OSError, UnicodeDecodeError) as error:
