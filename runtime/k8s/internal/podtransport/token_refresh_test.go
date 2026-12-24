@@ -101,6 +101,10 @@ func TestClientCarriesTheRotatedProjectedToken(t *testing.T) {
 	if err := os.Remove(path); err != nil || client.bearer() != first {
 		t.Fatal("missing token file", err)
 	}
+	// A file that cannot be read (here a directory) keeps it too.
+	if err := os.Mkdir(path, 0o700); err != nil || client.bearer() != first {
+		t.Fatal("unreadable token file", err)
+	}
 }
 
 // Without a TokenFile the client keeps the provisioned token, as before; a

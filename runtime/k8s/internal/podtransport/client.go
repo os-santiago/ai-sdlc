@@ -5,6 +5,7 @@ package podtransport
 import (
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -126,17 +127,14 @@ func (b bearerSource) current() string {
 		return b.initial
 	}
 	defer f.Close()
-	raw := make([]byte, maxTokenBytes+1)
-	n := 0
-	for n < len(raw) {
-		m, e := f.Read(raw[n:])
-		n += m
-		if e != nil || m == 0 {
-			break
-		}
+	// A read that fails midway keeps the provisioned token: a prefix of the
+	// file is never sent.
+	raw, err := io.ReadAll(io.LimitReader(f, maxTokenBytes+1))
+	if err != nil {
+		return b.initial
 	}
-	token := strings.TrimSpace(string(raw[:n]))
-	if n > maxTokenBytes || len(token) < 32 || !tokenPattern.MatchString(token) {
+	token := strings.TrimSpace(string(raw))
+	if len(raw) > maxTokenBytes || len(token) < 32 || !tokenPattern.MatchString(token) {
 		return b.initial
 	}
 	return token

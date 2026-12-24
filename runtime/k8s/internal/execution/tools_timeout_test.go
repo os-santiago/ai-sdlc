@@ -146,3 +146,48 @@ func TestToolTimeoutAndRefusedAnswerAreLoggedWithoutContent(t *testing.T) {
 		t.Fatal("empty observations", got)
 	}
 }
+
+// An answer that is ready only after the request expired (a slow
+// cancellation) is not published and does not stop the run: the mailbox
+// already answered the generator 504 and removed the request, so the call
+// ended unanswered, as for ErrToolNotPending (#1703 review).
+func TestToolAnswerReadyAfterExpiryEndsTheCallUnanswered(t *testing.T) {
+	lines := captureReadLog(t)
+	request := toolRequest(5, `{"tool":"build_test","target":"rest-villains","diff":""}`)
+	request.ExpiresAt = time.Now().Add(30 * time.Millisecond).UnixMilli()
+	session := &failingPublishSession{fakeToolSession{requests: []modelmailbox.Envelope{request}}}
+	published := false
+	d := &toolDispatch{session: &publishSpy{toolSession: session, published: &published}, window: 600 * time.Second,
+		run: func(context.Context, tektontasks.ToolCall) (tektontasks.ToolResult, error) {
+			time.Sleep(60 * time.Millisecond) // the cancellation outlasts the window
+			return tektontasks.ToolResult{}, &tektontasks.ToolTimeoutError{Deadline: time.Second, Elapsed: time.Second}
+		}}
+	if err := d.poll(context.Background()); err != nil || published || d.previous.Sequence != 5 {
+		t.Fatal("expired answer", err, published, d.previous.Sequence)
+	}
+	got := lines()
+	if len(got) != 2 || got[1] != "generator tool answer expired before publication: sequence=5 status=504" {
+		t.Fatal("log", got)
+	}
+	// A live request is still published (the spy sees the attempt).
+	live := &failingPublishSession{fakeToolSession{requests: []modelmailbox.Envelope{toolRequest(6, `{"tool":"build_test","target":"rest-villains","diff":""}`)}}}
+	d.session = &publishSpy{toolSession: live, published: &published}
+	d.run = func(context.Context, tektontasks.ToolCall) (tektontasks.ToolResult, error) {
+		return tektontasks.ToolResult{}, &tektontasks.ToolTimeoutError{Deadline: time.Second, Elapsed: time.Second}
+	}
+	var stop driveStop
+	if err := d.poll(context.Background()); !errors.As(err, &stop) || stop.stage != "execution-tool-publish" || !published {
+		t.Fatal("live answer not published", err, published)
+	}
+}
+
+// publishSpy records whether a publication was attempted.
+type publishSpy struct {
+	toolSession
+	published *bool
+}
+
+func (p *publishSpy) PublishToolResponse(ctx context.Context, e modelmailbox.Envelope) error {
+	*p.published = true
+	return p.toolSession.PublishToolResponse(ctx, e)
+}

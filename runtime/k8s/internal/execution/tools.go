@@ -141,6 +141,18 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 		status, text = toolFailure(err)
 		passed = false
 	}
+	if !time.Now().Before(time.UnixMilli(request.ExpiresAt)) {
+		// The answer is ready only after the request expired (a slow
+		// cancellation or journal entry): the mailbox already answered the
+		// generator 504 when the window passed and removed the request, so
+		// the call ended unanswered, as for ErrToolNotPending. An expired
+		// envelope cannot be published (it fails validation), and that is
+		// not a publication failure (#1703).
+		readLog("generator tool answer expired before publication: sequence=%d status=%d", request.Sequence, status)
+		d.previous = request
+		d.previous.Payload = append([]byte(nil), request.Payload...)
+		return nil
+	}
 	response := modelmailbox.Envelope{Version: modelmailbox.Version, Kind: "tool-response", Attempt: request.Attempt, PodUID: request.PodUID,
 		Sequence: request.Sequence, RequestSHA256: request.RequestSHA256, ExpiresAt: request.ExpiresAt, Status: status, Payload: toolPayload(text, passed)}
 	if err := d.session.PublishToolResponse(ctx, response); err != nil && !errors.Is(err, podtransport.ErrToolNotPending) {
