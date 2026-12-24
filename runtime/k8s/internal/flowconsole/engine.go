@@ -58,7 +58,7 @@ const (
 var (
 	engineCountKeys = []string{"u", "v", "i", "m", "f", "t", "o", "e", "r", "c", "w", "n"}
 	// engineRunKeys are the counts of an attempt without a valid run.
-	engineRunKeys = []string{"u", "v"}
+	engineRunKeys   = []string{"u", "v"}
 	engineUsageKeys = []string{"p", "c", "x", "b"}
 	engineTimeKeys  = []string{"w", "r", "t"}
 )
