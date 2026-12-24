@@ -1500,7 +1500,13 @@ def _main(argv, stack):
             raise ValueError('Generator tools require plan or local with the candidate or verification profile')
         if not args.tekton_ci:
             raise ValueError('Generator tools run the reviewed Tekton catalog: --generation-tool-calls requires --tekton-ci')
-        if project_manifest is None or not candidate_install.manifest_tools(project_manifest):
+        # A repository rotation's installer run (--rotation-intent, bound to
+        # the live intent by local_gate before any effect) repeats the
+        # installed budget for a target whose manifest may offer no tool:
+        # the budget stays installed (require_unchanged_tool_budget) and
+        # that repository's generations get no tool (#1689).
+        if project_manifest is None or (not candidate_install.manifest_tools(project_manifest)
+                                        and args.rotation_intent is None):
             raise ValueError('Generator tools come from the project manifest: --generation-tool-calls requires --project-manifest '
                              'with a tekton.tools entry on maven-build-test and its tekton.modules (a project manifest requires '
                              'the verification profile; docs/architecture/tekton-task-integration.md#manifest)')
