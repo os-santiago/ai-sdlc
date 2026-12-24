@@ -557,9 +557,11 @@ class ProbeRetryTests(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 2 - SLACK)
 
     def test_a_lost_connection_is_attempted_up_to_the_bound(self):
-        result, _ = self.timed('/reset')
+        result, elapsed = self.timed('/reset')
         self.assertEqual((result['status'], result['errorClass']), ('unavailable', 'connection-failed'))
         self.assertEqual(self.outcomes(result), ['connection-failed'] * probe.PROBE_ATTEMPTS)
+        # Fast failures: the elapsed time is the two backoffs (0.1 s, 0.2 s).
+        self.assertGreaterEqual(elapsed, 0.29)
         self.assertEqual(len(Stub.seen), probe.PROBE_ATTEMPTS)
         result, _ = self.timed('/reset-once')
         self.assertEqual(result['status'], 'reachable')
