@@ -341,7 +341,10 @@ def editable_property(name):
 def analyze_pom(raw):
     """The BOM imports and the dependencies declared with a version in one pom.xml.
 
-    Returns {'imports': [...], 'declared': {'group:artifact', ...}, 'unusable': [reason, ...]}.
+    Returns {'imports': [...], 'declared': {'group:artifact', ...}, 'editable': {...},
+    'unusable': [reason, ...]}.
+    editable holds the declared packages with exactly one versioned declaration, which is in
+    project/dependencies or project/dependencyManagement (not a BOM import).
     An import is usable when no unusable import precedes it, its groupId and artifactId resolve to
     COORDINATE literals, and its version is a VERSION_GRAMMAR literal or exactly "${name}", where
     name is defined once in project/properties with such a literal and is read nowhere else but
@@ -372,7 +375,13 @@ def analyze_pom(raw):
                    if _leaf(d, 'scope', where) == 'import' and _leaf(d, 'type', where) == 'pom'}
     top_managed = {id(d) for d in (_children(managed, 'dependency') if managed is not None else [])
                    if id(d) not in top_imports}
+    direct = _one(root, 'dependencies', where)
+    top_direct = {id(d) for d in (_children(direct, 'dependency') if direct is not None else [])}
     declared, refused = set(), {}
+    # How often each package is declared with a version, and whether one of those is in
+    # project/dependencies or project/dependencyManagement (not a BOM import): the deterministic
+    # Maven update (maven_update) edits only a package declared so exactly once.
+    versioned, top_versioned = {}, set()
     for dependency in root.iter():
         if _local(dependency.tag) != 'dependency':
             continue
@@ -390,6 +399,9 @@ def analyze_pom(raw):
         package = f'{values.get("groupId")}:{values.get("artifactId")}'
         if _one(dependency, 'version', where) is not None:
             declared.add(package)
+            versioned[package] = versioned.get(package, 0) + 1
+            if id(dependency) in top_direct or id(dependency) in top_managed:
+                top_versioned.add(package)
         elif id(dependency) in top_managed:
             # A management entry of the module without a version: the module, not the BOM, owns the key.
             refused.setdefault(package, f'{package} is managed without a version in the manifest')
@@ -479,8 +491,9 @@ def analyze_pom(raw):
         raise PlatformError('The manifest imports too many BOMs')
     for entry in imports:
         del entry['element']
-    return {'imports': imports, 'declared': declared, 'unusable': unusable, 'refused': refused,
-            'exclusions': exclusions, 'imported': imported}
+    editable = {p for p in top_versioned if versioned[p] == 1}
+    return {'imports': imports, 'declared': declared, 'editable': editable, 'unusable': unusable,
+            'refused': refused, 'exclusions': exclusions, 'imported': imported}
 
 
 def _property_readers(root, prop, bom, group, resolve):
@@ -842,8 +855,8 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
                              'installed': entry['version'], 'property': entry['property'], 'plugins': entry['plugins'],
                              'installedManaged': {n: installed[n] for n in sorted(names & set(installed))},
                              'candidates': read})
-            context[manifest] = {'declared': pom['declared'], 'boms': boms, 'unusable': pom['unusable'],
-                                 'refused': refused}
+            context[manifest] = {'declared': pom['declared'], 'editable': pom['editable'], 'boms': boms,
+                                 'unusable': pom['unusable'], 'refused': refused}
             for reason in pom['unusable']:
                 warnings.append(f'{manifest}: platform upgrade skips {reason}')
         except PlatformError as error:

@@ -190,6 +190,21 @@ class OtelOverrideTests(RecordedRepository, unittest.TestCase):
         self.assertTrue(any(OTEL in w and 'an advised override issue covers it' in w for w in result['warnings']))
         self.assertFalse(any(OTEL in w and 'keeps the per-package path' in w for w in result['warnings']))
 
+    def test_the_override_carries_a_maven_update_marker_the_editor_applies(self):
+        import maven_update
+        result, _doc = run_plan()
+        [issue] = overrides(result)
+        expected = {'pipeline': 'ai-sdlc-maven-update', 'module': '.', 'edits': [
+            {'kind': 'bom-import', 'coordinates': OTEL_BOM, 'to': '1.67.0', 'before': BOM}]}
+        self.assertEqual(issue['mavenUpdate'], expected)
+        self.assertEqual(maven_update.parse_marker(issue['body']), expected)
+        # The verifier's own marker is still the only advised-override marker, on its own line.
+        self.assertEqual(issues.parse_advised_override(issue['body'])['version'], '1.67.0')
+        edited = maven_update.apply_edits(pom(), expected).decode()
+        entries = edited.split('<dependencyManagement>', 1)[1]
+        self.assertLess(entries.index('<artifactId>opentelemetry-bom</artifactId>'),
+                        entries.index('<artifactId>quarkus-bom</artifactId>'))
+
     def test_off_by_default_the_plan_is_unchanged(self):
         """Differential: without the policy key, with it disabled, and with prepare given no override
         BOMs, every plan is identical (overrides is empty)."""

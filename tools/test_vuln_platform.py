@@ -99,6 +99,20 @@ class OtelAcceptanceTests(unittest.TestCase):
         self.assertEqual((summary['bom'], summary['from'], summary['to'], summary['armed']),
                          (BOM, '3.32.1', '3.40.2.1', True))
 
+    def test_the_upgrade_carries_a_maven_update_marker_the_editor_applies(self):
+        import maven_update
+        result, _doc = run_plan()
+        upgrade = platform_issues(result)[0]
+        expected = {'pipeline': 'ai-sdlc-maven-update', 'module': '.', 'edits': [
+            {'kind': 'platform', 'coordinates': BOM, 'property': 'quarkus.version', 'from': '3.32.1',
+             'to': '3.40.2.1'}]}
+        self.assertEqual(upgrade['mavenUpdate'], expected)
+        self.assertEqual(maven_update.parse_marker(upgrade['body']), expected)
+        self.assertIn(issues.MAVEN_UPDATE_NOTE, upgrade['body'])
+        edited = maven_update.apply_edits(pom(), expected)
+        self.assertEqual(edited, pom().replace(b'<quarkus.version>3.32.1</quarkus.version>',
+                                               b'<quarkus.version>3.40.2.1</quarkus.version>'))
+
     def test_the_opentelemetry_finding_stays_unarmed_with_a_reason(self):
         result, doc = run_plan()
         otel = by_name(doc, OTEL)
