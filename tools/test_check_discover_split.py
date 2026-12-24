@@ -1,0 +1,142 @@
+"""Tests of the split-suite guard (issue #1708).
+
+The guard runs against the real installer workflow and against mutants of
+it, each written to a fixture repository whose tools directory is the real
+one: a dropped or narrowed pattern, a part behind an if: condition, a part
+discovered twice and a stale repeat entry must each be reported.
+"""
+from pathlib import Path
+import sys
+import tempfile
+import textwrap
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_discover_split as guard  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = '.github/workflows/installer.yml'
+CASE = 'import unittest\n\n\nclass Case(unittest.TestCase):\n    def test_one(self):\n        pass\n'
+
+
+class RealWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (ROOT / WORKFLOW).read_text()
+
+    def findings(self, text):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / 'tools').symlink_to(ROOT / 'tools', target_is_directory=True)
+            (Path(root) / '.github/workflows').mkdir(parents=True)
+            (Path(root) / WORKFLOW).write_text(text)
+            return [(finding.path, finding.message) for finding in guard.check(root)]
+
+    def mutate(self, old, new, count=1):
+        self.assertEqual(self.text.count(old), count, old)
+        return self.text.replace(old, new)
+
+    def test_the_repository_split_is_exact(self):
+        self.assertEqual(guard.check(ROOT), [])
+        self.assertEqual(self.findings(self.text), [])
+
+    def test_a_dropped_pattern_loses_its_files(self):
+        text = self.mutate("          python3 -m unittest discover -s tools -p 'test_in[!s]*install*.py' -v\n", '')
+        self.assertEqual(self.findings(text), [(
+            'tools/test_inventory_remediation_install.py',
+            'matches tools/test_*install*.py but no part of %s runs it' % WORKFLOW)])
+
+    def test_a_narrowed_pattern_loses_the_files_it_no_longer_matches(self):
+        text = self.mutate("-p 'test_install_*.py'", "-p 'test_install_[!r]*.py'")
+        lost = sorted(path for path, message in self.findings(text) if 'no part' in message)
+        self.assertEqual(lost, ['tools/test_install_read_retry.py', 'tools/test_install_repository_drain.py',
+                                'tools/test_install_repository_rotate.py', 'tools/test_install_rotation.py'])
+
+    def test_a_part_under_a_condition_is_reported(self):
+        step = "      - name: Run the installer unit tests (test_install_*.py)\n"
+        for condition in ("        if: github.event_name == 'push'\n", "        if: matrix.shard == 'unit'\n"):
+            with self.subTest(condition=condition):
+                messages = [message for _, message in self.findings(self.mutate(step, step + condition))]
+                self.assertTrue(messages)
+                self.assertTrue(all('runs under an if: condition of a step of job installer-unit' in message
+                                    for message in messages), messages)
+                self.assertIn('tools/test_install_repository_rotate.py runs under an if: condition of a step of '
+                              'job installer-unit; a split part must always run', messages)
+
+    def test_a_job_under_a_condition_is_reported(self):
+        job = '  installer-static:\n    runs-on: ubuntu-latest\n'
+        text = self.mutate(job, job + "    if: github.event_name == 'pull_request'\n")
+        messages = [message for _, message in self.findings(text)]
+        self.assertIn('tools/test_install.py runs under an if: condition of job installer-static; a split part '
+                      'must always run', messages)
+        self.assertFalse([message for message in messages if 'installer-unit' in message])
+
+    def test_a_file_discovered_twice_is_reported(self):
+        line = "          python3 -m unittest discover -s tools -p test_install.py -v\n"
+        found = self.findings(self.mutate(line, line + line.replace('test_install.py', "'test_install_r*.py'")))
+        self.assertEqual(sorted(path for path, _ in found), [
+            'tools/test_install_read_retry.py', 'tools/test_install_repository_drain.py',
+            'tools/test_install_repository_rotate.py', 'tools/test_install_rotation.py'])
+        self.assertTrue(all(message.startswith('runs 2 times in %s' % WORKFLOW) for _, message in found), found)
+
+    def test_a_repeat_entry_that_no_longer_repeats_is_reported(self):
+        text = self.mutate("          python3 -m unittest discover -s tools -p 'test_konflux*.py' -v\n", '')
+        self.assertEqual(self.findings(text), [(
+            'tools/test_konflux_runtime_install.py',
+            'listed in REPEATS but runs 1 time(s) in %s (remove the entry)' % WORKFLOW)])
+
+
+class FixtureTests(unittest.TestCase):
+    def repository(self, root, run, files=('test_a_install.py', 'test_b_install.py')):
+        (Path(root) / 'tools').mkdir()
+        for name in files:
+            (Path(root) / 'tools' / name).write_text(CASE)
+        (Path(root) / '.github/workflows').mkdir(parents=True)
+        (Path(root) / '.github/workflows/w.yml').write_text(textwrap.dedent('''\
+            name: w
+            on:
+              pull_request:
+            jobs:
+              unit:
+                runs-on: ubuntu-latest
+                steps:
+                  - run: |
+            ''') + ''.join('          %s\n' % line for line in run))
+
+    def check(self, root, repeats=None):
+        return [(finding.path, finding.message) for finding in guard.check(
+            root, {'.github/workflows/w.yml': ('tools', 'test_*install*.py')},
+            {} if repeats is None else repeats)]
+
+    def test_module_and_discover_forms_count_alike(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.repository(root, ["python3 -m unittest discover -s tools -p 'test_a*.py'",
+                                   'PYTHONPATH=tools python3 -m unittest test_b_install'])
+            self.assertEqual(self.check(root), [])
+
+    def test_an_unreadable_part_is_a_finding_and_its_files_are_lost(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.repository(root, ["python3 -m unittest discover -s tools -p 'test_a*.py'",
+                                   'python3 -m unittest discover -s tools -p "$PATTERN"'])
+            found = self.check(root)
+            self.assertIn(('tools/test_b_install.py',
+                           'matches tools/test_*install*.py but no part of .github/workflows/w.yml runs it'), found)
+            self.assertTrue([message for path, message in found
+                             if path == '.github/workflows/w.yml' and 'cannot read a test run' in message], found)
+
+    def test_an_empty_suite_and_a_missing_workflow_are_findings(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.repository(root, ['true'], files=())
+            self.assertEqual(self.check(root), [('.github/workflows/w.yml', 'no file matches tools/test_*install*.py')])
+            self.assertEqual([finding.message for finding in guard.check(root, {'missing.yml': ('tools', 'x')}, {})],
+                             ['workflow does not exist'])
+
+    def test_a_repeat_entry_needs_a_reason(self):
+        with tempfile.TemporaryDirectory() as root:
+            line = "python3 -m unittest discover -s tools -p 'test_*install*.py'"
+            self.repository(root, [line, "python3 -m unittest discover -s tools -p 'test_a*.py'"])
+            self.assertEqual(self.check(root, {'.github/workflows/w.yml': {'tools/test_a_install.py': 'cheap'}}), [])
+            self.assertEqual(self.check(root, {'.github/workflows/w.yml': {'tools/test_a_install.py': ' '}}),
+                             [('tools/test_a_install.py', 'repeat entry has no reason')])
+
+
+if __name__ == '__main__':
+    unittest.main()
