@@ -2,8 +2,8 @@
 
 This document extends the [v1 roadmap](roadmap.md) with the long-term delivery
 target, an honest assessment of where ai-sdlc stands against it, and the
-phases that lead there. The v1 milestones (M0 to M5, M3) remain the
-foundation; the phases below build on them.
+phases that lead there. The v1 milestones (M0 to M5) and the v1.1 outer loop
+(M3) remain the foundation; the phases below build on them.
 
 ## Target
 
@@ -41,12 +41,12 @@ flow works end to end in bounded scenarios:
 
 | Evidence | Result |
 |---|---|
-| Evaluation batteries 41 to 47 (2026-11-27) | 62 of 63 issues delivered within two attempts, 54 of 63 on the first attempt |
-| Reference API and UI changes (2026-12-05) | Delivered to production unattended |
-| Multi-issue reference scenario (2026-12-07) | 11 of 11 issues delivered |
-| Simulated vendor advisory, CSAF/VEX ([vulnerability intake](architecture/vulnerability-intake.md)) | From advisory intake to production in 28 minutes |
-| Adoption scenarios (2026-12-08) | A bug fix and a dependency upgrade delivered |
-| Single-node OpenShift, first run with engine telemetry (2026-12-24) | Delivered to production after one review repair; two earlier generations lost to the environment |
+| [Evaluation batteries 41 to 46](evidence/2026-11-26-claude-cli-agent-experiment.md) (2026-11-27, two sample repositories) | 57 of 58 issues delivered within two attempts, 49 of 58 on the first attempt |
+| Reference API and UI changes (2026-12-05, quarkus-super-heroes [#23](https://github.com/os-santiago/quarkus-super-heroes/issues/23) and [#21](https://github.com/os-santiago/quarkus-super-heroes/issues/21)) | Delivered to production unattended |
+| Reference endpoint with persistence and tests (2026-12-07, [#27](https://github.com/os-santiago/quarkus-super-heroes/issues/27)) | Delivered |
+| Simulated vendor advisory, CSAF/VEX ([vulnerability intake](architecture/vulnerability-intake.md), 2026-12-07, [#31](https://github.com/os-santiago/quarkus-super-heroes/issues/31)) | Fix merged 23 minutes after the intake filed the issue; main-branch pipeline green about 30 minutes after it |
+| Adoption scenarios (2026-12-08, [#33](https://github.com/os-santiago/quarkus-super-heroes/issues/33) and [#35](https://github.com/os-santiago/quarkus-super-heroes/issues/35)) | A bug fix and a dependency upgrade delivered |
+| Single-node OpenShift, first run with engine telemetry (2026-12-24, [#120](https://github.com/os-santiago/quarkus-super-heroes/issues/120)) | Delivered, after at least one generation was lost to the environment ([#1703](https://github.com/os-santiago/ai-sdlc/issues/1703)) |
 
 On a five-stage scale, ai-sdlc is between stages 2 and 3:
 
@@ -64,28 +64,29 @@ On a five-stage scale, ai-sdlc is between stages 2 and 3:
    failures came from the environment, not from the model's ability to solve
    the task:
    - model provider throttling (HTTP 429 and 502);
-   - a long-running worker holding an expired service account token
+   - a generator build tool call that timed out although its build had
+     passed, which discarded the generation
      ([#1703](https://github.com/os-santiago/ai-sdlc/issues/1703));
-   - model service addresses that drift outside an egress allowlist;
+   - model service addresses that drift outside an egress allowlist
+     ([#1264](https://github.com/os-santiago/ai-sdlc/issues/1264));
    - a model availability probe that failed on one slow response
      ([#1696](https://github.com/os-santiago/ai-sdlc/issues/1696));
    - CI jobs running at their time limit
      ([#1708](https://github.com/os-santiago/ai-sdlc/issues/1708)).
-2. **First-attempt yield is falling even where final delivery holds.** Repairs
+2. **First-attempt yield lags final delivery.** Repairs
    recover the change, but each lost generation costs time and tokens.
 3. **Cost was not measurable until now, and the first measurement is
    incomplete.** Engine self-reported usage is well below the gateway's counts
    ([#1704](https://github.com/os-santiago/ai-sdlc/issues/1704)), and attempts
    stopped by the launcher were invisible until
    [#1702](https://github.com/os-santiago/ai-sdlc/issues/1702).
-4. **Independent review finds real defects on almost every change.** The
-   quality of the change author, not the gate, limits throughput.
-5. **Deterministic mechanisms beat generative ones where both apply.** Pins,
+4. **Deterministic mechanisms beat generative ones where both apply.** Pins,
    lock files and structured editors (for example, the Maven update path) are
    more reliable than a model edit. Generative AI is reserved for changes that
    need it.
-6. **Delivery has been single-repository.** Sequential repository rotation
-   works ([#1645](https://github.com/os-santiago/ai-sdlc/issues/1645));
+5. **Delivery has been single-repository.** The first sequential repository
+   rotation steps have landed
+   ([epic #1639](https://github.com/os-santiago/ai-sdlc/issues/1639));
    parallel multi-repository delivery is still ahead.
 
 ## Phases
@@ -116,7 +117,8 @@ the environment. Phase D follows Phase C.
   Phase C, so the battery measures remediation from its first run.
 - **Recurring regression battery** on the single-node OpenShift test bed,
   built on the evaluation kit (M4)
-  ([#1622](https://github.com/os-santiago/ai-sdlc/issues/1622), then
+  ([#1645](https://github.com/os-santiago/ai-sdlc/issues/1645), which
+  supersedes [#1622](https://github.com/os-santiago/ai-sdlc/issues/1622), then
   [#1624](https://github.com/os-santiago/ai-sdlc/issues/1624)). It reports per
   cell:
   - autonomous delivery rate;
