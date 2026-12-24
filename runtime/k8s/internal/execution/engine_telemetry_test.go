@@ -469,3 +469,142 @@ func TestATimedOutReadIsStoredAsNoRecord(t *testing.T) {
 		t.Fatalf("stored %v %+v", ok, row)
 	}
 }
+
+// Every attempt whose worker started gets an engine row (issue #1702), from
+// the launcher's own knowledge: a model call stop that ends before the
+// worker's exit is observed stores an unavailable stopped-before-exit row
+// without a record, runs or counts; one whose exit was observed stores that
+// exit's self-report record (a launcher-stopped run's no-line record, or
+// no-record when none can be read). The run's stop is the same either way.
+func TestEveryStartedAttemptGetsAnEngineRow(t *testing.T) {
+	modelFailurePoll = 5 * time.Millisecond
+	t.Cleanup(func() { modelFailurePoll = 500 * time.Millisecond })
+	noLine := &enginetelemetry.Record{}
+	noLine.Add(enginetelemetry.Run{Status: enginetelemetry.StatusUnavailable, Reason: enginetelemetry.ReasonNoLine, ElapsedMs: 1000})
+	cases := []struct {
+		scenario, reason string
+		workerExit, runs int
+		reports          int
+		record           *enginetelemetry.Record
+	}{
+		{"stop-refused", store.EngineMetricsStoppedBeforeExit, 0, 0, 0, noLine},
+		{"never-exits", store.EngineMetricsStoppedBeforeExit, 0, 0, 0, noLine},
+		{"other-exit", store.EngineMetricsNoRecord, 124, 0, 1, nil},
+		{"observation-failed", enginetelemetry.ReasonNoLine, int(candidate.ModelFailureExitCode), 1, 1, noLine},
+	}
+	for _, c := range cases {
+		t.Run(c.scenario, func(t *testing.T) {
+			f, l, _, raw, pod := exitedWorkerFixture(t)
+			candidatePrivileges(t, f.preparationFixture.fixture)
+			failedModelCall(t, f)
+			end := &reportingEnd{fakeEnd: &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: candidate.ModelFailureExitCode, raw: raw}, record: c.record}
+			switch c.scenario {
+			case "stop-refused":
+				end.stopErr = errors.New("helper refused")
+			case "never-exits":
+				end.running = true
+				modelFailureStopBound = 50 * time.Millisecond
+				t.Cleanup(func() { modelFailureStopBound = 30 * time.Second })
+			case "other-exit":
+				end.code = 124
+			case "observation-failed":
+				end.observeErr = errors.New("observation failed")
+			}
+			stage := "model-provider"
+			_, err := finishAfterModelFailure(context.Background(), f.db, l, end, modelFailureStop(), &stage)
+			if !isModelFailureStop(err) || end.exports != 0 {
+				t.Fatal("the stop changed", err)
+			}
+			if _, ok := readEngineRow(t, f); ok {
+				t.Fatal("a row before the fallback")
+			}
+			// RunController's deferred fallback, twice: one row at most.
+			for range 2 {
+				recordEngineFallback(context.Background(), f.db, l, end, claimDeadline(context.Background(), l))
+			}
+			row, ok := readEngineRow(t, f)
+			if !ok || end.reports != c.reports || row.status != "unavailable" || row.reason != c.reason || row.workerExit != c.workerExit || row.runs != c.runs || row.validRuns != 0 ||
+				row.modelCalls != 0 || row.launcher != "none" || row.agreement != "unknown" || row.hasRecord != (c.reason != store.EngineMetricsStoppedBeforeExit && c.reason != store.EngineMetricsNoRecord) || !row.selfReported {
+				t.Fatalf("stored %v %+v (reports %d)", ok, row, end.reports)
+			}
+			if f.Count(t, `SELECT count(*) FROM execution_engine_metrics`) != 1 || f.Count(t, `SELECT count(*) FROM execution_candidates`) != 0 {
+				t.Fatal("durable state")
+			}
+		})
+	}
+}
+
+// An attempt that already stored its row gets no second one from the
+// fallback, and the fallback needs the same room as any engine row.
+func TestTheEngineFallbackNeverAddsASecondRowOrRunsWithoutRoom(t *testing.T) {
+	f, l, _, raw, pod := exitedWorkerFixture(t)
+	candidatePrivileges(t, f.preparationFixture.fixture)
+	end := &reportingEnd{fakeEnd: &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), raw: raw}, record: engineRecord(t, nil)}
+	recordEngineFallback(context.Background(), f.db, l, end, time.Now().Add(engineTelemetryRoom-100*time.Millisecond))
+	if _, ok := readEngineRow(t, f); ok || end.reports != 0 {
+		t.Fatal("a fallback row without room")
+	}
+	stage := "execution"
+	if _, err := finishGeneration(context.Background(), f.db, l, end, nil, &stage); err != nil {
+		t.Fatal(err)
+	}
+	recordEngineFallback(context.Background(), f.db, l, end, claimDeadline(context.Background(), l))
+	row, ok := readEngineRow(t, f)
+	if !ok || end.reports != 1 || row.status != "valid" || f.Count(t, `SELECT count(*) FROM execution_engine_metrics`) != 1 {
+		t.Fatalf("stored %v %+v (reports %d)", ok, row, end.reports)
+	}
+}
+
+// A stopped-before-exit row is exactly that: the store and the table refuse
+// one with a record, an exit code, runs or counts.
+func TestAStoppedBeforeExitRowCarriesNothing(t *testing.T) {
+	f, l, _, _, _ := exitedWorkerFixture(t)
+	candidatePrivileges(t, f.preparationFixture.fixture)
+	ctx := context.Background()
+	bad := []store.EngineMetrics{
+		{WorkerExitCode: 27, Metrics: store.StoppedBeforeExitMetrics()},
+		{Metrics: store.StoppedBeforeExitMetrics(), Record: &enginetelemetry.Record{}},
+	}
+	withRuns := store.StoppedBeforeExitMetrics()
+	withRuns.Runs = 1
+	withCounts := store.StoppedBeforeExitMetrics()
+	withCounts.ModelCalls = 15
+	bad = append(bad, store.EngineMetrics{Metrics: withRuns}, store.EngineMetrics{Metrics: withCounts})
+	for i, e := range bad {
+		if l.db.RecordEngineMetrics(ctx, l.durable, e) == nil {
+			t.Fatal("stored a stopped-before-exit row that carries data", i)
+		}
+	}
+	for _, column := range []string{"worker_exit_code=27", "runs=1", "model_calls=15", "prompt_tokens=1", "launcher_budget='steps'"} {
+		if _, err := f.Admin.Pool.Exec(`INSERT INTO execution_engine_metrics(request_id,pod_uid,worker_exit_code,status,reason,runs,valid_runs,engine_version,engine_revision,
+ exit_kind,budget_kind,launcher_budget,budget_agreement,no_change_cause,error_class,iterations,model_calls,failed_model_calls,tool_calls,tool_ok,tool_errors,
+ tool_refused,mcp_calls,refused_writes,prompt_tokens,completion_tokens,cached_tokens,model_wait_ms,run_ms,total_ms,max_request_bytes,files_written,tools,rewrites)
+ SELECT request_id,pod_uid,0,'unavailable','stopped-before-exit',0,0,'','','','','none','unknown','','',0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}','{}'
+ FROM execution_lifecycles WHERE request_id=$1`, l.durable.Claim.ID); err != nil {
+			t.Fatal("the plain stopped-before-exit row was refused", err)
+		}
+		if _, err := f.Admin.Pool.Exec(`DELETE FROM execution_engine_metrics`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Admin.Pool.Exec(`INSERT INTO execution_engine_metrics(request_id,pod_uid,worker_exit_code,status,reason,runs,valid_runs,engine_version,engine_revision,
+ exit_kind,budget_kind,launcher_budget,budget_agreement,no_change_cause,error_class,iterations,model_calls,failed_model_calls,tool_calls,tool_ok,tool_errors,
+ tool_refused,mcp_calls,refused_writes,prompt_tokens,completion_tokens,cached_tokens,model_wait_ms,run_ms,total_ms,max_request_bytes,files_written,tools,rewrites)
+ SELECT request_id,pod_uid,0,'unavailable','stopped-before-exit',0,0,'','','','','none','unknown','','',0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}','{}'
+ FROM execution_lifecycles WHERE request_id=$1`, l.durable.Claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Admin.Pool.Exec(`UPDATE execution_engine_metrics SET ` + column); err == nil {
+			t.Fatal("the table admitted a stopped-before-exit row with", column)
+		}
+		if _, err := f.Admin.Pool.Exec(`DELETE FROM execution_engine_metrics`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.Admin.Pool.Exec(`INSERT INTO execution_engine_metrics(request_id,pod_uid,worker_exit_code,status,reason,runs,valid_runs,engine_version,engine_revision,
+ exit_kind,budget_kind,launcher_budget,budget_agreement,no_change_cause,error_class,iterations,model_calls,failed_model_calls,tool_calls,tool_ok,tool_errors,
+ tool_refused,mcp_calls,refused_writes,prompt_tokens,completion_tokens,cached_tokens,model_wait_ms,run_ms,total_ms,max_request_bytes,files_written,tools,rewrites,record)
+ SELECT request_id,pod_uid,0,'unavailable','stopped-before-exit',0,0,'','','','','none','unknown','','',0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}','{}','{}'
+ FROM execution_lifecycles WHERE request_id=$1`, l.durable.Claim.ID); err == nil {
+		t.Fatal("the table admitted a stopped-before-exit row with a record")
+	}
+}

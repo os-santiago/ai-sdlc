@@ -253,6 +253,7 @@
     "issues": 11,
     "issuesWithEngine": 0,
     "attempts": 0,
+    "attemptsWithoutTelemetry": 0,
     "refusedBlocks": 0,
     "metrics": {
       "firstPassVerification": {
@@ -296,6 +297,7 @@
         "revision": "none",
         "issues": 11,
         "attempts": 0,
+        "attemptsWithoutTelemetry": 0,
         "metrics": {
           "firstPassVerification": {
             "unit": "issue",
@@ -1415,7 +1417,7 @@
     {
       "kind": "factory",
       "name": "battery-29-partial-factory.json",
-      "sha256": "sha256:e017c64ccb32aa51f98a05168d066a9b1eb6cf34b29f03143d39896a08816041",
+      "sha256": "sha256:1da8bc9cbbf83db7f2a4d5259fa94e3f4cf72666293bcd870bc261ec9bdf6fac",
       "now": "2026-11-25T16:10:00Z",
       "events": 592,
       "truncated": false,

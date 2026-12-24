@@ -117,6 +117,17 @@ class Paced(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class ModuleClock:
+    """Stands in for the time module inside one module: its own monotonic
+    and sleep, every other attribute the real module's."""
+
+    def __init__(self, monotonic, sleep):
+        self.monotonic, self.sleep = monotonic, sleep
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class ProbeRetryTests(unittest.TestCase):
     """The probe's retry waits are recorded, never slept for real here, and
     never counted in its seconds."""
@@ -136,9 +147,13 @@ class ProbeRetryTests(unittest.TestCase):
     def setUp(self):
         Paced.failures, Paced.seen, Paced.streamed_only, self.waits = [], [], False, []
         self.offset = [0.0]
-        real = probe.time.monotonic
-        for patcher in (patch.object(probe.upstream_policy.time, 'monotonic', lambda: real() + self.offset[0]),
-                        patch.object(probe.upstream_policy.time, 'sleep', side_effect=self.wait)):
+        real = time.monotonic
+        # Only the probe and the gateway policy see the paced clock: patching
+        # the time module itself also recorded the sleeps of other threads,
+        # such as a stub handler another test module left dripping (#1708).
+        clock = ModuleClock(lambda: real() + self.offset[0], self.wait)
+        for module in (probe, probe.upstream_policy):
+            patcher = patch.object(module, 'time', clock)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -157,6 +172,30 @@ class ProbeRetryTests(unittest.TestCase):
         # 4 s passed on the probe's clock, but its seconds exclude the wait.
         self.assertLess(result['seconds'], 1)
         self.assertEqual([path for path, _ in Paced.seen], ['/oai/v1/chat/completions'] * 3)
+
+    def test_a_sleep_in_another_thread_is_neither_recorded_nor_skipped(self):
+        # Issue #1708: the probe tests' /drip handler keeps sleeping in its own
+        # thread after its test ends; those sleeps are not the probe's waits.
+        stop, first, slept = threading.Event(), threading.Event(), []
+        self.addCleanup(stop.set)
+
+        def other():
+            while not stop.is_set():
+                started = time.perf_counter()
+                time.sleep(0.01)
+                slept.append(time.perf_counter() - started)
+                first.set()
+        thread = threading.Thread(target=other, daemon=True)
+        thread.start()
+        self.assertTrue(first.wait(5))
+        Paced.failures = [(429, {'Retry-After': '4'})]
+        result = probe.probe(self.upstream())
+        stop.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual((result['status'], result.get('retries'), self.waits), ('reachable', 1, [4]))
+        self.assertTrue(slept)
+        self.assertGreaterEqual(min(slept), 0.009)  # really slept, not skipped by the probe's patch
 
     def test_a_passing_502_or_504_on_the_streamed_request_is_retried(self):
         Paced.failures, Paced.streamed_only = [(502, {}), (504, {})], True

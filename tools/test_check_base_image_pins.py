@@ -79,6 +79,17 @@ class Repo(unittest.TestCase):
             if '/' not in name and name in ('node', 'golang', 'eclipse-temurin'):
                 self.assertIn(('library/' + name, types), rules, name)
 
+    def test_dependabot_npm_ignores_typescript_majors(self):
+        # TypeScript majors change compiler defaults (#1712): every npm entry
+        # must ignore them, like the Node-major rule for images.
+        text = (ROOT / '.github/dependabot.yml').read_text()
+        entries = re.split(r'^  - (?=package-ecosystem:)', text, flags=re.M)[1:]
+        npm = [entry for entry in entries if re.match(r'package-ecosystem:\s*npm\s*$', entry, re.M)]
+        self.assertTrue(npm, 'dependabot.yml has no npm entry')
+        for entry in npm:
+            rules = re.findall(r'- dependency-name:\s*(\S+)\s*\n\s*update-types:\s*(\[[^\]]*\])', entry)
+            self.assertIn(('typescript', '["version-update:semver-major"]'), rules, entry.splitlines()[1])
+
 
 class Rules(unittest.TestCase):
     def test_accepted_pins(self):

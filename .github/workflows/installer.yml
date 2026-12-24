@@ -8,14 +8,62 @@ on:
 permissions:
   contents: read
 jobs:
-  helm-kind:
+  # The installer unit tests, the static boundary checks and the kind
+  # installation run as three jobs in parallel (issue #1708): in one job they
+  # took 21-25 min and were cancelled at its 25 min limit. Every file matching
+  # test_*install*.py runs exactly once in this workflow, unconditionally;
+  # tools/check_discover_split.py (actionlint workflow) enforces it.
+  installer-unit:
     runs-on: ubuntu-latest
+    # About 9 min of tests observed (test_install_repository_rotate.py alone
+    # about 7.6 min); the limits leave room for a runner 1.5x slower.
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
         run: python3 tools/ci_docker_hub_mirror.py
       - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the installer unit tests (test_install_*.py)
+        timeout-minutes: 20
+        env:
+          # The installation-mode contract tests (test_install_modes_contract.py,
+          # epic #1597) fail instead of skipping without helm.
+          AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'
+        run: |
+          python3 -m unittest discover -s tools -p 'test_install_*.py' -v
+      - name: Run the model probe tests before the hosted ones in one process (issue #1708)
+        # The discovery above runs hosted first; this order once failed 6 of 6
+        # because a probe stub thread outlived its test. Class names run part
+        # of each file, so check_discover_split.py does not count them.
+        timeout-minutes: 5
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_model_probe.ProbeTests test_install_model_hosted.ProbeRetryTests -v
+  installer-static:
+    runs-on: ubuntu-latest
+    # About 6 min of tests observed.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
         run: |
           ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
           python3 -m venv "$RUNNER_TEMP/installer-venv"
@@ -29,13 +77,18 @@ jobs:
               output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
           PY
       - name: Validate installer boundaries and Helm resources
+        timeout-minutes: 15
         env:
           # The installation-mode contract tests (test_install_modes_contract.py,
           # epic #1597) fail instead of skipping without helm.
           AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'
         run: |
           node --test tools/test_offline_probe.js
-          python3 -m unittest discover -s tools -p 'test_*install*.py' -v
+          # The other installer unit tests: test_*install*.py not under test_install_*.py.
+          python3 -m unittest discover -s tools -p 'test_[!i]*install*.py' -v
+          python3 -m unittest discover -s tools -p 'test_in[!s]*install*.py' -v
+          python3 -m unittest discover -s tools -p test_install.py -v
+          python3 -m unittest discover -s tools -p 'test_installer*.py' -v
           python3 -m unittest discover -s tools -p 'test_runtime_upgrade*.py' -v
           python3 -m unittest discover -s tools -p 'test_upgrade_*.py' -v
           python3 -m unittest discover -s tools -p test_model_upstream_runtime_upgrade.py -v
@@ -73,7 +126,32 @@ jobs:
           python3 -m unittest discover -s tools -p test_openshift_restricted_render.py -v
           # Requests/limits, read-only root filesystem and disruption budgets (static; #1141 O12).
           python3 -m unittest discover -s tools -p test_workload_hardening.py -v
+  helm-kind:
+    runs-on: ubuntu-latest
+    # About 6.5 min observed for the kind installation and its checks.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
       - name: Install and reconcile the same local desired state twice
+        # about 4-5 min observed; each install.sh local is bounded at 10 min.
+        timeout-minutes: 20
         run: |
           sudo ./install.sh host --configure-host
           python3 - <<'PY'
@@ -96,6 +174,7 @@ jobs:
         # own; every OpenShift pod template is dry-run, nothing is persisted, and the
         # namespace and policy are deleted afterwards (docs/operations/openshift.md).
         # SIGINT on timeout raises KeyboardInterrupt, so that cleanup still runs.
+        timeout-minutes: 7
         env:
           AI_SDLC_OPENSHIFT_EMULATION_REQUIRED: '1'
           AI_SDLC_OPENSHIFT_EMULATION_CONTEXT: kind-ai-sdlc
@@ -103,10 +182,12 @@ jobs:
           AI_SDLC_OPENSHIFT_EMULATION_KUBECONFIG="$HOME/.local/state/ai-sdlc/ai-sdlc/kubeconfig" \
             timeout -s INT 300 python3 -m unittest discover -s tools -p test_openshift_restricted_render.py -k ServerDryRunTests -v
       - name: Verify original foundation resources through the Kubernetes API
+        timeout-minutes: 5
         run: |
           python3 tools/verify_build_foundation_resources.py --cluster ai-sdlc \
             --output "$RUNNER_TEMP/build-foundation-resources"
       - name: Verify browser residual-work denial on the owned kind cluster
+        timeout-minutes: 7
         run: |
           python3 - <<'PY'
           import json, os, pathlib, subprocess, sys
@@ -136,6 +217,7 @@ jobs:
           path: ${{ runner.temp }}/build-foundation-resources/
           retention-days: 14
       - name: Verify and reconcile the offline executor runtime
+        timeout-minutes: 10
         run: |
           ./install.sh sandbox --config "$RUNNER_TEMP/local-install.json"
           ./install.sh sandbox --config "$RUNNER_TEMP/local-install.json"

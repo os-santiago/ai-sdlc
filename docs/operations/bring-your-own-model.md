@@ -365,7 +365,7 @@ network.
 | `callSeconds` | max(60, `seconds` + 20) to 600 (default 330) | The generator's window per call. |
 | `reviewCallSeconds` | 60 to 180 (default 170) | The reviewer's window per call. |
 | Transient failures | Retried inside the same call while its retry window lasts (`modelGateway.retryWindowSeconds`, default 60 s of waiting, 0 to 600, 0 turns it off) and at least 30 s of its budget remain after the wait | Applies to 429, 502, 503, 504, 529 and connection failures (refused or reset, DNS, timeout). The waits are about 2, 5, 10, 20 and then 30 s with jitter (a 429's first wait is 2-5 s), the last one cut to the window's end, so a bridge outage of about a minute and a token-paced provider's 10-15 s pause are waited out. A `Retry-After` is a lower bound for the wait; one longer than what is left of the window or the budget is not waited. A call that still fails with 429 stops as `model-provider-rate-limited`, which the flow console and the stop comment name. 401, 403 and 404 are never retried, and neither is a 400, except the size-bound 400 in the row above. The gateways' startup benchmark retries each of its calls the same way, and times only the attempt that answered: the waits never inflate the derived timeout. Its profile records them (`transientRetries`, `retryWaitSeconds`). |
-| Transient failures at install | The same statuses, `Retry-After` lower bound, backoff and retry window, while at least 5 s of the probe's 30-second window remain after the wait | The preflight probe retries a 429, 502, 503, 504 or 529 answer like the gateways do; a connection failure is reported at once, so a wrong address is named without waiting. The reported `seconds` excludes the waits; `retries` and `retryWaitSeconds` record them. |
+| Transient failures at install | The same statuses, `Retry-After` lower bound, backoff and retry window, while at least 5 s of the probe's 30-second window remain after the wait | The preflight probe retries a 429, 502, 503, 504 or 529 answer like the gateways do. A refused connection, a name that does not resolve and a TLS failure are reported at once, so a wrong address is named without waiting; a timeout or a lost connection is attempted again inside the window, up to 3 attempts ([bounded retry](model-gateway-adapters.md#model-upstream-availability), #1696). The reported `seconds` excludes the waits; `retries` and `retryWaitSeconds` record them. |
 
 ## Verify
 
@@ -374,7 +374,8 @@ network.
 
    ```json
    "modelUpstream": {"url": "https://models.example.com/v1/chat/completions", "model": "team-model",
-                     "probe": "before-chart", "seconds": 30, "credential": "model-credential-file"}
+                     "probe": "before-chart", "seconds": 30, "attempts": 3,
+                     "credential": "model-credential-file"}
    ```
 
 2. **Preflight probe.** Before it changes the installation, `./install.sh

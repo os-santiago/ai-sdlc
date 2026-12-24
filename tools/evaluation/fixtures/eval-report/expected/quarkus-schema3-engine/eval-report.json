@@ -264,6 +264,7 @@
     "issues": 4,
     "issuesWithEngine": 3,
     "attempts": 6,
+    "attemptsWithoutTelemetry": 2,
     "refusedBlocks": 0,
     "metrics": {
       "firstPassVerification": {
@@ -307,6 +308,7 @@
         "revision": "86badd578a73",
         "issues": 2,
         "attempts": 3,
+        "attemptsWithoutTelemetry": 1,
         "metrics": {
           "firstPassVerification": {
             "unit": "issue",
@@ -349,6 +351,7 @@
         "revision": "mixed",
         "issues": 1,
         "attempts": 3,
+        "attemptsWithoutTelemetry": 1,
         "metrics": {
           "firstPassVerification": {
             "unit": "issue",
@@ -391,6 +394,7 @@
         "revision": "none",
         "issues": 1,
         "attempts": 0,
+        "attemptsWithoutTelemetry": 0,
         "metrics": {
           "firstPassVerification": {
             "unit": "issue",
@@ -567,6 +571,7 @@
           "modelWaitMs": 240000,
           "engineMs": 50000,
           "maxRequestBytes": 52000,
+          "withoutTelemetry": 0,
           "withoutCounts": 0,
           "withoutUsage": 0,
           "partialUsage": 0,
@@ -583,6 +588,8 @@
             "budgetKind": "steps",
             "launcherBudget": "steps",
             "budgetAgreement": "agree",
+            "telemetry": true,
+            "launcherEnd": null,
             "runs": 1,
             "validRuns": 1,
             "steps": 30,
@@ -747,6 +754,7 @@
           "modelWaitMs": 350000,
           "engineMs": 100000,
           "maxRequestBytes": 47000,
+          "withoutTelemetry": 1,
           "withoutCounts": 1,
           "withoutUsage": 1,
           "partialUsage": 1,
@@ -763,6 +771,8 @@
             "budgetKind": null,
             "launcherBudget": "none",
             "budgetAgreement": "unknown",
+            "telemetry": false,
+            "launcherEnd": null,
             "runs": 1,
             "validRuns": 0,
             "steps": null,
@@ -799,6 +809,8 @@
             "budgetKind": "none",
             "launcherBudget": "none",
             "budgetAgreement": "agree",
+            "telemetry": true,
+            "launcherEnd": null,
             "runs": 1,
             "validRuns": 1,
             "steps": 12,
@@ -835,6 +847,8 @@
             "budgetKind": null,
             "launcherBudget": "none",
             "budgetAgreement": "unknown",
+            "telemetry": true,
+            "launcherEnd": null,
             "runs": 2,
             "validRuns": 1,
             "steps": 8,
@@ -988,6 +1002,7 @@
           "modelWaitMs": 380000,
           "engineMs": 140000,
           "maxRequestBytes": 48000,
+          "withoutTelemetry": 1,
           "withoutCounts": 1,
           "withoutUsage": 1,
           "partialUsage": 0,
@@ -1004,6 +1019,8 @@
             "budgetKind": null,
             "launcherBudget": "none",
             "budgetAgreement": "unknown",
+            "telemetry": false,
+            "launcherEnd": null,
             "runs": 0,
             "validRuns": 0,
             "steps": null,
@@ -1040,6 +1057,8 @@
             "budgetKind": "none",
             "launcherBudget": "none",
             "budgetAgreement": "agree",
+            "telemetry": true,
+            "launcherEnd": null,
             "runs": 1,
             "validRuns": 1,
             "steps": 22,
@@ -1219,7 +1238,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-engine-factory.json",
-      "sha256": "sha256:7343895d337e4683975119e3866829ac7c11855cad7553bd0bf0eeaddb9217cd",
+      "sha256": "sha256:c06c936077519e1f2884a2a25ac08a13e1db99aad68f24618e8c7d43d05f10c4",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,
