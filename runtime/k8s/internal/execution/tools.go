@@ -55,6 +55,12 @@ type toolDispatch struct {
 // stops a run, so its answer (or failure) reaches the mailbox in time.
 const toolAnswerMargin = 10 * time.Second
 
+// toolRunMargin is how long before the request expires a tool run's
+// deadline falls: the answer margin plus the bounded last read the run makes
+// after its deadline (tektontasks.FinalObserveTimeout), so that read never
+// eats into the time left for the cancellation and the answer (#1703).
+const toolRunMargin = toolAnswerMargin + tektontasks.FinalObserveTimeout
+
 // toolAuthorizeEvery is how often authority is rechecked while a tool runs.
 var toolAuthorizeEvery = 10 * time.Second
 
@@ -106,7 +112,7 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 	if request.Sequence <= d.previous.Sequence {
 		return driveStop{"execution-tool-sequence"}
 	}
-	runCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(request.ExpiresAt).Add(-toolAnswerMargin))
+	runCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(request.ExpiresAt).Add(-toolRunMargin))
 	defer cancel()
 	lost := d.watchAuthority(runCtx, cancel)
 	status, text, passed := 200, "", false

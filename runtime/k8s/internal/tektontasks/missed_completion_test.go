@@ -63,7 +63,7 @@ func TestToolRunFinishedDuringFailedReadsIsNotATimeout(t *testing.T) {
 	}
 	// Answered within a bounded delay after the deadline: the final read's
 	// bound, never the cleanup or the next window.
-	if elapsed := time.Since(started); elapsed > window+finalObserveTimeout {
+	if elapsed := time.Since(started); elapsed > window+FinalObserveTimeout {
 		t.Fatal("answer delayed", elapsed)
 	}
 	if cluster.cancelled != "" || journal.finished[1].State != "passed" || cluster.reads < 3 {

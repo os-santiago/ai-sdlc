@@ -496,8 +496,8 @@ func RunReporting(ctx context.Context, cluster Cluster, r Request, runtimeClass 
 				// One last bounded read before cancelling (#1703): a run
 				// that finished after the last observation, or while reads
 				// failed, finished within its bound and is not a timeout.
-				finalCtx, stop := context.WithTimeout(context.Background(), finalObserveTimeout)
-				outcome, done, err := look(finalCtx, finalObserveTimeout)
+				finalCtx, stop := context.WithTimeout(context.Background(), FinalObserveTimeout)
+				outcome, done, err := look(finalCtx, FinalObserveTimeout)
 				stop()
 				if err != nil || done {
 					return outcome, err
@@ -515,13 +515,16 @@ func RunReporting(ctx context.Context, cluster Cluster, r Request, runtimeClass 
 	}
 }
 
-// observeTimeout bounds one read of a running PipelineRun; finalObserveTimeout
-// bounds the last read at the deadline, which must fit in the margin the
-// generator tool dispatch keeps before the request expires.
-var (
-	observeTimeout      = 15 * time.Second
-	finalObserveTimeout = 5 * time.Second
-)
+// observeTimeout bounds one read of a running PipelineRun (a variable for
+// tests).
+var observeTimeout = 15 * time.Second
+
+// FinalObserveTimeout bounds the last read at the deadline. It runs after
+// the caller's deadline, so a caller that must answer by a later time (the
+// generator tool dispatch, before the request expires) sets the run's
+// deadline this much earlier, keeping its own margin for the cancellation
+// and the answer.
+const FinalObserveTimeout = 5 * time.Second
 
 // WaitObservations is what a run's wait loop observed, content-free: how
 // many reads it made and how many failed, the fixed class of the last
