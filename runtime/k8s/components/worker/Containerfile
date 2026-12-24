@@ -1,6 +1,6 @@
 # Build context: runtime/k8s/ (not the repo root)
 #   podman build -f components/worker/Containerfile -t ai-sdlc-worker:dev .
-FROM docker.io/library/golang@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
+FROM docker.io/library/golang@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -25,7 +25,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/component ./compon
 # the final stage). Pruning dev dependencies and copying /opt/scc
 # wholesale avoids that; the final stage's wrapper script replaces the
 # one dropped by not using npm's own global-install bin-linking.
-FROM docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS sccbuild
+FROM docker.io/library/node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS sccbuild
 RUN apk add --no-cache git
 # Engine source pin (issue #356): immutable ref — full commit SHA or
 # semver tag — baked into the image. The reviewed default is SCC main
@@ -68,7 +68,7 @@ RUN git init -q /opt/scc \
 # running a real dispatch against this image and hitting "mkdir
 # /tmp/ai-sdlc-attempt-...: read-only file system") all have somewhere
 # to go despite readOnlyRootFilesystem: true — no extra volume needed.
-FROM docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+FROM docker.io/library/node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
 RUN apk add --no-cache git
 COPY --from=sccbuild /opt/scc /opt/scc
 # Replaces sc-agent-cli's own bin/scc wrapper (`import '../dist/cli.js'`,
