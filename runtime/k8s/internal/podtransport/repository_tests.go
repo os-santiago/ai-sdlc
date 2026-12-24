@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/url"
 	"regexp"
@@ -396,13 +397,20 @@ func (t *TestsRun) Import(ctx context.Context, uid string) error {
 	}
 	digest := workspacebundle.Digest(source)
 	size := len(source)
-	bound := importBound(size, before.testsStarted, time.Now())
+	now := time.Now()
+	bound := importBound(size, before.testsStarted, now)
+	startedAgo := "unknown"
+	if !before.testsStarted.IsZero() {
+		startedAgo = fmt.Sprint(int64(now.Sub(before.testsStarted) / time.Second))
+	}
 	if bound <= 0 {
-		// The runner's marker window has already closed: an import now
-		// could only lose the race with the runner's own exit.
-		importLog("repository tests import: run=%s bytes=%s boundSeconds=0 elapsedSeconds=0 outcome=import-transfer-timeout",
-			repositorytests.LedgerKind(t.run), sizeClass(size))
-		return testsFailure("import-transfer-timeout", ErrTransport)
+		// The runner's marker window has already closed by the kubelet's
+		// start time, or the node's clock is far behind this one: either
+		// way the stop names the window, and startedAgoSeconds tells them
+		// apart (a runner cannot really be older than its pod's run).
+		importLog("repository tests import: run=%s bytes=%s startedAgoSeconds=%s boundSeconds=0 elapsedSeconds=0 outcome=import-window",
+			repositorytests.LedgerKind(t.run), sizeClass(size), startedAgo)
+		return testsFailure("import-window", ErrTransport)
 	}
 	started := time.Now()
 	raw, code, err := session.exchangeFixed(ctx, helperOperation{
@@ -417,8 +425,8 @@ func (t *TestsRun) Import(ctx context.Context, uid string) error {
 		outcome = "import-exit"
 	}
 	// Sizes and durations only: never a path, a name or helper output.
-	importLog("repository tests import: run=%s bytes=%s boundSeconds=%d elapsedSeconds=%d outcome=%s",
-		repositorytests.LedgerKind(t.run), sizeClass(size), int64(bound/time.Second), int64(time.Since(started)/time.Second), outcome)
+	importLog("repository tests import: run=%s bytes=%s startedAgoSeconds=%s boundSeconds=%d elapsedSeconds=%d outcome=%s",
+		repositorytests.LedgerKind(t.run), sizeClass(size), startedAgo, int64(bound/time.Second), int64(time.Since(started)/time.Second), outcome)
 	if err != nil {
 		return testsFailure(outcome, ErrTransport)
 	}
@@ -761,7 +769,8 @@ func exchangeStep(step string, ctx context.Context, err error) string {
 // one second per importRate bytes, at most importCeiling, and never past
 // the run's own marker window: the runner waits ReadySeconds from its start
 // for the marker, and importReadyReserve of that is kept for the ready
-// step. The floor is the previous fixed bound. importFloor and importRate
+// step. The ceiling keeps the same reserve inside Import's shared outer
+// bound (ReadySeconds-30). The floor is the previous fixed bound. importFloor and importRate
 // are variables for tests.
 var (
 	importFloor = 30 * time.Second
@@ -769,8 +778,8 @@ var (
 )
 
 const (
-	importCeiling      = (repositorytests.ReadySeconds - 40) * time.Second
 	importReadyReserve = 15 * time.Second
+	importCeiling      = (repositorytests.ReadySeconds-30)*time.Second - importReadyReserve
 )
 
 // importLog records each import's size class and duration; tests replace it.
@@ -778,10 +787,14 @@ var importLog = log.Printf
 
 // importBound is the import exchange's bound for a tree of size wire bytes
 // into a run whose tests container started at started (zero when unknown),
-// observed at now. The window cap uses the kubelet's start time, so a node
-// clock behind the controller's shortens it (the run would fail anyway) and
-// one ahead lengthens it by the skew; the caller's own deadline
-// (ReadySeconds-30 from the import's start) still bounds the exchange.
+// observed at now. The window cap compares the kubelet's start time (the
+// node's clock) with now (this process's clock), while the runner measures
+// its window on the node's clock alone. A node clock behind this one makes
+// the cap too short by the skew: an import may be cut, or refused as
+// import-window once the skew reaches ReadySeconds-importReadyReserve
+// (105 s); startedAgoSeconds in the log shows it. A node clock ahead makes
+// the cap too long by the skew: the ceiling and Import's outer deadline
+// still bound the exchange, and the runner's own exit ends a late import.
 func importBound(size int, started, now time.Time) time.Duration {
 	bound := importFloor + time.Duration(size/importRate)*time.Second
 	bound = min(max(bound, importFloor), importCeiling)
@@ -804,7 +817,7 @@ func sizeClass(size int) string {
 	return "ge64MiB"
 }
 
-var testsSteps = regexp.MustCompile(`^((import-before|import-after|ready-after)-)?observe-(uid|request|permission|status|template|phase|container|progress|service)$|^(import-(repeat|encode|before-state|after-state|exit|receipt)|ready-(exit|after-state)|(import|ready)-transfer-(request|permission|timeout|upgrade))$`)
+var testsSteps = regexp.MustCompile(`^((import-before|import-after|ready-after)-)?observe-(uid|request|permission|status|template|phase|container|progress|service)$|^(import-(repeat|encode|before-state|after-state|exit|receipt)|ready-(exit|after-state)|import-window|(import|ready)-transfer-(request|permission|timeout|upgrade))$`)
 
 // TestsStep returns the failed repository-tests step, or "" for any other
 // error.

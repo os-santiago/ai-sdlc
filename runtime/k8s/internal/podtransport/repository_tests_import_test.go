@@ -65,8 +65,9 @@ func TestImportBoundScalesWithBytesWithinTheRunnersWindow(t *testing.T) {
 			t.Errorf("size %d started %v: got %v, want %v", tc.size, now.Sub(tc.started), got, tc.want)
 		}
 	}
-	if importCeiling >= repositorytests.ReadySeconds*time.Second-importReadyReserve || importCeiling > (repositorytests.ReadySeconds-30)*time.Second {
-		t.Fatal("the ceiling must stay under the runner's window and the import's outer bound", importCeiling)
+	// The ceiling plus the ready reserve fits Import's shared outer bound.
+	if importCeiling+importReadyReserve > (repositorytests.ReadySeconds-30)*time.Second || importCeiling != 75*time.Second {
+		t.Fatal("the ceiling must leave the ready reserve inside the import's outer bound", importCeiling)
 	}
 }
 
@@ -130,7 +131,7 @@ func TestAnImportPastItsOwnBoundIsATimeoutAndIsLogged(t *testing.T) {
 		t.Fatalf("the import's own bound did not apply: %v", elapsed)
 	}
 	line := logged.only(t)
-	if !strings.Contains(line, "run=candidate bytes=lt1MiB boundSeconds=0 elapsedSeconds=0 outcome=import-transfer-timeout") {
+	if !strings.Contains(line, "run=candidate bytes=lt1MiB startedAgoSeconds=unknown boundSeconds=0 elapsedSeconds=0 outcome=import-transfer-timeout") {
 		t.Fatalf("log %q", line)
 	}
 	for _, secret := range []string{p.SourceSHA, p.TreeSHA256, testsPodUID, "/workspace"} {
@@ -153,7 +154,7 @@ func TestASuccessfulImportIsLogged(t *testing.T) {
 	if err := run.Prepare(context.Background(), testsPodUID); err != nil {
 		t.Fatal(err)
 	}
-	if line := logged.only(t); !strings.Contains(line, "run=tests bytes=lt1MiB boundSeconds=30 elapsedSeconds=0 outcome=ok") {
+	if line := logged.only(t); !strings.Contains(line, "run=tests bytes=lt1MiB startedAgoSeconds=unknown boundSeconds=30 elapsedSeconds=0 outcome=ok") {
 		t.Fatalf("log %q", line)
 	}
 }
@@ -171,13 +172,14 @@ func TestNoImportAfterTheRunnersWindowClosed(t *testing.T) {
 	}}
 	run := testsServer(t, c)
 	err := run.Prepare(context.Background(), testsPodUID)
-	if TestsStep(err) != "import-transfer-timeout" || !errors.Is(err, ErrTransport) {
+	if TestsStep(err) != "import-window" || !KnownTestsStep("import-window") || !errors.Is(err, ErrTransport) {
 		t.Fatalf("got %v (step %q)", err, TestsStep(err))
 	}
 	if len(c.execs) != 0 {
 		t.Fatal("helpers ran", c.execs)
 	}
-	if line := logged.only(t); !strings.Contains(line, "boundSeconds=0") || !strings.Contains(line, "outcome=import-transfer-timeout") {
+	if line := logged.only(t); !strings.Contains(line, "boundSeconds=0") || !strings.Contains(line, "outcome=import-window") ||
+		(!strings.Contains(line, "startedAgoSeconds=110 ") && !strings.Contains(line, "startedAgoSeconds=111 ")) {
 		t.Fatalf("log %q", line)
 	}
 }
@@ -200,7 +202,52 @@ func TestTheRunnersStartCapsTheImportBound(t *testing.T) {
 	}
 	// 120 - 15 reserve - 90 elapsed = 15 s, under the 30 s floor; allow
 	// one second for the test's own clock.
-	if line := logged.only(t); !strings.Contains(line, "boundSeconds=14") && !strings.Contains(line, "boundSeconds=15") {
+	if line := logged.only(t); (!strings.Contains(line, "boundSeconds=14") && !strings.Contains(line, "boundSeconds=15")) ||
+		(!strings.Contains(line, "startedAgoSeconds=90 ") && !strings.Contains(line, "startedAgoSeconds=91 ")) {
 		t.Fatalf("log %q", line)
+	}
+}
+
+// lateCtx is a context whose deadline has passed but whose timer fires only
+// after its first Err call: the ordering in which a connection's read
+// deadline (equal to ctx's) ends a read just before ctx's own timer.
+type lateCtx struct {
+	context.Context
+	deadline time.Time
+	err      error
+	calls    int
+}
+
+func (c *lateCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *lateCtx) Err() error {
+	c.calls++
+	if c.calls == 1 {
+		return nil
+	}
+	return c.err
+}
+
+// #1731 audit: interrupted read ctx.Err() up to three times, so a timer
+// firing between the reads named an own-bound expiry a plain cancellation
+// (ErrTransport, then -request); about 2% of real expiries.
+func TestInterruptedReadsTheContextOnce(t *testing.T) {
+	s := &Session{expires: time.Now().Add(time.Hour)}
+	past := time.Now().Add(-time.Millisecond)
+	var failed transportError
+	if err := s.interrupted(&lateCtx{Context: context.Background(), deadline: past, err: context.DeadlineExceeded}); !errors.As(err, &failed) || failed.cause != "deadline" {
+		t.Fatalf("a deadline whose timer fired between reads: got %v", err)
+	}
+	if got := exchangeStep("import-transfer", context.Background(), s.interrupted(&lateCtx{Context: context.Background(), deadline: past, err: context.DeadlineExceeded})); got != "import-transfer-timeout" {
+		t.Fatalf("step %q", got)
+	}
+	// A real cancellation stays a plain ErrTransport.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.interrupted(cancelled); err != ErrTransport {
+		t.Fatalf("cancelled: got %v", err)
+	}
+	// A live, unbounded ctx is an exec failure.
+	if err := s.interrupted(context.Background()); !errors.As(err, &failed) || failed.cause != "exec" {
+		t.Fatalf("live: got %v", err)
 	}
 }

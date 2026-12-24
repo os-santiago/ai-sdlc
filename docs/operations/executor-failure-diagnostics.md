@@ -1279,7 +1279,8 @@ step, for example `candidate-import-transfer-timeout`:
 | `observe-template`, `observe-phase`, `observe-container`, `observe-progress` | The pod differs from its template, failed, has a refused container state, or ended without a completed tests container |
 | `observe-service` | A `verification.services` sidecar terminated before the tests container finished, was OOM-killed, or exited other than as a kubelet stop (0, 137, 143). Its failure could have made the tests fail, so the run counts as no result |
 | `import-before-*`, `import-after-*`, `ready-after-*` | The same observation steps around the import and the ready marker; `-state` means the observed containers changed |
-| `import-transfer-*`, `ready-transfer-*` | The helper exchange through the API server failed: `-request`, `-permission`, `-timeout`, or `-upgrade` when the exec upgrade was refused on both protocols (see [helper exec protocols](#helper-exec-protocols)) |
+| `import-transfer-*`, `ready-transfer-*` | The helper exchange through the API server failed: `-request`, `-permission`, `-timeout`, or `-upgrade` when the exec upgrade was refused on both protocols (see [helper exec protocols](#helper-exec-protocols)). `-timeout` covers the exchange's own bound as well as the verification's deadline; before #1731 an own-bound expiry was named `-request` |
+| `import-window` | The runner's marker window had already closed when its import was due (see the import log line below), so no import was attempted |
 | `import-exit`, `ready-exit` | A helper exited nonzero |
 | `import-receipt` | The import receipt did not match the source |
 | `import-repeat` | A second import was refused |
@@ -1287,6 +1288,36 @@ step, for example `candidate-import-transfer-timeout`:
 
 The stop and cleanup are unchanged. A failed cleanup after such a stop keeps
 the step, for example `cleanup-after-runs-renew`.
+
+### Repository-tests import bound and log (#1731)
+
+The three runs are imported one after another, each as soon as its runner is
+ready. Each import gets a bound scaled by the wire size of the tree:
+30 seconds plus one second per MiB, at least 30 and at most 75 seconds. The
+ceiling keeps a 15-second reserve for the ready step inside the import's
+shared 90-second bound (`ReadySeconds` - 30). The bound is also capped by the
+run's own marker window: the tests container's start time (as the kubelet
+reports it) plus `ReadySeconds` (120) minus the same 15-second reserve. A
+runner whose window has already closed gets no import and stops as
+`import-window`.
+
+Every import logs one line with sizes and durations only (never a path, a
+SHA, a pod UID or helper output):
+
+```text
+repository tests import: run=baseline bytes=lt64MiB startedAgoSeconds=12 boundSeconds=66 elapsedSeconds=31 outcome=ok
+```
+
+- `bytes` is a size class: `lt1MiB`, `lt4MiB`, `lt16MiB`, `lt64MiB` or
+  `ge64MiB`.
+- `startedAgoSeconds` is how long ago the tests container started, by the
+  kubelet's start time and the verifier's clock, or `unknown`. A value
+  larger than the runs can explain (or negative) points at clock skew
+  between the node and the verifier: a node clock behind shortens the cap
+  and, at 105 seconds or more, stops every import as `import-window`.
+- `elapsedSeconds` equal to `boundSeconds` with `outcome=import-transfer-timeout`
+  means the transfer stalled or ran slower than about 1 MiB/s; a smaller
+  `elapsedSeconds` with another outcome names a different fault.
 
 An `observe-container` or `observe-service` stop (also around the import, for
 example `candidate-import-before-observe-container`) adds the refused
