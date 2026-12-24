@@ -806,7 +806,7 @@ verification's own deadline ends, whichever comes first. The wait never renews
 the claim, so it is in practice at most about 165 seconds (the claim lasts
 180 seconds). While it waits nothing is created, imported, collected or
 recorded. Before an import the claim is renewed again after the fence, as
-before the import itself. A ready runner waits only 120 seconds
+before the import itself. A ready runner waits only 240 seconds
 (`repositorytests.ReadySeconds`) for its import marker, so from the creation
 of the verification config and pods until every run is imported no fence or
 renewal waits for
@@ -1289,17 +1289,28 @@ step, for example `candidate-import-transfer-timeout`:
 The stop and cleanup are unchanged. A failed cleanup after such a stop keeps
 the step, for example `cleanup-after-runs-renew`.
 
-### Repository-tests import bound and log (#1731)
+### Repository-tests import bound and log (#1731, #1740)
 
-The three runs are imported one after another, each as soon as its runner is
-ready. Each import gets a bound scaled by the wire size of the tree:
+The three runs' pods start together, and each runner waits `ReadySeconds`
+(240 seconds) from its own start for its import marker. The controller
+imports the runs one after another (baseline, tests, candidate), each as
+soon as its runner is ready, so the candidate's window must hold all three
+imports and their ready steps. 240 seconds holds three imports of about
+69 seconds each, about 100 MiB at the 1.5 MiB/s observed over SPDY exec into
+a Kata sandbox. Until #1740 the wait was 120 seconds: with 30-second imports
+of a 45 MiB tree the candidate's import had only 13 seconds left and stopped
+as `candidate-import-transfer-timeout`.
+
+Each import gets a bound scaled by the wire size of the tree:
 30 seconds plus one second per MiB, at least 30 and at most 75 seconds. The
-ceiling keeps a 15-second reserve for the ready step inside the import's
-shared 90-second bound (`ReadySeconds` - 30). The bound is also capped by the
-run's own marker window: the tests container's start time (as the kubelet
-reports it) plus `ReadySeconds` (120) minus the same 15-second reserve. A
-runner whose window has already closed gets no import and stops as
-`import-window`.
+ceiling keeps a 15-second reserve for the ready step inside the fixed
+90-second bound one run's import and ready share. The bound is also capped
+by the run's own marker window: the tests container's start time (as the
+kubelet reports it) plus `ReadySeconds` (240) minus the same 15-second
+reserve. A runner whose window has already closed gets no import and stops
+as `import-window`. The longer wait lengthens each run pod's deadline
+(`activeDeadlineSeconds`) by 120 seconds; a pod whose tests finish still
+ends at once.
 
 Every import logs one line with sizes and durations only (never a path, a
 SHA, a pod UID or helper output):
@@ -1314,7 +1325,10 @@ repository tests import: run=baseline bytes=lt64MiB startedAgoSeconds=12 boundSe
   kubelet's start time and the verifier's clock, or `unknown`. A value
   larger than the runs can explain (or negative) points at clock skew
   between the node and the verifier: a node clock behind shortens the cap
-  and, at 105 seconds or more, stops every import as `import-window`.
+  and, at 225 seconds or more, stops every import as `import-window`.
+  In a healthy sequence the values grow by about one import plus 12 seconds
+  per run (for example 2, 44 and 91 for 30-second imports); the third run's
+  `boundSeconds` shows how much of its window the earlier imports left.
 - `elapsedSeconds` equal to `boundSeconds` with `outcome=import-transfer-timeout`
   means the transfer stalled or ran slower than about 1 MiB/s; a smaller
   `elapsedSeconds` with another outcome names a different fault.

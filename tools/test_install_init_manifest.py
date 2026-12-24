@@ -287,6 +287,21 @@ class GoldenProposalTests(unittest.TestCase):
         self.assertTrue(any(n.startswith('verification.memory is 3Gi') and 'about 80% use' in n
                             and 'verification-out-of-memory' in n for n in notes))
 
+    def test_the_services_budget_mirrors_the_run_deadline(self):
+        # #1740: the runner's marker wait is 240 s, so a run's fixed overhead
+        # is 600 s (pulls 300 + ready 240 + margin 60), as in Go's
+        # project.RunOverheadSeconds.
+        manifest, _ = self.propose('quarkus-super-heroes')
+        v = manifest['verification']
+        v.pop('analysis', None)
+        v['repeat'], v['timeoutSeconds'] = 2, 540
+        for s in v['services']:
+            s['readySeconds'] = 120
+        init.validate_manifest(manifest)  # 600 + 120 + 1080 = 1800
+        v['services'][0]['readySeconds'] = 121
+        with self.assertRaisesRegex(ValueError, '1800 s verification budget'):
+            init.validate_manifest(manifest)
+
     def test_module_selection(self):
         manifest, _ = self.propose('quarkus-super-heroes', modules=['rest-villains'])
         self.assertEqual(manifest['verification']['testGlobs'], ['rest-villains/src/test/**'])
