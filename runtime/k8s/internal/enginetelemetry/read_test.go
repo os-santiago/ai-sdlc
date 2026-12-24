@@ -137,3 +137,51 @@ func TestReadErrorIsUnavailableNotTampered(t *testing.T) {
 		t.Fatalf("got %s/%s", run.Status, run.Reason)
 	}
 }
+
+// A schema-valid summary whose counts contradict themselves is refused as
+// invalid: tool calls must be ok + error + refused, added with the engine's
+// saturation, and failed model calls at most the model calls. The engine's
+// own boundary values stay valid. Nothing but the run's status changes.
+func TestEvaluateRefusesSelfContradictoryCounts(t *testing.T) {
+	tools := func(calls, ok, failed, refused int64) func(map[string]any) {
+		return func(d map[string]any) {
+			tt := d["tools"].(map[string]any)
+			tt["calls"], tt["ok"], tt["error"], tt["refused"] = calls, ok, failed, refused
+		}
+	}
+	steps := func(count, failed int64) func(map[string]any) {
+		return func(d map[string]any) { d["stepCount"], d["failedSteps"] = count, failed }
+	}
+	top := int64(maxCount)
+	cases := []struct {
+		name   string
+		edit   func(map[string]any)
+		status Status
+		reason string
+	}{
+		{"the pinned engine's line", func(map[string]any) {}, StatusValid, ReasonNone},
+		{"calls short of the outcomes", tools(4, 4, 0, 1), StatusTampered, ReasonInvalid},
+		{"calls beyond the outcomes", tools(6, 4, 0, 1), StatusTampered, ReasonInvalid},
+		{"ok beyond the calls", tools(1, 1_000_000_000_000_000, 0, 0), StatusTampered, ReasonInvalid},
+		{"errors only", tools(3, 0, 3, 0), StatusValid, ReasonNone},
+		{"refused only", tools(2, 0, 0, 2), StatusValid, ReasonNone},
+		{"no calls", tools(0, 0, 0, 0), StatusValid, ReasonNone},
+		{"saturated as the engine adds", tools(top, top, 1, 0), StatusValid, ReasonNone},
+		{"saturated through refused", tools(top, top-1, 0, 5), StatusValid, ReasonNone},
+		{"saturated calls without saturated outcomes", tools(top, top-1, 0, 0), StatusTampered, ReasonInvalid},
+		{"failed model calls beyond model calls", steps(4, 5), StatusTampered, ReasonInvalid},
+		{"every model call failed", steps(4, 4), StatusValid, ReasonNone},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			line := append(mutate(t, c.edit), '\n')
+			run := Evaluate(collect(t, line, false, time.Second), exited(0))
+			if run.Status != c.status || run.Reason != c.reason || (run.Summary != nil) != (c.status == StatusValid) {
+				t.Fatalf("got %s/%s summary %v, want %s/%s", run.Status, run.Reason, run.Summary != nil, c.status, c.reason)
+			}
+			if run.ObservedExit == nil || *run.ObservedExit != 0 || run.ElapsedMs != 5000 {
+				t.Fatalf("the launcher's own observation changed: %+v", run)
+			}
+		})
+	}
+}

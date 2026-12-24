@@ -270,6 +270,8 @@ class PlanApplyTest(Fixture):
         self.assertIn('%s/compare/%s...%s' % (bump.UPSTREAM, self.c[0], self.c[2]), text)
         for site in ('checkResponseTools', 'embeddedMarkup', 'budgetExitCode', 'exit 22',
                      'compressedMarker', 'MCP env scrubbing', 'files_changed',
+                     'run-telemetry.v2.schema.json', 'byte-identical', 'sha256', 'TestValidatorMirrorsThePinnedSchema',
+                     'runTelemetered', '--telemetry-fd', 'enginetelemetry',
                      'verify_model_mailbox.py', 'SNO regression battery', 'stranding_check',
                      'never\nauto-merged', 'CI runs on it'):
             self.assertIn(site, text)

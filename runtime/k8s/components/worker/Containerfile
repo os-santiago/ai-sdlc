@@ -29,10 +29,11 @@ FROM docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64e
 RUN apk add --no-cache git
 # Engine source pin (issue #356): immutable ref — full commit SHA or
 # semver tag — baked into the image. The reviewed default is SCC main
-# 2026-12-23 (bounded reviewer verdict finalization, ambiguity controls and
+# 2026-12-24 (bounded reviewer verdict finalization, ambiguity controls and
 # final summaries after completed work without a self-heal livelock, the
-# unredacted final-message digest in the run manifest, and the run telemetry
-# summary v2 on --telemetry-fd, sc-agent-cli #643). A contract
+# unredacted final-message digest in the run manifest, the run telemetry
+# summary v2 on --telemetry-fd, sc-agent-cli #643, and the inherited
+# telemetry descriptor closed after privatizing, sc-agent-cli #653). A contract
 # field does not rewrite an already-published image: pass its resolved
 # source pin explicitly when building a matching worker:
 #   podman build --build-arg SCC_ENGINE_PIN=<resolved engine.pin> ...

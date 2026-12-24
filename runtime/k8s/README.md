@@ -214,13 +214,14 @@ The worker image builds `scc` from `os-santiago/sc-agent-cli` at
 image-build time, pinned to an immutable ref via the `SCC_ENGINE_PIN`
 build arg (`components/worker/Containerfile`) — a 40-char commit SHA or
 semver tag; anything else fails the build closed. The reviewed default is
-`86badd578a73c30b898afd2687a55580af31d1b0`, including bounded diff application,
+`c095e13668f7fb68567525e37c71c1c1fc96fef7`, including bounded diff application,
 MCP input-pipe failure isolation, patched development tooling, bounded
 reviewer verdict finalization after the inspection-tool limit, acceptance of a
 final summary after completed work instead of a self-heal livelock, the
-unredacted final-message digest in the run manifest, and the run telemetry
+unredacted final-message digest in the run manifest, the run telemetry
 summary v2 on `--telemetry-fd` that the executor reads
-([engine telemetry](../../docs/operations/engine-telemetry.md)).
+([engine telemetry](../../docs/operations/engine-telemetry.md)), and the
+inherited telemetry descriptor closed after privatizing (sc-agent-cli #653).
 The source revision is baked into the worker; changing a contract field cannot
 modify a published image. For a contract declaring a different `engine.pin`,
 pass its resolved value explicitly when building:
