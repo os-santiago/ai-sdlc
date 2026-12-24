@@ -179,3 +179,69 @@ func TestBuildPodPolicyIsTypeCheckable(t *testing.T) {
 		}
 	}
 }
+
+// The closed build Pod policy refuses a container that shares the node's
+// cgroup namespace (hostCgroupNamespace, Kubernetes 1.38), in containers and
+// init containers alike; false or unset is admitted (#1714).
+func TestBuildPodAdmissionRefusesHostCgroupNamespace(t *testing.T) {
+	cfg, p, _, _ := setup(t)
+	raw, _, e := Admission(p, cfg.Slots)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var policy struct {
+		Spec struct {
+			Validations []struct {
+				Expression string `json:"expression"`
+			} `json:"validations"`
+		} `json:"spec"`
+	}
+	if e = json.Unmarshal(raw, &policy); e != nil {
+		t.Fatal(e)
+	}
+	env, e := celgo.NewEnv(celgo.Variable("object", celgo.DynType))
+	if e != nil {
+		t.Fatal(e)
+	}
+	lists := map[string]bool{}
+	for _, v := range policy.Spec.Validations {
+		if !strings.Contains(v.Expression, "hostCgroupNamespace") {
+			continue
+		}
+		list := "containers"
+		if strings.HasPrefix(v.Expression, "object.spec.initContainers.") {
+			list = "initContainers"
+		}
+		if lists[list] {
+			t.Fatalf("more than one validation names hostCgroupNamespace for %s", list)
+		}
+		lists[list] = true
+		ast, issues := env.Compile(v.Expression)
+		if issues.Err() != nil {
+			t.Fatal(issues.Err())
+		}
+		program, e := env.Program(ast)
+		if e != nil {
+			t.Fatal(e)
+		}
+		admits := func(container map[string]any) bool {
+			t.Helper()
+			spec := map[string]any{"containers": []any{map[string]any{"name": "a"}}, "initContainers": []any{map[string]any{"name": "b"}}}
+			spec[list] = []any{map[string]any{"name": "a"}, container}
+			out, _, e := program.Eval(map[string]any{"object": map[string]any{"spec": spec}})
+			if e != nil {
+				t.Fatal(e)
+			}
+			return out.Value() == true
+		}
+		if !admits(map[string]any{"name": "c"}) || !admits(map[string]any{"name": "c", "hostCgroupNamespace": false}) {
+			t.Errorf("%s: a container with its own cgroup namespace is refused", list)
+		}
+		if admits(map[string]any{"name": "c", "hostCgroupNamespace": true}) {
+			t.Errorf("%s: a container sharing the host cgroup namespace is admitted", list)
+		}
+	}
+	if !lists["containers"] || !lists["initContainers"] {
+		t.Fatalf("hostCgroupNamespace is not refused in both container lists: %v", lists)
+	}
+}
