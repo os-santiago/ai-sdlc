@@ -10,8 +10,9 @@
 #                                        build-test measured at 603)
 #   each fetch pod                  768 (counted at its podPidsLimit bound;
 #                                        trusted inputs only: checkout,
-#                                        maven-dependencies on the base head,
-#                                        npm with scripts disabled)
+#                                        maven-dependencies and maven-update
+#                                        on the base head, npm with scripts
+#                                        disabled)
 #   defaults                        4940 of the installer's 8192 node limit
 #
 # Candidate code runs only in build-test pods, which carry the

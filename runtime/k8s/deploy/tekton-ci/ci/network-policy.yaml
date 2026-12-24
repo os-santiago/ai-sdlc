@@ -119,7 +119,8 @@ spec:
 # Only trusted dependency stages, never a task that runs candidate code, may
 # carry it: with a repository manager installed, the installer applies the
 # maven-dependencies Task (base-revision cache fills) with this label instead
-# of fetch (tools/tekton_ci_install.py repository_manager_task). An external manager
+# of fetch (tools/tekton_ci_install.py repository_manager_task), and the
+# maven-dependency-overlay and maven-update Tasks carry it as committed. An external manager
 # (--repository-manager-url) gets its egress from the installer-owned policy
 # ai-sdlc-ci-repository-manager-external instead.
 apiVersion: networking.k8s.io/v1

@@ -536,3 +536,169 @@ func TestCIAdmissionPoliciesLimitTheImagePipelineToAdministratorsAndTheSandbox(t
 		t.Fatal("a run-level registry egress label is admitted", got)
 	}
 }
+
+// mavenUpdateRun is the PipelineRun tools/tekton_ci_run.py renders for the
+// deterministic Maven update (#1570 stage 2).
+func mavenUpdateRun(t *testing.T) map[string]any {
+	t.Helper()
+	pod := map[string]any{"automountServiceAccountToken": false,
+		"securityContext": map[string]any{"runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532}}
+	plan := `{"pipeline":"ai-sdlc-maven-update","module":".","edits":[{"kind":"dependency","coordinates":"com.example:lib","from":"1.2.3","to":"1.2.4"}]}`
+	return plain(t, map[string]any{
+		"apiVersion": "tekton.dev/v1", "kind": "PipelineRun",
+		"metadata": map[string]any{"generateName": "maven-update-", "namespace": "ai-sdlc-ci",
+			"labels": map[string]any{"app.kubernetes.io/part-of": "ai-sdlc", "ai-sdlc.io/pipeline": "ai-sdlc-maven-update"}},
+		"spec": map[string]any{
+			"pipelineRef": map[string]any{"name": "ai-sdlc-maven-update"},
+			"params": []any{
+				map[string]any{"name": "repository", "value": "os-santiago/otel-example-quarkus"},
+				map[string]any{"name": "revision", "value": strings.Repeat("b", 40)},
+				map[string]any{"name": "module", "value": "."},
+				map[string]any{"name": "plan", "value": plan},
+				map[string]any{"name": "services", "value": "none"},
+				map[string]any{"name": "maven-args", "value": []any{}},
+			},
+			"timeouts":        map[string]any{"pipeline": "1h0m0s"},
+			"taskRunTemplate": map[string]any{"serviceAccountName": "ai-sdlc-ci-runner", "podTemplate": pod},
+			"workspaces": []any{
+				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
+					"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "4Gi"}}}}},
+				map[string]any{"name": "maven-cache", "persistentVolumeClaim": map[string]any{
+					"claimName": "ai-sdlc-ci-maven-cache-0123456789abcdef", "readOnly": true}},
+				map[string]any{"name": "maven-settings", "configMap": map[string]any{"name": "ai-sdlc-maven-settings"}},
+			},
+		},
+	})
+}
+
+func TestCIAdmissionPoliciesLimitTheMavenUpdatePipelineToAdministrators(t *testing.T) {
+	runs := loadPolicies(t)["ai-sdlc-ci-pipelineruns"]
+	run := mavenUpdateRun(t)
+	create := func(object map[string]any, user string, groups ...string) string {
+		return verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: user, groups: groups, object: object})
+	}
+	for _, group := range []string{"system:masters", "kubeadm:cluster-admins"} {
+		if got := create(run, "kubernetes-admin", group); got != "admit" {
+			t.Fatal("the rendered maven-update run is refused for an administrator", group, got)
+		}
+	}
+	// No controller identity runs it until factory routing (#1570 stage 3).
+	for _, user := range []string{controllerSA, "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller",
+		"system:serviceaccount:ai-sdlc-runtime:ai-sdlc-verification-controller", "developer"} {
+		if got := create(run, user, "system:authenticated"); got != "deny" {
+			t.Fatal("the maven-update run is admitted for a non-administrator", user, got)
+		}
+	}
+	mutate := func(change func(spec map[string]any)) map[string]any {
+		copied := plain(t, run)
+		change(copied["spec"].(map[string]any))
+		return copied
+	}
+	params := func(s map[string]any) []any { return s["params"].([]any) }
+	setParam := func(name string, value any) func(map[string]any) {
+		return func(s map[string]any) {
+			for _, p := range params(s) {
+				if p.(map[string]any)["name"] == name {
+					p.(map[string]any)["value"] = value
+				}
+			}
+		}
+	}
+	workspace := func(s map[string]any, name string) map[string]any {
+		for _, w := range s["workspaces"].([]any) {
+			if w.(map[string]any)["name"] == name {
+				return w.(map[string]any)
+			}
+		}
+		t.Fatal("no workspace", name)
+		return nil
+	}
+	for name, change := range map[string]func(map[string]any){
+		"short-revision":  setParam("revision", "main"),
+		"oversized-plan":  setParam("plan", strings.Repeat("x", 4097)),
+		"empty-plan":      setParam("plan", ""),
+		"non-ascii-plan":  setParam("plan", `{"module":"é"}`),
+		"multi-line-plan": setParam("plan", "{}\n{}"),
+		"array-plan":      setParam("plan", []any{"{}"}),
+		"no-plan": func(s map[string]any) {
+			kept := []any{}
+			for _, p := range params(s) {
+				if p.(map[string]any)["name"] != "plan" {
+					kept = append(kept, p)
+				}
+			}
+			s["params"] = kept
+		},
+		"two-plans": func(s map[string]any) {
+			s["params"] = append(params(s), map[string]any{"name": "plan", "value": "x\n"})
+		},
+		"writable-cache": func(s map[string]any) {
+			workspace(s, "maven-cache")["persistentVolumeClaim"].(map[string]any)["readOnly"] = false
+		},
+		"verifier-cache": func(s map[string]any) {
+			workspace(s, "maven-cache")["persistentVolumeClaim"] = map[string]any{"claimName": "deps-" + strings.Repeat("a", 64), "readOnly": true}
+		},
+		"other-settings": func(s map[string]any) {
+			workspace(s, "maven-settings")["configMap"] = map[string]any{"name": "ai-sdlc-candidate-0123456789abcdef-abcdef"}
+		},
+		"candidate": func(s map[string]any) {
+			s["workspaces"] = append(s["workspaces"].([]any), map[string]any{"name": "candidate",
+				"configMap": map[string]any{"name": "ai-sdlc-candidate-0123456789abcdef-abcdef"}})
+		},
+		"egress-label": func(s map[string]any) {
+			s["taskRunSpecs"] = []any{map[string]any{"pipelineTaskName": "update",
+				"metadata": map[string]any{"labels": map[string]any{"ai-sdlc.io/ci-egress": "fetch"}}}}
+		},
+		"step-image": func(s map[string]any) {
+			s["params"] = append(params(s), map[string]any{"name": "step-image", "value": "docker.io/library/maven@sha256:" + strings.Repeat("0", 64)})
+		},
+	} {
+		if got := create(mutate(change), "kubernetes-admin", "system:masters"); got != "deny" {
+			t.Fatal("mutated maven-update run admitted:", name, got)
+		}
+	}
+	// The browser variant follows the same rules.
+	browser := plain(t, run)
+	browser["spec"].(map[string]any)["pipelineRef"] = map[string]any{"name": "ai-sdlc-maven-update-browser"}
+	if got := create(browser, "kubernetes-admin", "system:masters"); got != "admit" {
+		t.Fatal("the browser maven-update run is refused for an administrator", got)
+	}
+	if got := create(browser, controllerSA); got != "deny" {
+		t.Fatal("the browser maven-update run is admitted for a non-administrator", got)
+	}
+	browser["spec"].(map[string]any)["params"].([]any)[3].(map[string]any)["value"] = strings.Repeat("x", 4097)
+	if got := create(browser, "kubernetes-admin", "system:masters"); got != "deny" {
+		t.Fatal("an oversized plan is admitted on the browser variant", got)
+	}
+	// The repository manager settings stay limited to the overlay and
+	// maven-update pipelines.
+	settings := map[string]any{"name": "maven-settings", "configMap": map[string]any{"name": "ai-sdlc-maven-settings"}}
+	image := imageRun(t)
+	spec := image["spec"].(map[string]any)
+	spec["workspaces"] = append(spec["workspaces"].([]any), settings)
+	if got := create(image, "kubernetes-admin", "system:masters"); got != "deny" {
+		t.Fatal("the repository manager settings are admitted on the image pipeline", got)
+	}
+}
+
+func TestOpenShiftCIAdmissionPoliciesLimitTheMavenUpdatePipelineToAdministrators(t *testing.T) {
+	runs := loadPolicyFile(t, openshiftPolicies)["ai-sdlc-ci-pipelineruns"]
+	create := func(user string, groups ...string) string {
+		return verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: user, groups: groups, object: mavenUpdateRun(t)})
+	}
+	for _, c := range []struct {
+		user   string
+		groups []string
+		want   string
+	}{
+		{"kube:admin", []string{"system:cluster-admins"}, "admit"},
+		{"someone", []string{"ai-sdlc-admins"}, "admit"},
+		{"system:serviceaccount:ai-sdlc-system:ai-sdlc-installer", nil, "admit"},
+		{"developer", []string{"system:authenticated"}, "deny"},
+		{controllerSA, nil, "deny"},
+	} {
+		if got := create(c.user, c.groups...); got != c.want {
+			t.Fatal("OpenShift maven-update run for", c.user, c.groups, "got", got, "want", c.want)
+		}
+	}
+}

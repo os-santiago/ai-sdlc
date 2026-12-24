@@ -7,6 +7,12 @@ Pipelines (installed by `./install.sh local --tekton-ci`, docs/operations/tekton
                       pull-request CI and the build/test tool
   maven-dependencies  fill the shared Maven cache; current base-branch head only
   npm-lock-update     update an npm lockfile with scripts disabled
+  maven-update        apply a deterministic Maven update plan (an intake
+                      issue's maven-update marker, --marker-file or --plan) to
+                      the current base-branch head and verify it with
+                      mvn -B verify through the repository manager (cluster
+                      administrators; needs --repository-manager); a
+                      "browser": true module runs its -browser pipeline
   dependency-audit    known vulnerabilities of an npm lockfile or Maven module
   maven-image         package one module offline and push its runtime image to
                       the delivery registry by digest (cluster administrators);
@@ -43,6 +49,7 @@ import sys
 import time
 
 import delivery_registry
+import maven_update
 import tekton_ci_install
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -141,6 +148,48 @@ def validate_maven_args(values):
     if any(v.startswith(('-s', '-gs', '-f', '-o', '-Dmaven.repo.local', '--settings', '--file', '--offline')) for v in values):
         raise ValueError('Maven arguments must not change settings, POM, offline mode or local repository')
     return list(values)
+
+
+# maven-update's verdict is Maven's exit code, so its Maven arguments are an
+# allowlist: the catalog's reviewed Surefire/Failsafe split
+# (docs/operations/tekton-ci.md), under which Surefire runs every unit test and
+# Failsafe every *IT. Everything else (settings, POM, offline, local
+# repository, profiles, reactor selection, fail-never, test selection, reruns,
+# extensions) is refused; task-maven-update.yaml applies the same allowlist.
+SPLIT_SWITCHES = ('-Dtest=!*IT', '-Dsurefire.failIfNoSpecifiedTests=false', '-Dfailsafe.failIfNoSpecifiedTests=false')
+
+
+def validate_update_maven_args(values):
+    values = validate_maven_args(values)
+    refused = [v for v in values if v not in SPLIT_SWITCHES]
+    if refused or len(set(values)) != len(values):
+        raise ValueError('maven-update accepts only the catalog Surefire/Failsafe split as Maven arguments ('
+                         + ', '.join(SPLIT_SWITCHES) + '); refused: ' + ', '.join(refused[:3]))
+    return values
+
+
+def update_plan(plan=None, marker_file=None):
+    """The canonical plan JSON of a maven-update marker: --plan (the marker's
+    JSON object, exactly as the marker carries it) or --marker-file (a file
+    such as an issue body holding the one marker line). Parsed strictly by
+    maven_update.parse_marker, as the task parses it again."""
+    if (plan is None) == (marker_file is None):
+        raise ValueError('maven-update takes exactly one of --plan and --marker-file')
+    try:
+        if plan is not None:
+            if len(plan) > maven_update.MAX_MARKER_BYTES or any(not ' ' <= c <= '~' for c in plan):
+                raise maven_update.MarkerError('the plan must be printable ASCII of at most 4 KiB')
+            parsed = maven_update.parse_marker(maven_update.MARKER_PREFIX + plan + maven_update.MARKER_SUFFIX)
+        else:
+            raw = Path(marker_file).read_bytes()[:maven_update.MAX_BODY_BYTES + 1]
+            if len(raw) > maven_update.MAX_BODY_BYTES:
+                raise maven_update.MarkerError('the marker file exceeds its size bound')
+            parsed = maven_update.parse_marker(raw.decode('utf-8', 'strict'))
+    except UnicodeDecodeError as error:
+        raise ValueError('Invalid maven-update marker: the marker file is not UTF-8') from error
+    except maven_update.MarkerError as error:
+        raise ValueError('Invalid maven-update marker: ' + str(error)) from error
+    return json.dumps(parsed, separators=(',', ':'), ensure_ascii=True)
 
 
 def validate_packages(mode, packages):
@@ -331,6 +380,35 @@ def npm_lock_update(repository, revision, directory, mode, packages, registry_ur
                         [], directory)
 
 
+def maven_update_run(repository, revision, plan, services, maven_args, browser=False):
+    """plan is the canonical plan JSON (update_plan); its module is the
+    module the task edits and verifies. The repository's shared cache is a
+    read-only tail; resolution goes through the repository manager settings."""
+    module = json.loads(plan)['module']
+    if update_plan(plan=plan) != plan:
+        raise ValueError('The maven-update plan is not canonical')
+    return pipeline_run(browser_pipeline('ai-sdlc-maven-update', browser), repository, revision,
+                        [{'name': 'module', 'value': validate_path(module)},
+                         {'name': 'plan', 'value': plan},
+                         {'name': 'services', 'value': validate_services(services)},
+                         {'name': 'maven-args', 'value': validate_update_maven_args(maven_args)}],
+                        [{'name': 'maven-cache', 'persistentVolumeClaim': {
+                            'claimName': tekton_ci_install.cache_claim(repository.lower()), 'readOnly': True}},
+                         {'name': 'maven-settings', 'configMap': {'name': tekton_ci_install.MAVEN_SETTINGS_CONFIGMAP}}],
+                        module)
+
+
+def require_repository_manager(kubectl):
+    """maven-update resolves only through the repository manager: its consumer
+    settings ConfigMap must exist in the CI namespace before a run is created
+    (without it the task pod could not start)."""
+    if run(kubectl + ['get', 'configmap', tekton_ci_install.MAVEN_SETTINGS_CONFIGMAP, '-n', tekton_ci_install.CI_NAMESPACE,
+                      '-o', 'name'], capture_output=True, check=False, timeout=60).returncode != 0:
+        raise ValueError('maven-update resolves through the repository manager, and ConfigMap '
+                         + tekton_ci_install.CI_NAMESPACE + '/' + tekton_ci_install.MAVEN_SETTINGS_CONFIGMAP
+                         + ' is absent; install with --repository-manager nexus or --repository-manager-url')
+
+
 # Registries an audit may send dependency lists to: the public ones, or the
 # in-cluster dependency proxy by cluster IP.
 AUDIT_NPM_REGISTRY = re.compile(r'https://registry\.npmjs\.org/|http://[0-9]{1,3}(?:\.[0-9]{1,3}){3}:8081/')
@@ -379,6 +457,19 @@ def passed(observed, revision, registry=DELIVERY_REGISTRY, image_name=None):
         code = summary.get('mavenExitCode')
         return (observed.get('succeeded') is True and observed.get('commit') == revision and built
                 and type(code) is int and code == 0)
+    if 'applied' in summary:
+        # maven-update passes only when the plan applied and Maven verified it
+        # with tests: exit code 0, at least one test report and test, no
+        # failure or error, and a complete report scan (reportsTruncated; a
+        # trimmed edits echo is bound by diffSHA256 and does not matter). A
+        # pom-level testFailureIgnore or skipTests exits 0, so the code alone
+        # is not enough.
+        code = summary.get('mavenExitCode')
+        counts = {k: summary.get(k) for k in ('reports', 'tests', 'failures', 'errors')}
+        return (observed.get('succeeded') is True and observed.get('commit') == revision and summary.get('applied') is True
+                and type(code) is int and code == 0 and all(type(v) is int for v in counts.values())
+                and counts['reports'] > 0 and counts['tests'] > 0 and counts['failures'] == 0 and counts['errors'] == 0
+                and summary.get('reportsTruncated') is False)
     if 'complete' in summary:
         # An audit passes when it completed; findings are its output, not a failure.
         return observed.get('succeeded') is True and observed.get('commit') == revision and summary.get('complete') is True
@@ -539,6 +630,17 @@ def render_from_args(args, project, browser=None):
             raise ValueError('Audit target is not a catalog ' + ('npm directory' if args.ecosystem == 'npm' else 'Maven module'))
         return dependency_audit(repository, args.revision, args.ecosystem, args.directory, args.registry_url,
                                 args.maven_mirror_url)
+    if args.pipeline == 'maven-update':
+        if project is None:
+            raise ValueError('maven-update needs the project catalog (its module services and Maven arguments)')
+        plan = update_plan(args.plan, args.marker_file)
+        module = json.loads(plan)['module']
+        if args.module not in ('.', module):
+            raise ValueError('--module differs from the module the plan names')
+        entry = module_entry(project, module, args.allow_unverified)
+        services = args.services.split(',') if args.services else entry['services']
+        maven_args = args.maven_arg if args.maven_arg is not None else entry['mavenArgs']
+        return maven_update_run(repository, args.revision, plan, services, maven_args, bool(entry.get('browser', False)))
     entry = module_entry(project, args.module, args.allow_unverified) if project else None
     services = args.services.split(',') if args.services else (entry['services'] if entry else ['none'])
     maven_args = args.maven_arg if args.maven_arg is not None else (entry['mavenArgs'] if entry else [])
@@ -576,11 +678,12 @@ def render_runs(args, project):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('pipeline', choices=['maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit', 'maven-image'])
+    parser.add_argument('pipeline', choices=['maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit', 'maven-image',
+                                             'maven-update'])
     parser.add_argument('--cluster', default='ai-sdlc')
     parser.add_argument('--project', type=Path, help='Catalog, for example ' + str((PROJECTS / 'quarkus-super-heroes.json').relative_to(ROOT)))
     parser.add_argument('--repository', help='owner/name; defaults to the catalog repository')
-    parser.add_argument('--revision', help='Full 40-character commit SHA; maven-dependencies and maven-image default to the base-branch head')
+    parser.add_argument('--revision', help='Full 40-character commit SHA; maven-dependencies, maven-update and maven-image default to the base-branch head')
     parser.add_argument('--module', default='.')
     parser.add_argument('--services', help='Comma-separated services; defaults to the catalog entry or none')
     parser.add_argument('--maven-arg', action='append', default=None, help='Extra Maven switch; replaces the catalog arguments')
@@ -594,6 +697,8 @@ def main(argv=None):
     parser.add_argument('--mode', default='update', choices=['update', 'audit-fix'])
     parser.add_argument('--package', action='append', help='npm-lock-update update mode: a package name (npm update takes no versions)')
     parser.add_argument('--registry-url', default='', help='npm-lock-update: registry or proxy URL')
+    parser.add_argument('--plan', help='maven-update: the JSON object of a maven-update marker, exactly as the marker carries it')
+    parser.add_argument('--marker-file', help='maven-update: a file, such as an intake issue body, holding the one maven-update marker line')
     parser.add_argument('--allow-unverified', action='store_true', help='Run a catalog module whose status is unverified')
     parser.add_argument('--image', help='maven-image: the image repository name, one lowercase path segment; '
                                         'defaults to --module, and is required for a root module (--module .)')
@@ -611,14 +716,20 @@ def main(argv=None):
     if not re.fullmatch(r'[a-z][a-z0-9-]{0,35}', args.cluster) or not 0 <= args.wait <= 7200:
         raise ValueError('Invalid cluster name or wait bound')
     project = load_project(args.project) if args.project else None
-    if args.pipeline == 'maven-dependencies':
-        # The only pipeline that writes the shared cache: trusted inputs only.
+    if args.pipeline != 'maven-update' and (args.plan is not None or args.marker_file is not None):
+        raise ValueError('--plan and --marker-file apply to maven-update only')
+    if args.pipeline in ('maven-dependencies', 'maven-update'):
+        # maven-dependencies writes the shared cache; maven-update runs the
+        # module's code with the repository manager's egress: trusted inputs only.
         if project is None:
-            raise ValueError('maven-dependencies needs the project catalog to name its base branch')
+            raise ValueError(args.pipeline + ' needs the project catalog to name its base branch')
+        if args.pipeline == 'maven-update':
+            # Refuse a malformed plan before reading GitHub.
+            update_plan(args.plan, args.marker_file)
         head = base_head(project['repository'], project['baseBranch'])
         args.revision = args.revision or head
         if args.revision != head:
-            raise ValueError('maven-dependencies must use the current base-branch head')
+            raise ValueError(args.pipeline + ' must use the current base-branch head')
     if args.pipeline != 'maven-image' and (args.delivery_registry != 'zot' or args.delivery_namespace != 'ai-sdlc-production'
                                            or args.image is not None):
         raise ValueError('--image, --delivery-registry and --delivery-namespace apply to maven-image only')
@@ -637,6 +748,8 @@ def main(argv=None):
         # The fills write one cache: the second starts only after the first passed.
         raise ValueError('A browser module fills the cache twice (plain, then browser); pass --wait')
     kubectl = connect(args.cluster, args.platform) if args.platform != 'kind' else connect(args.cluster)
+    if args.pipeline == 'maven-update':
+        require_repository_manager(kubectl)
     if 'taskRunSpecs' in runs[0]['spec']:
         require_runtime_class(kubectl, args.runtime_class)
         if args.platform == 'kind':

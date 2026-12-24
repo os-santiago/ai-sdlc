@@ -260,6 +260,11 @@ reaches every public address on the manager's port. The delivery
 controller's dependency refresh likewise turns on only with the in-cluster
 manager or a pinned external one. The Tekton report shows
 `mavenDependencies.egress: repository-manager` and the applied Task digest.
+
+**`maven-update`** (the deterministic Maven update, #1570) carries the
+consumer label as committed and binds the ConfigMap as its `maven-settings`
+workspace; it reads no credential, so an external manager that requires one
+cannot serve it ([Tekton CI](tekton-ci.md)).
 The Task follows the selection of the install that applies Tekton CI
 (`--tekton-ci`, or `--delivery`/generator tools): add or remove the
 repository manager options together with `--tekton-ci`.

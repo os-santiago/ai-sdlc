@@ -122,6 +122,8 @@ and publishes `claim`.
 | `ai-sdlc-maven-dependencies-browser` | `maven-dependencies`, maven step in the pinned Playwright Java toolchain image | DNS + public HTTPS | trusted base-branch head only |
 | `ai-sdlc-maven-dependency-overlay` | `dependency-overlay-claim` (prepare), `maven-dependency-overlay`, `dependency-overlay-claim` (seal) | the API server only (prepare, seal); the repository manager only (resolve) | no: release coordinates only ([candidate overlays](dependency-cache.md#candidate-overlays)) |
 | `ai-sdlc-maven-dependency-cache` | `dependency-overlay-claim` (prepare, kind `cache`), `source-checkout`, `maven-dependencies` per module slot (and its browser fill), `dependency-overlay-claim` (seal) | the API server only (prepare, seal); GitHub (checkout); the repository manager only (fills) | trusted base revision only ([automated refresh and seal](dependency-cache.md#automated-refresh-and-seal)) |
+| `ai-sdlc-maven-update` | `maven-update` (edit, then `mvn -B verify`) | the repository manager only | trusted base-branch head only, with the planned `pom.xml` edit (cluster administrators) |
+| `ai-sdlc-maven-update-browser` | `maven-update`, maven step in the pinned Playwright Java toolchain image | the repository manager only | as `ai-sdlc-maven-update`, for `"browser": true` modules |
 
 **Browser variants (`-browser`).** A module whose tests drive a browser (the
 Playwright `UIResourceTests` of quarkus-super-heroes) runs in the `-browser`
@@ -715,6 +717,91 @@ old and new versions (or `resolutionChanged` when only the resolved URL or
 integrity changed), the diff size and its SHA-256; the full diff and lockfile are
 written under `npm-lock-update/` in the run's source workspace.
 
+**`maven-update`** is the deterministic Maven update
+([#1570](https://github.com/os-santiago/ai-sdlc/issues/1570) stage 2), the
+Maven analogue of `npm-lock-update`. Its `plan` parameter is the JSON object
+of an intake issue's `ai-sdlc-maven-update` marker
+([deterministic Maven update](../architecture/vulnerability-intake.md#deterministic-maven-update)),
+exactly in canonical form, and it must name the `module` parameter.
+
+1. The `edit` step runs `tools/maven_update.py`, embedded byte for byte in the
+   Task (a test keeps the copy identical). It has no network and runs no
+   repository code. It applies exactly the planned edits to `<module>/pom.xml`
+   and writes the editor result and the unified diff under `maven-update/` in
+   the run's source workspace, outside the checkout. A refusal records its
+   stable code (`maven_update.REFUSALS`), and Maven does not run. The edit
+   step also writes its result to a small volume that only the edit and
+   summarize steps mount, and the summary reads that copy, so the Maven step,
+   which runs repository code, cannot change what the summary reports about
+   the edit.
+2. The egress gate runs, then `mvn -B verify` in the module. Tests run and are
+   never ignored, so Maven's exit code is the verdict. The catalog services
+   start as sidecars, as for `maven-dependencies`. Maven resolves only through
+   the repository manager's consumer settings (the `ai-sdlc-maven-settings`
+   ConfigMap, bound as a workspace) into a private local repository in the
+   pod. The repository's shared cache is mounted read-only as a
+   local-repository tail, so no shared cache is ever written. `.mvn` is pinned
+   to the checkout root. Maven arguments are an allowlist: the only accepted
+   arguments are the catalog's Surefire/Failsafe split (`-Dtest=!*IT` with
+   `-Dsurefire.failIfNoSpecifiedTests=false` and
+   `-Dfailsafe.failIfNoSpecifiedTests=false`), each at most once, under which
+   every test still runs. Every token of the root `.mvn/maven.config` is refused when it
+   changes settings, the POM, the reactor (`-N`, `-pl`, `-rf`, `-am`, `-amd`),
+   profiles (`-P`), offline mode, failure handling (`--fail-never`, `-fn`,
+   `--fail-at-end`) or the local repository, or when it ignores, skips,
+   selects or reruns tests (including `-Dgroups`, `-DexcludedGroups`, test
+   include and exclude files, JUnit 5 engine filters and
+   `rerunFailingTestsCount`) or loads Maven extensions
+   (`-Dmaven.ext.class.path`). Every token of `.mvn/jvm.config` is checked
+   against the same property set. Every token of both files must also be
+   plain: letters, digits and `. _ : / = + , @ % -` only. Maven 3.9 strips
+   quotes from `maven.config` entries (`"--fail-never"` works) and the `mvn`
+   script evaluates `jvm.config` in the shell, so quotes, escapes, expansions
+   and globs could otherwise hide a refused switch. Each config must be a
+   regular file of at most 64 KiB, not a symbolic link. A root
+   `.mvn/extensions.xml` is refused: core extensions load Maven code before
+   the build, and the catalog uses none. Other repository code (the POM's
+   plugins and the tests) runs under the base-head trust. A `"browser": true` module runs
+   `ai-sdlc-maven-update-browser`, whose maven step uses the Playwright Java
+   image, so its UI tests have Chromium.
+3. The summary carries `applied`, `refusal` and `reason`, the applied `edits`,
+   `diffBytes` (a bounded integer) and `diffSHA256`, `mavenExitCode` (null
+   when the edit was refused), test counts over the module and the reactor
+   modules below it, up to 10 failing test names, up to 5 compiler errors and
+   `missingDependencies`. Edit values are published whole or dropped, never
+   cut. It is trimmed to the termination message share
+   of the pod's eight containers (`truncated`). `reportsTruncated` is set when
+   the report scan is incomplete: more than 500 reports, more than 20000
+   visited directories, or a report without a countable `<testsuite>` header
+   in its first 4 MiB. The scan follows no symbolic links and skips `.git`
+   and `node_modules`, and it has no depth limit.
+
+The summary and the files under `maven-update/` are evidence, not the
+candidate. They come from a pod that ran repository code, so factory routing
+(stage 3) must re-create the candidate from the marker with the trusted editor
+and require that its `diffSHA256` equals the run's, and it must never use
+`maven-update/` outputs written after the maven step.
+
+The task holds no credential and publishes nothing. The candidate reaches
+GitHub only through the factory's verification, review and publication path
+(stage 3). The pods carry `ai-sdlc.io/ci-egress: repository-manager`, so the
+pipeline needs a repository manager (`--repository-manager nexus` or
+`--repository-manager-url`). An external manager that requires a reader
+credential cannot serve it, because no credential is mounted. Admission admits
+the pipeline only for cluster administrators until factory routing adds its
+own identity. `tools/tekton_ci_run.py` runs it only on the current base-branch
+head, for a catalog module, and only when the settings ConfigMap exists. That
+base-head check is client-side only, so factory routing must enforce it
+server-side or in the controller. A run passes only when `applied` is true,
+`mavenExitCode` is 0, at least one report and one test were counted, there are
+no failures or errors, and the report scan is complete (`reportsTruncated` is
+false). A trimmed `edits` echo does not fail a run, because `diffSHA256` binds
+the edits. The verdict covers
+the tests the build runs. A POM that sets `skipTests` or a test filter in its
+own build configuration is reviewed repository code that the task does not
+detect, so one module's reports can still pass a run in which another module
+skipped its tests.
+
 **`dependency-audit`** reports known vulnerabilities of one npm lockfile or
 one Maven module (target must be a catalog npm directory or module). Neither
 tool runs project code. **What leaves the cluster:**
@@ -1023,7 +1110,9 @@ code, so the build and test phases are equally untrusted; they run only in
   cluster Services, other pods or the host network. `maven-build-test` has no
   network at all. `oci-image-append` alone carries `ai-sdlc.io/ci-egress:
   registry` (`ai-sdlc-ci-registry`): TCP 5000 to the delivery registry pods
-  and nothing else, not even DNS.
+  and nothing else, not even DNS. `maven-dependency-overlay` and
+  `maven-update` carry `ai-sdlc.io/ci-egress: repository-manager`
+  (`ai-sdlc-ci-repository-manager`): the repository manager only.
 
 **Remaining exposure, until the proxy exists:** `maven-dependencies` executes
 the base branch's build plugins and tests with public HTTPS egress. That code
@@ -1088,6 +1177,16 @@ per service directory. Its upstream workflow `simple-build-test.yml` runs
      --revision "$sha" --directory ui-super-heroes/src/main/webui --package axios --wait 1800
    python3 tools/tekton_ci_run.py npm-lock-update --cluster ai-sdlc --project $P \
      --revision "$sha" --directory ui-super-heroes/src/main/webui --mode audit-fix --wait 1800
+   ```
+
+6. Apply an intake issue's deterministic Maven update to the base-branch head
+   and verify it (cluster administrators, with a repository manager). Pass
+   the issue body, or the marker's JSON object with `--plan`:
+
+   ```bash
+   gh issue view 42 -R OWNER/REPO --json body -q .body > /tmp/issue.md
+   python3 tools/tekton_ci_run.py maven-update --cluster ai-sdlc --project $P \
+     --marker-file /tmp/issue.md --wait 3600
    ```
 
 The tool validates every input before cluster access, checks the cluster's
