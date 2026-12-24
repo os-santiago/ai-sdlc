@@ -1,0 +1,606 @@
+"""Deterministic dependency dispositions: not affected, or already fixed (tools/vuln_disposition.py, #1732).
+
+Fixtures (tools/fixtures/vulnerability-intake/dependency-disposition/):
+- issue-124.md and issue-125.md: the bodies of the seeded battery cases os-santiago/quarkus-super-heroes#124
+  (CVE-2022-22965 against rest-villains, which has no Spring Framework dependency) and #125
+  (CVE-2022-42889 in commons-text, managed at 1.15.0 by the Quarkus 3.40.1 BOM);
+- rest-villains-cc84539e.list: the real `maven-dependency-plugin:3.8.1:list` output of rest-villains at
+  cc84539e (the battery's revision), resolved with the catalog's pinned Maven image.
+No test touches the network.
+"""
+import contextlib
+import io
+import json
+import re
+from pathlib import Path
+import tempfile
+import unittest
+
+import vuln_disposition as disposition
+
+FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'vulnerability-intake' / 'dependency-disposition'
+REPO = 'os-santiago/quarkus-super-heroes'
+SHA = 'cc84539e37aa9fb5d2fee0939bc8af7ea668f2ba'
+TEXT = 'org.apache.commons:commons-text'
+SPRING = 'org.springframework:spring-beans'
+TIME = '2026-12-24T17:00:00Z'
+
+
+def body(number):
+    return (FIXTURES / f'issue-{number}.md').read_text()
+
+
+def listing():
+    return (FIXTURES / 'rest-villains-cc84539e.list').read_text()
+
+
+def run(number_or_body, text=None, module='rest-villains', exit_code=0):
+    issue = body(number_or_body) if isinstance(number_or_body, int) else number_or_body
+    advisory, source = disposition.parse_advisory(issue)
+    return disposition.decide(advisory, source, listing() if text is None else text, repository=REPO, revision=SHA,
+                              module=module, resolver_exit=exit_code, unchecked=disposition.unchecked_packages(issue, advisory))
+
+
+def tiny(*lines):
+    return disposition.LIST_HEADER + '\n' + ''.join(f'   {line}\n' for line in lines)
+
+
+def finding(coordinates, fixed, advisory='CVE-2099-0001', installed=None):
+    return (f'> rest-villains: {advisory} high, package {coordinates}' + (f'@{installed}' if installed else '')
+            + f', fixed in {fixed}.')
+
+
+def marker_body(packages, module='rest-villains', advisories=('CVE-2022-42889',)):
+    packages = [dict({'advisories': list(advisories)}, **p) for p in packages]
+    return 'An issue.\n\n' + disposition.render_marker({'ecosystem': 'maven', 'module': module, 'packages': packages}) + '\n'
+
+
+class SeededCaseTests(unittest.TestCase):
+    """The battery's cases C and D end as evidenced not_affected dispositions, without a generation."""
+
+    def test_issue_124_spring4shell_is_not_affected_component_not_present(self):
+        advisory, source = disposition.parse_advisory(body(124))
+        self.assertEqual(source, 'issue')
+        self.assertEqual(advisory, {'ecosystem': 'maven', 'module': 'rest-villains',
+                                    'packages': [{'advisories': ['CVE-2022-22965'], 'coordinates': SPRING, 'fixed': '5.3.18'}]})
+        record = run(124)
+        self.assertEqual((record['outcome'], record['justification'], record['reason']),
+                         ('not_affected', 'component_not_present', None))
+        self.assertEqual(record['advisories'], ['CVE-2022-22965'])
+        self.assertEqual(record['packages'], [{'advisories': ['CVE-2022-22965'], 'coordinates': SPRING, 'fixed': '5.3.18',
+                                               'status': 'not-present', 'resolved': [], 'resolvedCount': 0}])
+        self.assertEqual(record['resolution']['artifacts'], 453)
+        self.assertEqual(record['resolution']['tool'], disposition.RESOLVER)
+        self.assertRegex(record['resolution']['sha256'], r'^[0-9a-f]{64}$')
+
+    def test_issue_125_text4shell_is_not_affected_the_fixed_version_is_in_use(self):
+        advisory, source = disposition.parse_advisory(body(125))
+        self.assertEqual(advisory['packages'], [{'advisories': ['CVE-2022-42889'], 'coordinates': TEXT, 'fixed': '1.10.0',
+                                                 'installed': '1.9'}])
+        record = run(125)
+        self.assertEqual((record['outcome'], record['justification']), ('not_affected', 'vulnerable_code_not_present'))
+        [package] = record['packages']
+        self.assertEqual(package['status'], 'fixed')
+        self.assertEqual(package['resolved'], [{'version': '1.15.0', 'scope': 'compile', 'type': 'jar'}])
+        self.assertEqual(package['installed'], '1.9')  # the advisory's stale inventory, kept as context
+
+    def test_the_same_advisory_on_a_vulnerable_tree_is_affected_and_continues(self):
+        stale = listing().replace('org.apache.commons:commons-text:jar:1.15.0:compile', 'org.apache.commons:commons-text:jar:1.9:compile')
+        record = run(125, stale)
+        self.assertEqual((record['outcome'], record['justification']), ('affected', None))
+        self.assertEqual(record['packages'][0]['status'], 'vulnerable')
+        self.assertIsNone(disposition.render_comment(record))
+        self.assertIsNone(disposition.vex_document(record, TIME))
+
+    def test_a_transitive_package_is_present_even_when_the_pom_does_not_declare_it(self):
+        # jboss-logging is not in rest-villains/pom.xml; the resolved tree still holds it.
+        record = run(marker_body([{'coordinates': 'org.jboss.logging:jboss-logging', 'fixed': '99.0'}]))
+        self.assertEqual(record['outcome'], 'affected')
+        self.assertEqual(record['packages'][0]['resolved'][0]['scope'], 'compile')
+
+    def test_a_test_scoped_vulnerable_package_is_not_dispositioned(self):
+        record = run(marker_body([{'coordinates': 'io.rest-assured:rest-assured', 'fixed': '99.0'}]))
+        self.assertEqual(record['outcome'], 'affected')
+        self.assertEqual(record['packages'][0]['resolved'][0]['scope'], 'test')
+
+    def test_every_classifier_of_a_package_must_be_fixed(self):
+        # org.jacoco.agent resolves twice (with and without the runtime classifier).
+        record = run(marker_body([{'coordinates': 'org.jacoco:org.jacoco.agent', 'fixed': '0.8.15'}]))
+        self.assertEqual(record['justification'], 'vulnerable_code_not_present')
+        self.assertEqual(record['packages'][0]['resolvedCount'], 2)
+        mixed = listing().replace('org.jacoco:org.jacoco.agent:jar:runtime:0.8.15:test', 'org.jacoco:org.jacoco.agent:jar:runtime:0.8.14:test')
+        self.assertEqual(run(marker_body([{'coordinates': 'org.jacoco:org.jacoco.agent', 'fixed': '0.8.15'}]), mixed)['outcome'],
+                         'affected')
+
+    def test_mixed_absent_and_fixed_packages_are_vulnerable_code_not_present(self):
+        record = run(marker_body([{'coordinates': TEXT, 'fixed': '1.10.0'}, {'coordinates': SPRING, 'fixed': '5.3.18'}]))
+        self.assertEqual(record['justification'], 'vulnerable_code_not_present')
+        self.assertEqual([p['status'] for p in record['packages']], ['fixed', 'not-present'])
+
+
+class FailClosedTests(unittest.TestCase):
+    """Anything the check cannot prove is undetermined (the flow continues), never not_affected."""
+
+    def assertUndetermined(self, record, reason):
+        self.assertEqual((record['outcome'], record['justification'], record['reason']), ('undetermined', None, reason))
+        self.assertIsNone(disposition.render_comment(record))
+        self.assertIsNone(disposition.vex_document(record, TIME))
+
+    def test_a_failed_resolution_is_undetermined_even_with_a_listing(self):
+        self.assertUndetermined(run(124, exit_code=1), 'resolution-failed')
+
+    def test_an_empty_or_headerless_listing_is_malformed(self):
+        self.assertUndetermined(run(124, ''), 'resolution-malformed')
+        # Cut after its header: never "nothing resolved".
+        self.assertUndetermined(run(124, '\n' + disposition.LIST_HEADER + '\n\n'), 'resolution-malformed')
+        headerless = listing().replace(disposition.LIST_HEADER + '\n', '')
+        self.assertUndetermined(run(124, headerless), 'resolution-malformed')
+
+    def test_maven_log_noise_or_a_truncated_line_is_malformed(self):
+        self.assertUndetermined(run(124, listing() + '[ERROR] Failed to execute goal\n'), 'resolution-malformed')
+        self.assertUndetermined(run(124, listing() + '   org.springframework:spring-beans:jar\n'), 'resolution-malformed')
+
+    def test_a_module_without_dependencies_is_component_not_present(self):
+        record = run(124, disposition.LIST_HEADER + '\n   none\n\n')
+        self.assertEqual(record['justification'], 'component_not_present')
+        self.assertEqual(record['resolution']['artifacts'], 0)
+        artifact = next(line for line in listing().split('\n') if line.startswith('   '))
+        self.assertUndetermined(run(124, disposition.LIST_HEADER + '\n   none\n' + artifact + '\n'), 'resolution-malformed')
+
+    def test_a_listing_of_another_module_is_refused(self):
+        self.assertUndetermined(run(124, module='rest-heroes'), 'module-mismatch')
+
+    def test_an_oversized_listing_is_refused(self):
+        self.assertUndetermined(run(124, listing() * 60), 'resolution-too-large')
+
+    def test_a_qualifier_whose_order_is_not_claimed_is_undetermined(self):
+        vendor = listing().replace('commons-text:jar:1.15.0:compile', 'commons-text:jar:1.10.0.redhat-00001:compile')
+        self.assertUndetermined(run(125, vendor), 'version-order-unknown')
+
+    def test_a_vulnerable_package_outweighs_an_unknown_order(self):
+        text = listing().replace('commons-text:jar:1.15.0:compile', 'commons-text:jar:1.10.0.redhat-00001:compile')
+        text = text.replace('org.jacoco:org.jacoco.agent:jar:0.8.15:test', 'org.jacoco:org.jacoco.agent:jar:0.8.1:test')
+        record = run(marker_body([{'coordinates': TEXT, 'fixed': '1.10.0'},
+                                  {'coordinates': 'org.jacoco:org.jacoco.agent', 'fixed': '0.8.15'}]), text)
+        self.assertEqual(record['outcome'], 'affected')
+
+
+class VersionOrderTests(unittest.TestCase):
+    CASES = [
+        ('1.15.0', '1.10.0', True), ('1.10.0', '1.10.0', True), ('1.9', '1.10.0', False), ('1.10', '1.10.0', True),
+        ('1.10.0.1', '1.10.0', True), ('2.0.0-alpha1', '1.10.0', True), ('1.11.0-SNAPSHOT', '1.10.0', True),
+        ('1.10.0-SNAPSHOT', '1.10.0', False), ('1.10.0-rc1', '1.10.0', False), ('1.10.0-M2', '1.10.0', False),
+        ('1.10.0', '1.10.0-rc2', True), ('1.10.0.Final', '1.10.0', True), ('4.1.137.Final', '4.1.137.Final', True),
+        ('4.1.130.Final', '4.1.137.Final', False), ('5.3.18.RELEASE', '5.3.18', True), ('1.10.0-GA', '1.10.0', True),
+        ('1.10.0.redhat-00001', '1.10.0', None), ('1.10.0-1', '1.10.0', None), ('1.10.0-sp1', '1.10.0', None),
+        ('1.10.0-rc1', '1.10.0-rc2', None), ('1.10.0-rc1', '1.10.0-rc1', True), ('33.5.0-jre', '33.7.2-android', False),
+        ('33.7.2-jre', '33.7.2-android', None), ('r09', '1.0', None), ('1.0', 'latest', None), (None, '1.0', None),
+        # "_" is no separator: _final, _ga and _rc1 are unknown qualifiers, never aliases.
+        ('1.0', '1.0_final', None), ('1.0_ga', '1.0', None), ('1.0_rc1', '1.0', None),
+        # Separators before a pre-release qualifier change Maven's order (independent audit of #1739).
+        ('1.0-rc-1', '1.0.rc-1', None), ('1.0-beta-1', '1.0.beta-1', None), ('1.0-alpha-2', '1.0.alpha-2', None),
+        ('1.0-beta.1', '1.0.beta.1', None), ('9.00-rc-1', '9.0.rc-1', None), ('1.0.rc-1', '1.0-rc-1', None),
+        ('1.0-rc-1', '1.0-rc-1', True), ('1.0.Final', '1.0-final', True),
+        # `_` after a pre-release qualifier: Maven sorts rc_1, alpha_1, snapshot_0 after the release (delta re-audit).
+        ('1.0', '1.0-rc_1', None), ('1.0', '1.0-alpha_1', None), ('1.0', '1.0-snapshot_0', None), ('1.0-rc_1', '1.0', None),
+        # Doubled separators: Maven reads 1..2 as 1.0.2.
+        ('1.0.01.12.0', '1..20241201', None), ('1..20241201', '1.0.10', None), ('1.0--rc1', '1.0', None),
+        # Zero-padded numbers with an equal pre-release tail are not claimed equal.
+        ('0.2.9.rc.1', '0.2.9.0.0.rc.1', None), ('0.2.9.0.0.rc.1', '0.2.9.rc.1', None),
+    ]
+
+    def test_the_order_table(self):
+        for resolved, fixed, want in self.CASES:
+            with self.subTest(resolved=resolved, fixed=fixed):
+                self.assertIs(disposition.decide_version(resolved, fixed), want)
+
+
+class AdvisoryTests(unittest.TestCase):
+    def test_the_marker_round_trips_canonically(self):
+        line = disposition.render_marker({'ecosystem': 'maven', 'module': '.', 'packages': [
+            {'fixed': '1.10.0', 'coordinates': TEXT, 'advisories': ['GHSA-xxph-c9ww-hj94', 'CVE-2022-42889']}]})
+        self.assertEqual(line, '<!-- ai-sdlc-dependency-check: {"ecosystem":"maven","module":".","packages":[{"advisories":'
+                               '["CVE-2022-42889","GHSA-xxph-c9ww-hj94"],"coordinates":"org.apache.commons:commons-text",'
+                               '"fixed":"1.10.0"}]} -->')
+        self.assertEqual(disposition.parse_advisory('text\r\n' + line + '\r\nmore\n'),
+                         ({'ecosystem': 'maven', 'module': '.', 'packages': [
+                             {'advisories': ['CVE-2022-42889', 'GHSA-xxph-c9ww-hj94'], 'coordinates': TEXT, 'fixed': '1.10.0'}]},
+                          'marker'))
+
+    def test_malformed_markers_refuse(self):
+        good = disposition.render_marker({'ecosystem': 'maven', 'module': 'a', 'packages': [
+            {'advisories': ['CVE-2022-42889'], 'coordinates': TEXT, 'fixed': '1.10.0'}]})
+        bad = [
+            good.replace('{"ecosystem"', '{ "ecosystem"'),               # not canonical
+            'x ' + good,                                                   # not on a line of its own
+            good + '\n' + good,                                            # twice
+            good + '\n<!-- AI SDLC dependency_check: {} -->',              # a second spelling
+            good.replace('"maven"', '"npm"'),                              # ecosystem
+            good.replace('"module":"a"', '"module":"../a"'),               # module path
+            good.replace('"fixed":"1.10.0"', '"fixed":">=1.10.0"'),        # range, not a version
+            good.replace('commons-text"', 'commons-text:jar"'),            # coordinates
+            good.replace('"CVE-2022-42889"', '"CVE-22-1"'),                # identifier
+            good.replace('"fixed":"1.10.0"', '"fixed":"1.10.0","note":"x"'),  # unknown key
+            good.replace('{"ecosystem"', '{"ecosystem":"maven","ecosystem"'),  # duplicate key
+            good.replace('"advisories":["CVE-2022-42889"],', ''),         # a package without identifiers
+        ]
+        for text in bad:
+            with self.subTest(text=text):
+                with self.assertRaises(disposition.AdvisoryError):
+                    disposition.parse_advisory(text)
+
+    def test_reported_finding_grammar(self):
+        line = '> rest-villains: CVE-2022-42889 critical, package org.apache.commons:commons-text@1.9, fixed in 1.10.0.'
+        self.assertEqual(disposition.parse_advisory(line)[0]['packages'][0]['installed'], '1.9')
+        two = line + '\n> rest-villains: CVE-2022-42889 high, package org.apache.commons:commons-lang3, fixed in 3.18.0.'
+        self.assertEqual([p['coordinates'] for p in disposition.parse_advisory(two)[0]['packages']],
+                         ['org.apache.commons:commons-lang3', TEXT])
+        again = line + '\n' + line.replace('CVE-2022-42889', 'GHSA-xxph-c9ww-hj94')
+        self.assertEqual(disposition.parse_advisory(again)[0]['packages'][0]['advisories'],
+                         ['CVE-2022-42889', 'GHSA-xxph-c9ww-hj94'])
+        self.assertEqual(disposition.parse_advisory('nothing here\n'), (None, None))
+        for text in [
+            line.replace('fixed in 1.10.0.', 'fixed in 1.10.0 or later.'),          # near miss
+            line.replace('critical', 'severe'),                                     # unknown severity
+            line.replace('rest-villains', 'rest villains'),                         # space in the module
+            line.replace('villains:', 'villains'),                                  # no colon
+            line.replace('CVE-', 'CVE -'),                                          # broken identifier
+            '\t' + line.replace('package', 'PACKAGE'),                              # case
+            line + '\n' + line.replace('rest-villains', 'rest-heroes'),             # two modules
+            line + '\n' + line.replace('1.10.0', '1.11.0'),                         # one package, two fixes
+            line + '\n' + marker_body([{'coordinates': TEXT, 'fixed': '1.10.0'}]),  # two sources
+        ]:
+            with self.subTest(text=text):
+                with self.assertRaises(disposition.AdvisoryError):
+                    disposition.parse_advisory(text)
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_the_comment_holds_only_validated_tokens(self):
+        hostile = body(124).replace('## Context', '## Context\n\n<img src=x> @someone [link](http://example.invalid) `code`')
+        comment = disposition.render_comment(run(hostile))
+        self.assertTrue(comment.startswith(disposition.COMMENT_MARKER + '\n'))
+        for fragment in ('<img', '@someone', 'example.invalid', 'Spring4Shell', 'data binding'):
+            self.assertNotIn(fragment, comment)
+        self.assertIn('| `org.springframework:spring-beans` | CVE-2022-22965 | 5.3.18 | none | not resolved in any scope |', comment)
+        self.assertIn('`component_not_present`', comment)
+        self.assertIn('453 artifacts', comment)
+        self.assertNotIn('acceptance criteria', comment.lower())  # never asks the author to rewrite the issue
+
+    def test_the_comment_of_an_already_fixed_advisory_names_the_resolved_version(self):
+        comment = disposition.render_comment(run(125))
+        self.assertIn('**Not affected: the fixed version is already in use**', comment)
+        self.assertIn('| `org.apache.commons:commons-text` | CVE-2022-42889 | 1.10.0 | 1.15.0 (compile) | fixed version in use |',
+                      comment)
+
+    def test_the_vex_document(self):
+        record = run(125)
+        vex = disposition.vex_document(record, TIME)
+        self.assertEqual(vex['@context'], 'https://openvex.dev/ns/v0.2.0')
+        [statement] = vex['statements']
+        self.assertEqual((statement['vulnerability'], statement['status'], statement['justification']),
+                         ({'name': 'CVE-2022-42889'}, 'not_affected', 'vulnerable_code_not_present'))
+        self.assertEqual(statement['products'], [{'@id': f'pkg:github/{REPO}@{SHA}#rest-villains',
+                                                  'subcomponents': [{'@id': 'pkg:maven/org.apache.commons/commons-text@1.15.0'}]}])
+        self.assertIn('resolves to 1.15.0, at or above the fixed version 1.10.0', statement['impact_statement'])
+        self.assertEqual(vex['@id'], disposition.vex_document(run(125), TIME)['@id'])  # derived from the evidence
+        self.assertNotEqual(vex['@id'], disposition.vex_document(record, '2026-12-24T17:00:01Z')['@id'])  # one id, one content
+        spring = disposition.vex_document(run(124), TIME)['statements'][0]
+        self.assertEqual(spring['products'][0]['subcomponents'], [{'@id': 'pkg:maven/org.springframework/spring-beans'}])
+        for bad in ('2026-12-24 17:00', '2026-99-99T99:99:99Z', '2026-02-30T10:00:00Z'):
+            with self.subTest(timestamp=bad), self.assertRaises(disposition.AdvisoryError):
+                disposition.vex_document(record, bad)
+
+    def test_each_statement_names_only_the_packages_of_its_identifier(self):
+        text = ('> rest-villains: CVE-2022-42889 critical, package org.apache.commons:commons-text, fixed in 1.10.0.\n'
+                '> rest-villains: CVE-2022-22965 critical, package org.springframework:spring-beans, fixed in 5.3.18.\n')
+        vex = disposition.vex_document(run(text), TIME)
+        statements = {s['vulnerability']['name']: s for s in vex['statements']}
+        self.assertEqual(statements['CVE-2022-22965']['products'][0]['subcomponents'],
+                         [{'@id': 'pkg:maven/org.springframework/spring-beans'}])
+        self.assertEqual(statements['CVE-2022-22965']['justification'], 'component_not_present')
+        self.assertEqual(statements['CVE-2022-42889']['products'][0]['subcomponents'],
+                         [{'@id': 'pkg:maven/org.apache.commons/commons-text@1.15.0'}])
+        self.assertEqual(statements['CVE-2022-42889']['justification'], 'vulnerable_code_not_present')
+
+    def test_decide_refuses_invalid_identity(self):
+        advisory, source = disposition.parse_advisory(body(124))
+        for kwargs in ({'repository': 'not a repo'}, {'revision': 'cc84539e'}, {'module': '/abs'}):
+            args = dict(dict(repository=REPO, revision=SHA, module='rest-villains', unchecked=[]), **kwargs)
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(disposition.AdvisoryError):
+                    disposition.decide(advisory, source, listing(), **args)
+        # unchecked has no default: an embedder must pass unchecked_packages' result.
+        with self.assertRaises(TypeError):
+            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains')
+        with self.assertRaises(disposition.AdvisoryError):
+            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=None)
+
+
+MAVEN_ORDER = FIXTURES / 'maven-version-order.tsv'
+MAVEN_ORDER_DECIDED = 3003
+
+
+class MavenOrderTests(unittest.TestCase):
+    """decide_version against Maven 3.9.16 ComparableVersion (maven-version-order.tsv, see its header)."""
+
+    def test_never_contradicts_maven_and_keeps_its_coverage(self):
+        decided, wrong = 0, []
+        for line in MAVEN_ORDER.read_text().splitlines():
+            if line.startswith('#'):
+                continue
+            resolved, fixed, sign = line.split('\t')
+            order = disposition.decide_version(resolved, fixed)
+            if order is None:
+                continue
+            decided += 1
+            if order != (int(sign) >= 0):
+                wrong.append((resolved, fixed, sign, order))
+        self.assertEqual(wrong, [])
+        # A rule that stops deciding (for example dropping the release-alias tails) shows as lost coverage.
+        self.assertEqual(decided, MAVEN_ORDER_DECIDED)
+
+
+class AuditTests(unittest.TestCase):
+    """The independent audit of #1739 (head 2d6a81fc)."""
+
+    def test_the_separator_case_end_to_end_is_undetermined(self):
+        record = run(finding('g.x:a', '1.0.rc-1'), tiny('g.x:a:jar:1.0-rc-1:compile'))
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'version-order-unknown'))
+
+    def test_a_relocated_package_is_never_component_not_present(self):
+        record = run(finding('mysql:mysql-connector-java', '8.2.0', 'CVE-2023-22102', '8.0.33'),
+                     tiny('com.mysql:mysql-connector-j:jar:8.0.33:runtime -- module com.mysql.cj'))
+        self.assertEqual((record['outcome'], record['justification'], record['reason']),
+                         ('undetermined', None, 'related-package-present'))
+        self.assertEqual(record['packages'][0]['related'], ['com.mysql:mysql-connector-j'])
+        hibernate = run(finding('org.hibernate:hibernate-core', '6.0.0'), tiny('org.hibernate.orm:hibernate-core:jar:6.4.4.Final:compile'))
+        self.assertEqual(hibernate['reason'], 'related-package-present')
+        # The same artifactId in an unrelated group is a possible relocation too.
+        moved = run(finding('com.example:widget', '2.0'), tiny('org.other:widget:jar:1.0:compile'))
+        self.assertEqual((moved['reason'], moved['packages'][0]['related']), ('related-package-present', ['org.other:widget']))
+
+    def test_a_vulnerable_sibling_of_an_absent_package_is_not_hidden(self):
+        # The audit's repro: spring-beans quoted (absent), spring-webmvc 5.3.17 resolved.
+        record = run(body(124), tiny('org.springframework:spring-webmvc:jar:5.3.17:compile'))
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'related-package-present'))
+
+    def test_an_unrelated_listing_keeps_component_not_present(self):
+        self.assertEqual(run(124)['packages'][0].get('related'), None)
+        self.assertEqual(run(finding('org.springframework:spring-beans', '5.3.18'),
+                             tiny('io.quarkus:quarkus-spring-di:jar:3.40.1:compile'))['justification'], 'component_not_present')
+
+    def test_a_package_the_issue_names_but_does_not_quote_is_undetermined(self):
+        self.assertEqual(disposition.unchecked_packages(body(124), disposition.parse_advisory(body(124))[0]), [])
+        self.assertEqual(disposition.unchecked_packages(body(125), disposition.parse_advisory(body(125))[0]), [])
+        text = body(124).replace('## Context', '## Context\n\nAlso see `org.springframework:spring-webmvc`.')
+        record = run(text)
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'unchecked-package'))
+        # URLs, times and interpolation are no coordinates.
+        noise = body(125) + '\nhttps://example.invalid:8443/x at 16:36:48Z, ${script:javascript:1+1}\n'
+        self.assertEqual(run(noise)['justification'], 'vulnerable_code_not_present')
+
+    def test_undotted_coordinates_count_as_named(self):
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in ('`log4j:log4j`', 'commons-io:commons-io.', 'see mysql:mysql-connector-java here'):
+            with self.subTest(named=named):
+                self.assertEqual(len(disposition.unchecked_packages(body(124) + '\n' + named + '\n', advisory)), 1)
+        # A finding split over two list lines names its package on the second one.
+        split = body(124) + '\n- rest-villains: CVE-2021-44228 critical,\n  package log4j:log4j, fixed in 2.17.1.\n'
+        self.assertEqual(run(split)['reason'], 'unchecked-package')
+        for named in ('g.b:other@1', 'g.b:2fa', 'g.b:_core'):
+            with self.subTest(named=named):
+                self.assertEqual(len(disposition.unchecked_packages(body(124) + '\n' + named + '\n', advisory)), 1)
+        noise = ('${script:javascript:1+1} https://example.invalid/a pkg:maven/org.x/y@1 mailto:a@b.invalid '
+                 'urn:ai-sdlc:vex:00 at 16:36:48Z, ratio 1:1, 12:30')
+        self.assertEqual(disposition.unchecked_packages(body(124) + '\n' + noise + '\n', advisory), [])
+
+    def test_a_present_package_next_to_its_relocation_is_undetermined(self):
+        record = run(finding('mysql:mysql-connector-java', '5.1.49'),
+                     tiny('mysql:mysql-connector-java:jar:5.1.49:runtime', 'com.mysql:mysql-connector-j:jar:8.2.0:runtime'))
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'related-package-present'))
+        # Siblings that share only the first segment do not count for a present package (#125 keeps its disposition).
+        self.assertEqual(run(125)['justification'], 'vulnerable_code_not_present')
+        # A vulnerable package stays affected whatever else resolves.
+        vulnerable = run(finding('mysql:mysql-connector-java', '8.0.0'),
+                         tiny('mysql:mysql-connector-java:jar:5.1.49:runtime', 'com.mysql:mysql-connector-j:jar:8.2.0:runtime'))
+        self.assertEqual(vulnerable['outcome'], 'affected')
+
+    def test_findings_in_other_shapes_refuse(self):
+        line = finding('org.springframework:spring-webmvc', '5.3.18', 'CVE-2022-22965')
+        for shape in ('- ' + line[2:], '\u00a0' + line, '\uff1e' + line[1:], '* ' + line, '1. ' + line[2:],
+                      '<!--\n' + line + '\n-->', '<!-- ' + line + ' -->',
+                      line.replace('CVE', '\uff23\uff36\uff25').replace('package', '\uff50\uff41\uff43\uff4b\uff41\uff47\uff45')):
+            with self.subTest(shape=shape), self.assertRaises(disposition.AdvisoryError):
+                disposition.parse_advisory(body(124) + '\n' + shape + '\n')
+
+    def test_every_variant_must_be_orderable_and_fixed(self):
+        # all(...) not any(...): a fixed variant next to an unorderable one is undetermined.
+        record = run(finding('g.x:a', '1.10.0'), tiny('g.x:a:jar:1.10.0:compile', 'g.x:a:jar:tests:1.10.0.redhat-00001:test'))
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'version-order-unknown'))
+
+    def test_listing_integrity(self):
+        artifact = 'g.x:a:jar:1.0:compile'
+        self.assertEqual(disposition.parse_listing(tiny(artifact))[0]['artifact'], 'a')
+        for text in ('   ' + artifact + '\n' + disposition.LIST_HEADER + '\n',        # artifact before the header
+                     tiny(artifact) + tiny('g.y:b:jar:1.0:compile')):                  # two headers (an aggregator)
+            with self.subTest(text=text), self.assertRaises(disposition.ListingError):
+                disposition.parse_listing(text)
+
+    def test_the_product_purl_is_lower_case(self):
+        record = dict(run(125), repository='Os-Santiago/Quarkus-Super-Heroes')
+        self.assertEqual(disposition.product_id(record), f'pkg:github/os-santiago/quarkus-super-heroes@{SHA}#rest-villains')
+
+
+
+# The lookahead of NAMED_COORDINATE at 2f56c0f2, which refused any match followed by ':' (the mutant below).
+COLON_REFUSING_LOOKAHEAD = r'(?![A-Za-z0-9_.:/-]|@[^0-9])'
+CONFIGURATION2 = 'org.apache.commons:commons-configuration2:jar:2.7:compile'
+GAV_FORMS = ('org.apache.commons:commons-configuration2:2.7', 'org.apache.commons:commons-configuration2:jar:2.7',
+             'org.apache.commons:commons-configuration2:jar:tests:2.7', 'org.x:y:pom:1', 'org.x:y:war:1.0',
+             'org.x:y:test-jar:1', 'org.x:y:aar:1', 'org.x:y:zip:1', 'org.x:y:bundle:1', 'org.x:y:maven-plugin:1',
+             'log4j:log4j:1.2.17', '`log4j:log4j:jar:1.2.17`')
+
+
+class SecondDeltaAuditTests(unittest.TestCase):
+    """The second delta re-audit of #1739 (head 2f56c0f2): a GAV in the issue text is a named package."""
+
+    ISSUE = body(125) + '\nThe same issue affects org.apache.commons:commons-configuration2:2.7 here.\n'
+
+    def gav_repro(self):
+        return run(self.ISSUE, listing().rstrip('\n') + '\n   ' + CONFIGURATION2 + '\n')
+
+    def test_the_audit_repro_is_undetermined(self):
+        record = self.gav_repro()
+        self.assertEqual((record['outcome'], record['justification'], record['reason']),
+                         ('undetermined', None, 'unchecked-package'))
+        advisory = disposition.parse_advisory(self.ISSUE)[0]
+        self.assertEqual(disposition.unchecked_packages(self.ISSUE, advisory), ['org.apache.commons:commons-configuration2'])
+
+    def test_group_artifact_version_forms_are_named(self):
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in GAV_FORMS:
+            with self.subTest(named=named):
+                self.assertEqual(len(disposition.unchecked_packages(f'{body(124)}\nsee {named} here.\n', advisory)), 1)
+
+    def test_name_segments_after_a_coordinate_stay_noise(self):
+        advisory = disposition.parse_advisory(body(124))[0]
+        for noise in ('${script:javascript:1+1}', 'urn:ai-sdlc:vex:00', 'a:b:c', 'x:z:jarx:1',
+                      'https://example.invalid:8443/x', 'mailto:a@b.invalid', '16:36:48Z', 'pkg:maven/org.x/y@1'):
+            with self.subTest(noise=noise):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\n{noise}\n', advisory), [])
+
+    def test_a_dotted_coordinate_is_named_whatever_follows(self):
+        # Every form the first detector (3424d787) named: a dotted group is a coordinate before any suffix.
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in ('g.b:a:', 'g.b:a: it is affected', 'g.b:a:RELEASE', 'g.b:a:LATEST', 'g.b:a:[1.0,2.0)',
+                      'g.b:a:${v}', 'g.b:a:sources', 'g.b:a:jar', 'g.b:a/x', 'g.b:a@host', '$g.b:a', '{g.b:a}'):
+            with self.subTest(named=named):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here\n', advisory), ['g.b:a'])
+        # Digit-led artifacts in a dotted group, and the whole artifact before a URL's `//` (never a prefix).
+        for named, expected in (('g.b:123', ['g.b:123']), ('g.b:2fa:RELEASE', ['g.b:2fa']), ('g.b:abc//host', []),
+                                ('g.b:a1//x', [])):
+            with self.subTest(named=named):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here\n', advisory), expected)
+
+    def mutated(self, name, pattern):
+        current = getattr(disposition, name)
+        setattr(disposition, name, re.compile(pattern, current.flags))
+        self.addCleanup(setattr, disposition, name, current)
+
+    def test_the_colon_refusing_lookahead_is_killed(self):
+        pattern = disposition.NAMED_COORDINATE.pattern
+        self.assertIn(r'|:(?![0-9]|', pattern)
+        self.mutated('NAMED_COORDINATE', pattern[:pattern.index('(?![A-Za-z0-9_./-]|:')] + COLON_REFUSING_LOOKAHEAD)
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in ('log4j:log4j:1.2.17', '`log4j:log4j:jar:1.2.17`', 'x:y:pom:1'):
+            with self.subTest(named=named):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here.\n', advisory), [])
+
+    def test_dropping_the_dotted_detector_is_killed(self):
+        self.mutated('NAMED_DOTTED', r'(?!)(.)(.)')
+        advisory = disposition.parse_advisory(body(124))[0]
+        for named in ('g.b:a: it is affected', 'g.b:a:RELEASE', 'g.b:a:[1.0,2.0)', 'g.b:a@host'):
+            with self.subTest(named=named):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here\n', advisory), [])
+
+
+class CommandLineTests(unittest.TestCase):
+    def cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = disposition.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def decide(self, directory, number, *extra):
+        return self.cli('decide', '--issue', str(FIXTURES / f'issue-{number}.md'), '--dependency-list',
+                        str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains', '--repository', REPO,
+                        '--revision', SHA, '--timestamp', TIME, '--out', directory, *extra)
+
+    def test_decide_writes_the_record_comment_and_vex(self):
+        for number, justification in ((124, 'component_not_present'), (125, 'vulnerable_code_not_present')):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as directory:
+                code, out, _ = self.decide(directory, number)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out), {'outcome': 'not_affected', 'justification': justification, 'reason': None})
+                record = json.loads((Path(directory) / 'disposition.json').read_text())
+                self.assertEqual(record['schema'], disposition.RESULT_SCHEMA)
+                self.assertEqual((Path(directory) / 'comment.md').read_text(), disposition.render_comment(record))
+                self.assertEqual(json.loads((Path(directory) / 'vex.json').read_text())['statements'][0]['justification'],
+                                 justification)
+
+    def test_an_undetermined_run_leaves_no_stale_comment_or_vex(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.decide(directory, 124)
+            code, out, _ = self.decide(directory, 124, '--resolver-exit', '1')
+            self.assertEqual((code, json.loads(out)['reason']), (0, 'resolution-failed'))
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['disposition.json'])
+
+    def test_an_oversized_listing_is_recorded_as_undetermined(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.decide(directory, 124)
+            big = Path(directory) / 'big.list'
+            big.write_text(listing() * 60)
+            code, out, _ = self.cli('decide', '--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list', str(big),
+                                    '--module', 'rest-villains', '--repository', REPO, '--revision', SHA, '--timestamp', TIME,
+                                    '--out', directory)
+            self.assertEqual((code, json.loads(out)['reason']), (0, 'resolution-too-large'))
+            self.assertFalse((Path(directory) / 'comment.md').exists())
+            self.assertFalse((Path(directory) / 'vex.json').exists())
+
+    def test_the_output_directory_is_created(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'new' / 'out'
+            self.assertEqual(self.decide(str(out), 125)[0], 0)
+            self.assertTrue((out / 'vex.json').is_file())
+
+    def test_the_cli_passes_unchecked_packages(self):
+        # A versioned, digit-led or underscore-led coordinate is a named package too (end to end through the CLI).
+        for named in ('`org.springframework:spring-webmvc`', 'g.b:other@1', 'g.b:2fa', 'g.b:_core'):
+            with self.subTest(named=named), tempfile.TemporaryDirectory() as directory:
+                issue = Path(directory) / 'issue.md'
+                issue.write_text(body(124) + f'\nAlso named: {named}.\n')
+                code, out, _ = self.cli('decide', '--issue', str(issue), '--dependency-list',
+                                        str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains',
+                                        '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)
+                self.assertEqual((code, json.loads(out)['reason']), (0, 'unchecked-package'))
+
+    def test_the_finding_detector_is_linear(self):
+        import time
+        line = 'CVE-' * 8192 + ' ' + 'x' * 1000  # within the body bound, no package or fixed
+        started = time.monotonic()
+        self.assertFalse(disposition.finding_like(line * 8))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertTrue(disposition.finding_like('- m: CVE-2099-0001 high, package g:a, fixed in 2.'))
+        # Either order: a line with an identifier and a package or fix word is a finding-like line.
+        self.assertTrue(disposition.finding_like('fixed in 2, see CVE-2099-0001'))
+        self.assertTrue(disposition.finding_like('package g:a, CVE-2099-0002 high'))
+        self.assertFalse(disposition.finding_like('see CVE-2099-0001 for details'))
+
+    def test_a_finding_in_reverse_order_refuses_the_body(self):
+        with tempfile.TemporaryDirectory() as directory:
+            issue = Path(directory) / 'issue.md'
+            issue.write_text(body(125) + '\npackage org.apache.commons:commons-text, CVE-2099-0002 high\n')
+            code, out, err = self.cli('decide', '--issue', str(issue), '--dependency-list',
+                                      str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains',
+                                      '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)
+            self.assertNotEqual(code, 0)
+            self.assertFalse((Path(directory) / 'vex.json').exists())
+
+    def test_advisory_and_refusals(self):
+        code, out, _ = self.cli('advisory', '--issue', str(FIXTURES / 'issue-125.md'))
+        self.assertEqual((code, json.loads(out)['source']), (0, 'issue'))
+        with tempfile.TemporaryDirectory() as directory:
+            plain = Path(directory) / 'plain.md'
+            plain.write_text('no advisory\n')
+            self.assertEqual(self.cli('advisory', '--issue', str(plain))[:2], (0, 'null\n'))
+            self.assertEqual(self.cli('decide', '--issue', str(plain), '--dependency-list', str(plain), '--module', '.',
+                                      '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)[0], 3)
+            plain.write_text('> a: CVE-2022-1234 high, package g:a, fixed in soon.\n')
+            code, _, err = self.cli('advisory', '--issue', str(plain))
+            self.assertEqual(code, 2)
+            self.assertIn('refused', err)
+
+
+if __name__ == '__main__':
+    unittest.main()
