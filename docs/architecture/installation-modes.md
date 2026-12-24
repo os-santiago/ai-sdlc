@@ -751,10 +751,15 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   Before any effect, the plan also compares the variant with what the installer treats as immutable (#1689). It
   refuses `immutable-option-dropped` when the variant drops, adds or changes such an option compared with the
   configuration. It refuses `installed-bound-differs` when the live execution ConfigMap holds a different value
-  than the variant selects (`candidate_install.installed_bound_differences`, which never refuses what the installer
-  run would accept). Phase 0 runs the same check again, so a mismatch stops the rotation before phase 3 re-scopes
-  the credentials. Other installer-run refusals (storage, model credential, image lock) still surface in phase 4;
-  the installer has no effect-free preflight mode for them yet.
+  than the installer run would select (`candidate_install.installed_bound_differences`). The selected values are
+  rendered by the installer's own functions (`budget_config`, `upstream_budget` over the model upstream document,
+  `set_tool_budget`) and compared field by field as the installer guard compares them. The options compared are
+  the run's effective arguments: the variant's, plus the immutable options passed through as installer arguments
+  (a local `-- --model-upstream F`). A model upstream document edited since the installation is therefore refused
+  here, not in phase 4. Phase 0 runs the same check again, so a mismatch stops the rotation before phase 3 re-scopes
+  the credentials. Other installer-run refusals (storage class, model credential, image lock) still surface in
+  phase 4; the installer has no effect-free preflight mode for them yet, and the storage-class keep refusals are
+  not in the table.
   - Phase 0 (validate) changes nothing in the cluster. It checks the target name strictly and against the allowlist:
     the recorded home repository (`<state>/repository-home.json`, written once from the served repository) or
     `<home owner>/ai-sdlc-eval-*`. No input widens it. It refuses a source-reader Secret of another repository and

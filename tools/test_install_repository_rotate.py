@@ -3090,6 +3090,27 @@ class ToolBudgetRotationTests(RotationHarness):
         self.assertEqual(self.budget_runs[1:], [], 'no installer run')
         self.assertEqual(rotation.read_intent(self.state)['phase'], 'identities')
 
+    def test_an_old_intent_whose_configuration_omits_the_tool_window_resumes(self):
+        # The window defaults (300 s here; 600 s on Kata): restored names only
+        # the configured option, so the corrected variant is the plan's.
+        self.openshift = openshift_tools_home()
+        del self.openshift['install']['generationToolSeconds']
+        self.installed(execution_config(4, 300))
+        with self.old_rules(), patch.object(rotation, 'require_immutable_kept', lambda adapter, options: None):
+            token = self.planned()['confirm']
+            with self.assertRaisesRegex(rotation.Refused, 'install.sh local failed under the rotation'):
+                self.run_rotation(confirm=token)
+        intent = rotation.read_intent(self.state)
+        self.assertEqual(intent['phase'], 'identities')
+        self.assertIn('--generation-tool-seconds', intent['plan']['variant']['dropped'])
+        self.assert_rotated(self.run_rotation(resume=True, confirm=token))
+        finished = json.loads((self.state / rotation.HISTORY / (token + '.json')).read_text())
+        self.assertEqual(finished['variantCorrection']['restored'], {'--generation-tool-calls': 4})
+        self.assertEqual(finished['variantCorrection']['undropped'], ['--generation-tool-calls',
+                                                                      '--generation-tool-seconds'])
+        self.assertNotIn('generationToolSeconds', self.variant_document(TARGET)['install'])
+        self.assertEqual(self.budget_runs[1:], ['kept'])
+
     def test_an_old_intent_interrupted_before_validate_resumes_with_the_correction(self):
         with self.old_rules(), patch.object(rotation, 'require_immutable_kept', lambda adapter, options: None):
             token = self.planned()['confirm']
@@ -3098,3 +3119,68 @@ class ToolBudgetRotationTests(RotationHarness):
         self.assertNotIn('validate', rotation.read_intent(self.state)['completed'])
         self.assert_rotated(self.run_rotation(resume=True, confirm=token))
         self.assertEqual(self.budget_runs, ['kept'])
+
+
+class LocalModelUpstreamRotationTests(RotationHarness):
+    """#1691 audit: on the local front door --model-upstream is a pass-through
+    installer argument (LOCAL_EXTRA), not a LocalInstallation field. The plan
+    check compares the installation with the installer run's effective
+    arguments, pass-through included, so a local installation with a model
+    upstream still rotates, and an upstream document that no longer selects
+    the installed call window or model budget is refused at --plan."""
+
+    def setUp(self):
+        super().setUp()
+        import candidate_install
+        import test_install_rotation
+        self.config = local_home(generationSeconds=900, generationSteps=32)
+        self.upstream = self.root / 'upstream.json'
+        self.upstream.write_text(json.dumps(test_install_rotation.UPSTREAM))
+        self.installed_config = candidate_install.budget_config(900, 32, True)
+        candidate_install.upstream_budget(self.installed_config, candidate_install.read_model_upstream(self.upstream))
+        self.installed_config.update(version='ai-sdlc.candidate-runtime/v1')
+        self.installed_config['profile']['version'] = 'ai-sdlc.executor-profile/v1'
+        self.install_config(self.installed_config)
+
+    def install_config(self, config):
+        def change(cluster):
+            cluster['configmaps']['ai-sdlc-execution'] = {
+                'metadata': {'name': 'ai-sdlc-execution'}, 'data': {'config.json': json.dumps(config, sort_keys=True)}}
+        self.update(change)
+
+    def adapter(self, **override):
+        values = dict(extra=('--model-upstream', str(self.upstream)))
+        values.update(override)
+        return super().adapter(**values)
+
+    def test_a_local_installation_with_a_model_upstream_rotates(self):
+        self.assertEqual(self.planned()['plan']['variant']['extra'], ['--model-upstream', str(self.upstream)])
+        self.assert_rotated(self.confirmed())
+
+    def test_without_the_pass_through_upstream_the_plan_cannot_match(self):
+        with self.assertRaisesRegex(rotation.Refused, r'cannot be compared .*installed-bound-differs.*requires '
+                                                      r'--model-upstream'):
+            self.planned(adapter=self.adapter(extra=()))
+        self.config = local_home(generationSeconds=900)
+        with self.assertRaisesRegex(rotation.Refused, r'installed-bound-differs: maxSteps, callSeconds, model\.Limits'):
+            self.planned(adapter=self.adapter(extra=()))
+
+    def test_an_upstream_document_that_changed_since_the_install_is_refused_at_plan(self):
+        import test_install_rotation
+        self.upstream.write_text(json.dumps(dict(test_install_rotation.UPSTREAM, callSeconds=300, seconds=280)))
+        self.assert_refused(r'installed-bound-differs: callSeconds\): Installed model service differs')
+        self.upstream.write_text(json.dumps(test_install_rotation.UPSTREAM))
+        limits = copy.deepcopy(self.installed_config)
+        limits['model']['Limits']['Calls'] = 16
+        self.install_config(limits)
+        self.assert_refused(r'installed-bound-differs: model\.Limits\): Installed model budget differs')
+
+    def test_effective_options_take_only_immutable_pass_through_flags(self):
+        effective = rotation.effective_options
+        self.assertEqual(effective({'--generation-seconds': 900}, ('--model-upstream', '/u.json', '--timeout', '20m',
+                                                                   '--skip-model-probe')),
+                         {'--generation-seconds': 900, '--model-upstream': '/u.json'})
+        self.assertEqual(effective({'--model-upstream': '/a.json'}, ('--model-upstream', '/b.json')),
+                         {'--model-upstream': '/b.json'})
+        self.assertEqual(effective({}, ('--generation-steps', '32', '--codex-auth-file', '/c')), {'--generation-steps': 32})
+        self.assertEqual(effective({}, ()), {})

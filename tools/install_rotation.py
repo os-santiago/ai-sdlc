@@ -158,7 +158,7 @@ def _check():
         # An option the installer never lets a run change is never dropped
         # (#1689): its rule keeps it, whatever the target manifest declares.
         if set(rule.flags) & set(candidate_install.immutable_flags()) and rule.action != KEEP:
-            raise AssertionError('An immutable installer option is kept by its rotation rule: ' + ', '.join(rule.flags))
+            raise AssertionError('An immutable installer option must be kept by its rotation rule: ' + ', '.join(rule.flags))
     # A front door drops a whole install field, so a field is in one rule.
     fields = {}
     for rule in RULES:

@@ -284,6 +284,25 @@ UPSTREAM = {'adapter': 'openai', 'url': 'http://10.89.0.1:18090/v1/chat/completi
             'reviewCallSeconds': 170, 'credentialSecret': ''}
 
 
+# The refusals require_unchanged_tool_budget made at d746ecd3, before
+# INSTALLED_BOUNDS existed, copied literally from that revision and reviewed
+# (#1691 audit): the contract test's reference, independent of the table.
+REVIEWED_INSTALLED_REFUSALS = {
+    'maxSteps': 'Installed SCC tool budget differs; repeat the recorded --generation-steps. No runtime transition '
+                'changes a selected budget: changing it requires a reinstallation (the reviewed 16-to-24-step '
+                'transition applies only to its original source)',
+    'maxSeconds': 'Installed generation time budget differs; repeat the recorded --generation-seconds. No runtime '
+                  'transition changes it: changing an installed budget requires a reinstallation',
+    'callSeconds': 'Installed model service differs; use a reviewed runtime transition before reconciliation',
+    'maxTokens': 'Installed generation answer-token bound differs; repeat the recorded --generation-answer-tokens. '
+                 'No runtime transition changes it: changing an installed bound requires a reinstallation',
+    'tools': 'Installed generator tool budget differs; repeat the recorded --generation-tool-calls and '
+             '--generation-tool-seconds (none when tools are off). No runtime transition changes it: '
+             'changing an installed budget requires a reinstallation',
+    'model.Limits': 'Installed model budget differs; use a reviewed runtime transition before reconciliation',
+}
+
+
 class ImmutableOptionContractTests(unittest.TestCase):
     """#1689: the installer options no installer run changes have one source
     of truth, candidate_install.INSTALLED_BOUNDS (with RUNTIME_CLASS_BOUND).
@@ -373,7 +392,12 @@ class ImmutableOptionContractTests(unittest.TestCase):
                 if message is not None:
                     name = '.'.join(path) if path[0] == 'model' else path[-1]
                     self.assertEqual(refused.setdefault(name, message), message, name)
-        self.assertEqual(refused, {bound.name: bound.refusal for bound in candidate_install.INSTALLED_BOUNDS})
+        # An independent reference: the reviewed list of refusals the guard made
+        # before the table existed (d746ecd3), field by field. A bound
+        # missing from the table, or a changed refusal, fails here.
+        self.assertEqual(refused, REVIEWED_INSTALLED_REFUSALS)
+        self.assertEqual({bound.name: bound.refusal for bound in candidate_install.INSTALLED_BOUNDS},
+                         REVIEWED_INSTALLED_REFUSALS)
         self.assertIsNone(self.guard(installed, installed))
 
     def test_each_immutable_option_selects_its_field(self):
@@ -450,6 +474,31 @@ class ImmutableOptionContractTests(unittest.TestCase):
         self.assertEqual([bound.name for bound in candidate_install.installed_bound_differences(config, options, 'kind')],
                          ['tools'])
         self.assertEqual(candidate_install.installed_bound_differences(None, options, 'kind'), [])
+
+    def test_no_other_installer_option_moves_a_bound_field(self):
+        """The reverse check: every other desired_values option, switched on,
+        changes no INSTALLED_BOUNDS field and no RuntimeClass."""
+        def fields(**kwargs):
+            values = candidate_install.desired_values(install.ROOT, self.lock_path, self.lock, verification=True,
+                                                      **kwargs)
+            config = json.loads(values['candidate']['configJSON'])
+            return ({bound.name: candidate_install.bound_value(config, bound.name)
+                     for bound in candidate_install.INSTALLED_BOUNDS}, candidate_install.installed_runtime_class(config))
+        base = fields()
+        for kwargs in ({'review': True}, {'review': True, 'repair': True}, {'review': True, 'verdict_reask': True},
+                       {'review': True, 'repair': True, 'verification_repair': True},
+                       {'review': True, 'publication': True}, {'review': True, 'publication': True, 'merge': True}):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(fields(**kwargs), base)
+
+    def test_a_malformed_model_section_is_refused_explicitly(self):
+        for model in ([], 'x', 1):
+            with self.subTest(model=model), self.assertRaisesRegex(ValueError, 'malformed'):
+                candidate_install.bound_value({'profile': {}, 'model': model}, 'model.Limits')
+        installed = json.loads(self.render(self.home())['candidate']['configJSON'])
+        installed['model'] = []
+        with self.assertRaisesRegex(ValueError, 'malformed'):
+            candidate_install.installed_bound_differences(installed, self.home(), 'kind')
 
     def test_the_rotation_keeps_every_immutable_option(self):
         options = {'--repository': HOME, '--project-manifest': str(HOME_MANIFEST), **{

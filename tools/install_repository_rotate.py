@@ -559,6 +559,27 @@ IMMUTABLE_DROPPED = 'immutable-option-dropped'
 INSTALLED_DIFFERS = 'installed-bound-differs'
 
 
+def effective_options(options, extra):
+    """options ({flag: value}) with the immutable installer options
+    (candidate_install.immutable_flags) that the pass-through installer
+    arguments carry: what the installer run receives. A local
+    LocalInstallation cannot express --model-upstream, so it arrives in
+    extra (LOCAL_EXTRA); the same pass-through goes to every installer run,
+    the plan's and the rotation's alike. A pass-through flag wins, as it
+    comes last on the installer's command line."""
+    result, immutable, extra = dict(options), set(candidate_install.immutable_flags()), list(extra)
+    for index, word in enumerate(extra):
+        option = install_options.BY_FLAG.get(word)
+        if word not in immutable or option is None:
+            continue
+        if option.kind == install_options.FLAG:
+            result[word] = True
+        elif index + 1 < len(extra):
+            value = extra[index + 1]
+            result[word] = int(value) if option.kind == install_options.INT else value
+    return result
+
+
 def require_immutable_kept(adapter, options):
     """The variant's options keep every option the installer never lets a
     run change (candidate_install.immutable_flags, derived from its own
@@ -569,6 +590,9 @@ def require_immutable_kept(adapter, options):
     intent resumes: always before phase 3 re-scopes the credentials. Reads
     the execution ConfigMap only."""
     changed = install_rotation.immutable_changes(adapter.options, options)
+    # The installer run's effective arguments: the variant's options and the
+    # pass-through installer arguments (a local --model-upstream, LOCAL_EXTRA).
+    options = effective_options(options, adapter.extra)
     if changed:
         raise Refused('The rotation variant changes installer options no installer run changes (' + IMMUTABLE_DROPPED
                       + ': ' + ', '.join(changed) + '); the installer would refuse it in phase 4, after the '
