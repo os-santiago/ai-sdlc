@@ -389,15 +389,18 @@ func tlsRefusal(err error) bool {
 // interrupted names why an exchange ended without a complete answer. A
 // cancelled ctx is not a transport cause and keeps the plain ErrTransport.
 // The connection's own deadline equals ctx's, so a read that timed out just
-// before ctx's timer fired is a deadline too.
+// before ctx's timer fired is a deadline too. ctx.Err() and the clock are
+// read once: read again, a timer firing between two reads turned a deadline
+// into a plain cancellation (#1731 audit).
 func (s *Session) interrupted(ctx context.Context) error {
 	deadline, bounded := ctx.Deadline()
+	ended, now := ctx.Err(), time.Now()
 	switch {
-	case !time.Now().Before(s.expires):
+	case !now.Before(s.expires):
 		return transportError{"expired"}
-	case errors.Is(ctx.Err(), context.DeadlineExceeded), ctx.Err() == nil && bounded && !time.Now().Before(deadline):
+	case errors.Is(ended, context.DeadlineExceeded), ended == nil && bounded && !now.Before(deadline):
 		return transportError{"deadline"}
-	case ctx.Err() != nil:
+	case ended != nil:
 		return ErrTransport
 	}
 	return transportError{"exec"}
