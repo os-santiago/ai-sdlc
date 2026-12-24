@@ -60,6 +60,7 @@ func recordEngineTelemetry(ctx context.Context, db *store.DB, l *Lifecycle, end 
 	// out of time still leaves the store room to record it as no-record.
 	readCtx, cancelRead := context.WithDeadline(ctx, deadline.Add(-engineStoreRoom))
 	defer cancelRead()
+	l.engine.attempted = true
 	budget := launcherBudget(workerExit)
 	e := store.EngineMetrics{WorkerExitCode: workerExit}
 	if record, ok := reporter.EngineTelemetry(readCtx); ok {
@@ -77,4 +78,41 @@ func claimDeadline(ctx context.Context, l *Lifecycle) time.Time {
 		deadline = effective
 	}
 	return deadline
+}
+
+// engineProgress is an attempt's engine self-report progress (issue #1702):
+// exited is the worker exit the controller observed (nil before), and
+// attempted is set once a row was attempted (recordEngineTelemetry had room
+// to try), whatever its outcome.
+type engineProgress struct {
+	exited    *int32
+	attempted bool
+}
+
+// observeWorkerExit notes the worker exit the controller observed.
+func (l *Lifecycle) observeWorkerExit(code int32) { l.engine.exited = &code }
+
+// recordEngineFallback gives an attempt whose worker started, and which ends
+// without an attempted engine self-report row, the row the launcher's own
+// knowledge allows (issue #1702): with an observed worker exit, the
+// self-report record read as recordEngineTelemetry reads it (no-record when
+// it cannot be read); without one, an unavailable stopped-before-exit row
+// with no runs and no counts, never zeros. Like every engine row it is
+// evaluation data: it runs only while deadline leaves engineTelemetryRoom,
+// its failure is ignored, and nothing the run returns depends on it.
+func recordEngineFallback(ctx context.Context, db *store.DB, l *Lifecycle, end generationEnd, deadline time.Time) {
+	if db == nil || l == nil || l.engine.attempted {
+		return
+	}
+	if l.engine.exited != nil {
+		recordEngineTelemetry(ctx, db, l, end, *l.engine.exited, deadline)
+		return
+	}
+	if time.Until(deadline) < engineTelemetryRoom {
+		return
+	}
+	l.engine.attempted = true
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	_ = db.RecordEngineMetrics(ctx, l.durable, store.EngineMetrics{Metrics: store.StoppedBeforeExitMetrics()})
 }

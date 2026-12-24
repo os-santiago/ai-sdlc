@@ -154,16 +154,16 @@
           "counts": {
             "runs": 0,
             "validRuns": 0,
-            "iterations": 0,
-            "modelCalls": 0,
-            "failedModelCalls": 0,
-            "toolCalls": 0,
-            "toolOk": 0,
-            "toolErrors": 0,
-            "toolRefused": 0,
-            "mcpCalls": 0,
-            "refusedWrites": 0,
-            "filesWritten": 0
+            "iterations": null,
+            "modelCalls": null,
+            "failedModelCalls": null,
+            "toolCalls": null,
+            "toolOk": null,
+            "toolErrors": null,
+            "toolRefused": null,
+            "mcpCalls": null,
+            "refusedWrites": null,
+            "filesWritten": null
           }
         },
         {
@@ -332,16 +332,16 @@
           "counts": {
             "runs": 1,
             "validRuns": 0,
-            "iterations": 0,
-            "modelCalls": 0,
-            "failedModelCalls": 0,
-            "toolCalls": 0,
-            "toolOk": 0,
-            "toolErrors": 0,
-            "toolRefused": 0,
-            "mcpCalls": 0,
-            "refusedWrites": 0,
-            "filesWritten": 0
+            "iterations": null,
+            "modelCalls": null,
+            "failedModelCalls": null,
+            "toolCalls": null,
+            "toolOk": null,
+            "toolErrors": null,
+            "toolRefused": null,
+            "mcpCalls": null,
+            "refusedWrites": null,
+            "filesWritten": null
           }
         },
         {
@@ -1381,12 +1381,14 @@
   "engine": {
     "selfReported": true,
     "attempts": 6,
+    "withoutTelemetry": 2,
     "byStatus": {
       "partial": 1,
       "tampered": 1,
       "unavailable": 1,
       "valid": 3
     },
+    "byLauncherEnd": {},
     "agreement": {
       "agree": 3,
       "unknown": 3
@@ -1405,6 +1407,7 @@
         "flows": 3,
         "delivered": 1,
         "attempts": 6,
+        "withoutTelemetry": 2,
         "toolCallEfficiency": {
           "unit": "tool call",
           "numerator": 89,
@@ -1463,6 +1466,7 @@
             "flows": 2,
             "delivered": 1,
             "attempts": 3,
+            "withoutTelemetry": 1,
             "toolCallEfficiency": {
               "unit": "tool call",
               "numerator": 66,
@@ -1521,6 +1525,7 @@
             "flows": 1,
             "delivered": 0,
             "attempts": 3,
+            "withoutTelemetry": 1,
             "toolCallEfficiency": {
               "unit": "tool call",
               "numerator": 23,

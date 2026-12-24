@@ -121,6 +121,14 @@
   function engineRevisionLabel(revision, t) {
     return ENGINE_GROUPS.indexOf(revision) >= 0 ? t('fx.eng.rev.' + revision) : String(revision || '');
   }
+  // The panel's note: the attempts with a self-report and, of those, the
+  // attempts without telemetry (issue #1702), or why there is nothing.
+  function engineNote(e, t) {
+    const m = e ? e.metrics || {} : null;
+    if (!e) return t('fx.eng.unknown');
+    if (!m.attempts) return t('fx.eng.none');
+    return t('fx.eng.note', { n: m.attempts, f: m.flows }) + (m.withoutTelemetry ? t('fx.eng.notelemetry', { n: m.withoutTelemetry }) : '');
+  }
   // Input + output units per delivered flow, whole, or a dash when unknown.
   function engineUsage(rate) {
     return !rate || rate.value === null || rate.value === undefined || !isFinite(rate.value) ? '–' : String(Math.round(rate.value));
@@ -168,7 +176,7 @@
 
   const api = { STATIONS, pct, deliveryStopNote, productionNote, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary, awaitingSummary,
     FUNNEL_CLASSES, FUNNEL_STAGES, funnelClassLabel, funnelHeadline, funnelStops, funnelFor,
-    ENGINE_EFFICIENCY, ENGINE_GROUPS, engineEfficiency, engineRevisionLabel, engineUsage, engineTiles };
+    ENGINE_EFFICIENCY, ENGINE_GROUPS, engineEfficiency, engineRevisionLabel, engineNote, engineUsage, engineTiles };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_FACTORY = api;
   if (typeof document === 'undefined') return;
@@ -329,7 +337,7 @@
     body.textContent = '';
     const m = e ? e.metrics : null;
     for (const x of engineTiles(m, t)) tile(box, x.label, x.value, x.note, x.help);
-    $('fx-eng-note').textContent = !e ? t('fx.eng.unknown') : m.attempts ? t('fx.eng.note', { n: m.attempts, f: m.flows }) : t('fx.eng.none');
+    $('fx-eng-note').textContent = engineNote(e, t);
     const groups = e ? e.byRevision || [] : [];
     $('fx-eng-more').hidden = groups.length === 0;
     for (const g of groups) {

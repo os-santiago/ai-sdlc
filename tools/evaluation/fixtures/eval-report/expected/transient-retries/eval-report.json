@@ -247,6 +247,7 @@
     "issues": 1,
     "issuesWithEngine": 0,
     "attempts": 0,
+    "attemptsWithoutTelemetry": 0,
     "refusedBlocks": 0,
     "metrics": {
       "firstPassVerification": {
@@ -290,6 +291,7 @@
         "revision": "none",
         "issues": 1,
         "attempts": 0,
+        "attemptsWithoutTelemetry": 0,
         "metrics": {
           "firstPassVerification": {
             "unit": "issue",

@@ -239,6 +239,7 @@
     "issues": 6,
     "issuesWithEngine": 0,
     "attempts": 0,
+    "attemptsWithoutTelemetry": 0,
     "refusedBlocks": 0,
     "metrics": {
       "firstPassVerification": {
@@ -282,6 +283,7 @@
         "revision": "none",
         "issues": 6,
         "attempts": 0,
+        "attemptsWithoutTelemetry": 0,
         "metrics": {
           "firstPassVerification": {
             "unit": "issue",
@@ -851,7 +853,7 @@
     {
       "kind": "factory",
       "name": "battery-35-factory.json",
-      "sha256": "sha256:38c2bbed8851191200d717f1c440e491fc50165fa18ee961f86037ed9bf9a34d",
+      "sha256": "sha256:b0adb8119c3fbad32e771811edbc96283fe763b753d8c698bed4962caa04716c",
       "now": "2026-11-26T08:30:00Z",
       "events": 103,
       "truncated": false,

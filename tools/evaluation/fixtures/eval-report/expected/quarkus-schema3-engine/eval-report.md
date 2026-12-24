@@ -72,7 +72,7 @@ Delivered (merged) or already satisfied: 1 of 4 triggered (25%; 25% of the 4 dec
 
 ## Engine (self-reported)
 
-Unauthenticated engine self-reports (issue #1670) from the console's /api/factory; no figure above reads them. 3 of 4 triggered evaluation issues carry one, over 6 attempts.
+Unauthenticated engine self-reports (issue #1670) from the console's /api/factory; no figure above reads them. 3 of 4 triggered evaluation issues carry one, over 6 attempts; 2 attempts without telemetry (counted, never added as zeros).
 
 | Revision | Issues | Attempts | First-pass verification | Tokens per delivered change | Tool-call efficiency | No-change rate | Budget exhaustion |
 |---|---:|---:|---|---|---|---|---|
@@ -97,7 +97,7 @@ Attempts in the console's order; a lane spans every work item of its issue, each
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | quarkus-schema3-battery.json | `sha256:ef1309fdb39a990b7f7775e46d073ac61cf3adc7f481b6fd41525e06f5260c10` |
-| factory | quarkus-live-engine-factory.json | `sha256:7343895d337e4683975119e3866829ac7c11855cad7553bd0bf0eeaddb9217cd` |
+| factory | quarkus-live-engine-factory.json | `sha256:c06c936077519e1f2884a2a25ac08a13e1db99aad68f24618e8c7d43d05f10c4` |
 | work | quarkus-live-engine-work.json | `sha256:529c41749ad3254afaa71f6f4dd7cc28fadb58aaf9065156ae4176e2be194444` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.
