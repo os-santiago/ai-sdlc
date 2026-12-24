@@ -45,6 +45,25 @@ OPEN_CONTRACT = {'version': 'ai-sdlc.project/v1',
                  'verification': {'harnessGlobs': ['.mvn/**', 'mvnw'], 'testGlobs': ['*/src/test/**']},
                  'publication': {'allow': ['rest-villains/pom.xml', 'rest-heroes/pom.xml', '*/src/**']}}
 EXAMPLE_CONTRACT = ROOT / 'examples' / 'quarkus-super-heroes-rest-villains.project.json'
+# rest-villains/pom.xml as the intake reads it: commons-text declared with a literal version.
+VILLAINS_POM = b'''<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.quarkus.sample.super-heroes</groupId>
+  <artifactId>rest-villains</artifactId>
+  <version>1.0</version>
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.commons</groupId>
+      <artifactId>commons-text</artifactId>
+      <version>1.9</version>
+    </dependency>
+  </dependencies>
+</project>
+'''
 BASELINE_COMPARISON = re.compile(r'(?i)(byte-for-byte|every other (line|file)|all other (lines|files)|otherwise unchanged)')
 
 
@@ -547,14 +566,60 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(len(issues.MARKER.findall(body)), 1)
         self.assertNotIn('ai-sdlc-lock-update', body)
 
+    def villains_plan(self, pom):
+        """The armed plan with the platform context read from pom as rest-villains/pom.xml."""
+        import vuln_platform
+        found = findings()
+        context = vuln_platform.prepare(found['findings'], lambda _path: pom, None)
+        return issues.plan(found, [], issues.load_policy(ENABLED), OPEN_CONTRACT, context)
+
     def test_armed_upgrade_carries_the_deterministic_maven_update_marker(self):
         import maven_update
-        [issue] = plan(policy=ENABLED)['issues']
+        [issue] = self.villains_plan(VILLAINS_POM)['issues']
         expected = {'pipeline': 'ai-sdlc-maven-update', 'module': 'rest-villains', 'edits': [
             {'kind': 'dependency', 'coordinates': 'org.apache.commons:commons-text', 'from': '1.9', 'to': '1.10.0'}]}
         self.assertEqual(issue['mavenUpdate'], expected)
         self.assertEqual(maven_update.parse_marker(issue['body']), expected)
         self.assertIn(issues.MAVEN_UPDATE_NOTE, issue['body'])
+        # The emitted marker applies to the pom the intake read, changing only the planned version.
+        self.assertEqual(maven_update.apply_edits(VILLAINS_POM, expected),
+                         VILLAINS_POM.replace(b'<version>1.9</version>', b'<version>1.10.0</version>'))
+
+    def test_no_marker_for_a_declaration_the_editor_would_refuse(self):
+        """Only a literal versioned declaration in a pom the intake read gets the marker: a version
+        from a property, a parent or a BOM, a transitive package, or no read at all leaves the prose
+        handoff alone (the editor would refuse each with not-declared, managed-elsewhere or
+        version-from-property)."""
+        commons = b'<groupId>org.apache.commons</groupId>\n      <artifactId>commons-text</artifactId>\n'
+        cases = {
+            'version from a property': VILLAINS_POM.replace(b'<version>1.9</version>', b'<version>${ct.version}</version>')
+            .replace(b'<properties>', b'<properties><ct.version>1.9</ct.version>'),
+            'managed by a parent or BOM': VILLAINS_POM.replace(b'      <version>1.9</version>\n', b''),
+            'transitive': VILLAINS_POM.replace(commons, b'<groupId>org.example</groupId>\n      '
+                                                        b'<artifactId>other</artifactId>\n'),
+        }
+        for label, pom in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(pom, VILLAINS_POM)
+                [issue] = self.villains_plan(pom)['issues']
+                self.assertTrue(issue['armed'])
+                self.assertIsNone(issue['mavenUpdate'])
+                self.assertNotIn('ai-sdlc-maven-update', issue['body'])
+                self.assertNotIn(issues.MAVEN_UPDATE_NOTE, issue['body'])
+        with self.subTest('no platform context'):
+            [issue] = plan(policy=ENABLED)['issues']
+            self.assertIsNone(issue['mavenUpdate'])
+            self.assertNotIn('ai-sdlc-maven-update', issue['body'])
+
+    def test_a_body_that_spells_the_marker_name_elsewhere_drops_the_marker(self):
+        marker, update = issues.maven_update_plan('pom.xml', [
+            {'kind': 'dependency', 'coordinates': 'a:b', 'from': '1', 'to': '2'}])
+        lines = ['Upgrade `ai-sdlc:maven-update`.', '', issues.MAVEN_UPDATE_NOTE, '', 'end', *marker, '<!-- x -->']
+        body, kept = issues.maven_update_body(lines, marker, update)
+        self.assertIsNone(kept)
+        self.assertEqual(body, 'Upgrade `ai-sdlc:maven-update`.\n\nend\n<!-- x -->\n')
+        body, kept = issues.maven_update_body(lines[1:], marker, update)
+        self.assertEqual(kept, update)
 
     def test_unarmed_grouped_maven_issues_plan_no_deterministic_edit(self):
         [issue] = plan()['issues']

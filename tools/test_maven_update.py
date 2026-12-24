@@ -6,7 +6,9 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import stat
 import unittest
+from unittest import mock
 
 import maven_update as mu
 
@@ -128,6 +130,40 @@ class MarkerTests(unittest.TestCase):
                 {'kind': 'platform', 'coordinates': 'a:b', 'property': 'p', 'from': '1', 'to': '2'},
                 {'kind': 'property', 'property': 'p', 'from': '1', 'to': '3'}])
 
+    def test_reserved_property_names_are_a_copy_of_the_intake_rule(self):
+        import vuln_platform
+        self.assertEqual(mu.RESERVED_PREFIXES, vuln_platform.RESERVED_PROPERTY_PREFIXES)
+        self.assertEqual(mu.RESERVED_NAMES, vuln_platform.RESERVED_PROPERTY_NAMES)
+        names = ['version', 'groupId', 'ArtifactId', 'parent', 'parent.version', 'build.directory', 'plugin.x',
+                 'mojo.x', 'awt.toolkit', 'localRepository', 'quarkus.version', 'quarkus.platform.version',
+                 'jackson-version', 'my_prop', 'Project.version', 'basedir.x', 'versions', 'builder.x', '1x', 'a..b',
+                 'a.', 'x' * 100, 'x' * 101]
+        for name in names:
+            with self.subTest(name):
+                self.assertEqual(mu._property(name), vuln_platform.editable_property(name) and len(name) <= 100)
+
+    def test_an_unhashable_or_missing_kind_is_a_named_refusal(self):
+        for edit in ('{"kind":[]}', '{"kind":{}}', '{"kind":1}', '{}', '[]'):
+            body = ('<!-- ai-sdlc-maven-update: {"pipeline":"ai-sdlc-maven-update","module":".","edits":[' + edit
+                    + ']} -->\n')
+            with self.subTest(edit), self.assertRaises(mu.MarkerError):
+                mu.parse_marker(body)
+        script = str(pathlib.Path(mu.__file__))
+        cli = subprocess.run([sys.executable, '-I', script, 'check', '--plan',
+                              '{"pipeline":"ai-sdlc-maven-update","module":".","edits":[{"kind":[]}]}'],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(cli.returncode, 2)
+        self.assertNotIn('Traceback', cli.stderr)
+        self.assertEqual(json.loads(cli.stderr)['refusal'], 'invalid-plan')
+
+    def test_module_segments_follow_the_contract_clean_path(self):
+        for module in ('.git', 'a/.git', 'a/.GIT', '...', 'a/..', '.', 'a//b', '/a', 'a/'):
+            with self.subTest(module):
+                self.assertEqual(mu.valid_module(module), module == '.')
+        for module in ('rest-villains', 'a/b.c', '.mvn-x', 'a/.hidden'):
+            with self.subTest(module):
+                self.assertTrue(mu.valid_module(module))
+
     def test_marker_size_is_bounded(self):
         edits = [{'kind': 'platform', 'coordinates': f'{"g" * 100}:{"a" * 99}{n}', 'property': f'{"p" * 99}{n}',
                   'from': '1' * 64, 'to': '2' * 64} for n in range(mu.MAX_EDITS)]
@@ -148,7 +184,13 @@ class EditorTests(unittest.TestCase):
     def refused(self, raw, *edits):
         with self.assertRaises(mu.EditError) as caught:
             self.edit(raw, *edits)
+        self.assertIn(caught.exception.code, mu.REFUSALS)
         return str(caught.exception)
+
+    def refusal(self, raw, *edits):
+        with self.assertRaises(mu.EditError) as caught:
+            self.edit(raw, *edits)
+        return caught.exception.code
 
     def test_direct_dependency_keeps_every_other_byte(self):
         after = self.edit(POM, {'kind': 'dependency', 'coordinates': 'org.apache.commons:commons-text',
@@ -176,11 +218,30 @@ class EditorTests(unittest.TestCase):
 
     def test_platform_bom_literal_version(self):
         raw = POM.replace(b'<version>${quarkus.platform.version}</version>\n          <type>',
-                          b'<version>3.32.1</version>\n          <type>')
+                          b'<version>3.32.1</version>\n          <type>').replace(
+            b'<version>${quarkus.platform.version}</version>\n            </plugin>',
+            b'<version>3.30.0</version>\n            </plugin>')
         after = self.edit(raw, {'kind': 'platform', 'coordinates': 'io.quarkus.platform:quarkus-bom',
                                 'from': '3.32.1', 'to': '3.33.5'})
         self.assertEqual(after, raw.replace(b'<version>3.32.1</version>\n          <type>',
                                             b'<version>3.33.5</version>\n          <type>'))
+
+    def test_literal_platform_edit_refuses_a_plugin_left_behind(self):
+        literal = POM.replace(b'<version>${quarkus.platform.version}</version>\n          <type>',
+                              b'<version>3.32.1</version>\n          <type>')
+        plugin_literal = literal.replace(b'<version>${quarkus.platform.version}</version>\n            </plugin>',
+                                         b'<version>3.32.1</version>\n            </plugin>')
+        managed = plugin_literal.replace(b'<build>\n        <plugins>', b'<build>\n        <pluginManagement><plugins>'
+                                         b'<plugin><groupId>io.quarkus.platform</groupId><artifactId>q</artifactId>'
+                                         b'<version>3.32.1</version></plugin></plugins></pluginManagement>\n'
+                                         b'        <plugins>').replace(b'<version>3.32.1</version>\n            '
+                                                                    b'</plugin>', b'<version>3.0</version>\n'
+                                                                                  b'            </plugin>')
+        edit = {'kind': 'platform', 'coordinates': 'io.quarkus.platform:quarkus-bom', 'from': '3.32.1', 'to': '3.33.5'}
+        for label, raw in {'plugin through the property': literal, 'literal plugin': plugin_literal,
+                           'pluginManagement': managed}.items():
+            with self.subTest(label):
+                self.assertEqual(self.refusal(raw, edit), 'plugin-left-behind')
 
     def test_real_otel_pom_platform_upgrade(self):
         raw = OTEL_POM.read_bytes()
@@ -404,6 +465,75 @@ class EditorTests(unittest.TestCase):
         self.assertIn(b'<quarkus.platform.version>3.33.5</quarkus.platform.version>', after)
         self.assertEqual(after.count(b'\n'), raw.count(b'\n') + 7)
 
+    def test_refusals_carry_stable_codes(self):
+        commons = {'kind': 'dependency', 'coordinates': 'org.apache.commons:commons-text', 'from': '1.9', 'to': '2'}
+        literal_import = POM.replace(b'<version>${quarkus.platform.version}</version>\n          <type>',
+                                     b'<version>3.32.1</version>\n          <type>')
+        bom = {'kind': 'bom-import', 'coordinates': 'io.opentelemetry:opentelemetry-bom', 'to': '1.67.0',
+               'before': 'io.quarkus.platform:quarkus-bom'}
+        cases = {
+            'transitive': (POM, {'kind': 'dependency', 'coordinates': 'a:b', 'from': '1', 'to': '2'}, 'not-declared'),
+            'managed by a parent or BOM': (POM, {'kind': 'dependency', 'coordinates': 'io.quarkus:quarkus-rest',
+                                                 'from': '1', 'to': '2'}, 'managed-elsewhere'),
+            'version from a property': (POM, {'kind': 'dependency', 'coordinates': 'com.fasterxml.jackson.core:'
+                                              'jackson-databind', 'from': '2.17.0', 'to': '2.17.1'},
+                                        'version-from-property'),
+            'from mismatch': (POM, dict(commons, **{'from': '1.8'}), 'from-mismatch'),
+            'twice': (POM.replace(b'<version>1.9</version>', b'<version>1.9</version><version>1.9</version>'),
+                      commons, 'ambiguous'),
+            'interpolated coordinates': (POM.replace(b'<artifactId>quarkus-rest</artifactId>',
+                                                     b'<artifactId>${x}</artifactId>'), commons, 'interpolated'),
+            # A dependency edit cannot move a literal BOM import past the platform rules.
+            'literal BOM import': (literal_import, {'kind': 'dependency', 'coordinates':
+                                                    'io.quarkus.platform:quarkus-bom', 'from': '3.32.1',
+                                                    'to': '3.33.5'}, 'wrong-kind'),
+            # A character reference could hide a second declaration from the coordinate match.
+            'character reference in a groupId': (
+                POM.replace(b'</dependencies>\n\n    <build>',
+                            b'<dependency><groupId>org&#46;apache.commons</groupId><artifactId>commons-text'
+                            b'</artifactId><version>1.9</version></dependency></dependencies>\n\n    <build>'),
+                commons, 'unsupported-markup'),
+            'unknown property': (POM, {'kind': 'property', 'property': 'nope.version', 'from': '1', 'to': '2'},
+                                 'unknown-property'),
+            'property read elsewhere': (POM.replace(b'<artifactId>villains</artifactId>',
+                                                    b'<artifactId>v-${jackson.version}</artifactId>'),
+                                        {'kind': 'property', 'property': 'jackson.version', 'from': '2.17.0',
+                                         'to': '2.17.1'}, 'foreign-reader'),
+            'not imported': (POM, {'kind': 'platform', 'coordinates': 'a:b', 'from': '1', 'to': '2'}, 'not-imported'),
+            'already declared': (POM, dict(bom, coordinates='com.google.guava:guava'), 'already-declared'),
+            'layout': (POM.replace(b'<dependencies>\n        <dependency>\n          <groupId>io.quarkus.platform',
+                                   b'<dependencies><dependency>\n          <groupId>io.quarkus.platform'),
+                       bom, 'layout'),
+            'malformed': (POM[:400], commons, 'malformed-pom'),
+            'only in a profile': (
+                POM.replace(b'</project>', b'<profiles><profile><id>x</id><dependencies><dependency><groupId>a'
+                                           b'</groupId><artifactId>b</artifactId><version>1</version></dependency>'
+                                           b'</dependencies></profile></profiles></project>'),
+                {'kind': 'dependency', 'coordinates': 'a:b', 'from': '1', 'to': '2'}, 'outside-scope'),
+        }
+        for label, (raw, edit, code) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.refusal(raw, edit), code)
+
+    def test_the_edited_pom_is_checked_again(self):
+        """A splice that does not re-read as the planned value refuses (check-failed)."""
+        original = mu.EDITORS['dependency']
+
+        def corrupting(raw, project, edit):
+            return [(span, value + '<x/>') for span, value in original(raw, project, edit)]
+
+        with mock.patch.dict(mu.EDITORS, {'dependency': corrupting}):
+            self.assertEqual(self.refusal(POM, {'kind': 'dependency', 'coordinates': 'org.apache.commons:commons-text',
+                                                'from': '1.9', 'to': '1.10.0'}), 'check-failed')
+
+    def test_reserved_property_names_are_refused_in_the_plan(self):
+        for name in ('version', 'groupId', 'Version', 'parent.version', 'build.directory', 'plugin.x', 'mojo.x',
+                     'project.version', 'env.HOME', 'localRepository.x', 'basedir'):
+            for edit in ({'kind': 'property', 'property': name, 'from': '1', 'to': '2'},
+                         {'kind': 'platform', 'coordinates': 'a:b', 'property': name, 'from': '1', 'to': '2'}):
+                with self.subTest(name=name, kind=edit['kind']), self.assertRaises(mu.MarkerError):
+                    self.edit(POM, edit)
+
     def test_invalid_plan_is_refused_before_reading_the_pom(self):
         with self.assertRaises(mu.MarkerError):
             mu.apply_edits(b'not xml', plan({'kind': 'dependency', 'coordinates': 'a', 'from': '1', 'to': '2'}))
@@ -453,14 +583,76 @@ class RunTests(unittest.TestCase):
         self.assertEqual(diff, b'')
         self.assertEqual((self.source / 'rest-villains' / 'pom.xml').read_bytes(), POM)
 
+    def test_refusal_code_is_in_the_result(self):
+        bad = dict(self.plan, edits=[dict(self.plan['edits'][0], coordinates='a:b')])
+        result, _ = mu.run(str(self.source), bad, write=True)
+        self.assertEqual((result['applied'], result['refusal']), (False, 'not-declared'))
+        self.assertIn('transitive', result['reason'])
+        result, _ = mu.run(str(self.source), self.plan)
+        self.assertIsNone(result['refusal'])
+        result, _ = mu.run(str(self.source), dict(self.plan, module='nope'))
+        self.assertEqual(result['refusal'], 'unreadable')
+
+    def test_line_separators_inside_xml_text_keep_the_diff_applicable(self):
+        """U+2028, U+2029 and NEL are legal XML characters, not git line ends: the diff splits at
+        LF only, so git apply accepts it."""
+        pom = POM.replace(b'<version>1.9</version>   <!-- pinned -->',
+                          '<version>1.9</version>   <!-- pinned\u2028here\u0085and\u2029there -->'.encode())
+        (self.source / 'rest-villains' / 'pom.xml').write_bytes(pom)
+        git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid']
+        subprocess.run(git + ['init', '-q', str(self.source)], check=True)
+        result, diff = mu.run(str(self.source), self.plan)
+        self.assertTrue(result['applied'], result)
+        self.assertNotIn(b'No newline at end of file', diff)
+        self.assertEqual(sum(1 for line in diff.split(b'\n') if line.startswith((b'+<', b'+ '))), 1)
+        patch = pathlib.Path(self.work.name, 'd.patch')
+        patch.write_bytes(diff)
+        subprocess.run(git + ['-C', str(self.source), 'apply', '--check', str(patch)], check=True)
+        subprocess.run(git + ['-C', str(self.source), 'apply', str(patch)], check=True)
+        self.assertEqual((self.source / 'rest-villains' / 'pom.xml').read_bytes(),
+                         mu.apply_edits(pom, self.plan))
+
+    def test_write_replaces_the_file_atomically_and_keeps_its_mode(self):
+        path = self.source / 'rest-villains' / 'pom.xml'
+        path.chmod(0o640)
+        before = path.stat().st_ino
+        result, _ = mu.run(str(self.source), self.plan, write=True)
+        self.assertTrue(result['applied'], result)
+        self.assertNotEqual(path.stat().st_ino, before)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ['pom.xml'])
+
+    def test_a_pom_swapped_after_the_read_is_not_written(self):
+        path = self.source / 'rest-villains' / 'pom.xml'
+        real = mu._read_pom
+
+        def swapping(source, module):
+            read = real(source, module)
+            path.unlink()
+            path.write_bytes(POM)
+            return read
+
+        with mock.patch.object(mu, '_read_pom', swapping):
+            result, _ = mu.run(str(self.source), self.plan, write=True)
+        self.assertEqual((result['applied'], result['refusal']), (False, 'unsafe-path'))
+        self.assertEqual(path.read_bytes(), POM)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ['pom.xml'])
+
+    def test_a_fifo_is_refused_without_blocking(self):
+        path = self.source / 'rest-villains' / 'pom.xml'
+        path.unlink()
+        os.mkfifo(path)
+        result, _ = mu.run(str(self.source), self.plan)
+        self.assertEqual((result['applied'], result['refusal']), (False, 'unsafe-path'))
+
     def test_symbolic_links_are_not_followed(self):
         os.symlink(self.source / 'rest-villains', self.source / 'linked')
         result, _ = mu.run(str(self.source), dict(self.plan, module='linked'))
-        self.assertFalse(result['applied'])
+        self.assertEqual((result['applied'], result['refusal']), (False, 'unsafe-path'))
         (self.source / 'other').mkdir()
         os.symlink(self.source / 'rest-villains' / 'pom.xml', self.source / 'other' / 'pom.xml')
         result, _ = mu.run(str(self.source), dict(self.plan, module='other'))
-        self.assertEqual(result['reason'], 'pom.xml cannot be read')
+        self.assertEqual((result['refusal'], result['reason']), ('unsafe-path', 'pom.xml is a symbolic link'))
 
     def test_cli_apply_and_check(self):
         body = pathlib.Path(self.work.name, 'body.md')

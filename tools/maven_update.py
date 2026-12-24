@@ -24,28 +24,31 @@ The editor locates elements with expat byte offsets and splices only the planned
 other byte of the pom (formatting, comments, ordering, line endings) is kept. It fails closed: an
 ambiguous or unknown target, a `from` that does not match, malformed XML, a non-UTF-8 document, a
 DOCTYPE or entity, or a result that does not re-read as exactly the planned values refuses with a
-reason and changes nothing.
+stable refusal code (REFUSALS) and a reason, and changes nothing.
 
 Stdlib only and self-contained: the Tekton task maven-update runs this file as it is (a test keeps
 the task's copy identical).
 """
 import argparse
 import difflib
+import errno
 import hashlib
 import json
 import os
 import re
 import stat
 import sys
+import tempfile
 import xml.parsers.expat
 
 PIPELINE = 'ai-sdlc-maven-update'
 MARKER_PREFIX = '<!-- ai-sdlc-maven-update: '
 MARKER_SUFFIX = ' -->'
-# The marker name followed by a colon. It occurs, in any letter case, exactly once in a body that
-# carries a marker, so a near-miss second marker (other spacing or case) refuses the body instead
-# of leaving a looser reader a different plan to find.
-MARKER_NAME = 'ai-sdlc-maven-update:'
+# Any spelling of the marker name: ASCII letters in any case (ASCII-only folding, so a reader in
+# another language folds the same way), with any run of non-alphanumeric characters (spaces, colons,
+# underscores, fullwidth punctuation) between its words. Outside the marker line a body holds none,
+# so a near-miss second marker refuses the body instead of leaving a looser reader a different plan.
+MARKER_NAME = re.compile(r'ai[\W_]*sdlc[\W_]*maven[\W_]*update', re.ASCII | re.IGNORECASE)
 RESULT_SCHEMA = 'ai-sdlc.maven-update-result/v1'
 MAX_EDITS = 8
 MAX_POM_BYTES = 1024 * 1024
@@ -55,9 +58,40 @@ MAX_MARKER_BYTES = 4096
 COORDINATE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
 VERSION = re.compile(r'[0-9][0-9A-Za-z._+-]{0,63}')
 PROPERTY = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,99}(?:\.[A-Za-z0-9_-]{1,100}){0,15}')
-# Names Maven resolves from sources a pom's <properties> do not control (vuln_platform).
-RESERVED_PREFIXES = ('project.', 'pom.', 'env.', 'settings.', 'session.', 'maven.', 'java.', 'javax.', 'os.',
-                     'user.', 'file.', 'line.', 'path.', 'sun.', 'jdk.', 'basedir', 'baseuri')
+# Names Maven resolves from sources a pom's <properties> do not control: a verbatim copy of
+# vuln_platform.RESERVED_PROPERTY_PREFIXES and RESERVED_PROPERTY_NAMES (this file is self-contained;
+# a test keeps the copies identical). Compared after ASCII lowering; the grammar is ASCII.
+RESERVED_PREFIXES = ('project.', 'pom.', 'env.', 'settings.', 'session.', 'maven.', 'java.', 'javax.',
+                     'jdk.', 'sun.', 'os.', 'user.', 'file.', 'line.', 'path.', 'awt.', 'native.',
+                     'stdout.', 'stderr.', 'mojo.', 'plugin.', 'parent.', 'build.', 'basedir.',
+                     'baseuri.', 'localrepository.', 'reactorprojects.', 'executedproject.')
+RESERVED_NAMES = frozenset(('basedir', 'baseuri', 'project', 'pom', 'env', 'settings', 'session',
+                            'localrepository', 'reactorprojects', 'executedproject', 'parent',
+                            'version', 'groupid', 'artifactid', 'packaging', 'name', 'description', 'url',
+                            'build', 'modelversion'))
+# Stable machine-readable refusal codes of the result (result['refusal']); reason is prose.
+REFUSALS = frozenset((
+    'invalid-plan',           # the plan or marker is outside the contract
+    'unreadable',             # pom.xml cannot be read
+    'unsafe-path',            # a symbolic link, or not a plain directory or regular file
+    'malformed-pom',          # not well-formed, not UTF-8, DOCTYPE, entity, CDATA, PI, prefixed, too large
+    'unsupported-markup',     # a target element holds markup, a comment or a character reference
+    'not-declared',           # the package is not declared in the pom (transitive)
+    'managed-elsewhere',      # declared without a <version>: a parent or an imported BOM manages it
+    'version-from-property',  # the declaration's <version> reads a property
+    'interpolated',           # interpolated coordinates make a match unprovable
+    'from-mismatch',          # the current value is not the plan's from
+    'ambiguous',              # several declarations, definitions or elements could be the target
+    'outside-scope',          # declared only in a profile or a plugin
+    'wrong-kind',             # the target needs another edit kind
+    'unknown-property',       # the property is not defined exactly once in <project><properties>
+    'foreign-reader',         # the property is read other than the edit kind allows
+    'not-imported',           # the BOM is not imported exactly once with a version
+    'already-declared',       # the BOM to import is already declared
+    'plugin-left-behind',     # a platform plugin pins the platform version literally
+    'layout',                 # the insertion point does not start its own line
+    'check-failed',           # the edited pom does not re-read as exactly the planned values
+))
 SEGMENT = re.compile(r'[A-Za-z0-9_.-]{1,100}')
 KEYS = {
     'dependency': ('kind', 'coordinates', 'from', 'to'),
@@ -73,7 +107,12 @@ class MarkerError(ValueError):
 
 
 class EditError(ValueError):
-    pass
+    """A refusal: code is one of REFUSALS, the message a bounded reason."""
+
+    def __init__(self, code, reason):
+        assert code in REFUSALS, code
+        super().__init__(reason)
+        self.code = code
 
 
 def valid_module(module):
@@ -82,7 +121,7 @@ def valid_module(module):
     if not isinstance(module, str) or len(module) > 200:
         return False
     parts = module.split('/')
-    return all(SEGMENT.fullmatch(p) and p not in ('.', '..') for p in parts)
+    return all(SEGMENT.fullmatch(p) and p.strip('.') and p.lower() != '.git' for p in parts)
 
 
 def manifest_path(module):
@@ -101,12 +140,15 @@ def _version(value):
 
 
 def _property(value):
-    return (isinstance(value, str) and len(value) <= 100 and bool(PROPERTY.fullmatch(value))
-            and not value.lower().startswith(RESERVED_PREFIXES))
+    """vuln_platform.editable_property, bounded: a plain POM property Maven substitutes for ${value}."""
+    if not (isinstance(value, str) and len(value) <= 100 and PROPERTY.fullmatch(value)):
+        return False
+    lowered = value.lower()  # ASCII only, by the grammar
+    return lowered not in RESERVED_NAMES and not lowered.startswith(RESERVED_PREFIXES)
 
 
 def _edit(edit):
-    if not isinstance(edit, dict) or edit.get('kind') not in KEYS:
+    if not isinstance(edit, dict) or not isinstance(edit.get('kind'), str) or edit['kind'] not in KEYS:
         raise MarkerError('an edit needs a kind among ' + ', '.join(sorted(KEYS)))
     kind = edit['kind']
     allowed, optional = set(KEYS[kind]), OPTIONAL.get(kind, set())
@@ -175,15 +217,19 @@ def _pairs(pairs):
 def parse_marker(body):
     """The canonical plan of the one marker in body, or MarkerError.
 
-    The prefix must occur exactly once, on a line of its own (a trailing CR is allowed), the marker
-    name must occur nowhere else in any letter case, and the line must be byte-identical to the
-    marker rendered again from its plan."""
+    The prefix must occur exactly once, on a line of its own (a trailing CR is allowed), no other
+    line may spell the marker name in any ASCII case or with any separators (MARKER_NAME), and the
+    line must be byte-identical to the marker rendered again from its plan."""
     if not isinstance(body, str):
         raise MarkerError('the body is not text')
     head = MARKER_PREFIX.rstrip()
-    if body.count(head) != 1 or body.lower().count(MARKER_NAME) != 1:
+    if body.count(head) != 1:
         raise MarkerError('the body holds no maven-update marker, or more than one')
-    line = next(line for line in body.split('\n') if head in line)
+    lines = body.split('\n')
+    index = next(n for n, line in enumerate(lines) if head in line)
+    line = lines[index]
+    if any(MARKER_NAME.search(other) for n, other in enumerate(lines) if n != index):
+        raise MarkerError('the body names the maven-update marker outside its one marker line')
     line = line[:-1] if line.endswith('\r') else line
     if not line.startswith(MARKER_PREFIX) or not line.endswith(MARKER_SUFFIX):
         raise MarkerError('the maven-update marker must be on a line of its own')
@@ -212,7 +258,7 @@ class Node:
     def child(self, name):
         found = [c for c in self.children if c.name == name]
         if len(found) > 1:
-            raise EditError(f'<{self.name}> holds more than one <{name}>')
+            raise EditError('ambiguous', f'<{self.name}> holds more than one <{name}>')
         return found[0] if found else None
 
     def named(self, name):
@@ -238,7 +284,7 @@ def _tag_end(raw, index):
             quote = byte
         elif byte == 0x3e:
             return position + 1
-    raise EditError('unterminated tag')
+    raise EditError('malformed-pom', 'unterminated tag')
 
 
 DECLARATION = re.compile(rb'<\?xml\b[^>]*\?>')
@@ -249,31 +295,31 @@ def parse_pom(raw):
     """The root <project> Node of raw, or EditError. Strict: UTF-8 without a byte-order mark, no
     DOCTYPE, entity, CDATA section or processing instruction, unprefixed element names."""
     if len(raw) > MAX_POM_BYTES:
-        raise EditError('pom.xml exceeds the size bound')
+        raise EditError('malformed-pom', 'pom.xml exceeds the size bound')
     if raw.startswith(b'\xef\xbb\xbf'):
-        raise EditError('pom.xml starts with a byte-order mark')
+        raise EditError('malformed-pom', 'pom.xml starts with a byte-order mark')
     try:
         raw.decode('utf-8')
     except UnicodeDecodeError as error:
-        raise EditError('pom.xml is not UTF-8') from error
+        raise EditError('malformed-pom', 'pom.xml is not UTF-8') from error
     declaration = DECLARATION.match(raw)
     if declaration:
         encoding = ENCODING.search(declaration.group(0))
         if encoding and encoding.group(1).lower() not in (b'utf-8', b'utf8'):
-            raise EditError('pom.xml declares an encoding other than UTF-8')
+            raise EditError('malformed-pom', 'pom.xml declares an encoding other than UTF-8')
     if b'<!DOCTYPE' in raw or b'<!ENTITY' in raw:
-        raise EditError('pom.xml holds a DOCTYPE or an entity declaration')
+        raise EditError('malformed-pom', 'pom.xml holds a DOCTYPE or an entity declaration')
     parser = xml.parsers.expat.ParserCreate()
     stack, roots = [], []
 
     def refuse(reason):
         def handler(*_):
-            raise EditError(reason)
+            raise EditError('malformed-pom', reason)
         return handler
 
     def start(name, attributes):
         if ':' in name:
-            raise EditError(f'prefixed element <{name}>')
+            raise EditError('malformed-pom', f'prefixed element <{name}>')
         node = Node(name, stack[-1] if stack else None, parser.CurrentByteIndex, attributes)
         node.open_end = _tag_end(raw, node.start)
         (stack[-1].children if stack else roots).append(node)
@@ -300,19 +346,19 @@ def parse_pom(raw):
     try:
         parser.Parse(raw, True)
     except xml.parsers.expat.ExpatError as error:
-        raise EditError(f'pom.xml is not well-formed XML (line {error.lineno})') from error
+        raise EditError('malformed-pom', f'pom.xml is not well-formed XML (line {error.lineno})') from error
     if len(roots) != 1 or roots[0].name != 'project':
-        raise EditError('the root element is not <project>')
+        raise EditError('malformed-pom', 'the root element is not <project>')
     return roots[0]
 
 
 def _leaf(raw, node):
     """The trimmed text of a leaf element and its byte span, or EditError."""
     if node.children or node.close_start == node.open_end:
-        raise EditError(f'<{node.path()}> is not a plain text element')
+        raise EditError('unsupported-markup', f'<{node.path()}> is not a plain text element')
     content = raw[node.open_end:node.close_start]
     if b'<' in content or b'&' in content:
-        raise EditError(f'<{node.path()}> holds markup, a comment or a reference')
+        raise EditError('unsupported-markup', f'<{node.path()}> holds markup, a comment or a reference')
     value = content.decode('utf-8')
     stripped = value.strip()
     lead = len(value) - len(value.lstrip())
@@ -340,7 +386,7 @@ def _coordinates(raw, node):
     group, artifact = _text(raw, node.child('groupId')), _text(raw, node.child('artifactId'))
     for value in (group, artifact):
         if value is not None and '$' in value:
-            raise EditError(f'<{node.path()}> has interpolated coordinates, so no match can be proven')
+            raise EditError('interpolated', f'<{node.path()}> has interpolated coordinates, so no match can be proven')
     return f'{group}:{artifact}'
 
 
@@ -363,7 +409,7 @@ def _references(raw, project, name):
     found = []
     for node in _walk(project):
         if any(token in value for value in node.attributes.values()):
-            raise EditError(f'an attribute of <{node.path()}> reads ${{{name}}}')
+            raise EditError('foreign-reader', f'an attribute of <{node.path()}> reads ${{{name}}}')
         if token in ''.join(node.text):
             found.append(node)
     return found
@@ -373,14 +419,14 @@ def _property_span(raw, project, name, expected):
     properties = _section(project, 'properties')
     entries = [] if properties is None else properties.named(name)
     if len(entries) != 1:
-        raise EditError(f'the property {name} is not defined exactly once in <project><properties>')
+        raise EditError('unknown-property', f'the property {name} is not defined exactly once in <project><properties>')
     for node in _walk(project):
         if node.name == 'profile' and _section(node, 'properties') is not None \
                 and _section(node, 'properties').named(name):
-            raise EditError(f'a profile redefines the property {name}')
+            raise EditError('ambiguous', f'a profile redefines the property {name}')
     value, span = _leaf(raw, entries[0])
     if value != expected:
-        raise EditError(f'the property {name} is {value!r}, not {expected}')
+        raise EditError('from-mismatch', f'the property {name} is {value!r}, not {expected}')
     return span
 
 
@@ -389,41 +435,49 @@ def _dependency_edit(raw, project, edit):
     direct = _section(project, 'dependencies')
     matches = [n for n in _dependencies(project) if _coordinates(raw, n) == edit['coordinates']]
     versioned = [n for n in matches if n.child('version') is not None]
+    if not matches:
+        raise EditError('not-declared', f'{edit["coordinates"]} is not declared in this pom (a transitive dependency)')
     if not versioned:
-        raise EditError(f'{edit["coordinates"]} has no <version> in this pom: it comes from a parent or an imported BOM')
+        raise EditError('managed-elsewhere', f'{edit["coordinates"]} is declared without a <version>: a parent or an '
+                                             'imported BOM manages it')
     if len(versioned) > 1:
-        raise EditError(f'{edit["coordinates"]} is declared with a <version> more than once')
+        raise EditError('ambiguous', f'{edit["coordinates"]} is declared with a <version> more than once')
     node = versioned[0]
     if node.parent not in (managed, direct) or node.parent is None:
-        raise EditError(f'{edit["coordinates"]} is declared outside <dependencies> and <dependencyManagement>')
+        raise EditError('outside-scope', f'{edit["coordinates"]} is declared outside <dependencies> and '
+                                         '<dependencyManagement>')
     if _is_import(raw, node):
-        raise EditError(f'{edit["coordinates"]} is a BOM import; plan a platform edit')
+        raise EditError('wrong-kind', f'{edit["coordinates"]} is a BOM import; plan a platform edit')
     value, span = _leaf(raw, node.child('version'))
     if '$' in value:
-        raise EditError(f'the <version> of {edit["coordinates"]} is interpolated; plan a property edit')
+        raise EditError('version-from-property', f'the <version> of {edit["coordinates"]} reads a property; plan a '
+                                                 'property edit')
     if value != edit['from']:
-        raise EditError(f'{edit["coordinates"]} is at {value!r}, not {edit["from"]}')
+        raise EditError('from-mismatch', f'{edit["coordinates"]} is at {value!r}, not {edit["from"]}')
     return [(span, edit['to'])]
 
 
 def _property_edit(raw, project, edit):
+    """Every reader must be the whole <version> of a dependency or a plugin. Readers in profiles
+    (profile dependencies and plugins) are such readers too and move with the property: Maven
+    interpolates a profile with the same project property, and mvn verify gates the result."""
     name = edit['property']
     span = _property_span(raw, project, name, edit['from'])
     readers = _references(raw, project, name)
     if not readers:
-        raise EditError(f'the property {name} is read nowhere')
+        raise EditError('foreign-reader', f'the property {name} is read nowhere')
     for node in readers:
         if node.name != 'version' or _text(raw, node) != '${' + name + '}' or node.parent is None \
                 or node.parent.name not in ('dependency', 'plugin'):
-            raise EditError(f'the property {name} is read other than as the whole <version> of a dependency or '
-                            f'a plugin (in <{node.path()}>)')
+            raise EditError('foreign-reader', f'the property {name} is read other than as the whole <version> of a '
+                                              f'dependency or a plugin (in <{node.path()}>)')
     return [(span, edit['to'])]
 
 
 def _imports(raw, project, coordinates):
     managed = _section(project, 'dependencyManagement', 'dependencies')
     if managed is None:
-        raise EditError('the pom has no <dependencyManagement><dependencies>')
+        raise EditError('not-imported', 'the pom has no <dependencyManagement><dependencies>')
     return managed, [n for n in managed.named('dependency')
                      if _coordinates(raw, n) == coordinates and _is_import(raw, n)]
 
@@ -456,18 +510,26 @@ def _resolve(raw, project, node, default):
 def _platform_edit(raw, project, edit):
     _managed, found = _imports(raw, project, edit['coordinates'])
     if len(found) != 1:
-        raise EditError(f'{edit["coordinates"]} is not imported exactly once as a BOM')
+        raise EditError('not-imported', f'{edit["coordinates"]} is not imported exactly once as a BOM')
     value, span = _leaf(raw, found[0].child('version')) if found[0].child('version') is not None else (None, None)
     if value is None:
-        raise EditError(f'the {edit["coordinates"]} import has no <version>')
+        raise EditError('not-imported', f'the {edit["coordinates"]} import has no <version>')
+    group = edit['coordinates'].split(':')[0]
     if 'property' not in edit:
         if value != edit['from']:
-            raise EditError(f'the {edit["coordinates"]} import is at {value!r}, not {edit["from"]}')
+            raise EditError('from-mismatch', f'the {edit["coordinates"]} import is at {value!r}, not {edit["from"]}')
+        # A plugin of the BOM's groupId (such as quarkus-maven-plugin) pinned at the same version must
+        # move with the platform; a literal edit cannot move it, so the build would mix versions.
+        for plugin in _walk(project):
+            if plugin.name == 'plugin' and plugin.child('version') is not None \
+                    and _resolve(raw, project, plugin.child('groupId'), 'org.apache.maven.plugins') == group \
+                    and _resolve(raw, project, plugin.child('version'), None) == edit['from']:
+                raise EditError('plugin-left-behind', f'<{plugin.path()}> of {group} pins {edit["from"]} too, and a '
+                                                      'literal platform edit would leave it behind')
         return [(span, edit['to'])]
     name = edit['property']
     if value != '${' + name + '}':
-        raise EditError(f'the {edit["coordinates"]} import does not read exactly ${{{name}}}')
-    group = edit['coordinates'].split(':')[0]
+        raise EditError('wrong-kind', f'the {edit["coordinates"]} import does not read exactly ${{{name}}}')
     plugins = {id(n) for n in _plugins(project)}
     for node in _references(raw, project, name):
         reader = node.parent
@@ -476,21 +538,21 @@ def _platform_edit(raw, project, edit):
             or (id(reader) in plugins and _resolve(raw, project, reader.child('groupId'),
                                                    'org.apache.maven.plugins') == group))
         if not ok:
-            raise EditError(f'the property {name} is also read in <{node.path()}>')
+            raise EditError('foreign-reader', f'the property {name} is also read in <{node.path()}>')
     return [(_property_span(raw, project, name, edit['from']), edit['to'])]
 
 
 def _bom_import_edit(raw, project, edit):
     managed, before = _imports(raw, project, edit['before'])
     if len(before) != 1:
-        raise EditError(f'{edit["before"]} is not imported exactly once as a BOM')
+        raise EditError('not-imported', f'{edit["before"]} is not imported exactly once as a BOM')
     if any(_coordinates(raw, n) == edit['coordinates'] for n in _dependencies(project)):
-        raise EditError(f'{edit["coordinates"]} is already declared in this pom')
+        raise EditError('already-declared', f'{edit["coordinates"]} is already declared in this pom')
     first = managed.named('dependency')[0]
     line_start = raw.rfind(b'\n', 0, first.start) + 1
     indent = raw[line_start:first.start]
     if indent.strip(b' \t'):
-        raise EditError('the first managed dependency does not start its own line')
+        raise EditError('layout', 'the first managed dependency does not start its own line')
     unit = b'  '
     if first.children:
         inner_start = raw.rfind(b'\n', 0, first.children[0].start) + 1
@@ -517,7 +579,7 @@ def _check(raw, plan):
             managed, found = _imports(raw, project, edit['coordinates'])
             if len(found) != 1 or managed.named('dependency')[0] is not found[0] \
                     or _text(raw, found[0].child('version')) != edit['to']:
-                raise EditError('the edited pom does not hold the planned BOM import first')
+                raise EditError('check-failed', 'the edited pom does not hold the planned BOM import first')
         else:
             EDITORS[edit['kind']](raw, project, dict(edit, **{'from': edit['to'], 'to': '0'}))
 
@@ -533,18 +595,29 @@ def apply_edits(raw, plan):
     splices.sort(key=lambda s: s[0])
     for (left, right) in zip(splices, splices[1:]):
         if left[0][1] > right[0][0] or left[0] == right[0]:
-            raise EditError('two edits change the same span')
+            raise EditError('ambiguous', 'two edits change the same span')
     edited = raw
     for (start, end), value in reversed(splices):
         edited = edited[:start] + value.encode() + edited[end:]
-    _check(edited, plan)
+    try:
+        _check(edited, plan)
+    except EditError as error:
+        raise EditError('check-failed', f'the edited pom does not re-read as planned: {error}') from error
     return edited
+
+
+def _lines(raw):
+    """The lines of raw as git splits them: at b'\\n' only, each keeping its end. str.splitlines
+    would also split at CR, U+2028, U+2029, NEL and other characters legal in XML text."""
+    parts = raw.split(b'\n')
+    lines = [part + b'\n' for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    return [line.decode('utf-8') for line in lines]
 
 
 def unified_diff(before, after, path):
     """A git-style unified diff of one file, which `git apply` and the runtime's strict applier
     accept (including a last line without a newline)."""
-    old, new = before.decode('utf-8').splitlines(keepends=True), after.decode('utf-8').splitlines(keepends=True)
+    old, new = _lines(before), _lines(after)
     out = [f'diff --git a/{path} b/{path}\n']
     for line in difflib.unified_diff(old, new, f'a/{path}', f'b/{path}'):
         out.append(line)
@@ -554,42 +627,75 @@ def unified_diff(before, after, path):
 
 
 def _read_pom(source, module):
-    """The pom bytes, reading no symbolic link on the way."""
+    """The pom path, bytes and stat, reading no symbolic link on the way. O_NONBLOCK keeps a FIFO
+    planted as pom.xml from blocking the open; anything but a regular file refuses."""
     path = source
     for part in ([] if module == '.' else module.split('/')):
         path = os.path.join(path, part)
         if not stat.S_ISDIR(os.lstat(path).st_mode):
-            raise EditError('the module is not a plain directory')
+            raise EditError('unsafe-path', 'the module is not a plain directory')
     path = os.path.join(path, 'pom.xml')
-    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise EditError('unsafe-path', 'pom.xml is a symbolic link') from error
+        raise
     with os.fdopen(fd, 'rb') as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise EditError('pom.xml is not a regular file')
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise EditError('unsafe-path', 'pom.xml is not a regular file')
         raw = handle.read(MAX_POM_BYTES + 1)
-    return path, raw
+    return path, raw, info
+
+
+def _write_pom(path, edited, info):
+    """Replace the pom atomically: a temporary file in its directory, then os.replace, which
+    renames over the directory entry and never follows a link. The entry must still be the regular
+    file that was read (same device and inode), so a swap after the read refuses."""
+    directory = os.path.dirname(path)
+    fd, temporary = tempfile.mkstemp(prefix='.pom.xml.', suffix='.tmp', dir=directory)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(edited)
+            handle.flush()
+            os.fchmod(handle.fileno(), stat.S_IMODE(info.st_mode))
+            os.fsync(handle.fileno())
+        current = os.lstat(path)
+        if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise EditError('unsafe-path', 'pom.xml changed after it was read')
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def run(source, plan, write=False):
     """Apply plan to source/<module>/pom.xml. Returns (result, diff); result['applied'] says
     whether the edit was made. Writes the pom only when write is set and every check passed."""
     result = {'schema': RESULT_SCHEMA, 'pipeline': PIPELINE, 'applied': False, 'manifest': None, 'edits': [],
-              'diffBytes': 0, 'diffSHA256': None, 'reason': None}
+              'diffBytes': 0, 'diffSHA256': None, 'refusal': None, 'reason': None}
     try:
         plan = validate_plan(plan)
         result['manifest'] = manifest_path(plan['module'])
         result['edits'] = plan['edits']
-        path, raw = _read_pom(source, plan['module'])
+        path, raw, info = _read_pom(source, plan['module'])
         edited = apply_edits(raw, plan)
-    except (MarkerError, EditError) as error:
-        result['reason'] = str(error)[:300]
+        diff = unified_diff(raw, edited, result['manifest'])
+        if write:
+            _write_pom(path, edited, info)
+    except MarkerError as error:
+        result.update(refusal='invalid-plan', reason=str(error)[:300])
+        return result, b''
+    except EditError as error:
+        result.update(refusal=error.code, reason=str(error)[:300])
         return result, b''
     except OSError:
-        result['reason'] = 'pom.xml cannot be read'
+        result.update(refusal='unreadable', reason='pom.xml cannot be read or written')
         return result, b''
-    diff = unified_diff(raw, edited, result['manifest'])
-    if write:
-        with open(path, 'wb') as handle:
-            handle.write(edited)
     result.update(applied=True, diffBytes=len(diff), diffSHA256=hashlib.sha256(diff).hexdigest())
     return result, diff
 
@@ -623,7 +729,8 @@ def main(argv=None):
         plan = validate_plan(_plan_from_args(args))
     except (MarkerError, UnicodeDecodeError, OSError) as error:
         reason = str(error)[:300] if isinstance(error, MarkerError) else 'the marker cannot be read'
-        print(json.dumps({'schema': RESULT_SCHEMA, 'applied': False, 'reason': reason}), file=sys.stderr)
+        print(json.dumps({'schema': RESULT_SCHEMA, 'applied': False, 'refusal': 'invalid-plan', 'reason': reason}),
+              file=sys.stderr)
         return 2
     if args.command == 'check':
         print(json.dumps(plan, separators=(',', ':')))

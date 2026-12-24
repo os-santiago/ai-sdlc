@@ -1,5 +1,5 @@
 {
-  "comment": "Maven update markers (issue #1570). tools/maven_update.py parse_marker (the intake and the maven-update task) and the runtime's parser must agree on every case: want is the canonical plan a body names, or null when it names none.",
+  "comment": "Maven update markers (issue #1570). tools/maven_update.py parse_marker (the intake and the maven-update task) and the runtime's parser must agree on every case: want is the canonical plan a body names, or null when it names none. Outside the one marker line, no line may spell the marker name: ai, sdlc, maven and update in any ASCII case (ASCII-only folding), separated by any runs of characters that are not ASCII letters or digits (Python: re.ASCII | re.IGNORECASE, ai[\\W_]*sdlc[\\W_]*maven[\\W_]*update). Reserved property names are tools/vuln_platform.py RESERVED_PROPERTY_PREFIXES and RESERVED_PROPERTY_NAMES, compared after ASCII lowering.",
   "cases": [
     {
       "label": "platform via property in an issue body",
@@ -256,6 +256,124 @@
     {
       "label": "version range target",
       "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"[2,3)\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "reserved property version",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"property\",\"property\":\"version\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "reserved property groupId in any case",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"property\",\"property\":\"GroupId\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "reserved prefix build.",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"property\",\"property\":\"build.directory\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "reserved prefix mojo.",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"property\",\"property\":\"mojo.x\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "platform property parent.version",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"platform\",\"coordinates\":\"a:b\",\"property\":\"parent.version\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "platform property plugin.version",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"platform\",\"coordinates\":\"a:b\",\"property\":\"plugin.version\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "plain property with a reserved word inside",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"property\",\"property\":\"versions.plugin\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": {
+        "pipeline": "ai-sdlc-maven-update",
+        "module": ".",
+        "edits": [
+          {
+            "kind": "property",
+            "property": "versions.plugin",
+            "from": "1",
+            "to": "2"
+          }
+        ]
+      }
+    },
+    {
+      "label": "near-miss with a space before the colon",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->\n<!-- ai-sdlc-maven-update : {} -->",
+      "want": null
+    },
+    {
+      "label": "near-miss with a fullwidth colon",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->\n<!-- ai-sdlc-maven-update\uff1a {} -->",
+      "want": null
+    },
+    {
+      "label": "near-miss in underscore form",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->\n<!-- ai_sdlc_maven_update: {} -->",
+      "want": null
+    },
+    {
+      "label": "marker name inside a component name",
+      "body": "Upgrade `ai-sdlc:maven-update`.\n<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "non-ASCII letters do not fold to ASCII (long s)",
+      "body": "Note: AI-\u017fDLC-MAVEN-UPDATE: x\n<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": {
+        "pipeline": "ai-sdlc-maven-update",
+        "module": ".",
+        "edits": [
+          {
+            "kind": "dependency",
+            "coordinates": "a:b",
+            "from": "1",
+            "to": "2"
+          }
+        ]
+      }
+    },
+    {
+      "label": "non-ASCII letters do not fold to ASCII (dotless i)",
+      "body": "Note: a\u0131-sdlc-maven-update: x\n<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": {
+        "pipeline": "ai-sdlc-maven-update",
+        "module": ".",
+        "edits": [
+          {
+            "kind": "dependency",
+            "coordinates": "a:b",
+            "from": "1",
+            "to": "2"
+          }
+        ]
+      }
+    },
+    {
+      "label": "module .git",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".git\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "module with a .git segment in another case",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"a/.Git\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "module of dots only",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\"...\",\"edits\":[{\"kind\":\"dependency\",\"coordinates\":\"a:b\",\"from\":\"1\",\"to\":\"2\"}]} -->",
+      "want": null
+    },
+    {
+      "label": "unhashable kind",
+      "body": "<!-- ai-sdlc-maven-update: {\"pipeline\":\"ai-sdlc-maven-update\",\"module\":\".\",\"edits\":[{\"kind\":[]}]} -->",
       "want": null
     }
   ]

@@ -141,8 +141,8 @@ def maven_handoff(manifest, module):
     ]
 
 
-MAVEN_UPDATE_NOTE = ('The exact edit is also in the machine-readable `ai-sdlc-maven-update` marker at the end of this '
-                     'issue, which the deterministic Maven update pipeline applies without a model.')
+MAVEN_UPDATE_NOTE = ('The exact edit is also in the machine-readable Maven update marker near the end of this issue, '
+                     'ahead of the finding markers. A deterministic pipeline can apply it without a model.')
 
 
 def maven_update_plan(manifest, edits):
@@ -157,6 +157,41 @@ def maven_update_plan(manifest, edits):
     except maven_update.MarkerError:
         return [], None
     return [line], maven_update.parse_marker(line)
+
+
+def maven_update_body(lines, marker, update):
+    """The issue body and its Maven update plan. The marker counts only when the whole body parses
+    back to the planned edit (maven_update.parse_marker is strict about anything else that spells
+    the marker name, such as a component name); otherwise the marker and its note are dropped and
+    the issue carries only the prose handoff."""
+    body = '\n'.join(lines) + '\n'
+    if not marker:
+        return body, None
+    try:
+        if maven_update.parse_marker(body) == update:
+            return body, update
+    except maven_update.MarkerError:
+        pass
+    kept = []
+    for line in lines:
+        if line == MAVEN_UPDATE_NOTE and kept and kept[-1] == '':
+            kept.pop()
+        elif line != marker[0]:
+            kept.append(line)
+    return '\n'.join(kept) + '\n', None
+
+
+def declared_literally(platform, finding):
+    """Whether the intake read the finding's pom (the platform context, vuln_platform.analyze_pom)
+    and the pom declares the package itself with a literal <version>, with no variant, exclusion,
+    extension or versionless management entry that the editor would refuse. Without that read
+    nothing deterministic is claimed: a version from a property, a parent or a BOM, or a
+    transitive package, would only make the editor refuse."""
+    if not platform or not platform_bom.eligible(finding):
+        return False
+    context = platform.get('manifests', {}).get(finding['component']['manifest'])
+    name = finding['component']['name']
+    return bool(context) and name in context['declared'] and name not in context['refused']
 
 
 def regression_criterion(finding, module):
@@ -650,7 +685,7 @@ def render_dependencies(manifest, ecosystem, findings, policy, part=None):
             'lockUpdate': json.loads(marker[0][len('<!-- ai-sdlc-lock-update: '):-4]) if marker else None}
 
 
-def render_dependency_upgrade(finding, policy):
+def render_dependency_upgrade(finding, policy, platform=None):
     """One armed manifest-only upgrade of one package in one module (see dependency_triggers).
 
     Like armed code issues it carries no provider prose: package, versions,
@@ -664,8 +699,10 @@ def render_dependency_upgrade(finding, policy):
         title = f'{title} ({advisories[0]})'
     sources = sorted({f'{s["provider"]}/{s["tool"]}' for s in finding['sources']})
     weakness = weakness_name(finding) if finding['identifiers']['cwe'] else 'not classified'
-    marker, update = maven_update_plan(manifest, [{'kind': 'dependency', 'coordinates': name, 'from': installed,
-                                                   'to': fixed}])
+    marker, update = [], None
+    if declared_literally(platform, finding):
+        marker, update = maven_update_plan(manifest, [{'kind': 'dependency', 'coordinates': name, 'from': installed,
+                                                       'to': fixed}])
     lines = [
         f'Upgrade the {component["ecosystem"]} dependency {_code(name)} from {installed} to {fixed} or later in '
         f'{_code(manifest)}. Version {installed} has a published security advisory '
@@ -710,7 +747,8 @@ def render_dependency_upgrade(finding, policy):
         *_markers([finding]),
     ]
     labels = list(policy['labels']['base']) + [policy['triggerLabel']]
-    return {'title': _title(title), 'body': '\n'.join(lines) + '\n', 'labels': labels, 'armed': True,
+    body, update = maven_update_body(lines, marker, update)
+    return {'title': _title(title), 'body': body, 'labels': labels, 'armed': True,
             'findings': [finding['fingerprint']], 'severity': finding['severity'], 'kind': 'dependency-upgrade',
             'mavenUpdate': update}
 
@@ -834,7 +872,8 @@ def render_platform_upgrade(manifest, bom, target, covered, not_fixed, policy, a
         *_markers(covered),
     ]
     labels = list(policy['labels']['base']) + [policy['triggerLabel'] if armed else policy['labels']['dependency']]
-    return {'title': _title(title), 'body': '\n'.join(lines) + '\n', 'labels': labels, 'armed': armed,
+    body, update = maven_update_body(lines, marker, update)
+    return {'title': _title(title), 'body': body, 'labels': labels, 'armed': armed,
             'findings': [f['fingerprint'] for f in covered], 'severity': severity, 'kind': 'platform-upgrade',
             'mavenUpdate': update}
 
@@ -1106,7 +1145,8 @@ def render_advised_override(manifest, override, platform, members, policy, armed
         *_markers(members),
     ]
     labels = list(policy['labels']['base']) + [policy['triggerLabel'] if armed else policy['labels']['dependency']]
-    return {'title': _title(title), 'body': '\n'.join(lines) + '\n', 'labels': labels, 'armed': armed,
+    body, update = maven_update_body(lines, marker, update)
+    return {'title': _title(title), 'body': body, 'labels': labels, 'armed': armed,
             'findings': [f['fingerprint'] for f in members], 'severity': severity, 'kind': 'advised-override',
             'mavenUpdate': update}
 
@@ -1691,8 +1731,8 @@ def _plan(document, existing_issues, policy, project=None, platform=None):
             c = finding['component']
             deps.setdefault((c['ecosystem'], c['manifest'] or 'unknown-manifest', c['fixedVersion'] is not None),
                             []).append(finding)
-    issues = ([render_code(f, policy) for f in code] + [render_dependency_upgrade(f, policy) for f in upgrades]
-              + platform_issues)
+    issues = ([render_code(f, policy) for f in code]
+              + [render_dependency_upgrade(f, policy, platform) for f in upgrades] + platform_issues)
     for (ecosystem, manifest, fixable), members in sorted(deps.items()):
         members.sort(key=lambda f: (-schema.SEVERITY_RANK[f['severity']], f['component']['name']))
         if not fixable:
