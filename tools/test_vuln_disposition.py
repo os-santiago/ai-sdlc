@@ -477,6 +477,11 @@ class SecondDeltaAuditTests(unittest.TestCase):
                       'g.b:a:${v}', 'g.b:a:sources', 'g.b:a:jar', 'g.b:a/x', 'g.b:a@host', '$g.b:a', '{g.b:a}'):
             with self.subTest(named=named):
                 self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here\n', advisory), ['g.b:a'])
+        # Digit-led artifacts in a dotted group, and the whole artifact before a URL's `//` (never a prefix).
+        for named, expected in (('g.b:123', ['g.b:123']), ('g.b:2fa:RELEASE', ['g.b:2fa']), ('g.b:abc//host', []),
+                                ('g.b:a1//x', [])):
+            with self.subTest(named=named):
+                self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here\n', advisory), expected)
 
     def mutated(self, name, pattern):
         current = getattr(disposition, name)
@@ -567,7 +572,20 @@ class CommandLineTests(unittest.TestCase):
         self.assertFalse(disposition.finding_like(line * 8))
         self.assertLess(time.monotonic() - started, 0.5)
         self.assertTrue(disposition.finding_like('- m: CVE-2099-0001 high, package g:a, fixed in 2.'))
-        self.assertFalse(disposition.finding_like('fixed in 2, see CVE-2099-0001'))  # the word must follow the id
+        # Either order: a line with an identifier and a package or fix word is a finding-like line.
+        self.assertTrue(disposition.finding_like('fixed in 2, see CVE-2099-0001'))
+        self.assertTrue(disposition.finding_like('package g:a, CVE-2099-0002 high'))
+        self.assertFalse(disposition.finding_like('see CVE-2099-0001 for details'))
+
+    def test_a_finding_in_reverse_order_refuses_the_body(self):
+        with tempfile.TemporaryDirectory() as directory:
+            issue = Path(directory) / 'issue.md'
+            issue.write_text(body(125) + '\npackage org.apache.commons:commons-text, CVE-2099-0002 high\n')
+            code, out, err = self.cli('decide', '--issue', str(issue), '--dependency-list',
+                                      str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains',
+                                      '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)
+            self.assertNotEqual(code, 0)
+            self.assertFalse((Path(directory) / 'vex.json').exists())
 
     def test_advisory_and_refusals(self):
         code, out, _ = self.cli('advisory', '--issue', str(FIXTURES / 'issue-125.md'))

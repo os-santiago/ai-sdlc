@@ -97,9 +97,8 @@ FINDING_WORD = re.compile(r'package|fixed', re.IGNORECASE | re.ASCII)
 
 
 def finding_like(line):
-    """Whether a line names an advisory followed by a package or a fix, in any shape."""
-    found = FINDING_ID.search(line)
-    return bool(found) and FINDING_WORD.search(line, found.end()) is not None
+    """Whether a line names an advisory and a package or a fix, in any order and shape."""
+    return FINDING_ID.search(line) is not None and FINDING_WORD.search(line) is not None
 
 
 # A Maven group:artifact named anywhere in an issue body. Every one must be a package the advisory
@@ -114,11 +113,13 @@ NAMED_COORDINATE = re.compile(
     r'((?=[A-Za-z0-9_.-]*[A-Za-z_])[A-Za-z0-9_][A-Za-z0-9_.-]*)'
     r'(?![A-Za-z0-9_./-]|:(?![0-9]|(?:jar|pom|war|test-jar|aar|zip|bundle|maven-plugin):)|@[^0-9])',
     re.ASCII)
-# NAMED_DOTTED: any dotted group:artifact (artifact led by a letter) whatever follows it, except a URL's `//` (g.b:a: prose,
-# g.b:a:RELEASE, g.b:a:[1.0,2.0), g.b:a:${v}, g.b:a/..., g.b:a@host, $g.b:a). A dotted group is
-# rarely anything but a Maven coordinate, so it keeps every form the first detector named.
+# NAMED_DOTTED: any dotted group:artifact, digit-led too (g.b:2fa, g.b:123), whatever follows it
+# (g.b:a: prose, g.b:a:RELEASE, g.b:a:[1.0,2.0), g.b:a:${v}, g.b:a/..., g.b:a@host, $g.b:a) except
+# a URL's `//`; the whole artifact is taken, so `g.b:abc//host` never names a prefix such as g.b:ab.
+# A dotted group is rarely anything but a Maven coordinate, so it keeps every form the first
+# detector (3424d787) named.
 NAMED_DOTTED = re.compile(
-    r'(?<![\w.:/@-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):([A-Za-z][A-Za-z0-9_.-]*)(?!//)', re.ASCII)
+    r'(?<![\w.:/@-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):([A-Za-z0-9_][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-]|//)', re.ASCII)
 
 # One resolved artifact of `maven-dependency-plugin:list -DoutputFile=...`:
 # group:artifact:type[:classifier]:version:scope, then optionally " (optional)" and the JPMS module
