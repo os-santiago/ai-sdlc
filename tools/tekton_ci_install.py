@@ -51,13 +51,13 @@ CI_FILES = ('namespace.yaml', 'serviceaccount.yaml', 'admission-policy.yaml', 'n
             'pipeline-maven-dependencies.yaml', 'pipeline-npm-lock-update.yaml', 'pipeline-dependency-audit.yaml',
             'pipeline-maven-image.yaml', 'pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml',
             'task-maven-dependency-overlay.yaml', 'task-dependency-overlay-claim.yaml', 'pipeline-maven-dependency-overlay.yaml',
-            'pipeline-maven-dependency-cache.yaml')
+            'pipeline-maven-dependency-cache.yaml', 'task-maven-update.yaml', 'pipeline-maven-update.yaml')
 TASKS = ('source-checkout', 'apply-candidate', 'maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit',
-         'oci-image-append', 'maven-dependency-overlay', 'dependency-overlay-claim')
+         'oci-image-append', 'maven-dependency-overlay', 'dependency-overlay-claim', 'maven-update')
 # The reviewed catalog pipelines.
 PIPELINES = ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
              'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser',
-             'ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache')
+             'ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache', 'ai-sdlc-maven-update')
 # The maven step of maven-build-test and maven-dependencies runs in the Task's
 # step-image parameter: the Maven image by default, or the factory's
 # playwright-java toolchain image (JDK 25, Maven and Chromium in
@@ -629,7 +629,7 @@ def workspace_storage_class(items, storage_class):
 PLATFORMS = ('kind', 'openshift')
 # The fixed runAsUser/runAsGroup lines the committed catalog sets (and the
 # OpenShift rendering removes): adding or removing one is a reviewed change.
-FIXED_IDENTITY_LINES = 26
+FIXED_IDENTITY_LINES = 32
 DEFAULT_RUNTIME_CLASS = 'ai-sdlc-offline'
 OPENSHIFT_PIPELINES_NAMESPACE = 'openshift-pipelines'
 OPENSHIFT_PIPELINES_DEPLOYMENTS = ('openshift-pipelines/tekton-pipelines-controller',
@@ -810,13 +810,13 @@ def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector
                       'in the run template ' + ('only the configured node selector' if selector else 'no node placement'),
                       1, 'placement message')
     groups = ' || '.join("g == '%s'" % g for g in administrators)
-    policy = _replace(policy, "g == 'system:masters' || g == 'kubeadm:cluster-admins'", groups, 5, 'administrator groups')
+    policy = _replace(policy, "g == 'system:masters' || g == 'kubeadm:cluster-admins'", groups, 6, 'administrator groups')
     policy = _replace(policy, 'g in ' + _cel_strings(KIND_ADMIN_GROUPS), 'g in ' + _cel_strings(administrators),
                       2, 'administrator groups')
     if users:
         named = 'request.userInfo.username in ' + _cel_strings(users)
         exempt = 'request.userInfo.groups.exists(g, ' + groups + ')'
-        policy = _replace(policy, exempt, '(' + exempt + ' || ' + named + ')', 5, 'administrator groups')
+        policy = _replace(policy, exempt, '(' + exempt + ' || ' + named + ')', 6, 'administrator groups')
         excluded = 'request.userInfo.groups.exists(g, g in ' + _cel_strings(administrators) + ')'
         policy = _replace(policy, '!' + excluded, '!(' + excluded + ' || ' + named + ')', 2, 'administrator groups')
     for subject, indent in (('object', '    '), ('oldObject', '    ')):
