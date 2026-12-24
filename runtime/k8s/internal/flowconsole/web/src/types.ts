@@ -23,6 +23,11 @@ export interface FactoryYield {
   successRate: Nullable<number>;
   firstPassYield: Nullable<number>;
   repairRecovery: Nullable<number>;
+  // Delivered (merged) flows by production state; zero without the outer
+  // loop (issue #1580). Optional for documents from older servers.
+  inProduction?: number;
+  deliveryInProgress?: number;
+  deliveryStopped?: number;
 }
 
 export interface FactoryFailure {
@@ -102,6 +107,9 @@ export interface FactoryFlow {
   leadTimeMs?: number;
   milestones: FactoryMilestone[];
   progress: FactoryProgress;
+  // A delivered flow's production state with the outer loop (issue #1580):
+  // delivered-to-production, delivery-in-progress or delivery-stopped.
+  production?: string;
   modules?: FactoryModule[];
   reviewFindings?: FactoryReviewFindings;
 }
@@ -198,6 +206,7 @@ export interface FactoryIncident {
   blocking?: boolean;
   drill?: boolean;
   drillRollbackFailed?: boolean;
+  deliveryStop?: boolean;
 }
 
 export interface FactoryIncidents {
@@ -228,6 +237,36 @@ export interface FactoryDORA {
   drillsRolledBack?: number;
 }
 
+/** One derived engine rate (issue #1672); value is null without a denominator. */
+export interface FactoryEngineRate {
+  unit: string;
+  numerator: number;
+  denominator: number;
+  value: number | null;
+  unavailable: number;
+}
+
+export interface FactoryEngineMetrics {
+  flows: number;
+  delivered: number;
+  attempts: number;
+  toolCallEfficiency: FactoryEngineRate;
+  budgetExhaustionRate: FactoryEngineRate & { byKind: { steps: FactoryEngineRate; seconds: FactoryEngineRate } };
+  noChangeRate: FactoryEngineRate;
+  usagePerDeliveredChange: FactoryEngineRate;
+  /** Attempts without a valid run, or stopped before the worker exited (issue #1702): counted, never as zeros. Absent from older servers. */
+  withoutTelemetry?: number;
+  modelWaitShare: { unit: string; median: number | null; samples: number; unavailable: number };
+}
+
+/** The engine efficiency panel, engine.efficiency (ai-sdlc.flow-factory.engine-efficiency/v1). */
+export interface FactoryEngineEfficiency {
+  version: string;
+  selfReported: true;
+  metrics: FactoryEngineMetrics;
+  byRevision: { revision: string; metrics: FactoryEngineMetrics }[];
+}
+
 export interface FactoryDocument {
   version: 'ai-sdlc.flow-factory/v1';
   window: FactoryWindow;
@@ -241,6 +280,7 @@ export interface FactoryDocument {
   dora: FactoryDORA;
   outerLoop: boolean;
   productionUrl?: string;
+  engine?: { efficiency?: FactoryEngineEfficiency };
 }
 
 export interface ConsoleStatus {

@@ -151,6 +151,16 @@
         "costTotalMs": 0
       },
       {
+        "class": "review-provider-stopped",
+        "phase": "late",
+        "resolved": false,
+        "held": 0,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "criterion-conflict",
         "phase": "late",
         "resolved": false,
@@ -227,6 +237,97 @@
       }
     ],
     "flows": []
+  },
+  "engine": {
+    "selfReported": true,
+    "source": "factory",
+    "issues": 2,
+    "issuesWithEngine": 0,
+    "attempts": 0,
+    "attemptsWithoutTelemetry": 0,
+    "refusedBlocks": 0,
+    "metrics": {
+      "firstPassVerification": {
+        "unit": "issue",
+        "numerator": 2,
+        "denominator": 2,
+        "value": 1.0,
+        "unavailable": 0
+      },
+      "tokensPerDeliveredChange": {
+        "unit": "tokens per delivered issue",
+        "numerator": 0,
+        "denominator": 1,
+        "value": null,
+        "unavailable": 2
+      },
+      "toolCallEfficiency": {
+        "unit": "tool call",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "noChangeRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "budgetExhaustionRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      }
+    },
+    "byRevision": [
+      {
+        "revision": "none",
+        "issues": 2,
+        "attempts": 0,
+        "attemptsWithoutTelemetry": 0,
+        "metrics": {
+          "firstPassVerification": {
+            "unit": "issue",
+            "numerator": 2,
+            "denominator": 2,
+            "value": 1.0,
+            "unavailable": 0
+          },
+          "tokensPerDeliveredChange": {
+            "unit": "tokens per delivered issue",
+            "numerator": 0,
+            "denominator": 1,
+            "value": null,
+            "unavailable": 2
+          },
+          "toolCallEfficiency": {
+            "unit": "tool call",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "noChangeRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "budgetExhaustionRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          }
+        }
+      }
+    ]
   },
   "rows": [
     {
@@ -319,7 +420,8 @@
         "automatedMs": 7719,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/quarkus-super-heroes#14",
@@ -410,7 +512,8 @@
         "automatedMs": 793863,
         "toolRuns": 2
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/quarkus-super-heroes#2",
@@ -480,7 +583,8 @@
         "automatedMs": 390675,
         "toolRuns": 3
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     }
   ],
   "unjoined": {
@@ -500,7 +604,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:dc39aa47c7d6a6d33896be766bfbac8ea4497c1c2a8b3e050795fb7bb83186b8",
+      "sha256": "sha256:4e294d45549494a33a36328b5ecd2e39fa877127e0900345e23267e0a4da1355",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

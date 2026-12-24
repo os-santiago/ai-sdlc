@@ -192,6 +192,18 @@ class MainTests(unittest.TestCase):
         self.assertEqual(report['stopped'], 'runtime-blocked')
         self.assertEqual(report['summary']['issues'], 0)
 
+    def test_context_binds_every_kubectl_call(self):
+        self.assertEqual(run_battery.Runtime('k', 'c').base, ['k', '--kubeconfig', 'c', '-n', 'ai-sdlc-runtime'])
+        self.assertEqual(run_battery.Runtime('k', 'c', context='admin/api-x:6443').base,
+                         ['k', '--kubeconfig', 'c', '--context', 'admin/api-x:6443', '-n', 'ai-sdlc-runtime'])
+        for extra, context in (([], None), (['--context', 'admin/api-x:6443'], 'admin/api-x:6443')):
+            with self.subTest(context), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch('run_battery.Runtime', return_value=FakeRuntime([state()], blocked=True)) as runtime, \
+                    mock.patch('run_battery.GitHub', return_value=FakeGitHub()):
+                run_battery.main(['--repository', 'o/r', '--issues', '4', '--kubectl', 'k', '--kubeconfig', 'c', *extra,
+                                  '--output', str(Path(directory) / 'r.json')])
+            self.assertEqual(runtime.call_args.kwargs['context'], context)
+
     def test_an_interrupted_report_write_keeps_the_previous_report(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'report.json'
@@ -749,18 +761,87 @@ class TokenTests(unittest.TestCase):
             ('2026-12-01T10:06:00Z', {'event': 'model-call', 'outcome': 'ok', 'promptTokens': 999, 'completionTokens': 999, 'estimated': False}))
         totals = run_battery.aggregate_tokens(run_battery.gateway_events(text, self.UNTIL))
         self.assertEqual(totals, {'calls': 4, 'prompt': 157, 'completion': 26, 'estimatedCalls': 2, 'withoutUsage': 1, 'failedCalls': 1,
-                                  'retriedCalls': 0})
+                                  'retriedCalls': 0, 'transientRetries': 0, 'retriedStatus': {}, 'retryWaitSeconds': 0.0})
 
     def test_guard_retries_are_counted_and_make_tokens_incomplete(self):
         events = [{'event': 'model-call', 'outcome': 'ok', 'promptTokens': 1, 'completionTokens': 1, 'estimated': False, key: 1}
                   for key in run_battery.GUARD_RETRIES]
         events.append({'event': 'model-call', 'outcome': 'ok', 'promptTokens': 1, 'completionTokens': 1, 'estimated': False, 'degenerateRetries': 0})
         self.assertEqual(run_battery.aggregate_tokens(events)['retriedCalls'], len(run_battery.GUARD_RETRIES))
-        self.assertIn('retried', run_battery.GUARD_RETRIES)  # the gateway's transient-failure retry
+        # The gateway's transient upstream retry is not a guard retry (#1618).
+        self.assertNotIn('retried', run_battery.GUARD_RETRIES)
         pods = {'generation': {'u1': ['worker-1', 0]}}
         log = self.log(('2026-12-01T10:01:00Z', events[0]))
         _, incomplete, _ = run_battery.collect_tokens(self.runtime(pods, pods, {'worker-1': log}), pods, 's', self.UNTIL)
         self.assertEqual(incomplete, ['guard-retries'])
+
+    # The gateway's model-call events for a rate-limited call (model_gateway.py log_call).
+    RATE_LIMITED_THEN_OK = {'event': 'model-call', 'outcome': 'ok', 'promptTokens': 30, 'completionTokens': 4, 'estimated': False,
+                            'retried': 1, 'retriedReason': 'backend', 'retriedStatus': 429, 'retryWaitSeconds': 4.0}
+    RATE_LIMITED_THEN_FAILED = {'event': 'model-call', 'outcome': 'failed', 'reason': 'backend', 'retried': 5, 'retriedReason': 'backend',
+                                'retriedStatus': 429, 'retryWaitSeconds': 58.5, 'upstreamStatus': 429}
+
+    def test_a_429_then_ok_call_counts_its_transient_retry_apart_from_guard_retries(self):
+        totals = run_battery.aggregate_tokens([self.RATE_LIMITED_THEN_OK])
+        self.assertEqual(totals, {'calls': 1, 'prompt': 30, 'completion': 4, 'estimatedCalls': 0, 'withoutUsage': 0, 'failedCalls': 0,
+                                  'retriedCalls': 0, 'transientRetries': 1, 'retriedStatus': {'429': 1}, 'retryWaitSeconds': 4.0})
+        pods = {'generation': {'u1': ['worker-1', 0]}}
+        log = self.log(('2026-12-01T10:01:00Z', self.RATE_LIMITED_THEN_OK))
+        tokens, incomplete, _ = run_battery.collect_tokens(self.runtime(pods, pods, {'worker-1': log}), pods, 's', self.UNTIL)
+        self.assertEqual(incomplete, ['transient-retries'])
+        self.assertEqual((tokens['transientRetries'], tokens['retriedStatus'], tokens['retryWaitSeconds'], tokens['retriedCalls']),
+                         (1, {'429': 1}, 4.0, 0))
+
+    def test_a_429_then_failed_call_counts_every_retry_and_the_wait(self):
+        totals = run_battery.aggregate_tokens([self.RATE_LIMITED_THEN_FAILED])
+        self.assertEqual(totals, {'calls': 1, 'prompt': 0, 'completion': 0, 'estimatedCalls': 0, 'withoutUsage': 1, 'failedCalls': 1,
+                                  'retriedCalls': 0, 'transientRetries': 5, 'retriedStatus': {'429': 1}, 'retryWaitSeconds': 58.5})
+        # Both gateways: statuses and waits add up, guard and transient retries stay apart.
+        pods = {'generation': {'u1': ['worker-1', 0]}, 'review': {'u2': ['verifier-1', 0]}}
+        guarded = {'event': 'model-call', 'outcome': 'ok', 'promptTokens': 2, 'completionTokens': 1, 'estimated': False, 'degenerateRetries': 1}
+        logs = {'worker-1': self.log(('2026-12-01T10:01:00Z', self.RATE_LIMITED_THEN_OK), ('2026-12-01T10:02:00Z', self.RATE_LIMITED_THEN_FAILED)),
+                'verifier-1': self.log(('2026-12-01T10:03:00Z', dict(self.RATE_LIMITED_THEN_OK, retriedStatus=503, retryWaitSeconds=2.1)),
+                                       ('2026-12-01T10:04:00Z', guarded))}
+        tokens, incomplete, _ = run_battery.collect_tokens(self.runtime(pods, pods, logs), pods, 's', self.UNTIL)
+        self.assertEqual(incomplete, ['guard-retries', 'transient-retries'])
+        self.assertEqual((tokens['transientRetries'], tokens['retriedStatus'], tokens['retryWaitSeconds'], tokens['retriedCalls'],
+                          tokens['failedCalls']), (7, {'429': 2, '503': 1}, 64.6, 1, 1))
+
+    def test_bounded_transient_fields_only(self):
+        noisy = [{'event': 'model-call', 'outcome': 'ok', 'retried': value, 'retriedStatus': status, 'retryWaitSeconds': wait}
+                 for value, status, wait in ((0, 429, 0), (True, 429, -1), (99, 429, 99999), ('2', 'x', '3'), (1, 99, None))]
+        totals = run_battery.aggregate_tokens(noisy)
+        self.assertEqual((totals['transientRetries'], totals['retriedStatus'], totals['retryWaitSeconds']), (1, {}, 0.0))
+
+    def test_the_transient_bound_is_the_gateways(self):
+        # A call retried over the gateway's retry window (issue #1634) may
+        # retry past the five of the earlier fixed count: up to the
+        # gateway's own bound, which the runner keeps.
+        import importlib.util
+        path = Path(__file__).resolve().parents[2] / 'runtime' / 'k8s' / 'tools' / 'upstream_policy.py'
+        spec = importlib.util.spec_from_file_location('upstream_policy_for_battery', path)
+        policy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(policy)
+        self.assertEqual(run_battery.TRANSIENT_RETRIES_MAX, policy.TRANSIENT_RETRIES)
+        events = [{'event': 'model-call', 'outcome': 'ok', 'retried': value, 'retriedReason': 'backend', 'retriedStatus': 429,
+                   'retryWaitSeconds': 60.0} for value in (7, policy.TRANSIENT_RETRIES, policy.TRANSIENT_RETRIES + 1)]
+        totals = run_battery.aggregate_tokens(events)
+        self.assertEqual((totals['transientRetries'], totals['retriedStatus']), (7 + policy.TRANSIENT_RETRIES, {'429': 2}))
+
+    def test_the_transient_retries_fixture_is_what_the_runner_writes(self):
+        # fixtures/eval-report/transient-retries-battery.json (a golden
+        # eval_report scenario) holds the tokens of its gateway events.
+        fixtures = Path(__file__).resolve().parent / 'fixtures' / 'eval-report'
+        gateway = json.loads((fixtures / 'transient-retries-gateway.json').read_text())
+        report = json.loads((fixtures / 'transient-retries-battery.json').read_text())
+        for entry in report['issues']:
+            for number, attempt in enumerate(entry['attempts'], 1):
+                with self.subTest(issue=entry['issue'], attempt=number):
+                    events = gateway['%d/%d' % (entry['issue'], number)]
+                    by_gateway = {name: run_battery.aggregate_tokens(e) for name, e in events.items() if e}
+                    expected = dict(run_battery.merge_tokens(by_gateway.values()), byGateway=by_gateway)
+                    self.assertEqual(attempt['tokens'], expected)
+                    self.assertEqual(attempt['tokensIncomplete'], ['transient-retries'])
 
     def test_journaled_calls_without_gateway_events_are_unavailable(self):
         silent = {'generationModelCalls': 4, 'reviewModelCalls': 2,

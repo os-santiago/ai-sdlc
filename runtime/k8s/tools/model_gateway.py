@@ -28,17 +28,30 @@ the request's own messages, never the workspace.
 A completion that fails with a transient upstream failure (``transient``: a
 backend failure without an HTTP status, such as a refused or reset connection,
 a DNS failure or an interrupted stream, or an upstream HTTP 429, 502, 503, 504
-or 529) is attempted again inside the same call, up to ``TRANSIENT_RETRIES``
-times, after a bounded, jittered backoff (``TRANSIENT_BACKOFF_SECONDS``) or the
-upstream's own short ``Retry-After``, only while at least
+or 529) is attempted again inside the same call while its retry window lasts
+(issue #1634: ``AI_SDLC_MODEL_RETRY_WINDOW_SECONDS``, default 60 s of waiting
+per call, the chart's ``modelGateway.retryWindowSeconds``), after a jittered,
+roughly doubling backoff (``TRANSIENT_BACKOFF_SECONDS``) that an upstream
+``Retry-After`` only lengthens (a lower bound), only while at least
 ``TRANSIENT_RETRY_MIN_SECONDS`` of the call's budget remain after the wait and
 the adapter keeps to the deadline it is given (issue #1550: a 40 s outage of
-the model bridge used to spend the one immediate retry in about 2 s). Every
-retry ends at the original deadline. It is the same logical call: the broker
-still sees one request and one response, a failed attempt's partial answer is
-discarded, and each attempt keeps the adapter's own response bounds. The
-call's one event records it (``"retried": N``, ``"retriedReason"``,
-``"retryWaitSeconds"``).
+the model bridge used to spend the one immediate retry in about 2 s; issue
+#1634: a token-paced provider's 1-3 s Retry-After spent a fixed five retries
+in about 5 s). On every gateway call (generation and review alike), one
+last-chance retry may run with less than that minimum but
+at least ``TRANSIENT_RETRY_LAST_CHANCE_SECONDS`` left (issue #1650: a provider
+that stalled about 135 s and then answered 502 left an independent review
+call about 20 s); when it fails on its own deadline the call fails with the
+provider's failure before it, and any other failure of it is reported as
+itself. Every retry ends at the original deadline. It is the same
+logical call: the broker still sees one request and one response, a failed
+attempt's partial answer is discarded, and each attempt keeps the adapter's
+own response bounds. The call's one event records it (``"retried": N``,
+``"retriedReason"``, ``"retriedStatus"``, ``"retryWaitSeconds"``). A call that
+still fails with an upstream 429 once its window or budget is spent is
+answered with HTTP 502 and ``X-AI-SDLC-Model-Failure: upstream-rate-limited``,
+so the broker names the stop ``model-provider-rate-limited`` instead of a
+generic provider failure.
 
 Every upstream body is bounded by the upstream's request limit (issue #1015):
 the installation's optional ``AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES``,
@@ -64,6 +77,13 @@ from socketserver import ThreadingMixIn
 from codexcli_openai_wrapper import Handler, narrow_tools, tool_allowlist
 from model_adapters import adapter_from_environ
 from model_benchmark import BenchmarkFailed, benchmark
+from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, FAILURE_CLASSES,  # noqa: F401
+                             TRANSIENT_BACKOFF_JITTER, TRANSIENT_BACKOFF_SECONDS, TRANSIENT_CLASSES,
+                             TRANSIENT_RETRIES, TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
+                             TRANSIENT_RETRY_MIN_SECONDS, TRANSIENT_RETRY_PAUSE_SECONDS,
+                             TRANSIENT_RETRY_WINDOW_SECONDS, TRANSIENT_STATUSES, backoff_seconds,
+                             call_with_retries, failure_class, retry_pause, retry_window, transient,
+                             wait_for_retry)
 
 ATTEMPTS = 5
 # Short randomized backoff: contention between gateways sharing one upstream
@@ -83,37 +103,21 @@ STAGGER_MAX = 120
 RECHECK_FRACTION = 0.8
 # The broker's remaining wait for this call (modelbroker.CallSecondsHeader).
 CALL_SECONDS_HEADER = "X-AI-SDLC-Call-Seconds"
-# More attempts after a transient upstream failure (issues #1006, #1550), each
-# only when at least TRANSIENT_RETRY_MIN_SECONDS of the call's budget remain
-# after its wait: the observed failures came 30-70 s into calls of about 250 s,
-# a retry with less time rarely finishes a real turn, and failing then names
-# the first cause instead of a ``deadline``.
-TRANSIENT_RETRY_MIN_SECONDS = 30
-# The wait before each retry of a failure without a usable Retry-After (a
-# refused or reset connection, DNS, a timeout, a 502/503/504/529), each
-# scaled by a random factor in 1 +/- TRANSIENT_BACKOFF_JITTER so gateways
-# sharing one upstream do not return together. A connection-level outage
-# fails each attempt fast; the ladder waits out one of about a minute (at
-# least 50 s at the lowest jitter) instead of spending every attempt at once.
-# Its length is the most retries of one call.
-TRANSIENT_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
-TRANSIENT_BACKOFF_JITTER = 0.25
-TRANSIENT_RETRIES = len(TRANSIENT_BACKOFF_SECONDS)
-# The shortest wait honoured for an upstream Retry-After (a "0" included).
-TRANSIENT_RETRY_PAUSE_SECONDS = 1
-# Upstream HTTP statuses retried: busy or rate-limited (429; the evaluation
-# simulator refuses excess concurrency at once with it), gateway errors,
-# unavailable and Anthropic's "overloaded". Any other status (a refused,
-# unauthorized or invalid request) is deterministic: never retried.
-TRANSIENT_STATUSES = frozenset((429, 502, 503, 504, 529))
-# An upstream's Retry-After on a transient status is honoured when it sends
-# whole seconds (a longer one than BUSY_WAIT_MAX_SECONDS is not retried: the
-# provider asked for more than a short wait). A busy upstream (429) without
-# one is first retried after a random wait in BUSY_WAIT_SECONDS, then on the
-# backoff ladder. Every wait is spent from the call's budget.
-BUSY_STATUS = 429
-BUSY_WAIT_MAX_SECONDS = 30
-BUSY_WAIT_SECONDS = (2, 5)
+# The calling profile's per-call window in seconds (its callSeconds: the
+# executor profile's for the worker gateway, the reviewer profile's for the
+# review gateway), rendered by the chart (issue #1650). Optional and only
+# reported: each call's budget is still the broker's header, which the
+# window bounds. The startup benchmark event names the per-call timeout
+# actually enforced (``enforcedSeconds``: the ceiling, cut to this window)
+# beside the benchmark's derived admission timeout (``timeoutSeconds``).
+CALL_WINDOW_ENV = "AI_SDLC_MODEL_CALL_WINDOW_SECONDS"
+# The header that names why a failed call failed, for the broker
+# (modelbroker.ModelFailureHeader); only RATE_LIMITED_FAILURE is ever sent.
+MODEL_FAILURE_HEADER = "X-AI-SDLC-Model-Failure"
+RATE_LIMITED_FAILURE = "upstream-rate-limited"
+# The transient retry policy (issues #1006, #1550, #1604, #1634) lives in
+# upstream_policy, shared with the startup benchmark and the installer's
+# probe; its names stay importable from here.
 
 
 def log_call(outcome, started, seconds, reason=None, prompt=None, completion=None, estimated=None, recounted=0,
@@ -183,69 +187,6 @@ def _authorized(handler):
             and hmac.compare_digest(supplied[0].encode(), ("Bearer " + token).encode()))
 
 
-# Failure messages raised by the adapters, mapped to bounded log classes.
-# Anything else is logged as "other"; no message text or content is logged.
-FAILURE_CLASSES = (
-    ("upstream request too large", "upstream-request-too-large"),
-    ("truncated completion", "truncated"),
-    ("degenerate completion", "degenerate"),
-    ("completion deadline exceeded", "deadline"),
-    ("upstream status", "upstream-status"),
-    ("completion response exceeded bound", "oversized"),
-    ("completion backend failed", "backend"),
-    ("model upstream unavailable", "unavailable"),
-    ("invalid", "invalid"),
-)
-
-
-def failure_class(error):
-    text = str(error)
-    for prefix, name in FAILURE_CLASSES:
-        if text.startswith(prefix):
-            return name
-    return "other"
-
-
-# The failure classes a retry may follow; only "backend" today.
-TRANSIENT_CLASSES = ("backend",)
-
-
-def transient(error):
-    """Whether ``error`` is a transient upstream failure worth one more attempt:
-    a backend failure with no HTTP status (connection refused or reset, a
-    socket timeout before the deadline, a stream cut off or reporting an
-    error), or with a status in ``TRANSIENT_STATUSES``. A deadline, a refused
-    or invalid request or answer, a truncated, degenerate or oversized answer
-    and any other status are never transient."""
-    if failure_class(error) not in TRANSIENT_CLASSES:
-        return False
-    status = getattr(error, "upstream_status", None)
-    return status is None or status in TRANSIENT_STATUSES
-
-
-def backoff_seconds(retry):
-    """The jittered wait before retry number ``retry`` (0 for the first) on
-    the ``TRANSIENT_BACKOFF_SECONDS`` ladder."""
-    base = TRANSIENT_BACKOFF_SECONDS[min(retry, len(TRANSIENT_BACKOFF_SECONDS) - 1)]
-    return base * random.uniform(1 - TRANSIENT_BACKOFF_JITTER, 1 + TRANSIENT_BACKOFF_JITTER)
-
-
-def retry_pause(error, retry=0):
-    """Seconds to wait before retry number ``retry`` (0 for the first), or
-    ``None`` for no retry: an upstream HTTP status's Retry-After in whole
-    seconds (at least ``TRANSIENT_RETRY_PAUSE_SECONDS``; ``None`` above
-    ``BUSY_WAIT_MAX_SECONDS``); without one, a random ``BUSY_WAIT_SECONDS``
-    for a busy upstream's (429) first retry, otherwise the jittered backoff
-    (``backoff_seconds``)."""
-    status = getattr(error, "upstream_status", None)
-    after = getattr(error, "retry_after", None)
-    if status is not None and type(after) is int and 0 <= after:
-        return max(TRANSIENT_RETRY_PAUSE_SECONDS, after) if after <= BUSY_WAIT_MAX_SECONDS else None
-    if status == BUSY_STATUS and retry == 0:
-        return random.uniform(*BUSY_WAIT_SECONDS)
-    return backoff_seconds(retry)
-
-
 def _retries(failures, outcome, name):
     """A guard counter (0 or 1) over every attempt of one call: the failed
     attempts before a transient retry (``failures``) and the last one."""
@@ -261,6 +202,22 @@ def _sizes(failures, outcome):
     return {"request_bytes": getattr(outcome, "request_bytes", None),
             "compacted": getattr(outcome, "tool_results_compacted", 0),
             "size_retries": _retries(failures, outcome, "size_retries")}
+
+
+class UpstreamRateLimited(RuntimeError):
+    """A call that still failed with an upstream HTTP 429 once its retry
+    window or budget was spent: the provider rate-limited it. Answered with
+    HTTP 502 and the ``MODEL_FAILURE_HEADER``, never with upstream text."""
+    upstream_status = BUSY_STATUS
+
+    def __init__(self):
+        super().__init__("completion backend failed: upstream rate limited")
+
+
+def rate_limited(error):
+    """Whether a failed call's last attempt was refused by the upstream with
+    HTTP 429 (a transient backend failure the retry window did not outlast)."""
+    return failure_class(error) in TRANSIENT_CLASSES and getattr(error, "upstream_status", None) == BUSY_STATUS
 
 
 class GatewayHandler(Handler):
@@ -279,27 +236,17 @@ class GatewayHandler(Handler):
         except Exception as error:
             log_call("failed", started, seconds, reason=failure_class(error), withheld=withheld)
             raise
-        failures, waited, budget = [], 0.0, seconds
         try:
-            while True:
-                try:
-                    completion = self.server.adapter.complete(request, budget)
-                    break
-                except Exception as error:
-                    retry = self.retry_seconds(error, started, seconds, len(failures))
-                    if retry is None:
-                        raise
-                    # A wait is spent (and recorded) even when the budget
-                    # left after it no longer admits the retry.
-                    budget, slept = retry
-                    waited += slept
-                    if budget is None:
-                        raise
-                    # The same logical call: one broker request, one response
-                    # and one event; a failed attempt's partial answer is
-                    # discarded.
-                    failures.append(error)
+            # The same logical call: one broker request, one response and one
+            # event; a failed attempt's partial answer is discarded.
+            completion, attempts = call_with_retries(
+                lambda budget: self.server.adapter.complete(request, budget), seconds,
+                getattr(self.server.adapter, "honors_deadline", False), started=started,
+                window=self.server.retry_window, last_chance=TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+            failures, waited = attempts.failures, attempts.waited
         except Exception as error:
+            spent = getattr(error, "attempts", None)
+            failures, waited = (spent.failures, spent.waited) if spent is not None else ([], 0.0)
             log_call("failed", started, seconds, reason=failure_class(error),
                      degenerate_retries=_retries(failures, error, "degenerate_retries"), withheld=withheld,
                      rewrite_retries=_retries(failures, error, "rewrite_retries"),
@@ -307,6 +254,8 @@ class GatewayHandler(Handler):
                      delete_retries=_retries(failures, error, "delete_retries"),
                      upstream_status=getattr(error, "upstream_status", None),
                      **self._retried(failures, waited), **_sizes(failures, error))
+            if rate_limited(error):
+                raise UpstreamRateLimited() from error
             raise
         log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens, estimated=completion.estimated,
                  recounted=getattr(completion, "edit_patches_recounted", 0),
@@ -332,27 +281,16 @@ class GatewayHandler(Handler):
                 "retried_status": getattr(failures[0], "upstream_status", None)}
 
     def retry_seconds(self, error, started, seconds, retry=0):
-        """``(budget, waited)`` for retry number ``retry`` (0 for the first)
-        of a transient failure, after waiting ``retry_pause`` seconds
-        (``waited`` is the time the wait really took);
-        the budget ends at the call's original deadline, and is ``None`` when
-        less than ``TRANSIENT_RETRY_MIN_SECONDS`` is left after the wait (the
-        wait was still spent). ``None`` without waiting when it is not
-        retried: ``TRANSIENT_RETRIES`` already spent, a failure that is not
-        transient, an adapter that does not keep to the seconds it is given
-        (the agent CLI runs on its own timeout), a Retry-After longer than a
-        short wait, or too little budget for the wait and the minimum."""
-        if retry >= TRANSIENT_RETRIES or not transient(error) or not getattr(self.server.adapter, "honors_deadline", False):
-            return None
-        deadline = started + seconds
-        pause = retry_pause(error, retry)
-        if pause is None or deadline - time.monotonic() < TRANSIENT_RETRY_MIN_SECONDS + pause:
-            return None
-        slept = time.monotonic()
-        time.sleep(pause)
-        woke = time.monotonic()
-        remaining = deadline - woke
-        return (remaining if remaining >= TRANSIENT_RETRY_MIN_SECONDS else None), max(0.0, woke - slept)
+        """``upstream_policy.wait_for_retry`` for this gateway's adapter, its
+        retry window and a call that started at ``started`` with ``seconds``
+        of budget."""
+        return wait_for_retry(error, retry, started + seconds,
+                              getattr(self.server.adapter, "honors_deadline", False), window=self.server.retry_window)
+
+    def failure_headers(self, error):
+        """The broker's failure header for a call that still failed with an
+        upstream 429 (``UpstreamRateLimited``); none otherwise."""
+        return {MODEL_FAILURE_HEADER: RATE_LIMITED_FAILURE} if isinstance(error, UpstreamRateLimited) else {}
 
     def call_seconds(self, profile):
         """The benchmarked timeout admits the model; each real call may run up
@@ -401,9 +339,14 @@ class GatewayHandler(Handler):
 class GatewayServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, adapter, tools=None):
+    def __init__(self, address, handler, adapter, tools=None, retry_window=TRANSIENT_RETRY_WINDOW_SECONDS,
+                 call_window=None):
         self.adapter = adapter
         self.tools = tools
+        # The calling profile's per-call window (CALL_WINDOW_ENV), or None.
+        self.call_window = call_window
+        # The installation's retry window (upstream_policy.retry_window).
+        self.retry_window = retry_window
         self.profile = None
         # The last startup benchmark failure, for the termination message.
         self.benchmark_failure = None
@@ -420,6 +363,28 @@ def envelope(environ=os.environ):
             raise RuntimeError("model benchmark envelope invalid")
         values.append(int(raw))
     return values
+
+
+def call_window(environ=os.environ):
+    """The calling profile's per-call window in whole seconds
+    (``CALL_WINDOW_ENV``, 1 to 600), or None when unset or empty. Any other
+    value is refused with a fixed text, never the value."""
+    raw = environ.get(CALL_WINDOW_ENV, "")
+    if raw == "":
+        return None
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 3 or raw[0] == "0" or int(raw) > 600:
+        raise RuntimeError("model call window invalid")
+    return int(raw)
+
+
+def enforced_seconds(server):
+    """The longest any call of this gateway may run (issue #1650): the
+    adapter's ceiling, cut to the calling profile's window when the chart
+    names it. The broker's per-call header bounds each call further by what
+    is left of that window when the call reaches the gateway, which the
+    call's event reports (``budgetSeconds``)."""
+    ceiling = server.adapter.seconds
+    return ceiling if server.call_window is None else min(ceiling, server.call_window)
 
 
 def stagger_seconds(environ=os.environ):
@@ -466,6 +431,8 @@ def run_benchmark(server, prompt_tokens, completion_tokens, attempts=ATTEMPTS, p
             event = {"event": "model-benchmark-failed", "attempt": attempt + 1, "reason": str(failure)}
             if failure.upstream:
                 event["upstream"] = failure.upstream
+            if getattr(failure, "retries", 0):
+                event["transientRetries"] = failure.retries
             print(json.dumps(event), flush=True)
             if attempt + 1 < attempts:
                 # Randomized backoff: gateways sharing one upstream start
@@ -473,7 +440,14 @@ def run_benchmark(server, prompt_tokens, completion_tokens, attempts=ATTEMPTS, p
                 _pause(pause)
             continue
         profile = _recheck(server, profile, prompt_tokens, completion_tokens, pause)
-        print(json.dumps({"event": "model-benchmark", "profile": profile}), flush=True)
+        # The profile's timeoutSeconds is the benchmark's derived admission
+        # timeout; enforcedSeconds is the per-call bound calls really get
+        # (issue #1650: a review gateway logged a 31 s timeout while its calls
+        # ran on about 157 s).
+        event = {"event": "model-benchmark", "profile": profile, "enforcedSeconds": enforced_seconds(server)}
+        if server.call_window is not None:
+            event["callWindowSeconds"] = server.call_window
+        print(json.dumps(event), flush=True)
         server.profile = profile
         return profile
     return None
@@ -511,13 +485,25 @@ def write_termination(message, path=TERMINATION_LOG):
 def main():
     if len(os.environ.get("CODEX_WRAPPER_TOKEN", "")) < 32:
         raise RuntimeError("model client identity unavailable")
-    adapter = adapter_from_environ()
+    try:
+        adapter = adapter_from_environ()
+        window = retry_window()
+        caller = call_window()
+    except RuntimeError as error:
+        # Every configuration refusal is a fixed text (never a value), such
+        # as "model upstream CA bundle unavailable": name it in the
+        # termination message instead of the generic startup failure.
+        message = str(error)[:512]
+        print(json.dumps({"event": "model-gateway-exit", "reason": "model-gateway-configuration",
+                          "message": message}), flush=True)
+        write_termination(message)
+        raise
     tools = tool_allowlist()
     prompt_tokens, completion_tokens = envelope()
     stagger = stagger_seconds()
     if tools is not None:
         print(json.dumps({"event": "model-gateway-tools", "allowed": sorted(tools)}), flush=True)
-    server = GatewayServer(("127.0.0.1", 8787), GatewayHandler, adapter, tools)
+    server = GatewayServer(("127.0.0.1", 8787), GatewayHandler, adapter, tools, window, caller)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if run_benchmark(server, prompt_tokens, completion_tokens, stagger=stagger) is None:
         # Never ready with an unmeasured model; the restart is the signal,

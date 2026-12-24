@@ -753,6 +753,7 @@ class PlaybookGuards(unittest.TestCase):
                          ('hosted-api', '2', '15', '5'))
         self.assertEqual(value('--installation-revision'), revision)
         self.assertEqual(value('--kubeconfig'), str(self.state / 'kubeconfig'))
+        self.assertEqual(value('--context'), 'kind-' + CLUSTER)
         # A finished report is never run again.
         self.eval_log.unlink()
         self.assertEqual(self.run_playbook('run.yml', **self.eval_vars()), 0, self.output[-3000:])
@@ -793,6 +794,110 @@ class PlaybookGuards(unittest.TestCase):
         self.assert_failed('run.yml', 'no matching installer ownership record', **self.eval_vars())
         self.assertEqual(self.eval_calls('run_battery'), [])
 
+    # -- evaluation on OpenShift (#1621) ---------------------------------
+
+    def openshift_record(self, **change):
+        """An OpenShift installation record in place of the kind marker."""
+        (self.state / 'ownership.json').unlink()
+        record = {'cluster': CLUSTER, 'platform': 'openshift', 'context': 'admin/api-x:6443', 'clusterUID': 'uid-1'}
+        record.update(change)
+        (self.state / 'openshift-ownership.json').write_text(json.dumps(record))
+        self.scenario['clusters'] = []
+
+    def kubectl_contexts(self):
+        return {c['argv'][c['argv'].index('--context') + 1] for c in self.calls if c['tool'] == 'kubectl'}
+
+    def test_run_on_openshift_checks_the_record_and_binds_its_context(self):
+        self.eval_source()
+        self.seed_record()
+        self.openshift_record()
+        self.assertEqual(self.run_playbook('run.yml', **self.eval_vars(ai_sdlc_platform='openshift')), 0, self.output[-3000:])
+        argv = self.eval_calls('run_battery')[0]
+        self.assertEqual(argv[argv.index('--context') + 1], 'admin/api-x:6443')
+        self.assertEqual(self.called('kind'), [])
+        self.assertEqual(self.kubectl_contexts(), {'admin/api-x:6443'})
+
+    def test_report_on_openshift_measures_and_fetches_through_the_recorded_context(self):
+        self.eval_source()
+        self.seed_record()
+        self.openshift_record()
+        self.scenario['tables'] = []
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars(ai_sdlc_platform='openshift')), 0, self.output[-3000:])
+        argv = self.eval_calls('eval_report')[0]
+        self.assertEqual(argv[argv.index('--context') + 1], 'admin/api-x:6443')
+        self.assertEqual(self.called('kind'), [])
+        self.assertEqual(self.kubectl_contexts(), {'admin/api-x:6443'})
+        self.assertTrue([c for c in self.calls if c['tool'] == 'kubectl' and c['stdin']], 'the measurement ran')
+
+    def test_openshift_evaluation_refuses_a_mismatched_or_missing_record(self):
+        missing = lambda: (self.state / 'openshift-ownership.json').unlink()
+        cases = (('run.yml', dict(clusterUID='uid-9'), {}, None, 'is not the cluster its OpenShift installation record names'),
+                 ('report.yml', dict(clusterUID='uid-9'), {}, None, 'is not the cluster its OpenShift installation record names'),
+                 ('run.yml', {}, {}, missing, 'is not the OpenShift installation of'),
+                 ('report.yml', {}, {}, missing, 'is not the OpenShift installation of'),
+                 ('run.yml', dict(platform='kind'), {}, None, 'is not the OpenShift installation of'),
+                 ('report.yml', dict(platform='kind'), {}, None, 'is not the OpenShift installation of'),
+                 ('report.yml', dict(cluster='other'), {}, None, 'is not the OpenShift installation of'),
+                 # A record from before the installer refused such names: named as such, not as missing.
+                 ('run.yml', dict(context='equipo a'), {}, None, 'which is not a supported context name'),
+                 ('report.yml', dict(context='team+admin'), {}, None, 'which is not a supported context name'),
+                 ('report.yml', {}, dict(ai_sdlc_expected_cluster_uid='uid-9'), None, 'the one this evaluation run recorded'),
+                 # An extra var outranks the recorded context's set_fact: refused, never used.
+                 ('run.yml', {}, dict(ai_sdlc_kube_context='other-ctx'), None, 'is not the context admin/api-x:6443'),
+                 ('report.yml', {}, dict(ai_sdlc_kube_context='other-ctx'), None, 'is not the context admin/api-x:6443'))
+        for playbook, record, variables, prepare, message in cases:
+            with self.subTest(playbook=playbook, record=record, variables=variables, missing=bool(prepare)):
+                # A fresh fixture per case: the previous one is removed first.
+                self.doCleanups()
+                self.setUp()
+                self.eval_source()
+                self.seed_record()
+                self.openshift_record(**record)
+                if prepare:
+                    prepare()
+                self.scenario['tables'] = []
+                self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+                self.assert_failed(playbook, message, **self.eval_vars(ai_sdlc_platform='openshift', **variables))
+                self.assertEqual(self.eval_calls('run_battery') + self.eval_calls('eval_report'), [])
+                self.assertEqual([c for c in self.calls if c['tool'] == 'kubectl' and c['stdin']], [], 'no measurement')
+                self.assertNotIn('other-ctx', self.kubectl_contexts())
+
+    def test_tools_before_context_run_on_kind_and_are_refused_on_openshift(self):
+        # The worktree flow runs these playbooks with the tools of an older
+        # revision, whose parsers lack --context (CodeRabbit on #1633).
+        for platform in ('kind', 'openshift'):
+            with self.subTest(platform=platform):
+                self.doCleanups()
+                self.setUp()
+                self.eval_source()
+                self.seed_record()
+                self.scenario['oldEvalTools'] = ['run_battery', 'eval_report']
+                self.scenario['tables'] = []
+                self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+                if platform == 'openshift':
+                    self.openshift_record()
+                    for playbook in ('run.yml', 'report.yml'):
+                        self.assert_failed(playbook, 'has no --context option', **self.eval_vars(ai_sdlc_platform='openshift'))
+                    self.assertEqual(self.eval_calls('run_battery') + self.eval_calls('eval_report'), [])
+                    continue
+                self.assertEqual(self.run_playbook('run.yml', **self.eval_vars()), 0, self.output[-3000:])
+                self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+                battery, report = self.eval_calls('run_battery')[0], self.eval_calls('eval_report')[0]
+                self.assertIn('--fetch-console', report)
+                self.assertNotIn('--context', battery + report)
+                self.assertEqual(battery[battery.index('--kubeconfig') + 1], str(self.state / 'kubeconfig'))
+
+    def test_kind_evaluation_ignores_an_openshift_record_and_refuses_an_unknown_platform(self):
+        self.eval_source()
+        self.seed_record()
+        (self.state / 'openshift-ownership.json').write_text(json.dumps(
+            {'cluster': CLUSTER, 'platform': 'openshift', 'context': 'admin', 'clusterUID': 'uid-1'}))
+        (self.state / 'ownership.json').unlink()
+        self.assert_failed('run.yml', 'no matching installer ownership record', **self.eval_vars())
+        self.assert_failed('run.yml', 'ai_sdlc_platform (kind or openshift)', **self.eval_vars(ai_sdlc_platform='crc'))
+        self.assertEqual(self.eval_calls('run_battery'), [])
+
     def test_report_joins_the_measurement_and_the_console_once(self):
         self.eval_source()
         self.seed_record()
@@ -806,6 +911,7 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(len(measured), 1)
         self.assertEqual(argv[argv.index('--measure') + 1], str(measured[0]))
         self.assertIn('--fetch-console', argv)
+        self.assertEqual(argv[argv.index('--context') + 1], 'kind-' + CLUSTER)
         expect = {d['id']: d['expect'] for d in json.loads(
             (self.source / 'tools/evaluation/corpus/v1/corpus.json').read_text())['issues']}
         seeded = [argv[i + 1] for i, a in enumerate(argv) if a == '--seeded']
@@ -835,6 +941,42 @@ class PlaybookGuards(unittest.TestCase):
         unreadable = sorted(a.split('=', 1)[1] for a in argv if a.startswith('--unreadable-battery='))
         self.assertEqual(unreadable, [str(self.cell / 'battery-corrupt-20261201T040000Z-y.json'),
                                       str(self.cell / 'battery-partial-20261201T030000Z-x.json')])
+
+    def measured_since(self):
+        query = next(c['argv'] for c in self.calls if c['tool'] == 'kubectl' and c['stdin'])
+        return next(a.split('=', 1)[1] for a in query if a.startswith('since='))
+
+    def test_report_measures_from_the_first_attempt_and_scopes_to_the_repository(self):
+        # A persistent cluster: records before the cell's first attempt and
+        # flows of other repositories are not this cell's.
+        self.eval_source()
+        self.seed_record()
+        self.scenario['tables'] = []
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        (self.cell / 'battery.json').write_text(json.dumps({'issues': [
+            {'issue': 10, 'attempts': [{'startedAt': '2026-12-01T05:00:00Z'}]}], 'summary': {}}))
+        (self.cell / 'battery-partial-20261201T040000Z.json').write_text(json.dumps({'issues': [
+            {'issue': 10, 'attempts': [{'startedAt': '2026-12-01T03:00:00Z'}]}],
+            'inProgress': [{'issue': 11, 'startedAt': '2026-12-01T02:00:00Z'}]}))
+        (self.cell / 'battery-corrupt-20261201T010000Z-x.json').write_text('{"issues": [{"attempts": [{"startedAt": "2026-11-30T00:00:00Z"')
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(self.measured_since(), '2026-12-01T02:00:00Z')
+        argv = self.eval_calls('eval_report')[0]
+        self.assertEqual(argv[argv.index('--repository') + 1], self.EVAL_REPOSITORY)
+
+    def test_report_keeps_an_explicit_measure_start_and_counts_all_without_attempts(self):
+        self.eval_source()
+        self.seed_record()
+        self.scenario['tables'] = []
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(self.measured_since(), '1970-01-01T00:00:00Z')
+        (self.cell / 'battery.json').write_text(json.dumps({'issues': [
+            {'issue': 10, 'attempts': [{'startedAt': '2026-12-01T05:00:00Z'}]}], 'summary': {}}))
+        shutil.rmtree(self.cell / 'report')
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars(ai_sdlc_measure_since='2026-11-01T00:00:00Z')), 0,
+                         self.output[-3000:])
+        self.assertEqual(self.measured_since(), '2026-11-01T00:00:00Z')
 
     def test_report_rebuilds_from_saved_console_documents(self):
         self.eval_source()

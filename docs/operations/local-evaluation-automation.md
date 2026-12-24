@@ -33,7 +33,7 @@ Cluster work that fits Tekton stays in the [Tekton CI](tekton-ci.md) catalog.
 | `measure.yml` | Reads outcomes from the runtime database (read-only) and writes a JSON and a Markdown report |
 | `corpus.yml` | Creates this run's repository for one corpus role with `eval_repos.py create` (or reuses the one this run recorded), then seeds the role's corpus issues with `seed.py` |
 | `run.yml` | Runs `run_battery.py --corpus` over the cell's seeded issues; a finished battery report is never run again |
-| `report.yml` | Runs the measure role, fetches the flow console's `/api/factory` and `/api/work`, and joins them with the battery report (`eval_report.py`); an existing report is kept |
+| `report.yml` | Runs the measure role from the cell's first attempt start, fetches the flow console's `/api/factory` and `/api/work`, and joins them with the battery report (`eval_report.py --repository`, so flows of other repositories on a shared cluster are dropped); an existing report is kept |
 | `production.yml` | Production baseline of the delivery demo: the delivery registry, the runtime base image, the production node's registry mapping, and rest-villains and rest-heroes with their databases bootstrapped from `ai-sdlc-maven-image` builds ([production-delivery.md](production-delivery.md)); not part of `site.yml` |
 | `site.yml` | Runs images, cluster and caches; the host allowlist (while the installer runs) and re-arm only when opted in |
 
@@ -87,6 +87,7 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | --- | --- | --- |
 | `ai_sdlc_cluster` | required | kind cluster name |
 | `ai_sdlc_provider` | `podman` | `podman` or `docker` |
+| `ai_sdlc_platform` | `kind` | Platform of the installed cluster the battery, measure and report roles act on: `kind` checks the ownership marker `<state>/<cluster>/ownership.json`; `openshift` checks the installation record `<state>/<cluster>/openshift-ownership.json` (cluster, platform, recorded context and `kube-system` UID) and binds kubectl, `run_battery.py` and `eval_report.py` to its recorded context. `cluster.yml` and the caches stay kind-only |
 | `ai_sdlc_revision` | empty | Full main commit. `images.yml` requires it. Every playbook checks that the checkout is at this commit |
 | `ai_sdlc_source_dir` | this checkout | Repository whose installer and tools run |
 | `ai_sdlc_source_checkout`, `ai_sdlc_source_worktree` | `false`, `<work dir>/source` | Run the tools from a separate worktree detached at `ai_sdlc_revision`, so the checkout running the playbooks is never switched. Refused when the worktree has local changes |
@@ -127,7 +128,7 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_dependency_cache_storage_class`, `ai_sdlc_dependency_cache_access_mode` | `ai-sdlc-shared`, `ReadWriteMany` | Work claim class and access mode |
 | `ai_sdlc_rearm` | `false` | Opt-in for `rearm.yml` and the re-arm step of `site.yml` |
 | `ai_sdlc_rearm_repository`, `ai_sdlc_rearm_issues`, `ai_sdlc_rearm_label` | empty, `[]`, `ai-sdlc:shadow` | Issues to re-arm |
-| `ai_sdlc_measure_since`, `ai_sdlc_measure_output_dir` | all, `<work dir>/measurements` (`<cell dir>/measure` in `report.yml`) | Report window and directory |
+| `ai_sdlc_measure_since`, `ai_sdlc_measure_output_dir` | all (`report.yml`: the earliest `startedAt` of the cell's battery reports, all when none records one), `<work dir>/measurements` (`<cell dir>/measure` in `report.yml`) | Report window and directory |
 | `ai_sdlc_eval_run_id`, `ai_sdlc_eval_role`, `ai_sdlc_eval_owner` | required, required, `os-santiago` | The cell: per-run repository `<owner>/ai-sdlc-eval-<role>-<run id>` |
 | `ai_sdlc_eval_corpus_version` | `v1` | Corpus under `tools/evaluation/corpus/` of the checkout the tools run from |
 | `ai_sdlc_eval_cell_dir`, `ai_sdlc_eval_repos_dir` | under `<work dir>/evaluation/<run id>/` | The cell's records (`repository.json`, `seed.jsonl`, `battery.json`, `measure/`, `report/`), and `eval_repos.py --work-dir` |

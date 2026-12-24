@@ -183,8 +183,12 @@ To deliver the issue again:
 
 1. After a stop in the race, close the pull request the forge created (a
    short comment that it was created on a moved base) and delete its branch.
-   The runtime never closes or deletes anything on the forge. After a stop
-   before the claim nothing was created.
+   The runtime does not close it: the request was never published, so a
+   retry does not supersede it either (only a published pull request is
+   superseded, see
+   [retried publications](merge-controller.md#retried-publications)), and
+   the runtime never deletes a branch. After a stop before the claim nothing
+   was created.
 2. Re-label the issue (remove and re-add the trigger label). Intake then
    records a new generation whose source is the current `main`, and the
    issue is generated, verified, reviewed and published again under the

@@ -154,6 +154,16 @@
         "costTotalMs": 0
       },
       {
+        "class": "review-provider-stopped",
+        "phase": "late",
+        "resolved": false,
+        "held": 0,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "criterion-conflict",
         "phase": "late",
         "resolved": false,
@@ -235,6 +245,97 @@
     ],
     "flows": []
   },
+  "engine": {
+    "selfReported": true,
+    "source": null,
+    "issues": 2,
+    "issuesWithEngine": 0,
+    "attempts": 0,
+    "attemptsWithoutTelemetry": 0,
+    "refusedBlocks": 0,
+    "metrics": {
+      "firstPassVerification": {
+        "unit": "issue",
+        "numerator": 1,
+        "denominator": 1,
+        "value": 1.0,
+        "unavailable": 0
+      },
+      "tokensPerDeliveredChange": {
+        "unit": "tokens per delivered issue",
+        "numerator": 0,
+        "denominator": 1,
+        "value": null,
+        "unavailable": 2
+      },
+      "toolCallEfficiency": {
+        "unit": "tool call",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "noChangeRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "budgetExhaustionRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      }
+    },
+    "byRevision": [
+      {
+        "revision": "none",
+        "issues": 2,
+        "attempts": 0,
+        "attemptsWithoutTelemetry": 0,
+        "metrics": {
+          "firstPassVerification": {
+            "unit": "issue",
+            "numerator": 1,
+            "denominator": 1,
+            "value": 1.0,
+            "unavailable": 0
+          },
+          "tokensPerDeliveredChange": {
+            "unit": "tokens per delivered issue",
+            "numerator": 0,
+            "denominator": 1,
+            "value": null,
+            "unavailable": 2
+          },
+          "toolCallEfficiency": {
+            "unit": "tool call",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "noChangeRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "budgetExhaustionRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          }
+        }
+      }
+    ]
+  },
   "rows": [
     {
       "key": "os-santiago/ai-sdlc-sample-python#61",
@@ -278,6 +379,9 @@
         "estimatedCalls": 0,
         "withoutUsage": 0,
         "retriedCalls": 0,
+        "transientRetries": null,
+        "retriedStatus": null,
+        "retryWaitSeconds": null,
         "estimated": false,
         "complete": false,
         "incomplete": [
@@ -333,7 +437,8 @@
       },
       "factory": null,
       "work": null,
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample-python#62",
@@ -374,6 +479,9 @@
         "estimatedCalls": 1,
         "withoutUsage": 0,
         "retriedCalls": 1,
+        "transientRetries": null,
+        "retriedStatus": null,
+        "retryWaitSeconds": null,
         "estimated": true,
         "complete": false,
         "incomplete": [
@@ -412,7 +520,8 @@
       },
       "factory": null,
       "work": null,
-      "measure": null
+      "measure": null,
+      "engine": null
     }
   ],
   "unjoined": {

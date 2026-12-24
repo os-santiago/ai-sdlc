@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -185,11 +187,40 @@ func (db *DB) CheckReviewClaim(ctx context.Context, c ReviewClaim) error {
 // Migration 0057 admits it; an older schema refuses it.
 const ReviewBudgetExhausted = "review-budget-exhausted"
 
+// ReviewModelStopReasons are the stop reasons of a review whose model call
+// failed at the model provider or its deadline (migration 0093, issue
+// #1650): "model-" and the model call stop it followed (ModelStops, the
+// modelbroker.ModelFailureStage values, as the flow console names the same
+// stop of a generation). Like uncertain each is a safe stop without a
+// verdict, never a refusal of the work. The review broker does not produce
+// model-deadline today (modelbroker providerStop never names "deadline");
+// the migration admits it with the rest of the fixed set.
+var ReviewModelStopReasons = []string{"model-provider", "model-provider-request-too-large", "model-provider-rate-limited", "model-deadline"}
+
+// ReviewModelStopReason is the review stop reason of the model call stop
+// stop (one of ModelStops), or "" for any other value.
+func ReviewModelStopReason(stop string) string {
+	if !slices.Contains(ModelStops, stop) {
+		return ""
+	}
+	return "model-" + stop
+}
+
+// ReviewModelStop is the model call stop (one of ModelStops) a review stop
+// reason names, or "" for any other reason.
+func ReviewModelStop(reason string) string {
+	stop, ok := strings.CutPrefix(reason, "model-")
+	if !ok || !slices.Contains(ReviewModelStopReasons, reason) {
+		return ""
+	}
+	return stop
+}
+
 func (db *DB) StopReview(ctx context.Context, c ReviewClaim, reason string) error {
 	c.revoke()
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if AssertComponent(ctx, db.Pool, "verifier") != nil || (reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" && reason != "request-changes" && reason != ReviewBudgetExhausted) {
+	if AssertComponent(ctx, db.Pool, "verifier") != nil || (reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" && reason != "request-changes" && reason != ReviewBudgetExhausted && !slices.Contains(ReviewModelStopReasons, reason)) {
 		return ErrExecution
 	}
 	// A lost claim commit may leave Until unknown; the fresh token still scopes

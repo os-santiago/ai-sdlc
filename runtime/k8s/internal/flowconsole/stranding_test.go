@@ -102,3 +102,25 @@ func TestStrandedEventIsRefreshedWhenItsReasonChanges(t *testing.T) {
 		t.Fatal("an unchanged stranding was refreshed")
 	}
 }
+
+// A retried publication (issue #1587) is not shown blocked: its lane already
+// stopped and a newer generation replaced it. Only its supersession outcome
+// is an event, with the retried reason.
+func TestRetriedPublicationShowsOnlyItsSupersession(t *testing.T) {
+	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	first, finished := now.Add(-2*time.Minute), now.Add(-time.Minute)
+	events := Derive(store.FlowJournal{ObservedAt: now, Strandings: []store.FlowStranding{
+		{PublicationID: "publication-a", WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, Repository: "os-santiago/demo", Issue: 15, Reason: store.StrandedRetried, State: "stranded", FirstObservedAt: first, ObservedAt: first},
+		{PublicationID: "publication-b", WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2c", Attempt: 1, Repository: "os-santiago/demo", Issue: 16, Reason: store.StrandedRetried, State: store.SupersessionSuperseded, FirstObservedAt: first, ObservedAt: first, FinishedAt: &finished},
+	}}, DeriveOptions{})
+	var merge []flowevent.Event
+	for _, e := range events {
+		if e.Stage == "merge" {
+			merge = append(merge, e)
+		}
+	}
+	if len(merge) != 1 || merge[0].Issue != 16 || merge[0].Kind != flowevent.KindStoppedSafely || merge[0].Diagnostic != DiagnosticMergeSuperseded ||
+		merge[0].Attributes["reason"] != store.StrandedRetried || merge[0].Validate() != nil {
+		t.Fatal("retried publication events", merge)
+	}
+}

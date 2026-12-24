@@ -127,10 +127,363 @@ branch, so it never collides with the closed pull request. An issue whose work
 merged is not delivered again. To keep a stranded pull request instead, merge
 it by hand before the settle period ends, or roll back the upgrade.
 
-`openshift up` refuses before any change while published ai-sdlc pull
-requests are still open (it lists them with the operator's `gh` credential,
-read-only), unless `--accept-stranding` acknowledges that they will be
-stranded; see [OpenShift](openshift.md#upgrading-with-published-pull-requests).
+### Orphaned publication pull requests
+
+The merge controller strands and supersedes only the publications of running
+work items, and retried publications whose replacement has been published.
+An open pull request on a publication branch (`ai-sdlc/issue-N-…`) can also
+be out of its reach. For example:
+
+- the issue was closed, or its work item was withdrawn or blocked (the work
+  item is no longer `running`);
+- a newer generation of the issue was recorded but has not published (the
+  pull request is no longer the current generation and has no replacement
+  yet);
+- its merge stopped terminally (for example `required-check-failed`) and the
+  issue was not retried;
+- it belongs to another repository after a repository rotation.
+
+Nothing merges, strands or closes such a pull request, and an upgrade changes
+nothing for it. `openshift up` reports these as "orphaned publications, not
+affected by this upgrade" and does not block on them
+([upgrading with published pull requests](openshift.md#upgrading-with-published-pull-requests),
+issue #1674). To clean them up, close each one by hand once you have checked
+that it is not wanted:
+
+```bash
+gh pr close N --repo OWNER/REPO --delete-branch \
+  --comment "Closed by the operator: orphaned ai-sdlc publication (no running work item)."
+```
+
+To deliver the issue again instead, retry it: remove the trigger label, wait
+one intake poll and add the label again. Once the new generation publishes,
+the release manager supersedes the old pull request itself
+([retried publications](#retried-publications)).
+
+### Retried publications
+
+A retry records the issue as a new intake generation (remove the trigger
+label, wait one intake poll, add it again; see
+[when it stops](../try-it-detailed.md#when-it-stops)). The new generation is
+generated, verified and reviewed again and publishes its own pull request on
+its own branch (publication branches are per candidate). The earlier
+generation's pull request, for example one whose merge stopped with
+`required-check-failed`, is no longer the issue's current generation: the
+merge loop never selects it, and it is not stranded for a configuration
+reason either (issue #1587).
+
+Each merge poll therefore also records, with reason `retried`, every
+published publication that is not its issue's current generation while a
+newer generation of the same repository and issue has published its own pull
+request (the replacement). Nothing is recorded while the retry has not
+published yet, so the earlier pull request stays open until a replacement
+exists. Once the supersession completes (outcome `superseded`), the issue
+has one open ai-sdlc pull request. It does not complete when the earlier
+pull request's head was moved by someone (it is left open, retried after
+`store.SupersessionRetry`), when the replacement is no longer open or
+merged, or when its outcome is `uncertain` (never sent again): check the
+issue's pull requests by hand in those cases. A publication is never recorded `retried` while it is merged,
+while a merge request for it is queued or claimed, or while its merge outcome
+is unknown (an `uncertain` request or a merge effect neither acknowledged nor
+proven not sent): closing it then could race the merge or
+[merge reconciliation](merge-reconciliation.md).
+
+A retried publication is superseded on the same journal, write fence and forge
+checks as a stranded one, but without `store.StrandingSettle`: the
+replacement is already published and no rollback makes the earlier pull
+request selectable again. The release manager reads the pull request, which
+must still come from the publication branch the journal recorded, have the
+proven head and target `main`, so a pull request a person opened or pushed to
+is not written to. It also reads the replacement, which must still be open
+or merged from a publication branch of the same repository: a replacement a
+person closed without merging can no longer continue, so the earlier pull
+request is left open (tried again after `store.SupersessionRetry`). It then
+posts one fixed comment that links the replacement, reads the pull request
+and the replacement again (everything the first read checked: open and
+unmerged, the publication branch of the same repository at the proven head,
+base `main`, a live replacement), checks the write fence once more with no
+forge read after it, and closes the pull request. Any change seen there, or
+a freeze or stale journal at that fence, stops before the close as
+`uncertain` (the comment is posted). The write fence is bound to the intent:
+a configuration intent whose publication became `retried`, or a `retried`
+intent whose replacement changed (a newer generation published), is no
+longer live, sends nothing and is re-evaluated. The forge's close takes no
+head or base precondition, so the final re-read narrows, but cannot remove,
+the window in which a change lands between that read and the close:
+
+```text
+ai-sdlc superseded this pull request: issue #15 was delivered again, and pull request #17 (https://github.com/<owner>/<repo>/pull/17) replaces it (reason `retried`). This pull request is closed without merging; its ai-sdlc branch is deleted next unless it changed.
+```
+
+The log line is `merge reconciliation: merge-stranded pull_request=16
+reason=retried`, then `merge reconciliation: stranding-superseded`; the
+counter is `ai_sdlc_merge_stranded_total{reason="retried"}`. The flow console
+shows no blocked event for a retried publication (its lane already stopped),
+only the stopped-safely `merge-superseded` outcome with reason `retried`. A
+retried supersession never makes the intake deliver the issue again: its
+record carries the earlier generation, which is not the issue's current one.
+
+Then, on a later poll (one per poll), the release manager deletes that
+attempt's publication branch (issue #1360), but only when it closed the pull
+request itself: a pull request a person had already closed keeps its branch.
+It reads the pull request again, which must still be closed without a merge
+and come from that branch (one opened again or merged is left alone), then
+the branch: already gone is recorded `absent`, and a branch whose head is no
+longer the proven head is recorded `kept`. Otherwise it sends one GraphQL
+`updateRefs` that deletes the ref only if it still points at the proven head
+(a compare-and-swap checked by the forge in the same write, so a commit
+pushed meanwhile is never lost) and confirms the deletion by reading the
+branch again (`deleted`). Any failure (a read, the write fence, a refused or
+unconfirmed deletion) leaves the deletion `pending` and it is tried again
+after `store.RetiredBranchRetryAfter` (10 minutes); trying it again can never
+delete anything but that ref at that head. It never blocks a merge or a
+delivery. The log line is `merge reconciliation: retired-branch-deleted` (or
+`retired-branch-absent`, `retired-branch-kept`, `retired-branch-retry`); a
+frozen authority deletes nothing.
+
+The comment and the close are the same two forge requests (a comment on the
+pull request and a state change to closed), sent with the same merge
+credential, as a stranded supersession. The branch deletion is a ref update
+with the same credential, which already needs repository contents write to
+merge. No permission is added, and the publication writer still never
+closes, edits or deletes anything on the forge. Migration 0089 admits the `retried` reason and adds the branch deletion
+columns (`branch_state`, `branch_retry_at`); role provisioning grants the
+release manager UPDATE on them. A schema without it refuses the new reason
+and columns: the stranding observation then stops safely each poll (`merge
+stranding reconciliation stopped safely`) and nothing is sent, so apply the
+migration and re-provision roles with the release.
+
+A pull request whose merge stopped for good and that is never retried
+(`required-check-failed` with no newer generation) is not closed here: a
+[CI-failure repair](#a-required-check-failed) round, an infrastructure
+re-run or a person may still act on it. Closing such refused pull requests
+is tracked in issue #1590.
+
+`openshift up` refuses before any change while published pull requests of
+running work items are still open, unless `--accept-stranding` acknowledges
+that they will be stranded. It lists the open publication pull requests with
+the operator's `gh` credential, read-only, and asks the release manager which
+of them this selection covers (`inspect-stranding-candidates`, issue #1674).
+[Orphaned ones](#orphaned-publication-pull-requests) are reported but never
+block. See [OpenShift](openshift.md#upgrading-with-published-pull-requests).
+
+### Repository scope
+
+The stranding journal reads and writes only the signed policy's repository
+(issue #1641). An audited repository rotation (epic #1639) keeps the database,
+so publications, stranded records and pending branch deletions of another
+repository stay in `merge_strandings` while the installation serves a
+different one. Their authority revision differs from the current one, but they
+are not stranded: they are out of scope. The observation, the supersession
+(`intent`, the write fence and its outcome), the report and the branch
+deletion select only rows whose generation, or record, belongs to the policy
+repository. Rows of every other repository are left as they were: they are
+not recorded, reported, swept, removed, superseded or deleted, and the forge
+client, which targets the policy repository, never receives one of their pull
+request numbers or branches. A selection without a valid repository reads
+nothing. Both write fences (supersession and branch deletion) also stop when
+the policy's repository changed during the send.
+
+### Repository quiescence and drain
+
+A repository is quiescent when none of its work can still produce an effect
+(issue #1642). One definition, `store.RepositoryQuiescence`, counts every
+class for one repository; the drain polls it and `store.DisconnectRepository`
+refuses on it, so they never disagree about what "busy" means:
+
+| Class | Counted rows of the repository |
+|---|---|
+| `outbox` | plain outbox rows not yet published whose payload, aggregate or work item names it |
+| `authorizedOutbox` | signed messages neither delivered nor exhausted |
+| `executions` | generations `queued` or `claimed` |
+| `verifications`, `reviews`, `publications` | requests `queued` or `claimed` |
+| `merges` | merge requests `queued` or `claimed` |
+| `deliveryRuns` | delivery runs `queued` or `claimed` |
+| `deliveryRequests` | build, provenance, promotion and deployment requests `queued` or `claimed` |
+| `terminalRequests` | terminal requests `queued` or `claimed` |
+| `strandingIntents` | supersession intents (a supersession may be mid-send) |
+| `retiredBranchDeletions` | retired branches whose deletion is still `pending` |
+| `uncertainEffects` | merge and publication effects begun and neither acknowledged nor known unsent |
+| `externalReviewRounds` | external review rounds still `planned` |
+| `externalReviewReplies` | external review replies or resolutions in `intent` |
+| `feedbackIntents` | stop, admission and readiness feedback comments in `intent`, or `pending` and younger than their pending age (`store.StopFeedbackPendingAge`, `store.AdmissionFeedbackPendingAge`, `store.ReadinessFeedbackPendingAge`): an older pending comment is only ever superseded, so a sender that is turned off holds a drain at most that long |
+| `verificationHandoffs` | verification handoffs `sent` with no verification request yet, while the generation is unexpired (a request can still appear) |
+| `pendingHandoffs` | unexpired results a stage reconciler can still hand on: a captured candidate with no verification handoff, a passed verification with no review, a passed review of a running work item with no publication handoff, a publication handoff with no publication request yet |
+| `cleanups` | ended generations, verifications and reviews whose pods and configuration are still to be cleaned up (`pending`); a failed or built build that holds a slot with no build cleanup (`NextBuildRecovery`); a sent deployment browser pod with no evidence and no browser cleanup (`NextBrowserCleanup`) |
+| `pendingRepairs` | repairs the verifier still has to act on: a `request-changes` review with no review repair handoff and a `comparison-failed` verification refusal with no verification repair handoff (also after the original expired: the reader then records an `expired` decision); a review or verification repair decision with no stop and, when `forwarded`, no child execution request yet (the derivation or the rejected-stop reader still acts) |
+| `releaseHandoffs` | release steps still to take for a running work item whose issue intake observation is at most 300 s old (the widest issue age a release selector admits): merged with no build request, built with no provenance request, verified with no promotion request, planned with no deployment request, deployed with no terminal request; and a completed terminal request with no production handoff |
+| `awaitingMerge` | work items with an open publication that has not merged, was not superseded, has no terminal merge failure and still has merge attempts left, as the intake lanes count it (separate class) |
+
+Every class but `awaitingMerge` is work in flight. The report holds counts
+only: no payload, identifier, branch or pull request number.
+
+The repair readers (`store.NextRepairFeedback`, `store.NextVerificationRefusal`)
+and the rejected-stop readers (`store.NextRejectedStop`,
+`store.NextVerificationRejectedStop`) read only the policy repository's generations, so after a rotation another
+repository's repair is never decided, or stopped, under
+this policy: it waits, counted as `pendingRepairs`, until the installation
+serves its repository again.
+
+The migrator reports it without changing anything:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","repository":"owner/name"}' | migrator inspect-repository-quiescence
+```
+
+The connection travels only on stdin, never in an argument or the
+environment. It runs as the maintenance identity (the migrator's database
+owner) in a read-only transaction with the maintenance advisory lock held
+shared, so it is refused, not blocked, while a migration, upgrade fence or
+disconnect runs. Every refusal is the message `repository quiescence
+inspection denied` ending with a fixed reason class (#1686), never a driver
+error or input: `: maintenance-lock-busy` (advisory lock 73421019 is held
+exclusively by a migration, upgrade fence or repository connection change),
+`: statement-timeout`, `: connection-failed`, `: invalid-request`,
+`: query-failed`, and `: maintenance-identity` for a connection as an
+identity that can never inspect (not the maintenance identity, or a
+standby), so a drain stops at once instead of polling. The
+report is versioned
+`ai-sdlc.repository-quiescence/v1`, with `counts`, `busy` (work in flight)
+and `quiescent` (nothing in flight and nothing awaiting merge).
+
+The drain (`tools/install_repository_drain.py`, the shared base for every
+install mode) upgrades the runtime release with `runtime.intakePaused=true`
+(every other stage keeps running, so in-flight work can finish) and polls the
+report until the repository is quiescent, within a bounded timeout (at most
+one hour). Publications awaiting merge block it unless they are parked
+explicitly (`--park-awaiting-merge` on `repository rotate`, #1643): parking
+writes nothing, the pull requests stay open and resume when the installation
+serves the repository again, and the drain records how many it parked. A
+drain that times out or fails changes nothing: when it paused the intake
+itself, it restores the original values before it reports the counts that
+still block; if that restore fails it raises `IntakeRestoreFailed`, which
+says the intake stays paused. A permanent refusal (`InspectionDenied`:
+`identity-refused` or `invalid-request`) stops the drain at once. An
+unavailable inspection keeps it polling, and a timeout names the reason
+classes it saw with their counts, for example `the quiescence inspection was
+unavailable (port-forward-failed(forbidden) x180)`. The host side adds
+`port-forward-failed` (with kubectl's error class: `forbidden`,
+`unauthorized`, `not-found`, `timeout`, `pod-changed`, `error`),
+`migrator-unavailable`, `invalid-output` and `unknown` (a migrator older than
+#1686). `repository rotate --plan`, and `--confirm` before any effect, run one
+read-only inspection and refuse with its reason, so intake is never paused
+for an inspection that cannot work. A drain that succeeds leaves the intake
+paused for the rebind.
+Each front door supplies only how to upgrade its release and how to run the
+migrator.
+
+### Disconnecting a repository
+
+When an installation stops serving a repository for good,
+`store.DisconnectRepository` ends that repository's work in one maintenance
+transaction (the migrator's database owner, under the same advisory lock as
+migrations and upgrade fences):
+
+- every work item of the repository that is not `completed` or `failed`
+  becomes `failed`;
+- every queued generation stops with reason `repository-disconnected`;
+- its `stranded` records are dropped, and its supersession intents older than
+  `store.SupersessionIntentAge` are recorded `uncertain`, as an observation
+  would. Finished supersessions and their branch deletions stay as history.
+
+It refuses, and changes nothing:
+
+- with `store.ErrRepositoryServed` unless the newest `connected` record in
+  `repository_connections` names another repository. Rebind first: the
+  rotation records its connection to the repository it now serves once the
+  rebind is observed, and only then disconnects the departing one. An
+  installation with no connection record is refused too;
+- with `store.ErrRepositoryBusy` (a `store.RepositoryBusyError` that names the
+  counts, for example `repository has work in flight: feedbackIntents=1`)
+  while the repository is not quiescent by the definition above, read after
+  the queued generations are stopped and the stale intents recorded.
+  Publications awaiting merge do not refuse a disconnect: their work items
+  are failed with the rest.
+
+The check and the disconnect are atomic against concurrent writers, by two
+mechanisms:
+
+- **Single-statement writers.** Before it reads anything, the disconnect
+  locks every table the quiescence definition reads in `SHARE` mode (a unit
+  test keeps the lock list equal to the tables the query reads). A writer at
+  READ COMMITTED that already inserted or updated one of them (a handoff, a
+  claim, an intent) holds `ROW EXCLUSIVE` until it commits, so the lock waits
+  for it (at most the 2 s lock timeout, after which the disconnect is refused
+  unchanged) and the check, a later statement with a later snapshot, sees its
+  row; a writer that starts later waits until the disconnect commits.
+- **Read-then-write stragglers.** A writer that read its input before the
+  disconnect and writes after it commits is not caught by the lock. The
+  served refusal covers it: the installation was rebound away from the
+  repository first, every stage selector is bound to the current policy's
+  revision or repository, and a signed message under the old policy fails
+  closed at its receiver.
+
+SERIALIZABLE would not do: its conflict detection only covers transactions
+that are themselves SERIALIZABLE, and the stage writers run at READ
+COMMITTED. An advisory lock would need every writer to take it.
+
+Disconnect only after the intake is paused and the drain is done, at a quiet
+moment: the locked tables are held for the whole installation, every
+repository's writers included, for up to about 2 s.
+
+Some classes do not drain by themselves and need an operator:
+`uncertainEffects` (an effect the forge may hold; the reconcilers resolve it
+from a read-only observation), `retiredBranchDeletions` (a branch deletion
+that keeps failing) and `outbox` (plain outbox rows, which no deployed relay
+publishes today). A drain that times out names them.
+
+`repository rotate` (#1643) records the connection once the rebind is
+observed, as the maintenance identity, with the connection on stdin only:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","policyJSON":"...","intakeConfigJSON":"...","actor":"repository-rotate","reason":"..."}' | migrator record-repository-connection
+```
+
+The migrator derives the repository and every digest from the documents it
+is given (the policy's revision and project digest, the intake
+configuration's digest) and refuses documents that do not bind one
+repository, so the row cannot disagree with them. It does not check that
+those documents are the ones installed: the caller must read them from the
+installation and verify them first. `repository rotate` passes the policy it
+read back from the live authority ConfigMap after the upgrade and checked
+against the policy digest phase 4 recorded, because `DisconnectRepository` later
+trusts the newest `connected` row to know which repository is served. Any
+refusal is the single message `repository connection denied`.
+
+`repository rotate` disconnects the departing repository (never the home
+one) once the target's connection is recorded, with the departing binding
+the rotation recorded before it changed anything:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","policyJSON":"...","intakeConfigJSON":"...","actor":"repository-rotate","reason":"..."}' | migrator disconnect-repository
+```
+
+It validates the documents as `record-repository-connection` does and runs
+`DisconnectRepository`. Its refusals are `repository disconnect denied:
+served`, `repository disconnect denied: busy` and, for anything else,
+`repository disconnect denied`. Its report
+(`ai-sdlc.repository-disconnect/v1`) names the repository, its digests and
+the counts of work items failed, executions stopped, strandings dropped and
+intents recorded.
+
+A restore and `repository status` read a repository's binding without
+changing anything, as the maintenance identity in a read-only transaction:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","repository":"owner/name","intakeConfigJSON":"..."}' | migrator inspect-repository-binding
+```
+
+The report (`ai-sdlc.repository-binding-inspection/v1`) has the
+repository's `stranded` merge strandings by reason, whether its intake
+cursor for that configuration digest exists (and has a watermark), and the
+newest 20 `repository_connections` rows of the installation, newest first.
+
+Every connection change is one row in `repository_connections` (migration
+0092): the repository, `connected` or `disconnected`, the authority revision,
+project manifest digest and intake configuration digest it names, the actor,
+the reason and the time. The table is append-only for every role, the owner
+included (a trigger refuses any update or delete). Row security is forced
+and no component role has a policy or grant on it.
 
 ## Waiting for the gate
 
@@ -197,12 +550,13 @@ run in progress, or a re-trigger on the same commit, can show only the
 cancelled run before its replacement exists, so the gate keeps waiting. Other
 conclusions keep their earlier meaning: `stale` (the forge gave up on a run
 that never completed), `neutral` and `skipped` are not a pass for a required
-check and not a failure either, so the gate keeps waiting on them. A failed
-check that is not required, a failed commit status (required commit-status
-contexts are not judged, they only wait), a run of the required name from
-another app and an unavailable observation also keep the publication waiting
-(or, for a forge read error, stop the poll safely); none of them stops the
-publication.
+check and not a failure either, so the gate keeps waiting on them. A failed commit
+status (required commit-status contexts are not judged, they only wait), a
+run of the required name from another app and an unavailable observation
+also keep the publication waiting (or, for a forge read error, stop the poll
+safely); none of them stops the publication. A check that is not required
+and failed for good is decided separately: see
+[a check that is not required failed](#a-check-that-is-not-required-failed).
 
 The release manager then signs a merge command bound to that terminal gate
 observation and records it with `MergeJournal.RefuseMerge`. The journal
@@ -280,7 +634,7 @@ once (issue #1358). The step is deterministic, with no model involved:
   `required-check-failed`. The section is matched
   against a versioned signature table,
   [`internal/checkretry/signatures.json`](../../runtime/k8s/internal/checkretry/signatures.json)
-  (`ai-sdlc.check-infra-signatures/v2`). The job log also holds the
+  (`ai-sdlc.check-infra-signatures/v3`). The job log also holds the
   candidate's own output (test logs, HTTP traces), so every pattern is
   anchored to the context of a platform tool; a status line alone (429, 401,
   5xx) never matches, and neither does a loopback or private host
@@ -303,11 +657,33 @@ once (issue #1358). The step is deterministic, with no model involved:
     fails reports one.
   - `artifact-transfer`: Maven's `Could not transfer artifact ... from/to
     <repository> (<url>)` or Gradle's `Could not GET '<url>'` with a
-    connection error or a 5xx. A missing artifact (404) or a refused
-    credential does not match.
+    connection error, the repository's rate limit (a 429: `status code: 429`,
+    `HTTP Status: 429`, `429 Too Many Requests`, `Received status code 429`)
+    or a 5xx; or a Maven wrapper script (`mvnw`, which the CodeQL autobuild
+    also runs) printing `wget: Failed to fetch` or `curl: Failed to fetch`
+    for the Apache Maven distribution on Maven Central
+    (`https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/<version>/apache-maven-<version>-bin.zip`,
+    or `repo1.maven.org`), with nothing but whitespace after the URL. A
+    missing artifact (404), a refused credential, a 429 of a loopback or
+    private repository, or a wrapper line that names an HTTP status after
+    the URL (`(HTTP 404 Not Found)`, `(HTTP 403 Forbidden)`) does not match.
+    The wrapper prints the bare line for a distribution URL that does not
+    exist too; a candidate that pins one therefore costs one re-run, whose
+    own failure is refused or stopped like any other.
 
   The table's tests hold hard negatives of each kind next to the real
-  Docker Hub 429 and repository 5xx logs. The failure counts as infrastructure
+  Docker Hub 429 and repository 5xx logs. Version 3 (issues #1589 and
+  #1502) was built from real job logs first: Maven Central's 429 in
+  otel-example-quarkus run 50723058780 (`test (21)`, PR #16), run
+  50572797222 (`build`, PR #11) and run 50471720777 (`docker-build`, inside
+  BuildKit), and the CodeQL autobuild's `wget` failure of
+  quarkus-super-heroes run 50433473963 (PR #116); real Quarkus test failures
+  of the same repository are its negatives. A differential test compares it
+  with version 2 over every fixture line and generated mutations (case,
+  spacing, tabs, quoting, escapes, indentation, malformed bytes, a status
+  or text after the line): no line version 2 matched changes, and only the
+  intended 429 and wrapper lines start matching, judged by an oracle written
+  without the table's regular expressions. The failure counts as infrastructure
   only when every failed required check is a GitHub Actions job whose failed
   step matches a signature, and at most four of them failed. Anything else
   (a test failure, a compile error, a missing artifact, another app's check)
@@ -355,7 +731,10 @@ once (issue #1358). The step is deterministic, with no model involved:
   resend relies on GitHub refusing a re-run of a run whose re-run is queued
   or in progress (a transient refusal, so the poll waits for the newer
   attempt to show). A missing Actions write
-  permission keeps today's refusal at once.
+  permission keeps today's refusal at once, and so does a workflow run that
+  GitHub cannot re-run at all (403 `This workflow run cannot be retried`,
+  as for CodeQL default setup or a run too old to re-run; `cause=not-retryable`):
+  waiting never changes either.
 - **The re-run's failure.** The re-run's own failure is told from the run
   that was re-run by GitHub's run attempt, not by a clock: a failed job on a
   newer attempt than the recorded one. It is refused with `RefuseMerge`,
@@ -369,9 +748,24 @@ once (issue #1358). The step is deterministic, with no model involved:
   error waits too, for at most the 10-minute register window. A re-run that
   never showed by then is refused as `required-check-failed` with outcome
   `rerun-not-registered`.
-- **Gate changes.** A refusal or a record always binds a fresh observation
-  taken after the forge reads. A gate that turned ready or pending while the
-  logs were read is a wait, never a refusal.
+- **Gate changes.** Every decision is bound to the evidence it was taken
+  on (issue #1589). The windows count from the observation's own failure
+  time (`mergegate.Observation.FailedAt`: the newest completion of the
+  failed runs, from the same snapshot of the head's checks as the flag), so
+  a listing or log read that fails, and carries no time, still waits
+  within them. The failed runs are listed with the checks digest of the one
+  snapshot they come from (`mergegate.Client.FailedRuns` and
+  `FailedNonRequiredRuns`), and a classification is decided on only when
+  that digest is the observation's (`checksSHA256`): a failed run replaced
+  on the same head while the logs were read (same head, same flag, another
+  run) is a wait, outcome `classification-unavailable` with
+  `cause=evidence-changed`, and the next poll observes and classifies
+  again. A refusal, a stop or a record always binds a fresh observation
+  taken after the forge reads, and only while it has the classified
+  observation's head, flag and checks digest; a gate that turned ready,
+  pending or changed meanwhile is a wait, never a refusal. The refusal that
+  follows the [CI-failure repair](ci-failure-repair.md) hook binds a fresh
+  observation of the same checks digest in the same way.
 
 Each classification logs one bounded line made only of fixed values, for
 example:
@@ -383,7 +777,18 @@ merge infrastructure retry: rerun-failed pull_request=98 signature=registry-rate
 merge infrastructure retry: infra-retry-exhausted pull_request=98 signature=registry-rate-limit
 ```
 
-**Permission.** Reading job logs needs the GitHub Actions **read** permission,
+A stop names the classification that decided it, with the same bounded
+fields (issue #1589):
+
+```text
+merge reconciliation: merge-required-check-failed pull_request=16 reasons=checks-not-passed infra=not-infrastructure cause=no-signature
+```
+
+**Permission.** The component that needs it is the release manager, with the
+publication credential (`ai-sdlc-publication-client`; the installer stores
+the `gh` CLI token there). The same permissions cover checks that are
+[not required](#a-check-that-is-not-required-failed).
+Reading job logs needs the GitHub Actions **read** permission,
 and the re-run needs Actions **write** (fine-grained: *Actions: Read and
 write*; a classic token or the `gh` CLI credential needs the `repo` scope).
 These permissions are new for the publication credential: the merge gate
@@ -399,6 +804,10 @@ message), is `cause=rate-limited`; any other 403 or 409 (such as a re-run of a
 run that has not completed) is `cause=forge-refused`; neither is reported as a
 missing permission, and both wait within the windows above.
 
+The [flow console](flow-console.md) shows the head's re-run record as the
+merge step `infra-retry` (kind `retried`), so the flow stays in progress
+while the re-run runs.
+
 Migration 0080 admits the `required-check-infra-retry` reason. It also
 replaces the merge request uniqueness index of 0040 with one that leaves
 re-run records out. That index covers fewer rows, so it admits every row set
@@ -408,6 +817,80 @@ release older than this one reads a re-run record as a stop of its
 publication, the safe direction. To avoid the infrastructure failure itself,
 configure the repository's required CI as described in
 [avoiding anonymous Docker Hub pulls](../bring-your-own-repository.md#avoid-anonymous-docker-hub-pulls-in-required-ci).
+
+## A check that is not required failed
+
+Under the manifest's `strictChecks` the gate waits on every check reported on
+the head, not only the required ones. Before issue #1502, a check that is not
+required and failed for good (for example the CodeQL default-setup job
+`Analyze (java-kotlin)`, whose autobuild could not download Maven) held the
+publication in `merge-waiting-for-checks` forever, and the issue's
+[lane](repository-lanes.md#when-a-lane-is-terminal) with it. GitHub cannot
+re-run such a dynamic run through the API (403 `This workflow run cannot be
+retried`).
+
+The gate now reports `mergegate.Observation.NonRequiredCheckFailed`, with
+`checks-not-passed`, when the head is held only by such checks: every
+required check passed (from its required app), every commit status passed,
+and every other check either passed (`success`, `neutral` or `skipped`) or
+failed for good as [a required check is judged](#a-required-check-failed)
+(nothing pending, nothing succeeded, the newest run concluded as a failure).
+A check still pending, a re-run in progress, a newer cancelled run or a pass
+of the same name keep today's plain wait. The release manager then
+classifies the failed checks exactly as the
+[infrastructure retry](#infrastructure-retry) does for required checks
+(`mergegate.Client.FailedNonRequiredRuns`, the same job log reads and
+signature table) and decides deterministically:
+
+| Classification | Decision |
+|---|---|
+| Every failed check matched an infrastructure signature | The head's one re-run, recorded in the journal first (`required-check-infra-retry`, the same record, windows and backoff as a required check; a head has one re-run in total). A re-run that passes merges as usual. |
+| Infrastructure that the re-run cannot clear: GitHub cannot re-run the run (`cause=not-retryable`), the credential lacks Actions write (`cause=permission-actions-write`), the re-run failed again (`infra-retry-exhausted`), it never showed (`rerun-not-registered`), or the workflow run never completed (`cause=run-not-completed`) | Stop `merge-non-required-check-infra-failure`, reason `non-required-check-infra-failure`. |
+| No signature (a real finding), or a classification that cannot be read (for example `cause=permission-actions-read`, or a listing that timed out) | The check still blocks: the publication waits (`merge-waiting-for-non-required-check`) for at most 60 minutes after the newest failure completed (`mergeflow.NonRequiredCheckFailedWindow`, counted from the observation's `failedAt`), so a person can re-run or fix it, then stops `merge-non-required-check-failed`, reason `non-required-check-failed`. |
+| The failed runs listed are not the observation's (another checks digest) | Nothing is decided: a wait with `cause=evidence-changed`, and the next poll classifies again (see [gate changes](#infrastructure-retry)). |
+
+The policy never merges past a failed check: `strictChecks` declares that
+every reported check must pass, and a failed CodeQL analysis means the code
+was not scanned. Each stop is recorded like `required-check-failed`: the
+release manager signs a command bound to a fresh terminal observation (a gate
+that turned ready or pending meanwhile is a wait), and
+`MergeJournal.RefuseNonRequiredMerge` inserts it already failed in one
+transaction. It is never claimable, sends nothing and quarantines nothing.
+The journal binds each reason to its kind of gate: a non-required reason
+needs `nonRequiredCheckFailed`, `required-check-failed` needs
+`requiredCheckFailed`, and no gate carries both. The stop is terminal, so
+the publication is not selected again and the lane is freed at once.
+[CI-failure repair](ci-failure-repair.md) is not asked: it decides on
+required checks only. Each poll logs one classification line with
+`checks=non-required`, and the stop names it:
+
+```text
+merge infrastructure retry: rerun-failed pull_request=116 signature=artifact-transfer cause=not-retryable checks=non-required
+merge reconciliation: merge-non-required-check-infra-failure pull_request=116 reasons=checks-not-passed,native-merge-not-ready infra=rerun-failed signature=artifact-transfer cause=not-retryable checks=non-required
+merge infrastructure retry: non-required-wait pull_request=118 cause=no-signature checks=non-required
+```
+
+The outcomes are counted in
+`ai_sdlc_deliveries_total{outcome="non-required-check-infra-failure"}` and
+`{outcome="non-required-check-failed"}`. The [flow console](flow-console.md)
+shows `non-required-check-failed` as a `failed` verdict (*stopped at merged*,
+class `merge-refused`) and `non-required-check-infra-failure` as
+`stopped-safely` (category `merge-stopped`): nothing says the work is wrong.
+To deliver the issue again, follow the
+[re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later);
+to avoid the CodeQL case, switch the repository's CodeQL setup to advanced
+(a workflow whose analysis can be re-run) or make its autobuild independent
+of a live Maven download.
+
+Migration 0090 admits both reasons. It only relaxes the reason check (the
+uniqueness index of 0080 already counts them as attempts), so it is listed in
+`store.RelaxationMigrations` and a configuration upgrade applies it. A
+release older than this one reads either reason as a stop of its
+publication, the safe direction. It cannot decode the gate of a re-run record
+written for a check that is not required (`nonRequiredCheckFailed` is a field
+it does not know), nor any refusal or re-run record gate of this release,
+which carries `failedAt`: if a check of such a head fails under it, its poll
+stops safely (`merge-observation-unavailable`) until it is upgraded again.
 
 ## Stopping before the send
 

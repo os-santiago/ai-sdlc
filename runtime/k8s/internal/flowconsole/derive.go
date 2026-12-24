@@ -56,11 +56,19 @@ const DefaultStaleWait = 10 * time.Minute
 // written, which needs its author, so the factory reads it as review-refused
 // with that cause, and no repair follows it.
 //
+// Under strictChecks, a merge stopped because a check that is not required
+// failed for good with a real finding and stayed failed for the bounded wait
+// (non-required-check-failed, issue #1502) is a verdict on the work too. One
+// stopped because such a check failed on infrastructure that its one re-run
+// could not clear (non-required-check-infra-failure: CodeQL default setup
+// cannot be re-run, for example) is a safe stop: nothing says the work is
+// wrong.
+//
 // closureWindow bounds how long after a merge's issue-closed step a refusal
 // at the same risk still counts as the closed issue's own revision.
 const closureWindow = 10 * time.Minute
 
-var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true,
+var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true, store.MergeNonRequiredCheckFailed: true,
 	"out-of-publication-scope": true, "delta-too-large": true, "tree-plan-refused": true, store.ReviewCriterionConflict: true}
 
 type deriver struct {
@@ -301,7 +309,8 @@ func strandingEvent(e flowevent.Event) bool {
 // (merge-superseded) or could not tell whether it did
 // (merge-supersession-uncertain), or completed when the supersession found
 // its pull request merged outside (merge-merged-outside). The blocked event
-// keeps its ID when the reason changes; the collector refreshes it.
+// keeps its ID when the reason changes; the collector refreshes it. A
+// retried publication has no blocked event, only its outcome.
 func (d *deriver) strandings(rows []store.FlowStranding) {
 	for _, s := range rows {
 		if s.ObservedAt.Before(s.FirstObservedAt) {
@@ -309,7 +318,12 @@ func (d *deriver) strandings(rows []store.FlowStranding) {
 		}
 		l := link{repository: s.Repository, issue: s.Issue, workItem: s.WorkItem, attempt: s.Attempt}
 		reason := attrs("reason", name(s.Reason))
-		d.emit(l, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, s.FirstObservedAt, 0, 0, reason, s.PublicationID)
+		// A retried publication (issue #1587) blocks nothing: its lane
+		// already stopped and a newer generation replaced it, so only its
+		// supersession outcome is shown.
+		if s.Reason != store.StrandedRetried {
+			d.emit(l, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, s.FirstObservedAt, 0, 0, reason, s.PublicationID)
+		}
 		if s.FinishedAt == nil {
 			continue
 		}
@@ -611,6 +625,11 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 		d.effects(l, "execution", effects[r.ID], key)
 		d.calls(l, "execution", calls[r.ID], r.UpdatedAt, key)
 		d.tools(l, tools[r.ID], key)
+		if r.Engine != nil {
+			// The attempt's engine self-report (engine.go): shown and
+			// counted, never a classification input.
+			d.emit(l, "execution", "engine", flowevent.KindProgressed, "", r.Engine.ObservedAt, 0, 0, engineAttributes(r.Engine), key)
+		}
 		exitCode, changes, modelCalls := "", "", ""
 		if r.ExitCode != nil {
 			exitCode = strconv.Itoa(*r.ExitCode)
@@ -660,6 +679,14 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 						diagnostic = candidate.GenerationNoChangeStage
 						noChange, noChangeCounts = noChangeAttributes(r.NoChangeCause, r.NoChangeCounts)
 					}
+				}
+				// A worker the controller stopped after a failed model call
+				// names that call's stop (issue #1634): the model provider
+				// (model-provider, model-provider-rate-limited, ...) instead
+				// of the bare worker-exit-27. A row without one, or written
+				// before migration 0091, keeps the exit code.
+				if *r.ExitCode == candidate.ModelFailureExitCode && slices.Contains(store.ModelStops, r.ModelStop) {
+					diagnostic = "model-" + r.ModelStop
 				}
 			}
 			d.emit(l, "execution", "stop", kind, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
@@ -836,7 +863,9 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 			d.emit(l, stage, "infra-retry", flowevent.KindRetried, r.Reason, r.CreatedAt, 0, 0, attrs("reason", r.Reason), key)
 			continue
 		}
-		if stage != "merge" || r.State != "failed" || r.Reason != store.MergeRequiredCheckFailed {
+		// The non-required stops of issue #1502 are inserted failed the
+		// same way.
+		if stage != "merge" || r.State != "failed" || (r.Reason != store.MergeRequiredCheckFailed && r.Reason != store.MergeNonRequiredCheckFailed && r.Reason != store.MergeNonRequiredCheckInfraFailure) {
 			d.wait(l, stage, r.CreatedAt, first, r.State == "queued", key)
 		}
 		start := r.CreatedAt

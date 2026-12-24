@@ -319,3 +319,43 @@ func TestWebFlowDetailKnowsEveryReviewFinding(t *testing.T) {
 		}
 	}
 }
+
+// The engine efficiency panel (issue #1672) reads the server's panel
+// version and names exactly the server's revision groups, in both
+// languages, and is wired into the factory view.
+func TestUIEngineEfficiencyPanelFollowsTheServer(t *testing.T) {
+	read := func(name string) string {
+		raw, err := uiFS.ReadFile("ui/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	js, i18n, page := read("factory.js"), read("i18n.js"), read("index.html")
+	if !strings.Contains(js, "const ENGINE_EFFICIENCY = '"+EngineEfficiencyVersion+"';") {
+		t.Fatal("factory.js reads another engine efficiency version")
+	}
+	groups := regexp.MustCompile(`const ENGINE_GROUPS = \[([^\]]*)\]`).FindStringSubmatch(js)
+	if groups == nil {
+		t.Fatal("no ENGINE_GROUPS in factory.js")
+	}
+	var listed []string
+	for _, s := range strings.Split(groups[1], ",") {
+		listed = append(listed, strings.Trim(strings.TrimSpace(s), "'"))
+	}
+	server := []string{EngineRevisionMixed, EngineRevisionUnknown, EngineRevisionNone, EngineRevisionOther}
+	if !slices.Equal(listed, server) {
+		t.Fatal("factory.js revision groups differ from the server", listed)
+	}
+	es := strings.Index(i18n, "\n  es: {")
+	for _, table := range []string{i18n[:es], i18n[es:]} {
+		for _, g := range server {
+			if !strings.Contains(table, "'fx.eng.rev."+g+"':") {
+				t.Error("missing string fx.eng.rev." + g)
+			}
+		}
+	}
+	if !strings.Contains(page, `id="fx-eng-revisions"`) || !strings.Contains(page, `data-i18n="fx.def.engine"`) || !strings.Contains(js, "renderEngine(doc)") {
+		t.Fatal("engine panel not wired")
+	}
+}

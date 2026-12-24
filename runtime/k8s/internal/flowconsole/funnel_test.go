@@ -33,6 +33,7 @@ func TestFunnelClassTableParity(t *testing.T) {
 		SatisfiedStations   []string      `json:"satisfiedStations"`
 		UnconfirmedNoChange []string      `json:"unconfirmedNoChange"`
 		AuthorDecisions     []string      `json:"authorDecisions"`
+		ProviderStopCauses  []string      `json:"providerStopCauses"`
 		Classes             []FunnelClass `json:"classes"`
 		Examples            []struct {
 			Category, Station, Cause, NoChange string
@@ -50,6 +51,7 @@ func TestFunnelClassTableParity(t *testing.T) {
 		"satisfiedStations":   {table.SatisfiedStations, FunnelSatisfiedStations},
 		"unconfirmedNoChange": {table.UnconfirmedNoChange, FunnelUnconfirmedNoChange},
 		"authorDecisions":     {table.AuthorDecisions, FunnelAuthorDecisions},
+		"providerStopCauses":  {table.ProviderStopCauses, FunnelProviderStopCauses},
 		"classes":             {table.Classes, FunnelClasses},
 	} {
 		if !reflect.DeepEqual(pair[0], pair[1]) {
@@ -299,7 +301,7 @@ func TestFunnelClassifiesEveryStopFromEvents(t *testing.T) {
 	for _, s := range total.Stops {
 		n := 1
 		switch s.Class {
-		case StopProbeRefused, StopRepositoryNotReady:
+		case StopProbeRefused, StopRepositoryNotReady, StopReviewProviderStopped:
 			n = 0
 		}
 		if s.Count != n || s.Early+s.Late != n {

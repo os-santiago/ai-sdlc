@@ -27,7 +27,7 @@ func TestCriterionConflictStopsWithoutARepair(t *testing.T) {
 	if err := f.Admin.Pool.QueryRow(`SELECT convert_from(decision,'UTF8')::jsonb->>'finalMessage' FROM review_feedback WHERE review_id=$1`, f.Review.ID).Scan(&message); err != nil || message != execution.CriterionConflictMessage {
 		t.Fatal("conflict feedback not retained", err)
 	}
-	if next, err := f.Verifier.NextRepairFeedback(ctx); err != nil || next != "" {
+	if next, err := f.Verifier.NextRepairFeedback(ctx, f.Policy.Repository); err != nil || next != "" {
 		t.Fatal("conflict offered to repair", next, err)
 	}
 	if _, err := f.Verifier.ReadReviewFeedback(ctx, f.Review.ID); err == nil {

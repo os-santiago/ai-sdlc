@@ -22,9 +22,17 @@ Start here:
 - [Sample target](sample-target.md): `./install.sh sample-target` copies a
   small sample repository with its manifest and label, and
   `./install.sh first-issue` prints (or with `--yes` files) a ready first issue.
+- **[Regression watch](development/regression-watch.md)**: how progress is
+  measured. A fixed regression battery on the M4 evaluation kit runs weekly and
+  before every release, the regression rule, the scope freeze and the release
+  exit criteria.
 - [Strategic principles](architecture/strategic-principles.md): the five
   architectural commitments every component and change is judged against, and
   the [principles audit and development plan](architecture/principles-audit-2026-11-24.md).
+- [Installation modes](architecture/installation-modes.md): how kind, OpenShift,
+  quickstart and the side stacks share one installer base, where they diverge
+  today, the migration plan of epic #1597 and the contract tests that keep the
+  modes coherent.
 - [Capability matrix](capabilities.md): what is generic, project-specific or not
   yet proven.
 - [Roadmap](roadmap.md): the path to an adoptable v1.
@@ -46,6 +54,9 @@ Start here:
 - [Expose the local model service to a remote cluster](operations/remote-model-bridge.md):
   publish the agent-CLI model service on a public HTTPS name for a remote
   (OpenShift) cluster, with router, firewall, CGNAT, rotation and teardown steps.
+- [Local Single Node OpenShift](operations/local-sno.md): a full SNO in a
+  libvirt/KVM VM through the agent-based installer, with split DNS, LVM
+  Storage (RWO), a scoped NFS RWX class and owned-only teardown.
 - [Installation doctor](operations/doctor.md): `./install.sh doctor`, a
   read-only JSON health report of a local installation with stable reason codes.
 - [Local evaluation troubleshooting](operations/local-evaluation-troubleshooting.md):
@@ -76,6 +87,9 @@ Start here:
   controlled Maven egress, and its consumer contract.
 - [Generation step trace](operations/generation-step-trace.md): a bounded,
   content-free record of what each generation did with its tool steps.
+- [Engine telemetry](operations/engine-telemetry.md): the coding engine's
+  self-reported run summary per attempt, how it is judged, stored and shown,
+  and why it never decides.
 - [Flow console](operations/flow-console.md): a read-only web timeline of the
   autonomous flow, derived from the journal, and its event contract.
 - [Database backup and restore](operations/backup-and-restore.md): the

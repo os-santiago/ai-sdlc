@@ -4,6 +4,16 @@ import json
 from pathlib import Path
 import re
 
+import install_options
+
+# The LocalInstallation fields, from the option registry (tools/install_options.py).
+FIELDS = install_options.local_fields()
+REQUIRED = ('cluster', 'provider', 'repository', 'environment', 'profile', 'images')
+OPTIONAL = tuple(sorted(set(FIELDS) - set(REQUIRED)))
+# Every field that is not a JSON string: booleans, integers and lists.
+NOT_STRINGS = tuple(sorted(field for field, kind in install_options.local_kinds().items()
+                           if kind in (install_options.FLAG, install_options.INT, install_options.LIST)))
+
 
 def _unique(pairs):
     result = {}
@@ -24,12 +34,11 @@ def load(path):
         config = json.loads(raw, object_pairs_hook=_unique)
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError('Invalid installation configuration JSON') from exc
-    fields = {'apiVersion', 'kind', 'cluster', 'provider', 'repository',
-              'environment', 'profile', 'images'}
+    fields = {'apiVersion', 'kind', *REQUIRED}
     budget = ('generationSeconds', 'generationSteps', 'generationAnswerTokens')
-    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'ciFailureRepair', 'publication', 'merge', 'delivery', 'platform', 'buildBundle', 'projectManifest', 'runtimeClass', *budget} != fields:
+    if not isinstance(config, dict) or set(config) - set(OPTIONAL) != fields:
         raise ValueError('Installation configuration requires exactly the documented fields')
-    if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'ciFailureRepair', 'publication', 'merge', 'delivery', *budget)):
+    if any(not isinstance(value, str) for key, value in config.items() if key not in NOT_STRINGS):
         raise ValueError('Installation configuration fields must be strings')
     if 'projectManifest' in config and (not config['projectManifest'] or '\x00' in config['projectManifest']
             or config['profile'] != 'verification' or config['repository'] in ('os-santiago/homedir', 'os-santiago/saferus')):
@@ -107,7 +116,7 @@ def load(path):
         if 'platform' in config and config['runtimeClass'] != 'ai-sdlc-offline':
             raise ValueError('runtimeClass selects a platform sandbox class only with --platform openshift (kind and Konflux use ai-sdlc-offline)')
     digest = 'sha256:' + hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    values = {({'independentReview': 'independent_review', 'reviewRepair': 'review_repair', 'reviewVerdictReask': 'review_verdict_reask', 'externalReviewRepair': 'external_review_repair', 'externalReviewActors': 'external_review_actor', 'externalReviewResolveNotApplicable': 'external_review_resolve_not_applicable', 'ciFailureRepair': 'ci_failure_repair', 'buildBundle': 'build_bundle', 'projectManifest': 'project_manifest', 'generationSeconds': 'generation_seconds', 'generationSteps': 'generation_steps', 'generationAnswerTokens': 'generation_answer_tokens', 'runtimeClass': 'runtime_class'}.get(key, key)): value for key, value in config.items() if key not in ('apiVersion', 'kind')}
+    values = {FIELDS[key]: value for key, value in config.items() if key not in ('apiVersion', 'kind')}
     values['images'] = (path.parent / config['images']).resolve()
     if 'buildBundle' in config:
         values['build_bundle'] = (path.parent / config['buildBundle']).resolve()
@@ -136,3 +145,23 @@ def resolve(args):
         if key != 'profile' or args.command in ('plan', 'local'):
             setattr(args, key, value)
     return digest
+
+
+def rotation_variant(config, target, manifest, home=None):
+    """The LocalInstallation document of this installation re-pointed at the
+    target repository (the local overlay of install_rotation.rotation_variant,
+    issue #1640): repository and projectManifest (absolute) bound to the
+    target, the fields the rotation drops removed, every other field as given.
+    home: the recorded home repository (delivery is kept only for it).
+    Offline; it applies nothing (`repository rotate`, #1643)."""
+    import install_rotation
+    flags = {option.local: option.flag for option in install_options.OPTIONS if option.local}
+    variant = install_rotation.rotation_variant(
+        {flags[key]: value for key, value in config.items() if key in flags}, target, manifest, home)
+    result = {key: value for key, value in config.items()
+              if key not in flags or flags[key] not in variant.dropped}
+    for key, flag in flags.items():
+        if install_options.BY_FLAG[flag].scope == install_options.REPOSITORY and flag in variant.options:
+            value = variant.options[flag]
+            result[key] = str(value) if isinstance(value, Path) else value
+    return result

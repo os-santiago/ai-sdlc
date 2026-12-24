@@ -63,6 +63,13 @@ class BatteryClasses(unittest.TestCase):
             (('verification', 'no-failing-test'), ('verification-refused', 'late')),
             (('review', 'rejected'), ('review-rejected', 'late')),
             (('review', 'criterion-conflict'), ('criterion-conflict', 'late')),
+            # Issue #1650: a review stopped by its model provider (the review
+            # reason the broker now records) is no rejection; an uncertain
+            # review stop keeps its class.
+            (('review', 'model-provider-rate-limited'), ('review-provider-stopped', 'late')),
+            (('review', 'model-provider'), ('review-provider-stopped', 'late')),
+            (('review', 'model-provider-request-too-large'), ('review-provider-stopped', 'late')),
+            (('review', 'uncertain'), ('review-rejected', 'late')),
             (('publication', 'denied-path'), ('publication-refused', 'late')),
             (('merge', 'required-check-failed'), ('merge-refused', 'late')),
             (('timeout', None), ('other', 'late')),

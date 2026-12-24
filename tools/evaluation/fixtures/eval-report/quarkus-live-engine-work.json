@@ -1,0 +1,37 @@
+{
+  "version": "ai-sdlc.flow-work/v1",
+  "overall": {
+    "modelCalls": 47,
+    "generativeMs": 1112899,
+    "automatedSteps": 98,
+    "automatedMs": 1192257,
+    "toolRuns": 5,
+    "activeMs": 2305156
+  },
+  "lanes": {
+    "os-santiago/quarkus-super-heroes#1": {
+      "modelCalls": 14,
+      "generativeMs": 304588,
+      "automatedSteps": 13,
+      "automatedMs": 7719,
+      "toolRuns": 0,
+      "activeMs": 312307
+    },
+    "os-santiago/quarkus-super-heroes#14": {
+      "modelCalls": 13,
+      "generativeMs": 295369,
+      "automatedSteps": 36,
+      "automatedMs": 793863,
+      "toolRuns": 2,
+      "activeMs": 1089232
+    },
+    "os-santiago/quarkus-super-heroes#2": {
+      "modelCalls": 20,
+      "generativeMs": 512942,
+      "automatedSteps": 49,
+      "automatedMs": 390675,
+      "toolRuns": 3,
+      "activeMs": 903617
+    }
+  }
+}

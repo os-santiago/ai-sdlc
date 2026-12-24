@@ -60,12 +60,23 @@ None.
 
 None.
 
+## Engine (self-reported)
+
+Unauthenticated engine self-reports (issue #1670) from the console's /api/factory; no figure above reads them. 0 of 6 triggered evaluation issues carry one, over 0 attempts.
+
+| Revision | Issues | Attempts | First-pass verification | Tokens per delivered change | Tool-call efficiency | No-change rate | Budget exhaustion |
+|---|---:|---:|---|---|---|---|---|
+| all | 6 | 0 | 100% (6/6) | - (0/6), 6 unavailable | - (0/0) | - (0/0) | - (0/0) |
+| none | 6 | 0 | 100% (6/6) | - (0/6), 6 unavailable | - (0/0) | - (0/0) | - (0/0) |
+
+No engine self-reports in these inputs (written before #1670, or no console document).
+
 ## Sources
 
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | 2026-11-26-evaluation-battery-35.json | `sha256:bb26a6dd4412ca5e3ea58b82c3f2a837427ff7b114ce0cd9a02e35c85207fb08` |
-| factory | battery-35-factory.json | `sha256:61ba95bdac360bb6733df7123a04a5edad914680236a156dacad0f218b56a6f5` |
+| factory | battery-35-factory.json | `sha256:b0adb8119c3fbad32e771811edbc96283fe763b753d8c698bed4962caa04716c` |
 | work | battery-35-work.json | `sha256:de0975398f1f740222115dad36dbd3056fa085f06181abffd550c97a62056923` |
 | measure | battery-35-measure.json | `sha256:430bda63b5baa00f546f31d5ecf45f920021bbd685e3e0c7afd8459df39b8d90` |
 

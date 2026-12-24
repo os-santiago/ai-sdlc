@@ -8,8 +8,6 @@ Actions runtime is preserved only by the repository deprecation tag.
 For installation, start at [the Helm/kind guide](../../docs/installation.md).
 The canonical installer is `./install.sh` at the repository root. Helm chart
 0.4 deploys one container/Deployment per component and uses internal Services.
-The original Kustomize topology remains a legacy manual deployment surface;
-it is not the new installer's desired state.
 
 The installer requires positive/negative network conformance probes to pass
 against the plugin included in the pinned kind image. Existing remote clusters
@@ -178,26 +176,30 @@ than treating superuser-only SQL tests as proof of isolation. See
 
 ## Deploy
 
-Three equivalent surfaces, pick one:
+One surface: the Helm chart `deploy/helm/ai-sdlc-k8s-runtime`, on every
+platform. `./install.sh local` (kind and `--platform openshift`) and
+`./install.sh openshift up` render and apply it with the committed values in
+`deploy/local/`; see [installation](../../docs/installation.md) and
+[OpenShift](../../docs/operations/openshift.md). To inspect a rendering
+without a cluster:
 
 ```bash
-# Generic Kubernetes (Kustomize)
-kustomize build deploy/kustomize/overlays/development
-kustomize build deploy/kustomize/overlays/production
-
-# OpenShift (Kustomize) — adds Route + ImageStream/BuildConfig, swaps
-# image refs to the internal registry
-kustomize build deploy/kustomize/overlays/openshift
-
-# Helm (either platform; OpenShift Route is capability-gated)
 helm lint deploy/helm/ai-sdlc-k8s-runtime
 helm template deploy/helm/ai-sdlc-k8s-runtime
-helm template deploy/helm/ai-sdlc-k8s-runtime \
-  --set openshift.route.enabled=true --api-versions route.openshift.io/v1
+helm template deploy/helm/ai-sdlc-k8s-runtime -f deploy/local/platforms/openshift.yaml
 ```
 
-`make render-k8s`, `make render-openshift` and `make helm-lint` wrap the
-above. `make containers` builds all thirteen project images locally with Podman. The
+`make helm-lint` wraps the first two. The installer's own rendering is
+`./install.sh plan`. The legacy Kustomize tree (`deploy/kustomize/`) and the
+chart's unused admission-controller Route value (`openshift.route`) were
+removed (#1597): no installer enabled them. Releases up to v0.2.0-beta.1 did
+write `openshift.route.enabled: false` in `deploy/local/values.yaml`, and Helm
+keeps it as a supplied value, so the schema still accepts `openshift.route`
+as a deprecated, ignored key that cannot be enabled (`enabled` must be
+`false`); recorded installations re-render unchanged. The flow console's OpenShift
+exposure is `console.route` ([flow console Route](../../docs/operations/openshift.md#flow-console-route)).
+
+`make containers` builds all thirteen project images locally with Podman. The
 `model-mailbox` image is a hidden prerequisite, tested in disposable Pods; the
 installer does not activate it. See the [transport boundary](../../docs/security/offline-model-mailbox.md).
 
@@ -212,11 +214,14 @@ The worker image builds `scc` from `os-santiago/sc-agent-cli` at
 image-build time, pinned to an immutable ref via the `SCC_ENGINE_PIN`
 build arg (`components/worker/Containerfile`) — a 40-char commit SHA or
 semver tag; anything else fails the build closed. The reviewed default is
-`e3d15621e47f0aa48af23ef6144692241f282652`, including bounded diff application,
+`c095e13668f7fb68567525e37c71c1c1fc96fef7`, including bounded diff application,
 MCP input-pipe failure isolation, patched development tooling, bounded
 reviewer verdict finalization after the inspection-tool limit, acceptance of a
-final summary after completed work instead of a self-heal livelock, and the
-unredacted final-message digest in the run manifest.
+final summary after completed work instead of a self-heal livelock, the
+unredacted final-message digest in the run manifest, the run telemetry
+summary v2 on `--telemetry-fd` that the executor reads
+([engine telemetry](../../docs/operations/engine-telemetry.md)), and the
+inherited telemetry descriptor closed after privatizing (sc-agent-cli #653).
 The source revision is baked into the worker; changing a contract field cannot
 modify a published image. For a contract declaring a different `engine.pin`,
 pass its resolved value explicitly when building:
@@ -229,22 +234,78 @@ podman build -f components/worker/Containerfile \
 make containers SCC_ENGINE_PIN=<resolved engine.pin>
 ```
 
+The scheduled `scc pin bump` workflow (`.github/workflows/scc-pin-bump.yml`,
+`tools/scc_pin_bump.py`) keeps one open pull request when sc-agent-cli `main`
+moves past the reviewed default: `main` plus one commit that rewrites the
+Containerfile ARG and `mirroredSCCPin` only, superseding the previous bump when
+the target moves. A bump with human work on it (extra commits, or a review,
+conversation comment or body edit by a person) is never superseded or closed by
+the workflow. It refuses a commit not reachable from sc-agent-cli `main` or
+older than the current pin, and lists the pin-coupled sites and gates a
+reviewer must check. It never merges.
+
+The workflow acts as a GitHub App, so the bump pull requests it opens start CI
+(pull requests opened with the workflow's own `GITHUB_TOKEN` do not). The App's
+credentials are secrets of the `scc-pin-bump` environment, which only `main` may
+deploy to, so a workflow pushed on another branch cannot read them. Without
+them the job stops at its first step and names them. One-time setup by a
+repository administrator:
+
+1. Create a GitHub App owned by `os-santiago` (Organization settings >
+   Developer settings > GitHub Apps > New GitHub App):
+   - any name; its slug becomes the bot `<slug>[bot]` that opens the bump pull
+     requests and authors the pin commits;
+   - Homepage URL: this repository's URL;
+   - Webhook: clear **Active** (no webhook);
+   - Repository permissions: **Contents** read and write, **Pull requests**
+     read and write, **Metadata** read (always selected). Nothing else, no
+     organization or account permissions, no events;
+   - Where can this GitHub App be installed: **Only on this account**.
+2. On the App's page, note the **Client ID** (not the App ID) and generate a
+   **private key** (a `.pem` file is downloaded).
+3. Install the App (Install App > `os-santiago`) with **Only select
+   repositories** set to `os-santiago/ai-sdlc` alone.
+4. In this repository, create the environment (Settings > Environments > New
+   environment) named `scc-pin-bump`:
+   - Deployment branches and tags: **Selected branches and tags**, with the
+     single rule `main` (branch);
+   - Environment secrets: add `SCC_PIN_BUMP_CLIENT_ID` (the Client ID) and
+     `SCC_PIN_BUMP_APP_PRIVATE_KEY` (the whole content of the `.pem` file).
+
+   Do not store them as repository secrets. Then delete the local `.pem` copy.
+5. Migration from the `GITHUB_TOKEN` identity: before the first App run,
+   close any open pull request from an `automation/scc-pin-bump-*` branch
+   opened by `github-actions[bot]` and delete such branches. The workflow never
+   touches them: it names each one in a run warning, and refuses to reuse such
+   a branch, saying it was left by `github-actions[bot]`.
+6. Run the workflow once (Actions > scc pin bump > Run workflow) to check it.
+
+Each run mints an installation token scoped to `os-santiago/ai-sdlc` with
+only Contents and Pull requests write (`actions/create-github-app-token`,
+revoked when the job ends). The token reaches git and gh only in the step
+that opens or updates the bump.
+
 Every service requires its dedicated `DATABASE_URL`, signing Secret and
 trusted authority policy before becoming ready. The default
 Helm local profile installs a PostgreSQL StatefulSet; the generic default
 uses a [CloudNativePG](https://cloudnative-pg.io/) `Cluster`, rendered
-from `deploy/kustomize/base/postgres-cluster.yaml` / Helm's
-`postgres.cloudNativePG` values — see
-[deploy/kustomize/base/README.md](deploy/kustomize/base/README.md)
-"Durable state" for the one-time operator install.
+from the chart's `postgres.cloudNativePG` values. Install the CloudNativePG
+operator cluster-wide first (one time, outside the chart). Its generated
+Secret (`postgres.databaseURLSecret`, default `ai-sdlc-postgres-app`, key
+`uri`) holds the connection string; to use another PostgreSQL, point that
+Secret at your instance. No application code is CloudNativePG-specific.
 
-See [deploy/kustomize/base/README.md](deploy/kustomize/base/README.md) for
-the GitOps promotion model (immutable image digests, no runtime mutation)
-and the security posture (Pod Security `restricted`, default-deny
-`NetworkPolicy`, dropped capabilities, read-only root filesystem,
-non-root images). Those legacy Kustomize assets do not provision the new
-component identities; they are rendering references, not the supported
-installation path. OpenShift deployment is not validated by rendering alone. `worker` is the one component image that is not
+### Security posture
+
+Images are pinned by digest in the runtime image lock
+(`deploy/local/images.lock.json`); promotion is a
+reviewed digest change and rollback is a Git revert, never a runtime
+mutation. The chart's namespace enforces the Pod Security `restricted`
+profile, NetworkPolicies (`networkPolicy.enabled`, on by default) restrict
+each component's ingress and egress, and every container runs non-root with
+`allowPrivilegeEscalation: false`, `capabilities: {drop: [ALL]}` and a
+read-only root filesystem (`tools/test_workload_hardening.py`).
+OpenShift deployment is not validated by rendering alone. `worker` is the one component image that is not
 distroless (it needs a Node runtime for `scc` and a `git` binary for
 `internal/checkout` — see `components/worker/Containerfile`); the other
 six images are distroless/static.
@@ -253,9 +314,9 @@ six images are distroless/static.
 
 - **Providing a GitHub Actions runtime.** That implementation was removed and
   is preserved only by `deprecated-github-actions-runtime-2026-11-14`.
-- **A GitHub webhook adapter.** `admission-controller`'s Route (OpenShift
-  overlay) exists, but translating a GitHub webhook payload into
-  `spec/normalized-event.schema.json` is separate, reviewable follow-up.
+- **A GitHub webhook adapter.** Translating a GitHub webhook payload into
+  `spec/normalized-event.schema.json` is separate, reviewable follow-up; the
+  chart does not expose the admission controller outside the cluster.
 - **A dashboard.** The runtime exposes component and deployment surfaces but
   does not ship a dashboard.
 

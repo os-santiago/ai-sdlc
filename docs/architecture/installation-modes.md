@@ -1,0 +1,951 @@
+# Installation modes: one shared base, thin per-install overlays
+
+- Epic: [#1597](https://github.com/os-santiago/ai-sdlc/issues/1597).
+- Assessed against `origin/main` at `d25f3913` (2026-12-21). File and line citations refer to that revision.
+- In-flight PRs #1595 (local SNO) and #1596 (model upstream private CA) are cited from their diffs at that date.
+- The contract tests of step 1 (section 6) are in
+  [`tools/test_install_modes_contract.py`](../../tools/test_install_modes_contract.py).
+
+Principle under test: *the installation modes share the manifests and code. Only what is peculiar to each
+platform is customised, so one fundamental change reaches every mode.*
+
+## 0. Executive summary
+
+The core is in better shape than the number of entry points suggests. One installer
+(`tools/install.py`, the `plan|local` commands) and one runtime Helm chart
+(`runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime`) serve kind and OpenShift. `openshift up` wraps
+`install.py local --platform openshift` (`tools/openshift_up.py:3501-3504`, `:1524-1588`). The Ansible
+evaluation `cluster` role also wraps `./install.sh local` through a generic flag map
+(`deploy/ansible/local-evaluation/roles/cluster/tasks/main.yml:22-30`). Divergence builds up around
+that core in five places:
+
+1. **Config surfaces.** Four representations describe the same installation: CLI flags,
+   `spec/local-install.schema.json`, the `install` section of `spec/openshift-beta.schema.json`, and
+   quickstart.json. Each covers a different subset, under different names and nesting. Some features
+   cannot be reached from the OpenShift config, and the local config cannot target OpenShift at all.
+2. **Rendering mechanisms.** The same platform peculiarity (DNS egress, SCC-assigned identities,
+   sandbox RuntimeClass) is implemented four ways:
+   - Helm conditionals in the runtime chart;
+   - Python text and regex rewrites for the Tekton CI catalog and vulnerability intake;
+   - Kustomize platform overlays for the demo stack;
+   - Jinja templates plus per-platform task files in the Ansible production role.
+
+   A legacy Kustomize runtime tree was also documented as an "equivalent" surface (resolved in step 3:
+   deleted).
+3. **Provisioning mixed into installation.** On kind, `install.py local` creates the cluster, sizes the
+   nodes, installs the gVisor runtime into the nodes and creates the RWX class. On OpenShift, the
+   matching prerequisites (OLM operators, KataConfig) live in `openshift up`. Nothing presents a single
+   "install onto any cluster" path, and `--kubeconfig` exists only for `--platform openshift`.
+4. **Per-mode feature gaps with no platform reason:**
+   - doctor and uninstall work on kind only;
+   - the least-privilege installer identity exists on OpenShift only;
+   - the production bootstrap runs automatically on OpenShift and manually on kind;
+   - the external repository manager cannot be set from the OpenShift config;
+   - defaults differ by entry point.
+5. **Satellite stacks.** The vulnerability intake model triage, the production role and the demo stack
+   each re-implement a shared concern. Respectively: the model upstream grammar and credential, storage
+   class and registry, and platform naming, kubeconfig targeting and ownership marking.
+
+Recommended structure:
+- One `Installation` schema, generated from a single option registry, with platform sections.
+- Helm as the only rendering path for everything ai-sdlc owns: the runtime chart plus thin
+  `platforms/<p>.yaml` values overlays, and the Tekton CI catalog and intake moved into charts.
+- A `PlatformAdapter` interface in the installer.
+- Cluster provisioning (kind create, local SNO, OpenShift operator prerequisites) moved out of
+  `install`, handing over a *target* (kubeconfig, context, platform, storage classes, RuntimeClass).
+
+The first three steps add contract tests and an option registry and retire dead surfaces. They are
+low risk and behaviour-preserving.
+
+---
+
+## 1. Inventory
+
+### 1.1 Entry points
+
+| # | Entry point | What it renders or applies | Config it reads | Code path |
+|---|---|---|---|---|
+| E1 | `./install.sh` (`install.sh:1-33`) | Bootstraps a checkout, then `exec python3 tools/install.py` | env `AI_SDLC_INSTALL_REF`, `AI_SDLC_SOURCE_DIR` | `tools/install.py:984-1052` dispatches the subcommands |
+| E2 | `install.sh plan \| local [--platform kind]` | `plan` validates the options and prints a preview (a `helm template` of the runtime chart with the same value files) and returns before touching any cluster (`install.py:1623`, `:1698`). Only `local` creates the kind cluster (`runtime/k8s/deploy/local/kind.yaml`, `install.py:1774`), installs the gVisor runtime (`deploy/local/offline-runtime/*`, `install.py:1935`), then runs `helm upgrade --install` of the runtime chart with `deploy/local/values.yaml` + `profiles/<profile>.json` + the image lock + generated values (`install.py:2155-2165`). Optionally (`local`): Tekton CI, vulnerability intake, repository manager, dependency proxy, delivery, console | CLI flags (about 100, `install.py:1055-1149`) or `--config` = `spec/local-install.schema.json` (`tools/install_config.py`) | `install.py:_main` |
+| E3 | `install.sh plan \| local --platform openshift` | The same chart and value files, plus the platform values overlay `deploy/local/platforms/openshift.yaml` (until step 4, `--set openshift.enabled=true`), on an existing cluster (`openshift_install.connect`, `install.py:1751-1753`). The Tekton CI catalog is rewritten for OpenShift (`tekton_ci_install.openshift_ci_files`, `:749-828`) | CLI flags only: `install_config.py:47` refuses `platform: openshift` | `install.py` + `tools/openshift_install.py` |
+| E4 | `install.sh plan \| local --platform konflux` | The frozen Saferus supply-chain runtime | CLI or local-install config (`konflux`) | `install.py` + `konflux_runtime_install`, `build_runtime_install` |
+| E5 | `install.sh openshift up\|down\|status\|bridge-sync\|credentials` | OLM Subscriptions (Pipelines, sandboxed containers, KataConfig or a crun class), admin Group, installer ServiceAccount and roles, console Route prerequisites, production base image seed. Then it runs **E3** with derived flags, then the Ansible production role (`openshift_up.py:1-60`, `up()` `:3866`) | `spec/openshift-beta.schema.json` (`examples/openshift-beta.json`), hand-mapped to flags in `installer_args` (`openshift_up.py:1524-1588`) | `tools/openshift_up.py` (4958 lines), `openshift_installer_identity.py`, `openshift_bridge_egress.py`, `openshift_operator_credential.py` |
+| E6 | `install.sh quickstart` | Writes quickstart.json, install.json (local-install format) and a manifest copy, then runs plan, local and doctor. **kind only** | `quickstart.json` (a third schema) plus flags | `tools/install_quickstart.py:1-25` |
+| E7 | `install.sh doctor` | Read-only checks. **kind only**: it fails with `cluster-name-other-platform` on an OpenShift or Konflux state (`install_doctor.py:520-523`) | installation state | `tools/install_doctor.py` |
+| E8 | `install.sh console` | Port-forward on kind; prints the Route URL on OpenShift | installation state | `tools/install_console.py` |
+| E9 | `install.sh uninstall` | Deletes the owned **kind** cluster only (`install_uninstall.py:1-11`). OpenShift uses `openshift down` | state | `tools/install_uninstall.py` |
+| E10 | `install.sh model-upstream` | Writes a model upstream document and credential (presets: anthropic, openai-compatible, local-bridge, remote-bridge) | flags | `tools/install_model_presets.py` |
+| E11 | `install.sh host` | Raises the host's inotify limits (`install.py:1432`) | — | `install.py` |
+| E12 | `install.sh init-manifest`, `sample-target`, `first-issue` | Project manifest and onboarding helpers | flags | `install_init_manifest.py`, `install_sample_target.py` |
+| E13 | `install.sh eval` + Ansible `deploy/ansible/local-evaluation/*.yml` | `cluster` role → `./install.sh local` with `ai_sdlc_install_flags` (a flag map) (`roles/cluster/tasks/main.yml:22-30`, `defaults/main.yml:1-30`). Evaluation batteries | Ansible vars + `spec/evaluation.schema.json` | `tools/evaluation/kit.py`, roles |
+| E14 | Ansible `production.yml` / `production-seed.yml` (role `production`) | Production namespace, zot registry (Jinja `registry.yaml.j2`), push credential, containerd mapping on the kind node, base image, modules + PostgreSQL. On OpenShift: integrated registry and Routes (`roles/production/tasks/main.yml:18-63`) | Ansible vars (`roles/production/defaults/main.yml`), `ai_sdlc_production_platform: kind\|openshift` | Run manually on kind. Run by `openshift up` on OpenShift (`openshift_up.py:891-892`, `:1312-1330`) |
+| E15 | `deploy/inventory-remediation/install.sh plan\|apply\|status\|uninstall --platform kubernetes\|openshift` (demo stack) | Kustomize: lightwell-sim, Ortelius (pinned chart rendered into a base), trigger, seed | flags (`inventory_remediation_install.py:964-1000`) | `tools/inventory_remediation_install.py`, which resolves kubectl via `./install.sh tools` |
+| E16 | `tools/vulnerability_intake_install.py` (standalone, and from E2/E3 with `--vulnerability-intake`) | Static YAML in `runtime/k8s/deploy/vulnerability-intake/` + generated ConfigMaps and NetworkPolicies, rewritten for OpenShift (`:80-96`) | flags | same |
+| E17 | Helm charts | `ai-sdlc-k8s-runtime` (the product). `ai-sdlc-registry` (zot; used by managed_registry/supply_chain/Konflux). `ai-sdlc-konflux-local` | values | `helm` via install.py |
+| E18 | **Removed in step 3.** Kustomize `runtime/k8s/deploy/kustomize/{base,overlays/development,production,openshift}` | A legacy parallel rendering of the runtime. No installer uses it. Only `test_workload_hardening.py:34` renders it | none | `make render-k8s/render-openshift`; README calls it "equivalent" (`runtime/k8s/README.md:181-195`) and "legacy, not the supported installation path" (`:245-247`) |
+| E19 | Tekton CI catalog `runtime/k8s/deploy/tekton-ci/` | Raw YAML. On kind: plus the upstream Tekton release (`upstream.lock.json`). On OpenShift: text-rewritten (`tekton_ci_install.py:688-828`) | installer flags | `tools/tekton_ci_install.py` |
+| E20 | CRC / OpenShift Local | No dedicated path: E3 with the crun RuntimeClass (`docs/beta-testing.md:52`, `docs/capabilities.md:30`) | — | E3 |
+| E21 | **PR #1595** `deploy/local-sno/install.sh up\|status\|verify\|down` | libvirt network, VM, agent-based installer, LVMS operator + LVMCluster, NFS share + nfs-subdir provisioner (Python dicts) | flags + `deploy/local-sno/versions.lock.json` | `tools/local_sno.py` (1452 lines) |
+
+### 1.2 Configuration schemas and representations
+
+| Representation | Covers | Platform field | Notes |
+|---|---|---|---|
+| CLI flags (`install.py:1055-1149`, `console_route_options.add_arguments`) | Everything (canonical) | `--platform kind\|konflux\|openshift` | Validation is spread over about 300 lines of `if args.command not in ...` |
+| `spec/local-install.schema.json` (`LocalInstallation`, v1) | 25 fields: scope, review/publication/merge/delivery, repairs, generation budget, runtimeClass | `kind\|konflux` only (`:72`, `install_config.py:47`) | No modelUpstream, tektonCI, flowConsole, storage, repository manager or console |
+| `spec/openshift-beta.schema.json` `install.*` | About 45 fields + `storage`, `console.route`, `production`, `modelBridge`, `operators`, `admins`, `installerIdentity` | implicit openshift | Translated to flags by hand (`openshift_up.py:220-247`, `:1524-1588`) |
+| quickstart.json | Answers; produces install.json + flags (model preset, bridge config, workers, flow console) | implicit kind | `install_quickstart.py:896`, `:1151` |
+| Ansible `ai_sdlc_install_flags` | Arbitrary flag map | via flags | The most generic surface. A good model for the target |
+
+---
+
+## 2. Findings: duplication and divergence
+
+Severity: **H** = a fundamental change will miss a mode, or a user-visible gap. **M** = maintenance
+cost or confusing behaviour. **L** = cosmetic.
+
+### 2.1 Configuration
+
+**F1 (H): Four config representations, with no parity contract.**
+- `install_config.py:30-47` and `spec/local-install.schema.json:72` accept only `kind|konflux`, so an
+  OpenShift installation cannot use `--config`.
+- The OpenShift `install` section is a second, hand-maintained list (`openshift_up.py:220-247`
+  `PATH_FIELDS`, `BOOLEAN_FLAGS`, `INTEGER_FLAGS`, `INSTALL_FIELDS`) plus hand-written translation
+  (`:1524-1588`, `:1496-1522`).
+- The only coherence test checks the schema against `INSTALL_FIELDS`
+  (`tools/test_openshift_up_install.py:634`), not against the installer's options.
+
+**F2 (H): Installer options that `openshift-beta.json` cannot express, with no platform reason.**
+Resolved on OpenShift by step 2 (section 6.2); the LocalInstallation and quickstart gaps remain until
+step 8.
+Computed by diffing the `add_argument` flags in `install.py` with the flags `openshift_up.py` can emit.
+Missing, among others:
+- `--repository-manager-url` and `--repository-manager-credential-file`: an existing enterprise
+  Nexus/Artifactory, `install.py:1108-1109`. The OpenShift schema's `repositoryManager.mode` allows only
+  `nexus`. This is the option an enterprise OpenShift user is most likely to need;
+- `--tekton-ci-candidate-pods`, `--tekton-ci-fetch-pods`, `--tekton-ci-repository` (`:1131-1133`);
+- `--dependency-overlay-size`, `--dependency-overlay-wait`, `--dependency-cache-auto-size`,
+  `--dependency-cache-auto-wait` (`:1113-1117`);
+- `--delivery-approval-timeout-hours` (`:1097`);
+- `--tekton-ci-pipelines-operator-user` (`:1124`), even though it is an OpenShift-only flag;
+- `--delivery-images`, `--console-images` (`:1103`, `:1139`).
+
+The rest of the unreachable set is legitimately kind-only or Konflux-only (`--workers`, `--node-*`,
+`--shared-storage`, `--resource-check`, `--bridge-config`, `--provider`, `--build-*`, `--release-*`).
+
+**F3 (M): The same meaning under different shapes.**
+- External review repair: local `externalReviewRepair: bool` + `externalReviewActors[]` +
+  `externalReviewResolveNotApplicable` (`local-install.schema.json:99-118`) versus OpenShift
+  `install.externalReviewRepair: {actors, resolveNotApplicable}` (`openshift-beta.schema.json:587`).
+- Storage: OpenShift top-level `storage.{storageClass, sharedStorageClass}`
+  (`openshift-beta.schema.json:880-890`) versus flags `--storage-class` and `--shared-storage-class`.
+  On kind the same intent is `--shared-storage` (provisioning, `install.py:1134`).
+- Repository manager: flag `--repository-manager nexus --repository-manager-accept-terms` versus
+  `repositoryManager: {mode, acceptTerms}`.
+- Platform names: installer `kind|openshift`, demo stack `kubernetes|openshift`
+  (`inventory_remediation_install.py:49`), production role `ai_sdlc_production_platform: kind|openshift`.
+  These are three vocabularies.
+
+**F4 (M): Defaults depend on the entry point.** **Named in step 5:** each option now has one default in
+the option registry, and the remaining entry-point differences are named, justified registry entries
+that the code derives from and T4 checks (section 6.4). No effective default changed.
+- Dependency cache warm is "off by default (`./install.sh openshift up` enables it)"
+  (`install.py:1118`).
+- `admissionFeedback` is on by default whenever `publication` is set in openshift-beta and quickstart
+  (`openshift_up.py:229-233` `BOOLEAN_DEFAULTS`), and off in raw `local`.
+
+The same desired state therefore yields different installations depending on which front door was used.
+
+### 2.2 Rendering
+
+**F5 (H): A legacy runtime rendering is still presented as equivalent.** **Resolved in step 3:** the
+tree and the Makefile `render-k8s`/`render-openshift` targets are deleted, `runtime/k8s/README.md` names
+the Helm chart as the one surface, and the hardening test covers the chart renderings only (the chart was
+already in it). No installer, workflow, release asset, Ansible role or demo stack referenced the tree.
+- `runtime/k8s/deploy/kustomize/` (base and 3 overlays) duplicates the runtime with an older component
+  model.
+- `overlays/production/kustomization.yaml` pins all-zero digests, and `overlays/openshift` swaps images
+  to ImageStream `:latest` with BuildConfigs, which contradicts the digest-pinned image lock.
+- `runtime/k8s/README.md:181` says "Three equivalent surfaces, pick one", while `:245-247` says it is
+  legacy and not supported. `test_workload_hardening.py:34` keeps it in the hardening test surface.
+
+**F6 (H): One platform peculiarity, four implementations.**
+- OpenShift DNS egress (openshift-dns on 5353 instead of kube-dns on 53):
+  - Helm helper `openshiftDNSEgress` (`templates/_helpers.tpl:126-133`), used in about 12 templates;
+  - Python regex rewrite of committed kind YAML (`tools/openshift_manifests.py:1-48`, `openshift_dns`),
+    used by `tekton_ci_install.py:785` and `vulnerability_intake_install.py:96`;
+  - Kustomize per-platform files (`deploy/inventory-remediation/ortelius/platform/{kubernetes,openshift}/dns.yaml`)
+    and a JSON patch (`deploy/inventory-remediation/trigger/openshift/kustomization.yaml`);
+  - the Ansible production role templates (`roles/production/templates/module.yaml.j2`);
+  - a Python dict for the delivery push Task egress (`tools/delivery_registry.py`, `network_policy`), found by
+    the T5 characterisation test.
+- SCC-assigned identities (no fixed runAsUser or fsGroup):
+  - the chart, through `openshift.enabled` conditionals (`backup.yaml:72`, `delivery.yaml:456`,
+    `console.yaml:101`, `dependencies.yaml:303`, ...);
+  - text deletion with a line count (`openshift_manifests.without_fixed_identities`, `:92-120`).
+- Sandbox RuntimeClass: chart values (`runtimeClass`, `install.py:1543`) versus CEL string replacement
+  in the CI admission policy (`tekton_ci_install.py:787-795`).
+
+A fix to the DNS rule, for example on a cluster with a custom DNS operator, has to be made in four
+idioms and seven files.
+
+**F7 (M): The chart's platform switch is a `--set`, not a values overlay.**
+`install.py:1456-1458` and `:2159-2163` each assemble the same `-f` list, followed by
+`--set openshift.enabled=true`. The base values file says "Committed desired state for a local kind
+installation" (`runtime/k8s/deploy/local/values.yaml:1`) but is also used for OpenShift. The peculiar
+part has no file of its own to review. **Resolved in step 4:** `install.chart_value_files` assembles the
+one `-f` list, with the platform values overlay `runtime/k8s/deploy/local/platforms/<platform>.yaml`
+in place of the `--set` (section 6.3).
+
+**F8 (L): A dead OpenShift knob.** `openshift.route` (an admission-controller Route,
+`templates/route.yaml:1-21`) is never set by the installer or by `openshift up`. It coexists with
+`console.route`, which is the real exposure. **Resolved in step 3:** `templates/route.yaml` and the value
+are deleted. Releases up to v0.2.0-beta.1 wrote `openshift.route.enabled: false` in
+`deploy/local/values.yaml`, which Helm keeps as a supplied value and the upgrade tools re-render with the
+current chart. The schema therefore keeps `openshift.route` as a deprecated, optional, ignored key whose
+`enabled` must be `false`, and `tools/test_helm.py` renders the released fragment to prove the output is
+unchanged. No release ever enabled it, and `runtime/k8s/README.md` records the removal.
+
+### 2.3 Platform concerns re-implemented per mode
+
+**F9 (H): Three model upstream grammars and credentials.**
+- Gateways: `candidate_install.apply_model_upstream` with `model_upstream_runtime_upgrade.validate_upstream`.
+  HTTPS to a DNS name or HTTP to a private literal. Credential Secret `ai-sdlc-model-upstream-credential`.
+- Vulnerability intake model triage: its own validation that *requires a literal address and a /32*
+  (`vulnerability_intake_install.py:112-126`). Credential in a separate operator Secret
+  `vulnerability-intake-model` (`:202`). It cannot use the HTTPS DNS endpoint that the gateways (and
+  #1596's private CA) target.
+- `model_upstream_runtime_upgrade.py:361-385` is a second writer of `modelGateway` values (legacy
+  prepared Konflux path).
+
+**F10 (M): Model bridge allowlisting, two mechanisms for one concern.** The concern is admitting
+cluster egress addresses into the model service allowlist.
+- kind: `install_model_bridge.py` (`allowedClients` in the local service config, `--bridge-config`).
+- OpenShift: `openshift_bridge_egress.py` (1278 lines; Caddy `CLUSTER_EGRESS`, egress-echo probe pods).
+
+The topologies differ legitimately: host bridge versus public TLS front end. The "discover egress, then
+reconcile the allowlist, then verify 401" pipeline is the same and could share one interface.
+
+**F11 (H): Cluster targeting is tied to OpenShift.**
+`openshift_install.validate_options` refuses `--kubeconfig/--context` unless `--platform openshift`
+(`openshift_install.py:24-35`). As a result:
+- a vanilla or managed Kubernetes cluster (EKS/AKS/GKE) cannot be targeted;
+- kind installs are reached through kind's own kubeconfig;
+- the installer's "existing cluster" logic (ownership record, cluster UID) lives in an OpenShift module.
+
+Three ownership markers exist (`ownership.json`, `konflux-ownership.json`, `openshift-ownership.json`,
+`openshift_install.py:18-21`).
+
+**F12 (H): Provisioning is mixed into `install` on kind and lives outside it on OpenShift.**
+- On kind, `install.py local` creates the cluster (`:1747-1774`), sets node pid, memory and cpu limits
+  (`kind_nodes`, `--node-*`), installs gVisor into node containerd (`deploy/local/offline-runtime/*`,
+  `:1935`), creates the RWX class (`--shared-storage`), and raises host inotify limits
+  (`--configure-host`).
+- On OpenShift, the equivalent prerequisites (Pipelines operator, sandboxed containers/KataConfig, crun
+  class, admin Group) are done by `openshift up` *before* the installer (`openshift_up.py:3866-3960`).
+  `install.py --platform openshift` only preflights them (`install.py:1949-1980`).
+- Tekton itself is installed by `install.py` on kind (upstream release) and by OLM on OpenShift.
+
+**F13 (M): The least-privilege installer identity exists on OpenShift only.**
+`openshift_installer_identity.py` (1012 lines) creates a dedicated ServiceAccount with TokenRequest
+tokens and least-privilege roles, so Helm and the installer do not run as cluster-admin. Nothing about
+this is OpenShift-specific: ServiceAccount, TokenRequest and RBAC are core Kubernetes. kind and generic
+clusters run the installer as admin.
+
+**F14 (H): Doctor and uninstall exist for one mode each.**
+- doctor works only on kind (`install_doctor.py:520-523`); OpenShift has `openshift up status`, a
+  different output.
+- `uninstall` is kind-only (`install_uninstall.py:1-11`); OpenShift uses `openshift down`.
+- Consequence: #1596 extends the doctor's gateway check for the CA bundle (PR diff,
+  `tools/install_doctor.py` hunk `@@ -478`), but that check can never run on OpenShift, which is the
+  platform #1594 was written for (private CA over VPN from local SNO).
+
+**F15 (M): The production bootstrap is a separate, platform-forked stack.**
+- Rendering: Ansible + Jinja (`roles/production/templates/*.j2`), with platform branches
+  `kind.yml` / `openshift.yml` (`roles/production/tasks/main.yml:18-63`).
+- It runs automatically under `openshift up` (`openshift_up.py:1312-1330`) but must be run by hand on
+  kind. Even `openshift up --plan` notes "the installer does not run the production role"
+  (`openshift_up.py:1881`).
+- Storage class: `ai_sdlc_production_database_storage_class: "{{ 'standard' if kind else '' }}"`
+  (`roles/production/defaults/main.yml:67`) ignores the installation's `--storage-class`. Only
+  `openshift up` overrides it.
+- The zot registry is defined twice with the same digest pin: as a Helm chart
+  (`runtime/k8s/deploy/helm/ai-sdlc-registry/values.yaml:5`) and as a Jinja template
+  (`roles/production/templates/registry.yaml.j2`, `defaults/main.yml:21`).
+- The production Namespace labels are duplicated in Python (`install.py:80-94`
+  `PRODUCTION_NAMESPACE_LABELS`) and Jinja (`namespace.yaml.j2`). A test keeps them equal
+  (`test_delivery_install.py:573`), which is a symptom rather than a fix.
+- Two base-image scripts: `files/base-image.sh` (56 lines) and `files/openshift-base-image.sh`
+  (128 lines).
+- The OpenShift PostgreSQL image is pinned only in Ansible defaults (`defaults/main.yml:142`), outside
+  the image lock.
+
+**F16 (M): The demo stack is off the shared rails.**
+`deploy/inventory-remediation`:
+- its own platform vocabulary (`kubernetes`);
+- no `--kubeconfig/--context`: it uses the ambient context, unlike the installer, which never uses
+  `~/.kube/config` (`inventory_remediation_install.py:964-1000`);
+- no storage class option (the ArangoDB PVC takes the cluster default);
+- its own ownership label `ai-sdlc.io/installed-by` instead of the installer's cluster-UID annotation
+  (`:52`);
+- no link to the installation state. Its Kustomize base and overlays split is clean and close to what
+  the target should look like.
+
+**F17 (L): Two OLM subscription implementations.** `openshift up` has one subscription, InstallPlan and CSV-wait implementation. It defaults to `installPlanApproval: Automatic` and offers opt-in `Manual` and `startingCSV` per operator (`openshift_up.py:134-141`, `:374-386`, `:2650-2935`). #1595 writes its own LVMS Subscription and CSV wait (PR diff, `lvms_operator_manifests`, `csv_ready`), hard-coded to Automatic, with no `startingCSV` option. The policy matches, but the code and the configurability are duplicated.
+
+**F18 (L): Tool and version locks are split per mode.**
+- `tools/install-tools.lock.json` (kind, helm, kubectl, cosign);
+- `deploy/local-sno/versions.lock.json` (oc, openshift-install; #1595);
+- `deploy/inventory-remediation/versions.lock.json`;
+- `runtime/k8s/deploy/tekton-ci/upstream.lock.json`;
+- `runtime/k8s/deploy/konflux/upstream.lock.json`;
+- the image locks.
+
+Separate artifacts are legitimate. Separate lock *formats* (`ai-sdlc.local-sno-lock/v1`,
+`ai-sdlc.inventory-remediation-lock/v1`, ...) and separate verification code are not.
+
+### 2.4 Shared concerns that are already done right (keep them)
+
+- GitHub auth (`--github-auth gh-cli`, `configure_publication_client`): one path; openshift-beta maps
+  `githubAuth` straight through.
+- Images: one runtime image lock (`deploy/local/images.lock.json`) for kind and OpenShift.
+- The model probe (`install_model_probe`) and the gateway configuration go through the chart for both
+  platforms.
+- `storage_options` (`--storage-class`) reaches the chart, Tekton workspaces, CI caches and intake
+  claims on both platforms (`storage_options.py:1-20`).
+- `openshift up` wraps the same installer and validates its flags through the installer's offline `plan`.
+- The Ansible `cluster` role drives `./install.sh local` through a generic flag map.
+
+---
+
+## 3. Classification
+
+| Concern | (a) shared base | (b) legitimate per-platform | (c) accidental divergence to fix |
+|---|---|---|---|
+| Runtime workloads (chart templates) | **a**: one chart | `openshift.enabled` branches: SCC RoleBindings `nonroot-v2` (`openshift.yaml`), service-CA, oauth-proxy | the switch is `--set` instead of a values overlay (F7, resolved); legacy Kustomize tree (F5, resolved); dead `openshift.route` (F8, resolved) |
+| Values and profiles | **a**: `profiles/*.json`, image lock | — | "kind" base file reused for OpenShift (F7, resolved: shared base plus `platforms/<platform>.yaml`) |
+| DNS egress | — | **b**: peer and port differ | four implementations (F6) |
+| Pod identities (SCC vs fixed UID) | — | **b** | chart conditionals vs text rewriting (F6) |
+| Sandbox / RuntimeClass | the selection reaches chart and CI | **b**: `ai-sdlc-offline` (gVisor) vs `kata`/`crun` | gVisor install on kind lives in `install` (provisioning, F12); CEL string replacement (F6) |
+| Storage classes | **a**: `--storage-class` | **b**: class names; the kind RWX class is created by provisioning | `--shared-storage` (create) vs `--shared-storage-class` (consume) mixed in one CLI (F3/F12); production role hardcodes `standard` (F15); demo stack ignores it (F16) |
+| Network policies (component egress) | **a**: chart | DNS (above), OpenShift ingress policy-group labels for Routes | intake and CI rewritten by regex (F6) |
+| Images and locks | **a**: runtime image lock | upstream Tekton on kind only (OLM on OpenShift) | split lock formats (F18); zot digest duplicated, PostgreSQL pinned in Ansible (F15); Kustomize zero digests and `:latest` (F5, resolved) |
+| Model upstream + credential | **a**: gateway path | — | intake triage grammar and Secret (F9); runtime-upgrade second writer (F9) |
+| Model CA bundle (#1596) | **a**: chart value + installer flag | — | does not reach intake triage; doctor on kind only (F14) |
+| Model bridge allowlist | — | **b**: host bridge vs public TLS front end | two pipelines, no shared interface (F10) |
+| Console exposure | **a**: chart `console.*` | **b**: port-forward (kind) vs Route + oauth-proxy (OpenShift) | — |
+| GitHub auth | **a** | — | — |
+| Cluster targeting / ownership | — | — | kubeconfig only on OpenShift; three markers; demo stack uses the ambient context (F11, F16) |
+| Installer identity | — | **b**: OpenShift Group semantics for the admin exemption | least-privilege SA on OpenShift only (F13) |
+| Tekton | **a**: the catalog | **b**: upstream release vs OLM operator; TektonConfig patch | catalog adapted by text rewrite rather than templating (F6) |
+| Cluster provisioning | — | **b**: kind create / local SNO / OLM operators / KataConfig | provisioning inside `install` on kind (F12); duplicated OLM subscribe code (F17) |
+| Production bootstrap | — | **b**: integrated registry and Routes vs zot and NodePort | automatic on OpenShift, manual on kind; Ansible/Jinja instead of chart; storage class; zot duplicated (F15) |
+| Doctor / uninstall | — | — | one mode each (F14) |
+| Defaults | — | — | per entry point (F4) |
+| Config schema | — | **b**: openshift operators, admins, console.route, modelBridge | four representations, missing options, shape mismatch (F1-F3) |
+| Demo stack | Kustomize base/overlays pattern | **b**: Route vs ingress | vocabulary, kubeconfig, storage, ownership (F16) |
+
+---
+
+## 4. Target structure
+
+### 4.1 One option registry, one schema
+
+- **One option registry** (`tools/install_options.py`, data only): each option records its CLI flag,
+  config path, type and bounds, the commands it applies to (`plan|local|status`), the platforms it is
+  valid on (`kind|openshift|kubernetes|konflux`), its default, whether it is a credential path, and its
+  docs anchor.
+  - `install.py` builds argparse and the per-platform and per-command refusals from it. This replaces
+    about 300 lines of `if args.command not in` checks.
+  - `openshift_up.installer_args`, `install_config.resolve`, quickstart and the Ansible flag map all
+    translate through it.
+  - Both JSON schemas are generated from it, or verified against it in a test.
+- **One config document** `ai-sdlc.io/install/v2`, `kind: Installation`:
+  ```yaml
+  target:            # which cluster; produced by provisioning or written by hand
+    platform: kind | openshift | kubernetes | konflux   # konflux: the frozen E4 path, kept as is
+    kubeconfig: ./kubeconfig   # every platform, kind included
+    context: admin
+    storage: {storageClass: lvms-vg1, sharedStorageClass: nfs-rwx}
+    runtimeClass: kata         # kind provisioning writes ai-sdlc-offline
+  install:           # the platform-neutral features: exactly the registry's options
+    repository: ...
+    profile: verification
+    model: {upstream: ..., credentialFile: ..., caFile: ...}
+    tektonCI: {...}
+    repositoryManager: {mode: nexus | external, url: ..., credentialFile: ...}
+    ...
+  platform:          # only the peculiar part
+    openshift: {operators, admins, installerIdentity, console: {route}, modelBridge, configurePipelines}
+    kind: {bridgeConfig}
+  production: {bootstrap, exposure, modules}   # the same stage on every platform
+  ```
+  - `openshift-beta.json` becomes `platform: openshift` of the same document. Keep a v1 reader that
+    converts during a deprecation window.
+  - `local-install.json` v1 converts to `target.platform` with its own `platform` value: `kind` (the default)
+    stays `kind`, and `konflux` (for example `examples/saferus-konflux-frozen.local-install.json`) stays
+    `konflux`, so a converted document never changes its destination.
+  - quickstart writes this document.
+
+### 4.2 One rendering path
+
+Helm for everything ai-sdlc owns:
+
+- Runtime: `ai-sdlc-k8s-runtime` + `runtime/k8s/deploy/values/base.yaml` (today's `local/values.yaml`)
+  + `profiles/<profile>.json` + **`platforms/<platform>.yaml`** (`openshift.enabled: true`, DNS peer,
+  identity mode, console exposure) + the image lock + generated values. `--set openshift.enabled` goes away.
+- **Platform profile values** (one `platform:` block, defined once in a library chart or a shared values
+  file): `dns: {namespace, podLabel, port}`, `identities: fixed | assigned`, `runtimeClass`,
+  `adminGroups`, `caPublishers`. Every chart reads the same keys. The four DNS and identity
+  implementations collapse into one helper.
+- Tekton CI catalog → chart `ai-sdlc-tekton-ci` (the YAML moves to templates and the CEL lists become
+  values), replacing `openshift_ci_files` text rewrites. The vulnerability intake → chart
+  `ai-sdlc-vuln-intake` (or a subchart). `openshift_manifests.py` is deleted at the end.
+- Production baseline → chart `ai-sdlc-production` (namespace, modules, PostgreSQL), reusing
+  `ai-sdlc-registry` for zot. Ansible keeps only host-side work (podman base-image build and seed).
+- Demo stack: may stay Kustomize, because it is an example integration bundling a third-party chart.
+  It must take `--kubeconfig/--context`, `--platform kind|openshift|kubernetes`, the storage class and
+  the same ownership annotation, and read its DNS and identity fragments from the same platform profile
+  (generated `platform/<p>/dns.yaml`).
+- Delete `runtime/k8s/deploy/kustomize/` and fix the README (done in step 3).
+
+### 4.3 Thin platform adapters in the installer
+
+```python
+class PlatformAdapter(Protocol):
+    name: str                                   # kind | openshift | kubernetes
+    def connect(self, target) -> Cluster        # kubeconfig/context, ownership record (one marker format)
+    def identity(self, cluster) -> Session      # installer SA via TokenRequest on every platform
+    def preflight(self, cluster, options)       # RuntimeClass, storage classes, Tekton present, ...
+    def values(self, options) -> dict           # = platforms/<name>.yaml + derived (DNS, identities)
+    def tekton(self, cluster, options)          # kind: upstream release; openshift: OLM preflight + patch
+    def exposure(self, cluster) -> URLs         # console / production URLs (port-forward vs Route)
+    def doctor_checks(self) -> list[Check]      # doctor on every platform
+    def uninstall(self, cluster, plan)          # the same verb; kind deletes nothing cluster-level
+```
+
+`install.py` becomes `parse(registry) → adapter = ADAPTERS[target.platform] → connect → preflight →
+render(values base + platform) → apply → stations (tekton, intake, delivery, production) → report`.
+`openshift_install.py`, `kind_nodes.py` (install-time parts) and the OpenShift branches in
+`tekton_ci_install.py` move behind the adapters.
+
+### 4.4 Provisioning separated from installation
+
+| Provisioner | Owns | Hands over |
+|---|---|---|
+| `./install.sh cluster kind up` (extracted from `install.py local`) | kind create, workers, `--node-*`, gVisor in node containerd + RuntimeClass `ai-sdlc-offline`, the RWX class `ai-sdlc-shared` (`--shared-storage`), host inotify, the production node containerd mapping | `target` {platform kind, kubeconfig, context, runtimeClass ai-sdlc-offline, sharedStorageClass ai-sdlc-shared} |
+| `deploy/local-sno` (#1595) | VM, network, SNO, LVMS, NFS RWX | `target` {platform openshift, kubeconfig, context, storageClass lvms-vg1, sharedStorageClass nfs-rwx} |
+| `./install.sh openshift prepare` (extracted from `openshift up`) | OLM Pipelines and sandboxed containers, KataConfig/crun, admin Group, installer SA + roles, integrated registry patch, console route prerequisites | `target` + `platform.openshift` completion |
+| beta clusters | external | `target` |
+
+Then `./install.sh install --config installation.json` is the same command on every cluster.
+`openshift up` remains as convenience sugar (`prepare && install && production`), and
+`quickstart` as (`cluster kind up && install`).
+
+---
+
+## 5. Migration plan
+
+These are small, independently mergeable steps, ordered by value and risk. Each step keeps current
+behaviour unless its description says otherwise.
+
+| # | Step | Value | Risk | Notes |
+|---|---|---|---|---|
+| 1 | **Contract tests first** (section 6: T1 render-equivalence, T2 option reachability with an explicit allowlist of today's gaps, T4 defaults parity, T5 DNS single-source as a characterisation test) | Freezes coherence, so later steps are mechanical. Exposes F2 and F4 as named allowlist entries | very low (tests only) | The allowlist starts with today's gaps; each later step deletes entries |
+| 2 | **Option registry** (`install_options.py`) feeding `openshift_up` `PATH_FIELDS`/`BOOLEAN_FLAGS`/`INTEGER_FLAGS`/`INSTALL_FIELDS` and `install_config` field lists. Schema `install` sections checked against it. Close F2: add `repositoryManager.{mode: external, url, credentialFile}`, `tektonCI.{candidatePods, fetchPods, repositories}`, overlay and cache sizes and waits, `deliveryApproval.timeoutHours` to openshift-beta | Closes the H gap for enterprise OpenShift. Future flags reach every surface | low | argparse generation can come later. Start with registry + test |
+| 3 | **Retire dead surfaces:** delete `runtime/k8s/deploy/kustomize/` (move hardening coverage to the chart), fix `runtime/k8s/README.md:181-195`, remove `openshift.route` (`templates/route.yaml`) or document it | Removes a false "equivalent" path and zero-digest and `:latest` manifests | low | Check Makefile `render-k8s/render-openshift` targets |
+| 4 | **Platform values overlays:** `values/base.yaml` + `platforms/{kind,openshift}.yaml`, replacing `--set openshift.enabled=true` (`install.py:1458`, `:2163`). Factor the single helm value-file assembly | The peculiar part becomes a reviewable file. T1 compares base+kind against base+openshift | low (render-identical) | T1 proves zero render diff |
+| 5 | **Unified defaults:** move warm-cache and admission-feedback defaults into the registry so `local`, quickstart and `openshift up` agree (F4) | Same desired state gives the same install | low (no behaviour change) | Done without a behaviour change: converging would alter running installations on re-run, so the differences stay as named registry entries (section 6.4) |
+| 6 | **Generic cluster targeting:** allow `--kubeconfig/--context` for every platform, add `--platform kubernetes` (no OpenShift objects, platform profile `kubernetes`), one ownership-marker format | Unlocks EKS/AKS/GKE and makes kind just a provisioner | medium | Keep the three marker readers for migration |
+| 7 | **Doctor and uninstall adapters for OpenShift** (read-only checks: gateways, CA bundle digest, routes, Tekton; uninstall = `openshift down --installation-only`) | Removes F14. #1596 diagnostics become usable where they matter | medium | Reuse `openshift up status` probes |
+| 8 | **Installation document v2** (`target` / `install` / `platform` / `production`), with v1 readers for local-install and openshift-beta; quickstart writes v2 | One schema | medium | Generated from the registry |
+| 9 | **Extract kind provisioning** (`cluster kind up`): cluster create, node resources, gVisor runtime, shared class. `install` consumes `target` | Clean provisioning/install boundary (F12) | medium-high (largest diff in `install.py`) | Keep `local` as an alias that runs both for one release |
+| 10 | **Extract `openshift prepare`** from `openshift up`. `up` = prepare + install + production | Same boundary on OpenShift | medium | Mostly moves code |
+| 11 | **Platform profile + Tekton CI and intake charts:** replace `openshift_manifests` and `openshift_ci_files` text rewrites with templated values (one DNS and identity helper) | Removes F6 | medium-high (admission policy CEL is security-critical) | T5 + existing admission tests; golden-file the rendered policy before switching |
+| 12 | **Model upstream unification for the intake:** accept the gateway upstream document (HTTPS DNS + CA), or route triage through a model gateway; reuse the installer-owned credential | Removes F9. The private CA works for triage | medium | |
+| 13 | **Production stage:** run it from `install` on every platform (`production.bootstrap`). Read the installation's storage class. Reuse the `ai-sdlc-registry` chart for zot. Move the namespace and modules into a chart. Put the PostgreSQL pins in the image lock | Removes F15 | high (demo-critical path) | Do after 9 and 10 |
+| 14 | **Installer identity on every platform** (TokenRequest SA + least-privilege roles) | Removes F13 | medium | RBAC set already exists for OpenShift |
+| 15 | **Demo stack alignment:** `--kubeconfig/--context`, `--platform kind\|openshift` (with `kubernetes` as an alias), storage class, cluster-UID ownership, platform profile fragments | Removes F16 | low-medium | |
+| 16 | **Lock format unification:** one lock schema with groups (tools, charts, images, OLM), one verifier | Removes F18 | low | |
+
+---
+
+## 6. Contract tests that keep modes coherent
+
+- **T1: Render equivalence (chart).**
+  - Render `helm template` with base + profile + lock for `platforms/kind.yaml` and for
+    `platforms/openshift.yaml`, for each profile × {console, delivery, tekton, repository manager}.
+  - Normalise both renderings and diff them per object.
+  - Assert that every difference is in an **allowlist**:
+    - NetworkPolicy DNS egress peer and port;
+    - `securityContext.runAsUser|runAsGroup|fsGroup`;
+    - SCC RoleBindings (`openshift.yaml`);
+    - console oauth-proxy container, Route, service-ca annotations and volumes;
+    - `AI_SDLC_PLATFORM` env;
+    - the delivery registry `internal` mode objects;
+    - ingress policy-group selectors.
+  - Any other difference fails. A new template that forgets the platform profile, or an unintended
+    platform-only feature, shows up as an unexplained diff.
+  - Empty containers are compared as values, so an OpenShift-only `- {}` rule (allow all) or an empty
+    `ingress: []` differs from an absent one.
+  - Limit: a diff cannot see a template that hard-codes the same value in both modes. A template that
+    pins `runAsUser` identically on kind and OpenShift, bypassing the platform profile, renders no
+    difference. A dedicated check covers that case: every `runAsUser`/`runAsGroup` in the OpenShift
+    rendering must be a reviewed pin (`OPENSHIFT_PINNED_IDENTITIES`).
+- **T2: Option reachability.**
+  - For every option in the registry: if it is valid on platform P and is not marked
+    `provisioning`/`credential-rotation`/`host`, it must be expressible in the installation document for
+    P, and `installer_args(doc)` must emit it.
+  - Explicit allowlist entries carry a reason. Today's F2 gaps start as entries and are removed by
+    step 2.
+- **T3: Schema = registry.** Both JSON schemas' `install` properties (and v2) equal the registry's keys,
+  types and bounds. This replaces `test_openshift_up_install.py:634`.
+- **T4: Defaults parity.** For a fixed minimal desired state, the effective option set computed via
+  `local --config`, quickstart and `openshift up --plan` is identical except for allowlisted
+  platform-specific options.
+- **T5: Single-source platform rules.** The DNS egress rule, identity stripping and RuntimeClass
+  admission rendered by every renderer (runtime chart, CI chart, intake, demo stack, production) for
+  OpenShift equal one canonical fragment from the platform profile. During migration, assert that the
+  Helm helper output equals the regex rewrite output.
+- **T6: Single pin.** Every image digest and tool version appears in exactly one lock. Grep the
+  templates, Ansible defaults and Python constants for `@sha256:` outside the locks (catches the zot and
+  PostgreSQL duplicates).
+- **T7: Provisioning boundary.** Static test: the `install` code path (adapter `connect` onwards) never
+  calls `kind create`, never applies OLM `Subscription`/`KataConfig`/`RuntimeClass`, and never writes to
+  node containerd. Only provisioners may.
+- **T8: Feature-per-platform matrix.** A table test lists each feature (doctor, uninstall, installer
+  identity, production bootstrap, CA bundle, external repository manager, shared storage) × platform
+  with `supported` or `n/a: <platform reason>`. A missing cell or an "unsupported" entry without a
+  reason fails.
+- **T9: New chart value rule.** Any new key in `values.schema.json` must be settable through the
+  registry, or be marked `derived` with the function that sets it. This prevents chart-only knobs such
+  as the removed `openshift.route`.
+
+### 6.1 Step 1 as implemented
+
+`tools/test_install_modes_contract.py` implements T1, T2, T4 and T5 against today's code, before the option
+registry and the platform overlays exist. Every allowlist entry carries a one-line reason, and an entry
+that no longer matches anything fails, so each later step deletes the entries it resolves.
+
+- **T1** renders the runtime chart through the installer's own `install.py plan`: its value files
+  (since step 4 the platform overlay replaces its `--set openshift.enabled=true`) and its preview values. The OpenShift side uses the flags that
+  `openshift_up.installer_args` derives from an openshift-beta configuration. The kind side uses the same
+  flags without the OpenShift-only ones (`KIND_EQUIVALENT`). The four scenarios are maintenance, delivery,
+  delivery with the console Route, and the dependency stations. Differences are compared per object and
+  per field (`RENDER_FIELDS`, `OPENSHIFT_ONLY_OBJECTS`); an empty dict or list counts as a field value.
+  The OpenShift rendering may pin `runAsUser`/`runAsGroup` only where `OPENSHIFT_PINNED_IDENTITIES` names
+  the reason: PostgreSQL (uid 70), the model-gateway sidecar and, as a named gap, the verifier pod.
+- **T2** reads the options from `install.py`'s own parser and compares them with what each surface can
+  emit:
+  - `install_config` for every LocalInstallation field;
+  - `installer_args` for every openshift-beta `install`, `console.route` and `storage` field;
+  - quickstart's `install.json` plus `cli_options`.
+
+  The fixtures must set every property each schema declares, nested object properties included (for
+  example `dependencyCacheWarm.enabled` or `repositoryManager.egressCIDRs`), so a new field is exercised.
+  The fixtures are also validated against the JSON schemas with `jsonschema`, which
+  `tools/quality-requirements.txt` installs in the installer workflow; without it, that one test skips.
+  Today's gaps are named per surface in `UNREACHABLE`.
+- **T4** captures the effective option namespace of `install.py` for one desired installation, through
+  `local --config`, quickstart (`collect`, `installation`, `cli_options`) and `openshift up`
+  (`installer_args`). Since step 5 the only accepted differences are the named entries in
+  `install_options.ENTRY_DEFAULTS` (section 6.4); there is no test-side allowlist.
+- **T5** extracts the rule from each producer as data and requires them to agree, together with the
+  constants of `openshift_admission`. It also scans the repository (tests and prose excluded) for any
+  other file that names the OpenShift DNS peer.
+
+T1 and the Helm producer of T5 need `helm`. The installer workflow sets
+`AI_SDLC_INSTALL_MODES_REQUIRE_RENDER=1`, so a missing `helm` fails there instead of skipping. The
+inventory-remediation and ansible workflows run T5 when the demo stack or the production role changes.
+
+### 6.2 Step 2 as implemented
+
+`tools/install_options.py` is the option registry, as data. Each entry holds one `install.py` option:
+its flag, kind (`flag`, `int`, `str`, `path`, `choice`, `list`) and argparse default, and how each
+surface expresses it. That is its LocalInstallation field, its openshift-beta path, and its quickstart
+answer. For `openshift up` it also records whether the flag is derived mechanically from one `install`
+field (`generic`), whether it goes to `local` only and never to the offline plan (`local_only`), and the
+integer range up checks.
+
+- **Derived from the registry:** `install_config`'s field-to-option mapping, its optional fields and
+  its non-string fields; `openshift_up`'s `PATH_FIELDS`, `BOOLEAN_FLAGS`, `INTEGER_FLAGS`,
+  `STRING_FLAGS`, `LIST_FLAGS`, `INTEGER_BOUNDS`, `INSTALL_FIELDS` and `LOCAL_ONLY`. A new generic
+  `install` field therefore needs only a registry entry plus its schema property. The nested objects
+  (`repositoryManager`, `deliveryRegistry`, `externalReviewRepair`, `dependencyCacheWarm`,
+  `vulnerabilityIntake`) keep their hand-written translation, and the registry names the path of each of
+  their options.
+- **Checked against the registry (T3):** `install.py`'s parser (the same flags, kinds, defaults and
+  destinations); both schemas' properties; the integer bounds, size and user grammars against the
+  installer modules' constants; and the quickstart answers. T2 also requires that the registry declares
+  exactly what each surface reaches.
+- **Not generated yet:** argparse (with its help texts) and the JSON schemas. This is the smallest step
+  that makes the registry authoritative: a drift in either direction fails a test. Generating them can
+  follow without changing the registry's shape.
+- **F2 closed on OpenShift:** every installer option without a platform reason is now an openshift-beta
+  field. `repositoryManager` takes `mode: external` with `url`, `credentialFile` (local only) and
+  `egressCIDRs`. The flat fields are `tektonCICandidatePods`, `tektonCIFetchPods`,
+  `tektonCIRepositories`, `tektonCIPipelinesOperatorUser`, `dependencyOverlaySize`,
+  `dependencyOverlayWait`, `dependencyCacheAutoSize`, `dependencyCacheAutoWait`,
+  `deliveryApprovalTimeoutHours`, `deliveryImages` and `consoleImages`. They are flat because
+  `tektonCI`, `dependencyOverlay`, `dependencyCacheAuto` and `deliveryApproval` are already booleans in
+  v1; the v2 document (step 8) can nest them. Each one requires the feature it refines (`REFINES`), and
+  is checked before anything runs. The installer's offline plan then validates the derived flags.
+- **Behaviour:** existing configurations derive the same flags with the same values, and defaults are
+  unchanged (step 5 unifies them). The order of the generic switches and paths in the installer argv now
+  follows the registry, which is `install.py`'s argparse order. The Nexus EULA notice in the plan is shown
+  for `mode: nexus` only.
+
+### 6.3 Step 4 as implemented
+
+- **Overlays:** `runtime/k8s/deploy/local/platforms/{kind,konflux,openshift}.yaml`, one per `--platform`
+  choice, next to `values.yaml` and `profiles/`. Only `openshift.yaml` sets a value
+  (`openshift.enabled: true`). `kind.yaml` and `konflux.yaml` are empty on purpose, since kind and Konflux
+  run the chart defaults. The base keeps its path, `deploy/local/values.yaml`. Moving it to
+  `deploy/values/base.yaml` (section 4.2) is a rename that can follow without a render change. The
+  other keys section 4.2 plans for the overlay (DNS peer, identity mode, console exposure) are deferred
+  to step 11: today they are chart conditionals on `openshift.enabled` and generated values, and they move
+  into the overlay with the shared platform profile.
+- **One value-file list:** `install.chart_value_files(platform, profile, images)` returns the base, the
+  profile, the platform overlay and the image lock, in that order; generated values follow them. Every
+  path that renders or installs the runtime chart uses it: `install.py plan` (the preview) and `local`,
+  so quickstart and `openshift up`, which run `install.py`, use it too, as do the kind verification
+  installers (`verify_publication_install`, `verify_review_install`). The Konflux prepared configuration
+  merges the overlay into its recorded `localValues`. The overlay is empty there, so its request digest
+  is unchanged. No installer path sets `openshift.enabled` outside the overlay, and
+  `install.generated_values` refuses generated values (the plan preview, local's values) that set an
+  overlay key.
+- **Render-identical:** every T1 scenario, kind and OpenShift, every profile on kind and OpenShift, and
+  the Konflux maintenance plan render byte-identical `helm template` output before and after.
+- **Recorded installations:** `helm get values` returns the same supplied values for
+  `-f platforms/openshift.yaml` as for `--set openshift.enabled=true`, and the empty kind and Konflux
+  overlays add nothing. The upgrade and preparation tools re-render from those values alone
+  (`bootstrap_prepare`, `runtime_upgrade_pause`, `initial_activation`). A release installed with the old
+  `--set` therefore re-renders identically, and upgrading it with the overlay records the same values.
+- **Tests:** `PlatformOverlayTests` in `tools/test_install_modes_contract.py` checks:
+  - one overlay per platform choice, with exactly the reviewed values;
+  - no profile, image lock or generated `local` value sets an overlay key;
+  - no installer source sets `openshift.enabled` in code;
+  - plan and local pass the shared list, and no `--set`;
+  - the regression: for every scenario, the old `--set` recorded-values shape equals the new one, and
+    rendering it alone equals the installer's render.
+
+### 6.4 Step 5 as implemented
+
+Each registry entry now carries `value`: the one effective default, which the installer applies when the
+option is absent. It is the argparse default where argparse has one. Otherwise the installer module
+applies it, and T3 compares the two (`test_each_option_has_one_default_the_installer_applies`).
+
+- **Derived from the registry:** `install.py`'s own defaults (`MAIN_DEFAULTS`: platform, cluster,
+  provider, image lock, repository, environment, profile); `openshift_up`'s `BOOLEAN_DEFAULTS`,
+  `ENVIRONMENT`, `GITHUB_AUTH` and warm-cache defaults; and quickstart's `DEFAULT_ENVIRONMENT` and
+  delivery-profile answers.
+- **Named differences:** a front door that defaults differently does so only through
+  `install_options.ENTRY_DEFAULTS`, which records the value, the condition and the reason. A platform does
+  so only through `PLATFORM_DEFAULTS`. T4 no longer has an allowlist. A difference that no entry explains
+  fails, and each entry is checked against what its front door derives.
+
+  | Option | Default | Differs at | Why it stays |
+  |---|---|---|---|
+  | `--admission-feedback` | off | quickstart (delivery), `openshift up`: on with publication | On a re-run, raw `local` would start commenting and require issue write on the existing publication credential |
+  | `--flow-console` | off | quickstart (delivery): on | On a re-run it would add a Deployment, a database role and console image pins |
+  | `--github-auth` | `none` | quickstart (delivery): `gh-cli` | A re-run would start reading a host credential it did not use before |
+  | `--images` | the committed lock | quickstart: the checkout's signed lock (#1123) | Computed by `checkout_images` |
+  | `--dependency-cache-warm-seconds` | off | `openshift up` with `dependencyCacheAuto`: 1800 | A re-run of `local` would request a fill and wait up to 30 minutes it did not before |
+  | `--generation-tool-seconds` | 300 | `--platform openshift` with a kata RuntimeClass: 600 | A Kata VM build_test takes 4-5 minutes (#1194) |
+
+- **Schemas:** the optional, non-path, non-switch fields of both schemas declare the registry default as
+  their JSON Schema `default` annotation (for openshift-beta, the `openshift up` entry default). The
+  openshift-beta bounds, grammars and length caps are the installer's own constants. Generation seconds,
+  steps and answer tokens use 600-1800, 24-64 and 4096-8192 instead of 1-100000. CI repositories are
+  lowercase (`tekton_ci_install.REPOSITORY`). The Pipelines operator user cap is 339, which is the longest
+  user the grammar admits, instead of 253. Values outside these limits were already refused by the
+  installer's plan. `openshift up` now refuses them earlier, before anything runs.
+- **Pinned:** `openshift_up.LOCAL_ONLY` is tested as an exact set.
+
+### 6.5 Option scope and the rotation variant (#1640)
+
+Each registry entry declares a `scope`: `installation` for what the installation is (cluster, profile,
+environment, stations, credentials, budgets), or `repository` for what binds it to the repository it
+serves. A repository rotation (epic #1639) keeps every `installation` option and rebinds or drops the
+`repository` ones.
+
+- **Shared base:** `install_rotation.rotation_variant(options, target, manifest)` works on registry
+  flags. It loads the target's project manifest with `project_install.load`, so the manifest must belong
+  to the target. It then binds `--repository` and `--project-manifest` to the target, and sets
+  `--tekton-ci-repository` to the target alone when it is configured. Every other `repository` option
+  is kept or dropped by one rule in `install_rotation.RULES`, using the installer's own manifest checks:
+  - delivery options need a `delivery` section (`project_install.has_delivery`);
+  - the dependency overlay needs `verification.dependencies.overlayPath`;
+  - the cache fill and its warm run need `verification.dependencies` and `tekton.modules`;
+  - the generator tool budget is always kept as configured (#1689): the installer never lets a run change an
+    installed budget, so it stays installed for a target whose manifest has no `tekton.tools`, and that target's
+    generations are offered no tool (the installer accepts the budget without `tekton.tools` only in a rotation's
+    `--rotation-intent` run);
+  - the vulnerability intake and external review repair are always dropped.
+
+  A build bundle is refused. The derivation applies nothing; the audited rebind is `repository rotate`
+  (#1643).
+- **Immutable options (#1689):** `candidate_install.INSTALLED_BOUNDS` (with `RUNTIME_CLASS_BOUND`) is the one
+  table of what no installer run changes in an installed execution configuration: the generation steps, time and
+  answer-token bounds, the model service, the generator tool budget, the model budget and the sandbox RuntimeClass,
+  each with the options that select it and the installer's refusal. `require_unchanged_tool_budget` checks that table.
+  A rule that would drop one of its options fails the module check, because each must be in a `keep` rule or be
+  `installation`-scoped. `ImmutableOptionContractTests` derives the refusals from the installer guard, so the two
+  cannot drift.
+- **Thin overlays:** `install_config.rotation_variant(config, target, manifest)` returns the
+  LocalInstallation document, and `openshift_up.rotation_variant(config, target, manifest)` returns the
+  openshift-beta configuration. The OpenShift overlay changes only the `install` section and removes
+  each dropped top-level field whole. It never touches `production.*`, and it does not re-run up's
+  production-role cross-checks, because a rotation never runs that role. Its result is the input of
+  `installer_args`.
+- **Tests:** T3 requires a scope on every entry and freezes the `repository` set. It also requires one
+  scope per top-level `install` field, and that each `repository` option is in exactly one rotation rule.
+  `RotationVariantParityTests` (T4) rotates one installation through both front doors and compares the
+  effective installer options. `tools/test_install_rotation.py` covers the go and python evaluation
+  variants.
+
+### 6.6 Repository drain (#1642)
+
+Before a rotation rebinds the installation, the departing repository is drained
+([merge controller: repository quiescence and drain](../operations/merge-controller.md#repository-quiescence-and-drain)).
+
+- **Shared base:** `install_repository_drain.drain(values, apply, inspect, repository, ...)` derives the
+  drain values from the installation's own chart values (only `runtime.intakePaused` changes, a setting the
+  shared chart already has), polls the migrator's `inspect-repository-quiescence` report within a bounded
+  timeout, and restores the original values when it times out or fails (`IntakeRestoreFailed` if that
+  restore fails too). A permanent refusal (`InspectionDenied`) stops it at once; an unavailable inspection
+  (`InspectionUnavailable`) carries one reason class of `REASONS` (#1686), and a timeout names them with counts.
+- **Thin overlays:** each front door supplies `apply` (upgrade its runtime release to given values) and
+  `inspect` (run the migrator with the database connection on stdin). `repository rotate` (#1643) wires them;
+  no chart or schema change is per platform.
+- **Tests:** `tools/test_install_repository_drain.py` reads the report classes from the Go source it decodes.
+
+### 6.7 Repository rotate (#1643, #1644)
+
+`./install.sh repository rotate --config LOCAL.json --to OWNER/NAME --project-manifest F` and
+`./install.sh openshift repository rotate --config FILE --to OWNER/NAME --project-manifest F` re-point one
+installation at another repository, with `--plan` (read-only, deterministic) and then `--confirm <plan digest>`.
+`--restore` (instead of `--to` and `--project-manifest`) returns to the recorded home binding byte for byte, or
+refuses; a plain `--to <home>` is refused with that pointer. `./install.sh repository status --config LOCAL.json`
+and `./install.sh openshift repository status --config FILE` show the bound repository and its history.
+
+- **Shared base:** `tools/install_repository_rotate.py` runs every phase and every refusal. Each phase is recorded
+  in the intent file `<state>/repository-rotation.json` before the next starts. An interrupted rotation refuses a
+  new one, and every command that changes the installation, until `--resume --confirm <its digest>`. Those
+  commands (`install.py` `COMMAND_EFFECTS` WRITES: `local`, `credentials`, `sandbox`, `uninstall`,
+  `runtime-upgrade` and the other cluster writers) also hold the same lock (`<state>/repository-rotation.lock`)
+  for their whole run, so a rotation and such a command never overlap; `openshift up|down|bridge-sync` refuse an
+  interrupted rotation too, before and again inside their session lock. `eval` refuses an interrupted rotation
+  before every phase, and its cluster role before it deletes a cluster. A rotation also holds the evaluation
+  kit's cluster lock (`<state>/eval-kit.lock`) for its whole run, so an evaluation run (its recreate included)
+  and a rotation never overlap; the installer run the kit starts does not take it. A test keeps the table complete over every
+  command. Before every phase after phase 3,
+  including on `--resume`, the rotation re-verifies that each credential still names the target, the planned
+  account and the resourceVersion phase 3 left. Phase 3 re-scopes only a credential of the account the plan
+  recorded, at the resourceVersion the snapshot recorded.
+  The plan refuses a profile other than `verification` (a project manifest needs it) and a built-in reference home
+  (`os-santiago/homedir`, `os-santiago/saferus`, which have no manifest to rotate back to). The local overlay also
+  checks the variant against the installer's own contract (`install_config.load`) before any effect; the OpenShift
+  overlay checks it against up's validation (without the production role), the model requirement and
+  `installer_args`, reading its configuration once.
+  Before any effect, the plan also compares the variant with what the installer treats as immutable (#1689). It
+  refuses `immutable-option-dropped` when the variant drops, adds or changes such an option compared with the
+  configuration. It refuses `installed-bound-differs` when the live execution ConfigMap holds a different value
+  than the installer run would select (`candidate_install.installed_bound_differences`). The selected values are
+  rendered by the installer's own functions (`budget_config`, `upstream_budget` over the model upstream document,
+  `set_tool_budget`) and compared field by field as the installer guard compares them. The options compared are
+  the run's effective arguments: the variant's, plus the immutable options passed through as installer arguments
+  (a local `-- --model-upstream F`). A model upstream document edited since the installation is therefore refused
+  here, not in phase 4. An omitted tool window on a Kata sandbox is checked in the installer's order: the computed
+  default's room first, then the recorded window. Phase 0 runs the same check again, and so does every `--resume`
+  whose installer run is still to come (phase 0 done, phase 5 not), so a mismatch stops the rotation before phase 3
+  re-scopes the credentials. After the installer run, no phase runs the installer again, so a resume is not
+  rechecked and an applied rotation is never stranded. Other installer-run refusals (storage class, model credential, image lock) still surface in
+  phase 4; the installer has no effect-free preflight mode for them yet, and the storage-class keep refusals are
+  not in the table.
+  - Phase 0 (validate) changes nothing in the cluster. It checks the target name strictly and against the allowlist:
+    the recorded home repository (`<state>/repository-home.json`, written once from the served repository) or
+    `<home owner>/ai-sdlc-eval-*`. No input widens it. It refuses a source-reader Secret of another repository and
+    re-checks the same gh account against the target: the stored token's account must have write access, and the
+    ambient `gh` must be that account. It reconciles the target's ruleset into the target's own receipt
+    (`<state>/merge-protection/<owner>__<name>.json`; the first repository keeps `merge-protection.json`) and fills
+    `merge.rulesetID` in a private copy of the manifest.
+  - Phase 1 (snapshot) writes `<state>/repository-bindings/<owner>__<name>.json`. It holds the policy and its
+    digest, the installed project manifest and intake configuration (public documents) with their digests, the
+    merge receipt, and credential references (name, resourceVersion, repository, account). It holds no Secret
+    value.
+  - Phase 2 drains through §6.6. The front door maps the migrator's refusal suffix to a reason class
+    (`: maintenance-identity` and `: invalid-request` to `InspectionDenied`), a failed database forward to
+    `port-forward-failed` with kubectl's error class, and never shows the migrator's stderr. The plan runs the same
+    inspection once, read-only, and refuses with its reason before any effect (#1686). On OpenShift the confirmed
+    rotation forwards the database as the installer identity, which holds `pods/portforward` only on
+    `ai-sdlc-postgres-0` in `ai-sdlc-runtime`; `InstallerIdentityContractTests` maps every cluster call of a
+    rotation, a restore and an abandon to its verb, resource and name and checks the installer's rules grant it.
+  - Phase 3 re-scopes both GitHub credentials through `github_client.rescope`, the only path that changes a
+    credential's repository. A test keeps the rotation its only caller. It also checks the target's merge receipt.
+  - Phases 4 and 5 run the front door's own installer on the variant with the internal `--rotation-intent`.
+    `configure_identities` accepts only the change the intent names: the repository from source to target, and the
+    project binding to the filled manifest. Keys are kept, and an environment change is refused. Helm keeps intake
+    paused. The migrator's `record-repository-connection` then writes the `repository_connections` row from the
+    installed policy and intake documents, and the authority ConfigMap gets the `ai-sdlc.io/served-repository`
+    annotation.
+  - Phase 6 (disconnect, only when the departing repository is not the home one) runs the migrator's
+    `disconnect-repository` with the departing binding phase 1 recorded: `store.DisconnectRepository` ends its
+    remaining work terminally and records `disconnected`. It is refused while the departing repository is still
+    the newest connection (`: served`) or has work in flight again (`: busy`); both stop the rotation resumably.
+    Leaving home disconnects nothing.
+  - Phase 7 checks the served revision and the rollout, then resumes intake if the drain paused it.
+- **Abandon (#1686):** `repository rotate --abandon --confirm <intent digest>` (both front doors) archives an
+  interrupted rotation that changed nothing durable: interrupted at validate, snapshot or drain, with only validate
+  and snapshot completed. It refuses unless the live installation equals the snapshot (release values and their
+  intake setting, policy, intake configuration, credential resourceVersions, intake not scaled down), or, without a
+  snapshot, the planned policy. It reads the cluster only (no migrator, no Helm upgrade, no gh; on OpenShift as the
+  operator credential, no installer session), writes the intent with what it checked to
+  `<state>/repository-rotations-abandoned/<digest>-<attempt start>.json` (one audit record per attempt; an abandon interrupted after writing it finishes on retry; never a restore source) and removes the
+  intent, which releases the write block. Phase 0's target ruleset reconciliation and home record stay.
+- **Restore (#1644):** the home binding is the file the rotation that left home recorded, checked against that
+  rotation's archived intent (`<state>/repository-rotations/<digest>.json`). The policy keeps its keys, environment
+  and version from the live one and derives grants, autonomy and freeze from the configuration, and the intake
+  configuration follows the repository and the credentials' account. So the plan refuses a configuration or
+  installer arguments other than those the installation left home with, keys, environment or version that differ
+  from the binding, and an intake configuration it predicts would differ. Before Helm runs, the installer run
+  refuses a policy (`Rotation.identities`), intake configuration or project manifest (`Rotation.release`) that is
+  not byte-identical to the binding; the project ConfigMap name follows the manifest digest, so it is the same
+  name. The home intake cursor for the restored configuration must exist (the migrator's read-only
+  `inspect-repository-binding`): the plan checks it, and phase 7 checks it again before intake resumes, so a
+  missing cursor never lets intake rescan the home repository from the start (it stays paused, and is paused
+  again if the cursor is found missing after intake resumed or on a resumed verify). Phase 7 also
+  checks the live bytes, and after intake resumes waits up to 600 s for the home repository's configuration
+  strandings to clear; a timeout stops the rotation resumably. A→B→A gives the same policy.json
+  digest, intake digest and project ConfigMap name, and B's work is terminal.
+- **Status and the early refusal:** a finished rotation writes `<state>/repository-served.json` with the cluster
+  UID. A later installer run (any WRITES command, and `openshift up` inside its session lock before prerequisites)
+  for another repository is refused before any effect, with `--restore` as the way home. A record of another
+  cluster (the cluster was recreated, so its ownership record is gone or names another UID) is ignored with a
+  note. Without a record there is no early refusal; `configure_identities`' scope check still refuses another
+  repository than the installed policy's, later in the run.
+- **Intents written before #1644:** their plan names no phases, or (the shape #1678 wrote) names the seven phases
+  validate..verify for a rotation whose source is not the home repository (a current plan names the
+  disconnect there). They resume with the phases their rotation needs
+  now: one leaving an evaluation repository still disconnects it, also when it was interrupted before verify. `repository status` reports the served repository, the recorded home, an interrupted rotation, the
+  newest finished rotations, and the database's newest connection records with the served repository's intake
+  cursor and strandings; `./install.sh status` and `openshift status` include the local part.
+- **Intents written before #1689:** their plan drops `--generation-tool-calls` and `--generation-tool-seconds` for a
+  target without `tekton.tools`, so the installer refused phase 4 after phase 3 had re-scoped the credentials, and
+  `--abandon` does not apply. Such an intent resumes with its own token: `repository rotate --to B
+  --project-manifest F --resume --confirm <its full 64-character plan digest>` (the same inputs and drain flags as
+  its plan; `openshift repository rotate --config FILE ...` on OpenShift). An interrupted rotation is never
+  re-planned, so its plan and digest stay as confirmed. Before any phase runs, the resume corrects only its
+  variant. Every immutable option the plan dropped is restored with the configuration's value (the configuration
+  digest is the plan's). The variant document is derived again from the validated manifest, which must be
+  unchanged, and must equal the plan with those options restored. The live installation is checked against it.
+  The correction is recorded in the intent as `variantCorrection`, with the previous variant digest. The correction
+  is deterministic, so a crash part-way is corrected again on the next resume. The fixed derivation gives a new
+  plan, and so a new `--confirm` token, for the same inputs: a new rotation is planned again with `--plan`.
+- **Home-only options:** the vulnerability intake and external review options are dropped for every target but
+  the recorded home; back home (`--restore`) they are kept, so the restored policy is the recorded one.
+- **Delivery never crosses repositories:** `install_rotation.rotation_variant(..., home)` drops every delivery
+  option (approval, registry and its push secret, images) for any target other than the recorded home, whatever the
+  target manifest declares. Back home, delivery enabled with a manifest that has no delivery section is refused.
+  `--production-url` is installation-scoped and travels with `production.*`, which a rotation never touches. It is
+  only the console's link.
+- **Thin overlays:** the local overlay (`install_repository_rotate.local_adapter`) reads the LocalInstallation
+  document. It accepts only the installer arguments the document cannot express (`-- --tekton-ci --github-auth
+  gh-cli ...`), and they go into the plan. The OpenShift overlay (`openshift_up.repository_rotate`) reads the
+  openshift-beta configuration. It runs `installer_args` of `openshift_up.rotation_variant` through the
+  installer-identity session when one is configured, and never runs up's production phase.
+- **What keeps running:** the plan's `residual` lists what a dropped option leaves installed. For example, the
+  vulnerability intake keeps filing issues in the home repository, and they wait for the return home. External
+  review and delivery are chart-rendered, so the upgrade removes them.
+- **Tests:** `tools/test_install_repository_rotate.py` runs every phase against stubbed kubectl, helm, podman and
+  gh. It covers each refusal, the happy path, A→B→A and B→C→A restores, a crash and resume at each phase of a
+  rotation and of a restore, a canary sentinel that never reaches an output, argument or state file, and the plan's
+  determinism. The migrator's two commands run against a real database in
+  `runtime/k8s/components/migrator/cmd/repository_disconnect_test.go`; the live A→B→A run is #1645.
+
+---
+
+## 7. Impact on the in-flight PRs (2026-12-21)
+
+### #1596: model upstream private CA (`feat/model-upstream-private-ca`)
+
+**Verdict: follows the principle. Mergeable, with small changes recommended.**
+
+It is done the right way:
+- one chart value (`modelGateway.upstream.caBundle`, rendered as a ConfigMap mounted only into the model
+  gateways, with a rollout checksum);
+- one installer flag (`--model-upstream-ca-file`), validated before any effect in the shared `install.py`
+  path for kind and OpenShift alike;
+- the OpenShift config gets a 1:1 path field (`install.modelUpstreamCaFile`, added to `PATH_FIELDS`).
+
+One change reaches every mode.
+
+Before merge (small):
+1. State the scope in the docs, and ideally refuse the combination of `--vulnerability-intake` with a
+   model triage upstream and a CA file. The intake triage has its own upstream grammar (literal /32 only,
+   `vulnerability_intake_install.py:112-126`) and Secret, so it neither honours the CA nor can reach the
+   HTTPS DNS endpoint the CA is for. Track the unification as a follow-up (step 12), rather than letting
+   users assume coverage.
+2. The doctor change is fine but only runs on kind (`install_doctor.py:520-523`). Since #1594's use
+   case is OpenShift (local SNO over VPN), say so in `docs/operations/doctor.md`, or point OpenShift
+   users to `openshift up status` and the gateway termination message. Follow-up: step 7.
+3. Make sure `model_upstream_runtime_upgrade.py:361-385` (the second writer of `modelGateway`) cannot
+   silently drop a recorded `caBundle`. Either refuse when the installation records `modelUpstreamCA`,
+   or carry it.
+
+Optional:
+- add `--ca-file` passthrough to `install.sh model-upstream` presets (`openai-compatible`) so quickstart
+  users get it;
+- when the option registry (step 2) lands, the new option should be its first entry, so that T2 and T3
+  cover it.
+
+### #1595: local Single Node OpenShift (`feat/local-sno`)
+
+**Verdict: architecturally on the right side, because it is pure cluster provisioning, separate from
+the ai-sdlc install, and does not fork the installer. A few coherence gaps should be closed before
+merge.**
+
+It changes no chart, installer or config, and its output is meant to be consumed by
+`./install.sh openshift up`. That matches the target (section 4.4).
+
+Before merge:
+1. **A coded hand-off instead of prose.** Have `status` (or `up` on success) emit the `target` fragment
+   an `openshift-beta.json` needs: `kubeconfig`, `context`, `storage.storageClass: lvms-vg1`,
+   `storage.sharedStorageClass: nfs-rwx`, and a sandbox choice (kata if nested virtualization is
+   available, else crun). Alternatively, commit `examples/openshift-local-sno.json`. Otherwise every
+   user re-types the storage class names, which the principle says should be shared (`docs/operations/local-sno.md`
+   as added by the PR, lines 200-203).
+2. **OLM code reuse.** LVMS is subscribed through a second, hand-written Subscription and CSV wait. `openshift up` already has these, with optional `startingCSV` and Manual approval (`openshift_up.py:134-141`, F17). Reuse those helpers, or at least expose the same `startingCSV` and approval options and pin the LVMS CSV in `versions.lock.json`, so that both tools reproduce the same cluster the same way.
+3. **State location and privilege.** The kubeconfig is kept at
+   `/root/.config/ai-sdlc/local-sno/kubeconfig` (0600, root). `openshift up` normally runs as the
+   operator user, which forces `sudo` for the installer or a manual copy. Either write a copy readable
+   by the invoking user (`SUDO_USER`), or document `openshift up` under sudo explicitly. Do not leave it
+   as a manual step.
+4. **Lock format.** `ai-sdlc.local-sno-lock/v1` adds a fifth lock format and verifier (F18). Acceptable
+   now. Note it for step 16, or reuse the `install-tools.lock.json` download and verify helper for
+   `oc`/`openshift-install`.
+
+Non-blocking:
+- Name the provisioner consistently with the future `cluster <kind|sno> up` verbs (for example a later
+  `./install.sh cluster sno up` alias).
+- The manifests built as Python dicts are fine for provisioning-only objects, but should not grow into
+  ai-sdlc runtime objects.
+
+---
+
+## Appendix: key file references
+
+- Installer: `tools/install.py` (dispatch `:984-1052`, options `:1055-1149`, validation `:1151-1440`,
+  helm `:1455-1458` and `:2155-2165`).
+- OpenShift wrapper: `tools/openshift_up.py` (doc `:1-60`, mappings `:214-285`, `installer_args`
+  `:1524-1588`, `up` `:3866`).
+- Config: `tools/install_config.py:17-138`, `spec/local-install.schema.json`,
+  `spec/openshift-beta.schema.json`.
+- Platform rewrites: `tools/openshift_manifests.py`, `tools/tekton_ci_install.py:688-828`,
+  `tools/vulnerability_intake_install.py:80-126`.
+- Chart: `runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/{values.yaml:397-414, templates/_helpers.tpl:126-133, templates/openshift.yaml}` (`templates/route.yaml` removed in step 3).
+- Legacy Kustomize: `runtime/k8s/deploy/kustomize/**` (removed in step 3).
+- Production role: `deploy/ansible/local-evaluation/roles/production/{defaults/main.yml:21,67,137-142, tasks/main.yml:18-63, templates/*.j2, files/*.sh}`.
+- Demo stack: `deploy/inventory-remediation/**`, `tools/inventory_remediation_install.py:49-52,964-1000`.
+- Cluster targeting: `tools/openshift_install.py:18-35`.
+- Doctor and uninstall: `tools/install_doctor.py:520-523`, `tools/install_uninstall.py:1-11`.

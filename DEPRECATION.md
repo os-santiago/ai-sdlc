@@ -12,8 +12,9 @@ The final preserved implementation is the annotated Git tag
 ## Replacement
 
 `runtime/k8s/` is the sole supported execution runtime. It uses the portable
-contracts under `spec/` and is deployed through its Kustomize or Helm
-surfaces.
+contracts under `spec/` and is deployed through its Helm chart
+(`runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime`), which `./install.sh` drives
+on every platform.
 
 ## Migration boundary
 

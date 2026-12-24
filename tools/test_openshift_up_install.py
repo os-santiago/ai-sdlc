@@ -14,6 +14,7 @@ from unittest.mock import patch
 import install
 import openshift_install
 import openshift_up as up
+import install_stranding_preflight
 import tekton_ci_install
 
 EXAMPLE = install.ROOT / 'examples/openshift-beta.json'
@@ -182,6 +183,9 @@ class FakeCluster:
         if pipelines_ready:
             self.add({'kind': 'CustomResourceDefinition', 'metadata': {'name': 'pipelines.tekton.dev'}}, resource=CRD)
         self.now = 0.0
+        # The release manager's stranding inspection (#1674): each kubectl
+        # exec, and its answer (None: the exec is not expected).
+        self.execs, self.exec_result = [], None
 
     # helpers
     def add(self, item, resource=None):
@@ -340,6 +344,15 @@ class FakeCluster:
             namespace = args[args.index('-n') + 1]
             return completed(json.dumps({'metadata': {'name': 'default', 'namespace': namespace}})
                              if self.find('namespaces', namespace) else '')
+        if verb == 'exec':
+            # Only into a ready release manager pod whose image answers.
+            assert args[1] == '-n' and args[3].startswith('pod/') and args[4:7] == ['-c', 'release-manager', '--'], args
+            pod = self.find('pods', args[3][4:], args[2])
+            assert pod and pod['metadata']['annotations'].get(install_stranding_preflight.MARKER) == 'v1', args
+            assert args[7:9] == ['/component', 'inspect-stranding-candidates'] and kwargs.get('timeout'), args
+            self.execs.append(args[9:])
+            assert self.exec_result is not None, 'unexpected exec ' + ' '.join(args)
+            return self.exec_result
         if verb == 'logs':
             assert self.find('pods', args[3], args[2]), args
             return completed(self.resolver_output)
@@ -1404,11 +1417,11 @@ class StrandingGuardTests(Base):
         message = str(refused.exception)
         for text in ('#7 (issue #5)', '#9 (issue #8)', '--accept-stranding', 'Nothing was changed', 'stranded-publications'):
             self.assertIn(text, message)
-        # Refused before anything ran (before the operator credential
-        # bootstrap and the installer's validation too): no cluster write,
-        # no installer call; GitHub was read once.
+        # Refused before any change: no cluster write, and no installer call
+        # but its read-only plan validation; GitHub was read once (#1674:
+        # the check runs once the recorded cluster identity is proven).
         self.assertEqual(fake.mutations, mutations)
-        self.assertEqual(installer.calls[len(calls):], [])
+        self.assertEqual([c[0] for c in installer.calls[len(calls):]], ['plan'])
         self.assertEqual(self.pull_lookups, ['OWNER/REPO'])
 
     def test_accepted_stranding_proceeds_and_reports_the_publications(self):
@@ -1441,6 +1454,127 @@ class StrandingGuardTests(Base):
         self.assertIsNone(up.stranding_check(config, installed=False, lookup=lookup))
         config['install']['merge'] = False
         self.assertIsNone(up.stranding_check(config, installed=True, lookup=lookup))
+
+    # #1674: which open publication pull requests the merge controller would
+    # strand comes from the release manager itself.
+    def release_manager(self, fake, annotated=True, ready=True, report=None, rc=0, stderr=''):
+        annotations = {install_stranding_preflight.MARKER: 'v1'} if annotated else {}
+        fake.objects[('pods', 'ai-sdlc-runtime', 'ai-sdlc-release-manager-7c9d')] = {
+            'kind': 'Pod', 'metadata': {'name': 'ai-sdlc-release-manager-7c9d', 'namespace': 'ai-sdlc-runtime',
+                                        'labels': {'app.kubernetes.io/component': 'release-manager'},
+                                        'annotations': annotations},
+            'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True' if ready else 'False'}]}}
+        if report is not None:
+            candidates, superseding = report
+            fake.exec_result = completed(json.dumps({
+                'version': install_stranding_preflight.VERSION, 'candidates': len(candidates), 'candidatePullRequests': candidates,
+                'superseding': len(superseding), 'supersedingPullRequests': superseding}) + '\n', rc, stderr)
+        elif rc:
+            fake.exec_result = completed('', rc, stderr)
+
+    def test_orphaned_publications_do_not_block_the_upgrade(self):
+        # Run 5: #98 (closed issue #95), #100 (closed issue #96) and #116
+        # (issue #110 without the label) are out of the controller's reach.
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 98, 'issue': 95}, {'pullRequest': 100, 'issue': 96},
+                           {'pullRequest': 116, 'issue': 110}]
+        self.release_manager(fake, report=([], []))
+        code, out = self.main(['up', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertEqual(installer.calls[-1][0], 'local')
+        self.assertEqual(fake.execs, [['OWNER/REPO']])
+        stranded = json.loads(out)['strandedPublications']
+        self.assertEqual((stranded['source'], stranded['candidates'], stranded['superseding']), ('release-manager', [], []))
+        self.assertEqual(stranded['orphaned'], self.open_pulls)
+        self.assertNotIn('accepted', stranded)
+        warning = 'orphaned publications, not affected by this upgrade, are open in OWNER/REPO: #98 (issue #95), ' \
+                  '#100 (issue #96), #116 (issue #110)'
+        self.assertIn(warning, stranded['warning'])
+        self.assertIn('orphaned-publication-pull-requests', stranded['warning'])
+        self.assertIn('WARNING: ' + warning, self.stderr)
+        self.assertNotIn('closes it with a comment', self.stderr)
+
+    def test_a_running_work_item_publication_still_requires_the_override(self):
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}, {'pullRequest': 98, 'issue': 95}, {'pullRequest': 18, 'issue': 3}]
+        self.release_manager(fake, report=([7], [18]))
+        mutations, calls = list(fake.mutations), list(installer.calls)
+        with self.assertRaises(ValueError) as refused:
+            self.main(['up', '--config', path], fake, installer)
+        message = str(refused.exception)
+        self.assertIn('running work items are still waiting for their merge in OWNER/REPO: #7 (issue #5).', message)
+        self.assertIn('orphaned publications, not affected by this upgrade, are open in OWNER/REPO: #98 (issue #95)', message)
+        self.assertIn('superseding these retried publications in OWNER/REPO whatever the upgrade: #18 (issue #3)', message)
+        self.assertNotIn('every open publication pull request is listed', message)
+        self.assertTrue(message.endswith('Nothing was changed'))
+        self.assertEqual(fake.mutations, mutations)
+        self.assertEqual([c[0] for c in installer.calls[len(calls):]], ['plan'])
+        code, out = self.main(['up', '--accept-stranding', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        stranded = json.loads(out)['strandedPublications']
+        self.assertEqual(stranded['candidates'], [{'pullRequest': 7, 'issue': 5}])
+        self.assertEqual(stranded['orphaned'], [{'pullRequest': 98, 'issue': 95}])
+        self.assertEqual(stranded['superseding'], [{'pullRequest': 18, 'issue': 3}])
+        self.assertTrue(stranded['accepted'])
+        self.assertTrue(stranded['warning'].startswith('accepted stranding of the published pull requests of running work '
+                                                       'items waiting for their merge in OWNER/REPO: #7 (issue #5) ('))
+
+    def test_without_the_release_manager_answer_every_open_publication_counts(self):
+        # Fallback: an installed release manager that cannot answer (an
+        # older image without the annotation is never executed, a pod not
+        # ready, a refused or malformed answer) keeps the #1508 behavior,
+        # and says why; the exec's stderr is never echoed.
+        cases = (
+            ('unannotated', dict(annotated=False, report=([], [])), 'predates the stranding inspection', False),
+            ('not ready', dict(ready=False, report=([], [])), 'no release manager pod is ready', False),
+            ('refused', dict(rc=1, stderr='postgres://ai_sdlc:secret-sentinel@db/ai_sdlc'),
+             'refused the stranding inspection (exit 1)', True),
+            ('malformed', dict(report=([98, 98], [])), 'invalid stranding report', True),
+        )
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 98, 'issue': 95}]
+        for name, setup, reason, executed in cases:
+            with self.subTest(name):
+                fake.execs, fake.exec_result = [], None
+                self.release_manager(fake, **setup)
+                with self.assertRaises(ValueError) as refused:
+                    self.main(['up', '--config', path], fake, installer)
+                message = str(refused.exception)
+                self.assertIn('#98 (issue #95) (up could not ask the release manager which of them it would strand: '
+                              + ('the installed release manager ' if name == 'unannotated' else ''), message)
+                self.assertIn(reason, message)
+                self.assertIn('every open publication pull request is listed', message)
+                self.assertNotIn('secret-sentinel', message + self.stderr)
+                self.assertEqual(bool(fake.execs), executed)
+        # Accepted, the fallback is reported as such.
+        code, out = self.main(['up', '--accept-stranding', '--config', path], fake, installer)
+        self.assertEqual(code, 0)
+        stranded = json.loads(out)['strandedPublications']
+        self.assertEqual((stranded['source'], stranded['candidates']), ('fallback', [{'pullRequest': 98, 'issue': 95}]))
+        self.assertIn('invalid stranding report', stranded['fallback'])
+
+    def test_another_cluster_is_never_inspected(self):
+        # The release manager is asked only after the recorded cluster
+        # identity is proven: a kubeconfig pointing at another cluster is
+        # refused first, without GitHub, pods or exec.
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}]
+        self.release_manager(fake, report=([7], []))
+        self.record(uid='another-cluster-uid')
+        calls = len(fake.calls)
+        with self.assertRaises(ValueError) as refused:
+            self.main(['up', '--config', path], fake, installer)
+        self.assertNotIn('stranding', str(refused.exception))
+        self.assertEqual(fake.execs, [])
+        self.assertEqual(self.pull_lookups, [])
+        self.assertFalse(any('pods' in c for c in fake.calls[calls:]))
+
+    def test_no_release_manager_pod_falls_back(self):
+        fake, installer, path = self.installed()
+        self.open_pulls = [{'pullRequest': 7, 'issue': 5}]
+        with self.assertRaisesRegex(ValueError, 'no release manager pod is ready'):
+            self.main(['up', '--config', path], fake, installer)
+        self.assertEqual(fake.execs, [])
 
     def test_accept_stranding_applies_to_up_only(self):
         path = str(self.write())
@@ -2296,6 +2430,19 @@ class StatusTests(Base):
             {'name': 'rest-villains', 'url': 'https://villains.apps.example/'}]})
         self.assertTrue(report['imageRegistry']['disableRedirect'])
 
+    def test_status_reports_the_repository_the_live_policy_serves(self):
+        # An interrupted rotation may already serve its target before any
+        # served record exists: the live policy is the binding (#1644).
+        self.record()
+        fake = installed_cluster()
+        add_workloads(fake)
+        fake.add({'kind': 'ConfigMap', 'metadata': {'name': 'ai-sdlc-authority', 'namespace': 'ai-sdlc-runtime'},
+                  'data': {'policy.json': json.dumps({'repository': 'os-santiago/ai-sdlc-eval-go-20261222a'})}},
+                 resource='configmap')
+        _, report = self.status(fake)
+        self.assertEqual(report['repository']['served'], 'os-santiago/ai-sdlc-eval-go-20261222a')
+        self.assertIsNone(report['repository']['interrupted'])
+
     def test_status_reports_nodes_waiting_to_install_kata(self):
         self.record()
         fake = installed_cluster()
@@ -2769,8 +2916,8 @@ class DemoOptionsTests(Base):
     def test_schema_and_loader_agree_on_the_nested_fields(self):
         install_schema = json.loads(up.SCHEMA.read_text())['properties']['install']['properties']
         manager = install_schema['repositoryManager']
-        self.assertEqual(set(manager['properties']), {'mode', 'acceptTerms', 'egressCIDRs'})
-        self.assertEqual(set(manager['required']), {'mode', 'acceptTerms'})
+        self.assertEqual(set(manager['properties']), {'mode', 'acceptTerms', 'url', 'credentialFile', 'egressCIDRs'})
+        self.assertEqual(set(manager['required']), {'mode'})
         self.assertEqual(tuple(manager['properties']['mode']['enum']), up.REPOSITORY_MANAGER_MODES)
         self.assertEqual(manager['properties']['egressCIDRs']['maxItems'], up.MAX_REPOSITORY_MANAGER_CIDRS)
         self.assertEqual(tuple(install_schema['dependencyProxy']['enum']), up.DEPENDENCY_PROXY)
@@ -3020,6 +3167,189 @@ class DemoOptionsTests(Base):
         if shutil.which(helm):
             self.assertTrue(rendered, 'the pinned helm rendered the chart')
             self.assertIn('ai-sdlc-dependencies', rendered[0])
+
+
+class OptionRegistryGapTests(Base):
+    """Epic #1597 step 2: the installer options openshift-beta could not
+    express (F2) and now derives from the option registry: an external
+    repository manager, Tekton CI pod quotas and caches, dependency overlay
+    and cache sizes and waits, the delivery approval timeout, the delivery and
+    console image pins and the Pipelines operator user."""
+
+    EXTERNAL = {'mode': 'external', 'url': 'https://nexus.example.com/repository/maven-public/',
+                'credentialFile': 'nexus.txt', 'egressCIDRs': ['10.20.0.0/24']}
+
+    def config(self, **install_fields):
+        return up.load(self.write(install=install_fields))
+
+    def test_an_external_repository_manager_derives_the_url_and_a_local_only_credential(self):
+        (self.dir / 'nexus.txt').write_text('placeholder\n')
+        config = self.config(repositoryManager=dict(self.EXTERNAL), dependencyCacheAuto=True)
+        self.assertEqual(config['install']['repositoryManager']['credentialFile'], str((self.dir / 'nexus.txt').resolve()))
+        local, plan = up.installer_args(config, 'local'), up.installer_args(config, 'plan')
+        for argv in (local, plan):
+            self.assertEqual(argv[argv.index('--repository-manager-url') + 1], self.EXTERNAL['url'])
+            self.assertEqual(argv[argv.index('--repository-manager-egress-cidr') + 1], '10.20.0.0/24')
+            self.assertNotIn('--repository-manager', argv)
+            self.assertNotIn('--repository-manager-accept-terms', argv)
+        # A credential, like the model's: local reads it, the offline plan never does.
+        self.assertEqual(local[local.index('--repository-manager-credential-file') + 1],
+                         config['install']['repositoryManager']['credentialFile'])
+        self.assertNotIn('--repository-manager-credential-file', plan)
+        self.assertTrue(up.local_files(config)['repositoryManager.credentialFile']['exists'])
+        # The Nexus EULA notice belongs to mode nexus only.
+        self.assertNotIn('notice', up.plan_up(config)['steps'][-1])
+
+    def test_the_repository_manager_modes_take_only_their_own_fields(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        nexus = {'mode': 'nexus', 'acceptTerms': True}
+        cases = {
+            'nexus with a url': dict(nexus, url=self.EXTERNAL['url']),
+            'nexus with a credential': dict(nexus, credentialFile='nexus.txt'),
+            'nexus without the terms': {'mode': 'nexus'},
+            'external with the terms': dict(self.EXTERNAL, acceptTerms=True),
+            'external without a url': {'mode': 'external'},
+            'a credential without egress': {key: value for key, value in self.EXTERNAL.items() if key != 'egressCIDRs'},
+            'an unknown mode': {'mode': 'artifactory', 'url': self.EXTERNAL['url']},
+        }
+        for name, manager in cases.items():
+            config = json.loads(EXAMPLE.read_text())
+            config['install']['repositoryManager'] = manager
+            with self.subTest(name):
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(config, schema)
+                with self.assertRaises(ValueError):
+                    up.validate(config)
+        for url in ('http://nexus.example.com/maven/', 'https://user:pass@nexus.example.com/maven/',
+                    'https://nexus.example.com/maven'):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, 'repositoryManager.url'):
+                self.config(repositoryManager=dict(self.EXTERNAL, url=url))
+        # An external manager may be on a private network; the in-cluster
+        # manager's upstream never is.
+        self.config(repositoryManager=dict(self.EXTERNAL))
+        with self.assertRaisesRegex(ValueError, 'public IPv4'):
+            self.config(repositoryManager=dict(nexus, egressCIDRs=['10.20.0.0/24']))
+        with self.assertRaisesRegex(ValueError, 'never loopback'):
+            self.config(repositoryManager=dict(self.EXTERNAL, egressCIDRs=['127.0.0.0/8']))
+
+    def test_the_installer_rules_for_an_external_manager_are_checked_before_anything_runs(self):
+        with self.assertRaisesRegex(ValueError, 'dependencyOverlay reads the repository manager anonymously'):
+            self.config(repositoryManager=dict(self.EXTERNAL), dependencyOverlay=True)
+        unpinned = {'mode': 'external', 'url': self.EXTERNAL['url']}
+        with self.assertRaisesRegex(ValueError, 'egress is pinned'):
+            self.config(repositoryManager=unpinned, dependencyCacheAuto=True)
+        # Without a credential the overlay reads it anonymously, as the installer allows.
+        argv = up.installer_args(self.config(repositoryManager=unpinned, dependencyOverlay=True))
+        self.assertIn('--dependency-overlay', argv)
+
+    GENERIC = {'deliveryApprovalTimeoutHours': ('--delivery-approval-timeout-hours', 48),
+               'tektonCICandidatePods': ('--tekton-ci-candidate-pods', 2),
+               'tektonCIFetchPods': ('--tekton-ci-fetch-pods', 3),
+               'dependencyOverlaySize': ('--dependency-overlay-size', '4Gi'),
+               'dependencyOverlayWait': ('--dependency-overlay-wait', 1500),
+               'dependencyCacheAutoSize': ('--dependency-cache-auto-size', '16Gi'),
+               'dependencyCacheAutoWait': ('--dependency-cache-auto-wait', 1800),
+               'tektonCIPipelinesOperatorUser': ('--tekton-ci-pipelines-operator-user',
+                                                 'system:serviceaccount:pipelines:pipelines-operator')}
+
+    def test_the_sizes_waits_quotas_and_timeout_derive_their_flags(self):
+        fields = {key: value for key, (_, value) in self.GENERIC.items()}
+        config = self.config(**DEMO, **fields, deliveryApproval=True,
+                             tektonCIRepositories=['owner/repo', 'owner/other'])
+        for command in ('local', 'plan'):
+            argv = up.installer_args(config, command)
+            with self.subTest(command):
+                for key, (flag, value) in self.GENERIC.items():
+                    self.assertEqual(argv[argv.index(flag) + 1], str(value), key)
+                self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == '--tekton-ci-repository'],
+                                 ['owner/repo', 'owner/other'])
+        # Absent, they derive nothing: the installer keeps its defaults.
+        argv = up.installer_args(self.config(**DEMO))
+        for flag, _ in self.GENERIC.values():
+            self.assertNotIn(flag, argv)
+        self.assertNotIn('--tekton-ci-repository', argv)
+
+    def test_each_refinement_requires_its_feature_and_bounds(self):
+        requires = {'deliveryApprovalTimeoutHours': ('deliveryApproval', 24),
+                    'deliveryImages': ('delivery', 'delivery-images.json'),
+                    'consoleImages': ('flowConsole', 'console-images.json'),
+                    'dependencyOverlaySize': ('dependencyOverlay', '2Gi'),
+                    'dependencyOverlayWait': ('dependencyOverlay', 1200),
+                    'dependencyCacheAutoSize': ('dependencyCacheAuto', '8Gi'),
+                    'dependencyCacheAutoWait': ('dependencyCacheAuto', 1200),
+                    'tektonCICandidatePods': ('tektonCI', 1), 'tektonCIFetchPods': ('tektonCI', 1),
+                    'tektonCIRepositories': ('tektonCI', ['owner/repo']),
+                    'tektonCIPipelinesOperatorUser': ('tektonCI', self.GENERIC['tektonCIPipelinesOperatorUser'][1])}
+        self.assertEqual(set(requires), set(up.REFINES))
+        for key, (feature, value) in requires.items():
+            with self.subTest(key), self.assertRaisesRegex(ValueError, 'install.' + key + ' requires install.' + feature):
+                self.config(**{feature: False, key: value})
+        invalid = {'deliveryApprovalTimeoutHours': 169, 'tektonCICandidatePods': 33, 'tektonCIFetchPods': 0,
+                   'dependencyOverlayWait': 59, 'dependencyCacheAutoWait': 3601, 'dependencyOverlaySize': '2G',
+                   'dependencyCacheAutoSize': '1000Gi', 'tektonCIPipelinesOperatorUser': 'pipelines-operator',
+                   'tektonCIRepositories': ['not a repository']}
+        for key, value in invalid.items():
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, 'install.' + key):
+                self.config(**DEMO, deliveryApproval=True, **{key: value})
+        # The installer's own grammars: CI cache repositories are lowercase
+        # (tekton_ci_install.REPOSITORY), the operator user may be as long as
+        # its grammar allows.
+        invalid = {'tektonCIRepositories': ['OWNER/REPO'],
+                   'tektonCIPipelinesOperatorUser': 'system:serviceaccount:' + 'n' * 63 + ':' + 's' * 254}
+        self.config(**DEMO, tektonCIPipelinesOperatorUser='system:serviceaccount:' + 'n' * 63 + ':' + 's' * 253)
+        for key, value in invalid.items():
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, 'install.' + key):
+                self.config(**DEMO, deliveryApproval=True, **{key: value})
+
+    def test_generator_tools_need_the_repository_among_the_ci_caches(self):
+        with self.assertRaisesRegex(ValueError, 'include install.repository in install.tektonCIRepositories'):
+            self.config(**DEMO, tektonCIRepositories=['owner/other'])
+        self.config(**DEMO, tektonCIRepositories=['owner/repo', 'owner/other'])
+
+    def test_the_real_installer_plan_accepts_the_new_flags(self):
+        """Offline ./install.sh plan --platform openshift with an external
+        manager, the sizes, waits, quotas, CI caches and operator user: the
+        installer's own validation of each derived option."""
+        manifest = json.loads((install.ROOT / 'runtime/k8s/internal/execution/testdata/generator-tools-project.json').read_text())
+        manifest['verification']['dependencies']['overlayPath'] = '/overlay'
+        (self.dir / 'demo-manifest.json').write_text(json.dumps(manifest))
+        (self.dir / 'demo-upstream.json').write_text(json.dumps(
+            {'adapter': 'openai', 'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'local-model',
+             'cidr': '10.89.0.1/32', 'port': 18090, 'seconds': 300, 'directAnswers': True, 'callSeconds': 600,
+             'reviewCallSeconds': 170, 'credentialSecret': ''}))
+        fields = {key: value for key, (_, value) in self.GENERIC.items() if key != 'deliveryApprovalTimeoutHours'}
+        demo = {'apiVersion': up.API_VERSION, 'kind': up.KIND, 'cluster': 'ai-sdlc-beta', 'kubeconfig': 'kubeconfig',
+                'context': 'admin', 'operators': {'sandbox': {'mode': 'existing'}},
+                'install': dict(DEMO, **fields, repository=manifest['repository'], profile='verification',
+                                images=str(install.LOCAL / 'images.lock.json'), tektonCI=True,
+                                projectManifest='demo-manifest.json', modelUpstream='demo-upstream.json',
+                                independentReview=True, publication=True, merge=True, githubAuth='gh-cli',
+                                tektonCIRepositories=[manifest['repository'], 'owner/other'],
+                                repositoryManager={'mode': 'external', 'url': self.EXTERNAL['url'],
+                                                   'egressCIDRs': ['10.20.0.0/24']})}
+        path = self.dir / 'demo.json'
+        path.write_text(json.dumps(demo))
+        out = io.StringIO()
+        with patch.object(install, 'tools', return_value={'helm': 'helm'}), \
+                patch.object(install, 'run', return_value=completed()), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(install.main(up.installer_args(up.load(path), 'plan')), 0)
+        plan = json.loads(out.getvalue())
+        self.assertEqual(plan['repositoryManager']['mode'], 'external')
+        self.assertEqual(plan['repositoryManager']['url'], self.EXTERNAL['url'])
+        for key, size, wait in (('dependencyOverlay', '4Gi', 1500), ('dependencyCacheAuto', '16Gi', 1800)):
+            self.assertEqual((plan[key]['storageSize'], plan[key]['waitSeconds']), (size, wait), key)
+        self.assertEqual(plan['tektonCI']['pipelinesOperatorUser'], self.GENERIC['tektonCIPipelinesOperatorUser'][1])
+        self.assertEqual(plan['tektonCI']['podQuotas'], {'candidate': 2, 'fetch': 3})
+
+    def test_the_image_pins_are_paths_relative_to_the_configuration(self):
+        config = self.config(deliveryImages='pins/delivery-images.json', consoleImages='pins/console-images.json')
+        for key, flag in (('deliveryImages', '--delivery-images'), ('consoleImages', '--console-images')):
+            self.assertEqual(config['install'][key], str((self.dir / 'pins' / (flag[2:] + '.json')).resolve()))
+            argv = up.installer_args(config, 'plan')
+            self.assertEqual(argv[argv.index(flag) + 1], config['install'][key])
+            self.assertFalse(up.local_files(config)[key]['exists'])
 
 
 class DispatchTests(unittest.TestCase):
@@ -5981,6 +6311,153 @@ class TransientReadRetryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'the probe failed'):
             cluster.wait('a probe', 30, check)
         self.assertEqual(cluster.deadlines, [], 'the deadline is released')
+
+
+# kubectl's stderr when the API server cannot call the sandboxed containers
+# operator's webhook (its CSV Succeeded, its controller-manager not serving).
+WEBHOOK_DOWN = ('Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling '
+                'webhook "vkataconfig.kb.io": failed to call webhook: Post "https://webhook-service.openshift-sandboxed-'
+                'containers-operator.svc:443/validate-kataconfiguration-openshift-io-v1-kataconfig?timeout=10s": no '
+                'endpoints available for service "webhook-service"\n')
+API_DOWN = 'The connection to the server api.example.net:6443 was refused - did you specify the right host or port?\n'
+SINGLE_NODE = (('sno-0', SCHEDULABLE_MASTER),)
+
+
+class WebhookFake(FakeCluster):
+    """The KataConfig create fails with create_failures (stderr, one per
+    attempt, the last one repeated when sticky) before it succeeds."""
+
+    def __init__(self, failures, sticky=False, **kwargs):
+        super().__init__(**kwargs)
+        self.failures, self.sticky, self.kata_attempts = list(failures), sticky, 0
+
+    def __call__(self, command, **kwargs):
+        argv = [str(c) for c in command]
+        if argv[0] == 'kubectl' and argv[7:8] == ['create'] and 'input' in kwargs \
+                and json.loads(kwargs['input'])['kind'] == 'KataConfig':
+            self.kata_attempts += 1
+            if self.failures:
+                stderr = self.failures[0] if self.sticky else self.failures.pop(0)
+                self.calls.append(argv)
+                return completed('', 1, stderr)
+        return super().__call__(command, **kwargs)
+
+
+class RebootFake(FakeCluster):
+    """The KataConfig rollout reboots the node(s): every kubectl call is
+    refused for outage_seconds after the KataConfig is created."""
+
+    def __init__(self, outage_seconds, **kwargs):
+        super().__init__(**kwargs)
+        self.outage_seconds, self.outage_until, self.refused = outage_seconds, None, 0
+
+    def __call__(self, command, **kwargs):
+        argv = [str(c) for c in command]
+        if self.outage_until is not None and self.now < self.outage_until and argv[0] == 'kubectl':
+            self.refused += 1
+            self.calls.append(argv)
+            return completed('', 1, API_DOWN)
+        result = super().__call__(command, **kwargs)
+        if (argv[0] == 'kubectl' and argv[7:8] == ['create'] and self.outage_until is None
+                and json.loads(kwargs['input'])['kind'] == 'KataConfig' and result.returncode == 0):
+            self.outage_until = self.now + self.outage_seconds
+        return result
+
+
+class SingleNodeKataTests(Base):
+    """#1605: the first up on a fresh cluster with sandbox.mode kata creates
+    the KataConfig as soon as the operator's CSV Succeeded, before its
+    webhook serves (D1), and on single-node OpenShift the rollout reboots the
+    only control-plane node, so the API server is down for minutes (D2)."""
+
+    def up(self, fake):
+        path = self.write(install={'deliveryRegistry': {'mode': 'zot'}})
+        return self.main(['up', '--config', str(path)], fake)
+
+    def test_a_create_refused_while_the_webhook_does_not_serve_is_retried(self):
+        fake = WebhookFake([WEBHOOK_DOWN, WEBHOOK_DOWN])
+        code, out = self.up(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.kata_attempts, 3)
+        self.assertIsNotNone(fake.find(up.KATA_CONFIG, 'cluster-kataconfig'))
+        self.assertEqual(json.loads(out)['sandbox']['kataConfig']['action'], 'created')
+        self.assertIn('admission webhook not serving yet, retrying the create of KataConfig cluster-kataconfig', self.stderr)
+        self.assertIn('no endpoints available for service "webhook-service"', self.stderr)
+
+    def test_a_webhook_that_never_serves_fails_within_the_bound_with_kubectl_stderr(self):
+        fake = WebhookFake([WEBHOOK_DOWN], sticky=True)
+        with self.assertRaises(ValueError) as caught:
+            self.up(fake)
+        message = str(caught.exception)
+        self.assertIn('Cannot create KataConfig cluster-kataconfig (kubectl exit 1)', message)
+        self.assertIn('failed calling webhook "vkataconfig.kb.io"', message)
+        self.assertLessEqual(fake.kata_attempts, up.WEBHOOK_UNAVAILABLE_SECONDS // up.POLL_SECONDS + 1)
+        self.assertGreater(fake.kata_attempts, 1)
+
+    def test_a_webhook_denial_is_not_retried_and_shows_its_reason(self):
+        denied = ('Error from server (Forbidden): error when creating "STDIN": admission webhook "vkataconfig.kb.io" '
+                  'denied the request: KataConfig cluster-kataconfig already exists\n')
+        fake = WebhookFake([denied], sticky=True)
+        with self.assertRaisesRegex(ValueError, r'Cannot create KataConfig cluster-kataconfig \(kubectl exit 1\): .*'
+                                                r'denied the request: KataConfig cluster-kataconfig already exists'):
+            self.up(fake)
+        self.assertEqual(fake.kata_attempts, 1)
+
+    def test_create_keeps_secret_stderr_structural(self):
+        fake = FakeCluster()
+        fake.create_errors['Secret'] = ('The Secret "s" is invalid: data.token: Invalid value: "c2VjcmV0": bad\n'
+                                        'Error from server (Invalid): error when creating "STDIN"\n')
+        cluster = up.Cluster(up.load(self.write()), {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock)
+        with self.assertRaises(ValueError) as caught:
+            cluster.create({'kind': 'Secret', 'metadata': {'name': 's', 'namespace': 'n'}, 'data': {'token': 'c2VjcmV0'}})
+        self.assertNotIn('c2VjcmV0', str(caught.exception))
+        self.assertIn('Cannot create Secret n/s (kubectl exit 1): Error from server (Invalid) (detail withheld)',
+                      str(caught.exception))
+
+    def test_single_node_up_waits_through_the_reboot_outage(self):
+        fake = RebootFake(600, nodes=SINGLE_NODE)
+        code, out = self.up(fake)
+        self.assertEqual(code, 0)
+        self.assertGreater(fake.refused, 0)
+        self.assertGreaterEqual(fake.now, 600, 'the wait outlasted the outage')
+        self.assertGreater(600, up.READ_RETRY_SECONDS, 'longer than one read may retry')
+        self.assertEqual(json.loads(out)['sandbox']['runtimeClass'], 'RuntimeClass kata present; installed on sno-0')
+        self.assertIn('reboots the only control-plane node', self.stderr)
+        self.assertIn('the API server is back after', self.stderr)
+
+    def test_single_node_outage_longer_than_kata_seconds_times_out(self):
+        fake = RebootFake(10 ** 6, nodes=SINGLE_NODE)
+        with self.assertRaisesRegex(ValueError, r'Timed out after 3600 s waiting for the kata runtime.*API server '
+                                                r'unavailable for \d+ s .*was refused'):
+            self.up(fake)
+        self.assertLess(fake.now, up.DEFAULT_TIMEOUTS['kataSeconds'] + up.READ_RETRY_SECONDS + 2 * up.POLL_SECONDS)
+
+    def test_a_cluster_with_several_control_plane_nodes_still_fails_on_an_outage(self):
+        # The reboots go one node at a time there: an unreachable API server
+        # is a failure, as before.
+        for nodes in (COMPACT_NODES, MIXED_NODES):
+            with self.subTest(len(nodes)):
+                fake = RebootFake(600, nodes=nodes)
+                with self.assertRaisesRegex(ValueError, 'Cannot read .*was refused'):
+                    self.up(fake)
+                self.assertNotIn('reboots the only control-plane node', self.stderr)
+
+    def test_reboots_api_server(self):
+        master = node('m', *SCHEDULABLE_MASTER)
+        worker = node('w', 'worker')
+        selector = {'matchExpressions': [{'key': 'node-role.kubernetes.io/master', 'operator': 'DoesNotExist'}]}
+        self.assertTrue(up.reboots_api_server([master], None))
+        self.assertTrue(up.reboots_api_server([master, worker], {'matchLabels': {'node-role.kubernetes.io/worker': ''}}))
+        self.assertFalse(up.reboots_api_server([master, worker], selector))
+        self.assertFalse(up.reboots_api_server([node('m%d' % i, *SCHEDULABLE_MASTER) for i in range(3)], None))
+        self.assertFalse(up.reboots_api_server([worker], None))
+
+    def test_the_plan_states_the_webhook_retry_and_the_single_node_wait(self):
+        code, out = self.main(['up', '--config', str(self.write()), '--plan'])
+        self.assertEqual(code, 0)
+        step = next(s for s in json.loads(out)['steps'] if s['step'] == 'kataconfig')
+        self.assertIn('single-node', step['note'])
+        self.assertIn('%d s' % up.WEBHOOK_UNAVAILABLE_SECONDS, step['webhook'])
 
 
 if __name__ == '__main__':

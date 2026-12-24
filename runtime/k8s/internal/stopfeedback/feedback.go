@@ -1,18 +1,27 @@
 // Package stopfeedback turns a lane that stopped terminally at generation or
-// verification, or at review on a criterion conflict or a request for
-// changes no repair can follow, into one bounded issue comment that tells
+// verification, or at review on a criterion conflict, a request for
+// changes no repair can follow or a stop without a verdict, into one
+// bounded issue comment that tells
 // the issue author,
 // in plain words, where the work stopped and what to do next (issue #1327).
 //
-// The comment is built only from fixed templates selected by a closed stop
-// name. It never contains issue text, model or generator output, SCC output,
-// test reports or any other content of the attempt.
+// The comment is built from a fixed template selected by a closed stop name,
+// the flow identity of the stopped lane (its work item, attempt, issue
+// revision and stop time, all journal values) and, for a verification stop,
+// the verification's enumerated outcome (its decide reason and repair
+// hand-off outcome, closed sets checked here; issue #1552). It never
+// contains issue text, model or generator output, SCC output, test names,
+// test or compiler messages, paths, the failure summary or any other content
+// of the attempt: the issue is public, and the failure summary stays
+// internal to repair.
 package stopfeedback
 
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
@@ -37,6 +46,10 @@ const (
 	// independent review requested changes and no review repair can follow
 	// (the repair was already spent, or its window closed).
 	ReviewChangesRequested = store.ReviewChangesRequestedStop
+	// ReviewStopped is the review stop of issue #1650: the independent
+	// review ended without a verdict (uncertain, expired, at its step budget
+	// or at its model provider; store.ReviewStoppedReasons).
+	ReviewStopped = store.ReviewStoppedStop
 	// AlreadySatisfiedUnconfirmed is the verification-refused stop of issue
 	// #1371: a "no-failing-test" refusal whose stop record names new-test
 	// evidence and a review that did not confirm it (disagreed, uncertain or
@@ -99,6 +112,9 @@ var templates = map[string]template{
 	ReviewChangesRequested: {store.StopStageReview,
 		"The independent review found the proposed change incomplete or incorrect against the acceptance criteria, and no repair is left: the one repair attempt was already used, or its time ran out.",
 		"Make the acceptance criteria cover the edge cases and error paths the change must handle, each as an input and the expected result a test can check, and keep the request within what one change can demonstrate. The installation's operator can see in the flow console which criteria the review found unmet and what kind of problems it found."},
+	ReviewStopped: {store.StopStageReview,
+		"The independent review of the verified change stopped before it reached a verdict, for example on its time or turn budget or an infrastructure stop. The change was neither approved nor rejected.",
+		"If the issue asks for a large change, split it into smaller issues. Otherwise retry; if it stops again, ask the installation's operator to look at the flow console."},
 }
 
 // Stage returns the stage a stop belongs to, or "" for an unknown stop.
@@ -125,12 +141,14 @@ func Stage(stop string) string { return templates[stop].stage }
 // (verificationflow's RejectQueuedVerification), never failing tests. A
 // review stopped on a criterion conflict is criterion-conflict, and one
 // stopped on a request for changes (which StopFeedbackCandidates returns
-// only once no repair can follow it) is review-changes-requested; no other
-// review stop is named.
+// only once no repair can follow it) is review-changes-requested; a review
+// that stopped without a verdict (store.ReviewStoppedReasons: uncertain,
+// expired, review-budget-exhausted or a model call stop, issue #1650) is
+// review-stopped; a withdrawn authority (revoked) is not named.
 func Classify(c store.StopCandidate) string {
 	switch c.Stage {
 	case store.StopStageGeneration:
-		if c.StopReason == "" || c.StopReason == "candidate-captured" || c.StopReason == "authority-revoked" {
+		if c.StopReason == "" || c.StopReason == "candidate-captured" || c.StopReason == "authority-revoked" || c.StopReason == store.RepositoryDisconnectedStop {
 			return ""
 		}
 		noChange := c.ExitCode != nil && *c.ExitCode == candidate.NoChangeExitCode
@@ -163,6 +181,9 @@ func Classify(c store.StopCandidate) string {
 		case "request-changes":
 			return ReviewChangesRequested
 		}
+		if slices.Contains(store.ReviewStoppedReasons, c.ReviewReason) {
+			return ReviewStopped
+		}
 	}
 	return ""
 }
@@ -187,9 +208,112 @@ func alreadySatisfiedUnconfirmed(c store.StopCandidate) string {
 	return ""
 }
 
-// Body renders the comment for a stop. The output is a pure function of the
-// stop, from a closed set, so the same stop always renders the same bytes.
-func Body(stop string) (string, error) {
+// Body renders the comment for a stop without a flow identity or an
+// outcome. The output is a pure function of the stop, from a closed set, so
+// the same stop always renders the same bytes.
+func Body(stop string) (string, error) { return render(stop, "", "") }
+
+// Render renders the comment the sender posts for a journal row: the stop's
+// fixed template, the row's flow identity (work item, attempt, issue
+// revision and stop time), the statement that it replaces any earlier stop
+// comment on the issue (the write fence only lets a current stop through),
+// and, for a verification stop, the verification's enumerated outcome. An
+// outcome value outside its closed set is left out. The output is a pure
+// function of its inputs.
+func Render(row store.StopFeedback, outcome store.StopFeedbackOutcome) (string, error) {
+	identity, ok := flowIdentity(row)
+	if !ok {
+		return "", ErrFeedback
+	}
+	line := ""
+	switch {
+	case Stage(row.Stop) == store.StopStageVerification:
+		line = OutcomeLine(outcome)
+	case row.Stop == GenerationStopped, row.Stop == ReviewStopped:
+		line = ModelStopLine(outcome.ModelStop)
+	}
+	return render(row.Stop, identity, line)
+}
+
+// modelStopCauses names the model provider as a generation or review stop's
+// cause, in fixed words, for each model call stop that the provider caused
+// (store.ModelStops, issues #1634 and #1650). A "deadline" stop (the call's own time
+// left no room to dispatch it) is not the provider's and is not named.
+var modelStopCauses = map[string]string{
+	"provider-rate-limited": "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) for longer than the installation's retry window, while time and steps were still left (`model-provider-rate-limited`). " +
+		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider's rate limits or quota, or to widen the model gateway's retry window.",
+	"provider": "Cause: a model call to the model provider failed or did not answer in time (`model-provider`). " +
+		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider.",
+	"provider-request-too-large": "Cause: the model provider could not take one of this attempt's model call requests, even with earlier tool results shortened (`model-provider-request-too-large`). " +
+		"Splitting the issue into smaller issues may help; the installation's operator can check the provider's request limit.",
+}
+
+// ModelStopLine renders a generation or review stop's model call stop as one
+// fixed line naming the model provider, or "" when the stop is not the
+// provider's or is outside the closed set.
+func ModelStopLine(stop string) string { return modelStopCauses[stop] }
+
+// flowIdentity names the stopped lane from journal values only.
+func flowIdentity(row store.StopFeedback) (string, bool) {
+	if !workItemPattern(row.WorkItem) || row.Attempt < 1 || row.Attempt > 16 || row.IntakeGeneration < 1 || row.StoppedAt.IsZero() {
+		return "", false
+	}
+	return "Flow: work item `" + row.WorkItem + "`, attempt " + strconv.Itoa(row.Attempt) + ", issue revision " +
+		strconv.FormatInt(row.IntakeGeneration, 10) + ", stopped at " + row.StoppedAt.UTC().Truncate(time.Second).Format(time.RFC3339) + ".", true
+}
+
+// workItemPattern accepts a lowercase UUID, as the journal stores it.
+func workItemPattern(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// repairOutcomes explains each terminal verification repair hand-off
+// outcome (verification_repair_handoffs.outcome) in fixed words.
+var repairOutcomes = map[string]string{
+	"terminal-rejection": "the one repair attempt was also refused",
+	"not-authorized":     "verification repair is not enabled for this installation",
+	"no-test-report":     "the project's verification has no per-test report, so no repair could be attempted",
+	"exhausted":          "the repair budget was used up",
+	"stale":              "the authority changed before a repair could be derived",
+	"expired":            "the attempt's time ran out before a repair could start",
+}
+
+// OutcomeLine renders a verification's enumerated outcome as one fixed
+// line, or "" when neither value is in its closed set: the decide reason
+// (store.VerificationDecisions or store.VerificationInfrastructureDecisions)
+// and the terminal repair hand-off outcome. A forwarded hand-off is not
+// terminal and is never named.
+func OutcomeLine(o store.StopFeedbackOutcome) string {
+	var parts []string
+	if slices.Contains(store.VerificationDecisions, o.Decision) || slices.Contains(store.VerificationInfrastructureDecisions, o.Decision) {
+		parts = append(parts, "verification decision `"+o.Decision+"`")
+	}
+	if why, ok := repairOutcomes[o.Repair]; ok {
+		parts = append(parts, "repair `"+o.Repair+"` ("+why+")")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Outcome: " + strings.Join(parts, "; ") + "."
+}
+
+func render(stop, identity, outcome string) (string, error) {
 	t, ok := templates[stop]
 	if !ok {
 		return "", ErrFeedback
@@ -198,6 +322,12 @@ func Body(stop string) (string, error) {
 	b.WriteString(Marker + "\n")
 	b.WriteString("**ai-sdlc stopped work on this issue at " + t.stage + ".**\n\n")
 	b.WriteString("Stop: `" + stop + "`. " + t.what + "\n\n")
+	if identity != "" {
+		b.WriteString(identity + " This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.\n\n")
+	}
+	if outcome != "" {
+		b.WriteString(outcome + "\n\n")
+	}
 	b.WriteString("What you can do: " + t.next + "\n\n")
 	b.WriteString("To try again, edit the issue if needed, then remove the trigger label, wait about 30 seconds and add it again (a maintainer the installation authorizes must apply it). ")
 	b.WriteString("The stops are described in " + DocsURL + ".\n\n")

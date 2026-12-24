@@ -53,7 +53,7 @@ classified as:
 | V9 | `project.manifestJSON`, `project.verifierQuota`, `projectSHA256` in the policy | Compiled by the pinned migrator image and bound into the authority policy | (c) | Part of the bootstrap Job (C1) |
 | V10 | `merge.configJSON` | Reconciled from the repository's GitHub ruleset | (d) | Stays with the installer until the operator (R1) |
 | V11 | `build.*`, `provenance.*`, `release.*` | Reviewed Saferus fixtures bound to cluster and object UIDs | (d) | Out of scope for the generic chart path |
-| V12 | `openshift.enabled`, `contract.inline`, `runtime.mode`, `namespace.*` | Set from the platform and profile files in `runtime/k8s/deploy/local` | (a) | Publish the profile values next to the chart |
+| V12 | `openshift.enabled`, `contract.inline`, `runtime.mode`, `namespace.*` | Set from the platform values overlay (`runtime/k8s/deploy/local/platforms/<platform>.yaml`) and the profile files in `runtime/k8s/deploy/local` | (a) | Publish the profile values next to the chart |
 
 ### Secrets
 

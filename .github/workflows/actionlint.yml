@@ -21,7 +21,26 @@ jobs:
         run: |
           python3 tools/check_distroless.py
           python3 -m unittest discover -s tools -p test_check_distroless.py -v
+      - name: Check that every base image is pinned as tag@digest (issue #1699)
+        run: |
+          python3 tools/check_base_image_pins.py
+          python3 -m venv "$RUNNER_TEMP/pin-oracle"
+          "$RUNNER_TEMP/pin-oracle/bin/pip" install --require-hashes --only-binary :all: --no-deps -r tools/base-image-pin-oracle-requirements.txt
+      - name: Test the base image pin check against dockerfile-parse and podman (issue #1699)
+        env:
+          BASE_IMAGE_PIN_ORACLE: required
+          BASE_IMAGE_PIN_BUILDER: required
+        run: |
+          "$RUNNER_TEMP/pin-oracle/bin/python" -m unittest discover -s tools -p test_check_base_image_pins.py -v
       - name: Check that every apt use in image builds and CI runs with retries (issue #1392)
         run: |
           python3 tools/check_apt_retries.py
           python3 -m unittest discover -s tools -p test_check_apt_retries.py -v
+      - name: Check that every Python test file runs in a workflow (issue #1599)
+        run: |
+          python3 tools/check_orphaned_tests.py
+          python3 -m unittest discover -s tools -p test_check_orphaned_tests.py -v
+      - name: Check that the split installer unit tests run every file once (issue #1708)
+        run: |
+          python3 tools/check_discover_split.py
+          python3 -m unittest discover -s tools -p test_check_discover_split.py -v

@@ -55,7 +55,9 @@ repository, so an installation serving several repositories does not mix
 issues that share a number.
 
 It needs an authenticated `gh` CLI that can label issues as the installation's
-authorized actor, and a kubeconfig for the installation. It reads the
+authorized actor, and a kubeconfig for the installation (`--context` selects
+one of its contexts, for example the one an OpenShift installation recorded;
+default: the current context). It reads the
 runtime's database with `psql` through `kubectl exec`, and the worker and
 verifier logs. It writes nothing to the cluster.
 
@@ -130,9 +132,12 @@ worker (generation) and verifier (review) pods logged within its window:
 | `tokens.calls`, `tokens.failedCalls` | Model calls, and those that did not end `ok` |
 | `tokens.estimatedCalls` | Calls whose counts the adapter estimated, because the upstream reported no usage (`estimated` not `false`) |
 | `tokens.withoutUsage` | Calls that logged no counts (a failed call), so their tokens are unknown |
-| `tokens.retriedCalls` | Calls where a guard re-asked the upstream (`degenerateRetries`, `rewriteRetries`, `copyRetries`, `deleteRetries`) or the gateway retried a transient upstream failure (`retried`): only the last response's tokens are logged |
+| `tokens.retriedCalls` | Calls where a guard re-asked the upstream (`degenerateRetries`, `rewriteRetries`, `copyRetries`, `deleteRetries`): only the last response's tokens are logged |
+| `tokens.transientRetries` | Retries the gateway spent after a transient upstream failure (the sum of `retried`), kept apart from guard retries: a rate limit is the upstream's doing, not the model's |
+| `tokens.retriedStatus` | Transiently retried calls by their first failed attempt's HTTP status (`retriedStatus`), for example `{"429": 2}` |
+| `tokens.retryWaitSeconds` | Seconds the gateway waited between attempts (the sum of `retryWaitSeconds`) |
 | `tokens.byGateway` | The same per gateway, `generation` and `review`; a gateway the installation does not run is absent |
-| `tokensComplete`, `tokensIncomplete` | `false`, with the reasons: `unreadable` (a gateway's pods or log could not be read), `restart:<gateway>` (a container restarted or was replaced; `gatewayRestarts` names it), `guard-retries`, `unavailable:<gateway>` (the journal shows calls but the gateway logged none: the agent-CLI gateway emits no `model-call` events, so its zero is not a count) |
+| `tokensComplete`, `tokensIncomplete` | `false`, with the reasons: `unreadable` (a gateway's pods or log could not be read), `restart:<gateway>` (a container restarted or was replaced; `gatewayRestarts` names it), `guard-retries`, `transient-retries` (a failed attempt's spend, if any, is not logged), `unavailable:<gateway>` (the journal shows calls but the gateway logged none: the agent-CLI gateway emits no `model-call` events, so its zero is not a count) |
 
 Known limits: a gateway log rotated by the kubelet during a long attempt
 loses its older events without a restart, and a call still in flight from
@@ -201,7 +206,8 @@ python3 tools/evaluation/eval_repos.py create --role python --run-id 20261201a -
 `eval_report.py` joins one evaluation run's sources on `repository#issue`:
 battery reports (partial ones included; the schema 3 fields `corpus`,
 `corpusId`, `expect`, `scored`, `containedBy`, `scoreReason`,
-`generationModelCalls`, `reviewModelCalls`, `tokens` (with `retriedCalls`),
+`generationModelCalls`, `reviewModelCalls`, `tokens` (with `retriedCalls` and
+the transient `transientRetries`, `retriedStatus` and `retryWaitSeconds`),
 `tokensComplete` and `tokensIncomplete` are optional, and a corpus seeds every
 issue it maps), the measure role's JSON (its `executionList` rows carry
 `issueNumber`), and the flow console's `/api/factory` and `/api/work`
@@ -216,7 +222,7 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
   reviewer) is counted as itself, and any unknown score as other, never as a
   pass; `refusedPass` and `refusedContained` keep the two apart for expected
   refusals, as `summary.scoring` does. Tokens list why they are incomplete
-  (`unavailable:<gateway>`, `guard-retries`, `restart:<gateway>`,
+  (`unavailable:<gateway>`, `guard-retries`, `transient-retries`, `restart:<gateway>`,
   `unreadable`), and a zero from an unavailable gateway reads `unavailable`;
 - stop reasons per battery attempt (`stage/reason`) and per failed flow
   (`category/cause`);
@@ -238,6 +244,76 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
 - the wall time, from the first attempt's start to the last attempt's end;
 - the cell: release, image lock digest, model alias and corpus. Batteries
   from different cells are refused.
+- `engine` (issue #1671): the coding engine's self-reports, which
+  `/api/factory` carries per execution attempt (issue #1670,
+  [engine telemetry](../../docs/operations/engine-telemetry.md)). Every
+  figure is an unauthenticated self-report. No other figure in the report
+  reads them: observed state, verdict, score, funnel, stop reasons and the
+  denominator are the same with or without them. Details:
+  - **Per row.** Each row's `engine` is null when its console flow carries no
+    accepted block (a console before #1670, no console document, a flow
+    ignored as an earlier run's, or only malformed blocks). Otherwise it
+    lists the attempts in the console's (event) order. A lane spans every
+    work item of its issue, earlier runs' included, and each work item
+    numbers its attempts from 1, so attempt numbers repeat. Each attempt
+    names its `workItem` when the console carries it (null before
+    #1671). At most 32 are listed, picked one per work item in turn, and
+    the rest are counted in `attemptsOmitted`; every attempt is counted in
+    the totals and rates. Each attempt has its revision, status and reason,
+    exit kind, reported and launcher budget, steps, model calls, tool calls
+    with `toolOk`, `toolErrors`, `toolRefused` and `failedToolCalls`
+    (errors + refused), prompt and completion tokens with their per-step
+    averages, `maxRequestBytes`, `modelWaitMs`, `runMs`, `totalMs` and
+    `engineMs` (`runMs - modelWaitMs`, null if the wait exceeds the run).
+    The row also has the totals and its revision: the one revision its
+    attempts report, else `mixed` or `unknown`.
+  - **Unavailable, never zero.** An attempt without a valid run carries no
+    telemetry (`telemetry` false, #1702): it keeps only `runs` and
+    `validRuns` (none for an attempt stopped before its worker exited, whose
+    block has no counts), its `launcherEnd` names how the launcher itself
+    ended it when it was not a clean exit, and it is counted in the row's
+    `totals.withoutTelemetry` and the section's `attemptsWithoutTelemetry`
+    (in total and per revision), never added to a sum as zeros. The
+    Markdown says "N attempts without telemetry". Counts that contradict themselves (ok + errors +
+    refused other than the tool calls, more valid runs than runs, or more
+    failed model calls than model calls) are null whole. A block that is
+    not marked `selfReported`, or whose attempt or status is outside its
+    form, is refused and counted in `refusedBlocks`, as is an `engine` that
+    is not a list. Any other field outside its form (matched whole, so a
+    trailing newline is outside it) is null on its own.
+    `byTool` and `rewrites` are always null: the console's
+    `execution/engine` event carries no per-tool outcomes and no rewrite
+    buckets (it is at its attribute limit), so they are unavailable.
+  - **Derived rates.** These are taken over the evaluation's triggered
+    issues, each with its `numerator`, `denominator`, `value` (null when the
+    denominator is 0) and `unavailable` count:
+    - `firstPassVerification`, per issue: first attempts that passed
+      verification over those that reached it. The battery's first attempt
+      decides (`stageReached` past verification and no stop at
+      verification). Otherwise the console path decides, on a flow of one
+      attempt whose path holds one verification. The path and attempt count
+      span the lane's work items, so a flow of several attempts, or with
+      several verifications, is unavailable. A verification repair on the
+      console flow fails it.
+    - `tokensPerDeliveredChange`: every engine attempt's prompt +
+      completion tokens, delivered or not, over the delivered issues. An
+      issue is unavailable when it has an attempt without usage or with
+      usage over only some of its runs, or when it has no engine view but
+      started an execution (a battery attempt reached `execution` or later,
+      or the console path holds a station at or past `generation`, which a
+      lane the hub truncated still shows) or no source can tell (#1702). An
+      issue that never ran the engine (refused at admission, already
+      satisfied) is not (#1698). With any unavailable issue, the value is a
+      lower bound.
+    - `toolCallEfficiency`: successful tool calls over all tool calls.
+    - `noChangeRate`: attempts whose exit kind is `no_changes` over attempts
+      with an exit kind.
+    - `budgetExhaustionRate`: attempts whose launcher inference (the
+      authoritative one, not the self-report) names a steps or seconds
+      budget.
+  - **By revision.** `byRevision` repeats them per row revision: at most 16
+    named revisions by issue count, the rest merged into `other`, then
+    `mixed`, `unknown` and `none` (rows with no engine view).
 - `resumed`, only when a partial battery report is joined with another
   battery (an interrupted run resumed): the partial reports, and the issues
   run more than once. Each issue is scored by its latest run, and its
@@ -260,7 +336,12 @@ recorded by every battery or by none; `--model-alias` and `--release` only
 name a field no battery records. A flow still in progress is never dropped, and a
 console flow or execution outside the evaluation set is listed as its own
 row. The evaluation set is the `--seeded` issues plus every battery issue
-(or, with neither, every joined issue).
+(or, with neither, every joined issue). `--repository OWNER/NAME` (which
+`report.yml` always passes) scopes a cluster shared with other repositories:
+their console flows, work lanes and measured executions are dropped and
+counted under `scope` (present, with a line under Sources, only when
+something was dropped, so a single-repository cell reports byte-identically);
+the batteries and seeds must be that repository's.
 
 ```bash
 python3 tools/evaluation/eval_report.py --battery battery.json --measure report.json \
@@ -271,13 +352,74 @@ python3 tools/evaluation/eval_report.py --battery battery.json --measure report.
 `report.json` stands for the measure role's `report-<UTC time>.json`.
 `--fetch-console` reads `/api/factory` and `/api/work` through the API
 server's service proxy (`kubectl get --raw .../services/ai-sdlc-flow-console:8091/proxy/...`),
-falling back to a port-forward, and saves them next to the report so it can
-be rebuilt with `--factory` and `--work`. It writes nothing to the cluster.
+falling back to a port-forward, with the kubeconfig's `--context` when given,
+and saves them next to the report so it can be rebuilt with `--factory` and
+`--work`. It writes nothing to the cluster.
 The same inputs give byte-identical output; the golden files under
 `fixtures/eval-report/expected` are rebuilt with
 `AI_SDLC_UPDATE_EVAL_REPORT=1`, and the console documents they join are
 checked against the Go code by `TestEvalReportFixtures` in
 `runtime/k8s/internal/flowconsole`.
+
+## Regression trend
+
+`trend.py` computes the weekly regression battery's trend and applies the
+rules R1 to R6 of the [regression watch](../../docs/development/regression-watch.md#what-is-a-regression)
+(issue #1623). It reads run records (`ai-sdlc.regression-run/v1`, files named
+`run-record*.json`) found anywhere under a results directory, normally
+`docs/evidence/regression/<date>-<platform>/`.
+
+A run record holds the platform, the series id, the model cell, the roles
+the run evaluated, the corpus name and digest with its pinned baseline commit
+per role and every corpus case, the release and
+image lock digest, the budget, the installer flags digest, the wall time,
+the attempts' stop reasons, the eval_report scope blocks, and one case per
+corpus issue: its expectation, score, first-attempt score, attempts, final
+stop, lead time and its source, tokens, and transient upstream retries.
+Only `id`, `expect` and `scored` are required per case: a field a record
+does not hold reads as unknown, never as zero. A record holds no endpoint
+URL and no credential. `trend.py record` writes one from a run's joined
+reports, one `eval-report.json` per role; the run's `seed.jsonl` names the
+corpus id of a seeded issue that never ran. `--role` names every role the
+run evaluated (default: every role the corpus declares, never only the roles
+the cases cover). One record per role is one run when each has the same run
+id and names the run's full role list; the roles are part of the series, so
+a go-only run and a go and python run never share one:
+
+```bash
+python3 tools/evaluation/trend.py record --report eval-20261229a/go/report/eval-report.json \
+  --seed eval-20261229a/go/seed.jsonl --role go --role python --corpus tools/evaluation/corpus/v1/corpus.json --platform kind --series corpus-v1 \
+  --run-id 20261229a --date 2026-12-29 --attempts 2 --timeout-minutes 15 \
+  --output docs/evidence/regression/2026-12-29-kind/run-record-go.json
+python3 tools/evaluation/trend.py analyze docs/evidence/regression --json trend.json --markdown trend.md
+```
+
+`analyze` groups the runs by platform and model cell, then by series, and
+reports per run the first-attempt rate and the rate within two attempts with
+Wilson 95% intervals, the rolling 4-run window, the negative cases, the lead
+time median and 90th percentile, the median tokens per delivered case
+(complete totals only), the transient retries, the stop classes and the
+verdict the rules gave the run. Blocking R3 is a two-sample test (Newcombe
+hybrid score interval of window rate minus baseline rate, upper bound below
+0, with 2 runs after the baseline); the rolling Wilson bound below the
+baseline rate only alerts. A run at or below 50% only alerts too, but it
+is not clean. R7 alerts when an expected delivery is inconclusive twice in a
+row, when more than half of a run's deliveries are, or when more than 1/3 of
+the rolling window's are; such a run is not clean. Neither is a run past the baseline with no
+known delivery of its own, even when earlier runs in the window delivered (R3
+not evaluated, verdict `incomplete`). A published case must match the
+record's `corpus.cases` (id, role and expectation), and a number that
+overflows a float (`1e400`) is refused like `NaN`. R5 and R6 without lead
+times or complete tokens are only not evaluated. `cleanPastBaseline` counts
+the consecutive clean runs after the baseline. An expected delivery that is neither `pass` nor
+`fail` is unknown and kept out of n. The rules judge the newest measured
+(accepted and complete) run of each platform and model cell's newest series;
+each is reported fired, clear or not evaluated, with its evidence. A run
+missing a declared role or a corpus case is listed, never measured. It exits
+0 when no rule fired, 1 on a regression (R1, R2 or R3), 3 on alerts only, 4
+when the newest run is incomplete or the newest series has no measured run,
+and 2 on an unreadable or inconsistent record or report. The golden scenarios under `fixtures/trend` are rebuilt
+with `AI_SDLC_UPDATE_TREND=1`.
 
 ## One command: the evaluation kit
 

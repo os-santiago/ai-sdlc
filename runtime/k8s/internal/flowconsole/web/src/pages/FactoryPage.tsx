@@ -15,13 +15,14 @@ import {
   Title,
   Tooltip
 } from '@patternfly/react-core';
+import { EngineEfficiency } from '../components/factory/EngineEfficiency';
 import { FailureList } from '../components/factory/FailureList';
 import { IncidentList } from '../components/factory/IncidentList';
 import { StationTable } from '../components/factory/StationTable';
 import { dur, pct } from '../format';
 import type { Translate } from '../i18n';
 import type { FactoryDocument } from '../types';
-import { doraTiles, hasDoraData, type MetricTile } from '../utils/factory';
+import { doraTiles, hasDoraData, productionNote, type MetricTile } from '../utils/factory';
 import { windowText } from './OverviewPage';
 
 interface FactoryPageProps {
@@ -57,6 +58,7 @@ function yieldTiles(doc: FactoryDocument, t: Translate): MetricTile[] {
     { label: t('fx.fpy'), value: pct(y.firstPassYield), note: t('fx.fpy.note', { n: y.firstPass, m: y.terminal }), help: t('fx.fpy.help') },
     { label: t('fx.recovery'), value: pct(y.repairRecovery), note: t('fx.recovery.note', { n: y.repairedDelivered, m: y.repairedTerminal }), help: t('fx.recovery.help') },
     { label: t('fx.inprogress'), value: String(y.inProgress), note: t('fx.inprogress.note', { b: y.blocked, n: y.flows }), help: t('fx.inprogress.help') },
+    ...(doc.outerLoop ? [{ label: t('fx.production'), value: String(y.inProduction || 0), note: productionNote(y, t), help: t('fx.production.help') }] : []),
     { label: t('fx.lead'), value: dur(doc.lots.leadP50Ms), note: doc.lots.count ? t('fx.lead.note', { p90: dur(doc.lots.leadP90Ms), n: doc.lots.count }) : t('fx.lead.none'), help: t('fx.lead.help') },
     { label: t('fx.andon'), value: String(doc.incidents.open), note: t('fx.andon.note', { n: doc.incidents.total }), help: t('fx.andon.help') }
   ];
@@ -100,11 +102,14 @@ export function FactoryPage({ doc, failed, t }: FactoryPageProps) {
           </GridItem>
         )}
         <GridItem span={12}>
+          <EngineEfficiency doc={doc} t={t} renderTiles={(tiles) => <MetricList tiles={tiles} />} />
+        </GridItem>
+        <GridItem span={12}>
           <Card>
             <CardBody>
               <ExpandableSection toggleText={t('fx.defs')}>
                 <ul className="aisf-defs">
-                  {['flow', 'outcome', 'rates', 'cause', 'stations', 'times', 'bottleneck', 'lots', 'dora', 'incidents', 'window'].map((key) => (
+                  {['flow', 'outcome', 'rates', 'cause', 'stations', 'times', 'bottleneck', 'lots', 'dora', 'engine', 'incidents', 'window'].map((key) => (
                     <li key={key}>{t(`fx.def.${key}`)}</li>
                   ))}
                 </ul>

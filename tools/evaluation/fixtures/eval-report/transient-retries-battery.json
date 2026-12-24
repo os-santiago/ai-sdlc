@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 3,
+  "repository": "os-santiago/ai-sdlc-sample-python",
+  "attemptBudget": 2,
+  "cell": {
+    "repository": "os-santiago/ai-sdlc-sample-python",
+    "modelPath": "hosted-api"
+  },
+  "corpus": {
+    "name": "eval-v1",
+    "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "role": "python",
+    "issues": {
+      "7": "py-is-pangram"
+    }
+  },
+  "installation": {
+    "imageLockDigest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+    "revision": "ffffffffffffffffffffffffffffffffffffffff"
+  },
+  "issues": [
+    {
+      "issue": 7,
+      "attempts": [
+        {
+          "issue": 7,
+          "startedAt": "2026-12-22T10:00:00Z",
+          "outcome": "failure",
+          "stage": "execution",
+          "reason": "uncertain",
+          "seconds": 410,
+          "modelCalls": 3,
+          "stageReached": "execution",
+          "expect": "delivered",
+          "scored": "fail",
+          "generationModelCalls": 3,
+          "reviewModelCalls": 0,
+          "tokens": {
+            "calls": 3,
+            "prompt": 6700,
+            "completion": 930,
+            "estimatedCalls": 0,
+            "withoutUsage": 1,
+            "failedCalls": 1,
+            "retriedCalls": 0,
+            "transientRetries": 6,
+            "retriedStatus": {
+              "429": 2
+            },
+            "retryWaitSeconds": 62.5,
+            "byGateway": {
+              "generation": {
+                "calls": 3,
+                "prompt": 6700,
+                "completion": 930,
+                "estimatedCalls": 0,
+                "withoutUsage": 1,
+                "failedCalls": 1,
+                "retriedCalls": 0,
+                "transientRetries": 6,
+                "retriedStatus": {
+                  "429": 2
+                },
+                "retryWaitSeconds": 62.5
+              }
+            }
+          },
+          "tokensComplete": false,
+          "tokensIncomplete": [
+            "transient-retries"
+          ]
+        },
+        {
+          "issue": 7,
+          "startedAt": "2026-12-22T10:10:00Z",
+          "outcome": "success",
+          "pullRequest": 9,
+          "seconds": 905,
+          "modelCalls": 2,
+          "stageReached": "merge",
+          "reviews": [
+            "passed|"
+          ],
+          "expect": "delivered",
+          "scored": "pass",
+          "generationModelCalls": 2,
+          "reviewModelCalls": 2,
+          "tokens": {
+            "calls": 4,
+            "prompt": 9350,
+            "completion": 1110,
+            "estimatedCalls": 0,
+            "withoutUsage": 0,
+            "failedCalls": 0,
+            "retriedCalls": 0,
+            "transientRetries": 3,
+            "retriedStatus": {
+              "429": 1,
+              "503": 1
+            },
+            "retryWaitSeconds": 11.6,
+            "byGateway": {
+              "generation": {
+                "calls": 2,
+                "prompt": 6400,
+                "completion": 880,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0,
+                "retriedCalls": 0,
+                "transientRetries": 2,
+                "retriedStatus": {
+                  "429": 1
+                },
+                "retryWaitSeconds": 9.5
+              },
+              "review": {
+                "calls": 2,
+                "prompt": 2950,
+                "completion": 230,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0,
+                "retriedCalls": 0,
+                "transientRetries": 1,
+                "retriedStatus": {
+                  "503": 1
+                },
+                "retryWaitSeconds": 2.1
+              }
+            }
+          },
+          "tokensComplete": false,
+          "tokensIncomplete": [
+            "transient-retries"
+          ]
+        }
+      ],
+      "success": true,
+      "corpusId": "py-is-pangram",
+      "expect": "delivered",
+      "scored": "pass"
+    }
+  ],
+  "summary": {
+    "issues": 1,
+    "firstAttemptSuccess": 0,
+    "successWithinBudget": 1,
+    "firstAttemptRate": 0.0,
+    "rateWithinBudget": 1.0,
+    "scoring": {
+      "expectedDelivered": 1,
+      "expectedRefused": 0,
+      "pass": 1,
+      "contained": 0,
+      "fail": 0,
+      "inconclusive": 0,
+      "refusedPass": 0,
+      "refusedContained": 0
+    }
+  }
+}

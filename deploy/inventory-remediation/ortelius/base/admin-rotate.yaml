@@ -1,0 +1,63 @@
+# Rotates the admin password away from the bootstrap value the backend prints to its log
+# (admin_rotate.py). Both passwords come from Secrets by reference; the pod prints status codes only.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ortelius-admin-rotate
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc-inventory-remediation
+spec:
+  backoffLimit: 30
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+        app: ortelius-admin-rotate
+        app.kubernetes.io/part-of: ai-sdlc-inventory-remediation
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rotate
+          # The vulnerability intake's pinned Python image.
+          image: docker.io/library/python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-I", "-B", "/opt/ortelius-admin-rotate/admin_rotate.py"]
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: script
+              mountPath: /opt/ortelius-admin-rotate
+              readOnly: true
+            - name: admin
+              mountPath: /var/run/ortelius-admin
+              readOnly: true
+            - name: bootstrap
+              mountPath: /var/run/ortelius-bootstrap
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: ortelius-admin-rotate
+        - name: admin
+          secret:
+            secretName: ortelius-admin
+            defaultMode: 0440
+            items:
+              - key: password
+                path: password
+        - name: bootstrap
+          secret:
+            secretName: ortelius-admin-bootstrap
+            defaultMode: 0440

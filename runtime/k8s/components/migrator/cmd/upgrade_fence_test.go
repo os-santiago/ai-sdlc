@@ -62,13 +62,107 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 87 {
+	if count < 34 || count > 95 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 87 || source[86].Filename != "0087_ci_failure_check_items.sql" || source[85].Filename != "0086_review_findings.sql" || source[84].Filename != "0085_flow_console_held_decision.sql" || source[83].Filename != "0084_merge_strandings.sql" || source[82].Filename != "0083_validate_stop_feedback_detail.sql" || source[81].Filename != "0082_stop_feedback_detail_followups.sql" || source[80].Filename != "0081_module_mismatch_decision.sql" || source[79].Filename != "0080_required_check_infra_retry.sql" || source[78].Filename != "0079_verification_stop_review.sql" || source[77].Filename != "0078_repository_readiness.sql" || source[76].Filename != "0077_review_criterion_conflict.sql" || source[75].Filename != "0076_no_change_diagnostic.sql" || source[74].Filename != "0075_stop_feedback.sql" || source[73].Filename != "0074_verification_kill_stop_decisions.sql" || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 95 || source[94].Filename != "0095_engine_metrics_stopped_before_exit.sql" || source[93].Filename != "0094_execution_engine_metrics.sql" || source[92].Filename != "0093_review_model_stop.sql" || source[91].Filename != "0092_repository_connections.sql" || source[90].Filename != "0091_model_stop_diagnostic.sql" || source[89].Filename != "0090_merge_non_required_check_stop.sql" || source[88].Filename != "0089_merge_stranding_retried.sql" || source[87].Filename != "0088_stop_feedback_terminal_verification.sql" || source[86].Filename != "0087_ci_failure_check_items.sql" || source[85].Filename != "0086_review_findings.sql" || source[84].Filename != "0085_flow_console_held_decision.sql" || source[83].Filename != "0084_merge_strandings.sql" || source[82].Filename != "0083_validate_stop_feedback_detail.sql" || source[81].Filename != "0082_stop_feedback_detail_followups.sql" || source[80].Filename != "0081_module_mismatch_decision.sql" || source[79].Filename != "0080_required_check_infra_retry.sql" || source[78].Filename != "0079_verification_stop_review.sql" || source[77].Filename != "0078_repository_readiness.sql" || source[76].Filename != "0077_review_criterion_conflict.sql" || source[75].Filename != "0076_no_change_diagnostic.sql" || source[74].Filename != "0075_stop_feedback.sql" || source[73].Filename != "0074_verification_kill_stop_decisions.sql" || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 95 {
+		// Reverse 0095: the engine self-report reason stopped-before-exit
+		// and the consistency check as 0094 left it.
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.execution_engine_metrics DROP CONSTRAINT execution_engine_metrics_reason_check;
+ALTER TABLE public.execution_engine_metrics ADD CONSTRAINT execution_engine_metrics_reason_check CHECK (reason IN ('', 'no-record', 'no-line', 'read-error', 'not-started', 'held-open', 'oversize', 'partial', 'multiple', 'invalid', 'exit-mismatch', 'timing-mismatch', 'runs-dropped'));
+ALTER TABLE public.execution_engine_metrics DROP CONSTRAINT execution_engine_metrics_consistency_check;
+ALTER TABLE public.execution_engine_metrics ADD CONSTRAINT execution_engine_metrics_consistency_check CHECK ((status = 'valid') = (reason = '') AND (status NOT IN ('valid', 'partial') OR valid_runs > 0) AND (status <> 'unavailable' OR valid_runs = 0) AND (record IS NULL) = (reason = 'no-record') AND (budget_agreement = 'unknown' OR valid_runs > 0));
+DELETE FROM public.schema_migrations WHERE filename='0095_engine_metrics_stopped_before_exit.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:94]
+	}
+	if count < 94 {
+		// Reverse 0094: the engine self-report record (created empty) and its
+		// policies.
+		if _, err = db.Pool.ExecContext(ctx, `DROP TABLE public.execution_engine_metrics;
+DELETE FROM public.schema_migrations WHERE filename='0094_execution_engine_metrics.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:93]
+	}
+	if count < 93 {
+		// Reverse 0093: the review model stop reasons and the review-stopped
+		// stop feedback.
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.review_runs DROP CONSTRAINT review_runs_reason_check;
+ALTER TABLE public.review_runs ADD CONSTRAINT review_runs_reason_check CHECK(reason IN ('','expired','revoked','uncertain','rejected','request-changes','review-budget-exhausted','criterion-conflict'));
+ALTER TABLE public.stop_feedback DROP CONSTRAINT stop_feedback_stop_check;
+ALTER TABLE public.stop_feedback ADD CONSTRAINT stop_feedback_stop_check CHECK (stop IN ('generation-no-change', 'repair-no-change', 'generation-stopped', 'verification-refused', 'verification-stopped', 'criterion-conflict', 'already-satisfied-unconfirmed', 'already-satisfied-unconfirmed-modified', 'module-mismatch', 'review-changes-requested'));
+ALTER TABLE public.stop_feedback DROP CONSTRAINT stop_feedback_review_stop_check;
+ALTER TABLE public.stop_feedback ADD CONSTRAINT stop_feedback_review_stop_check CHECK ((stage = 'review') = (stop IN ('criterion-conflict', 'review-changes-requested')));
+DELETE FROM public.schema_migrations WHERE filename='0093_review_model_stop.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:92]
+	}
+	if count < 92 {
+		// Reverse 0092: the repository connection record (created empty),
+		// its immutability trigger and the stop reason check as 0059 left it.
+		if _, err = db.Pool.ExecContext(ctx, `DROP TABLE public.repository_connections;
+DROP FUNCTION public.repository_connection_immutable();
+ALTER TABLE public.execution_requests DROP CONSTRAINT execution_requests_stop_reason_check;
+ALTER TABLE public.execution_requests ADD CONSTRAINT execution_requests_stop_reason_check
+    CHECK (stop_reason IN ('', 'aborted', 'expired', 'authority-revoked', 'uncertain', 'candidate-captured',
+        'capture-lifecycle', 'capture-export-size', 'capture-bundle', 'capture-prepared-input', 'capture-claim-lapsed',
+        'capture-timeout', 'capture-canceled', 'capture-proof-phase', 'capture-no-change', 'capture-repair-unchanged-tree',
+        'capture-external-review-declaration', 'capture-external-review-scope', 'capture-delta-build', 'capture-store',
+        'capture-internal'));
+DELETE FROM public.schema_migrations WHERE filename='0092_repository_connections.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:91]
+	}
+	if count < 91 {
+		// Reverse 0091: the model call stop column of execution_failures.
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.execution_failures DROP CONSTRAINT execution_failures_model_stop_exit_check, DROP COLUMN model_stop;
+DELETE FROM public.schema_migrations WHERE filename='0091_model_stop_diagnostic.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:90]
+	}
+	if count < 90 {
+		// Reverse 0090: the non-required-check merge stop reasons.
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.merge_requests DROP CONSTRAINT merge_requests_reason_check;
+ALTER TABLE public.merge_requests ADD CONSTRAINT merge_requests_reason_check CHECK(reason IN ('','expired','revoked','uncertain','rejected','not-sent','required-check-failed','required-check-infra-retry'));
+DELETE FROM public.schema_migrations WHERE filename='0090_merge_non_required_check_stop.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:89]
+	}
+	if count < 89 {
+		// Reverse 0089: the branch deletion columns, and the stranding
+		// journal's reason checks as 0084 created them (without retried).
+		if _, err = db.Pool.ExecContext(ctx, `DROP INDEX public.merge_strandings_branch_pending;
+ALTER TABLE public.merge_strandings DROP COLUMN branch_retry_at, DROP COLUMN branch_state;
+ALTER TABLE public.merge_strandings DROP CONSTRAINT merge_strandings_reason_check;
+ALTER TABLE public.merge_strandings ADD CONSTRAINT merge_strandings_reason_check
+    CHECK (reason IN ('authority', 'intake', 'execution-profile', 'review-profile', 'review-configuration', 'recipe'));
+ALTER TABLE public.merge_strandings DROP CONSTRAINT merge_strandings_reported_reason_check;
+ALTER TABLE public.merge_strandings ADD CONSTRAINT merge_strandings_reported_reason_check
+    CHECK (reported_reason IN ('authority', 'intake', 'execution-profile', 'review-profile', 'review-configuration', 'recipe'));
+DELETE FROM public.schema_migrations WHERE filename='0089_merge_stranding_retried.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:88]
+	}
+	if count < 88 {
+		// Reverse 0088: the release manager's stop feedback policy on the
+		// verification repair hand-offs.
+		if _, err = db.Pool.ExecContext(ctx, `DROP POLICY stop_feedback_reader ON public.verification_repair_handoffs;
+DELETE FROM public.schema_migrations WHERE filename='0088_stop_feedback_terminal_verification.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:87]
 	}
 	if count < 87 {
 		// Reverse 0087: the CI-failure check item IDs in the candidate's
@@ -1177,8 +1271,16 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 	}
 }
 
-// The configuration protocol admits the current catalog (87), a source
-// missing only the CI-failure check item relaxation (86), a source
+// The configuration protocol admits the current catalog (95), a source
+// missing only the engine self-report stopped-before-exit relaxation (94),
+// a source missing the engine self-report record too (93), a source missing the
+// review model stop relaxation too (92), a source missing the
+// repository connection record too (91), a source missing the
+// model stop diagnostic column too (90), a source missing the
+// non-required-check stop relaxation too (89), a source
+// missing the retried stranding journal extension too (88), a source missing the
+// stop feedback terminal verification relaxation too (87), a
+// source missing the CI-failure check item relaxation too (86), a source
 // missing the review findings record too (85), a source missing the
 // held-decision relaxation too (84), a source missing the
 // stranded publication journal too (83), a source
@@ -1209,7 +1311,7 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 // console's policy relaxation (46), and a source missing the additive tool
 // journal (0042), and refuses a started tool call.
 func TestConfigurationUpgradeFenceProtocolAdmitsToolJournalSource(t *testing.T) {
-	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87} {
+	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95} {
 		db, name, connection, catalog := upgradeProtocolFixture(t, count)
 		seed, err := os.ReadFile("../../../internal/store/testdata/browser_upgrade_history.sql")
 		if err != nil {

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Translate } from '../i18n';
-import { categoryLabel, doraTiles, frequency, laneRoute, progressBadge, progressSummary } from '../utils/factory';
+import { categoryLabel, deliveryStopNote, doraTiles, ENGINE_EFFICIENCY, ENGINE_GROUPS, engineEfficiency, engineNote, engineRevisionLabel, engineTiles, engineUsage, flowOutcome, frequency, laneRoute, productionNote, progressBadge, progressSummary } from '../utils/factory';
 
 let en: Translate;
 let es: Translate;
@@ -81,5 +81,62 @@ describe('flow progress helpers', () => {
     expect(progressBadge({ progress: { attempt: 3, repair: 'external-review' } } as never, es)).toBe('reparación de revisión externa, intento 3');
     expect(laneRoute('os-santiago/quarkus-super-heroes#14')).toBe('#/flow/os-santiago/quarkus-super-heroes/14');
     expect(laneRoute('work-item/00000000-0000-4000-8000-000000000001')).toBeNull();
+  });
+});
+
+describe('production state helpers (#1580)', () => {
+  it('labels delivered flows by production state and keeps unknown states as delivered', () => {
+    expect(flowOutcome({ outcome: 'delivered', production: 'delivery-stopped' }, en)).toEqual({ color: 'red', text: 'merged · delivery stopped' });
+    expect(flowOutcome({ outcome: 'delivered', production: 'delivered-to-production' }, en)).toEqual({ color: 'green', text: 'in production' });
+    expect(flowOutcome({ outcome: 'delivered', production: 'delivery-in-progress' }, es)).toEqual({ color: 'blue', text: 'fusionado · entregándose' });
+    expect(flowOutcome({ outcome: 'delivered', production: 'future-state' }, en)).toEqual({ color: 'green', text: 'delivered' });
+    expect(flowOutcome({ outcome: 'delivered' }, en)).toEqual({ color: 'green', text: 'delivered' });
+    expect(flowOutcome({ outcome: 'in-progress', state: 'blocked' }, en).color).toBe('orange');
+  });
+
+  it('writes the production tile note', () => {
+    const y = { flows: 3, delivered: 3, failed: 0, inProgress: 0, blocked: 0, terminal: 3, firstPass: 3, repairedTerminal: 0, repairedDelivered: 0,
+      successRate: 1, firstPassYield: 1, repairRecovery: null, inProduction: 1, deliveryInProgress: 1, deliveryStopped: 1 };
+    expect(productionNote(y, en)).toBe('of 3 delivered · 1 delivering · 1 stopped after merge');
+  });
+
+  it('words a resolved delivery stop in the past tense (#1580)', () => {
+    expect(deliveryStopNote({ resolved: false }, en)).toBe('delivery stopped after the merge: the merged change is not in production');
+    expect(deliveryStopNote({ resolved: true }, en)).toBe('delivery stopped after the merge, since restarted or carried by a later delivery');
+    expect(deliveryStopNote({ resolved: true }, en)).not.toMatch(/not in production/);
+    expect(deliveryStopNote({ resolved: true }, es)).not.toMatch(/no está en producción/);
+  });
+});
+
+describe('engine efficiency panel', () => {
+  it('reads only the known version and labels every server group', () => {
+    expect(engineEfficiency({ engine: { efficiency: { version: 'ai-sdlc.flow-factory.engine-efficiency/v2', metrics: {} } } } as any)).toBeNull();
+    expect(engineEfficiency({} as any)).toBeNull();
+    expect(engineEfficiency({ engine: { efficiency: { version: ENGINE_EFFICIENCY, metrics: {}, byRevision: [] } } } as any)).not.toBeNull();
+    for (const g of ENGINE_GROUPS) expect(engineRevisionLabel(g, en)).not.toBe(g);
+    expect(engineRevisionLabel('0123456789ab', en)).toBe('0123456789ab');
+  });
+
+  it('names the steps and seconds budgets in their places', () => {
+    const rate = (numerator: number, denominator: number) => ({ unit: 'attempt', numerator, denominator, value: numerator / denominator, unavailable: 0 });
+    const budget = { ...rate(7, 9), byKind: { steps: rate(2, 9), seconds: rate(5, 9) } };
+    const tiles = engineTiles({ budgetExhaustionRate: budget } as any, en);
+    expect(tiles[1].value).toBe('78%');
+    expect(tiles[1].note).toBe('steps 2 · seconds 5 of 9 attempts');
+  });
+
+  it('shows dashes, not zeros, without data', () => {
+    expect(engineTiles(null, en).map((x) => x.value)).toEqual(['–', '–', '–', '–', '–']);
+    expect(engineUsage({ value: null })).toBe('–');
+    expect(engineUsage({ value: 2.5 })).toBe('3');
+  });
+
+  it('counts the attempts without telemetry in the note, never as zeros (#1702)', () => {
+    const panel = (metrics: object) => ({ version: ENGINE_EFFICIENCY, selfReported: true, metrics, byRevision: [] }) as any;
+    expect(engineNote(null, en)).toBe(en('fx.eng.unknown'));
+    expect(engineNote(panel({ attempts: 0 }), en)).toBe(en('fx.eng.none'));
+    expect(engineNote(panel({ attempts: 4, flows: 2 }), en)).toBe(en('fx.eng.note', { n: 4, f: 2 }));
+    expect(engineNote(panel({ attempts: 4, flows: 2, withoutTelemetry: 3 }), en)).toBe(en('fx.eng.note', { n: 4, f: 2 }) + en('fx.eng.notelemetry', { n: 3 }));
+    expect(engineNote(panel({ attempts: 4, flows: 2, withoutTelemetry: 3 }), es)).toContain('3 de ellos sin telemetría');
   });
 });

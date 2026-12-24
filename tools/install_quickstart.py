@@ -46,12 +46,13 @@ import time
 import host_resources
 import install
 import install_config
+import install_options
 import project_install
 
 API_VERSION = 'ai-sdlc.io/quickstart/v1'
 KIND = 'Quickstart'
 DEFAULT_CLUSTER = 'ai-sdlc-eval'
-DEFAULT_ENVIRONMENT = 'ai-sdlc-production'
+DEFAULT_ENVIRONMENT = install_options.value('--environment')
 MINIMUM_PYTHON = (3, 11)
 CONSOLE_PORT = 8080
 # The documented placeholder of a manifest whose merge rule does not exist
@@ -298,6 +299,15 @@ def confirm(question, prompt=input):
     return prompt(question + ' [y/N]: ').strip().lower() in ('y', 'yes')
 
 
+def _applies(when, profile):
+    """Whether a registry entry default applies to a quickstart profile:
+    the delivery bundle, or a LocalInstallation field the profile turns on.
+    None: quickstart computes the default in its own code."""
+    if when is None:
+        return False
+    return profile == 'delivery' if when == install_options.DELIVERY_BUNDLE else PROFILES[profile].get(when) is True
+
+
 def collect(args, interactive, prompt=input):
     """The answers: quickstart.json, then flags (which must agree), then
     prompts for what is still missing (interactive only)."""
@@ -355,13 +365,13 @@ def collect(args, interactive, prompt=input):
     profile = answers.get('profile')
     if profile == 'maintenance' and not answers.get('repository'):
         answers['repository'] = NO_REPOSITORY
-    if profile == 'delivery':
-        answers.setdefault('githubAuth', 'gh-cli')
-        answers.setdefault('flowConsole', True)
-        # An issue admission blocks gets a comment naming the fix (for
-        # example a missing ## Acceptance criteria section), instead of
-        # waiting silently (docs/operations/admission-feedback.md).
-        answers.setdefault('admissionFeedback', True)
+    # The quickstart's own defaults, named and justified in the option
+    # registry (install_options.ENTRY_DEFAULTS): with the delivery profile,
+    # gh-cli, the flow console and admission feedback (an issue admission
+    # blocks gets a comment naming the fix, docs/operations/admission-feedback.md).
+    for default in install_options.entry_defaults(install_options.QUICKSTART):
+        if profile in PROFILES and _applies(default.when, profile):
+            answers.setdefault(install_options.BY_FLAG[default.flag].quickstart, default.value)
     # Missing required values are reported with the prerequisites
     # (missing_inputs); main validates strictly before any effect.
     return validate(answers, allow_missing=True)

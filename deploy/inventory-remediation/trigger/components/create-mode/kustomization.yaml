@@ -1,0 +1,25 @@
+# --mode create: the intake files issues. Adds --issues-token-file and mounts the installer-managed
+# publication credential (ai-sdlc-publication-client, Issues: write) by reference; nobody reads or
+# copies it. Plan and dry-run renderings never carry this mount.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# The mode marker: every mode component creates this same ConfigMap, so combining two of them (in
+# either order) fails the build with a duplicate resource instead of mixing their effects.
+resources:
+  - mode.yaml
+configMapGenerator:
+  - name: remediation-trigger-params
+    behavior: merge
+    literals:
+      - mode=create
+patches:
+  - target:
+      group: batch
+      version: v1
+      kind: CronJob
+      name: remediation-trigger
+    patch: |-
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/args/-", "value": "--issues-token-file"}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/args/-", "value": "/var/run/remediation-trigger/github-issues/credential.json"}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/volumeMounts/-", "value": {"name": "github-issues", "mountPath": "/var/run/remediation-trigger/github-issues", "readOnly": true}}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/volumes/-", "value": {"name": "github-issues", "secret": {"secretName": "ai-sdlc-publication-client", "defaultMode": 288, "items": [{"key": "credential.json", "path": "credential.json"}]}}}

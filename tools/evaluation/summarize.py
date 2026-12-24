@@ -279,15 +279,38 @@ def token_totals(attempts):
     recorded = [a for a in attempts if isinstance(a.get('tokens'), dict)]
     if not recorded:
         return None
-    total = {'prompt': 0, 'completion': 0, 'estimatedCalls': 0, 'withoutUsage': 0, 'calls': 0}
+    total = {'prompt': 0, 'completion': 0, 'estimatedCalls': 0, 'withoutUsage': 0, 'calls': 0, 'transientRetries': 0}
     for a in recorded:
         for key in total:
             value = a['tokens'].get(key)
             total[key] += value if type(value) is int and value >= 0 else 0
+    # The gateway's transient upstream retries (run_battery.py, #1618): the
+    # retried calls by first failed status and the seconds waited. Absent
+    # in reports written before them, which count as none.
+    statuses, waited = {}, 0.0
+    for a in recorded:
+        retried = a['tokens'].get('retriedStatus')
+        for status, calls in (retried.items() if isinstance(retried, dict) else ()):
+            if isinstance(status, str) and status.isdigit() and type(calls) is int and calls > 0:
+                statuses[status] = statuses.get(status, 0) + calls
+        wait = a['tokens'].get('retryWaitSeconds')
+        if type(wait) in (int, float) and wait > 0:
+            waited += wait
+    total['retriedStatus'] = dict(sorted(statuses.items()))
+    total['retryWaitSeconds'] = round(waited, 1)
     total['attemptsWithTokens'] = len(recorded)
     total['incompleteAttempts'] = sum(1 for a in recorded if a.get('tokensComplete') is not True)
     total['attemptsWithoutTokens'] = len(attempts) - len(recorded)
     return total
+
+
+def transient_text(t):
+    """The gateway's transient upstream retries, for example `3 (429: 2
+    calls); 12.5 s waited`."""
+    if not t['transientRetries']:
+        return 'none'
+    statuses = ', '.join('%s: %d call%s' % (status, calls, '' if calls == 1 else 's') for status, calls in t['retriedStatus'].items())
+    return '%d%s; %s s waited' % (t['transientRetries'], ' (%s)' % statuses if statuses else '', t['retryWaitSeconds'])
 
 
 def summarize_cell(cell_trials):
@@ -488,6 +511,7 @@ def markdown(summary):
             t = c['tokens']
             lines.append('| Gateway tokens, all trials (prompt / completion) | %d / %d over %d calls; %d estimated, %d without usage; %d of %d attempts incomplete |' % (
                 t['prompt'], t['completion'], t['calls'], t['estimatedCalls'], t['withoutUsage'], t['incompleteAttempts'], t['attemptsWithTokens']))
+            lines.append('| Transient upstream retries, all trials | %s |' % transient_text(t))
         if 'negativeCases' in c:
             n = c['negativeCases']
             lines += ['', '### Expected refusals', '',

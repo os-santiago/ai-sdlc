@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 )
 
 // ErrStopFeedback never carries driver errors or row contents.
@@ -17,8 +20,9 @@ var ErrStopFeedback = errors.New("stop feedback journal denied")
 // and its criterion-conflict stop, 0079 the already-satisfied-unconfirmed
 // verification stop, 0081 the module-mismatch verification stop, and 0082
 // the already-satisfied-unconfirmed-modified verification stop of the
-// modified-files evidence, and 0086 the review-changes-requested review
-// stop of a terminal request for changes). The stops are the closed set
+// modified-files evidence, 0086 the review-changes-requested review
+// stop of a terminal request for changes, and 0093 the review-stopped review
+// stop of a review without a verdict). The stops are the closed set
 // internal/stopfeedback renders; the store only checks membership.
 const (
 	StopStageGeneration   = "generation"
@@ -33,7 +37,17 @@ var stopFeedbackStops = map[string]string{
 	"module-mismatch":                        StopStageVerification,
 	ReviewCriterionConflict:                  StopStageReview,
 	ReviewChangesRequestedStop:               StopStageReview,
+	ReviewStoppedStop:                        StopStageReview,
 }
+
+// ReviewStoppedStop is the review stop of a review that ended without a
+// verdict (issue #1650): uncertain, expired, at its step budget
+// (ReviewBudgetExhausted) or at its model provider (ReviewModelStopReasons);
+// never a withdrawn authority (revoked).
+const ReviewStoppedStop = "review-stopped"
+
+// ReviewStoppedReasons are the review stop reasons of ReviewStoppedStop.
+var ReviewStoppedReasons = append([]string{"uncertain", "expired", ReviewBudgetExhausted}, ReviewModelStopReasons...)
 
 // ReviewChangesRequestedStop is the review stop of a terminal request for
 // changes (issue #1504): the review asked for changes and no review repair
@@ -65,8 +79,8 @@ type StopCandidate struct {
 	VerificationDecision string
 	Review               string
 	Evidence             string
-	// Review: the review run's failure reason (only ReviewCriterionConflict
-	// and a terminal "request-changes" are candidates).
+	// Review: the review run's failure reason (only ReviewCriterionConflict,
+	// a terminal "request-changes" and ReviewStoppedReasons are candidates).
 	ReviewReason string
 	StoppedAt    time.Time
 }
@@ -108,7 +122,11 @@ const StopFeedbackHistory = 24 * time.Hour
 // cannot see. StopFeedbackVerificationSettle is the verification
 // equivalent (LaneMaxIdle): a refused verification may still be forwarded to
 // a verification repair, whose derivation can wait for a whole signed
-// hand-off before execution_repairs records it.
+// hand-off before execution_repairs records it. A refusal that is already
+// decided terminal (the refused candidate is itself a repair child, or the
+// verifier recorded a terminal repair hand-off outcome for it; issue #1552)
+// can be forwarded to nothing, so it waits only
+// StopFeedbackGenerationSettle.
 const (
 	StopFeedbackGenerationSettle   = LaneSettle
 	StopFeedbackVerificationSettle = LaneMaxIdle
@@ -175,10 +193,14 @@ var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number"
 //     one (verification_stops, migration 0079), it has
 //     no repair derived from it and none can be derived any more (the
 //     candidate is itself a repair child, and a work item has one repair at
-//     most, or the original attempt's request expired: a verification repair
-//     is derived only before then, as repairUnreachable), and its last
-//     activity (creation or lease) is older than
-//     StopFeedbackVerificationSettle ($3); or
+//     most, or the verifier recorded a terminal repair hand-off outcome for
+//     the refusal, such as terminal-rejection or not-authorized (migration
+//     0088, issue #1552), or the original attempt's request expired: a
+//     verification repair is derived only before then, as
+//     repairUnreachable), and its last activity (creation or lease) is older
+//     than StopFeedbackGenerationSettle ($2) when the refusal is decided
+//     terminal (a repair child or a terminal hand-off) and
+//     StopFeedbackVerificationSettle ($3) otherwise; or
 //   - a review stop: the candidate's review stopped as
 //     ReviewCriterionConflict (issue #1022), or as a request for changes
 //     (issue #1504) that no review repair was derived from and none can be
@@ -187,7 +209,9 @@ var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number"
 //     expired: Handoff records a terminal outcome then), with its cleanup
 //     complete, and its last activity (creation or lease) is older than
 //     StopFeedbackGenerationSettle ($2): no repair or later stage follows
-//     that stop;
+//     that stop; or it stopped without a verdict (ReviewStoppedReasons,
+//     issue #1650: a review is one run per verified candidate, so such a
+//     stop is terminal for the attempt), with the same cleanup and settle;
 //
 // none being an external review repair child, within StopFeedbackHistory
 // ($4), while the stop is current (stopFeedbackLaneCurrent, with the issue's
@@ -202,7 +226,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  LEFT JOIN execution_failures f ON f.request_id=r.id
  LEFT JOIN execution_repairs x ON x.child_request_id=r.id
- WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason NOT IN ('candidate-captured','authority-revoked')
+ WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason NOT IN ('candidate-captured','authority-revoked','repository-disconnected')
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND r.updated_at<=clock_timestamp()-$2::bigint*interval '1 second' AND r.updated_at>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL
@@ -214,16 +238,17 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason='candidate-captured' AND v.state='failed' AND v.reason<>'revoked'
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_verification_id=v.id)
-  AND (EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
+  AND (` + stopFeedbackVerificationDecided + `
    OR (SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=r.work_item_uuid AND o.attempt=1)<=clock_timestamp())
-  AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$3::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
+  AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-(CASE WHEN ` + stopFeedbackVerificationDecided + ` THEN $2 ELSE $3 END)::bigint*interval '1 second'
+  AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL
  SELECT r.repository, i.value::int, r.work_item_uuid, r.id, r.attempt, r.created_at,
   'review', '', NULL, '', '', '', '', '', v.reason, GREATEST(v.created_at,v.claim_until)
  FROM review_runs v JOIN execution_requests r ON r.id=v.candidate_id JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  WHERE r.repository=$1 AND p.repository=$1 AND v.work_item_uuid=r.work_item_uuid AND v.state='failed' AND v.cleanup_state='complete'
-  AND (v.reason='` + ReviewCriterionConflict + `' OR (v.reason='request-changes'
+  AND (v.reason='` + ReviewCriterionConflict + `' OR v.reason IN (` + stopFeedbackReviewStoppedReasons + `) OR (v.reason='request-changes'
    AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_review_id=v.id)
    AND (EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
     OR (SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=r.work_item_uuid AND o.attempt=1)<=clock_timestamp())))
@@ -236,6 +261,19 @@ WHERE s.issue>0 AND NOT EXISTS(SELECT 1 FROM stop_feedback e WHERE e.repository=
  AND (SELECT count(*) FROM stop_feedback c WHERE c.repository=s.repository AND c.issue_number=s.issue AND c.state<>'superseded')<` + strconv.Itoa(StopFeedbackPerIssue) + `
  AND ` + stopFeedbackPredicate("s.repository", "s.issue", "s.work", "s.attempt", "s.stopped_at", "h.generation") + `
 ORDER BY s.stopped_at DESC, s.issue LIMIT ` + strconv.Itoa(stopFeedbackBatch)
+
+// stopFeedbackReviewStoppedReasons is ReviewStoppedReasons as an SQL list
+// of literals (fixed constants, never input).
+var stopFeedbackReviewStoppedReasons = "'" + strings.Join(ReviewStoppedReasons, "','") + "'"
+
+// stopFeedbackVerificationDecided holds for a refused verification (alias v)
+// of a candidate (alias r) when no repair can ever be derived from it: the
+// candidate is itself a repair child (a work item has one repair at most,
+// and VerificationHandoff refuses a repaired candidate as
+// terminal-rejection), or the verifier already recorded a terminal outcome
+// for its repair hand-off (one decision per refusal, migration 0049).
+const stopFeedbackVerificationDecided = `(EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
+   OR EXISTS(SELECT 1 FROM verification_repair_handoffs vh WHERE vh.verification_id=v.id AND vh.outcome<>'forwarded'))`
 
 func stopSeconds(d time.Duration) int64 { return int64(d / time.Second) }
 
@@ -277,6 +315,95 @@ func (db *DB) StopFeedbackCandidates(ctx context.Context, repository string) ([]
 	})
 	if err != nil {
 		return nil, ErrStopFeedback
+	}
+	return out, nil
+}
+
+// StopFeedbackOutcome is the enumerated outcome of the stopped attempt's
+// newest failed verification: its stop record's decide reason
+// (VerificationDecisions or VerificationInfrastructureDecisions, "" when it
+// has none) and the verifier's repair hand-off outcome
+// ("terminal-rejection", "not-authorized", ..., "" when it has none). It
+// carries only closed-set values, never a failure summary, test name,
+// message or path (issue #1552).
+//
+// For a generation stop it carries instead the model call stop recorded with
+// the stopped attempt's model-failure exit (ModelStop: one of ModelStops,
+// migration 0091, issue #1634; "" when there is none), so the comment can
+// name the model provider as the cause; for a review-stopped stop the model
+// call stop its review's reason names (ReviewModelStopReasons, migration
+// 0093, issue #1650; "" for any other reason).
+type StopFeedbackOutcome struct {
+	Decision  string
+	Repair    string
+	ModelStop string
+}
+
+// ReadStopFeedbackOutcome returns the StopFeedbackOutcome of the newest
+// failed verification of the stopped attempt a verification stop row
+// reports, or, for a generation stop row, the model call stop recorded with
+// the stopped attempt's model-failure exit (issue #1634), or, for a
+// review-stopped row, the model call stop of the attempt's failed review
+// (issue #1650); the zero value for any other review stop, an attempt with
+// no failed verification, or a generation or review stop without a model
+// call stop.
+// The caller renders only values it recognizes; a failed read never blocks
+// the comment, which is then sent without them.
+func (db *DB) ReadStopFeedbackOutcome(ctx context.Context, f StopFeedback) (StopFeedbackOutcome, error) {
+	var out StopFeedbackOutcome
+	if !f.valid() {
+		return out, ErrStopFeedback
+	}
+	if f.Stage != StopStageVerification && f.Stage != StopStageGeneration && f.Stop != ReviewStoppedStop {
+		return out, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return out, ErrStopFeedback
+	}
+	if f.Stop == ReviewStoppedStop {
+		// The stopped attempt's failed review (one run per verified
+		// candidate), when its reason names a model call stop.
+		var reason string
+		err := db.Pool.QueryRowContext(ctx, `SELECT v.reason FROM review_runs v JOIN execution_requests r ON r.id=v.candidate_id
+ WHERE r.repository=$1 AND r.work_item_uuid=$2 AND r.attempt=$3 AND v.work_item_uuid=r.work_item_uuid AND v.state='failed'
+ ORDER BY v.created_at DESC, v.id DESC LIMIT 1`, f.Repository, f.WorkItem, f.Attempt).Scan(&reason)
+		if errors.Is(err, sql.ErrNoRows) {
+			return StopFeedbackOutcome{}, nil
+		}
+		if err != nil {
+			return StopFeedbackOutcome{}, ErrStopFeedback
+		}
+		return StopFeedbackOutcome{ModelStop: ReviewModelStop(reason)}, nil
+	}
+	if f.Stage == StopStageGeneration {
+		// The stopped attempt's model-failure observation, when it names a
+		// model call stop. A role provisioned before the column grant fails
+		// this read; the comment is then sent without it.
+		err := db.Pool.QueryRowContext(ctx, `SELECT COALESCE(f.model_stop,'') FROM execution_requests r
+ JOIN execution_failures f ON f.request_id=r.id
+ WHERE r.repository=$1 AND r.work_item_uuid=$2 AND r.attempt=$3 AND r.state='stopped' AND f.exit_code=$4
+ ORDER BY r.created_at DESC, r.id DESC LIMIT 1`, f.Repository, f.WorkItem, f.Attempt, candidate.ModelFailureExitCode).Scan(&out.ModelStop)
+		if errors.Is(err, sql.ErrNoRows) {
+			return StopFeedbackOutcome{}, nil
+		}
+		if err != nil || (out.ModelStop != "" && !slices.Contains(ModelStops, out.ModelStop)) {
+			return StopFeedbackOutcome{}, ErrStopFeedback
+		}
+		return out, nil
+	}
+	err := db.Pool.QueryRowContext(ctx, `SELECT COALESCE(vs.decision,''), COALESCE(vh.outcome,'') FROM execution_requests r
+ JOIN verification_requests v ON v.candidate_id=r.id
+ LEFT JOIN verification_stops vs ON vs.verification_id=v.id
+ LEFT JOIN verification_repair_handoffs vh ON vh.verification_id=v.id
+ WHERE r.repository=$1 AND r.work_item_uuid=$2 AND r.attempt=$3 AND v.state='failed'
+ ORDER BY v.created_at DESC, v.id DESC LIMIT 1`, f.Repository, f.WorkItem, f.Attempt).Scan(&out.Decision, &out.Repair)
+	if errors.Is(err, sql.ErrNoRows) {
+		return StopFeedbackOutcome{}, nil
+	}
+	if err != nil {
+		return StopFeedbackOutcome{}, ErrStopFeedback
 	}
 	return out, nil
 }

@@ -619,6 +619,34 @@ func TestJournalDerivesTheNoChangeDiagnostic(t *testing.T) {
 	}
 }
 
+// Issue #1634: the console reads a model-failure exit's model call stop
+// (0091) through its column grant and names the stop after it
+// (model-provider-rate-limited) instead of worker-exit-27. A console role
+// provisioned before the grant still reads the stop, as the bare exit.
+func TestJournalDerivesTheModelProviderStop(t *testing.T) {
+	f := newJournalFixture(t)
+	item := f.workItem(t, 1634, "ready")
+	id, rows := split(t, f.execution(t, item, 1, "stopped", "uncertain", -50, ""))
+	rows = append(rows, f.lifecycle(id, "start-ready", "complete", 1, -49.9),
+		fmt.Sprintf(`INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,observed_at,model_stop) VALUES('%s','%s','containerd://%s',27,%s,'provider-rate-limited')`,
+			id, store.NewID(), digest(id, "container"), f.at(-45)))
+	f.seed(t, rows...)
+	stop := must(t, f.derive(t)["execution"], flowevent.KindStoppedSafely, "stop", "model-provider-rate-limited")
+	if stop.Attributes["exitCode"] != "27" {
+		t.Fatalf("stop %+v", stop)
+	}
+	if _, err := f.admin.Pool.Exec(`REVOKE SELECT (model_stop) ON execution_failures FROM ` + store.FlowConsoleRole); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.admin.Pool.Exec(`GRANT SELECT (model_stop) ON execution_failures TO ` + store.FlowConsoleRole)
+	})
+	stop = must(t, f.derive(t)["execution"], flowevent.KindStoppedSafely, "stop", "worker-exit-27")
+	if stop.Attributes["exitCode"] != "27" {
+		t.Fatalf("stop without the model stop grant %+v", stop)
+	}
+}
+
 // Issue #1504: the console reads a request for changes' enumerated findings
 // (review_findings, 0086) and shows them on the review verdict; the
 // reviewer's text (review_feedback) stays unreadable to it.

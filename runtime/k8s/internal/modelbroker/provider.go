@@ -32,6 +32,20 @@ var ErrProvider = errors.New("model provider request failed or exceeded a bound"
 // and nothing was answered (issue #1015). It is an ErrProvider.
 var ErrUpstreamRequestTooLarge = fmt.Errorf("%w: upstream request too large", ErrProvider)
 
+// ErrUpstreamRateLimited is the gateway's 502 that names an upstream rate
+// limit (ModelFailureHeader): the upstream still refused the call with HTTP
+// 429 once the gateway's retry window or the call's budget was spent, and
+// nothing was answered (issue #1634). It is an ErrProvider.
+var ErrUpstreamRateLimited = fmt.Errorf("%w: upstream rate limited", ErrProvider)
+
+// ModelFailureHeader names why the loopback gateway failed a call; only
+// RateLimitedFailure, on a 502, is read. Any other value, a repeated header
+// or another status is a generic provider failure.
+const ModelFailureHeader = "X-AI-SDLC-Model-Failure"
+
+// RateLimitedFailure is the ModelFailureHeader value of ErrUpstreamRateLimited.
+const RateLimitedFailure = "upstream-rate-limited"
+
 // CallSecondsHeader carries the caller's remaining wait to the loopback gateway.
 const CallSecondsHeader = "X-AI-SDLC-Call-Seconds"
 
@@ -196,6 +210,9 @@ func (p *Provider) call(ctx context.Context, request []byte, responseLimit int) 
 		return nil, metrics.ModelRequestTooLarge, ErrUpstreamRequestTooLarge
 	}
 	if response.StatusCode != http.StatusOK {
+		if values := response.Header.Values(ModelFailureHeader); response.StatusCode == http.StatusBadGateway && len(values) == 1 && values[0] == RateLimitedFailure {
+			return nil, statusClass(response.StatusCode), ErrUpstreamRateLimited
+		}
 		return nil, statusClass(response.StatusCode), ErrProvider
 	}
 	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))

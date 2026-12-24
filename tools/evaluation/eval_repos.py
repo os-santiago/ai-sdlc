@@ -3,7 +3,9 @@
 
 Subcommands (standard library plus the gh and git CLIs):
 
-  create   Clone a corpus repository at its baseline tag (eval-v1), publish it
+  create   Clone a corpus repository at its baseline tag (eval-v1), refuse it
+           unless the tag names the commit the corpus pins (corpus.json
+           `baselines`, or --commit for an unpinned tag), publish it
            as a new public repository os-santiago/ai-sdlc-eval-<role>-<runid>
            whose main is the baseline commit (for java, plus one commit that
            removes Dependabot and secret-inheriting workflows), mark it with
@@ -35,8 +37,12 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import evalcorpus  # noqa: E402
+
 ROOT = HERE.parent.parent
 MANIFESTS = HERE / 'corpus' / 'v1' / 'manifests'
+CORPUS = HERE / 'corpus' / 'v1' / 'corpus.json'
 TEKTON_CATALOG = ROOT / 'runtime' / 'k8s' / 'deploy' / 'tekton-ci' / 'projects' / 'quarkus-super-heroes.json'
 
 OWNER = 'os-santiago'
@@ -154,6 +160,21 @@ def write_json(path, value):
         raise
 
 
+def expected_commit(role, baseline, commit=None):
+    """The commit the baseline tag must name: --commit, else the corpus pin.
+    Refuses a --commit that contradicts the pin and a tag with neither, so
+    every per-run repository starts from a known commit."""
+    if commit is not None and not evalcorpus.COMMIT.match(commit):
+        raise ValueError('--commit must be a full 40-character lowercase SHA-1')
+    pinned = evalcorpus.pinned_commit(evalcorpus.load(CORPUS), role, baseline)
+    if commit is not None and pinned is not None and commit != pinned:
+        raise ValueError('--commit %s contradicts the corpus pin %s for %s %s' % (commit, pinned, role, baseline))
+    expected = commit or pinned
+    if expected is None:
+        raise ValueError('The corpus pins no commit for %s at %s; pass --commit with the commit it must name' % (role, baseline))
+    return expected
+
+
 def repository_exists(repository):
     result = run(['gh', 'repo', 'view', repository, '--json', 'name'], check=False, capture_output=True)
     return result.returncode == 0
@@ -189,8 +210,9 @@ def java_copy(git, checkout):
     return present
 
 
-def create(role, run_id, work_dir, owner=OWNER, baseline=BASELINE, manifest_out=None):
+def create(role, run_id, work_dir, owner=OWNER, baseline=BASELINE, manifest_out=None, commit=None):
     repository = repository_name(role, run_id, owner)
+    expected = expected_commit(role, baseline, commit)
     source = SOURCES[role]
     work_dir = Path(work_dir)
     checkout = work_dir / repository.split('/', 1)[1]
@@ -212,6 +234,10 @@ def create(role, run_id, work_dir, owner=OWNER, baseline=BASELINE, manifest_out=
     tagged = run(git + ['ls-remote', '--', 'origin', 'refs/tags/%s^{}' % baseline], capture_output=True).stdout.split()
     if not tagged or tagged[0] != commit:
         raise ValueError('%s of %s is not an annotated tag on the cloned commit' % (baseline, source))
+    # Before any remote effect: a moved tag would start the run from other code.
+    if commit != expected:
+        raise ValueError('%s of %s names %s, but the corpus pins %s: the tag moved; nothing was created'
+                         % (baseline, source, commit, expected))
     tree = run(git + ['rev-parse', 'HEAD^{tree}'], capture_output=True).stdout.strip()
     # The clone is detached at the tag: main becomes exactly the baseline
     # commit (plus, for java, one commit removing JAVA_COPY_REMOVALS).
@@ -360,6 +386,7 @@ def main(argv=None):
     create_parser.add_argument('--manifest-out', type=Path, help='Filled manifest path (default: <work-dir>/<name>.project.json)')
     create_parser.add_argument('--owner', default=OWNER)
     create_parser.add_argument('--baseline', default=BASELINE)
+    create_parser.add_argument('--commit', help='Commit the baseline tag must name (default: the corpus pin; required for an unpinned tag)')
     install_parser = commands.add_parser('install', help='Install with the two-pass merge-ruleset step automated',
                                          description='Arguments after -- go to the installer, without --repository '
                                                      'and --project-manifest (both come from the manifest).')
@@ -372,7 +399,7 @@ def main(argv=None):
     delete_parser.add_argument('--owner', default=OWNER, help='Expected owner (default %(default)s)')
     args = parser.parse_args(argv)
     if args.command == 'create':
-        report = create(args.role, args.run_id, args.work_dir, args.owner, args.baseline, args.manifest_out)
+        report = create(args.role, args.run_id, args.work_dir, args.owner, args.baseline, args.manifest_out, args.commit)
     elif args.command == 'install':
         extra = args.installer_args[1:] if args.installer_args[:1] == ['--'] else args.installer_args
         report = install(args.manifest, args.installer, extra)

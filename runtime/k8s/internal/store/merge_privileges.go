@@ -14,7 +14,9 @@ var mergePrivileges = []string{
 	// while it never reached intent (row security).
 	`GRANT SELECT,DELETE ON merge_strandings TO aisdlc_release_manager`,
 	`GRANT INSERT(publication_id,repository,issue_number,generation,pull_request,branch,reason) ON merge_strandings TO aisdlc_release_manager`,
-	`GRANT UPDATE(reason,reported_reason,state,comment_id,observed_at,started_at,finished_at,retry_at) ON merge_strandings TO aisdlc_release_manager`,
+	// Migration 0089 (issues #1587, #1360): the branch deletion of a
+	// retried pull request the release manager closed.
+	`GRANT UPDATE(reason,reported_reason,state,comment_id,observed_at,started_at,finished_at,retry_at,branch_state,branch_retry_at) ON merge_strandings TO aisdlc_release_manager`,
 	// External review repair journals (only an enabled installation writes
 	// them; see externalreview.Config).
 	`GRANT SELECT ON external_review_rounds,external_review_replies TO aisdlc_release_manager`,

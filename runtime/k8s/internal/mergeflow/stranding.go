@@ -17,7 +17,11 @@ import (
 // recorded under another configuration than the current merge selection is
 // never selected again. Strandings records each once and, after
 // store.StrandingSettle, supersedes its pull request so the intake delivers
-// the issue again under the current configuration.
+// the issue again under the current configuration. A retried publication
+// (store.StrandedRetried, issue #1587) is an earlier generation's pull
+// request a newer generation of the same issue replaced: it is superseded at
+// once, with a comment linking the replacement, so a retry never leaves two
+// open ai-sdlc pull requests for one issue.
 
 // StrandingJournal is the stranded publication journal (*store.DB).
 type StrandingJournal interface {
@@ -28,6 +32,13 @@ type StrandingJournal interface {
 	ReadPublishedRecord(context.Context, string) (store.PublishedRecord, error)
 	ExternalReviewMergeTarget(context.Context, string, string, string) (store.ExternalReviewMergeTarget, error)
 	ExpireExternalReviewRounds(context.Context) error
+}
+
+// provenHeads is what supersessionTarget reads: the publication record and
+// the last external review round's pushed result.
+type provenHeads interface {
+	ReadPublishedRecord(context.Context, string) (store.PublishedRecord, error)
+	ExternalReviewMergeTarget(context.Context, string, string, string) (store.ExternalReviewMergeTarget, error)
 }
 
 // Superseder is the supersession forge effect (*mergewriter.Writer).
@@ -46,7 +57,7 @@ const SupersedeBase = "main"
 // review round's pushed result). It reads the recorded proof without
 // re-checking it against the current configuration, which by definition
 // no longer admits a stranded publication.
-func supersessionTarget(ctx context.Context, journal StrandingJournal, s store.MergeStranding) (mergewriter.SupersedeTarget, error) {
+func supersessionTarget(ctx context.Context, journal provenHeads, s store.MergeStranding) (mergewriter.SupersedeTarget, error) {
 	f, e := journal.ReadPublishedRecord(ctx, s.PublicationID)
 	if e != nil {
 		return mergewriter.SupersedeTarget{}, ErrMerge
@@ -92,8 +103,14 @@ func StrandingLine(s store.MergeStranding) string {
 }
 
 // SupersessionBody is the fixed comment that closes a stranded pull
-// request. It is rendered only from the closed reason and the issue number.
+// request. It is rendered only from the closed reason, the issue number and,
+// for a retried publication, the repository and the replacement pull
+// request it links.
 func SupersessionBody(s store.MergeStranding) string {
+	if s.Reason == store.StrandedRetried {
+		return fmt.Sprintf("ai-sdlc superseded this pull request: issue #%d was delivered again, and pull request #%d (https://github.com/%s/pull/%d) replaces it (reason `%s`). "+
+			"This pull request is closed without merging; its ai-sdlc branch is deleted next unless it changed.", s.Issue, s.Replacement, s.Repository, s.Replacement, s.Reason)
+	}
 	what := map[string]string{
 		store.StrandedAuthority:           "the installation's signed authority policy",
 		store.StrandedIntake:              "the installation's intake configuration",
@@ -182,7 +199,7 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 		if e != nil {
 			return e
 		}
-		if current.Freeze {
+		if current.Freeze || now.Repository != s.Repository {
 			return errStrandingStale
 		}
 		live, e := journal.MergeSupersessionLive(ctx, now, s)
@@ -194,6 +211,9 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 		}
 		return nil
 	}
+	// A retried publication is closed only in favour of a replacement that
+	// can still continue (open) or already merged (Supersede checks it).
+	target.Replacement = s.Replacement
 	outcome, comment, e := writer.Supersede(send, target, SupersessionBody(s), fence)
 	// The outcome is recorded with its own bound (finish), started after
 	// the send, even when the send used up the poll's context.

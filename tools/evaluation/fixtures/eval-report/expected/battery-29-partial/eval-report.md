@@ -74,12 +74,23 @@ In progress when observed: os-santiago/ai-sdlc-sample#195.
 | generation-stopped/worker-exit-22 | 3 |
 | generation-stopped/uncertain | 2 |
 
+## Engine (self-reported)
+
+Unauthenticated engine self-reports (issue #1670) from the console's /api/factory; no figure above reads them. 0 of 11 triggered evaluation issues carry one, over 0 attempts.
+
+| Revision | Issues | Attempts | First-pass verification | Tokens per delivered change | Tool-call efficiency | No-change rate | Budget exhaustion |
+|---|---:|---:|---|---|---|---|---|
+| all | 11 | 0 | 100% (5/5) | - (0/5), 11 unavailable | - (0/0) | - (0/0) | - (0/0) |
+| none | 11 | 0 | 100% (5/5) | - (0/5), 11 unavailable | - (0/0) | - (0/0) | - (0/0) |
+
+No engine self-reports in these inputs (written before #1670, or no console document).
+
 ## Sources
 
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | 2026-11-25-evaluation-battery-29.json | `sha256:9a3effe5d45789a633626ffd44e6ad577ad388cc93be656df8fed197564b256d` |
-| factory | battery-29-partial-factory.json | `sha256:463b548911fdddcc627f100559c5b551bc0c31ebe896ded11ada8db206658e54` |
+| factory | battery-29-partial-factory.json | `sha256:1da8bc9cbbf83db7f2a4d5259fa94e3f4cf72666293bcd870bc261ec9bdf6fac` |
 | work | battery-29-partial-work.json | `sha256:45e686bb6040a7a723383e881d0a4adead2ba39598f07c0abbc8e211de13676a` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

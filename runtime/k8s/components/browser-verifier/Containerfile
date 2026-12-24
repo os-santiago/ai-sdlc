@@ -1,5 +1,8 @@
 # Fixed browser runner only. No model, workflow credential or shell command input.
-FROM mcr.microsoft.com/playwright/python@sha256:38dd67fc654b56b3cba611e4c8eb71cd33750e1cd29eea2a5dc00b484817a75f
+# Keep the tag's Playwright version equal to playwright== in requirements.lock
+# (tools/test_check_base_image_pins.py). Dependabot proposes only the image, so
+# move the image and the hash-checked lock together in one PR (#1713).
+FROM mcr.microsoft.com/playwright/python:v1.66.1-noble@sha256:1d5f6a9023d01cfbde83df74ac04bd7993bdde2ca3533ae78d1d06db8a2bc9f2
 # Retry transient mirror failures (5xx, resets) with apt's own backoff (#1392).
 RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "60";\nAcquire::https::Timeout "60";\n' > /etc/apt/apt.conf.d/80retries \
     && apt-get update && apt-get install -y --no-install-recommends libnss3-tools \

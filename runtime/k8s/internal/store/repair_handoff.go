@@ -9,7 +9,15 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 )
 
-func (db *DB) NextRepairFeedback(ctx context.Context) (string, error) {
+// NextRepairFeedback returns the oldest request-changes review of the
+// policy repository's generations with no repair decision. It reads only
+// that repository (#1642): after a repository rotation another repository's
+// pending repair is left for the installation that serves it again, never
+// decided, and so never stopped as stale, under this policy.
+func (db *DB) NextRepairFeedback(ctx context.Context, repository string) (string, error) {
+	if !laneRepository.MatchString(repository) {
+		return "", ErrExecution
+	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "verifier") != nil {
@@ -20,7 +28,8 @@ func (db *DB) NextRepairFeedback(ctx context.Context) (string, error) {
  WHERE r.state='failed' AND r.reason='request-changes' AND r.cleanup_state='complete'
  AND NOT EXISTS(SELECT 1 FROM review_repair_handoffs h WHERE h.review_id=f.review_id)
  AND NOT EXISTS(SELECT 1 FROM external_repair_executions x WHERE x.child_request_id=r.candidate_id)
- ORDER BY f.recorded_at,f.review_id LIMIT 1`).Scan(&id)
+ AND EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.candidate_id AND e.repository=$1)
+ ORDER BY f.recorded_at,f.review_id LIMIT 1`, repository).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

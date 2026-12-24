@@ -3,8 +3,12 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -63,11 +67,13 @@ func noChangeDiagnostic(ctx context.Context, db *store.DB, l *Lifecycle, end gen
 }
 
 // recordFailure records the worker-exit observation, with the no-change
-// diagnostic when there is one. A diagnostic the store refuses (for example
-// a role provisioned before its column grant) never costs the observation:
-// it is recorded without one, exactly as before. The diagnosed insert gets
+// diagnostic when there is one, or with the model call stop (modelStop, one
+// of store.ModelStops, issue #1634) of a worker the controller stopped after
+// a failed model call. A diagnostic the store refuses (for example a role
+// provisioned before its column grant) never costs the observation: it is
+// recorded without one, exactly as before. The diagnosed insert gets
 // noChangeDiagnosedInsert, so both inserts fit noChangeRecordReserve.
-func recordFailure(ctx context.Context, db *store.DB, l *Lifecycle, podUID, containerID string, code int32, noChange *nochange.Diagnostic) bool {
+func recordFailure(ctx context.Context, db *store.DB, l *Lifecycle, podUID, containerID string, code int32, noChange *nochange.Diagnostic, modelStop string) bool {
 	if noChange != nil {
 		if counts := noChange.Counts.Attribute(); counts != "" {
 			insertCtx, cancel := context.WithTimeout(ctx, noChangeDiagnosedInsert)
@@ -77,8 +83,29 @@ func recordFailure(ctx context.Context, db *store.DB, l *Lifecycle, podUID, cont
 				return true
 			}
 		}
+	} else if modelStop != "" && code == candidate.ModelFailureExitCode {
+		insertCtx, cancel := context.WithTimeout(ctx, noChangeDiagnosedInsert)
+		err := db.RecordExecutionFailureModelStop(insertCtx, l.durable, podUID, containerID, code, modelStop)
+		cancel()
+		if err == nil {
+			return true
+		}
 	}
 	return db.RecordExecutionFailure(ctx, l.durable, podUID, containerID, code) == nil
+}
+
+// modelStopOf is the model call stop (store.ModelStops) a stopped model
+// call's stage names ("model-" and a modelbroker.ModelFailureStage value),
+// or "" for any other stop.
+func modelStopOf(stop error) string {
+	var stopped ControllerError
+	if !errors.As(stop, &stopped) {
+		return ""
+	}
+	if name, ok := strings.CutPrefix(stopped.Stage, "model-"); ok && slices.Contains(store.ModelStops, name) {
+		return name
+	}
+	return ""
 }
 
 // assignmentCallLimit is the signed assignment's first-attempt model call

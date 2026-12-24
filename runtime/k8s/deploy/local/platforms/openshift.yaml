@@ -1,0 +1,9 @@
+# Platform values overlay for OpenShift (docs/architecture/installation-modes.md#42-one-rendering-path).
+# The installer passes it after values.yaml and the profile, before the image
+# lock and the generated values, on every path that renders or installs the
+# runtime chart (install.py plan and local, quickstart, openshift up).
+# It replaces `--set openshift.enabled=true`, and records the same supplied
+# value in the release, so `helm get values` of an installation made with
+# either form re-renders identically (#1597 step 4).
+openshift:
+  enabled: true

@@ -43,6 +43,7 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		"capture refused":                    {g(1, "capture-delta-build", nil, ""), GenerationStopped},
 		"captured is no stop":                {g(1, "candidate-captured", nil, ""), ""},
 		"withdrawn authority":                {g(1, "authority-revoked", nil, ""), ""},
+		"disconnected repository":            {g(1, "repository-disconnected", nil, ""), ""},
 		"verification comparison":            {v("comparison-failed"), VerificationRefused},
 		// Issue #1371: an unconfirmed already-satisfied decision, by its
 		// stop record's decision, review and evidence. Issue #1374: the
@@ -73,8 +74,19 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		// only once no review repair can follow it.
 		"review request changes":          {store.StopCandidate{Stage: store.StopStageReview, Attempt: 2, ReviewReason: "request-changes"}, ReviewChangesRequested},
 		"request changes on verification": {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: "request-changes"}, ""},
-		"review budget exhausted":         {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "review-budget-exhausted"}, ""},
-		"review uncertain":                {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ""},
+		// Issue #1650: every review stop without a verdict is
+		// review-stopped, a model provider's included; a withdrawn authority
+		// is not named.
+		"review budget exhausted":         {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "review-budget-exhausted"}, ReviewStopped},
+		"review uncertain":                {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ReviewStopped},
+		"review expired":                  {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "expired"}, ReviewStopped},
+		"review provider rate limited":    {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "model-provider-rate-limited"}, ReviewStopped},
+		"review provider":                 {store.StopCandidate{Stage: store.StopStageReview, Attempt: 2, ReviewReason: "model-provider"}, ReviewStopped},
+		"review request too large":        {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "model-provider-request-too-large"}, ReviewStopped},
+		"review model deadline":           {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "model-deadline"}, ReviewStopped},
+		"review revoked":                  {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "revoked"}, ""},
+		"review rejected":                 {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "rejected"}, ""},
+		"review unknown model stop":       {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "model-other"}, ""},
 		"review without reason":           {store.StopCandidate{Stage: store.StopStageReview}, ""},
 		"conflict reason on verification": {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: store.ReviewCriterionConflict}, ""},
 		"unknown stage":                   {store.StopCandidate{Stage: "publication", ReviewReason: store.ReviewCriterionConflict}, ""},
@@ -175,6 +187,19 @@ type fakeJournal struct {
 	liveErr    error
 	releaseErr error
 	released   []store.StopFeedback
+	// outcomes maps a work item to its enumerated verification outcome;
+	// outcomeErr fails every read; outcomeReads counts them.
+	outcomes     map[string]store.StopFeedbackOutcome
+	outcomeErr   error
+	outcomeReads int
+}
+
+func (j *fakeJournal) ReadStopFeedbackOutcome(_ context.Context, f store.StopFeedback) (store.StopFeedbackOutcome, error) {
+	j.outcomeReads++
+	if j.outcomeErr != nil {
+		return store.StopFeedbackOutcome{}, j.outcomeErr
+	}
+	return j.outcomes[f.WorkItem], nil
 }
 
 func (j *fakeJournal) StopFeedbackCandidates(context.Context, string) ([]store.StopCandidate, error) {
@@ -378,9 +403,9 @@ func TestSenderPostsTheAlreadySatisfiedTemplateOnce(t *testing.T) {
 
 // Issue #1504 (otel-example-quarkus#5): a terminal request for changes,
 // whose review repair was spent, is recorded as review-changes-requested at
-// the review stage and posted exactly once with its fixed template. The
-// comment is the template's bytes and nothing else: no reviewer text, no
-// finding line, no issue text.
+// the review stage and posted exactly once with its fixed template and the
+// lane's flow identity, and nothing else: no reviewer text, no finding line,
+// no issue text.
 func TestSenderPostsTheReviewChangesRequestedTemplateOnce(t *testing.T) {
 	on := func() bool { return true }
 	refused := store.StopCandidate{Repository: "o/r", IssueNumber: 5, WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 2, IntakeGeneration: 4,
@@ -395,13 +420,282 @@ func TestSenderPostsTheReviewChangesRequestedTemplateOnce(t *testing.T) {
 		journal.recorded[0].Attempt != 2 || journal.recorded[0].IssueNumber != 5 {
 		t.Fatal("recorded", journal.recorded)
 	}
-	want, err := Body(ReviewChangesRequested)
-	if err != nil || writer.number != 5 || writer.body != want {
+	want, err := Render(journal.recorded[0], store.StopFeedbackOutcome{})
+	if err != nil || writer.number != 5 || writer.body != want || !strings.Contains(want, "attempt 2, issue revision 4") {
 		t.Fatalf("comment %d %q", writer.number, writer.body)
 	}
 	// The candidate is journaled now: a second step posts nothing.
 	journal.candidates = nil
 	if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
 		t.Fatal("posted twice", outcome, err, writer.calls)
+	}
+}
+
+func refusedRepair(issue int, work string, attempt int) store.StopCandidate {
+	return store.StopCandidate{Repository: "o/r", IssueNumber: issue, WorkItem: work, Attempt: attempt, IntakeGeneration: 7,
+		Stage: store.StopStageVerification, StopReason: "candidate-captured", VerificationReason: "comparison-failed",
+		VerificationDecision: "candidate-failed", StoppedAt: time.Date(2026, 12, 20, 20, 23, 37, 0, time.UTC)}
+}
+
+var terminalRejection = store.StopFeedbackOutcome{Decision: "candidate-failed", Repair: "terminal-rejection"}
+
+// Issue #1552, repair-refused: the verification repair child's candidate
+// was refused again, so the verifier ended the lane at terminal-rejection.
+// The stop is posted once as verification-refused with the lane's flow
+// identity and its enumerated outcome.
+func TestSenderPostsARepairRefusedStopWithIdentityAndOutcome(t *testing.T) {
+	work := "0b5e3c1a-2d4f-4a6b-9c8d-7e6f5a4b3c2d"
+	journal := &fakeJournal{candidates: []store.StopCandidate{refusedRepair(12, work, 2)}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: terminalRejection}}
+	writer := &fakeCommenter{id: 9}
+	sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+	outcome, err := sender.Step(context.Background())
+	if err != nil || outcome != "sent" || writer.calls != 1 || writer.number != 12 || len(journal.recorded) != 1 || journal.recorded[0].Stop != VerificationRefused {
+		t.Fatal(outcome, err, writer.calls, journal.recorded)
+	}
+	for _, want := range []string{
+		"Stop: `verification-refused`.",
+		"Flow: work item `" + work + "`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z.",
+		"it replaces any earlier ai-sdlc stop comment here",
+		"Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the one repair attempt was also refused).",
+		"It contains no generated content.",
+	} {
+		if !strings.Contains(writer.body, want) {
+			t.Fatalf("missing %q in\n%s", want, writer.body)
+		}
+	}
+	if len(writer.body) > admissionfeedback.MaxBody || strings.Contains(writer.body, "```") {
+		t.Fatal("unbounded or carries a block", len(writer.body))
+	}
+	journal.candidates = nil
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
+		t.Fatal("posted twice", outcome, err, writer.calls)
+	}
+}
+
+// Issue #1552, terminal-rejection and the other terminal hand-off outcomes
+// on an original attempt are named in fixed words; an unknown value, a
+// forwarded hand-off or a failed read leaves the outcome out, and the
+// comment is still sent.
+func TestSenderPostsATerminalRejectionOutcomeFromClosedSetsOnly(t *testing.T) {
+	work := "1c6f4d2b-3e5a-4b7c-8d9e-0f1a2b3c4d5e"
+	for name, c := range map[string]struct {
+		outcome store.StopFeedbackOutcome
+		err     error
+		want    string
+	}{
+		"terminal-rejection": {terminalRejection, nil, "repair `terminal-rejection` (the one repair attempt was also refused)"},
+		"not-authorized":     {store.StopFeedbackOutcome{Decision: "regression", Repair: "not-authorized"}, nil, "Outcome: verification decision `regression`; repair `not-authorized` (verification repair is not enabled for this installation)."},
+		"exhausted":          {store.StopFeedbackOutcome{Repair: "exhausted"}, nil, "Outcome: repair `exhausted` (the repair budget was used up)."},
+		"no-test-report":     {store.StopFeedbackOutcome{Decision: "candidate-failed", Repair: "no-test-report"}, nil, "repair `no-test-report`"},
+		"infrastructure":     {store.StopFeedbackOutcome{Decision: "verification-timeout"}, nil, "Outcome: verification decision `verification-timeout`."},
+		"forwarded":          {store.StopFeedbackOutcome{Repair: "forwarded"}, nil, ""},
+		"unknown":            {store.StopFeedbackOutcome{Decision: "Failed to start quarkus", Repair: "<b>x</b>"}, nil, ""},
+		"read failed":        {terminalRejection, errors.New("permission denied"), ""},
+	} {
+		journal := &fakeJournal{candidates: []store.StopCandidate{refusedRepair(13, work, 1)}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: c.outcome}, outcomeErr: c.err}
+		writer := &fakeCommenter{id: 3}
+		outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}.Step(context.Background())
+		if err != nil || outcome != "sent" || writer.calls != 1 || journal.outcomeReads != 1 || !strings.Contains(writer.body, "attempt 1, issue revision 7") {
+			t.Fatal(name, outcome, err, writer.calls, journal.outcomeReads, writer.body)
+		}
+		if c.want == "" {
+			if strings.Contains(writer.body, "Outcome:") || strings.Contains(writer.body, "quarkus") || strings.Contains(writer.body, "<b>") {
+				t.Fatal(name, writer.body)
+			}
+		} else if !strings.Contains(writer.body, c.want) {
+			t.Fatalf("%s: missing %q in\n%s", name, c.want, writer.body)
+		}
+	}
+}
+
+// Issue #1552, the observed relabel: the first lane stopped at generation
+// and its comment was posted; the relabeled issue's second lane ended at a
+// terminal verification refusal. The second lane gets its own comment with
+// its current reason and identity, which replaces the stale one for the
+// reader; the first lane's comment is never posted again.
+func TestSenderPostsTheSecondLaneStopWithItsCurrentReason(t *testing.T) {
+	first, second := "2d7a5e3c-4f6b-4c8d-9e0f-1a2b3c4d5e6f", "3e8b6f4d-5a7c-4d9e-8f0a-2b3c4d5e6f7a"
+	generation := store.StopCandidate{Repository: "o/r", IssueNumber: 12, WorkItem: first, Attempt: 1, IntakeGeneration: 6,
+		Stage: store.StopStageGeneration, StopReason: "uncertain", StoppedAt: time.Date(2026, 12, 20, 19, 40, 0, 0, time.UTC)}
+	journal := &fakeJournal{candidates: []store.StopCandidate{generation}, live: true, outcomes: map[string]store.StopFeedbackOutcome{second: terminalRejection, first: terminalRejection}}
+	writer := &fakeCommenter{id: 1}
+	sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "sent" || !strings.Contains(writer.body, "Stop: `generation-stopped`.") {
+		t.Fatal(outcome, err, writer.body)
+	}
+	// A generation stop never names a verification outcome.
+	if strings.Contains(writer.body, "Outcome:") {
+		t.Fatal("outcome on a generation stop", writer.body)
+	}
+	stale := writer.body
+	journal.candidates = []store.StopCandidate{refusedRepair(12, second, 2)}
+	writer.id = 2
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "sent" || writer.calls != 2 {
+		t.Fatal(outcome, err, writer.calls)
+	}
+	if writer.body == stale || !strings.Contains(writer.body, "Stop: `verification-refused`.") || !strings.Contains(writer.body, "work item `"+second+"`, attempt 2, issue revision 7") ||
+		strings.Contains(writer.body, first) || !strings.Contains(writer.body, "replaces any earlier ai-sdlc stop comment") || !strings.Contains(writer.body, "repair `terminal-rejection`") {
+		t.Fatal(writer.body)
+	}
+	if len(journal.recorded) != 2 || journal.recorded[1].WorkItem != second || journal.recorded[1].Stop != VerificationRefused {
+		t.Fatal(journal.recorded)
+	}
+}
+
+// Audit of #1555: the complete posted body of a terminal verification stop
+// carries the identity and the enumerated outcome only. Whatever private
+// data the attempt's failure carried (an email, a customer name, a path, a
+// fixture value, a test name or message) never reaches it, even when a
+// journal value tries to smuggle it.
+func TestSenderBodyExcludesPrivateFailureData(t *testing.T) {
+	work := "4f9c7a5e-6b8d-4e0f-9a1b-3c4d5e6f7a8b"
+	private := []string{"alice@example.invalid", "Acme Customer Ltd", "src/test/resources/fixtures/customers.json", "fixture-value-7731",
+		"org.acme.GreetingResourceTest#testHelloEndpoint", "Failed to start quarkus"}
+	smuggled := store.StopFeedbackOutcome{Decision: "expected customer " + private[0], Repair: private[3]}
+	for name, o := range map[string]store.StopFeedbackOutcome{"enumerated": terminalRejection, "smuggled": smuggled} {
+		journal := &fakeJournal{candidates: []store.StopCandidate{refusedRepair(21, work, 2)}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: o}}
+		writer := &fakeCommenter{id: 5}
+		if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}).Step(context.Background()); err != nil || outcome != "sent" {
+			t.Fatal(name, outcome, err)
+		}
+		for _, p := range private {
+			if strings.Contains(writer.body, p) {
+				t.Fatalf("%s: posted %q in\n%s", name, p, writer.body)
+			}
+		}
+		if !strings.Contains(writer.body, "Flow: work item `"+work+"`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z.") ||
+			!strings.Contains(writer.body, "replaces any earlier ai-sdlc stop comment") {
+			t.Fatal(name, "identity missing", writer.body)
+		}
+	}
+	// A row without a valid identity never renders.
+	row := store.StopFeedback{Repository: "o/r", IssueNumber: 1, WorkItem: "not-a-uuid", Attempt: 1, IntakeGeneration: 1,
+		Stage: store.StopStageVerification, Stop: VerificationRefused, StoppedAt: time.Unix(1_800_000_000, 0)}
+	if _, err := Render(row, store.StopFeedbackOutcome{}); err == nil {
+		t.Fatal("rendered without an identity")
+	}
+	// Every template with the longest outcome fits the comment.
+	row.WorkItem, row.Attempt, row.IntakeGeneration = work, 16, 1<<40
+	for stop := range templates {
+		row.Stop, row.Stage = stop, Stage(stop)
+		if body, err := Render(row, store.StopFeedbackOutcome{Decision: "candidate-dependencies-unavailable", Repair: "no-test-report"}); err != nil || len(body) > admissionfeedback.MaxBody {
+			t.Fatal(stop, len(body), err)
+		}
+	}
+}
+
+// Issue #1634: a generation stopped after a model call failed at the model
+// provider names the provider as the cause, in fixed words, from the model
+// call stop recorded with the model-failure exit. A rate limit is named
+// apart; a stop that is not the provider's (deadline), an unknown value or a
+// failed read leaves the cause out, and the comment is still sent.
+func TestSenderNamesTheModelProviderAsAGenerationStopsCause(t *testing.T) {
+	work := "2d7e5f3c-4a6b-4c8d-9e0f-1a2b3c4d5e6f"
+	stopped := store.StopCandidate{Repository: "o/r", IssueNumber: 31, WorkItem: work, Attempt: 1, IntakeGeneration: 4,
+		Stage: store.StopStageGeneration, StopReason: "uncertain", ExitCode: code(candidate.ModelFailureExitCode), StoppedAt: time.Unix(1_800_000_000, 0)}
+	for name, c := range map[string]struct {
+		outcome store.StopFeedbackOutcome
+		readErr error
+		want    string
+	}{
+		"rate-limited": {outcome: store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"}, want: "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) for longer than the installation's retry window"},
+		"provider":     {outcome: store.StopFeedbackOutcome{ModelStop: "provider"}, want: "Cause: a model call to the model provider failed or did not answer in time (`model-provider`)."},
+		"too-large":    {outcome: store.StopFeedbackOutcome{ModelStop: "provider-request-too-large"}, want: "`model-provider-request-too-large`"},
+		"deadline":     {outcome: store.StopFeedbackOutcome{ModelStop: "deadline"}},
+		"unknown":      {outcome: store.StopFeedbackOutcome{ModelStop: "provider-exploded"}},
+		"none":         {},
+		"read-failure": {outcome: store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"}, readErr: errors.New("denied")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			journal := &fakeJournal{candidates: []store.StopCandidate{stopped}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: c.outcome}, outcomeErr: c.readErr}
+			writer := &fakeCommenter{id: 5}
+			sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+			outcome, err := sender.Step(context.Background())
+			if err != nil || outcome != "sent" || writer.calls != 1 || journal.recorded[0].Stop != GenerationStopped {
+				t.Fatal(outcome, err, writer.calls, journal.recorded)
+			}
+			if !strings.Contains(writer.body, "Stop: `generation-stopped`.") {
+				t.Fatal(writer.body)
+			}
+			if c.want == "" {
+				if strings.Contains(writer.body, "Cause:") {
+					t.Fatalf("cause named for %s:\n%s", name, writer.body)
+				}
+				return
+			}
+			if !strings.Contains(writer.body, c.want) || len(writer.body) > admissionfeedback.MaxBody {
+				t.Fatalf("missing %q in\n%s", c.want, writer.body)
+			}
+		})
+	}
+	// Only the generation-stopped template carries the cause.
+	row := store.StopFeedback{Repository: "o/r", IssueNumber: 31, WorkItem: work, Attempt: 1, IntakeGeneration: 4, Stage: store.StopStageGeneration,
+		Stop: GenerationNoChange, StoppedAt: time.Unix(1_800_000_000, 0)}
+	body, err := Render(row, store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"})
+	if err != nil || strings.Contains(body, "Cause:") {
+		t.Fatal(err, body)
+	}
+	for _, stop := range store.ModelStops {
+		if line := ModelStopLine(stop); (line == "") != (stop == "deadline") {
+			t.Fatal("model stop cause", stop, line)
+		}
+	}
+}
+
+// Issue #1650: an independent review that stopped without a verdict posts
+// the review-stopped comment, so the issue's current stop is no longer an
+// earlier lane's generation stop. When its model provider caused the stop
+// (the review's reason names a model call stop, migration 0093), the comment
+// names the provider as the cause in the same fixed words as a generation
+// stop; any other review stop, or a failed read, leaves the cause out.
+func TestSenderPostsAReviewStopNamingTheModelProvider(t *testing.T) {
+	work := "3e8f6a4d-5b7c-4d9e-8f1a-2b3c4d5e6f70"
+	stopped := store.StopCandidate{Repository: "o/r", IssueNumber: 32, WorkItem: work, Attempt: 2, IntakeGeneration: 5,
+		Stage: store.StopStageReview, ReviewReason: "model-provider-rate-limited", StoppedAt: time.Unix(1_800_000_000, 0)}
+	for name, c := range map[string]struct {
+		reason  string
+		outcome store.StopFeedbackOutcome
+		readErr error
+		want    string
+	}{
+		"rate-limited": {reason: "model-provider-rate-limited", outcome: store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"}, want: "(`model-provider-rate-limited`)"},
+		"provider":     {reason: "model-provider", outcome: store.StopFeedbackOutcome{ModelStop: "provider"}, want: "Cause: a model call to the model provider failed or did not answer in time (`model-provider`)."},
+		"uncertain":    {reason: "uncertain"},
+		"budget":       {reason: "review-budget-exhausted"},
+		"read-failure": {reason: "model-provider", outcome: store.StopFeedbackOutcome{ModelStop: "provider"}, readErr: errors.New("denied")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := stopped
+			candidate.ReviewReason = c.reason
+			journal := &fakeJournal{candidates: []store.StopCandidate{candidate}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: c.outcome}, outcomeErr: c.readErr}
+			writer := &fakeCommenter{id: 6}
+			sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+			outcome, err := sender.Step(context.Background())
+			if err != nil || outcome != "sent" || writer.calls != 1 || journal.recorded[0].Stop != ReviewStopped || journal.recorded[0].Stage != store.StopStageReview {
+				t.Fatal(outcome, err, writer.calls, journal.recorded)
+			}
+			if !strings.Contains(writer.body, "Stop: `review-stopped`.") || !strings.Contains(writer.body, "stopped before it reached a verdict") {
+				t.Fatal(writer.body)
+			}
+			if c.want == "" {
+				if strings.Contains(writer.body, "Cause:") {
+					t.Fatalf("cause named for %s:\n%s", name, writer.body)
+				}
+				return
+			}
+			if !strings.Contains(writer.body, c.want) || len(writer.body) > admissionfeedback.MaxBody {
+				t.Fatalf("missing %q in\n%s", c.want, writer.body)
+			}
+		})
+	}
+	// The other review stops never carry a model cause.
+	row := store.StopFeedback{Repository: "o/r", IssueNumber: 32, WorkItem: work, Attempt: 2, IntakeGeneration: 5, Stage: store.StopStageReview,
+		Stop: CriterionConflict, StoppedAt: time.Unix(1_800_000_000, 0)}
+	body, err := Render(row, store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"})
+	if err != nil || strings.Contains(body, "Cause:") {
+		t.Fatal(err, body)
+	}
+	if Stage(ReviewStopped) != store.StopStageReview {
+		t.Fatal("review-stopped stage")
 	}
 }

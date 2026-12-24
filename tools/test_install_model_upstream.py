@@ -51,9 +51,11 @@ class ModelUpstreamInstallTests(unittest.TestCase):
             ({k: v for k, v in https.items() if k != 'directAnswers'}, 'missing directAnswers', True),
             (dict(https, apiKey='sk-not-a-real-key'), 'unknown apiKey; a credential never goes in this document', True),
             (dict(https, **{'bad name': 1}), 'unknown <invalid name>', True),
-            (dict(https, url='https://acme.openai.azure.com/openai/deployments/m/chat/completions'),
+            (dict(https, url='https://acme.openai.azure.com/openai/deployments/m/chat/completions?api-version=1'),
              'needs an OpenAI-compatible proxy', True),
-            (dict(https, url='https://models.team.example/v1'), 'https://HOST/v1/chat/completions', True),
+            (dict(https, url='https://models.team.example/oai/v1/chat/completions/../x'),
+             'https://HOST/PATH/chat/completions', True),
+            (dict(https, url='https://models.team.example/v1'), 'https://HOST/PATH/chat/completions', True),
             (dict(https, url='https://models.team.example:8443/v1/chat/completions', port=8443), 'on port 443', True),
             (dict(https, url='https://Models.Team.Example/v1/chat/completions'), 'lowercase fully qualified', True),
             (dict(UPSTREAM, url='http://10.89.0.1:8000/v1/chat/completions'), 'port equal to "port"', True),
@@ -67,7 +69,9 @@ class ModelUpstreamInstallTests(unittest.TestCase):
             (dict(https, credentialSecret='Bad_Name'), 'credentialSecret must be "" or a Secret name', True),
             (dict(https, maxRequestBytes=1024), 'maxRequestBytes must be an integer from 32768 to 16777216', True),
             (dict(https, url='https://models.team.example/v1/chat/completions '), 'spaces or control characters', True),
-            (dict(https, url=['https://models.team.example/v1/chat/completions']), 'bounded strings', True),
+            (dict(https, url=['https://models.team.example/v1/chat/completions']), 'bounded string', True),
+            (dict(https, cidr=['10.0.0.1/32'] * 2), 'list of up to 8 distinct private', True),
+            (dict(https, omitSamplingParameters='yes'), 'omitSamplingParameters must be true or false', True),
         )
         for document, message, names_guide in cases:
             with self.subTest(message=message), self.assertRaises(ValueError) as refused:

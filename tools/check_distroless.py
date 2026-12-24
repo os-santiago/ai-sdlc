@@ -54,7 +54,9 @@ def instructions(lines, escape):
     Heredoc bodies are deliberately checked like instructions: recognizing their
     delimiters exactly as BuildKit does is error-prone, and skipping a real stage
     would fail open. A FROM-like line inside heredoc text is therefore reported
-    too, which only costs a false positive."""
+    too, which only costs this check a false positive. A check that tracks
+    stage aliases cannot rely on that: tools/check_base_image_pins.py refuses
+    heredocs instead (#1699)."""
     pending, start = '', 0
     for number, raw in enumerate(lines, 1):
         line = raw.rstrip()

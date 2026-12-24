@@ -99,7 +99,7 @@ def main():
         with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as f:
             json.dump(public, f)
             f.flush()
-            run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', install.CHART, '--kubeconfig', kubeconfig, '--namespace', 'ai-sdlc-runtime', '-f', install.LOCAL / 'values.yaml', '-f', install.LOCAL / 'profiles/verification.json', '-f', lockpath, '-f', f.name, '--wait=legacy', '--wait-for-jobs', '--timeout', '8m'])
+            run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', install.CHART, '--kubeconfig', kubeconfig, '--namespace', 'ai-sdlc-runtime', *install.chart_value_files('kind', 'verification', lockpath), '-f', f.name, '--wait=legacy', '--wait-for-jobs', '--timeout', '8m'])
         print('review enabled=' + str(enabled) + ' applied', flush=True)
 
     def db(query):

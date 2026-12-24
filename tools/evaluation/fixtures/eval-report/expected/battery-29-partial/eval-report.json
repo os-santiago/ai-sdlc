@@ -151,6 +151,16 @@
         "costTotalMs": 0
       },
       {
+        "class": "review-provider-stopped",
+        "phase": "late",
+        "resolved": false,
+        "held": 0,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "criterion-conflict",
         "phase": "late",
         "resolved": false,
@@ -234,6 +244,97 @@
       {
         "reason": "generation-stopped/uncertain",
         "count": 2
+      }
+    ]
+  },
+  "engine": {
+    "selfReported": true,
+    "source": "factory",
+    "issues": 11,
+    "issuesWithEngine": 0,
+    "attempts": 0,
+    "attemptsWithoutTelemetry": 0,
+    "refusedBlocks": 0,
+    "metrics": {
+      "firstPassVerification": {
+        "unit": "issue",
+        "numerator": 5,
+        "denominator": 5,
+        "value": 1.0,
+        "unavailable": 0
+      },
+      "tokensPerDeliveredChange": {
+        "unit": "tokens per delivered issue",
+        "numerator": 0,
+        "denominator": 5,
+        "value": null,
+        "unavailable": 11
+      },
+      "toolCallEfficiency": {
+        "unit": "tool call",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "noChangeRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "budgetExhaustionRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      }
+    },
+    "byRevision": [
+      {
+        "revision": "none",
+        "issues": 11,
+        "attempts": 0,
+        "attemptsWithoutTelemetry": 0,
+        "metrics": {
+          "firstPassVerification": {
+            "unit": "issue",
+            "numerator": 5,
+            "denominator": 5,
+            "value": 1.0,
+            "unavailable": 0
+          },
+          "tokensPerDeliveredChange": {
+            "unit": "tokens per delivered issue",
+            "numerator": 0,
+            "denominator": 5,
+            "value": null,
+            "unavailable": 11
+          },
+          "toolCallEfficiency": {
+            "unit": "tool call",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "noChangeRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "budgetExhaustionRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          }
+        }
       }
     ]
   },
@@ -327,7 +428,8 @@
         "automatedMs": 199814,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#186",
@@ -428,7 +530,8 @@
         "automatedMs": 135959,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#187",
@@ -529,7 +632,8 @@
         "automatedMs": 101915,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#188",
@@ -630,7 +734,8 @@
         "automatedMs": 84474,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#189",
@@ -731,7 +836,8 @@
         "automatedMs": 108119,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#190",
@@ -832,7 +938,8 @@
         "automatedMs": 94586,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#191",
@@ -923,7 +1030,8 @@
         "automatedMs": 172317,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#192",
@@ -1014,7 +1122,8 @@
         "automatedMs": 192235,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#193",
@@ -1105,7 +1214,8 @@
         "automatedMs": 179642,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#194",
@@ -1196,7 +1306,8 @@
         "automatedMs": 197313,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#195",
@@ -1285,7 +1396,8 @@
         "automatedMs": 22170,
         "toolRuns": 0
       },
-      "measure": null
+      "measure": null,
+      "engine": null
     }
   ],
   "unjoined": {
@@ -1305,7 +1417,7 @@
     {
       "kind": "factory",
       "name": "battery-29-partial-factory.json",
-      "sha256": "sha256:463b548911fdddcc627f100559c5b551bc0c31ebe896ded11ada8db206658e54",
+      "sha256": "sha256:1da8bc9cbbf83db7f2a4d5259fa94e3f4cf72666293bcd870bc261ec9bdf6fac",
       "now": "2026-11-25T16:10:00Z",
       "events": 592,
       "truncated": false,

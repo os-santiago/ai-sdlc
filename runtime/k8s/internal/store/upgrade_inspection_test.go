@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 85)
+	db, name, source := upgradeFenceFixture(t, 93)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0087_ci_failure_check_items.sql" {
+	if last != "0095_engine_metrics_stopped_before_exit.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -278,7 +278,20 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%review-changes-requested%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_review_stop_check') LIKE '%review-changes-requested%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_candidates_external_review_addressed_check') LIKE '%PRRT\_%'
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_candidates_external_review_addressed_check') NOT LIKE '%a-f0-9]{24}%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_candidates_external_review_addressed_check') LIKE '%a-f0-9]{24}%'
+ AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='stop_feedback_reader' AND polrelid='public.verification_repair_handoffs'::regclass)
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_strandings_reason_check') LIKE '%retried%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_strandings_reported_reason_check') LIKE '%retried%'
+ AND (SELECT count(*) FROM information_schema.columns WHERE table_name='merge_strandings' AND column_name IN ('branch_state','branch_retry_at'))=2
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%required-check-infra-retry%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%non-required-check%'
+ AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_failures' AND column_name='model_stop')
+ AND to_regclass('public.repository_connections') IS NOT NULL
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_requests_stop_reason_check') LIKE '%repository-disconnected%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check') LIKE '%model-provider%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%review-stopped%'
+ AND to_regclass('public.execution_engine_metrics') IS NOT NULL
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_engine_metrics_reason_check') NOT LIKE '%stopped-before-exit%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

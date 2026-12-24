@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/enginetelemetry"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
@@ -29,7 +30,8 @@ const FlowConsoleRole = "aisdlc_flow_console"
 // (0056) is the content-free step trace: enumerated tool classes, outcomes
 // and size buckets only. execution_failures.no_change_cause and
 // no_change_counts (0076) are the no-change diagnostic: a fixed cause and
-// bounded counts only. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
+// bounded counts only. execution_failures.model_stop (0091) is the model call
+// stop of a model-failure exit, from a fixed set. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
 // SELECT policies on tables with row security; this list is the column grant.
 var flowConsoleColumns = map[string][]string{
 	"plans":      {"id", "repository"},
@@ -42,7 +44,7 @@ var flowConsoleColumns = map[string][]string{
 	"execution_requests":    {"id", "work_item_uuid", "attempt", "repository", "state", "stop_reason", "expires_at", "claim_until", "created_at", "updated_at"},
 	"execution_lifecycles":  {"request_id", "phase", "cleanup_state", "cleanup_attempts", "created_at", "updated_at"},
 	"execution_effects":     {"request_id", "kind", "created_at", "completed_at"},
-	"execution_failures":    {"request_id", "exit_code", "observed_at", "no_change_cause", "no_change_counts"},
+	"execution_failures":    {"request_id", "exit_code", "observed_at", "no_change_cause", "no_change_counts", "model_stop"},
 	"execution_candidates":  {"request_id", "changes", "model_calls", "created_at", "generation_trace"},
 	"execution_models":      {"request_id", "allocation_id", "created_at"},
 	"model_calls":           {"allocation_id", "sequence", "state", "response_status", "input_bytes", "output_bytes", "response_handed_off_at"},
@@ -100,13 +102,23 @@ var flowConsoleColumns = map[string][]string{
 	// severity from closed sets. The reviewer's text (review_feedback) is
 	// never granted.
 	"review_findings": {"review_id", "ordinal", "criterion", "category", "severity"},
+	// Engine self-reported metrics (0094, issue #1670): each attempt's
+	// status, closed enums, counts, durations, the engine version and
+	// commit and the per-tool outcomes by registered tool name. All of it
+	// is an unauthenticated self-report (self_reported). The pod identity
+	// and the full record are never granted.
+	"execution_engine_metrics": {"request_id", "worker_exit_code", "status", "reason", "runs", "valid_runs", "engine_version", "engine_revision",
+		"exit_kind", "budget_kind", "launcher_budget", "budget_agreement", "no_change_cause", "error_class", "iterations", "model_calls",
+		"failed_model_calls", "tool_calls", "tool_ok", "tool_errors", "tool_refused", "mcp_calls", "refused_writes", "prompt_tokens",
+		"completion_tokens", "cached_tokens", "model_wait_ms", "run_ms", "total_ms", "max_request_bytes", "files_written", "tools",
+		"rewrites", "self_reported", "observed_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings", "review_findings"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings", "review_findings", "execution_engine_metrics"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -212,6 +224,32 @@ type FlowExecution struct {
 	// of an initial generation's exit 10 (nochange cause and attribute
 	// form, issue #1331), empty when it has none.
 	NoChangeCause, NoChangeCounts string
+	// ModelStop is the stored model call stop of a model-failure exit (27):
+	// one of ModelStops (migration 0091, issue #1634), empty when it has
+	// none.
+	ModelStop string
+	// Engine is the attempt's engine self-report (execution_engine_metrics,
+	// migration 0094, issue #1670) when the console may read it, nil when
+	// the attempt has none. It is an unauthenticated self-report.
+	Engine *FlowEngine
+}
+
+// FlowEngine is one attempt's engine self-report as the flow console reads
+// it: closed enums, counts and durations, the engine version and commit and
+// per-tool outcomes by registered tool name. Never the pod or the record.
+type FlowEngine struct {
+	WorkerExitCode                                        int
+	Status, Reason                                        string
+	Runs, ValidRuns                                       int
+	EngineVersion, EngineRevision                         string
+	ExitKind, BudgetKind, LauncherBudget, BudgetAgreement string
+	NoChangeCause, ErrorClass                             string
+	Iterations, ModelCalls, FailedModelCalls              int64
+	ToolCalls, ToolOK, ToolErrors, ToolRefused, MCPCalls  int64
+	RefusedWrites, PromptTokens, CompletionTokens, Cached int64
+	ModelWaitMs, RunMs, TotalMs, MaxRequestBytes, Files   int64
+	Tools                                                 map[string]enginetelemetry.ToolCounts
+	ObservedAt                                            time.Time
 }
 
 // FlowEffect is one durable external effect of a stage (a Kubernetes object,
@@ -506,6 +544,9 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	if readable["review_findings"] {
 		r.reviewFindings(&j)
 	}
+	if readable["execution_engine_metrics"] {
+		r.engineMetrics(&j)
+	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables) || (readable["intake_lane_holds"] && !heldDecision)
 	if r.err != nil {
 		return FlowJournal{}, ErrFlowJournal
@@ -720,6 +761,22 @@ func (r *flowReader) noChangeReadable() bool {
 	return ok
 }
 
+// modelStopReadable reports whether the console may read the model call stop
+// of a model-failure exit (0091 and its column grant). Roles provisioned
+// before the grant still read every other execution column; their stops
+// show the bare worker exit, as before.
+func (r *flowReader) modelStopReadable() bool {
+	if r.err != nil {
+		return false
+	}
+	var ok bool
+	if err := r.tx.QueryRowContext(r.ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='execution_failures' AND column_name='model_stop')`).Scan(&ok); err != nil {
+		r.err = err
+		return false
+	}
+	return ok
+}
+
 func (r *flowReader) executions(j *FlowJournal) {
 	trace := "''"
 	if r.traceReadable() {
@@ -729,15 +786,19 @@ func (r *flowReader) executions(j *FlowJournal) {
 	if r.noChangeReadable() {
 		noChange = "COALESCE(f.no_change_cause,''),COALESCE(f.no_change_counts,'')"
 	}
+	modelStop := "''"
+	if r.modelStopReadable() {
+		modelStop = "COALESCE(f.model_stop,'')"
+	}
 	r.query(`SELECT r.id,r.work_item_uuid::text,r.attempt,r.repository,r.state,r.stop_reason,r.created_at,r.updated_at,r.expires_at,r.claim_until,
- COALESCE(l.phase,''),COALESCE(l.cleanup_state,''),COALESCE(l.cleanup_attempts,0),l.created_at,l.updated_at,f.exit_code,f.observed_at,c.changes,c.model_calls,c.created_at,`+trace+`,`+noChange+`
+ COALESCE(l.phase,''),COALESCE(l.cleanup_state,''),COALESCE(l.cleanup_attempts,0),l.created_at,l.updated_at,f.exit_code,f.observed_at,c.changes,c.model_calls,c.created_at,`+trace+`,`+noChange+`,`+modelStop+`
  FROM execution_requests r LEFT JOIN execution_lifecycles l ON l.request_id=r.id LEFT JOIN execution_failures f ON f.request_id=r.id
  LEFT JOIN execution_candidates c ON c.request_id=r.id WHERE r.created_at>=$1 ORDER BY r.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowExecution
 		var claim, lifeAt, lifeUpdated, failedAt, candidateAt sql.NullTime
 		var exitCode, changes, calls sql.NullInt64
 		if err := rows.Scan(&v.ID, &v.WorkItem, &v.Attempt, &v.Repository, &v.State, &v.StopReason, &v.CreatedAt, &v.UpdatedAt, &v.ExpiresAt, &claim,
-			&v.Phase, &v.Cleanup, &v.CleanupAttempts, &lifeAt, &lifeUpdated, &exitCode, &failedAt, &changes, &calls, &candidateAt, &v.Trace, &v.NoChangeCause, &v.NoChangeCounts); err != nil {
+			&v.Phase, &v.Cleanup, &v.CleanupAttempts, &lifeAt, &lifeUpdated, &exitCode, &failedAt, &changes, &calls, &candidateAt, &v.Trace, &v.NoChangeCause, &v.NoChangeCounts, &v.ModelStop); err != nil {
 			return err
 		}
 		v.ClaimUntil, v.LifecycleAt, v.LifecycleUpdated, v.FailedAt, v.CandidateAt = timePtr(claim), timePtr(lifeAt), timePtr(lifeUpdated), timePtr(failedAt), timePtr(candidateAt)
@@ -936,6 +997,56 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 		}
 		return nil
 	})
+}
+
+// engineMetrics attaches each listed execution's engine self-report
+// (execution_engine_metrics, 0094). One row per execution at most, so the
+// read is bounded by the listed executions. A row whose tools do not decode
+// as per-tool counts of admitted names (never written by the worker) is
+// skipped.
+func (r *flowReader) engineMetrics(j *FlowJournal) {
+	if r.err != nil || len(j.Executions) == 0 {
+		return
+	}
+	index := make(map[string]int, len(j.Executions))
+	ids := make([]string, 0, len(j.Executions))
+	for i, v := range j.Executions {
+		index[v.ID] = i
+		ids = append(ids, v.ID)
+	}
+	rows, err := r.tx.QueryContext(r.ctx, `SELECT request_id,worker_exit_code,status,reason,runs,valid_runs,engine_version,engine_revision,exit_kind,budget_kind,
+ launcher_budget,budget_agreement,no_change_cause,error_class,iterations,model_calls,failed_model_calls,tool_calls,tool_ok,tool_errors,tool_refused,
+ mcp_calls,refused_writes,prompt_tokens,completion_tokens,cached_tokens,model_wait_ms,run_ms,total_ms,max_request_bytes,files_written,tools::text,observed_at
+ FROM execution_engine_metrics WHERE request_id=ANY($1::text[]) AND self_reported LIMIT $2`, ids, len(ids))
+	if err != nil {
+		r.err = err
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, tools string
+		var e FlowEngine
+		if err := rows.Scan(&id, &e.WorkerExitCode, &e.Status, &e.Reason, &e.Runs, &e.ValidRuns, &e.EngineVersion, &e.EngineRevision, &e.ExitKind, &e.BudgetKind,
+			&e.LauncherBudget, &e.BudgetAgreement, &e.NoChangeCause, &e.ErrorClass, &e.Iterations, &e.ModelCalls, &e.FailedModelCalls, &e.ToolCalls, &e.ToolOK, &e.ToolErrors, &e.ToolRefused,
+			&e.MCPCalls, &e.RefusedWrites, &e.PromptTokens, &e.CompletionTokens, &e.Cached, &e.ModelWaitMs, &e.RunMs, &e.TotalMs, &e.MaxRequestBytes, &e.Files, &tools, &e.ObservedAt); err != nil {
+			r.err = err
+			return
+		}
+		if json.Unmarshal([]byte(tools), &e.Tools) != nil || len(e.Tools) > enginetelemetry.MaxTools {
+			continue
+		}
+		admitted := true
+		for name := range e.Tools {
+			admitted = admitted && enginetelemetry.ToolNameAllowed(name)
+		}
+		if i, ok := index[id]; ok && admitted {
+			e.ObservedAt = e.ObservedAt.UTC()
+			j.Executions[i].Engine = &e
+		}
+	}
+	if err := rows.Err(); err != nil {
+		r.err = err
+	}
 }
 
 // reviewFindings attaches each listed review's enumerated findings

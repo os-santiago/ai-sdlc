@@ -411,6 +411,16 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 	}); err != nil {
 		return record, ControllerError{stage}
 	}
+	// Every attempt whose worker started and that stops without an engine
+	// self-report row gets one from the launcher's own knowledge (issue
+	// #1702): stopped before its exit, or its observed exit. It runs before
+	// the claim is released and the pod deleted, is bounded by the claim,
+	// and changes nothing the run returns.
+	defer func() {
+		if err != nil {
+			recordEngineFallback(ctx, db, l, sessionEnd{session}, claimDeadline(ctx, l))
+		}
+	}()
 	stage = "execution"
 	dispatcher := modelbroker.Dispatcher{DB: db, Provider: provider, Mailbox: session, Authority: l}
 	var stoppedRequest *modelRequestStop
@@ -532,6 +542,7 @@ func finishAfterModelFailure(ctx context.Context, db *store.DB, l *Lifecycle, en
 		// A failed observation is repeated within the bound; only the exit
 		// of the originally bound worker instance counts.
 		if code, exited, err := end.WorkerExit(waitCtx); err == nil && exited {
+			l.observeWorkerExit(code)
 			if code != candidate.ModelFailureExitCode {
 				return store.CandidateRecord{}, stop
 			}
@@ -578,6 +589,10 @@ func finishAfterModelFailure(ctx context.Context, db *store.DB, l *Lifecycle, en
 // capture or an unchanged workspace returns the model call stop instead.
 func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end generationEnd, driven error, stage *string) (record store.CandidateRecord, err error) {
 	ended := int32(0)
+	if driven == nil {
+		// The worker exited zero (driveGeneration observed it).
+		l.observeWorkerExit(0)
+	}
 	// modelStop is set only for a worker the controller itself stopped after
 	// a failed model call (modelFailureExit): it is what the run returns when
 	// the workspace is not captured.
@@ -592,6 +607,9 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		}
 		uid, container, code, scc, observationErr := end.WorkerFailure(ctx)
 		observed := observationErr == nil && code == failure.code
+		if observed {
+			l.observeWorkerExit(code)
+		}
 		exitStage := workerExitStage(l.prepared.assignment, failure.code)
 		// An initial generation that proposed no change gets the
 		// operator-only no-change diagnostic (issue #1331), kept with the
@@ -603,7 +621,16 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 				noChange = &d
 			}
 		}
-		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange)
+		// A worker the controller stopped after a failed model call keeps
+		// that call's stop with the observation (issue #1634), so the stop
+		// comment and the flow console can name the model provider.
+		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange, modelStopOf(modelStop))
+		// The engine self-report (issue #1670) of a worker whose exit was
+		// observed and that is not exported: an exported one is recorded
+		// with its export below. Evaluation data only, before the stop.
+		if observed && !(recorded && (candidate.ExportedExitCode(failure.code) || modelStop != nil)) {
+			recordEngineTelemetry(ctx, db, l, end, failure.code, claimDeadline(ctx, l).Add(-captureBound))
+		}
 		if modelStop != nil && !recorded {
 			return record, modelStop
 		}
@@ -674,6 +701,9 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		}
 		cancel()
 	}
+	// The engine self-report (issue #1670), best effort like the trace and
+	// within the same reserve: it never costs the capture margin.
+	recordEngineTelemetry(ctx, db, l, end, ended, reserve)
 	// A stopped generation that left no change stops as the failed model
 	// call it is, as before.
 	if modelStop != nil && l.Unchanged(exported) {

@@ -58,7 +58,7 @@ var ModelOutcomes = []string{ModelSuccess, ModelTimeout, ModelCanceled, ModelTra
 // DeliveryOutcomes are the results of one claimed publication or merge
 // attempt of the release manager. Quarantine is a standing state, not an
 // attempt, and is not counted.
-var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "merge-stopped", "required-check-failed", "required-check-infra-retry"}
+var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "merge-stopped", "required-check-failed", "required-check-infra-retry", "non-required-check-infra-failure", "non-required-check-failed"}
 
 // ReconciliationEffects and ReconciliationOutcomes are the closed label sets of
 // one read-only reconciliation of an uncertain publication effect
@@ -117,7 +117,7 @@ var (
 	intakeHoldReleaseFailures = Default.NewCounter("ai_sdlc_intake_hold_release_failures_total",
 		"Complete intake scans that could not release the repository lane holds they no longer renewed; ai_sdlc_intake_held keeps its previous value.")
 	mergeStranded = Default.NewCounter("ai_sdlc_merge_stranded_total",
-		"Published pull requests the merge loop no longer selects because an upgrade changed what their generation, review or verification was recorded under, by reason, counted once each (docs/operations/merge-controller.md#stranded-publications).",
+		"Published pull requests the merge loop no longer selects because an upgrade changed what their generation, review or verification was recorded under, or because a retry published a newer generation of the same issue (reason retried), by reason, counted once each (docs/operations/merge-controller.md#stranded-publications).",
 		OneOf("reason", MergeStrandedReasons...))
 	ciFailureRepairSteps = Default.NewCounter("ai_sdlc_ci_failure_repair_steps_total",
 		"CI-failure repair decisions of the release manager for a failed required check, by state (docs/operations/ci-failure-repair.md).",
@@ -296,7 +296,7 @@ func MergeReconciliation(outcome string) { mergeReconciliations.Inc(outcome) }
 
 // MergeStrandedReasons is the closed reason set of stranded publications
 // (store.StrandingReasons).
-var MergeStrandedReasons = []string{"authority", "intake", "execution-profile", "review-profile", "review-configuration", "recipe"}
+var MergeStrandedReasons = []string{"authority", "intake", "execution-profile", "review-profile", "review-configuration", "recipe", "retried"}
 
 // MergeStranded counts one publication newly stranded for reason. Values
 // outside the closed set are recorded as "other".

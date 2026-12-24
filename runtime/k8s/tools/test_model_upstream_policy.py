@@ -1,0 +1,220 @@
+"""Hosted OpenAI-compatible upstreams (issues #1603, #1604): a path prefix, the
+installation's omitSamplingParameters, and the bounded transient retry that
+the gateway's real calls and its startup benchmark share."""
+import contextlib
+import io
+import json
+import time
+import unittest
+import unittest.mock
+
+import model_adapters as adapters
+import model_benchmark
+import model_gateway
+import upstream_policy
+from test_model_gateway import READ_CALL, REQUEST, FakeUpstream, UpstreamCase, openai_reply
+
+
+class EndpointPathTests(unittest.TestCase):
+    def test_any_clean_prefix_before_the_suffix_is_accepted(self):
+        for path in ("/v1/chat/completions", "/oai/v1/chat/completions", "/chat/completions",
+                     "/api/openai/v1/chat/completions", "/a_b~c-d/v1.2/chat/completions"):
+            self.assertTrue(upstream_policy.endpoint_path(path), path)
+        self.assertTrue(upstream_policy.endpoint_path("/proxy/v1/messages", upstream_policy.MESSAGES_SUFFIX))
+
+    def test_unclean_or_other_paths_are_refused(self):
+        for path in ("", "/", "/v1/chat/completions/", "/v1/chat/completionsx", "/v1/chat", "//chat/completions",
+                     "/../chat/completions", "/./chat/completions", "/.hidden/chat/completions",
+                     "/a%2fb/chat/completions", "/a b/chat/completions", "/v1/models", "v1/chat/completions",
+                     "/" + "/".join(["p"] * 9) + "/chat/completions", "/" + "x" * 65 + "/chat/completions", None):
+            self.assertFalse(upstream_policy.endpoint_path(path), path)
+        self.assertFalse(upstream_policy.endpoint_path("/v1/chat/completions", upstream_policy.MESSAGES_SUFFIX))
+
+    def test_the_gateway_accepts_a_prefixed_url_and_keeps_every_other_rule(self):
+        base = {"AI_SDLC_MODEL_ADAPTER": "openai", "AI_SDLC_MODEL_UPSTREAM_MODEL": "hosted-model"}
+        for url in ("https://models.example.org/oai/v1/chat/completions",
+                    "http://10.89.0.1:18080/prefix/v1/chat/completions"):
+            self.assertEqual(adapters.adapter_from_environ(dict(base, AI_SDLC_MODEL_UPSTREAM_URL=url)).url, url)
+        for url in ("https://models.example.org/oai/v1/chat/completions?api-version=1",
+                    "https://user:pw@models.example.org/oai/v1/chat/completions",
+                    "https://models.example.org/oai/v1/chat/completions#x",
+                    "https://models.example.org/oai/v1/embeddings",
+                    "http://models.example.org/oai/v1/chat/completions"):
+            with self.subTest(url=url), self.assertRaises(RuntimeError):
+                adapters.adapter_from_environ(dict(base, AI_SDLC_MODEL_UPSTREAM_URL=url))
+
+
+class OmitSamplingTests(UpstreamCase):
+    def test_the_openai_adapter_omits_sampling_parameters_only_when_configured(self):
+        FakeUpstream.reply = (200, openai_reply(content="ok"), {})
+        url = self.base + "/oai/v1/chat/completions"
+        adapters.OpenAIAdapter(url, "hosted-model", 5).complete(dict(REQUEST, temperature=0))
+        adapters.OpenAIAdapter(url, "hosted-model", 5, omit_sampling=True).complete(
+            dict(REQUEST, temperature=0, tool_choice="auto"))
+        (path, _, kept), (_, _, omitted) = FakeUpstream.seen
+        self.assertEqual((path, kept["temperature"]), ("/oai/v1/chat/completions", 0))
+        self.assertNotIn("temperature", omitted)
+        self.assertEqual(omitted["tool_choice"], "auto")  # not a sampling parameter
+
+    def test_the_anthropic_adapter_honours_it_too(self):
+        FakeUpstream.reply = (200, {"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+                                    "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}, {})
+        adapters.AnthropicAdapter(self.base + "/v1/messages", "m", 5, "k" * 40, omit_sampling=True).complete(
+            dict(REQUEST, temperature=0.5))
+        self.assertNotIn("temperature", FakeUpstream.seen[0][2])
+
+    def test_the_benchmark_sends_no_temperature_when_omitted(self):
+        FakeUpstream.reply = lambda body: (200, openai_reply("1 2 3", READ_CALL if body.get("tools") else None,
+                                                             {"prompt_tokens": 2000, "completion_tokens": 150}), {})
+        adapter = adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "hosted-model", 300, omit_sampling=True)
+        model_benchmark.benchmark(adapter, 300)
+        self.assertGreaterEqual(len(FakeUpstream.seen), 6)
+        self.assertFalse([body for _, _, body in FakeUpstream.seen if "temperature" in body])
+
+    def test_the_environment_switch_is_strict(self):
+        base = {"AI_SDLC_MODEL_ADAPTER": "openai", "AI_SDLC_MODEL_UPSTREAM_MODEL": "m",
+                "AI_SDLC_MODEL_UPSTREAM_URL": "https://models.example.org/v1/chat/completions"}
+        self.assertFalse(adapters.adapter_from_environ(base).omit_sampling)
+        self.assertTrue(adapters.adapter_from_environ(dict(base, **{adapters.OMIT_SAMPLING_ENV: "true"})).omit_sampling)
+        for value in ("yes", "True", "1", ""):
+            with self.subTest(value=value), self.assertRaises(RuntimeError):
+                adapters.adapter_from_environ(dict(base, **{adapters.OMIT_SAMPLING_ENV: value}))
+
+
+class BenchmarkTransientRetryTests(UpstreamCase):
+    """The startup benchmark against a fake paced upstream (#1604): the
+    clock advances only by the waits, which are never really slept."""
+
+    def setUp(self):
+        super().setUp()
+        self.offset = [0.0]
+        real = time.monotonic
+        patches = (unittest.mock.patch.object(upstream_policy.time, "monotonic", lambda: real() + self.offset[0]),
+                   unittest.mock.patch.object(upstream_policy.time, "sleep", side_effect=self.wait))
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.waits = []
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+        self.offset[0] += seconds
+
+    def script(self, *failures):
+        """The first calls fail with these (status, headers), then every call answers."""
+        failures = list(failures)
+
+        def reply(body):
+            if failures:
+                status, headers = failures.pop(0)
+                return status, {"error": {"message": "paced by admission"}}, headers
+            return 200, openai_reply("1 2 3", READ_CALL if body.get("tools") else None,
+                                     {"prompt_tokens": 2000, "completion_tokens": 150}), {}
+        FakeUpstream.reply = reply
+
+    def adapter(self):
+        return adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "hosted-model", 300)
+
+    def test_a_429_then_200_passes_and_honours_retry_after(self):
+        self.script((429, {"Retry-After": "3"}))
+        profile = model_benchmark.benchmark(self.adapter(), 300)
+        self.assertEqual(self.waits, [3])
+        self.assertEqual((profile["transientRetries"], profile["retryWaitSeconds"]), (1, 3.0))
+        # The wait is recorded but never measured: the tool call took well
+        # under a second of fake time although 3 s passed before it answered.
+        self.assertLess(profile["toolCallSeconds"], 1)
+        self.assertLess(profile["latencySeconds"], 1)
+
+    def test_a_passing_502_and_504_are_retried_on_the_backoff_ladder(self):
+        self.script((502, {}), (504, {}))
+        with unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0):
+            profile = model_benchmark.benchmark(self.adapter(), 300)
+        self.assertEqual(self.waits, [2, 5])
+        self.assertEqual(profile["transientRetries"], 2)
+
+    def test_a_persistent_429_fails_after_the_bounded_retries_with_a_clear_reason(self):
+        self.script(*[(429, {"Retry-After": "1"})] * 50)
+        with self.assertRaises(model_benchmark.BenchmarkFailed) as failed, \
+                unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0):
+            model_benchmark.benchmark(self.adapter(), 300)
+        # The retry window (issue #1634), not a count: the ladder over 60 s.
+        self.assertEqual([round(wait, 3) for wait in self.waits], [2, 5, 10, 20, 23])
+        self.assertEqual((str(failed.exception), failed.exception.upstream, failed.exception.retries),
+                         ("model unavailable", "upstream HTTP 429", 5))
+        self.assertEqual(len(FakeUpstream.seen), 6)
+        server = model_gateway.GatewayServer(("127.0.0.1", 0), model_gateway.GatewayHandler, self.adapter())
+        self.addCleanup(server.server_close)
+        self.script(*[(429, {"Retry-After": "1"})] * 50)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0):
+            self.assertIsNone(model_gateway.run_benchmark(server, 16384, 4096, attempts=1, pause=0))
+        [event] = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(event, {"event": "model-benchmark-failed", "attempt": 1, "reason": "model unavailable",
+                                 "upstream": "upstream HTTP 429", "transientRetries": 5})
+
+    def test_a_long_retry_after_or_a_deterministic_refusal_is_not_retried(self):
+        for failure in ((429, {"Retry-After": "120"}), (400, {}), (401, {})):
+            FakeUpstream.seen, self.waits = [], []
+            self.script(failure)
+            with self.subTest(failure=failure), self.assertRaises(model_benchmark.BenchmarkFailed):
+                model_benchmark.benchmark(self.adapter(), 300)
+            self.assertEqual((len(FakeUpstream.seen), self.waits), (1, []))
+
+    def test_an_agent_cli_adapter_keeps_its_own_timeout_and_is_never_retried(self):
+        calls = []
+
+        class OwnTimeout(adapters.Adapter):
+            name, reports_usage, honors_deadline = "agent-cli", False, False
+
+            def complete(self, request, seconds=None, probe=False):
+                calls.append(seconds)
+                error = RuntimeError("completion backend failed")
+                error.upstream_status = 429
+                raise error
+        with self.assertRaises(model_benchmark.BenchmarkFailed):
+            model_benchmark.benchmark(OwnTimeout(), 300)
+        self.assertEqual((calls, self.waits), ([300], []))
+
+
+class SharedPolicyTests(unittest.TestCase):
+    def test_the_gateway_re_exports_the_one_policy(self):
+        for name in ("TRANSIENT_STATUSES", "TRANSIENT_BACKOFF_SECONDS", "TRANSIENT_RETRIES", "TRANSIENT_RETRY_WINDOW_SECONDS",
+                     "TRANSIENT_RETRY_MIN_SECONDS", "transient", "retry_pause", "retry_window", "failure_class"):
+            self.assertIs(getattr(model_gateway, name), getattr(upstream_policy, name), name)
+        self.assertIs(adapters.retry_after, upstream_policy.retry_after)
+
+    def test_attempts_record_waits_apart_from_the_answering_attempt(self):
+        now, waits = [100.0], []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            now[0] += seconds
+
+        def call(budget):
+            now[0] += 0.5
+            if len(waits) < 2:
+                error = RuntimeError("completion backend failed")
+                error.upstream_status, error.retry_after = 503, 4
+                raise error
+            return budget
+        with unittest.mock.patch.object(upstream_policy.time, "monotonic", lambda: now[0]), \
+                unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0), \
+                unittest.mock.patch.object(upstream_policy.time, "sleep", side_effect=sleep):
+            budget, attempts = upstream_policy.call_with_retries(call, 60, min_seconds=5)
+        # Retry-After 4 is a lower bound: 4 over the 2 s step, then the 5 s step.
+        self.assertEqual((waits, attempts.retries, attempts.waited, attempts.seconds), ([4, 5], 2, 9.0, 0.5))
+        self.assertEqual(budget, 60 - 10.0)  # ends at the original deadline
+
+    def test_a_retry_needs_the_minimum_left_after_its_wait(self):
+        error = RuntimeError("completion backend failed")
+        error.upstream_status, error.retry_after = 429, 5
+        with unittest.mock.patch.object(upstream_policy.time, "sleep") as sleep:
+            deadline = time.monotonic() + 12
+            self.assertIsNone(upstream_policy.wait_for_retry(error, 0, deadline))
+            self.assertIsNotNone(upstream_policy.wait_for_retry(error, 0, deadline, min_seconds=5))
+        sleep.assert_called_once_with(5)
+
+
+if __name__ == "__main__":
+    unittest.main()

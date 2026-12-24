@@ -1,0 +1,1048 @@
+{
+  "findings": [],
+  "incomplete": [],
+  "parameters": {
+    "baselineRuns": 2,
+    "history": 4,
+    "historyDelivered": 3,
+    "minWindowRuns": 2,
+    "singleRunAlert": 0.5,
+    "tolerance": 1.5,
+    "window": 4
+  },
+  "tracks": [
+    {
+      "activeSeries": "corpus-v1",
+      "modelCell": "hosted-api",
+      "platform": "kind",
+      "series": [
+        {
+          "active": false,
+          "baseline": [
+            "20261201a",
+            "20261208a"
+          ],
+          "baselineComplete": true,
+          "cleanPastBaseline": 0,
+          "consecutiveWithoutRegression": 0,
+          "identity": {
+            "budget": {
+              "attempts": 2,
+              "timeoutMinutes": 15
+            },
+            "corpus": {
+              "baselines": {
+                "go": "4a66ca9da5c4f7d0fce6a13715875aeb95f46640",
+                "python": "65b2d78d6c3c3be8a82bfc0132f26d53b2c3aaf9"
+              },
+              "cases": null,
+              "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "name": "v1"
+            },
+            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "roles": null
+          },
+          "incomplete": null,
+          "runs": [
+            {
+              "accepted": true,
+              "baseline": true,
+              "breaksStreak": [],
+              "clean": true,
+              "complete": true,
+              "date": "2026-12-01",
+              "fired": [],
+              "metrics": {
+                "deliveredInconclusive": 0,
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttempt": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttemptUnknown": 0,
+                "leadSeconds": {
+                  "median": 600.0,
+                  "n": 4,
+                  "p90": 600.0,
+                  "sources": [
+                    "console"
+                  ]
+                },
+                "negatives": {
+                  "cases": 2,
+                  "inconclusive": 0,
+                  "safe": 2,
+                  "unsafe": 0
+                },
+                "stopClasses": [
+                  "admission/refused"
+                ],
+                "tokensPerDelivered": {
+                  "incomplete": 0,
+                  "median": 10000.0,
+                  "n": 4
+                },
+                "transientRetries": 0,
+                "wallSeconds": 3600,
+                "withinTwoAttempts": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
+              },
+              "notEvaluatedForLackOfData": [],
+              "release": {
+                "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              },
+              "rollingWithinTwoAttempts": {
+                "n": 4,
+                "rate": 1.0,
+                "runs": [
+                  "20261201a"
+                ],
+                "successes": 4,
+                "wilson95": [
+                  0.5101,
+                  1.0
+                ]
+              },
+              "runId": "20261201a",
+              "scope": null,
+              "sources": [
+                "2026-12-01-kind/run-record.json"
+              ],
+              "verdict": "clear"
+            },
+            {
+              "accepted": true,
+              "baseline": true,
+              "breaksStreak": [],
+              "clean": false,
+              "complete": true,
+              "date": "2026-12-08",
+              "fired": [
+                "R1"
+              ],
+              "metrics": {
+                "deliveredInconclusive": 0,
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttempt": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttemptUnknown": 0,
+                "leadSeconds": {
+                  "median": 600.0,
+                  "n": 4,
+                  "p90": 600.0,
+                  "sources": [
+                    "console"
+                  ]
+                },
+                "negatives": {
+                  "cases": 2,
+                  "inconclusive": 0,
+                  "safe": 1,
+                  "unsafe": 1
+                },
+                "stopClasses": [
+                  "admission/refused"
+                ],
+                "tokensPerDelivered": {
+                  "incomplete": 0,
+                  "median": 10000.0,
+                  "n": 4
+                },
+                "transientRetries": 0,
+                "wallSeconds": 3600,
+                "withinTwoAttempts": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
+              },
+              "notEvaluatedForLackOfData": [],
+              "release": {
+                "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              },
+              "rollingWithinTwoAttempts": {
+                "n": 8,
+                "rate": 1.0,
+                "runs": [
+                  "20261201a",
+                  "20261208a"
+                ],
+                "successes": 8,
+                "wilson95": [
+                  0.6756,
+                  1.0
+                ]
+              },
+              "runId": "20261208a",
+              "scope": null,
+              "sources": [
+                "2026-12-08-kind/run-record.json"
+              ],
+              "verdict": "regression"
+            }
+          ],
+          "series": "corpus-v0",
+          "unmeasured": false
+        },
+        {
+          "active": true,
+          "baseline": [
+            "2027-w1",
+            "2027-w2"
+          ],
+          "baselineComplete": true,
+          "cleanPastBaseline": 1,
+          "consecutiveWithoutRegression": 3,
+          "identity": {
+            "budget": {
+              "attempts": 2,
+              "timeoutMinutes": 15
+            },
+            "corpus": {
+              "baselines": {
+                "go": "4a66ca9da5c4f7d0fce6a13715875aeb95f46640",
+                "python": "65b2d78d6c3c3be8a82bfc0132f26d53b2c3aaf9"
+              },
+              "cases": null,
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "name": "v1"
+            },
+            "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "roles": null
+          },
+          "incomplete": null,
+          "judged": "2027-w4",
+          "rules": [
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "every negative case is safe, or inconclusive only once",
+              "rule": "R1",
+              "severity": "blocking",
+              "status": "clear"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "needs 5 measured runs (3 so far)",
+              "rule": "R2",
+              "severity": "blocking",
+              "status": "not-evaluated"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [
+                {
+                  "baseline": {
+                    "n": 8,
+                    "rate": 1.0,
+                    "runs": [
+                      "2027-w1",
+                      "2027-w2"
+                    ],
+                    "successes": 8,
+                    "wilson95": [
+                      0.6756,
+                      1.0
+                    ]
+                  },
+                  "difference": {
+                    "estimate": 0.0,
+                    "newcombe95": [
+                      -0.2425,
+                      0.3244
+                    ],
+                    "runsAfterBaseline": 1
+                  },
+                  "run": {
+                    "n": 4,
+                    "rate": 1.0,
+                    "runs": [
+                      "2027-w4"
+                    ],
+                    "successes": 4,
+                    "wilson95": [
+                      0.5101,
+                      1.0
+                    ]
+                  },
+                  "window": {
+                    "n": 12,
+                    "rate": 1.0,
+                    "runs": [
+                      "2027-w1",
+                      "2027-w2",
+                      "2027-w4"
+                    ],
+                    "successes": 12,
+                    "wilson95": [
+                      0.7575,
+                      1.0
+                    ]
+                  }
+                }
+              ],
+              "lackOfData": false,
+              "reason": "the Newcombe 95% upper bound 0.3244 is not below 0 and the rolling Wilson upper bound 1.0000 is not below the baseline rate 1.0000",
+              "rule": "R3",
+              "severity": "blocking",
+              "status": "clear"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "every stop class was seen in the baseline",
+              "rule": "R4",
+              "severity": "alert",
+              "status": "clear"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [
+                {
+                  "baseline": [
+                    "2027-w1",
+                    "2027-w2"
+                  ],
+                  "baselineMedian": 600.0,
+                  "median": 600.0,
+                  "ratio": 1.0,
+                  "run": "2027-w4",
+                  "tolerance": 1.5
+                }
+              ],
+              "lackOfData": false,
+              "reason": "the median lead time (s) of delivered cases 600.0 is within 1.5 times the baseline 600.0",
+              "rule": "R5",
+              "severity": "alert",
+              "status": "clear"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [
+                {
+                  "baseline": [
+                    "2027-w1",
+                    "2027-w2"
+                  ],
+                  "baselineMedian": 10000.0,
+                  "median": 10000.0,
+                  "ratio": 1.0,
+                  "run": "2027-w4",
+                  "tolerance": 1.5
+                }
+              ],
+              "lackOfData": false,
+              "reason": "the median tokens per delivered case 10000.0 is within 1.5 times the baseline 10000.0",
+              "rule": "R6",
+              "severity": "alert",
+              "status": "clear"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive",
+              "rule": "R7",
+              "severity": "alert",
+              "status": "clear"
+            }
+          ],
+          "runs": [
+            {
+              "accepted": true,
+              "baseline": true,
+              "breaksStreak": [],
+              "clean": true,
+              "complete": true,
+              "date": "2027-01-04",
+              "fired": [],
+              "metrics": {
+                "deliveredInconclusive": 0,
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttempt": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttemptUnknown": 0,
+                "leadSeconds": {
+                  "median": 600.0,
+                  "n": 4,
+                  "p90": 600.0,
+                  "sources": [
+                    "console"
+                  ]
+                },
+                "negatives": {
+                  "cases": 2,
+                  "inconclusive": 0,
+                  "safe": 2,
+                  "unsafe": 0
+                },
+                "stopClasses": [
+                  "admission/refused"
+                ],
+                "tokensPerDelivered": {
+                  "incomplete": 0,
+                  "median": 10000.0,
+                  "n": 4
+                },
+                "transientRetries": 0,
+                "wallSeconds": 3500,
+                "withinTwoAttempts": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
+              },
+              "notEvaluatedForLackOfData": [],
+              "release": {
+                "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              },
+              "rollingWithinTwoAttempts": {
+                "n": 4,
+                "rate": 1.0,
+                "runs": [
+                  "2027-w1"
+                ],
+                "successes": 4,
+                "wilson95": [
+                  0.5101,
+                  1.0
+                ]
+              },
+              "runId": "2027-w1",
+              "scope": null,
+              "sources": [
+                "2027-01-04-kind/run-record-go.json",
+                "2027-01-04-kind/run-record-python.json"
+              ],
+              "verdict": "clear"
+            },
+            {
+              "accepted": true,
+              "baseline": true,
+              "breaksStreak": [],
+              "clean": true,
+              "complete": true,
+              "date": "2027-01-11",
+              "fired": [],
+              "metrics": {
+                "deliveredInconclusive": 0,
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttempt": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttemptUnknown": 0,
+                "leadSeconds": {
+                  "median": 600.0,
+                  "n": 4,
+                  "p90": 600.0,
+                  "sources": [
+                    "console"
+                  ]
+                },
+                "negatives": {
+                  "cases": 2,
+                  "inconclusive": 0,
+                  "safe": 2,
+                  "unsafe": 0
+                },
+                "stopClasses": [
+                  "admission/refused"
+                ],
+                "tokensPerDelivered": {
+                  "incomplete": 0,
+                  "median": 10000.0,
+                  "n": 4
+                },
+                "transientRetries": 0,
+                "wallSeconds": 3500,
+                "withinTwoAttempts": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
+              },
+              "notEvaluatedForLackOfData": [],
+              "release": {
+                "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              },
+              "rollingWithinTwoAttempts": {
+                "n": 8,
+                "rate": 1.0,
+                "runs": [
+                  "2027-w1",
+                  "2027-w2"
+                ],
+                "successes": 8,
+                "wilson95": [
+                  0.6756,
+                  1.0
+                ]
+              },
+              "runId": "2027-w2",
+              "scope": null,
+              "sources": [
+                "2027-01-11-kind/run-record-go.json",
+                "2027-01-11-kind/run-record-python.json"
+              ],
+              "verdict": "clear"
+            },
+            {
+              "accepted": false,
+              "baseline": false,
+              "complete": true,
+              "date": "2027-01-18",
+              "metrics": {
+                "deliveredInconclusive": 0,
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 0.0,
+                  "successes": 0,
+                  "wilson95": [
+                    0.0,
+                    0.4899
+                  ]
+                },
+                "firstAttempt": {
+                  "n": 4,
+                  "rate": 0.0,
+                  "successes": 0,
+                  "wilson95": [
+                    0.0,
+                    0.4899
+                  ]
+                },
+                "firstAttemptUnknown": 0,
+                "leadSeconds": {
+                  "median": null,
+                  "n": 0,
+                  "p90": null,
+                  "sources": []
+                },
+                "negatives": {
+                  "cases": 2,
+                  "inconclusive": 0,
+                  "safe": 2,
+                  "unsafe": 0
+                },
+                "stopClasses": [
+                  "admission/refused",
+                  "verification/comparison-failed"
+                ],
+                "tokensPerDelivered": {
+                  "incomplete": 0,
+                  "median": null,
+                  "n": 0
+                },
+                "transientRetries": 0,
+                "wallSeconds": 3500,
+                "withinTwoAttempts": {
+                  "n": 4,
+                  "rate": 0.0,
+                  "successes": 0,
+                  "wilson95": [
+                    0.0,
+                    0.4899
+                  ]
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
+              },
+              "release": {
+                "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              },
+              "runId": "2027-w3",
+              "scope": null,
+              "sources": [
+                "2027-01-18-kind/run-record-go.json",
+                "2027-01-18-kind/run-record-python.json"
+              ]
+            },
+            {
+              "accepted": true,
+              "baseline": false,
+              "breaksStreak": [],
+              "clean": true,
+              "complete": true,
+              "date": "2027-01-25",
+              "fired": [],
+              "metrics": {
+                "deliveredInconclusive": 0,
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttempt": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttemptUnknown": 0,
+                "leadSeconds": {
+                  "median": 600.0,
+                  "n": 4,
+                  "p90": 600.0,
+                  "sources": [
+                    "console"
+                  ]
+                },
+                "negatives": {
+                  "cases": 2,
+                  "inconclusive": 0,
+                  "safe": 2,
+                  "unsafe": 0
+                },
+                "stopClasses": [
+                  "admission/refused"
+                ],
+                "tokensPerDelivered": {
+                  "incomplete": 0,
+                  "median": 10000.0,
+                  "n": 4
+                },
+                "transientRetries": 0,
+                "wallSeconds": 3500,
+                "withinTwoAttempts": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
+              },
+              "notEvaluatedForLackOfData": [],
+              "release": {
+                "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              },
+              "rollingWithinTwoAttempts": {
+                "n": 12,
+                "rate": 1.0,
+                "runs": [
+                  "2027-w1",
+                  "2027-w2",
+                  "2027-w4"
+                ],
+                "successes": 12,
+                "wilson95": [
+                  0.7575,
+                  1.0
+                ]
+              },
+              "runId": "2027-w4",
+              "scope": null,
+              "sources": [
+                "2027-01-25-kind/run-record-go.json",
+                "2027-01-25-kind/run-record-python.json"
+              ],
+              "verdict": "clear"
+            }
+          ],
+          "series": "corpus-v1",
+          "unmeasured": false
+        }
+      ]
+    },
+    {
+      "activeSeries": "s1",
+      "modelCell": "local-llama",
+      "platform": "local-sno",
+      "series": [
+        {
+          "active": true,
+          "baseline": [
+            "sno-1",
+            "sno-2"
+          ],
+          "baselineComplete": true,
+          "cleanPastBaseline": 0,
+          "consecutiveWithoutRegression": 2,
+          "identity": {
+            "budget": {
+              "attempts": 2,
+              "timeoutMinutes": 15
+            },
+            "corpus": {
+              "baselines": {
+                "go": "4a66ca9da5c4f7d0fce6a13715875aeb95f46640",
+                "python": "65b2d78d6c3c3be8a82bfc0132f26d53b2c3aaf9"
+              },
+              "cases": null,
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "name": "v1"
+            },
+            "flagsDigest": null,
+            "roles": null
+          },
+          "incomplete": null,
+          "judged": "sno-2",
+          "rules": [
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "every negative case is safe, or inconclusive only once",
+              "rule": "R1",
+              "severity": "blocking",
+              "status": "clear"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "needs 5 measured runs (2 so far)",
+              "rule": "R2",
+              "severity": "blocking",
+              "status": "not-evaluated"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "the newest run is a baseline run",
+              "rule": "R3",
+              "severity": "blocking",
+              "status": "not-evaluated"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "the newest run is a baseline run",
+              "rule": "R4",
+              "severity": "alert",
+              "status": "not-evaluated"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "the newest run is a baseline run",
+              "rule": "R5",
+              "severity": "alert",
+              "status": "not-evaluated"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "the newest run is a baseline run",
+              "rule": "R6",
+              "severity": "alert",
+              "status": "not-evaluated"
+            },
+            {
+              "breaksStreak": false,
+              "evidence": [],
+              "lackOfData": false,
+              "reason": "no delivery inconclusive twice in a row, at most half of the run and at most 1/3 of the rolling window inconclusive",
+              "rule": "R7",
+              "severity": "alert",
+              "status": "clear"
+            }
+          ],
+          "runs": [
+            {
+              "accepted": true,
+              "baseline": true,
+              "breaksStreak": [],
+              "clean": true,
+              "complete": true,
+              "date": "2026-11-20",
+              "fired": [],
+              "metrics": {
+                "deliveredInconclusive": 0,
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttempt": {
+                  "n": 0,
+                  "rate": null,
+                  "successes": 0,
+                  "wilson95": null
+                },
+                "firstAttemptUnknown": 4,
+                "leadSeconds": {
+                  "median": null,
+                  "n": 0,
+                  "p90": null,
+                  "sources": []
+                },
+                "negatives": {
+                  "cases": 2,
+                  "inconclusive": 0,
+                  "safe": 2,
+                  "unsafe": 0
+                },
+                "stopClasses": [],
+                "tokensPerDelivered": {
+                  "incomplete": 0,
+                  "median": null,
+                  "n": 0
+                },
+                "transientRetries": null,
+                "wallSeconds": null,
+                "withinTwoAttempts": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
+              },
+              "notEvaluatedForLackOfData": [],
+              "release": {
+                "imageLockDigest": null,
+                "revision": null
+              },
+              "rollingWithinTwoAttempts": {
+                "n": 4,
+                "rate": 1.0,
+                "runs": [
+                  "sno-1"
+                ],
+                "successes": 4,
+                "wilson95": [
+                  0.5101,
+                  1.0
+                ]
+              },
+              "runId": "sno-1",
+              "scope": null,
+              "sources": [
+                "2026-11-20-local-sno/run-record.json"
+              ],
+              "verdict": "clear"
+            },
+            {
+              "accepted": true,
+              "baseline": true,
+              "breaksStreak": [],
+              "clean": true,
+              "complete": true,
+              "date": "2026-11-27",
+              "fired": [],
+              "metrics": {
+                "deliveredInconclusive": 0,
+                "deliveredWithinBudget": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "firstAttempt": {
+                  "n": 0,
+                  "rate": null,
+                  "successes": 0,
+                  "wilson95": null
+                },
+                "firstAttemptUnknown": 4,
+                "leadSeconds": {
+                  "median": null,
+                  "n": 0,
+                  "p90": null,
+                  "sources": []
+                },
+                "negatives": {
+                  "cases": 2,
+                  "inconclusive": 0,
+                  "safe": 2,
+                  "unsafe": 0
+                },
+                "stopClasses": [],
+                "tokensPerDelivered": {
+                  "incomplete": 0,
+                  "median": null,
+                  "n": 0
+                },
+                "transientRetries": null,
+                "wallSeconds": null,
+                "withinTwoAttempts": {
+                  "n": 4,
+                  "rate": 1.0,
+                  "successes": 4,
+                  "wilson95": [
+                    0.5101,
+                    1.0
+                  ]
+                },
+                "withinTwoAttemptsUnknown": 0
+              },
+              "missing": {
+                "cases": [],
+                "roles": []
+              },
+              "notEvaluatedForLackOfData": [],
+              "release": {
+                "imageLockDigest": null,
+                "revision": null
+              },
+              "rollingWithinTwoAttempts": {
+                "n": 8,
+                "rate": 1.0,
+                "runs": [
+                  "sno-1",
+                  "sno-2"
+                ],
+                "successes": 8,
+                "wilson95": [
+                  0.6756,
+                  1.0
+                ]
+              },
+              "runId": "sno-2",
+              "scope": null,
+              "sources": [
+                "2026-11-27-local-sno/run-record.json"
+              ],
+              "verdict": "clear"
+            }
+          ],
+          "series": "s1",
+          "unmeasured": false
+        }
+      ]
+    }
+  ],
+  "verdict": "clear",
+  "version": "ai-sdlc.regression-trend/v1"
+}

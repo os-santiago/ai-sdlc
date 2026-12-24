@@ -471,6 +471,10 @@ Tools are off by default. Enable them at installation:
   least one tool on `maven-build-test`. npm tools are not offered yet. The
   repository must be among the `--tekton-ci-repository` caches (the default).
   Anything else is refused before any cluster change.
+  One exception: a repository rotation's installer run (`repository rotate`,
+  #1689) repeats the installed budget for a target whose manifest declares
+  no tools. The budget stays installed, and that repository's generations are
+  offered no tool.
 - Which tools and targets exist comes from the manifest, never from the
   installation: each `tekton.tools` entry on `maven-build-test` becomes one
   tool whose targets are the declared `tekton.modules`.

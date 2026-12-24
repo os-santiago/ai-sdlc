@@ -40,6 +40,7 @@ if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'amd64')
 import github_client
 import network_probe
 import install_config
+import install_options
 import install_container_run
 import project_install
 import github_merge_policy
@@ -50,6 +51,7 @@ import kind_nodes
 import host_resources
 import install_model_bridge
 import install_model_probe
+import install_model_upstream_ca
 import tekton_ci_install
 import delivery_registry
 import storage_options
@@ -58,6 +60,16 @@ import console_route_options
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
 CHART = ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime'
+# Platform values overlays: the only per-platform chart values, one file per
+# --platform (docs/architecture/installation-modes.md#42-one-rendering-path).
+PLATFORMS = LOCAL / 'platforms'
+# --delivery-approval-timeout-hours: the inclusive range (the option
+# registry's bounds, which openshift up and its schema check too).
+MIN_APPROVAL_TIMEOUT_HOURS, MAX_APPROVAL_TIMEOUT_HOURS = 1, 168
+# The options install.py itself defaults when absent; each value comes from
+# the option registry (tools/install_options.py), the images path relative to
+# the checkout.
+MAIN_DEFAULTS = ('platform', 'cluster', 'provider', 'images', 'repository', 'environment', 'profile')
 COMPONENT_NAMES = {'intake': 'intake', 'admissionController': 'admission-controller',
                    'orchestrator': 'orchestrator', 'worker': 'worker',
                    'releaseManager': 'release-manager', 'relay': 'relay'}
@@ -717,7 +729,15 @@ def identity_material(provider, image, repository, environment):
     return json.loads(result.stdout)
 
 
-def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False, external_review=False, delivery_namespace=None):
+def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False, external_review=False, delivery_namespace=None, rotation=None):
+    """The authority policy and component identities of the installation.
+
+    rotation (install_repository_rotate.Rotation, only under `repository
+    rotate`'s --rotation-intent): the one scope change an audited rotation
+    makes is accepted, the policy's repository from the intent's source to
+    its target and the project binding from the source's digest to the
+    intent's filled target manifest. Identities and keys are kept as for any
+    existing installation, and an environment change is refused."""
     api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
         create_owned_secret=create_owned_secret, run=run)
     if build and (not merge or repository != 'os-santiago/saferus' or environment != 'ai-sdlc-production'):
@@ -811,7 +831,14 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
             raise ValueError('Authority policy ownership does not match this installation')
         policy = json.loads(current_policy.get('data', {}).get('policy.json', '{}'))
         if policy.get('repository') != repository or policy.get('environment') != environment:
-            raise ValueError('Existing authority scope differs; use its reviewed repository and environment')
+            if rotation is None or not rotation.allows_scope(policy, repository, environment):
+                raise ValueError('Existing authority scope differs; use its reviewed repository and environment')
+            if not rotation.allows_project(policy, project_manifest):
+                raise ValueError('The rotation\'s project manifest is not the one its intent names')
+            # The intent names this exact change; the rest of the policy
+            # (keys, grants, environment) stays as installed.
+            policy['repository'] = repository
+            policy.pop('projectSHA256', None)
         preserved_inner_policy = json.loads(json.dumps(policy))
         for identity in material['identities'].values():
             key_id = identity['keyId']
@@ -973,16 +1000,60 @@ def shadow_intake_config(kubectl, cluster_uid, repository, installer=None):
     if api.owned_secret(kubectl, 'ai-sdlc-github-client', cluster_uid) != current:
         raise ValueError('GitHub client changed while deriving intake authorization; retry installation')
     credential = json.loads(current['credential.json'])
+    return {'configJSON': intake_config_json(repository, credential['actorID'])}
+
+
+def intake_config_json(repository, actor_id):
+    """The intake configuration of repository: the reviewed intake policy
+    with the repository and the GitHub client's account as its authorized
+    actor. Deterministic for the same inputs (a repository restore predicts
+    it, #1644)."""
     policy = json.loads((LOCAL / 'intake-policy.json').read_text())
     if (set(policy) != {'version', 'baseBranch', 'triggerLabel', 'authorizedActorSource', 'pollSeconds', 'maxPages'}
             or policy.pop('authorizedActorSource') != 'github-client'):
         raise ValueError('Unsupported intake actor source')
-    policy.update(repository=repository, authorizedActorIDs=[credential['actorID']])
-    return {'configJSON': json.dumps(policy, sort_keys=True)}
+    policy.update(repository=repository, authorizedActorIDs=[actor_id])
+    return json.dumps(policy, sort_keys=True)
+
+
+# What each front-door command does to one installation's cluster and local
+# state, for the repository rotation gate (#1643). WRITES: refused while a
+# rotation is interrupted, and run under the rotation lock (a rotation and
+# such a command never overlap). DELEGATES: changes an installation only
+# through WRITES commands (in-process or a child ./install.sh), which carry
+# the gate, or check the interrupted rotation themselves: quickstart runs
+# install local; eval refuses an interrupted rotation before every phase and
+# its cluster role before it deletes a cluster (its install phase runs
+# install local); openshift checks it before and inside its session lock
+# and runs install local as a child; repository is the rotation. READS: no
+# change to an installation's cluster or state (local files, the host,
+# GitHub or read-only cluster access only). A test
+# keeps this table complete over every dispatched and argparse command.
+WRITES, DELEGATES, READS = 'writes', 'delegates', 'reads'
+ARGPARSE_COMMANDS = ('plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain',
+                     'build-foundation', 'release-target', 'registry-node', 'initial-runtime', 'doctor')
+# The argparse commands _main does not dispatch earlier: their cluster is
+# known once the configuration is resolved.
+PARSED_COMMANDS = ('plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox')
+COMMAND_EFFECTS = {
+    'runtime-upgrade': WRITES, 'upgrade-plan': READS, 'initial-runtime': WRITES, 'release-target': WRITES,
+    'prepare': WRITES, 'build-foundation': WRITES, 'registry-node': WRITES, 'supply-chain': WRITES,
+    'quickstart': DELEGATES, 'console': READS, 'uninstall': WRITES, 'openshift': DELEGATES, 'doctor': READS,
+    'model-upstream': READS, 'init-manifest': READS, 'sample-target': READS, 'first-issue': READS,
+    'repository': DELEGATES, 'eval': DELEGATES,
+    'plan': READS, 'local': WRITES, 'status': READS, 'tools': READS, 'host': READS, 'credentials': WRITES,
+    'sandbox': WRITES,
+}
 
 
 def _main(argv, stack):
     selected = sys.argv[1:] if argv is None else argv
+    if selected and COMMAND_EFFECTS.get(selected[0]) == WRITES and selected[0] not in PARSED_COMMANDS:
+        # The commands with their own front door name their cluster with a
+        # required --cluster; the argparse ones are gated once their
+        # configuration is resolved (local_gate below).
+        import install_repository_rotate
+        install_repository_rotate.front_gate(selected[1:], stack)
     if selected and selected[0] == 'runtime-upgrade':
         import runtime_upgrade_pause
         return runtime_upgrade_pause.main(selected[1:])
@@ -1044,6 +1115,11 @@ def _main(argv, stack):
         import install_sample_target
         entry = install_sample_target.main_sample if selected[0] == 'sample-target' else install_sample_target.main_first_issue
         return entry(selected[1:])
+    if selected and selected[0] == 'repository':
+        # The audited sequential repository rotation (issue #1643):
+        # repository rotate --config LOCAL.json --to OWNER/NAME ...
+        import install_repository_rotate
+        return install_repository_rotate.main(selected[1:])
     if selected and selected[0] == 'eval':
         # The evaluation kit: its front end is standard library, but the run
         # itself drives the local-evaluation Ansible playbooks.
@@ -1051,7 +1127,7 @@ def _main(argv, stack):
         import kit
         return kit.main(selected[1:])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain', 'build-foundation', 'release-target', 'registry-node', 'initial-runtime', 'doctor'])
+    parser.add_argument('command', choices=ARGPARSE_COMMANDS)
     parser.add_argument('--configure-host', action='store_true', help='Raise inotify limits to committed minima for this boot; requires root')
     parser.add_argument('--config', type=Path, help='Reviewed local installation JSON; credentials remain explicit CLI choices')
     parser.add_argument('--platform', choices=['kind', 'konflux', 'openshift'])
@@ -1084,11 +1160,15 @@ def _main(argv, stack):
     parser.add_argument('--admission-feedback', action='store_true', default=None, help='Post one fixed-template comment on an issue that admission did not start (for example missing acceptance criteria), once per issue revision, with the publication credential (docs/operations/admission-feedback.md); off by default; requires publication')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
+    # Internal: the installer run of `repository rotate` (phases 4 and 5),
+    # bound to the live intent file of this installation's state.
+    parser.add_argument('--rotation-intent', help=argparse.SUPPRESS)
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret; not required with --model-upstream')
     parser.add_argument('--refresh-model-credential', action='store_true', help='Replace the installed Codex authentication or model service credential with the given file')
     parser.add_argument('--model-upstream', type=Path, help='Reviewed OpenAI-compatible model service document: plain HTTP to a private address or HTTPS to a DNS name (see docs/operations/model-gateway-adapters.md)')
     parser.add_argument('--skip-model-probe', action='store_true', default=None, help='Do not probe the --model-upstream from this host before applying the chart (docs/operations/model-gateway-adapters.md#model-upstream-availability); for a host that cannot reach an upstream the cluster can, such as an air-gapped host; local then applies the chart even when the upstream does not answer')
     parser.add_argument('--bridge-config', type=Path, help='Local model service configuration (tools/local_model_service/README.md) that the installer may update: after the kind cluster exists and before the chart, the node addresses are added to its allowedClients (a regular file you own, serving the --model-upstream address and port; docs/quickstart.md#local-model-bridge); requires local with --model-upstream on kind')
+    parser.add_argument('--model-upstream-ca-file', type=Path, help='PEM file of the CA certificates (basicConstraints CA:TRUE, no keys, at most 16 and 64 KiB) that issued an https:// --model-upstream certificate from a private CA; it becomes the only trust pool of the model gateways\' upstream connection and of the preflight probe, delivered as the ConfigMap ai-sdlc-model-upstream-ca (docs/operations/bring-your-own-model.md#private-ca-internal-endpoints); requires plan or local with --model-upstream')
     parser.add_argument('--model-credential-file', type=Path, help='File with the model service bearer token (one line); stored in the installer-owned Secret ai-sdlc-model-upstream-credential and sent only by the gateways; requires --model-upstream on a local candidate or verification installation')
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
@@ -1151,8 +1231,8 @@ def _main(argv, stack):
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
     config_digest = install_config.resolve(args)
-    defaults = dict(platform='kind', cluster='ai-sdlc', provider='auto', images=LOCAL / 'images.lock.json',
-                    repository='os-santiago/ai-sdlc', environment='ai-sdlc-production', profile='maintenance')
+    defaults = {key: install_options.value('--' + key) for key in MAIN_DEFAULTS}
+    defaults['images'] = ROOT / defaults['images']
     for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
@@ -1301,8 +1381,10 @@ def _main(argv, stack):
         raise ValueError('--delivery-approval requires --delivery')
     if args.delivery_approval_timeout_hours is not None and not args.delivery_approval:
         raise ValueError('--delivery-approval-timeout-hours requires --delivery-approval')
-    if args.delivery_approval_timeout_hours is not None and not 1 <= args.delivery_approval_timeout_hours <= 168:
-        raise ValueError('--delivery-approval-timeout-hours must be 1 to 168')
+    if args.delivery_approval_timeout_hours is not None \
+            and not MIN_APPROVAL_TIMEOUT_HOURS <= args.delivery_approval_timeout_hours <= MAX_APPROVAL_TIMEOUT_HOURS:
+        raise ValueError('--delivery-approval-timeout-hours must be %d to %d'
+                         % (MIN_APPROVAL_TIMEOUT_HOURS, MAX_APPROVAL_TIMEOUT_HOURS))
     registry_options = {name: getattr(args, 'delivery_registry' + name, None)
                         for name in ('', '_host', '_push_secret', '_insecure', '_egress_cidr')}
     if any(option is not None for option in registry_options.values()) and not args.delivery:
@@ -1388,6 +1470,12 @@ def _main(argv, stack):
                          'credential and sends no model request, so leave the file out of plan')
     if args.model_credential_file is not None and (args.model_upstream is None or args.configure_prepared):
         raise ValueError('--model-credential-file requires --model-upstream (not a prepared configuration)')
+    if args.model_upstream_ca_file is not None and (args.model_upstream is None or args.command not in ('plan', 'local')
+                                                    or args.configure_prepared):
+        raise ValueError('--model-upstream-ca-file requires plan or local with --model-upstream (not a prepared configuration)')
+    # Read and validated before any effect, tool download included (#1594).
+    model_upstream_ca = (install_model_upstream_ca.read_bundle(args.model_upstream_ca_file)
+                         if args.model_upstream_ca_file is not None else None)
     if args.bridge_config is not None and (args.model_upstream is None or args.command != 'local'
                                            or args.platform != 'kind' or args.configure_prepared):
         raise ValueError('--bridge-config requires local with --model-upstream on the kind platform')
@@ -1412,7 +1500,13 @@ def _main(argv, stack):
             raise ValueError('Generator tools require plan or local with the candidate or verification profile')
         if not args.tekton_ci:
             raise ValueError('Generator tools run the reviewed Tekton catalog: --generation-tool-calls requires --tekton-ci')
-        if project_manifest is None or not candidate_install.manifest_tools(project_manifest):
+        # A repository rotation's installer run (--rotation-intent, bound to
+        # the live intent by local_gate before any effect) repeats the
+        # installed budget for a target whose manifest may offer no tool:
+        # the budget stays installed (require_unchanged_tool_budget) and
+        # that repository's generations get no tool (#1689).
+        if project_manifest is None or (not candidate_install.manifest_tools(project_manifest)
+                                        and args.rotation_intent is None):
             raise ValueError('Generator tools come from the project manifest: --generation-tool-calls requires --project-manifest '
                              'with a tekton.tools entry on maven-build-test and its tekton.modules (a project manifest requires '
                              'the verification profile; docs/architecture/tekton-task-integration.md#manifest)')
@@ -1452,10 +1546,9 @@ def _main(argv, stack):
     if args.command == 'tools':
         print(json.dumps(binaries, indent=2))
         return 0
+    # The preview renders the same value files, platform overlay included, as local does.
     helm_args = [binaries['helm'], 'template', 'ai-sdlc', CHART, '--namespace', NAMESPACE,
-                 '-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
-                 # The preview renders the OpenShift profile as local does.
-                 *(['--set', 'openshift.enabled=true'] if args.platform == 'openshift' else [])]
+                 *chart_value_files(args.platform, args.profile, args.images)]
     execution_values = None
     if args.profile in ('candidate', 'verification'):
         import candidate_install
@@ -1465,8 +1558,9 @@ def _main(argv, stack):
                                                           generation_answer_tokens=args.generation_answer_tokens, verdict_reask=bool(args.review_verdict_reask),
                                                           verification_repair=bool(getattr(args, 'verification_repair', None)))
         if args.model_upstream is not None:
-            candidate_install.apply_model_upstream(execution_values, args.model_upstream,
-                                                   credential=args.model_credential_file is not None)
+            candidate_install.apply_model_upstream(
+                execution_values, args.model_upstream, credential=args.model_credential_file is not None,
+                ca_bundle=model_upstream_ca)
         if generation_tools is not None:
             sandbox_tool_default = (args.generation_tool_seconds is None
                                     and candidate_install.vm_sandbox_runtime(args.platform, runtime_class))
@@ -1580,7 +1674,7 @@ def _main(argv, stack):
                 preview_values['console'].update(console_route_options.chart_values(
                     console_route, None if preview_values.get('candidate', {}).get('apiServerCIDRs')
                     else [console_route_options.PREVIEW_API_CIDR]))
-            json.dump(preview_values, preview); preview.flush()
+            json.dump(generated_values(args.platform, preview_values), preview); preview.flush()
             run(helm_args + ['-f', preview.name], stdout=subprocess.DEVNULL)
     tekton_plan = None
     if args.tekton_ci:
@@ -1704,15 +1798,20 @@ def _main(argv, stack):
         model_probe_report = install_model_probe.preflight(model_gateway, args.model_credential_file,
                                                            bool(args.skip_model_probe),
                                                            candidate_install.read_upstream_credential)
-        warning = install_model_probe.credential_warning(model_probe_report)
-        if warning:
-            print(warning, file=sys.stderr)
+        for warning in (install_model_probe.credential_warning(model_probe_report),
+                        install_model_probe.egress_warning(model_probe_report)):
+            if warning:
+                print(warning, file=sys.stderr)
         print(json.dumps({'modelUpstreamProbe': model_probe_report}), file=sys.stderr, flush=True)
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / args.cluster
     # ai-sdlc/ itself is private too (mkdir applies mode only to the leaf), so
     # the image lock cache beside the cluster states needs no tightening.
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     state.mkdir(exist_ok=True, mode=0o700)
+    # Before any effect: a plain local run is refused while a repository
+    # rotation is interrupted, and --rotation-intent binds this run to it.
+    import install_repository_rotate
+    rotation = install_repository_rotate.local_gate(state, args, stack)
     if args.platform != 'openshift':
         openshift_install.refuse_other_platform(state)
     provider = args.provider
@@ -1905,6 +2004,15 @@ def _main(argv, stack):
         config = read_resource(kubectl, 'configmap', 'ai-sdlc-config')
         mode = (config or {}).get('data', {}).get('AI_SDLC_RUNTIME_MODE', 'unknown')
         print('Installation mode: ' + mode + '. Autonomous issue-to-production delivery: unavailable.')
+        # The bound repository and the local rotation record (#1644); the
+        # database's connection history is ./install.sh repository status.
+        import install_repository_rotate
+        authority = read_resource(kubectl, 'configmap', 'ai-sdlc-authority') or {}
+        try:
+            served = json.loads(authority.get('data', {}).get('policy.json', '{}')).get('repository')
+        except ValueError:
+            served = None
+        print(json.dumps({'repository': install_repository_rotate.binding_summary(state, served)}, indent=2))
         if args.tekton_ci:
             observation = (tekton_ci_install.observe_openshift(run, kubectl) if openshift
                            else tekton_ci_install.observe(run, kubectl))
@@ -2047,7 +2155,12 @@ def _main(argv, stack):
                                          # CI-failure repair derives its round through the same
                                          # repair-external-review grant (docs/operations/ci-failure-repair.md).
                                          external_review=bool(args.external_review_repair or getattr(args, 'ci_failure_repair', None)),
-                                         delivery_namespace=delivery['namespace'] if delivery else None)
+                                         delivery_namespace=delivery['namespace'] if delivery else None,
+                                         rotation=rotation)
+    if rotation is not None:
+        # Phase 4 of the rotation is done; the release keeps intake paused
+        # until the rotation verifies the new revision (phase 6).
+        rotation.identities(public_values['authority']['policyJSON'])
     # Only with --storage-class: default values, and so renders, are unchanged.
     public_values.update(storage_options.chart_values(args))
     if dependency_proxy is not None:
@@ -2148,20 +2261,22 @@ def _main(argv, stack):
         # The chart renders the controller's Role and RoleBinding in the
         # delivery namespace; on a fresh cluster nothing else has created it.
         ensure_production_namespace(kubectl, delivery['namespace'])
+    if rotation is not None:
+        # Intake stays paused until the rotation verifies the new revision;
+        # a restore admits only the recorded home binding (#1644).
+        rotation.release(public_values)
     # This temporary Helm input contains public verification keys only. Helm
     # owns workloads and the policy ConfigMap; private data stays in Secrets.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
-        json.dump(public_values, values)
+        json.dump(generated_values(args.platform, public_values), values)
         values.flush()
         with explained_rollout(kubectl), gateway_fail_fast(kubectl, binaries['helm']):
             run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
                  '--kubeconfig', kubeconfig, '--kube-context', kube_context,
-                 '--namespace', NAMESPACE, '-f', LOCAL / 'values.yaml',
-                 '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
+                 '--namespace', NAMESPACE, *chart_value_files(args.platform, args.profile, args.images),
                  # Poll readiness during recovery rather than failing immediately
                  # on a Deployment's stale ProgressDeadlineExceeded condition.
-                 '-f', values.name, *(['--set', 'openshift.enabled=true'] if openshift else []),
-                 '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
+                 '-f', values.name, '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
     with explained_rollout(kubectl):
         run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
                        '--timeout', args.timeout])
@@ -2267,6 +2382,10 @@ def _main(argv, stack):
               **({'vulnerabilityIntake': vulnerability_intake} if vulnerability_intake else {}),
               **({'generatorTools': generator_tools_report} if generation_tools else {}),
               **({'modelUpstreamProbe': model_probe_report} if model_probe_report else {}),
+              # Only with --model-upstream-ca-file: the installed private CA
+              # bundle's digest, so a rotation is visible (#1594).
+              **({'modelUpstreamCA': install_model_upstream_ca.report(model_gateway['upstream']['caBundle'])}
+                 if model_gateway and model_gateway['upstream'].get('caBundle') else {}),
               **({'modelBridge': bridge_report} if bridge_report else {}),
               **({'repositoryManager': repository_manager_report} if repository_manager_report else {}),
               **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),
@@ -2510,6 +2629,44 @@ def previous_repository_manager(state):
         return False
     return isinstance(report, dict) and isinstance(report.get('repositoryManager'), dict) \
         and 'mode' in report['repositoryManager']
+
+
+def chart_value_files(platform, profile, images):
+    """The committed `-f` value files of every runtime chart render and install,
+    in Helm precedence order: the shared base, the profile, the platform values
+    overlay and the image lock. Generated values follow them.
+
+    The overlay (runtime/k8s/deploy/local/platforms/<platform>.yaml) is the
+    only per-platform input. It replaces `--set openshift.enabled=true` and
+    records the same supplied value, so `helm get values` of a release
+    installed with either form re-renders identically (#1597 step 4)."""
+    return ['-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (profile + '.json'),
+            '-f', platform_overlay(platform), '-f', images]
+
+
+def generated_values(platform, values):
+    """values, refused if they set a key of the platform values overlay. The
+    generated values follow the overlay, so such a key would silently override
+    the platform's own value."""
+    clash = sorted(set(platform_overlay_keys(platform)) & set(values))
+    if clash:
+        raise ValueError('Generated chart values must not set platform overlay keys: ' + ', '.join(clash))
+    return values
+
+
+def platform_overlay_keys(platform):
+    """The top-level keys of a platform values overlay, read without a YAML
+    library (the installer uses the standard library only): the unindented
+    `key:` lines. A test checks they equal the YAML parser's keys."""
+    return [match.group(1) for match in re.finditer(r'^([A-Za-z_][A-Za-z0-9_-]*):', platform_overlay(platform).read_text(), re.M)]
+
+
+def platform_overlay(platform):
+    """The committed platform values overlay of an installer --platform."""
+    overlay = PLATFORMS / (platform + '.yaml')
+    if not overlay.is_file():
+        raise ValueError('No platform values overlay for ' + platform + ': ' + str(overlay))
+    return overlay
 
 
 def main(argv=None):

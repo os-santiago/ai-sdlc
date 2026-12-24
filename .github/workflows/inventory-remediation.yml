@@ -4,13 +4,17 @@ on:
     paths: ['examples/integrations/**', 'examples/otel-example-quarkus.project.json', 'tools/remediation_trigger.py',
             'tools/inventory_publish.py', 'tools/ortelius_client.py', 'tools/fake_ortelius.py', 'tools/test_remediation_trigger.py',
             'tools/test_inventory_publish.py', 'tools/vuln_*.py', 'tools/maven_update.py', 'tools/vulnerability_intake.py', 'tools/github_client.py',
-            'tools/quality-requirements.txt', '.github/workflows/inventory-remediation.yml']
+            'tools/quality-requirements.txt', 'deploy/inventory-remediation/**', 'tools/inventory_remediation*.py',
+            'tools/test_inventory_remediation*.py', 'tools/openshift_admission.py', 'tools/install-tools.lock.json',
+            '.github/workflows/inventory-remediation.yml']
   push:
     branches: [main]
     paths: ['examples/integrations/**', 'examples/otel-example-quarkus.project.json', 'tools/remediation_trigger.py',
             'tools/inventory_publish.py', 'tools/ortelius_client.py', 'tools/fake_ortelius.py', 'tools/test_remediation_trigger.py',
             'tools/test_inventory_publish.py', 'tools/vuln_*.py', 'tools/maven_update.py', 'tools/vulnerability_intake.py', 'tools/github_client.py',
-            'tools/quality-requirements.txt', '.github/workflows/inventory-remediation.yml']
+            'tools/quality-requirements.txt', 'deploy/inventory-remediation/**', 'tools/inventory_remediation*.py',
+            'tools/test_inventory_remediation*.py', 'tools/openshift_admission.py', 'tools/install-tools.lock.json',
+            '.github/workflows/inventory-remediation.yml']
 permissions:
   contents: read
 concurrency:
@@ -29,6 +33,16 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -r tools/quality-requirements.txt
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Install the pinned kubectl (./install.sh tools)
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+          PY
       - name: Simulated Lightwell service (CSAF 2.0, ROLIE, OSV 1.6 against the official schemas)
         env:
           LIGHTWELL_SIM_REQUIRE_SCHEMAS: "1"
@@ -37,7 +51,16 @@ jobs:
         run: python3 -m unittest discover -s tools -p test_remediation_trigger.py -v
       - name: Inventory publication (release + SBOM + sync to Ortelius)
         run: python3 -m unittest discover -s tools -p test_inventory_publish.py -v
+      - name: Demo stack as code (trigger overlays, installer, committed Ortelius render vs the pinned chart)
+        env:
+          INVENTORY_REMEDIATION_REQUIRE_KUBECTL: "1"
+          INVENTORY_REMEDIATION_REQUIRE_RENDER: "1"
+        run: python3 -m unittest discover -s tools -p 'test_inventory_remediation*.py' -v
+      - name: The demo stack's OpenShift DNS rule matches every other producer (#1597 T5)
+        env:
+          AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: "1"
+        run: python3 -m unittest discover -s tools -p test_install_modes_contract.py -k DnsRuleSingleSourceTests -v
       - name: The trigger and publisher run on the standard library only
         run: |
-          /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "tools"); import remediation_trigger, inventory_publish'
+          /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "tools"); import remediation_trigger, inventory_publish, inventory_remediation_install'
           /usr/bin/python3 -I examples/integrations/lightwell-sim/lightwell_sim.py --help > /dev/null

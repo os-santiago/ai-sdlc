@@ -151,6 +151,16 @@
         "costTotalMs": 0
       },
       {
+        "class": "review-provider-stopped",
+        "phase": "late",
+        "resolved": false,
+        "held": 0,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "criterion-conflict",
         "phase": "late",
         "resolved": false,
@@ -222,6 +232,97 @@
   "stopReasons": {
     "attempts": [],
     "flows": []
+  },
+  "engine": {
+    "selfReported": true,
+    "source": "factory",
+    "issues": 6,
+    "issuesWithEngine": 0,
+    "attempts": 0,
+    "attemptsWithoutTelemetry": 0,
+    "refusedBlocks": 0,
+    "metrics": {
+      "firstPassVerification": {
+        "unit": "issue",
+        "numerator": 6,
+        "denominator": 6,
+        "value": 1.0,
+        "unavailable": 0
+      },
+      "tokensPerDeliveredChange": {
+        "unit": "tokens per delivered issue",
+        "numerator": 0,
+        "denominator": 6,
+        "value": null,
+        "unavailable": 6
+      },
+      "toolCallEfficiency": {
+        "unit": "tool call",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "noChangeRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      },
+      "budgetExhaustionRate": {
+        "unit": "attempt",
+        "numerator": 0,
+        "denominator": 0,
+        "value": null,
+        "unavailable": 0
+      }
+    },
+    "byRevision": [
+      {
+        "revision": "none",
+        "issues": 6,
+        "attempts": 0,
+        "attemptsWithoutTelemetry": 0,
+        "metrics": {
+          "firstPassVerification": {
+            "unit": "issue",
+            "numerator": 6,
+            "denominator": 6,
+            "value": 1.0,
+            "unavailable": 0
+          },
+          "tokensPerDeliveredChange": {
+            "unit": "tokens per delivered issue",
+            "numerator": 0,
+            "denominator": 6,
+            "value": null,
+            "unavailable": 6
+          },
+          "toolCallEfficiency": {
+            "unit": "tool call",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "noChangeRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          },
+          "budgetExhaustionRate": {
+            "unit": "attempt",
+            "numerator": 0,
+            "denominator": 0,
+            "value": null,
+            "unavailable": 0
+          }
+        }
+      }
+    ]
   },
   "rows": [
     {
@@ -322,7 +423,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#277",
@@ -422,7 +524,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#278",
@@ -498,7 +601,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#279",
@@ -574,7 +678,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#280",
@@ -650,7 +755,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     },
     {
       "key": "os-santiago/ai-sdlc-sample#281",
@@ -726,7 +832,8 @@
           }
         ],
         "modelCalls": 4
-      }
+      },
+      "engine": null
     }
   ],
   "unjoined": {
@@ -746,7 +853,7 @@
     {
       "kind": "factory",
       "name": "battery-35-factory.json",
-      "sha256": "sha256:61ba95bdac360bb6733df7123a04a5edad914680236a156dacad0f218b56a6f5",
+      "sha256": "sha256:b0adb8119c3fbad32e771811edbc96283fe763b753d8c698bed4962caa04716c",
       "now": "2026-11-26T08:30:00Z",
       "events": 103,
       "truncated": false,

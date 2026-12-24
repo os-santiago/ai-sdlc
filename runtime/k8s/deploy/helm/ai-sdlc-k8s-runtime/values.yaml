@@ -400,7 +400,6 @@ openshift:
   # 1000), and the transports accept only the exact annotations, MCS level and
   # default pull secret that OpenShift admission adds to a compiled pod.
   enabled: false
-  route: {enabled: false, host: ""}
 # Storage of every PersistentVolumeClaim the platform creates
 # (docs/operations/storage.md). storageClass is the class of each claim whose
 # own storageClass above is empty: the database, the dependency proxy and
@@ -576,7 +575,8 @@ release:
 # They benchmark the model at startup and stay unready until it passes.
 modelGateway:
   # agent-cli: a local agent CLI as the completion model (Codex CLI wrapper).
-  # openai: any OpenAI-compatible /v1/chat/completions endpoint.
+  # openai: any OpenAI-compatible Chat Completions endpoint (a path ending in
+  # /chat/completions, such as /v1/chat/completions or /oai/v1/chat/completions).
   # anthropic: the Anthropic Messages API (/v1/messages); needs credentialSecret.
   adapter: agent-cli
   upstream:
@@ -584,14 +584,24 @@ modelGateway:
     model: ""
     # Required for plain HTTP; optional for an https:// URL (see above).
     cidr: ""
+    # Optional further CIDRs of an https:// URL whose name resolves to several
+    # private addresses (load-balanced DNS); each is opened like cidr.
+    # cidrs: ["10.0.0.11/32", "10.0.0.12/32"]
     port: 8080
     # Installation ceiling for one upstream call; the startup benchmark derives
     # the actual timeout and refuses to become ready above this ceiling.
     seconds: 300
     # Optional Secret (key "credential") with the upstream API key.
     credentialSecret: ""
+    # Optional PEM CA certificates (https:// url only): rendered as the
+    # ConfigMap <fullname>-model-upstream-ca and the gateways' ONLY trust
+    # pool for the upstream (the system store is then not used for it).
+    # The installer validates it (--model-upstream-ca-file).
+    caBundle: ""
     # Send chat_template_kwargs.enable_thinking=false (llama.cpp/vLLM only).
     directAnswers: false
+    # Optional: never send temperature (for models that refuse it).
+    # omitSamplingParameters: true
     # Optional: the upstream's largest request body in bytes (32768-16777216).
     # Unset, the gateways send at most 144 KiB (the 128 KiB mailbox request
     # plus bounded framing); set, they compact earlier tool results to fit.
@@ -606,3 +616,11 @@ modelGateway:
   reviewBenchmark:
     promptTokens: 16384
     completionTokens: 1024
+  # The retry window of the openai and anthropic gateways (issue #1634): the
+  # seconds one model call may wait between its attempts after transient
+  # upstream failures (429, 502, 503, 504, 529, or a failed connection), on a
+  # jittered backoff that an upstream Retry-After only lengthens, and only
+  # while at least 30 s of the call's budget remain. A token-paced provider
+  # needs about 10-15 s after a burst. 0 turns the retries off; at most 600.
+  # The same setting for both gateways and every installation mode.
+  retryWindowSeconds: 60

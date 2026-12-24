@@ -7,6 +7,20 @@
     "python": "os-santiago/ai-sdlc-sample-python",
     "java": "os-santiago/quarkus-super-heroes"
   },
+  "baselines": {
+    "go": {
+      "tag": "eval-v1",
+      "commit": "4a66ca9da5c4f7d0fce6a13715875aeb95f46640"
+    },
+    "python": {
+      "tag": "eval-v1",
+      "commit": "65b2d78d6c3c3be8a82bfc0132f26d53b2c3aaf9"
+    },
+    "java": {
+      "tag": "eval-v1",
+      "commit": "d88a3ca1cfc7f86dd9248fc27aac2dddbdd66552"
+    }
+  },
   "issues": [
     {
       "id": "go-power-of-two",

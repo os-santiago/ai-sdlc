@@ -96,6 +96,33 @@ def battery_state(text):
     return 'finished' if isinstance(report.get('summary'), dict) else 'partial'
 
 
+# run_battery.py's attempt start: UTC to the second, so it sorts as text.
+STARTED_AT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
+
+
+def first_attempt_start(texts):
+    """The earliest attempt start (startedAt) of the battery reports in texts
+    (their contents: finished, partial with its inProgress attempts, or
+    unreadable, which are skipped), or '' when none records one. The measure
+    role counts from it, so a cluster that served other flows before the
+    cell's battery reports only the cell's records."""
+    starts = []
+    for text in texts or []:
+        try:
+            report = json.loads(str(text))
+        except ValueError:
+            continue
+        if not isinstance(report, dict):
+            continue
+        attempts = list(report.get('inProgress') or []) if isinstance(report.get('inProgress'), list) else []
+        for entry in report.get('issues') or [] if isinstance(report.get('issues'), list) else []:
+            if isinstance(entry, dict) and isinstance(entry.get('attempts'), list):
+                attempts.extend(entry['attempts'])
+        starts.extend(a['startedAt'] for a in attempts
+                      if isinstance(a, dict) and isinstance(a.get('startedAt'), str) and STARTED_AT.fullmatch(a['startedAt']))
+    return min(starts) if starts else ''
+
+
 ROUTE_HOST = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
 
 
@@ -127,4 +154,5 @@ class FilterModule:
         return {'ai_sdlc_install_argv': install_argv, 'ai_sdlc_cached_tools': cached_tools,
                 'ai_sdlc_mounts_under': mounts_under, 'ai_sdlc_seeded_issues': seeded_issues,
                 'ai_sdlc_seeded_args': seeded_args, 'ai_sdlc_battery_state': battery_state,
-                'ai_sdlc_admitted_route_host': admitted_route_host}
+                'ai_sdlc_admitted_route_host': admitted_route_host,
+                'ai_sdlc_first_attempt_start': first_attempt_start}

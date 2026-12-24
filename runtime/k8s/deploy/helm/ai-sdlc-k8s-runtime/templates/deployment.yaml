@@ -30,6 +30,8 @@ spec:
         {{- end }}
         {{- if and (eq $key "releaseManager") $.Values.merge.enabled }}
         checksum/merge-policy: {{ print $.Values.merge.configJSON ($.Values.merge.externalReviewJSON | default "") ($.Values.merge.ciFailureRepairJSON | default "") | sha256sum }}
+        {{- /* The image answers the upgrade preflight's read-only inspection (issue #1674). */}}
+        ai-sdlc.os-santiago.dev/stranding-inspection: "v1"
         {{- end }}
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
         {{- if and (eq $key "releaseManager") $.Values.release.enabled }}
@@ -37,6 +39,9 @@ spec:
         {{- end }}
         {{- if and (eq $key "worker") (has $.Values.runtime.mode (list "candidate" "verification")) }}
         ai-sdlc.io/model-credential-revision: {{ $.Values.candidate.credentialRevision | quote }}
+        {{- if and (ne $.Values.modelGateway.adapter "agent-cli") $.Values.modelGateway.upstream.caBundle }}
+        checksum/model-upstream-ca: {{ $.Values.modelGateway.upstream.caBundle | sha256sum }}
+        {{- end }}
         {{- end }}
     spec:
       {{- if and (eq $key "worker") (has $.Values.runtime.mode (list "candidate" "verification")) }}
@@ -170,6 +175,10 @@ spec:
             - {name: AI_SDLC_MODEL_UPSTREAM_SECONDS, value: {{ $.Values.modelGateway.upstream.seconds | quote }}}
             - {name: AI_SDLC_MODEL_ADAPTER, value: {{ $.Values.modelGateway.adapter | quote }}}
             - {name: AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS, value: {{ $.Values.modelGateway.upstream.directAnswers | quote }}}
+            {{- if $.Values.modelGateway.upstream.omitSamplingParameters }}
+            {{- /* Never send temperature upstream (issue #1603). */}}
+            - {name: AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING, value: "true"}
+            {{- end }}
             {{- with $.Values.modelGateway.upstream.maxRequestBytes }}
             {{- /* The upstream's declared request limit (issue #1015). */}}
             - {name: AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES, value: {{ int64 . | quote }}}
@@ -179,8 +188,24 @@ spec:
             - {name: AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD, value: "true"}
             - {name: AI_SDLC_MODEL_BENCHMARK_PROMPT_TOKENS, value: {{ $.Values.modelGateway.benchmark.promptTokens | quote }}}
             - {name: AI_SDLC_MODEL_BENCHMARK_COMPLETION_TOKENS, value: {{ $.Values.modelGateway.benchmark.completionTokens | quote }}}
+            {{- if hasKey $.Values.modelGateway "retryWindowSeconds" }}
+            {{- /* Seconds one call may wait between attempts after transient
+                   upstream failures (issue #1634); absent, the gateway's 60. */}}
+            - {name: AI_SDLC_MODEL_RETRY_WINDOW_SECONDS, value: {{ int64 $.Values.modelGateway.retryWindowSeconds | quote }}}
+            {{- end }}
+            {{- with (fromJson ($.Values.candidate.configJSON | default "{}")).profile }}
+            {{- with .callSeconds }}
+            {{- /* The executor profile's per-call window, only reported in the startup
+                   benchmark event as the enforced timeout (issue #1650). */}}
+            - {name: AI_SDLC_MODEL_CALL_WINDOW_SECONDS, value: {{ int64 . | quote }}}
+            {{- end }}
+            {{- end }}
             {{- if $.Values.modelGateway.upstream.credentialSecret }}
             - {name: AI_SDLC_MODEL_UPSTREAM_CREDENTIAL_FILE, value: /var/run/ai-sdlc/model-upstream/credential}
+            {{- end }}
+            {{- if $.Values.modelGateway.upstream.caBundle }}
+            {{- /* The private CA bundle: the upstream's only trust pool (#1594). */}}
+            - {name: AI_SDLC_MODEL_UPSTREAM_CA_FILE, value: /var/run/ai-sdlc/model-upstream-ca/ca.crt}
             {{- end }}
             {{- end }}
             - name: CODEX_WRAPPER_TOKEN
@@ -199,6 +224,9 @@ spec:
             - {name: model-auth, mountPath: /var/run/ai-sdlc/codex, readOnly: true}
             {{- else if $.Values.modelGateway.upstream.credentialSecret }}
             - {name: model-upstream-credential, mountPath: /var/run/ai-sdlc/model-upstream, readOnly: true}
+            {{- end }}
+            {{- if and (ne $.Values.modelGateway.adapter "agent-cli") $.Values.modelGateway.upstream.caBundle }}
+            - {name: model-upstream-ca, mountPath: /var/run/ai-sdlc/model-upstream-ca, readOnly: true}
             {{- end }}
             - {name: model-home, mountPath: /model-home}
         {{- end }}
@@ -234,6 +262,10 @@ spec:
         {{- else if $.Values.modelGateway.upstream.credentialSecret }}
         - name: model-upstream-credential
           secret: {secretName: {{ $.Values.modelGateway.upstream.credentialSecret | quote }}, defaultMode: 0440, items: [{key: credential, path: credential}]}
+        {{- end }}
+        {{- if and (ne $.Values.modelGateway.adapter "agent-cli") $.Values.modelGateway.upstream.caBundle }}
+        - name: model-upstream-ca
+          configMap: {name: {{ include "ai-sdlc-k8s-runtime.fullname" $ }}-model-upstream-ca, defaultMode: 0444, items: [{key: ca.crt, path: ca.crt}]}
         {{- end }}
         - name: model-home
           emptyDir: {sizeLimit: 128Mi}

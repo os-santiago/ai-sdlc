@@ -278,6 +278,10 @@ installing ai-sdlc for the first time has no reason to look in the
 | `./install.sh quickstart`, profile `delivery` | on (`--admission-feedback` is passed to `plan` and `local`, recorded as `admissionFeedback: true` in `quickstart.json`) | `--no-admission-feedback`, recorded as `admissionFeedback: false` |
 | `./install.sh local` | off | (enable with `--admission-feedback`) |
 
+These entry-point defaults are named, with their reasons, in the option
+registry (`ENTRY_DEFAULTS` in `tools/install_options.py`). `up` and quickstart
+derive them from it, and the installation-mode contract tests check them.
+
 Without publication, `up` leaves it off by default and refuses an explicit
 `install.admissionFeedback: true`, before any change. The quickstart's
 `shadow` and `maintenance` profiles never publish, so they never comment.
@@ -381,8 +385,9 @@ issue #1327 the author saw nothing on the issue and could not tell a refusal
 from a hang. With admission feedback enabled, the release manager also posts
 **one comment** on the issue when its lane stops **terminally at generation
 or verification**, or at review because the acceptance criteria cannot all
-be met (`criterion-conflict`, issue #1022) or because the review requested
-changes and no repair is left (`review-changes-requested`, issue #1504).
+be met (`criterion-conflict`, issue #1022), because the review requested
+changes and no repair is left (`review-changes-requested`, issue #1504), or
+because the review stopped without a verdict (`review-stopped`, issue #1650).
 There is no separate option: `--admission-feedback`
 (`admissionFeedback.enabled`) enables both, and disabling it stops both. Stop
 comments therefore follow the same defaults: on for `./install.sh openshift
@@ -391,10 +396,18 @@ plain `./install.sh local` ([defaults](#openshift-beta-and-quickstart-defaults))
 with the same opt-out ([turn it off](#turn-it-off)).
 
 The comment names the stop with a fixed name, says in plain words what
-happened and what the author can do, and how to retry. It is built only from
+happened and what the author can do, and how to retry. It is built from
 fixed templates (`runtime/k8s/internal/stopfeedback`) selected by the stop
-name: it **never contains issue text, model or generator output, SCC output
-or test reports**. The stop name itself is chosen by fixed rules from
+name, plus the lane's **flow identity**: its work item, attempt, issue
+revision (intake generation) and stop time, all journal values. Each stop
+comment says it is the current stop for the issue and replaces any earlier
+stop comment there, so a reader can tell it from a stale comment of an
+earlier lane (issue #1552). A verification stop's comment also names the
+verification's [enumerated outcome](#verification-outcome). The comment
+**never contains issue text, model or generator output, SCC output, test
+names, test or compiler messages, paths, or the verification failure
+summary**: the issue is public, and the failure summary stays internal to
+repair. The stop name itself is chosen by fixed rules from
 enumerated journal values, never by a model. Example:
 
 ```markdown
@@ -402,6 +415,8 @@ enumerated journal values, never by a model. Example:
 **ai-sdlc stopped work on this issue at generation.**
 
 Stop: `generation-no-change`. The generator finished without proposing a change: it read this issue and the repository and found nothing it could change to meet the acceptance criteria.
+
+Flow: work item `8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b`, attempt 1, issue revision 3, stopped at 2027-01-15T08:00:00Z. This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.
 
 What you can do: Make the acceptance criteria concrete and observable: name the behavior, endpoint, field or file that must change and the result a test can check. If the change already exists, say so or close the issue.
 
@@ -416,13 +431,14 @@ The stops, all derived from enumerated journal values only:
 |---|---|---|---|
 | `generation-no-change` | generation | An initial generation (attempt 1) ended with SCC's no-change exit 10 ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)) | Make the acceptance criteria concrete and observable, or close the issue if the change exists |
 | `repair-no-change` | generation | A verification repair exited 10, or a verification or review repair's net tree was unchanged ([a repair without a change](verification-repair.md#a-repair-without-a-change)); the comment says the change was sent back for repair, without naming the stage that sent it | Make the criteria demonstrable by a test that fails before and passes after the change, and unambiguous |
-| `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry, a review repair that exited 10) | Split a large request, or retry; ask the operator if it repeats |
+| `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry, a review repair that exited 10). When the stopped attempt's [model-failure exit](executor-failure-diagnostics.md#model-failure-exit-27) recorded a model call stop the provider caused (issue #1634), the comment adds one fixed `Cause:` line naming the model provider: `model-provider-rate-limited` (the provider kept answering HTTP 429 past the gateway's retry window), `model-provider` (a provider failure or no answer in time) or `model-provider-request-too-large`. A `model-deadline` stop, an older observation or a failed read adds none | Split a large request, or retry; ask the operator if it repeats. For a provider cause, retry later; the operator checks the provider's rate limits or quota, or widens the gateway's retry window |
 | `verification-refused` | verification | Verification refused the candidate on its comparison (`comparison-failed`) and no repair can follow, for any refusal other than the next two rows' | Make each criterion observable by a test |
 | `module-mismatch` | verification | A `verification-refused` stop whose stop record names the `module-mismatch` decision: every file the candidate changed is in a module other than the one the issue declares ([module mismatch refusals](verification-repair.md#module-mismatch-refusals)) | Check that the declared module is the one that must change; name the behavior it must show, or declare the right module |
 | `already-satisfied-unconfirmed` | verification | A `verification-refused` stop whose refusal is the `no-failing-test` of an [unconfirmed already-satisfied decision](#already-satisfied-but-unconfirmed): tests the candidate wrote or changed for the criteria already passed on the current code (`evidence=new-tests`), and the independent check did not confirm it (`review=disagreed`, `uncertain` or `not-asked`) | Close the issue if the behavior already works; otherwise add a criterion that fails today (an input and the expected result that the current code gets wrong) |
 | `already-satisfied-unconfirmed-modified` | verification | A `verification-refused` stop like `already-satisfied-unconfirmed`, except the candidate only updated existing test files (`evidence=modified-files`): the comment says the existing tests updated for the criteria already passed on the current code, not that tests were written for them (issue #1374) | Close the issue if the behavior already works; otherwise add a criterion that fails today (an input and the expected result that the current code gets wrong) |
 | `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`), or a queued verification was `rejected` because its authority proof no longer held | Retry later; ask the operator if it repeats |
 | `criterion-conflict` | review | The independent review found that two acceptance criteria contradict each other, or that one cannot be met under the project's verification (for example it names a test level verification never runs, or one that cannot observe the behavior), and stopped without a repair ([criterion conflicts](independent-review-controller.md#criterion-conflicts)) | Reconcile the criteria: remove or reword the conflicting ones so that each can be shown by a test verification runs; ask for a behavior and its result rather than a test level |
+| `review-stopped` | review | The independent review stopped without a verdict: `uncertain`, `expired`, at its step budget (`review-budget-exhausted`) or at its model provider (issue #1650; never a withdrawn authority, `revoked`). A review is one run per verified candidate, so the stop is terminal for the attempt. When the review's reason names a model call stop the provider caused ([model provider stops](review-model-guard.md#model-provider-stops)), the comment adds the same fixed `Cause:` line as a `generation-stopped` comment: `model-provider-rate-limited`, `model-provider` or `model-provider-request-too-large`. Before it, a review stop posted nothing, and the issue kept an earlier lane's stale comment as its current stop | Split a large request, or retry; ask the operator if it repeats. For a provider cause, retry later; the operator checks the provider's rate limits or quota, or widens the gateway's retry window |
 | `review-changes-requested` | review | The independent review requested changes (`request-changes`) and no review repair can follow: the reviewed candidate is itself a repair child (the one repair was already spent, for example on verification) or the original attempt's request expired (issue #1504). The comment says the review found the change incomplete or incorrect against the acceptance criteria; it names no finding and carries none of the reviewer's text | Make the criteria cover the edge cases and error paths the change must handle, each as an input and an expected result; the operator can see the enumerated findings in the flow console ([enumerated findings](independent-review-controller.md#enumerated-findings)) |
 
 ### Already satisfied, but unconfirmed
@@ -451,13 +467,16 @@ names the stop `already-satisfied-unconfirmed`, with the stage
 than `confirmed`. Every other refusal, including a `no-failing-test` without
 that detail (a plain missing failing test, or a stop record written before
 migration 0079), keeps the `verification-refused` comment. The comment is
-still one fixed template, posted once for the attempt:
+still one fixed template with the flow identity, posted once for the attempt
+(such a refusal records an empty failure summary, so no summary is shown):
 
 ```markdown
 <!-- ai-sdlc:stop-feedback v1 -->
 **ai-sdlc stopped work on this issue at verification.**
 
 Stop: `already-satisfied-unconfirmed`. Tests written for these acceptance criteria already pass on the current code, so the requirement may already be met. The independent check did not confirm it, so the issue was not treated as done, and no repair is left.
+
+Flow: work item `8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b`, attempt 1, issue revision 2, stopped at 2027-01-15T08:00:00Z. This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.
 
 What you can do: If the behavior already works, close the issue. If something is still missing, add an acceptance criterion that fails today: an input and the expected result that the current code gets wrong.
 
@@ -495,14 +514,26 @@ each work item:
   [repository lane](repository-lanes.md) settle window): no stage continues a
   stopped generation;
 - a verification refusal or stop counts once no repair was derived from it
-  and none can be any more, and its last activity is 30 minutes old
-  (`store.StopFeedbackVerificationSettle`, the lane check's maximum idle
-  time). No repair can be derived when the verified candidate is itself a
-  repair child (a work item has one repair at most) or when the original
+  and none can be any more. No repair can be derived when the verified
+  candidate is itself a repair child (a work item has one repair at most, and
+  the verifier ends a refused repair as `terminal-rejection`: the flow
+  console's `repair-refused`), when the verifier recorded a terminal repair
+  hand-off outcome for the refusal (`terminal-rejection`, `not-authorized`,
+  `no-test-report`, `exhausted`, `stale` or `expired`), or when the original
   attempt's request has expired (a verification repair is derived only
-  before then); the settle time alone is not enough, since a forwarded
-  repair's derivation can wait for a signed hand-off. A refusal that gets a
-  repair is not commented; the repair's own stop is;
+  before then). A refusal decided terminal by the first two rules counts
+  once its last activity (the verification's creation or lease end, not the
+  hand-off time) is 5 minutes old (the generation settle window); the
+  terminal hand-off must already be recorded for the second rule to apply,
+  so the comment never precedes the decision. One
+  that is terminal only because the original request expired waits 30
+  minutes (`store.StopFeedbackVerificationSettle`, the lane check's maximum
+  idle time), since a forwarded repair's derivation can wait for a signed
+  hand-off. Before issue #1552 every verification stop waited the 30 minutes,
+  and a refusal whose hand-off was terminal on the original attempt waited
+  for that attempt to expire, so the issue kept showing an earlier lane's
+  stale comment. A refusal that gets a repair is not commented; the repair's
+  own stop is;
 - a review stopped as `criterion-conflict`, with its cleanup complete,
   counts once its last activity (creation or lease) is 5 minutes old (the
   same settle window as a generation stop): no repair or later stage
@@ -516,6 +547,10 @@ each work item:
   commented; the repair's own stop is. When review repair is not
   authorized at all, the stop is commented only once the original
   request expires;
+- a review stopped without a verdict (`uncertain`, `expired`,
+  `review-budget-exhausted` or a `model-*` provider stop; not `revoked`),
+  with its cleanup complete, counts as `review-stopped` by the same settle
+  window (issue #1650);
 - stops older than 24 hours are never commented, so enabling the option
   does not comment on old work.
 
@@ -532,7 +567,8 @@ journal (migration 0075; migration 0077 admits the `review` stage and its
 `criterion-conflict` stop, and only together; migration 0079 admits the
 `already-satisfied-unconfirmed` stop, at the `verification` stage only;
 migration 0086 admits the `review-changes-requested` stop, at the `review`
-stage only) and sends it through the same states as admission
+stage only; migration 0093 admits the `review-stopped` stop, at the
+`review` stage only) and sends it through the same states as admission
 feedback: `pending`, `intent` before the forge call, then `sent`,
 `uncertain` (final, never retried) or `superseded`. There is at most one row
 per issue and work item, so repeated scans never add a second comment for the
@@ -549,6 +585,38 @@ forge call; if it cannot read currency, the send is blocked and the row goes
 back to `pending` instead of being superseded. An intent older than 10
 minutes becomes `uncertain`.
 
+### Verification outcome
+
+A verification stop's comment names the stopped attempt's newest failed
+verification by two closed-set values only, each checked against its set
+before it is rendered:
+
+- the stop record's decide reason (`verification_stops.decision`, for
+  example `candidate-failed`, `regression` or `verification-timeout`);
+- the verifier's terminal repair hand-off outcome
+  (`verification_repair_handoffs.outcome`), with a fixed explanation:
+  `terminal-rejection` (the one repair attempt was also refused),
+  `not-authorized`, `no-test-report`, `exhausted`, `stale` or `expired`.
+
+A value outside its set, a forwarded hand-off, or a failed read leaves the
+outcome line out, and the comment is still sent. Example, from the run that
+motivated issue #1552:
+
+```markdown
+Stop: `verification-refused`. Independent verification refused the proposed change: ...
+
+Flow: work item `0b5e3c1a-2d4f-4a6b-9c8d-7e6f5a4b3c2d`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z. This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.
+
+Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the one repair attempt was also refused).
+```
+
+The [verification failure summary](verification-failure-summary.md) (failing
+test names, failure and compiler messages, paths) is never posted. It is
+candidate-controlled repository data, and only the verifier's exact manifest
+literals are filtered from it, so private fixture values could survive. The
+release manager has no grant on it. The operator sees what failed in the
+flow console and the verifier's logs.
+
 **Grants.** With the option enabled, role provisioning also grants the
 release manager `SELECT`, `INSERT` of the row's key, attempt, intake
 generation, stage, stop and stop time (`pending` only, by row security) and
@@ -558,8 +626,12 @@ migration 0075's read-only policy) to name a no-change generation, and
 `SELECT` of `created_at` on `work_items` to tell a lane planned after the
 stop, and `SELECT` of `verification_id`, `decision`, `review` and
 `evidence` on `verification_stops` (admitted by migration 0079's read-only
-policy) to tell an unconfirmed already-satisfied refusal. Every other stage
-table it reads is already granted for publication. It cannot
+policy) to tell an unconfirmed already-satisfied refusal and name the
+decision, and (admitted by migration 0088's read-only policy) `SELECT` of
+`verification_id` and `outcome` on `verification_repair_handoffs` to tell a
+terminal repair hand-off and name it. Never a hand-off payload, and nothing
+on `verification_failures`. Every other stage table it reads is already
+granted for publication. It cannot
 change a recorded row's issue, work item, attempt or stop. Disabling the
 option revokes the grants. A configuration upgrade refuses a journal with a
 send in `intent` that started within the last 10 minutes
@@ -584,9 +656,29 @@ Job runs first in an upgrade): against a schema without it, recording the
 new stop is refused and the feedback step fails, counted and logged, until
 the migration is applied.
 
+Migration 0093 admits the `review-stopped` stop and the review reasons of
+[model provider stops](review-model-guard.md#model-provider-stops) (issue
+#1650). It only relaxes constraints (`store.RelaxationMigrations`), and the
+release manager needs no new grant. Against a schema without it, recording
+the new stop is refused the same way until the migration is applied, and the
+review broker stops a provider failure as `uncertain`, as before.
+
+Migration 0088 adds only the release manager's SELECT-only policy on the
+verification repair hand-offs. It adds no table, column, role, grant or row,
+so a configuration upgrade admits a source without it as a relaxation
+(`store.RelaxationMigrations`). Role provisioning grants `verification_id`
+and `outcome` with the option. **Roles must be re-provisioned with the
+migration** (the chart's migrator Job applies the migration and reconciles
+roles before the new release manager starts): the candidate scan reads the
+hand-off table to decide terminality, so against a schema or a release
+manager role without the policy and grant the scan fails, counted and
+logged, and no stop comment is posted until both are applied. Only the
+outcome read at send time degrades, to a comment without the outcome line.
+
 The comment is posted by the same writer, with the same publication
 credential and the same single effect (create one comment), as admission
-feedback.
+feedback. Stop feedback never edits an earlier comment: each stopped lane
+gets its own comment, and the newest one names itself the current stop.
 
 ## Readiness feedback
 

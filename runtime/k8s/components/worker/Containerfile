@@ -1,6 +1,6 @@
 # Build context: runtime/k8s/ (not the repo root)
 #   podman build -f components/worker/Containerfile -t ai-sdlc-worker:dev .
-FROM docker.io/library/golang@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
+FROM docker.io/library/golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -29,16 +29,18 @@ FROM docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64e
 RUN apk add --no-cache git
 # Engine source pin (issue #356): immutable ref — full commit SHA or
 # semver tag — baked into the image. The reviewed default is SCC main
-# 2026-11-22 (bounded reviewer verdict finalization, ambiguity controls and
-# final summaries after completed work without a self-heal livelock, and the
-# unredacted final-message digest in the run manifest). A contract
+# 2026-12-24 (bounded reviewer verdict finalization, ambiguity controls and
+# final summaries after completed work without a self-heal livelock, the
+# unredacted final-message digest in the run manifest, the run telemetry
+# summary v2 on --telemetry-fd, sc-agent-cli #643, and the inherited
+# telemetry descriptor closed after privatizing, sc-agent-cli #653). A contract
 # field does not rewrite an already-published image: pass its resolved
 # source pin explicitly when building a matching worker:
 #   podman build --build-arg SCC_ENGINE_PIN=<resolved engine.pin> ...
 # (`make containers SCC_ENGINE_PIN=<pin>` — see runtime/k8s/README.md).
 # init+fetch+checkout instead of `git clone --branch`: a bare SHA is a
 # valid fetch target but not a clone-able branch/tag name.
-ARG SCC_ENGINE_PIN=e3d15621e47f0aa48af23ef6144692241f282652
+ARG SCC_ENGINE_PIN=c095e13668f7fb68567525e37c71c1c1fc96fef7
 # Fail closed on anything but an immutable ref — the same check
 # this image build enforces. A mutable ref
 # (main, HEAD, …) would bake whatever lands upstream next into a
@@ -57,9 +59,9 @@ RUN git init -q /opt/scc \
 # restricted SCC still applies cleanly: no root-owned writes are needed
 # anywhere this image reads from, and the pod sets runAsNonRoot/
 # allowPrivilegeEscalation:false/capabilities:drop:[ALL] exactly like the
-# distroless components (see deploy/kustomize/base/README.md "Security
-# posture"). HOME and TMPDIR are both set under /workspaces (the same
-# emptyDir volume AI_SDLC_WORKSPACE_DIR lives on) so SCCConfig's
+# distroless components (see runtime/k8s/README.md "Security posture").
+# HOME and TMPDIR are both set under /workspaces (the same emptyDir volume
+# AI_SDLC_WORKSPACE_DIR lives on) so SCCConfig's
 # $HOME/.sc-agent/config.json write, npm/node's own cache writes, and
 # SCCEngine.Invoke's os.MkdirTemp("", "ai-sdlc-attempt-*") call (which
 # defaults to /tmp — part of the read-only root filesystem, confirmed by
@@ -95,5 +97,5 @@ RUN apk add --no-cache python3 curl \
     && tar -xzf /tmp/codex.tar.gz -C /usr/local/bin codex-x86_64-unknown-linux-musl \
     && mv /usr/local/bin/codex-x86_64-unknown-linux-musl /usr/local/bin/codex \
     && chmod 0555 /usr/local/bin/codex && rm /tmp/codex.tar.gz
-COPY tools/codex_completion_process.py tools/codex_completion_child.py tools/codex_completion_policy.py tools/codex_completion_catalog.json tools/codex_completion_instructions.txt tools/codexcli_openai_wrapper.py tools/codex_gateway.py tools/model_adapters.py tools/model_benchmark.py tools/model_gateway.py /opt/ai-sdlc/model/
+COPY tools/codex_completion_process.py tools/codex_completion_child.py tools/codex_completion_policy.py tools/codex_completion_catalog.json tools/codex_completion_instructions.txt tools/codexcli_openai_wrapper.py tools/codex_gateway.py tools/model_adapters.py tools/model_benchmark.py tools/model_gateway.py tools/upstream_policy.py /opt/ai-sdlc/model/
 USER 1000:1000

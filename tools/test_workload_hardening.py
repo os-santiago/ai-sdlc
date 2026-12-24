@@ -1,8 +1,7 @@
 """Static workload hardening contracts (#1141 O12).
 
 Every container that the chart, the kind registry chart, the Tekton CI
-catalog, the vulnerability intake and the kustomize base render, on kind and
-on OpenShift, must:
+catalog and the vulnerability intake render, on kind and on OpenShift, must:
 
 - declare CPU and memory requests and limits, so quota, scheduling and
   eviction behave the same on every cluster (a namespace LimitRange or
@@ -31,7 +30,6 @@ import test_release_helm
 import test_openshift_restricted_render as renders
 
 REGISTRY_CHART = test_helm.ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-registry'
-KUSTOMIZE_BASE = test_helm.ROOT / 'runtime/k8s/deploy/kustomize/base'
 RESOURCE_KEYS = (('requests', 'cpu'), ('requests', 'memory'), ('limits', 'cpu'), ('limits', 'memory'))
 
 # (pod template reference prefix, container name) -> why its root filesystem
@@ -69,9 +67,7 @@ def kind_catalog():
 
 
 def chart_scenarios():
-    scenarios = {'chart (kind broad)': kind_chart(), 'registry chart (kind)': registry_chart(),
-                 'kustomize base': [d for f in sorted(KUSTOMIZE_BASE.glob('*.yaml')) if f.name != 'kustomization.yaml'
-                                    for d in renders.documents(f.read_text())]}
+    scenarios = {'chart (kind broad)': kind_chart(), 'registry chart (kind)': registry_chart()}
     scenarios.update(renders.chart_scenarios())
     return scenarios
 

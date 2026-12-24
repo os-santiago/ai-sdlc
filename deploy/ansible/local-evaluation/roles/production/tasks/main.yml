@@ -18,7 +18,9 @@
   when: ai_sdlc_production_platform == 'kind'
 
 - name: Check OpenShift cluster ownership and bind the recorded context
-  ansible.builtin.include_tasks: openshift-ownership.yml
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: openshift-ownership
   when: ai_sdlc_production_platform == 'openshift'
 
 # Check every database before either platform writes state. Only select the data

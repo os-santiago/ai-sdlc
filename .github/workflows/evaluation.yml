@@ -4,6 +4,7 @@ on:
     paths:
       - 'tools/evaluation/**'
       - 'docs/evidence/*-evaluation-battery-*.json'
+      - 'docs/evidence/regression/**'
       - '.github/workflows/evaluation.yml'
       # The corpus tests read admission's rules and the example manifests.
       - 'runtime/k8s/internal/normalizedevent/normalizedevent.go'
@@ -20,6 +21,7 @@ on:
     paths:
       - 'tools/evaluation/**'
       - 'docs/evidence/*-evaluation-battery-*.json'
+      - 'docs/evidence/regression/**'
       - '.github/workflows/evaluation.yml'
       # The corpus tests read admission's rules and the example manifests.
       - 'runtime/k8s/internal/normalizedevent/normalizedevent.go'
@@ -42,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Test the corpus, the seeding tool, the battery runner, the summarizer, the evaluation report and the kit
+      - name: Test the corpus, the seeding tool, the battery runner, the summarizer, the evaluation report, the trend and the kit
         run: python3 -m unittest discover -s tools/evaluation -p 'test_*.py' -v
       # A smoke test of the parser on every committed report, not a gate claim:
       # the reports predate the cell metadata, so they are pooled into one cell
@@ -56,3 +58,25 @@ jobs:
             echo
             cat "$RUNNER_TEMP/summary.md"
           } >> "$GITHUB_STEP_SUMMARY"
+      # The regression trend over the published run records (#1623). An
+      # unreadable or inconsistent record fails the job. A regression (exit 1),
+      # alerts (exit 3) or an incomplete trend (exit 4) are reported, not
+      # failed: they describe the battery, not this change, and the release
+      # gate reads them from the trend.
+      - name: Regression battery trend
+        run: |
+          if [ ! -d docs/evidence/regression ]; then
+            echo 'No regression battery run is published yet (docs/evidence/regression).' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          status=0
+          python3 tools/evaluation/trend.py analyze docs/evidence/regression \
+            --json "$RUNNER_TEMP/trend.json" --markdown "$RUNNER_TEMP/trend.md" || status=$?
+          case "$status" in
+            0) ;;
+            1) echo '::warning::The regression battery trend reports a regression (R1, R2 or R3); see the job summary.' ;;
+            3) echo '::warning::The regression battery trend reports alerts only; see the job summary.' ;;
+            4) echo '::warning::The regression battery trend is incomplete: the newest run did not publish every role or case, the newest series has no measured run, or the newest run had no known delivery (R3); see the job summary.' ;;
+            *) exit "$status" ;;
+          esac
+          cat "$RUNNER_TEMP/trend.md" >> "$GITHUB_STEP_SUMMARY"
