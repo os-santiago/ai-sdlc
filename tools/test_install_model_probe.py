@@ -31,6 +31,9 @@ class Stub(BaseHTTPRequestHandler):
     seen = []
     # Requests per path, for the stateful paths (#1696).
     counts = {}
+    # Set when a dripping test ends, so its handler thread stops instead of
+    # sleeping on for 40 s into the tests that run after it (#1708).
+    drip_done, drip_finished = threading.Event(), threading.Event()
 
     def log_message(self, *args):
         pass
@@ -101,9 +104,12 @@ class Stub(BaseHTTPRequestHandler):
                 for _ in range(100):
                     self.wfile.write(b' ')
                     self.wfile.flush()
-                    time.sleep(0.4)
+                    if Stub.drip_done.wait(0.4):
+                        break
             except OSError:
                 pass
+            finally:
+                Stub.drip_finished.set()
             return
         if self.path == '/retired/v1/chat/completions':
             # A retired backing model; the message echoes a credential.
@@ -361,10 +367,16 @@ class ProbeTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2.9)
 
     def test_a_dripped_body_is_cut_at_the_total_deadline(self):
+        Stub.drip_done.clear()
+        Stub.drip_finished.clear()
+        self.addCleanup(Stub.drip_done.set)
         started = time.monotonic()
         result = probe.probe(self.upstream('/drip'), seconds=1)
         self.assertEqual((result['status'], result['errorClass']), ('unavailable', 'timeout'))
         self.assertLess(time.monotonic() - started, 3)
+        # The handler thread stops with the test (#1708).
+        Stub.drip_done.set()
+        self.assertTrue(Stub.drip_finished.wait(5))
 
     def test_a_refused_connection(self):
         with socket.socket() as listener:

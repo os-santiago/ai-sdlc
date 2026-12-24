@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -33,14 +35,14 @@ const deliveryPolicyFile = "../../deploy/helm/ai-sdlc-k8s-runtime/files/delivery
 const maxDeliveryContainers = 4
 
 var (
-	deploymentSpecFields = []string{"replicas", "selector", "strategy", "minReadySeconds", "revisionHistoryLimit", "progressDeadlineSeconds", "paused"}
+	deploymentSpecFields = []string{"replicas", "selector", "strategy", "minReadySeconds", "revisionHistoryLimit", "progressDeadlineSeconds", "paused", "scheduling"}
 	metadataFields       = []string{"labels", "annotations", "finalizers", "ownerReferences"}
 	// podSpecFields are compared exactly, like every other field the delivery
 	// controller may not change: setting, changing or removing one is refused,
 	// and an unchanged value (set by whoever owns the Deployment) is admitted.
 	podSpecFields = []string{"activeDeadlineSeconds", "affinity", "automountServiceAccountToken", "dnsConfig", "dnsPolicy", "enableServiceLinks",
 		"ephemeralContainers", "evictionResponders", "hostAliases", "hostIPC", "hostNetwork", "hostPID", "hostUsers", "hostname", "hostnameOverride",
-		"imagePullSecrets", "initContainers", "nodeName", "nodeSelector", "os", "overhead", "preemptionPolicy", "priority", "priorityClassName",
+		"imagePullSecrets", "initContainers", "nodeName", "nodeSelector", "os", "overhead", "podNetwork", "preemptionPolicy", "priority", "priorityClassName",
 		"readinessGates", "resourceClaims", "resources", "restartPolicy", "runtimeClassName", "schedulerName", "schedulingGates", "schedulingGroup",
 		"securityContext", "serviceAccount", "serviceAccountName", "setHostnameAsFQDN", "shareProcessNamespace", "subdomain",
 		"terminationGracePeriodSeconds", "tolerations", "topologySpreadConstraints", "volumes"}
@@ -50,10 +52,86 @@ var (
 	// schedulingGroup. The policy keeps comparing it so a 1.35 cluster with the
 	// gate enabled cannot have it changed by the delivery controller (#1382).
 	retiredPodSpecFields = []string{"workloadRef"}
-	containerFields      = []string{"args", "command", "env", "envFrom", "imagePullPolicy", "lifecycle", "livenessProbe", "name", "ports",
+	// The upcoming*Fields are compared before the vendored k8s.io/api has
+	// them, so the policy covers them on the API servers that serve them
+	// ahead of the module bump (#1714). Each names the k8s.io/api minor that
+	// introduces it: k8s.io/api 0.38 adds DeploymentSpec.scheduling (feature
+	// gate WorkloadWithDeployment), the Deployment's gang scheduling policy;
+	// PodSpec.podNetwork (NetworkIsolatedPods), the network the Pod joins; and
+	// Container.hostCgroupNamespace (CgroupNamespacesSupport), whether a
+	// container shares the host's cgroup namespace. None is the delivery
+	// controller's to set. The module bump to that minor must drop the entry
+	// (the field stays in its compared list): TestDeliveryPolicyComparesEveryAPIField
+	// refuses an entry the module already has, or should have by its minor.
+	upcomingDeploymentSpecFields = []upcomingField{{"scheduling", 38}}
+	upcomingPodSpecFields        = []upcomingField{{"podNetwork", 38}}
+	upcomingContainerFields      = []upcomingField{{"hostCgroupNamespace", 38}}
+	containerFields              = []string{"args", "command", "env", "envFrom", "hostCgroupNamespace", "imagePullPolicy", "lifecycle", "livenessProbe", "name", "ports",
 		"readinessProbe", "resizePolicy", "resources", "restartPolicy", "restartPolicyRules", "securityContext", "startupProbe", "stdin", "stdinOnce",
 		"terminationMessagePath", "terminationMessagePolicy", "tty", "volumeDevices", "volumeMounts", "workingDir"}
 )
+
+// upcomingField is a field compared before the vendored k8s.io/api has it;
+// minor is the k8s.io/api 0.<minor> release that introduces it.
+type upcomingField struct {
+	name  string
+	minor int
+}
+
+func upcomingNames(upcoming []upcomingField) []string {
+	out := make([]string, len(upcoming))
+	for i, u := range upcoming {
+		out[i] = u.name
+	}
+	return out
+}
+
+// expectedFields is the compared list a struct needs: its fields in the
+// vendored k8s.io/api (0.<moduleMinor>) plus the upcoming ones. It reports an
+// upcoming entry missing from the compared list, one the module already has
+// (stale: the bump must drop it) and one the module should have by its minor
+// but lacks (bogus).
+func expectedFields(list string, compared, api []string, upcoming []upcomingField, moduleMinor int) ([]string, []string) {
+	out := slices.Clone(api)
+	var problems []string
+	for _, u := range upcoming {
+		switch {
+		case u.name == "" || u.minor <= 0:
+			problems = append(problems, fmt.Sprintf("upcoming entry %+v has no field or minor", u))
+			continue
+		case !slices.Contains(compared, u.name):
+			problems = append(problems, fmt.Sprintf("upcoming field %s is not in %s", u.name, list))
+		}
+		switch {
+		case slices.Contains(api, u.name):
+			problems = append(problems, fmt.Sprintf("k8s.io/api 0.%d has %s: drop its upcoming entry", moduleMinor, u.name))
+		case moduleMinor >= u.minor:
+			problems = append(problems, fmt.Sprintf("upcoming field %s is due in k8s.io/api 0.%d, but 0.%d lacks it", u.name, u.minor, moduleMinor))
+		default:
+			out = append(out, u.name)
+		}
+	}
+	sort.Strings(out)
+	return out, problems
+}
+
+// k8sAPIMinor is the minor of the k8s.io/api release go.mod requires.
+func k8sAPIMinor(t *testing.T) int {
+	t.Helper()
+	raw, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^\s*k8s\.io/api v0\.(\d+)\.\d+`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("go.mod requires no k8s.io/api v0.x release")
+	}
+	minor, err := strconv.Atoi(string(m[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return minor
+}
 
 // same is the presence-safe equality of one field of object and oldObject.
 func same(path string) string { return sameAt("object.", "oldObject.", path) }
@@ -198,8 +276,10 @@ func TestDeliveryDeploymentPolicyAdmitsOnlyAnImageChange(t *testing.T) {
 		"command":  func(o map[string]any) { container(o)["command"] = []any{"sh", "-c", "id"} },
 		"env":      func(o map[string]any) { container(o)["env"] = []any{map[string]any{"name": "X", "value": "1"}} },
 		"security": func(o map[string]any) { container(o)["securityContext"] = map[string]any{"privileged": true} },
-		"port":     func(o map[string]any) { container(o)["ports"] = []any{} },
-		"renamed":  func(o map[string]any) { container(o)["name"] = "other" },
+		// Kubernetes 1.38 (#1714): the host's cgroup namespace.
+		"host cgroup namespace": func(o map[string]any) { container(o)["hostCgroupNamespace"] = true },
+		"port":                  func(o map[string]any) { container(o)["ports"] = []any{} },
+		"renamed":               func(o map[string]any) { container(o)["name"] = "other" },
 		"extra container": func(o map[string]any) {
 			pod(o)["containers"] = append(pod(o)["containers"].([]any), map[string]any{"name": "x", "image": newImage})
 		},
@@ -219,6 +299,8 @@ func TestDeliveryDeploymentPolicyAdmitsOnlyAnImageChange(t *testing.T) {
 			pod(o)["evictionResponders"] = []any{map[string]any{"name": "example.com/responder", "priority": 200}}
 		},
 		"empty eviction responders": func(o map[string]any) { pod(o)["evictionResponders"] = []any{} },
+		// Kubernetes 1.38 (#1714): the network the Pod joins.
+		"pod network": func(o map[string]any) { pod(o)["podNetwork"] = "Isolated" },
 		"restart rules": func(o map[string]any) {
 			container(o)["restartPolicyRules"] = []any{map[string]any{"action": "Restart", "exitCodes": map[string]any{"operator": "In", "values": []any{43}}}}
 		},
@@ -227,7 +309,11 @@ func TestDeliveryDeploymentPolicyAdmitsOnlyAnImageChange(t *testing.T) {
 		"init container": func(o map[string]any) {
 			pod(o)["initContainers"] = []any{map[string]any{"name": "i", "image": newImage}}
 		},
-		"replicas":        func(o map[string]any) { spec(o)["replicas"] = 5 },
+		"replicas": func(o map[string]any) { spec(o)["replicas"] = 5 },
+		// Kubernetes 1.38 (#1714): the Deployment's gang scheduling policy.
+		"deployment scheduling": func(o map[string]any) {
+			spec(o)["scheduling"] = map[string]any{"schedulingPolicy": map[string]any{"gang": map[string]any{"minCount": 1}}}
+		},
 		"template labels": func(o map[string]any) { spec(o)["template"].(map[string]any)["metadata"] = map[string]any{} },
 		"labels":          func(o map[string]any) { o["metadata"].(map[string]any)["labels"] = map[string]any{"x": "y"} },
 		"annotations":     func(o map[string]any) { o["metadata"].(map[string]any)["annotations"] = map[string]any{"x": "y"} },
@@ -258,7 +344,7 @@ func TestDeliveryDeploymentPolicyAdmitsOnlyAnImageChange(t *testing.T) {
 	}
 }
 
-// The Kubernetes 1.37 PodSpec fields, and the retired workloadRef, are
+// The Kubernetes 1.37 and 1.38 PodSpec fields, and the retired workloadRef, are
 // compared with the stored Deployment, not only refused when added: a
 // Deployment whose owner set one keeps receiving image deliveries, and the
 // delivery controller can neither change nor remove it (#1382).
@@ -274,6 +360,7 @@ func TestDeliveryPolicyComparesNewAndRetiredPodSpecFields(t *testing.T) {
 		"schedulingGroup":    {map[string]any{"podGroupName": "a"}, map[string]any{"podGroupName": "b"}},
 		"evictionResponders": {[]any{map[string]any{"name": "example.com/a", "priority": 200}}, []any{map[string]any{"name": "example.com/b", "priority": 200}}},
 		"workloadRef":        {map[string]any{"name": "a"}, map[string]any{"name": "b"}},
+		"podNetwork":         {"Default", "Isolated"},
 		// Compared through dyn() too: a map of Quantity, which the API
 		// server's CEL types drop (#1400).
 		"overhead": {map[string]any{"cpu": "100m"}, map[string]any{"cpu": "200m"}},
@@ -298,12 +385,57 @@ func TestDeliveryPolicyComparesNewAndRetiredPodSpecFields(t *testing.T) {
 	}
 }
 
+// The Kubernetes 1.38 Deployment and container fields are compared with the
+// stored Deployment too: a Deployment whose owner set one keeps receiving
+// image deliveries, and the delivery controller can neither change nor remove
+// it (#1714).
+func TestDeliveryPolicyComparesUpcomingDeploymentAndContainerFields(t *testing.T) {
+	p := deliveryPolicy(t)
+	registry := "registry.ai-sdlc-delivery.svc.cluster.local:5000"
+	oldImage := registry + "/rest-villains@sha256:" + strings.Repeat("1", 64)
+	newImage := registry + "/rest-villains@sha256:" + strings.Repeat("2", 64)
+	spec := func(o map[string]any) map[string]any { return o["spec"].(map[string]any) }
+	container := func(o map[string]any) map[string]any {
+		return spec(o)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	}
+	gang := func(n int) map[string]any {
+		return map[string]any{"schedulingPolicy": map[string]any{"gang": map[string]any{"minCount": n}}}
+	}
+	for _, c := range []struct {
+		field  string
+		at     func(map[string]any) map[string]any
+		values [2]any
+	}{
+		{"scheduling", spec, [2]any{gang(1), gang(2)}},
+		{"hostCgroupNamespace", container, [2]any{false, true}},
+	} {
+		update := func(next func(map[string]any)) string {
+			old := plain(t, deliveryDeployment(oldImage))
+			c.at(old)[c.field] = c.values[0]
+			object := plain(t, deliveryDeployment(newImage))
+			c.at(object)[c.field] = c.values[0]
+			next(object)
+			return verdict(t, p, admission{operation: "UPDATE", resource: "deployments", object: plain(t, object), oldObject: plain(t, old)})
+		}
+		if got := update(func(map[string]any) {}); got != "admit" {
+			t.Errorf("%s: an image change of a Deployment that keeps it is refused: %s", c.field, got)
+		}
+		if got := update(func(o map[string]any) { c.at(o)[c.field] = c.values[1] }); got != "deny" {
+			t.Errorf("%s: a changed value is admitted: %s", c.field, got)
+		}
+		if got := update(func(o map[string]any) { delete(c.at(o), c.field) }); got != "deny" {
+			t.Errorf("%s: a removed value is admitted: %s", c.field, got)
+		}
+	}
+}
+
 // A typed selector of a field newer than the API server's schema is a CEL
 // type-checking warning there, which the CI gate
 // (tools/verify_admission_type_checking.py) refuses. Every selector of the
 // generated delivery policy names a field of the oldest supported API that its
 // CEL types keep; the newer PodSpec fields (evictionResponders,
-// schedulingGroup), the retired workloadRef and overhead (a map of
+// schedulingGroup, podNetwork), the newer DeploymentSpec.scheduling and
+// Container.hostCgroupNamespace, the retired workloadRef and overhead (a map of
 // Quantity, which CEL types drop) are compared through dyn() (#1400).
 func TestDeliveryPolicyReadsOnlyOldestAPIFieldsTyped(t *testing.T) {
 	deployment := map[string]string{"object": "DeploymentSpec", "oldObject": "DeploymentSpec"}
@@ -326,6 +458,22 @@ func TestDeliveryPolicyReadsOnlyOldestAPIFieldsTyped(t *testing.T) {
 	if untyped < 4 {
 		t.Fatalf("only %d PodSpec fields compared through dyn()", untyped)
 	}
+	for _, field := range upcomingNames(upcomingDeploymentSpecFields) {
+		if apifloor.Typed("DeploymentSpec", field) {
+			t.Fatalf("upcoming deployment spec field %s is typed in the oldest supported API", field)
+		}
+		if !strings.Contains(text, "dyn(object.spec)."+field+" == dyn(oldObject.spec)."+field) {
+			t.Errorf("the policy does not compare deployment spec field %s through dyn()", field)
+		}
+	}
+	for _, field := range upcomingNames(upcomingContainerFields) {
+		if apifloor.Typed("Container", field) {
+			t.Fatalf("upcoming container field %s is typed in the oldest supported API", field)
+		}
+		if !strings.Contains(text, "dyn(object.spec.template.spec.containers[0])."+field+" == dyn(oldObject.spec.template.spec.containers[0])."+field) {
+			t.Errorf("the policy does not compare container field %s through dyn()", field)
+		}
+	}
 }
 
 // The compared field lists are exactly the API types' fields, minus the
@@ -347,7 +495,16 @@ func TestDeliveryPolicyComparesEveryAPIField(t *testing.T) {
 		return out
 	}
 	sorted := func(v []string) []string { v = slices.Clone(v); sort.Strings(v); return v }
-	if got, want := sorted(podSpecFields), tags(corev1.PodSpec{}, "containers"); !slices.Equal(got, want) {
+	// An upcoming field is compared before this k8s.io/api has it.
+	minor := k8sAPIMinor(t)
+	expect := func(list string, compared, api []string, upcoming []upcomingField) []string {
+		want, problems := expectedFields(list, compared, api, upcoming, minor)
+		for _, problem := range problems {
+			t.Error(problem)
+		}
+		return want
+	}
+	if got, want := sorted(podSpecFields), expect("podSpecFields", podSpecFields, tags(corev1.PodSpec{}, "containers"), upcomingPodSpecFields); !slices.Equal(got, want) {
 		t.Fatalf("pod spec fields\n got %v\nwant %v", got, want)
 	}
 	// A retired field is absent from the API type; if it returns, it moves
@@ -357,10 +514,42 @@ func TestDeliveryPolicyComparesEveryAPIField(t *testing.T) {
 			t.Fatalf("retired pod spec field %s is in the API type or the compared list", retired)
 		}
 	}
-	if got, want := sorted(containerFields), tags(corev1.Container{}, "image"); !slices.Equal(got, want) {
+	if got, want := sorted(containerFields), expect("containerFields", containerFields, tags(corev1.Container{}, "image"), upcomingContainerFields); !slices.Equal(got, want) {
 		t.Fatalf("container fields\n got %v\nwant %v", got, want)
 	}
-	if got, want := sorted(deploymentSpecFields), tags(appsv1.DeploymentSpec{}, "template"); !slices.Equal(got, want) {
+	if got, want := sorted(deploymentSpecFields), expect("deploymentSpecFields", deploymentSpecFields, tags(appsv1.DeploymentSpec{}, "template"), upcomingDeploymentSpecFields); !slices.Equal(got, want) {
 		t.Fatalf("deployment spec fields\n got %v\nwant %v", got, want)
+	}
+}
+
+// The upcoming-field check refuses entries that would let the compared lists
+// drift: one that is not compared, one the module already has (stale after
+// the bump), one the module should have by its minor (bogus), and an
+// incomplete one. A real upcoming field ahead of the module passes.
+func TestUpcomingFieldEntriesAreChecked(t *testing.T) {
+	compared := []string{"a", "b", "next"}
+	api := []string{"a", "b"}
+	for name, c := range map[string]struct {
+		compared, api []string
+		upcoming      []upcomingField
+		minor         int
+		problem       string
+	}{
+		"not compared": {[]string{"a", "b"}, api, []upcomingField{{"next", 38}}, 37, "is not in list"},
+		"stale":        {compared, []string{"a", "b", "next"}, []upcomingField{{"next", 38}}, 38, "drop its upcoming entry"},
+		"stale early":  {compared, []string{"a", "b", "next"}, []upcomingField{{"next", 39}}, 38, "drop its upcoming entry"},
+		"bogus":        {append(slices.Clone(compared), "bogus"), api, []upcomingField{{"bogus", 38}}, 38, "but 0.38 lacks it"},
+		"bogus later":  {append(slices.Clone(compared), "bogus"), api, []upcomingField{{"bogus", 37}}, 38, "but 0.38 lacks it"},
+		"no minor":     {compared, api, []upcomingField{{"next", 0}}, 37, "has no field or minor"},
+		"no field":     {compared, api, []upcomingField{{"", 38}}, 37, "has no field or minor"},
+	} {
+		_, problems := expectedFields("list", c.compared, c.api, c.upcoming, c.minor)
+		if len(problems) == 0 || !strings.Contains(strings.Join(problems, "\n"), c.problem) {
+			t.Errorf("%s: problems %q, want one containing %q", name, problems, c.problem)
+		}
+	}
+	want, problems := expectedFields("list", compared, api, []upcomingField{{"next", 38}}, 37)
+	if len(problems) != 0 || !slices.Equal(want, []string{"a", "b", "next"}) {
+		t.Errorf("a field ahead of the module: %v %q", want, problems)
 	}
 }
