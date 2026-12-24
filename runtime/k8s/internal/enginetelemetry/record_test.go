@@ -66,6 +66,12 @@ func TestRecordRoundTripsAndRefusesInconsistentRuns(t *testing.T) {
 			run(d, 0)["elapsedMs"] = 1
 			run(d, 0)["summary"].(map[string]any)["timing"].(map[string]any)["runMs"] = 1002
 		}),
+		"valid counts forged": tamper(func(d map[string]any) {
+			run(d, 0)["summary"].(map[string]any)["tools"].(map[string]any)["ok"] = 1_000_000_000_000_000
+		}),
+		"valid failed model calls forged": tamper(func(d map[string]any) {
+			run(d, 0)["summary"].(map[string]any)["failedSteps"] = 99
+		}),
 		"negative clock":     tamper(func(d map[string]any) { run(d, 2)["elapsedMs"] = -1 }),
 		"valid no summary":   tamper(func(d map[string]any) { run(d, 0)["summary"] = nil }),
 		"summary invalid":    tamper(func(d map[string]any) { run(d, 0)["summary"].(map[string]any)["exitKind"] = "x" }),
