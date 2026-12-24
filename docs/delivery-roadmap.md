@@ -47,6 +47,7 @@ flow works end to end in bounded scenarios:
 | Simulated vendor advisory, CSAF/VEX ([vulnerability intake](architecture/vulnerability-intake.md), 2026-12-07, [#31](https://github.com/os-santiago/quarkus-super-heroes/issues/31)) | Fix merged 23 minutes after the intake filed the issue; main-branch pipeline green about 30 minutes after it |
 | Adoption scenarios (2026-12-08, [#33](https://github.com/os-santiago/quarkus-super-heroes/issues/33) and [#35](https://github.com/os-santiago/quarkus-super-heroes/issues/35)) | A bug fix and a dependency upgrade delivered |
 | Single-node OpenShift, first run with engine telemetry (2026-12-24, [#120](https://github.com/os-santiago/quarkus-super-heroes/issues/120)) | Delivered, after at least one generation was lost to the environment ([#1703](https://github.com/os-santiago/ai-sdlc/issues/1703)) |
+| [Vulnerability-remediation battery 1](evidence/2026-12-24-vulnerability-remediation-battery-1.md) (2026-12-24, four seeded cases: code CWE, Maven dependency, not affected, already fixed) | 0 of 4 correct dispositions. The two change cases were lost at verification to the environment ([#1731](https://github.com/os-santiago/ai-sdlc/issues/1731)). The two no-change cases made no change but ended as generation failures ([#1732](https://github.com/os-santiago/ai-sdlc/issues/1732)) |
 
 On a five-stage scale, ai-sdlc is between stages 2 and 3:
 
