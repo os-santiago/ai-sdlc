@@ -1102,6 +1102,40 @@ completion:
 {"event": "model-call", "outcome": "failed", "seconds": 176.0, "budgetSeconds": 176, "reason": "deadline"}
 ```
 
+Every completion request gets exactly one event, also when it is never
+forwarded or its caller leaves (issue #1747):
+
+- **`refused`**: the gateway answered without forwarding the request, with
+  a `reason` from a closed set: `unauthorized`, `benchmarking` (before the
+  startup benchmark finished), `busy` (the single model slot was taken),
+  `unknown-endpoint`, `invalid-request` (malformed framing or JSON, or a body
+  that did not arrive within its 3-second read window), `tool-allowlist` (a
+  `tool_choice` for a tool the [review tool allowlist](#review-tool-allowlist)
+  withholds) or `gateway-error`. `budgetSeconds` is the broker's
+  call-seconds header when it is well formed, and is absent otherwise. The
+  answer carries `X-AI-SDLC-Model-Failure: gateway-refused` with its usual
+  status (401, 503, 429, 404 or 400; 502 for `gateway-error`), so the broker
+  names the generation's stop `model-gateway`, never `model-provider`.
+- **`abandoned`**: the caller (the broker) closed its connection while the
+  call was forwarded, at its own deadline or on a cancellation. The event is
+  logged when the gateway sees the caller leave, within about 0.25 s, with
+  `"reason": "caller-disconnected"` and the seconds until then, while the
+  upstream call still runs to its budget (which the broker's call-seconds
+  header already bounds) and holds the model slot until it ends. Its answer
+  is discarded and logs no second event, so its token counts are not
+  reported.
+
+```json
+{"event": "model-call", "outcome": "refused", "seconds": 0.0, "reason": "busy"}
+{"event": "model-call", "outcome": "abandoned", "seconds": 61.3, "budgetSeconds": 200, "reason": "caller-disconnected"}
+```
+
+Before issue #1747 neither had an event: a refusal and a call whose caller
+left were invisible in the gateway log, and the worker named such a stop
+`model-provider`. A stop the worker names `model-provider` is now backed by a
+`failed` or `abandoned` event; one it names `model-gateway` by a `refused`
+event, or by no event when the request never reached the gateway.
+
 A successful call that repaired the hunk counts of proposed `edit_file`
 patches also carries `"editPatchesRecounted": N` (1 to 8, the number of repaired
 calls); the field is absent otherwise.

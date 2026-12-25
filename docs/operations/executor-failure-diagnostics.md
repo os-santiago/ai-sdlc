@@ -463,8 +463,8 @@ deadline, or a backend failure after the gateway's own
    worker instance.
 3. **The observation is retained** in `execution_failures` (code 27), with
    the model call stop it followed (`model_stop`, migration 0091, issue
-   #1634): `provider-rate-limited`, `provider`, `provider-request-too-large`
-   or `deadline`. It decides nothing; the flow console and `/api/factory`
+   #1634): `provider-rate-limited`, `provider`, `provider-request-too-large`,
+   `gateway` (migration 0096, issue #1747) or `deadline`. It decides nothing; the flow console and `/api/factory`
    show the stop as `model-<stop>` (for example
    `model-provider-rate-limited`) instead of `worker-exit-27`, and a
    `generation-stopped` [stop comment](admission-feedback.md#stop-feedback)
@@ -507,6 +507,23 @@ exactly like `model-provider`:
 candidate reconciliation stopped safely: model-provider-rate-limited ... workerExitCode=0 failureRecorded=false request=3 ...
 gateway: {"event": "model-call", "outcome": "failed", "reason": "backend", "retried": 5, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 60.0, "upstreamStatus": 429, ...}
 ```
+
+A call that never reached the model provider (issue #1747) is named
+`model-gateway` and followed exactly like `model-provider`: the worker's
+model gateway refused it before forwarding it (any failed status with
+`X-AI-SDLC-Model-Failure: gateway-refused`: unauthenticated, still
+benchmarking, busy, a malformed request, or a request its tool allowlist
+refuses), or the broker never finished writing the request to the gateway (a
+refused connection, or its deadline or a cancellation before the request was
+sent). The gateway logs a refusal as a `model-call` event with
+`"outcome": "refused"` and its reason, and logs nothing for a request it never
+received. `model-provider` stays for a call the gateway forwarded, including
+one the broker gave up on while the gateway waited for the upstream, which
+the gateway logs as `"outcome": "abandoned"`
+([per-call events](model-gateway-adapters.md#per-call-events)). Before
+#1747 both read `model-provider` although the provider never saw the call:
+a stop at 22:00:48Z had no `model-call` event of any outcome and no request
+at the model endpoint.
 
 Every other outcome stops as the model call did before #1054, with its
 `model-provider` or `model-deadline` stop and its request diagnostics: the

@@ -801,6 +801,191 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(model_gateway.failure_class(ValueError("invalid assistant tool call")), "invalid")
         self.assertEqual(model_gateway.failure_class(RuntimeError("anything else")), "other")
 
+    def benchmarked(self):
+        original = model_benchmark.time.monotonic
+        model_benchmark.time.monotonic = lambda: self.clock[0]
+        try:
+            model_gateway.run_benchmark(self.server, 16384, 4096, attempts=1)
+        finally:
+            model_benchmark.time.monotonic = original
+
+    def raw_call(self, body, path="/v1/chat/completions", token=TOKEN, seconds=None):
+        """One completion request whose status, refusal header and body are
+        returned; urllib would hide a header on an error status."""
+        import http.client
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        if seconds is not None:
+            headers[model_gateway.CALL_SECONDS_HEADER] = seconds
+        try:
+            connection.request("POST", path, body=body, headers=headers)
+            response = connection.getresponse()
+            return response.status, response.getheader(model_gateway.MODEL_FAILURE_HEADER), response.read()
+        finally:
+            connection.close()
+
+    @staticmethod
+    def events(out):
+        return [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+
+    def test_requests_refused_before_forwarding_are_logged_and_named(self):
+        """Issue #1747: every request the gateway answers without forwarding
+        it has one refused event and names the refusal to the broker; a
+        forwarded failure keeps its failed event and no refusal header."""
+        calls = []
+        real = self.adapter.complete
+        def counting(request, seconds=None, probe=False):
+            if not probe:
+                calls.append(seconds)
+            return real(request, seconds, probe)
+        self.adapter.complete = counting
+        body = json.dumps(REQUEST).encode()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            refused = [self.raw_call(body, seconds="120")]
+            refused.append(self.raw_call(body, token="x" * 40))
+            self.benchmarked()
+            calls.clear()
+            self.assertTrue(self.server.model_slot.acquire(blocking=False))
+            try:
+                refused.append(self.raw_call(body))
+            finally:
+                self.server.model_slot.release()
+            refused.append(self.raw_call(body, path="/v1/other"))
+            refused.append(self.raw_call(b"{not json", seconds="77"))
+            refused.append(self.raw_call(b'{"a": 1, "a": 2}'))
+            def failing(request, seconds=None, probe=False):
+                raise ValueError("invalid assistant tool call")
+            self.adapter.complete = failing
+            forwarded = self.raw_call(body)
+            self.adapter.complete = counting
+            ok = self.raw_call(body)
+        self.assertEqual([(status, header) for status, header, _ in refused],
+                         [(503, "gateway-refused"), (401, "gateway-refused"), (429, "gateway-refused"),
+                          (404, "gateway-refused"), (400, "gateway-refused"), (400, "gateway-refused")])
+        self.assertEqual(forwarded[:2], (400, None))
+        self.assertEqual(ok[:2], (200, None))
+        self.assertEqual(len(calls), 1)
+        events = [e for e in self.events(out) if e.get("outcome") != "ok" or "promptTokens" in e]
+        self.assertEqual([(e["outcome"], e.get("reason")) for e in events],
+                         [("refused", "benchmarking"), ("refused", "unauthorized"), ("refused", "busy"),
+                          ("refused", "unknown-endpoint"), ("refused", "invalid-request"), ("refused", "invalid-request"),
+                          ("failed", "invalid"), ("ok", None)])
+        for event in events[:6]:
+            self.assertIsInstance(event["seconds"], float)
+            self.assertGreaterEqual(event["seconds"], 0)
+        # The broker's header is the refusal's reported budget when valid.
+        self.assertEqual([e.get("budgetSeconds") for e in events[:6]], [120, None, None, None, 77, None])
+
+    def test_refusal_reasons_stay_in_their_closed_set(self):
+        handler = model_gateway.GatewayHandler.__new__(model_gateway.GatewayHandler)
+        handler.request_started = time.monotonic()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(handler.refused("secret-fixture text"), {model_gateway.MODEL_FAILURE_HEADER: "gateway-refused"})
+            for reason in wrapper.REFUSAL_REASONS:
+                handler.refused(reason)
+        self.assertEqual([e["reason"] for e in self.events(out)], ["gateway-error"] + list(wrapper.REFUSAL_REASONS))
+        self.assertNotIn("secret-fixture", out.getvalue())
+        self.assertNotIn("budgetSeconds", self.events(out)[0])
+
+    def abandon(self, outcome):
+        """A forwarded call whose caller disconnects while the upstream still
+        runs; the upstream then ends with ``outcome`` (a completion or an
+        exception). Returns the events logged and whether the abandoned
+        event was logged before the upstream ended."""
+        import socket
+        self.benchmarked()
+        entered, release = threading.Event(), threading.Event()
+        real = self.adapter.complete
+        def blocking(request, seconds=None, probe=False):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            if isinstance(outcome, Exception):
+                raise outcome
+            return real(request, seconds, probe)
+        self.adapter.complete = blocking
+        body = json.dumps(REQUEST).encode()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            client = socket.create_connection(self.server.server_address, timeout=5)
+            client.sendall(b"POST /v1/chat/completions HTTP/1.0\r\nAuthorization: Bearer " + TOKEN.encode() +
+                           b"\r\nContent-Type: application/json\r\n" + model_gateway.CALL_SECONDS_HEADER.encode() +
+                           b": 200\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+            self.assertTrue(entered.wait(5))
+            client.close()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not self.events(out):
+                time.sleep(0.02)
+            early = [e["outcome"] for e in self.events(out)]
+            release.set()
+            # The call ends and frees the model slot within its own bound.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not self.server.model_slot.acquire(blocking=False):
+                time.sleep(0.02)
+            self.server.model_slot.release()
+            time.sleep(3 * model_gateway.ABANDON_POLL_SECONDS)
+        return self.events(out), early
+
+    def test_a_caller_that_disconnects_mid_call_is_logged_as_abandoned_once(self):
+        """Issue #1747: the broker's cancellation mid-call leaves one
+        abandoned event, logged while the upstream still runs, and no second
+        event when the upstream answers."""
+        events, early = self.abandon(None)
+        self.assertEqual(early, ["abandoned"])
+        self.assertEqual([(e["outcome"], e["reason"], e["budgetSeconds"]) for e in events], [("abandoned", "caller-disconnected", 200)])
+        self.assertNotIn("promptTokens", events[0])
+
+    def test_an_abandoned_call_whose_upstream_then_fails_logs_one_event(self):
+        events, early = self.abandon(RuntimeError("completion backend failed: upstream HTTP 502"))
+        self.assertEqual(early, ["abandoned"])
+        self.assertEqual([e["outcome"] for e in events], ["abandoned"])
+
+    def test_a_caller_that_waits_is_never_logged_as_abandoned(self):
+        self.benchmarked()
+        real = self.adapter.complete
+        def slow(request, seconds=None, probe=False):
+            time.sleep(4 * model_gateway.ABANDON_POLL_SECONDS)
+            return real(request, seconds, probe)
+        self.adapter.complete = slow
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.raw_call(json.dumps(REQUEST).encode())[:2], (200, None))
+        self.assertEqual([e["outcome"] for e in self.events(out)], ["ok"])
+        # The call's end stops its watch within one poll.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and any(t.name == model_gateway.WATCH_THREAD for t in threading.enumerate()):
+            time.sleep(0.02)
+        self.assertFalse(any(t.name == model_gateway.WATCH_THREAD for t in threading.enumerate()))
+
+    def test_watch_caller_reports_a_disconnect_only_before_the_call_ends(self):
+        import socket
+        for end_first in (False, True):
+            a, b = socket.socketpair()
+            seen = threading.Event()
+            finished = model_gateway.watch_caller(a, seen.set, poll=0.01)
+            if end_first:
+                finished.set()
+                time.sleep(0.05)
+            b.close()
+            self.assertEqual(seen.wait(0.5), not end_first)
+            finished.set()
+            a.close()
+
+    def test_caller_left_reads_only_end_of_file_or_a_failure_as_a_disconnect(self):
+        import socket
+        a, b = socket.socketpair()
+        try:
+            self.assertIs(model_gateway.caller_left(a), False)
+            b.sendall(b"x")
+            self.assertIsNone(model_gateway.caller_left(a))
+            self.assertEqual(a.recv(1), b"x")
+            b.close()
+            self.assertIs(model_gateway.caller_left(a), True)
+        finally:
+            a.close()
+        self.assertIs(model_gateway.caller_left(a), True)
+
     def test_degenerate_retries_are_logged_with_the_bounded_reason(self):
         original = model_benchmark.time.monotonic
         model_benchmark.time.monotonic = lambda: self.clock[0]
@@ -1829,7 +2014,8 @@ class ReviewGatewayTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(self.seen, [])
         event = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line][0]
-        self.assertEqual((event["outcome"], event["reason"]), ("failed", "invalid"))
+        # Refused before the model, never forwarded (issue #1747).
+        self.assertEqual((event["outcome"], event["reason"]), ("refused", "tool-allowlist"))
 
     def test_a_proposal_for_a_withheld_tool_is_unknown(self):
         def shell(request, seconds=None, probe=False):
