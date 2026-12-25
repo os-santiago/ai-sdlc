@@ -820,20 +820,28 @@ characters); the advisory must name the `module` parameter.
    of profile activation too (a profile activated by `!mdep.skip` is active
    in every plain build and inactive in the overridden run). With no
    `outputFile` the plugin logs the listing; the step keeps exactly the
-   `[INFO]` lines between the goal line and Maven's next separator (any
-   other line there, or no separator, is exit 3). Every goal parameter a pom property
+   `[INFO]` lines between the goal line and Maven's next separator, leaves
+   out `[WARNING]` lines (a relocation notice; a dropped line only makes the
+   comparison refuse), and any other line there, or no separator, is exit
+   3. The baseline first runs `maven-help-plugin:3.6.0:all-profiles`, whose
+   block (up to the next goal) is kept for the profile check. Every goal parameter a pom property
    could set is given on the command line, which wins over properties: at its
    default or empty, and the tree's `scope` as `test`, the widest filter
    (`maven-plugin-parameters.json` in the disposition fixtures lists them from
    the plugins' descriptors, and a test compares). It resolves through
    the repository manager's consumer settings into a private local
    repository, with the shared cache as a read-only tail, and `.mvn` pinned to
-   the checkout root. Listing integrity:
+   the checkout root. The private repository comes from a generated global
+   settings file (`-gs`), not a property, and consumer settings that name
+   their own `<localRepository>` are refused. Maven runs under `env -i` with
+   only `PATH`, `HOME`, `JAVA_HOME`, `MAVEN_OPTS`, `MAVEN_BASEDIR`,
+   `MAVEN_SKIP_RC` and `LANG`; the two tail properties are the only `-D`
+   both runs share. Listing integrity:
    - **One module per run.** A `pom.xml` that declares `<modules>` or
      `<subprojects>` (anywhere, even in a profile or a comment) is refused,
      and each goal's log must show it ran for exactly one project.
    - **Atomic write.** The outputs go to temporary names. Only after both
-     Maven runs exited 0 are the files renamed, and a sentinel with the four
+     Maven runs exited 0 are the files renamed, and a sentinel with the five
      SHA-256 digests is written last.
    - **Missing, empty or partial.** A goal that exits 0 without writing its
      file, or writes an empty one, fails the step (exit 3).
@@ -849,8 +857,9 @@ characters); the advisory must name the `module` parameter.
 2. The `decide` step has no network and runs no repository code. It runs
    after the maven step has ended, in the pinned Python image, with
    `tools/vuln_disposition.py` embedded byte for byte (a test keeps the copy
-   identical). It hands the check the listing, the tree and the effective POM
-   only when the maven step exited 0 and the sentinel names their exact
+   identical). It hands the check the listing, the tree, the effective POM,
+   the baseline listing and the reported profiles only when the maven step
+   exited 0 and the sentinel names their exact
    digests, computed over each whole file even when it is over its bound. The check then refuses:
    - a missing or empty listing or effective POM (`resolution-failed`);
    - a listing without its final newline, or a tree of the same run that
@@ -863,15 +872,27 @@ characters); the advisory must name the `module` parameter.
    - an effective POM that is malformed or belongs to another project
      (`resolution-malformed`);
    - a baseline listing that resolved other artifacts than the overridden
-     run (`resolution-drift`).
-   Every failure is `undetermined`, never `not_affected`.
+     run (`resolution-drift`);
+   - a profile of the module or any parent activated by `jdk`, `os`, `file`,
+     an `env.*` property, a property with a dot or an underscore (every JVM
+     and Maven system property), or a property the task passes
+     (`resolution-profile-conditional`). The check reads the module's POM
+     and each parent where Maven did (the checkout, the private local
+     repository, then the cache), and the profile ids must be exactly those
+     `all-profiles` reported (`resolution-malformed` otherwise).
+     `activeByDefault` and plain property names such as `native` stay
+     allowed.
+   Every failure is `undetermined`, never `not_affected`. A disposition holds
+   for the default-profile build: a production build with `-P` or with a
+   profile's property set is out of scope, and the record lists those
+   profiles (`resolution.profiles`).
 
    The step writes these under `dependency-disposition/` in the source
    workspace, outside the checkout:
    - `disposition.json`, the record;
    - `comment.md` and `vex.json`, only for `not_affected`;
-   - `dependency-list.txt`, `dependency-tree.txt`, `effective-pom.xml` and
-     `dependency-baseline.txt`;
+   - `dependency-list.txt`, `dependency-tree.txt`, `effective-pom.xml`,
+     `dependency-baseline.txt` and `maven-profiles.txt`;
    - `summary.json`.
 
 The summary carries `outcome`, `justification`, `reason`, `mavenExitCode`,

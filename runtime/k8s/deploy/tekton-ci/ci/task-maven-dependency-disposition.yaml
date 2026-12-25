@@ -14,25 +14,34 @@
 #   given on the command line, which wins. A baseline run of the list goal
 #   before it gets none of those overrides (they are inputs of profile
 #   activation too), and its logged listing must resolve the same artifacts
-#   (resolution-drift otherwise). The outputs go to temporary names;
-#   only after Maven exited 0 and each goal ran for exactly one project are
-#   they renamed, and a sentinel with the four SHA-256 digests is written
-#   last. Every narrowing switch the root .mvn could add is refused:
+#   (resolution-drift otherwise); it also logs help:all-profiles, the profile
+#   ids of the project and its parents. The private local repository comes
+#   from generated settings (not a property) and Maven runs under env -i, so
+#   the task adds as few profile-activation inputs as it can. The outputs go
+#   to temporary names; only after Maven exited 0 and each goal ran for
+#   exactly one project are they renamed, and a sentinel with the five
+#   SHA-256 digests is written last. Every narrowing switch the root .mvn could add is refused:
 #   maven.config and jvm.config tokens are an allowlist and extensions.xml is
 #   not accepted. The step's exit code is the resolver's (2: refused input,
 #   3: integrity, 124/137: time bound, otherwise Maven's).
 # - decide: no network and no repository code (it runs after the maven step
 #   ended, in the pinned Python image). It hands the check only a listing,
-#   tree, effective POM and baseline whose sentinel matches; the check then refuses a
+#   tree, effective POM, baseline and reported profiles whose sentinel
+#   matches; the check then refuses a
 #   missing, empty, partial or cut-off listing (no final newline, or a tree of
 #   the same run that resolved other artifacts), and an effective POM of
 #   another project or one that configures a list or tree parameter of the
 #   dependency plugin (a <configuration> wins over the command line and would
-#   narrow both goals alike), and a baseline that resolved other artifacts
-#   (resolution-drift). Every failure is undetermined, never
+#   narrow both goals alike), a baseline that resolved other artifacts
+#   (resolution-drift), and a profile of the module or any parent (read from
+#   the checkout and the local repositories, matched with the reported ids)
+#   that the build environment decides: jdk, os, file, env.*, a dotted or
+#   underscored (system) property or one the task passes
+#   (resolution-profile-conditional). A disposition holds for the
+#   default-profile build. Every failure is undetermined, never
 #   not_affected. The record, the fixed-template comment and the OpenVEX
 #   document (both only for not_affected), the listing, the tree, the
-#   effective POM, the baseline listing and the summary go under
+#   effective POM, the baseline listing, the reported profiles and the summary go under
 #   dependency-disposition/ in the source workspace, outside the checkout.
 #
 # Trust: like maven-update, Maven runs the build extensions (<extensions>,
@@ -216,9 +225,9 @@ spec:
         matches() { case "$1" in *"
         "*) return 1;; esac; printf '%s' "$1" | grep -Eqx -e "$2"; }
         rm -f -- "$LISTING/dependency-list.txt" "$LISTING/dependency-tree.txt" "$LISTING/effective-pom.xml" \
-          "$LISTING/dependency-baseline.txt" "$LISTING/complete" "$LISTING/.list.partial" "$LISTING/.tree.partial" \
-          "$LISTING/.effective-pom.partial" "$LISTING/.listing.partial" "$LISTING/.baseline.partial" \
-          "$LISTING/.complete.partial"
+          "$LISTING/dependency-baseline.txt" "$LISTING/maven-profiles.txt" "$LISTING/complete" "$LISTING/.list.partial" \
+          "$LISTING/.tree.partial" "$LISTING/.effective-pom.partial" "$LISTING/.listing.partial" \
+          "$LISTING/.baseline.partial" "$LISTING/.profiles.partial" "$LISTING/.complete.partial"
         case "$MODULE" in
           .) ;;
           *) matches "$MODULE" '[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*' || refuse 'module must be a relative directory'
@@ -313,20 +322,32 @@ spec:
         # egress label reaches nothing else.
         [ -s "$MAVEN_SETTINGS_FILE" ] \
           || refuse 'the repository manager settings (ConfigMap ai-sdlc-maven-settings) are missing'
-        # Maven resolves .mvn at MAVEN_BASEDIR: pinned to the checkout root, as
-        # in maven-dependencies, so a module's .mvn is never read.
-        export MAVEN_BASEDIR="$SOURCE"
+        # The private local repository comes from a generated global settings
+        # file, not -Dmaven.repo.local: a property would also be an input of
+        # profile activation. Settings that name their own local repository
+        # would override it: refused.
+        ! grep -q -e '<localRepository' "$MAVEN_SETTINGS_FILE" \
+          || refuse 'the repository manager settings name a local repository'
+        mkdir -p /tmp/disposition
+        printf '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"><localRepository>%s</localRepository></settings>\n' \
+          "$HOME/repository" > /tmp/disposition/global-settings.xml
+        # Maven runs with only these environment variables (an env.* profile
+        # condition is refused anyway). MAVEN_BASEDIR pins .mvn to the checkout
+        # root, as in maven-dependencies, so a module's .mvn is never read; the
+        # launcher passes it as maven.multiModuleProjectDirectory. MAVEN_SKIP_RC:
+        # no mavenrc file is sourced.
+        maven=(env -i "PATH=$PATH" "HOME=$HOME" "JAVA_HOME=${JAVA_HOME:-}" "MAVEN_OPTS=$MAVEN_OPTS" "MAVEN_BASEDIR=$SOURCE"
+               MAVEN_SKIP_RC=true LANG=C.UTF-8 mvn)
         dep=org.apache.maven.plugins:maven-dependency-plugin:3.8.1
         help=org.apache.maven.plugins:maven-help-plugin:3.6.0
         # -N: this project only. A private local repository; the shared cache
-        # is only a read-only tail. UTF-8 output whatever the pom says.
-        # These are the run's only properties that are not goal parameters; the
+        # is only a read-only tail (a resolver property, which no settings
+        # element sets). UTF-8 output whatever the pom says. The tail
+        # properties are the run's only ones that are not goal parameters; the
         # baseline gets them and nothing else.
-        base=(-B -ntp -N -s "$MAVEN_SETTINGS_FILE" "-Dmaven.repo.local=$HOME/repository"
-              "-Dmaven.repo.local.tail=$CACHE/repository" -Dmaven.repo.local.tail.ignoreAvailability=true
-              "-Dmaven.multiModuleProjectDirectory=$SOURCE")
+        base=(-B -ntp -N -s "$MAVEN_SETTINGS_FILE" -gs /tmp/disposition/global-settings.xml
+              "-Dmaven.repo.local.tail=$CACHE/repository" -Dmaven.repo.local.tail.ignoreAvailability=true)
         common=("${base[@]}" -DoutputEncoding=UTF-8)
-        mkdir -p /tmp/disposition
         cd "$dir"
         echo "Resolving the dependency listing of module $MODULE through the repository manager"
         # Baseline: the list goal with none of the overrides below, as a plain
@@ -336,21 +357,35 @@ spec:
         # the two runs' artifacts (resolution-drift). With no outputFile, the
         # plugin logs the listing: the lines between its goal line and Maven's
         # next separator, each with the [INFO] prefix, are the file it would
-        # have written. Any other line there refuses the run.
+        # have written. A [WARNING] line there (a relocation notice) is left
+        # out: it can only drop a line, which the comparison refuses. Any
+        # other line refuses the run. First, help:all-profiles logs the ids of
+        # every profile of the project and its parents, which the check
+        # matches with the parent chain it reads (check_profiles).
         code=0
-        timeout -k 30 "$BASELINE_TIMEOUT" mvn "${base[@]}" "$dep:list" 2>&1 | head -c 4194304 > /tmp/disposition/baseline.log \
-          || code=$?
+        timeout -k 30 "$BASELINE_TIMEOUT" "${maven[@]}" "${base[@]}" "$help:all-profiles" "$dep:list" 2>&1 \
+          | head -c 4194304 > /tmp/disposition/baseline.log || code=$?
         tail -n 20 /tmp/disposition/baseline.log
         if [ "$code" -ne 0 ]; then
           echo "the baseline run exited with $code" >&2
           exit "$code"
         fi
-        [ "$(grep -c -e '^\[INFO\] --- dependency:3\.8\.1:list (default-cli) @ ' /tmp/disposition/baseline.log || true)" = 1 ] \
-          || { echo 'the baseline did not run for exactly one project' >&2; exit 3; }
+        for mojo in 'help:3\.6\.0:all-profiles' 'dependency:3\.8\.1:list'; do
+          [ "$(grep -c -e "^\[INFO\] --- $mojo (default-cli) @ " /tmp/disposition/baseline.log || true)" = 1 ] \
+            || { echo "the baseline ${mojo//\\/} did not run for exactly one project" >&2; exit 3; }
+        done
+        # The all-profiles block: every line after its goal line up to Maven's
+        # next project or goal line; the check reads it strictly.
+        awk 'state == 0 { if ($0 ~ /^\[INFO\] --- help:3\.6\.0:all-profiles \(default-cli\) @ /) state = 1; next }
+          state == 1 { if (substr($0, 1, 10) == "[INFO] ---") { state = 2; exit } print }
+          END { exit state == 2 ? 0 : 1 }' /tmp/disposition/baseline.log > "$LISTING/.profiles.partial" \
+          || { echo 'the reported profiles are not a whole block of the log' >&2; exit 3; }
+        [ -s "$LISTING/.profiles.partial" ] || { echo 'the baseline reported no profiles block' >&2; exit 3; }
         awk 'state == 0 { if ($0 ~ /^\[INFO\] --- dependency:3\.8\.1:list \(default-cli\) @ /) state = 1; next }
           state == 1 {
             if ($0 == "[INFO] ------------------------------------------------------------------------") { state = 2; exit }
-            if (substr($0, 1, 7) == "[INFO] ") print substr($0, 8); else if ($0 == "[INFO]") print ""; else { bad = 1; exit }
+            if (substr($0, 1, 7) == "[INFO] ") print substr($0, 8); else if ($0 == "[INFO]") print ""
+            else if (substr($0, 1, 10) != "[WARNING] ") { bad = 1; exit }
           }
           END { exit (state == 2 && !bad) ? 0 : 1 }' /tmp/disposition/baseline.log > "$LISTING/.baseline.partial" \
           || { echo 'the baseline listing is not a whole block of the log' >&2; exit 3; }
@@ -373,7 +408,7 @@ spec:
         # check refuses an effective POM that configures one
         # (resolution-narrowed).
         code=0
-        timeout -k 30 "$RESOLVE_TIMEOUT" mvn "${common[@]}" \
+        timeout -k 30 "$RESOLVE_TIMEOUT" "${maven[@]}" "${common[@]}" \
           -Dartifact= -Dverbose=false "-Doutput=$LISTING/.effective-pom.partial" \
           -Dclassifier= -Dtype= -DexcludeTransitive=false -DexcludeReactor=true -DincludeParents=false \
           -DincludeScope= -DexcludeScope= -DincludeGroupIds= -DexcludeGroupIds= -DincludeArtifactIds= \
@@ -419,10 +454,12 @@ spec:
         mv -f -- "$LISTING/.list.partial" "$LISTING/dependency-list.txt"
         mv -f -- "$LISTING/.tree.partial" "$LISTING/dependency-tree.txt"
         mv -f -- "$LISTING/.baseline.partial" "$LISTING/dependency-baseline.txt"
+        mv -f -- "$LISTING/.profiles.partial" "$LISTING/maven-profiles.txt"
         digest() { sha256sum < "$1" | cut -d' ' -f1; }
-        printf 'ai-sdlc-dependency-listing v3\nlist %s\ntree %s\npom %s\nbaseline %s\n' \
+        printf 'ai-sdlc-dependency-listing v4\nlist %s\ntree %s\npom %s\nbaseline %s\nprofiles %s\n' \
           "$(digest "$LISTING/dependency-list.txt")" "$(digest "$LISTING/dependency-tree.txt")" \
-          "$(digest "$LISTING/effective-pom.xml")" "$(digest "$LISTING/dependency-baseline.txt")" > "$LISTING/.complete.partial"
+          "$(digest "$LISTING/effective-pom.xml")" "$(digest "$LISTING/dependency-baseline.txt")" \
+          "$(digest "$LISTING/maven-profiles.txt")" > "$LISTING/.complete.partial"
         mv -f -- "$LISTING/.complete.partial" "$LISTING/complete"
         echo "Listing complete: $(grep -c '^   ' "$LISTING/dependency-list.txt" || true) artifact line(s)"
     - name: decide
@@ -453,6 +490,10 @@ spec:
           value: /listing
         - name: WORK
           value: /decide
+        # The module's POM and its parents are read where Maven read them: the
+        # checkout, the private local repository, then the cache.
+        - name: CACHE
+          value: $(workspaces.maven-cache.path)
       volumeMounts:
         - name: listing
           mountPath: /listing
@@ -481,7 +522,8 @@ spec:
         whole tree (transitive dependencies, BOM imports, parents, exclusions and every scope). Anything
         the check cannot prove ends as `undetermined`, never as not_affected: a failed or truncated
         resolution, a malformed listing, a configuration that narrows the listing (check_effective_pom), a
-        run whose overrides changed what resolves (check_baseline), a module mismatch, a version whose order against the fixed
+        run whose overrides changed what resolves (check_baseline), a profile the build environment decides
+        (check_profiles), a module mismatch, a version whose order against the fixed
         version depends on a qualifier or a separator (decide_version), an absent package next to a
         possible relocation or sibling (related_artifacts), or a package the issue names but no finding
         states (unchecked_packages). Relocations to unrelated names and shaded copies are invisible to a
@@ -519,6 +561,7 @@ spec:
         import json
         import os
         import re
+        import stat
         import sys
         import unicodedata
         import xml.etree.ElementTree as ElementTree
@@ -553,12 +596,37 @@ spec:
             'excludes', 'includes', 'outputType', 'scope', 'tokens', 'verbose',
         ))
         POM_NAMESPACE = 'http://maven.apache.org/POM/4.0.0'
+        # The profiles Maven reports for the project and its parents (check_profiles): the same help plugin's
+        # all-profiles goal, run in the baseline (no overrides).
+        PROFILES_RESOLVER = 'org.apache.maven.plugins:maven-help-plugin:3.6.0:all-profiles'
+        # Every property the task passes on Maven's command line, in either run (a test compares this set with
+        # the task's). A profile keyed on one of them is decided by the task, not by the repository.
+        TASK_PROPERTIES = frozenset((
+            'appendOutput', 'artifact', 'classifier', 'excludeArtifactIds', 'excludeClassifiers', 'excludeGroupIds',
+            'excludeReactor', 'excludes', 'excludeScope', 'excludeTransitive', 'excludeTypes', 'includeArtifactIds',
+            'includeClassifiers', 'includeGroupIds', 'includeParents', 'includes', 'includeScope', 'includeTypes',
+            'markersDirectory', 'maven.repo.local.tail', 'maven.repo.local.tail.ignoreAvailability', 'mdep.outputScope',
+            'mdep.prependGroupId', 'mdep.skip', 'output', 'outputAbsoluteArtifactFilename', 'outputEncoding', 'outputFile',
+            'outputType', 'overWriteIfNewer', 'overWriteReleases', 'overWriteSnapshots', 'scope', 'silent', 'skip', 'sort',
+            'tokens', 'type', 'verbose',
+        ))
+        # A property a profile may be keyed on: letters, digits and hyphens only. Every system property the JVM
+        # and the Maven launcher set has a dot or an underscore (java.version, os.name, user.home,
+        # maven.repo.local, guice_custom_class_loading; environment variables are env.NAME), as the pinned
+        # image's list shows (a test reads it from fixtures/vulnerability-intake/dependency-disposition/
+        # maven-system-properties.json). Such a name is set only by whoever builds (-Dnative), never by the
+        # environment, so the profile is inactive (or, with !, active) in the task and in a default build alike.
+        PROFILE_PROPERTY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,99}')
+        PROFILE_ID = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
 
         MAX_MARKER_BYTES = 4096
         MAX_BODY_BYTES = 256 * 1024
         MAX_LIST_BYTES = 2 * 1024 * 1024
         MAX_LIST_LINES = 20000
         MAX_POM_BYTES = 8 * 1024 * 1024  # a Quarkus module's effective POM is about 440 KB (its BOMs)
+        MAX_MODEL_BYTES = 1024 * 1024  # one raw POM of the module or a parent, as the maven step bounds the module's
+        MAX_MODELS = 16                # the module and its parents
+        MAX_PROFILES = 256
         MAX_PACKAGES = 16
         MAX_ADVISORIES = 32
         MAX_RESOLVED_SHOWN = 8
@@ -848,6 +916,7 @@ spec:
             'resolution-incomplete', # the listing may be cut off: no final newline, or no matching tree of the same run
             'resolution-narrowed',   # the effective POM configures a list or tree parameter of the dependency plugin
             'resolution-drift',      # a baseline resolution without the run's overrides resolved other artifacts
+            'resolution-profile-conditional',  # a profile of the module or a parent depends on the environment
             'module-mismatch',       # the listing was resolved for another module than the advisory names
             'version-order-unknown', # a resolved version cannot be ordered against the fixed version
             'related-package-present',  # a named package is absent but a possible relocation or sibling resolves
@@ -1230,6 +1299,222 @@ spec:
             return resolved
 
 
+
+        PROFILES_HEADER = re.compile(
+            rf'\[INFO\] Listing Profiles for Project: (?P<group>{TOKEN}):(?P<artifact>{TOKEN}):(?P<type>{TOKEN}):(?P<version>{TOKEN})')
+        PROFILE_LINE = re.compile(
+            r'  Profile Id: (?P<id>[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}) \(Active: (?:true|false), Source: (?P<source>pom|settings)\)')
+
+
+        def parse_reported_profiles(text, tree):
+            """The ids of the profiles Maven reported from the project and its parents (Source: pom), from
+            the all-profiles goal's block of the baseline log, bound to the tree's project. Any line that is
+            not one of the goal's own shapes refuses the block (resolution-malformed)."""
+            if text is None:
+                raise ListingError('resolution-too-large', 'the reported profiles exceed their bound')
+            if not isinstance(text, str) or not text:
+                raise ListingError('resolution-failed', 'no reported profiles')
+            root = TREE_ROOT.fullmatch(tree.split('\n', 1)[0])
+            headers, ids, none = 0, set(), False
+            for line in text.split('\n'):
+                header = PROFILES_HEADER.fullmatch(line)
+                profile = PROFILE_LINE.fullmatch(line)
+                if header:
+                    headers += 1
+                    if not root or header.groupdict() != root.groupdict():
+                        raise ListingError('resolution-malformed', 'the reported profiles are not the tree\'s project')
+                elif profile:
+                    if profile['source'] == 'pom':
+                        ids.add(profile['id'])
+                elif line == '[WARNING] No profiles detected!':
+                    none = True
+                elif line not in ('', '[INFO]', '[INFO] '):
+                    raise ListingError('resolution-malformed', 'the reported profiles hold a line all-profiles does not write')
+            if headers != 1 or (none and ids):
+                raise ListingError('resolution-malformed', 'the reported profiles are not one project\'s')
+            return ids
+
+
+        def _model(text):
+            if '<!DOCTYPE' in text or '<!ENTITY' in text:
+                raise ListingError('resolution-malformed', 'a POM of the model declares a document type')
+            try:
+                root = ElementTree.fromstring(text)
+            except ElementTree.ParseError:
+                raise ListingError('resolution-malformed', 'a POM of the model is not well-formed XML') from None
+            if root.tag not in ('{%s}project' % POM_NAMESPACE, 'project'):
+                raise ListingError('resolution-malformed', 'a POM of the model is not a project')
+            return root
+
+
+        def _model_parent(root):
+            """(group, artifact, version, relativePath) of the parent root declares, or None; relativePath
+            None means the repository only (an empty element)."""
+            parents = _children(root, 'parent')
+            if not parents:
+                return None
+            if len(parents) > 1:
+                raise ListingError('resolution-malformed', 'a POM of the model repeats an element')
+            parent = parents[0]
+            coordinates = tuple(_child_text(parent, name) for name in ('groupId', 'artifactId', 'version'))
+            if not all(isinstance(c, str) and COORDINATE.fullmatch(c) for c in coordinates):
+                # Ranges, properties (${revision}) and missing parts are not resolved here: refused.
+                raise ListingError('resolution-malformed', 'a parent is not plain group:artifact:version')
+            relative = _child_text(parent, 'relativePath', '../pom.xml')
+            return (*coordinates, relative or None)
+
+
+        def _model_coordinates(root):
+            parent = _model_parent(root)
+            return (_child_text(root, 'groupId', parent and parent[0]), _child_text(root, 'artifactId'),
+                    _child_text(root, 'version', parent and parent[2]))
+
+
+        def _read_model(path):
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+            with os.fdopen(os.open(path, flags), 'rb') as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise ListingError('resolution-malformed', 'a POM of the model is not a regular file')
+                data = handle.read(MAX_MODEL_BYTES + 1)
+            if len(data) > MAX_MODEL_BYTES:
+                raise ListingError('resolution-too-large', 'a POM of the model exceeds its bound')
+            try:
+                return data.decode('utf-8')
+            except UnicodeDecodeError:
+                raise ListingError('resolution-malformed', 'a POM of the model is not UTF-8') from None
+
+
+        def _checkout_model(checkout, relative):
+            """The text of checkout/relative (a POM, or a directory's pom.xml), '' when there is none. Every
+            component must be a real directory or file, never a symbolic link."""
+            current = checkout
+            parts = [part for part in relative.split('/') if part not in ('', '.')]
+            for index, part in enumerate(parts + ['pom.xml']):
+                if index == len(parts) and not os.path.isdir(current):
+                    break
+                if part == '..':
+                    raise ListingError('resolution-malformed', 'a parent path climbs out of the checkout')
+                current = os.path.join(current, part)
+                try:
+                    mode = os.lstat(current).st_mode
+                except FileNotFoundError:
+                    return ''
+                if stat.S_ISLNK(mode):
+                    raise ListingError('resolution-malformed', 'a parent path crosses a symbolic link')
+            return _read_model(current)
+
+
+        def read_models(checkout, module, repositories):
+            """The module's POM and every parent POM, in order, as Maven 3.9 finds them: a parent from its
+            relativePath in the checkout (default ../pom.xml) when that file has the parent's coordinates,
+            otherwise from the first local repository that holds it (the private one, then the cache); a
+            parent fetched from a repository has its own parent from a repository too. A list of
+            {'source', 'coordinates', 'text'}; ListingError when the chain cannot be read as Maven did."""
+            checkout = os.path.realpath(checkout)
+            location = '' if module == '.' else module
+            text = _checkout_model(checkout, location)
+            if not text:
+                raise ListingError('resolution-failed', 'the module has no POM')
+            models, seen = [], set()
+            while True:
+                root = _model(text)
+                coordinates = _model_coordinates(root)
+                if coordinates in seen or len(models) >= MAX_MODELS:
+                    raise ListingError('resolution-malformed', 'the parent chain is cyclic or too long')
+                seen.add(coordinates)
+                models.append({'source': 'checkout' if location is not None else 'repository',
+                               'coordinates': ':'.join(c or '' for c in coordinates), 'text': text})
+                parent = _model_parent(root)
+                if parent is None:
+                    return models
+                group, artifact, version, relative = parent
+                text = ''
+                if location is not None and relative is not None:
+                    candidate = os.path.normpath(os.path.join(location or '.', relative))
+                    if candidate == '..' or candidate.startswith('../') or os.path.isabs(candidate):
+                        # Outside the checkout: Maven would read a file there; none may exist.
+                        if os.path.lexists(os.path.join(checkout, candidate)):
+                            raise ListingError('resolution-malformed', 'a parent path climbs out of the checkout')
+                    else:
+                        text = _checkout_model(checkout, candidate)
+                        if text and _model_coordinates(_model(text)) != (group, artifact, version):
+                            text = ''  # another project: Maven falls back to the repository
+                        if text:
+                            if not os.path.isdir(os.path.join(checkout, candidate)):
+                                candidate = os.path.dirname(candidate)
+                            location = '' if candidate in ('', '.') else candidate
+                if not text:
+                    location = None
+                    for repository in repositories:
+                        path = os.path.join(repository, *group.split('.'), artifact, version, f'{artifact}-{version}.pom')
+                        try:
+                            text = _read_model(path)
+                            break
+                        except FileNotFoundError:
+                            continue
+                    if not text:
+                        raise ListingError('resolution-malformed', 'a parent POM is in no local repository')
+
+
+        def check_profiles(models, reported, tree):
+            """ListingError unless no profile of the module or a parent depends on the build environment, and
+            the walked chain has exactly the profiles Maven reported for the project.
+
+            The task and a default build share no environment: the JDK, the OS, files (user.home), the
+            environment variables and the properties the task sets differ. A profile activated by jdk, os,
+            file, an env.* or dotted (system) property, or a property the task passes is therefore refused
+            (resolution-profile-conditional), active or not, in a parent fetched from the repository too
+            (the child's effective POM never shows a parent's profiles). Allowed: activeByDefault, and a plain
+            undotted property the build passes itself (-Dnative), which neither the task nor a default build
+            sets. The disposition holds for the default-profile build: profiles reachable only by -P or by such
+            a property are listed in the evidence. models is read_models' list, or the ListingError it
+            raised."""
+            if isinstance(models, ListingError):
+                raise models
+            if not models:
+                raise ListingError('resolution-failed', 'no POM of the model')
+            reported_ids = parse_reported_profiles(reported, tree)
+            walked, explicit, keyed, count = set(), set(), set(), 0
+            for model in models:
+                for profiles in _children(_model(model['text']), 'profiles'):
+                    for profile in _children(profiles, 'profile'):
+                        count += 1
+                        if count > MAX_PROFILES:
+                            raise ListingError('resolution-too-large', 'the model has too many profiles')
+                        profile_id = _child_text(profile, 'id', 'default')
+                        if not PROFILE_ID.fullmatch(profile_id):
+                            raise ListingError('resolution-malformed', 'a profile id is not plain')
+                        walked.add(profile_id)
+                        activations = _children(profile, 'activation')
+                        if len(activations) > 1:
+                            raise ListingError('resolution-malformed', 'a profile repeats its activation')
+                        by_default, prop = False, None
+                        for condition in (activations[0] if activations else ()):
+                            name = _local(condition.tag)
+                            if name == 'activeByDefault' and (condition.text or '').strip() in ('true', 'false'):
+                                by_default = by_default or condition.text.strip() == 'true'
+                                continue
+                            if name != 'property' or prop is not None:
+                                raise ListingError('resolution-profile-conditional',
+                                                   'a profile is activated by the build environment')
+                            key = _child_text(condition, 'name') or ''
+                            plain = key[1:] if key.startswith('!') else key
+                            if (not PROFILE_PROPERTY.fullmatch(plain) or plain in TASK_PROPERTIES
+                                    or any(_local(c.tag) not in ('name', 'value') for c in condition)):
+                                raise ListingError('resolution-profile-conditional',
+                                                   'a profile is keyed on a property the environment or the task sets')
+                            prop = plain
+                        if prop is not None:
+                            keyed.add(f'{profile_id}:{prop}')
+                        elif not by_default:
+                            explicit.add(profile_id)
+            if walked != reported_ids:
+                raise ListingError('resolution-malformed', 'the walked parent chain has other profiles than Maven reported')
+            return {'models': [{'source': m['source'], 'coordinates': m['coordinates'], 'sha256': _digest(m['text'])}
+                               for m in models],
+                    'explicitOnly': sorted(explicit), 'propertyKeyed': sorted(keyed)}
+
+
         # -- Version order ---------------------------------------------------------------------------------
 
         def _split(version):
@@ -1324,7 +1609,7 @@ spec:
 
 
         def decide(advisory, source, listing, *, repository, revision, module, unchecked, tree, effective_pom, baseline,
-                   resolver_exit=0):
+                   models, profiles, resolver_exit=0):
             """The disposition record of advisory against the resolved listing of module at revision.
 
             resolver_exit is the resolver's exit code: anything but 0 is undetermined. The listing must
@@ -1336,6 +1621,9 @@ spec:
             which check_effective_pom binds to the tree's project and refuses when it configures a list or
             tree parameter of the dependency plugin. baseline is required: the list goal's output of a run
             with none of the overrides, which check_baseline compares with the listing (resolution-drift).
+            models (read_models' chain of the module's and its parents' POMs, or the ListingError it raised)
+            and profiles (the baseline's all-profiles block) are required: check_profiles refuses a profile
+            the build environment decides (resolution-profile-conditional).
             unchecked is required (no default, so an embedder cannot forget it): the
             packages the issue names that the advisory does not check (unchecked_packages); any makes the
             result undetermined. The record holds only validated tokens and
@@ -1358,7 +1646,9 @@ spec:
                                      'artifacts': None, 'sha256': None,
                                      'crossCheck': {'tool': TREE_RESOLVER, 'artifacts': None, 'sha256': None},
                                      'effectivePom': {'tool': EFFECTIVE_POM_RESOLVER, 'sha256': None},
-                                     'baseline': {'tool': RESOLVER, 'overrides': False, 'artifacts': None, 'sha256': None}}}
+                                     'baseline': {'tool': RESOLVER, 'overrides': False, 'artifacts': None, 'sha256': None},
+                                     'profiles': {'tool': PROFILES_RESOLVER, 'scope': 'default-profile-build', 'models': None,
+                                                  'explicitOnly': None, 'propertyKeyed': None, 'sha256': None}}}
             try:
                 if module != advisory['module']:
                     raise ListingError('module-mismatch', 'the listing was resolved for another module')
@@ -1373,6 +1663,7 @@ spec:
                 tree_keys = check_complete(listing, artifacts, tree)
                 check_effective_pom(effective_pom, tree)
                 baseline_artifacts = check_baseline(baseline, artifacts)
+                profile_evidence = check_profiles(models, profiles, tree)
                 if unchecked:
                     raise ListingError('unchecked-package', 'the issue names a package the advisory does not check')
             except ListingError as error:
@@ -1383,6 +1674,7 @@ spec:
             record['resolution']['crossCheck'].update(artifacts=len(tree_keys), sha256=_digest(tree))
             record['resolution']['effectivePom']['sha256'] = _digest(effective_pom)
             record['resolution']['baseline'].update(artifacts=len(baseline_artifacts), sha256=_digest(baseline))
+            record['resolution']['profiles'].update(profile_evidence, sha256=_digest(profiles))
             for package in advisory['packages']:
                 group, artifact = package['coordinates'].split(':')
                 found = sorted({(a['version'], a['scope'], a['type'], a['classifier']) for a in artifacts
@@ -1589,6 +1881,12 @@ spec:
             check.add_argument('--baseline-list', required=True,
                                help='maven-dependency-plugin list output of a run without any override, refused '
                                     '(resolution-drift) when it resolved other artifacts')
+            check.add_argument('--reported-profiles', required=True,
+                               help='maven-help-plugin all-profiles block of the baseline run, which the walked parent '
+                                    'chain must match')
+            check.add_argument('--checkout', required=True, help='the checkout root the module and local parents are read from')
+            check.add_argument('--local-repository', action='append', required=True,
+                               help='a local repository parent POMs are read from, in Maven\'s order (repeatable)')
             check.add_argument('--resolver-exit', type=int, default=0, help="the resolver's exit code")
             check.add_argument('--module', required=True, help='the module the listing was resolved for')
             check.add_argument('--repository', required=True)
@@ -1605,15 +1903,23 @@ spec:
                 if found is None:
                     print('the issue names no dependency advisory', file=sys.stderr)
                     return 3
-                listing, tree, effective_pom, baseline = '', '', '', ''
+                listing, tree, effective_pom, baseline, profiles, models = '', '', '', '', '', []
                 if args.resolver_exit == 0:
                     # Missing or empty: resolution-failed; oversized: resolution-too-large.
                     listing = _resolver_output(args.dependency_list)
                     tree = _resolver_output(args.dependency_tree)
                     effective_pom = _resolver_output(args.effective_pom, MAX_POM_BYTES)
                     baseline = _resolver_output(args.baseline_list)
+                    profiles = _resolver_output(args.reported_profiles)
+                    if valid_module(args.module):
+                        try:
+                            models = read_models(args.checkout, args.module, args.local_repository)
+                        except ListingError as error:
+                            models = error
+                        except OSError:
+                            models = ListingError('resolution-malformed', 'a POM of the model cannot be read')
                 record = decide(found, source, listing, repository=args.repository, revision=args.revision, tree=tree,
-                                effective_pom=effective_pom, baseline=baseline,
+                                effective_pom=effective_pom, baseline=baseline, models=models, profiles=profiles,
                                 module=args.module, resolver_exit=args.resolver_exit, unchecked=unchecked_packages(body, found))
                 vex = vex_document(record, args.timestamp)
                 comment = render_comment(record)
@@ -1685,21 +1991,21 @@ spec:
                 handle.write(data)
 
         FILES = {'list': 'dependency-list.txt', 'tree': 'dependency-tree.txt', 'pom': 'effective-pom.xml',
-                 'baseline': 'dependency-baseline.txt'}
+                 'baseline': 'dependency-baseline.txt', 'profiles': 'maven-profiles.txt'}
 
         def verified():
-            # The listing, tree and effective POM as the maven step renamed them,
+            # The five outputs as the maven step renamed them,
             # only when its sentinel names their exact digests (of the whole
             # file). An oversized file is handed over cut just past its bound,
             # which the check records as resolution-too-large.
             sentinel = read(os.path.join(listing, 'complete'), 512).decode('ascii', 'replace')
-            match = re.fullmatch('ai-sdlc-dependency-listing v3\nlist ([0-9a-f]{64})\ntree ([0-9a-f]{64})\n'
-                                 'pom ([0-9a-f]{64})\nbaseline ([0-9a-f]{64})\n', sentinel)
+            match = re.fullmatch('ai-sdlc-dependency-listing v4\nlist ([0-9a-f]{64})\ntree ([0-9a-f]{64})\n'
+                                 'pom ([0-9a-f]{64})\nbaseline ([0-9a-f]{64})\nprofiles ([0-9a-f]{64})\n', sentinel)
             if not match:
                 return None
             files = {}
             for name, digest, bound in (('list', match[1], MAX_LIST), ('tree', match[2], MAX_LIST), ('pom', match[3], MAX_POM),
-                                        ('baseline', match[4], MAX_LIST)):
+                                        ('baseline', match[4], MAX_LIST), ('profiles', match[5], MAX_LIST)):
                 data, whole = read_hashed(os.path.join(listing, FILES[name]), bound + 1)
                 if whole != digest:
                     return None
@@ -1741,7 +2047,10 @@ spec:
                     [sys.executable, '-I', os.path.join(work, 'vuln_disposition.py'), 'decide',
                      '--issue', os.path.join(work, 'issue.md'), '--dependency-list', paths['list'],
                      '--dependency-tree', paths['tree'], '--effective-pom', paths['pom'],
-                     '--baseline-list', paths['baseline'], '--resolver-exit', str(summary['mavenExitCode']),
+                     '--baseline-list', paths['baseline'], '--reported-profiles', paths['profiles'],
+                     '--checkout', env['SOURCE'], '--local-repository', os.path.join(env['HOME'], 'repository'),
+                     '--local-repository', os.path.join(env['CACHE'], 'repository'),
+                     '--resolver-exit', str(summary['mavenExitCode']),
                      '--module', env['MODULE'], '--repository', env['REPOSITORY'], '--revision', env['REVISION'],
                      '--timestamp', env['TIMESTAMP'], '--out', output],
                     capture_output=True, text=True, timeout=180)

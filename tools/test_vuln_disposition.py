@@ -11,13 +11,22 @@ Fixtures (tools/fixtures/vulnerability-intake/dependency-disposition/):
 - rest-villains-cc84539e.effective-pom.xml: the `maven-help-plugin:3.6.0:effective-pom` output of the
   same run, in the catalog's pinned Maven image (the checkout at /workspace/source/source);
 - maven-plugin-parameters.json: the editable parameters of the goals the catalog task runs, read from
-  each plugin jar's descriptor (META-INF/maven/plugin.xml).
+  each plugin jar's descriptor (META-INF/maven/plugin.xml);
+- rest-villains-cc84539e.pom: rest-villains' own pom.xml at cc84539e (no parent; profiles native and
+  it-coverage, keyed on plain properties), named so that no tool takes it for a project;
+- rest-villains-cc84539e.profiles: the `maven-help-plugin:3.6.0:all-profiles` block of the baseline
+  log for that module, in the catalog's pinned Maven image;
+- maven-system-properties.json: the names of the system properties a Maven run in that image has
+  (`maven-help-plugin:3.6.0:system`, names only).
 No test touches the network.
 """
+import atexit
 import contextlib
 import io
 import json
+import os
 import re
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -52,6 +61,41 @@ def effective_pom():
     return (FIXTURES / 'rest-villains-cc84539e.effective-pom.xml').read_text()
 
 
+def module_pom():
+    """rest-villains' own pom.xml at cc84539e."""
+    return (FIXTURES / 'rest-villains-cc84539e.pom').read_text()
+
+
+def reported_profiles():
+    """The all-profiles block of the baseline log of rest-villains (native and it-coverage)."""
+    return (FIXTURES / 'rest-villains-cc84539e.profiles').read_text()
+
+
+def models(text=None, coordinates='io.quarkus.sample.super-heroes:rest-villains:1.0'):
+    return [{'source': 'checkout', 'coordinates': coordinates, 'text': module_pom() if text is None else text}]
+
+
+def chain():
+    """The model chain and reported profiles of the fixture run, for direct decide() calls."""
+    return {'models': models(), 'profiles': reported_profiles()}
+
+
+def raw_pom(coordinates='org.example:root:1', profiles='', parent=''):
+    """A raw POM (group:artifact:version) with a parent element and profiles inside <project>."""
+    group, artifact, version = coordinates.split(':')
+    return (f'<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>{parent}'
+            f'<groupId>{group}</groupId><artifactId>{artifact}</artifactId><version>{version}</version>'
+            f'<profiles>{profiles}</profiles></project>\n')
+
+
+def reported(root='org.example:root:jar:1', ids=(), settings=()):
+    """An all-profiles block as the goal logs it, before the next goal."""
+    lines = ([] if ids or settings else ['[WARNING] No profiles detected!']) + [f'[INFO] Listing Profiles for Project: {root}']
+    lines += [f'  Profile Id: {i} (Active: false, Source: pom)' for i in ids]
+    lines += [f'  Profile Id: {i} (Active: true, Source: settings)' for i in settings]
+    return '\n'.join(lines) + '\n\n[INFO] \n'
+
+
 def pom(build='', coordinates='org.example:root:jar:1', namespace=True, extra=''):
     """A minimal effective POM of the project coordinates (group:artifact:packaging:version) with build
     and extra inside <project>."""
@@ -78,7 +122,8 @@ def tree_of(text):
     return '\n'.join(lines) + '\n'
 
 
-def run(number_or_body, text=None, module='rest-villains', exit_code=0, tree_text=None, pom_text=None, baseline=None):
+def run(number_or_body, text=None, module='rest-villains', exit_code=0, tree_text=None, pom_text=None, baseline=None,
+        model=None, profiles=None):
     """decide() on an issue; the tree defaults to the fixture's for the fixture listing and to a
     matching flat tree for any other listing, and the effective POM to the fixture's for the fixture
     tree and to a plain one of the tree's project otherwise, so a test changes only what it means to
@@ -93,8 +138,15 @@ def run(number_or_body, text=None, module='rest-villains', exit_code=0, tree_tex
         pom_text = (effective_pom() if tree_text == tree() else
                     pom(coordinates=root) if disposition.TREE_ROOT.fullmatch(root) else pom())
     baseline = text if baseline is None else baseline
+    if model is None or profiles is None:
+        root = tree_text.split('\n', 1)[0] if isinstance(tree_text, str) else ''
+        root = root if disposition.TREE_ROOT.fullmatch(root) else 'org.example:root:jar:1'
+        group, artifact, _, version = root.split(':')
+        fixture = tree_text == tree()
+        model = model if model is not None else models() if fixture else models(raw_pom(f'{group}:{artifact}:{version}'))
+        profiles = profiles if profiles is not None else reported_profiles() if fixture else reported(root)
     return disposition.decide(advisory, source, text, repository=REPO, revision=SHA, tree=tree_text, effective_pom=pom_text,
-                              baseline=baseline,
+                              baseline=baseline, models=model, profiles=profiles,
                               module=module, resolver_exit=exit_code, unchecked=disposition.unchecked_packages(issue, advisory))
 
 
@@ -365,29 +417,35 @@ class EvidenceTests(unittest.TestCase):
         advisory, source = disposition.parse_advisory(body(124))
         for kwargs in ({'repository': 'not a repo'}, {'revision': 'cc84539e'}, {'module': '/abs'}):
             args = dict(dict(repository=REPO, revision=SHA, module='rest-villains', unchecked=[], tree=tree(),
-                             effective_pom=effective_pom(), baseline=listing()), **kwargs)
+                             effective_pom=effective_pom(), baseline=listing(), **chain()), **kwargs)
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(disposition.AdvisoryError):
                     disposition.decide(advisory, source, listing(), **args)
         # unchecked has no default: an embedder must pass unchecked_packages' result.
         with self.assertRaises(TypeError):
             disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', tree=tree(),
-                               effective_pom=effective_pom(), baseline=listing())
+                               effective_pom=effective_pom(), baseline=listing(), **chain())
         with self.assertRaises(disposition.AdvisoryError):
             disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=None,
-                               tree=tree(), effective_pom=effective_pom(), baseline=listing())
+                               tree=tree(), effective_pom=effective_pom(), baseline=listing(), **chain())
         # Nor has the tree: no embedder can decide a listing without its cut-off check (#1732 stage 2).
         with self.assertRaises(TypeError):
             disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=[],
-                               effective_pom=effective_pom(), baseline=listing())
+                               effective_pom=effective_pom(), baseline=listing(), **chain())
         # Nor has the baseline: none can skip the drift check.
         with self.assertRaises(TypeError):
             disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=[],
-                               tree=tree(), effective_pom=effective_pom())
+                               tree=tree(), effective_pom=effective_pom(), **chain())
+        # Nor have the model chain and the reported profiles: none can skip the profile check.
+        for missing in ('models', 'profiles'):
+            with self.subTest(missing=missing), self.assertRaises(TypeError):
+                disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains',
+                                   unchecked=[], tree=tree(), effective_pom=effective_pom(), baseline=listing(),
+                                   **{k: v for k, v in chain().items() if k != missing})
         # Nor has the effective POM: none can skip the configuration check.
         with self.assertRaises(TypeError):
             disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=[],
-                               tree=tree(), baseline=listing())
+                               tree=tree(), baseline=listing(), **chain())
 
 
 MAVEN_ORDER = FIXTURES / 'maven-version-order.tsv'
@@ -867,7 +925,7 @@ class ListingIntegrityTests(unittest.TestCase):
         # None in run() means "pick the matching tree", so pass None to decide() directly.
         advisory, source = disposition.parse_advisory(body(124))
         record = disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains',
-                                    unchecked=[], tree=None, effective_pom=effective_pom(), baseline=listing())
+                                    unchecked=[], tree=None, effective_pom=effective_pom(), baseline=listing(), **chain())
         self.assertUndetermined(record, 'resolution-too-large')
         self.assertUndetermined(run(124, tree_text=tree() * 60), 'resolution-too-large')
 
@@ -1010,6 +1068,20 @@ class ListingIntegrityTests(unittest.TestCase):
             self.assertEqual((code, json.loads(out)['reason']), (0, 'resolution-failed'))
 
 
+_CHECKOUT = []
+
+
+def fixture_checkout():
+    """A checkout holding rest-villains/pom.xml (the fixture), made once per test run."""
+    if not _CHECKOUT:
+        directory = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, directory, True)
+        os.makedirs(directory + '/rest-villains')
+        shutil.copyfile(FIXTURES / 'rest-villains-cc84539e.pom', directory + '/rest-villains/pom.xml')
+        _CHECKOUT.append(directory)
+    return _CHECKOUT[0]
+
+
 class CommandLineTests(unittest.TestCase):
     def cli(self, *argv):
         # A decide call that names no tree gets the fixture's, the tree of the listing fixture's run;
@@ -1022,7 +1094,13 @@ class CommandLineTests(unittest.TestCase):
         # And the baseline: the listing of the same project without overrides (BaselineTests).
         if argv and argv[0] == 'decide' and '--baseline-list' not in argv and '--no-baseline' not in argv:
             argv = argv + ('--baseline-list', str(FIXTURES / 'rest-villains-cc84539e.list'))
-        argv = tuple(a for a in argv if a not in ('--no-tree', '--no-pom', '--no-baseline'))
+        # And the profile check's inputs: the reported profiles and a checkout holding the module's POM
+        # (ProfileTests).
+        if argv and argv[0] == 'decide' and '--reported-profiles' not in argv and '--no-profiles' not in argv:
+            argv = argv + ('--reported-profiles', str(FIXTURES / 'rest-villains-cc84539e.profiles'))
+        if argv and argv[0] == 'decide' and '--checkout' not in argv:
+            argv = argv + ('--checkout', fixture_checkout(), '--local-repository', fixture_checkout() + '/no-repository')
+        argv = tuple(a for a in argv if a not in ('--no-tree', '--no-pom', '--no-baseline', '--no-profiles'))
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = disposition.main(list(argv))
@@ -1233,7 +1311,7 @@ class EffectivePomTests(unittest.TestCase):
                 self.assertUndetermined(run(124, text, pom_text=pom_text), reason)
         advisory, source = disposition.parse_advisory(body(124))
         record = disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains',
-                                    unchecked=[], tree=tree(), effective_pom=None, baseline=listing())
+                                    unchecked=[], tree=tree(), effective_pom=None, baseline=listing(), **chain())
         self.assertUndetermined(record, 'resolution-too-large')
         # The tree's cut-off check comes first, and a narrowing configuration never hides a cut-off.
         self.assertEqual(run(124, tree_text='', pom_text='')['reason'], 'resolution-incomplete')
@@ -1310,7 +1388,7 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(run(124, baseline='')['reason'], 'resolution-failed')
         advisory, source = disposition.parse_advisory(body(124))
         record = disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains',
-                                    unchecked=[], tree=tree(), effective_pom=effective_pom(), baseline=None)
+                                    unchecked=[], tree=tree(), effective_pom=effective_pom(), baseline=None, **chain())
         self.assertEqual(record['reason'], 'resolution-too-large')
         # The listing's own checks come first: a cut-off listing is never reported as drift.
         self.assertEqual(run(124, tree_text='', baseline='')['reason'], 'resolution-incomplete')
@@ -1331,6 +1409,280 @@ class BaselineTests(unittest.TestCase):
                                  (drift, 'resolution-drift'), (FIXTURES / 'rest-villains-cc84539e.list', None)):
                 code, out, _ = CommandLineTests.cli(self, 'decide', '--baseline-list', str(path), *args)
                 self.assertEqual((code, json.loads(out)['reason']), (0, reason), path.name)
+
+
+def profile(activation='', ident='p'):
+    return f'<profile><id>{ident}</id>{activation}</profile>'
+
+
+class ProfileTests(unittest.TestCase):
+    """#1732 stage 2 second delta audit: a profile keyed on what both task runs share but a default build
+    does not (-Dmaven.repo.local, a step environment variable, the image's JDK, a file under user.home)
+    hid a dependency in both runs alike, so the drift check could not see it. Every profile of the module
+    and its parents that the build environment decides is refused."""
+
+    ROOT = 'org.example:root:jar:1'
+    cli = CommandLineTests.cli
+
+    def decide(self, chain_models, ids=None, settings=()):
+        listed = disposition.parse_listing(listing())
+        text = ''.join(f"   {a['group']}:{a['artifact']}:{a['type']}:{a['version']}:{a['scope']}\n" for a in listed[:3])
+        text = 'The following files have been resolved:\n' + text + '\n'
+        if ids is None:
+            ids = sorted({i for m in chain_models for i in re.findall(r'<id>([^<]*)</id>', m['text'])})
+        return run(124, text, model=chain_models, profiles=reported(self.ROOT, ids, settings))
+
+    def assertOutcome(self, record, reason):
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', reason), record['reason'])
+        self.assertIsNone(record['resolution']['profiles']['sha256'])
+
+    def test_rest_villains_profiles_are_decided_and_recorded(self):
+        record = run(124)
+        self.assertEqual((record['outcome'], record['justification']), ('not_affected', 'component_not_present'))
+        evidence = record['resolution']['profiles']
+        self.assertEqual(evidence['tool'], 'org.apache.maven.plugins:maven-help-plugin:3.6.0:all-profiles')
+        self.assertEqual(evidence['scope'], 'default-profile-build')
+        self.assertEqual(evidence['propertyKeyed'], ['it-coverage:it-coverage', 'native:native'])
+        self.assertEqual(evidence['explicitOnly'], [])
+        self.assertEqual(evidence['models'], [{'source': 'checkout',
+                                               'coordinates': 'io.quarkus.sample.super-heroes:rest-villains:1.0',
+                                               'sha256': disposition._digest(module_pom())}])
+        self.assertEqual(evidence['sha256'], disposition._digest(reported_profiles()))
+        self.assertEqual(run(125)['justification'], 'vulnerable_code_not_present')
+
+    def test_a_profile_the_environment_decides_is_refused_in_the_module_or_any_parent(self):
+        conditions = {
+            'jdk': '<jdk>[11,25)</jdk>', 'os': '<os><family>unix</family></os>',
+            'file exists': '<file><exists>${user.home}/.m2</exists></file>', 'file missing': '<file><missing>x</missing></file>',
+            'env': '<property><name>env.LISTING</name></property>', 'not env': '<property><name>!env.LISTING</name></property>',
+            'local repository': '<property><name>!maven.repo.local</name></property>',
+            'tail': '<property><name>maven.repo.local.tail</name></property>',
+            'system': '<property><name>java.version</name><value>25</value></property>',
+            'underscore': '<property><name>!guice_custom_class_loading</name></property>',
+            'task absence': '<property><name>!excludeReactor</name></property>',
+            'task value': '<property><name>scope</name><value>test</value></property>',
+            'task dotted': '<property><name>!mdep.skip</name></property>',
+            'interpolated': '<property><name>${x}</name></property>', 'no name': '<property><value>x</value></property>',
+            'two properties': '<property><name>a</name></property><property><name>b</name></property>',
+            'unknown property child': '<property><name>a</name><other/></property>',
+            'packaging (Maven 4)': '<packaging>jar</packaging>', 'condition (Maven 4)': '<condition>true</condition>',
+            'activeByDefault not boolean': '<activeByDefault>yes</activeByDefault>',
+            'with activeByDefault': '<activeByDefault>true</activeByDefault><jdk>25</jdk>',
+        }
+        parent = '<parent><groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version></parent>'
+        for name, condition in conditions.items():
+            activation = profile(f'<activation>{condition}</activation>')
+            with self.subTest(name=name, where='module'):
+                self.assertOutcome(self.decide(models(raw_pom(profiles=activation), 'org.example:root:1')),
+                                   'resolution-profile-conditional')
+            with self.subTest(name=name, where='parent'):
+                chain_models = [{'source': 'checkout', 'coordinates': 'org.example:root:1', 'text': raw_pom(parent=parent)},
+                                {'source': 'repository', 'coordinates': 'org.example:parent:1',
+                                 'text': raw_pom('org.example:parent:1', profiles=activation)}]
+                self.assertOutcome(self.decide(chain_models), 'resolution-profile-conditional')
+
+    def test_profiles_a_default_build_and_the_task_decide_alike_are_allowed_and_listed(self):
+        profiles = (profile('<activation><activeByDefault>true</activeByDefault></activation>', 'on')
+                    + profile('<activation><property><name>native</name></property></activation>', 'native')
+                    + profile('<activation><property><name>!skip-it</name></property></activation>', 'it')
+                    + profile('<activation><property><name>release</name><value>true</value></property></activation>', 'rel')
+                    + profile('', 'production') + profile('<activation><activeByDefault>false</activeByDefault></activation>', 'off'))
+        record = self.decide(models(raw_pom(profiles=profiles), 'org.example:root:1'))
+        self.assertEqual(record['outcome'], 'not_affected', record['reason'])
+        evidence = record['resolution']['profiles']
+        self.assertEqual(evidence['propertyKeyed'], ['it:skip-it', 'native:native', 'rel:release'])
+        self.assertEqual(evidence['explicitOnly'], ['off', 'production'])
+
+    def test_every_system_property_of_the_pinned_image_is_refused(self):
+        names = json.loads((FIXTURES / 'maven-system-properties.json').read_text())['names']
+        self.assertIn('java.version', names)
+        self.assertIn('guice_custom_class_loading', names)
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIsNone(disposition.PROFILE_PROPERTY.fullmatch(name))
+        for name in ('native', 'it-coverage', 'skipTests', 'quick'):
+            self.assertIsNotNone(disposition.PROFILE_PROPERTY.fullmatch(name), name)
+
+    def test_the_walked_chain_must_have_the_profiles_maven_reported(self):
+        chain_models = models(raw_pom(profiles=profile('', 'a') + profile('', 'b')), 'org.example:root:1')
+        self.assertEqual(self.decide(chain_models)['outcome'], 'not_affected')
+        self.assertEqual(self.decide(chain_models, settings=('mirror',))['outcome'], 'not_affected', 'settings profiles')
+        for ids in (['a'], ['a', 'b', 'hidden-parent-profile'], []):
+            with self.subTest(ids=ids):
+                self.assertOutcome(self.decide(chain_models, ids=ids), 'resolution-malformed')
+
+    def test_the_reported_profiles_are_read_strictly(self):
+        good = reported(self.ROOT, ['a'])
+        cases = {
+            'another project': reported('org.example:other:jar:1', ['a']),
+            'two headers': good + '[INFO] Listing Profiles for Project: org.example:root:jar:1\n',
+            'no header': '  Profile Id: a (Active: false, Source: pom)\n',
+            'foreign line': good + '[INFO]    org.yaml:snakeyaml:jar:2.6:test\n',
+            'a warning': good + '[WARNING] something\n',
+            'none and some': '[WARNING] No profiles detected!\n' + good,
+            'odd source': good.replace('Source: pom', 'Source: external'),
+            'odd id': good.replace('Profile Id: a', 'Profile Id: a b'),
+        }
+        chain_models = models(raw_pom(profiles=profile('', 'a')), 'org.example:root:1')
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                self.assertOutcome(self._with_profiles(chain_models, text), 'resolution-malformed')
+        self.assertOutcome(self._with_profiles(chain_models, ''), 'resolution-failed')
+        self.assertOutcome(self._with_profiles(chain_models, None), 'resolution-too-large')
+
+    def _with_profiles(self, chain_models, text):
+        listed = 'The following files have been resolved:\n   org.example:a:jar:1:compile\n\n'
+        advisory, source = disposition.parse_advisory(body(124))
+        return disposition.decide(advisory, source, listed, repository=REPO, revision=SHA, module='rest-villains',
+                                  unchecked=[], tree=tree_of(listed), effective_pom=pom(), baseline=listed,
+                                  models=chain_models, profiles=text)
+
+    def test_a_chain_that_could_not_be_read_is_never_decided(self):
+        self.assertOutcome(run(124, model=disposition.ListingError('resolution-malformed', 'x')), 'resolution-malformed')
+        self.assertOutcome(run(124, model=[]), 'resolution-failed')
+        many = profile('', 'p') * (disposition.MAX_PROFILES + 1)
+        self.assertOutcome(self.decide(models(raw_pom(profiles=many), 'org.example:root:1'), ids=['p']), 'resolution-too-large')
+        for text in ('<!DOCTYPE project [<!ENTITY a "b">]><project/>', '<project', '<other/>'):
+            with self.subTest(text=text):
+                self.assertOutcome(self.decide(models(text), ids=[]), 'resolution-malformed')
+        bad_id = raw_pom(profiles='<profile><id>a b</id></profile>')
+        self.assertOutcome(self.decide(models(bad_id), ids=[]), 'resolution-malformed')
+        twice = raw_pom(profiles='<profile><id>a</id><activation/><activation/></profile>')
+        self.assertOutcome(self.decide(models(twice)), 'resolution-malformed')
+
+    def test_the_cli_reads_the_chain_and_records_its_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, out, _ = CommandLineTests.decide(self, directory + '/out', 124)
+            self.assertEqual((code, json.loads(out)['outcome']), (0, 'not_affected'))
+            checkout = directory + '/checkout'
+            os.makedirs(checkout + '/rest-villains')
+            Path(checkout, 'rest-villains/pom.xml').write_text(
+                module_pom().replace('<id>native</id>', '<id>native</id><activation><jdk>25</jdk></activation>', 1)
+                .replace('<activation>\n        <property>\n          <name>native</name>\n        </property>\n      </activation>', ''))
+            code, out, _ = CommandLineTests.decide(self, directory + '/out', 124, '--checkout', checkout,
+                                                   '--local-repository', directory)
+            self.assertEqual((code, json.loads(out)['reason']), (0, 'resolution-profile-conditional'))
+            os.unlink(checkout + '/rest-villains/pom.xml')
+            code, out, _ = CommandLineTests.decide(self, directory + '/out', 124, '--checkout', checkout,
+                                                   '--local-repository', directory)
+            self.assertEqual((code, json.loads(out)['reason']), (0, 'resolution-failed'))
+
+
+class ModelChainTests(unittest.TestCase):
+    """read_models: the module's POM and its parents, where Maven 3.9 reads them."""
+
+    PARENT = '<parent><groupId>org.example</groupId><artifactId>{a}</artifactId><version>1</version>{rel}</parent>'
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.checkout = self.directory + '/checkout'
+        self.private, self.tail = self.directory + '/private', self.directory + '/tail'
+        os.makedirs(self.checkout + '/child')
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        Path(path).write_text(text)
+
+    def in_repository(self, repository, artifact, text):
+        self.write(f'{repository}/org/example/{artifact}/1/{artifact}-1.pom', text)
+
+    def parent(self, artifact, rel=''):
+        return self.PARENT.format(a=artifact, rel=rel)
+
+    def chain(self, module='child'):
+        return [(m['source'], m['coordinates']) for m in
+                disposition.read_models(self.checkout, module, [self.private, self.tail])]
+
+    def assertRefused(self, reason, module='child'):
+        with self.assertRaises(disposition.ListingError) as caught:
+            self.chain(module)
+        self.assertEqual(caught.exception.code, reason)
+
+    def test_a_module_without_parent(self):
+        self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1'))
+        self.assertEqual(self.chain(), [('checkout', 'org.example:child:1')])
+        self.write(self.checkout + '/pom.xml', raw_pom('org.example:root:1'))
+        self.assertEqual(self.chain('.'), [('checkout', 'org.example:root:1')])
+
+    def test_a_local_parent_then_a_repository_grandparent(self):
+        self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1', parent=self.parent('local')))
+        self.write(self.checkout + '/pom.xml', raw_pom('org.example:local:1', parent=self.parent('remote')))
+        self.in_repository(self.tail, 'remote', raw_pom('org.example:remote:1'))
+        self.assertEqual(self.chain(), [('checkout', 'org.example:child:1'), ('checkout', 'org.example:local:1'),
+                                        ('repository', 'org.example:remote:1')])
+
+    def test_a_relative_path_to_a_directory_or_a_file(self):
+        self.write(self.checkout + '/parent/pom.xml', raw_pom('org.example:local:1'))
+        for rel in ('../parent', '../parent/pom.xml'):
+            with self.subTest(rel=rel):
+                self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1',
+                                                                     parent=self.parent('local', f'<relativePath>{rel}</relativePath>')))
+                self.assertEqual(self.chain()[1], ('checkout', 'org.example:local:1'))
+
+    def test_the_coordinates_decide_between_the_checkout_and_the_repository(self):
+        # ../pom.xml is another project: Maven falls back to the repository, as with an empty relativePath.
+        self.write(self.checkout + '/pom.xml', raw_pom('org.example:aggregator:1'))
+        self.in_repository(self.tail, 'local', raw_pom('org.example:local:1'))
+        for rel in ('', '<relativePath/>'):
+            with self.subTest(rel=rel):
+                self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1', parent=self.parent('local', rel)))
+                self.assertEqual(self.chain()[1], ('repository', 'org.example:local:1'))
+        # A local parent inherits its group and version from its own parent.
+        self.write(self.checkout + '/pom.xml', '<project><parent><groupId>org.example</groupId><artifactId>remote</artifactId>'
+                   '<version>1</version><relativePath/></parent><artifactId>local</artifactId></project>')
+        self.in_repository(self.tail, 'remote', raw_pom('org.example:remote:1'))
+        self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1', parent=self.parent('local')))
+        self.assertEqual(self.chain()[1:], [('checkout', 'org.example:local:1'), ('repository', 'org.example:remote:1')])
+
+    def test_the_private_repository_comes_before_the_cache(self):
+        self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1', parent=self.parent('remote', '<relativePath/>')))
+        self.in_repository(self.tail, 'remote', raw_pom('org.example:remote:1', profiles=profile('', 'tail')))
+        self.in_repository(self.private, 'remote', raw_pom('org.example:remote:1', profiles=profile('', 'private')))
+        models_read = disposition.read_models(self.checkout, 'child', [self.private, self.tail])
+        self.assertIn('<id>private</id>', models_read[1]['text'])
+        # A repository parent's own parent comes from a repository, whatever its relativePath says.
+        self.write(self.checkout + '/pom.xml', raw_pom('org.example:grand:1'))
+        self.in_repository(self.private, 'remote', raw_pom('org.example:remote:1', parent=self.parent('grand', '<relativePath>../pom.xml</relativePath>')))
+        self.in_repository(self.tail, 'grand', raw_pom('org.example:grand:1'))
+        self.assertEqual(self.chain()[2], ('repository', 'org.example:grand:1'))
+
+    def test_a_chain_that_cannot_be_read_as_maven_did_is_refused(self):
+        child = self.checkout + '/child/pom.xml'
+        self.write(child, raw_pom('org.example:child:1', parent=self.parent('remote', '<relativePath/>')))
+        self.assertRefused('resolution-malformed')  # in no repository
+        self.write(child, raw_pom('org.example:child:1', parent=self.PARENT.format(a='remote', rel='').replace('1</version>', '${revision}</version>')))
+        self.assertRefused('resolution-malformed')
+        self.write(child, raw_pom('org.example:child:1', parent=self.parent('remote', '<relativePath/>') * 2))
+        self.assertRefused('resolution-malformed')
+        # A cycle.
+        self.write(child, raw_pom('org.example:child:1', parent=self.parent('remote', '<relativePath/>')))
+        self.in_repository(self.tail, 'remote', raw_pom('org.example:remote:1', parent=self.parent('remote')))
+        self.assertRefused('resolution-malformed')
+        # Too large.
+        self.in_repository(self.tail, 'remote', raw_pom('org.example:remote:1') + ' ' * disposition.MAX_MODEL_BYTES)
+        self.assertRefused('resolution-too-large')
+        # The module has no POM.
+        os.unlink(child)
+        self.assertRefused('resolution-failed')
+
+    def test_no_symbolic_link_and_nothing_outside_the_checkout(self):
+        self.write(self.directory + '/elsewhere/pom.xml', raw_pom('org.example:local:1'))
+        os.symlink(self.directory + '/elsewhere/pom.xml', self.checkout + '/pom.xml')
+        self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1', parent=self.parent('local')))
+        self.assertRefused('resolution-malformed')
+        os.unlink(self.checkout + '/pom.xml')
+        os.symlink(self.directory + '/elsewhere', self.checkout + '/parent')
+        self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1', parent=self.parent('local', '<relativePath>../parent</relativePath>')))
+        self.assertRefused('resolution-malformed')
+        # Out of the checkout: refused when a file is there, the repository when none is.
+        self.in_repository(self.tail, 'local', raw_pom('org.example:local:1'))
+        self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1', parent=self.parent('local', '<relativePath>../../elsewhere</relativePath>')))
+        self.assertRefused('resolution-malformed')
+        self.write(self.checkout + '/child/pom.xml', raw_pom('org.example:child:1', parent=self.parent('local', '<relativePath>../../nothing</relativePath>')))
+        self.assertEqual(self.chain()[1], ('repository', 'org.example:local:1'))
+        self.write(self.checkout + '/pom.xml', raw_pom('org.example:root:1', parent=self.parent('local')))
+        self.assertEqual(self.chain('.')[1], ('repository', 'org.example:local:1'), 'the root module: ../pom.xml is outside')
 
 
 if __name__ == '__main__':

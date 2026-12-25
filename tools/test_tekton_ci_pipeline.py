@@ -23,6 +23,7 @@ import yaml
 
 import tekton_ci_install as tekton
 import tekton_ci_run as runner
+import vuln_disposition as disposition_tool
 
 PROJECT = tekton.DESIRED / 'projects/quarkus-super-heroes.json'
 PROJECTS_DIR = tekton.DESIRED / 'projects'
@@ -4815,11 +4816,20 @@ def disposition_pom():
     return (DISPOSITION_FIXTURES / 'rest-villains-cc84539e.effective-pom.xml').read_bytes()
 
 
-def sentinel(listing, tree, pom=None, baseline=None):
+def disposition_profiles():
+    return (DISPOSITION_FIXTURES / 'rest-villains-cc84539e.profiles').read_bytes()
+
+
+def disposition_module_pom():
+    return (DISPOSITION_FIXTURES / 'rest-villains-cc84539e.pom').read_bytes()
+
+
+def sentinel(listing, tree, pom=None, baseline=None, profiles=None):
     pom = disposition_pom() if pom is None else pom
     baseline = listing if baseline is None else baseline
-    return ('ai-sdlc-dependency-listing v3\nlist %s\ntree %s\npom %s\nbaseline %s\n' % tuple(
-        hashlib.sha256(data).hexdigest() for data in (listing, tree, pom, baseline))).encode()
+    profiles = disposition_profiles() if profiles is None else profiles
+    return ('ai-sdlc-dependency-listing v4\nlist %s\ntree %s\npom %s\nbaseline %s\nprofiles %s\n' % tuple(
+        hashlib.sha256(data).hexdigest() for data in (listing, tree, pom, baseline, profiles))).encode()
 
 
 def out_bytes(directory, name):
@@ -4871,10 +4881,15 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         self.assertEqual({e['name']: e['value'] for e in steps['decide']['env']}['MAVEN_EXIT_CODE_PATH'],
                          '$(steps.step-maven.exitCode.path)')
         maven = steps['maven']['script']
-        for required in ('-N', '-DexcludeTransitive=false', '-s "$MAVEN_SETTINGS_FILE"', '"-Dmaven.repo.local=$HOME/repository"',
-                         '"-Dmaven.repo.local.tail=$CACHE/repository"', 'export MAVEN_BASEDIR="$SOURCE"',
+        for required in ('-N', '-DexcludeTransitive=false', '-s "$MAVEN_SETTINGS_FILE"', '-gs /tmp/disposition/global-settings.xml',
+                         '"-Dmaven.repo.local.tail=$CACHE/repository"', '"MAVEN_BASEDIR=$SOURCE"', 'env -i',
                          'maven-dependency-plugin:3.8.1', 'timeout -k 30', 'head -c 4194304'):
             self.assertIn(required, maven)
+        # A property is an input of profile activation: the local repository comes from settings.
+        self.assertNotIn('-Dmaven.repo.local=', maven)
+        self.assertNotIn('-Dmaven.multiModuleProjectDirectory', maven)
+        # The decide step reads the module's POM and its parents where Maven read them.
+        self.assertEqual({e['name']: e['value'] for e in steps['decide']['env']}['CACHE'], '$(workspaces.maven-cache.path)')
         self.assertEqual({e['name']: e['value'] for e in steps['maven']['env']}['MAVEN_ARGS'], '')
         pipeline = by_kind('Pipeline')['ai-sdlc-maven-dependency-disposition']['spec']
         self.assertEqual([(t['name'], t['taskRef']['name']) for t in pipeline['tasks']],
@@ -4891,23 +4906,36 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
     # A stand-in for mvn: records its arguments, then for each goal in order prints
     # its goal line and writes its output (help: -Doutput; list and tree append to
     # -DoutputFile, as appendOutput=true does).
+    # Maven gets a cleared environment: the stub finds its files from HOME.
+    STUB_DIR="${STUB_DIR:-$HOME/../stub}"
     printf '%s\n' "$@" >> "$HOME/mvn-args"
     echo "basedir=$MAVEN_BASEDIR" >> "$HOME/mvn-args"
-    out=; pom=; goals=
+    env | cut -d= -f1 | sort | tr '\n' ' ' >> "$HOME/mvn-env"; echo >> "$HOME/mvn-env"
+    out=; pom=; goals=; profiles=
     for a in "$@"; do
       case "$a" in
         *:effective-pom) goals="$goals effective-pom";; *:list) goals="$goals list";; *:tree) goals="$goals tree";;
-        -DoutputFile=*) out="${a#-DoutputFile=}";; -Doutput=*) pom="${a#-Doutput=}";;
+        -DoutputFile=*) out="${a#-DoutputFile=}";; -Doutput=*) pom="${a#-Doutput=}";; *:all-profiles) profiles=1;;
       esac
     done
     if [ -z "$out" ]; then
-      # The baseline: list with no outputFile logs the listing, [INFO]-prefixed.
+      # The baseline: all-profiles logs its block, then list with no outputFile
+      # logs the listing, [INFO]-prefixed.
       mode="$(cat "$STUB_DIR/mode-baseline" 2>/dev/null || echo ok)"
       case "$mode" in fail) echo "[ERROR] boom"; exit 1;; sleep) sleep 30;; esac
+      pmode="$(cat "$STUB_DIR/mode-profiles" 2>/dev/null || echo ok)"
+      if [ -n "$profiles" ]; then
+        lines=1; [ "$pmode" = twice ] && lines=2; [ "$pmode" = none ] && lines=0
+        i=0; while [ "$i" -lt "$lines" ]; do echo "[INFO] --- help:3.6.0:all-profiles (default-cli) @ app ---"; i=$((i + 1)); done
+        [ "$pmode" = silent ] || cat "$STUB_DIR/profiles.txt"
+        [ "$pmode" = last ] && { echo "[INFO] BUILD SUCCESS"; exit 0; }
+        echo "[INFO] ------------------------< org.example:app >------------------------"
+      fi
       lines=1; [ "$mode" = twice ] && lines=2; [ "$mode" = none ] && lines=0
       i=0; while [ "$i" -lt "$lines" ]; do echo "[INFO] --- dependency:3.8.1:list (default-cli) @ app ---"; i=$((i + 1)); done
       [ "$mode" = silent ] || sed 's/^/[INFO] /' "$STUB_DIR/baseline.txt"
       [ "$mode" = noise ] && echo "Downloading from a build extension"
+      [ "$mode" = warning ] && echo "[WARNING] The artifact a:b:jar:1 has been relocated to c:d:jar:1"
       [ "$mode" = unterminated ] || echo "[INFO] ------------------------------------------------------------------------"
       echo "[INFO] BUILD SUCCESS"
       exit 0
@@ -4932,7 +4960,8 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
     exit 0
     """
 
-    def maven(self, directory, module='app', modes=None, settings=True, pom='<project/>', env=None, baseline=None):
+    def maven(self, directory, module='app', modes=None, settings=True, pom='<project/>', env=None, baseline=None,
+              settings_text='<settings/>'):
         d = Path(directory)
         source = d / 'source' / module if module != '.' else d / 'source'
         source.mkdir(parents=True, exist_ok=True)
@@ -4941,6 +4970,7 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         for sub in ('bin', 'home', 'listing', 'stub', 'tmp'):
             (d / sub).mkdir(exist_ok=True)
         (d / 'home/mvn-args').unlink(missing_ok=True)
+        (d / 'home/mvn-env').unlink(missing_ok=True)
         stub = d / 'bin/mvn'
         stub.write_text('\n'.join(line[4:] if line.startswith('    ') else line for line in self.STUB.split('\n')))
         stub.chmod(0o755)
@@ -4948,15 +4978,16 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         (d / 'stub/tree.txt').write_bytes(disposition_tree())
         (d / 'stub/effective-pom.txt').write_bytes(disposition_pom())
         (d / 'stub/baseline.txt').write_bytes(disposition_listing() if baseline is None else baseline)
-        for goal in ('effective-pom', 'list', 'tree', 'baseline'):
+        (d / 'stub/profiles.txt').write_bytes(disposition_profiles())
+        for goal in ('effective-pom', 'list', 'tree', 'baseline', 'profiles'):
             (d / ('stub/mode-' + goal)).write_text((modes or {}).get(goal, 'ok'))
         settings_file = d / 'settings/settings.xml'
         settings_file.parent.mkdir(exist_ok=True)
-        settings_file.write_text('<settings/>') if settings else settings_file.unlink(missing_ok=True)
+        settings_file.write_text(settings_text) if settings else settings_file.unlink(missing_ok=True)
         script = isolated(step('maven-dependency-disposition', 'maven')['script'], directory)
         values = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache', 'MODULE': module,
                   'MAVEN_SETTINGS_FILE': str(settings_file), 'LISTING': directory + '/listing', 'STUB_DIR': directory + '/stub',
-                  'BASELINE_TIMEOUT': '60', 'RESOLVE_TIMEOUT': '60', **(env or {})}
+                  'BASELINE_TIMEOUT': '60', 'RESOLVE_TIMEOUT': '60', 'MAVEN_OPTS': '-Xmx1g', **(env or {})}
         result = subprocess.run(['bash', '-c', script], env=dict(values, PATH=directory + '/bin:/usr/local/bin:/usr/bin:/bin'),
                                 capture_output=True, text=True, timeout=120)
         called = d / 'home/mvn-args'
@@ -4968,7 +4999,9 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             result, args, listing = self.maven(directory)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(listing, ['complete', 'dependency-baseline.txt', 'dependency-list.txt', 'dependency-tree.txt',
-                                       'effective-pom.xml'], 'no partial file remains')
+                                       'effective-pom.xml', 'maven-profiles.txt'], 'no partial file remains')
+            self.assertEqual(out_bytes(directory, 'maven-profiles.txt'), disposition_profiles(),
+                             'the all-profiles block as logged')
             self.assertEqual(out_bytes(directory, 'dependency-baseline.txt'), disposition_listing(),
                              'the logged listing without its [INFO] prefix is the file the plugin writes')
             out = Path(directory, 'listing')
@@ -4981,11 +5014,20 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             self.assertEqual(args.count('-DappendOutput=true'), 1)
             self.assertEqual(args.count('-DexcludeTransitive=false'), 1)
             self.assertEqual(args[args.index('-s') + 1], directory + '/settings/settings.xml')
-            self.assertIn('-Dmaven.repo.local=' + directory + '/home/repository', args)
+            self.assertEqual(args.count('-gs'), 2)
+            self.assertEqual(Path(args[args.index('-gs') + 1]).read_text(),
+                             '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"><localRepository>%s/home/repository'
+                             '</localRepository></settings>\n' % directory, 'the private local repository, from settings')
+            self.assertFalse([a for a in args if a.startswith('-Dmaven.repo.local=')], 'never a property')
             self.assertIn('-Dmaven.repo.local.tail=' + directory + '/cache/repository', args)
             self.assertIn('basedir=' + directory + '/source', args)
+            # Maven gets a cleared environment: no step variable (LISTING, CACHE, MAVEN_SETTINGS_FILE ...) reaches it.
+            for names in Path(directory, 'home/mvn-env').read_text().split('\n')[:-1]:
+                self.assertEqual(set(names.split()) - {'PWD', 'SHLVL', '_', 'OLDPWD'},
+                                 {'HOME', 'JAVA_HOME', 'LANG', 'MAVEN_BASEDIR', 'MAVEN_OPTS', 'MAVEN_SKIP_RC', 'PATH'})
             goals = [a for a in args if a.startswith('org.apache.maven.plugins:')]
-            self.assertEqual(goals, ['org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list',
+            self.assertEqual(goals, ['org.apache.maven.plugins:maven-help-plugin:3.6.0:all-profiles',
+                                     'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list',
                                      'org.apache.maven.plugins:maven-help-plugin:3.6.0:effective-pom',
                                      'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list',
                                      'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree'])
@@ -5009,8 +5051,10 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         # The baseline gets none of the overrides: every -D it has is one of the run's own properties.
         self.assertEqual(baseline[-1], 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list')
         self.assertEqual(sorted(a.split('=', 1)[0] for a in baseline if a.startswith('-D')),
-                         ['-Dmaven.multiModuleProjectDirectory', '-Dmaven.repo.local', '-Dmaven.repo.local.tail',
-                          '-Dmaven.repo.local.tail.ignoreAvailability'])
+                         ['-Dmaven.repo.local.tail', '-Dmaven.repo.local.tail.ignoreAvailability'])
+        # The profile check refuses a profile keyed on any property the task passes: its list is this one.
+        self.assertEqual(set(disposition_tool.TASK_PROPERTIES),
+                         {a[2:].split('=', 1)[0] for a in baseline + run if a.startswith('-D')})
         goals = [a for a in run if a.startswith('org.apache.maven.plugins:')]
         self.assertEqual(goals, ['org.apache.maven.plugins:maven-help-plugin:3.6.0:effective-pom',
                                  'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list',
@@ -5062,6 +5106,19 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             self.assertEqual(out_bytes(directory, 'complete'),
                              sentinel(disposition_listing(), disposition_tree(), baseline=other))
 
+    def test_settings_with_their_own_local_repository_are_refused(self):
+        # The private repository comes from the generated global settings; user settings would override it.
+        with tempfile.TemporaryDirectory() as directory:
+            result, args, _ = self.maven(directory, settings_text='<settings><localRepository>/x</localRepository></settings>')
+            self.assertEqual((result.returncode, args), (2, None))
+
+    def test_a_warning_in_the_baseline_block_is_left_out(self):
+        # A relocation notice: dropping it can only drop a line, which the check's comparison refuses.
+        with tempfile.TemporaryDirectory() as directory:
+            result, _, _ = self.maven(directory, modes={'baseline': 'warning'})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(out_bytes(directory, 'dependency-baseline.txt'), disposition_listing())
+
     def test_the_appended_output_is_split_byte_for_byte(self):
         with tempfile.TemporaryDirectory() as directory:
             result, _, _ = self.maven(directory)
@@ -5103,13 +5160,16 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             'baseline-fails': ({'baseline': 'fail'}, 1), 'baseline-reactor': ({'baseline': 'twice'}, 3),
             'baseline-no-goal-line': ({'baseline': 'none'}, 3), 'baseline-noise': ({'baseline': 'noise'}, 3),
             'baseline-unterminated': ({'baseline': 'unterminated'}, 3), 'baseline-silent': ({'baseline': 'silent'}, 3),
+            # The all-profiles block: for two projects or none, empty, or not followed by the next goal.
+            'profiles-reactor': ({'profiles': 'twice'}, 3), 'profiles-no-goal-line': ({'profiles': 'none'}, 3),
+            'profiles-silent': ({'profiles': 'silent'}, 3), 'profiles-last': ({'profiles': 'last'}, 3),
         }
         for name, (modes, code) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 result, args, listing = self.maven(directory, modes=modes)
                 self.assertEqual(result.returncode, code, (name, result.stderr))
                 self.assertFalse({'complete', 'dependency-list.txt', 'dependency-tree.txt', 'effective-pom.xml',
-                                  'dependency-baseline.txt'} & set(listing), (name, listing))
+                                  'dependency-baseline.txt', 'maven-profiles.txt'} & set(listing), (name, listing))
         with tempfile.TemporaryDirectory() as directory:
             result, _, listing = self.maven(directory, modes={'list': 'sleep'}, env={'RESOLVE_TIMEOUT': '1'})
             self.assertEqual(result.returncode, 124)
@@ -5251,9 +5311,9 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
     # -- decide step -----------------------------------------------------------------------------
 
     def decide(self, directory, code='0', issue=None, listing=None, tree=None, marker=None, revision=DISPOSITION_SHA,
-               output=None, prepare=None, pom=None, baseline=None):
+               output=None, prepare=None, pom=None, baseline=None, profiles=None, module_pom=None):
         d = Path(directory)
-        for sub in ('listing', 'decide', 'tekton'):
+        for sub in ('listing', 'decide', 'tekton', 'checkout', 'home', 'cache'):
             shutil.rmtree(d / sub, ignore_errors=True)
             (d / sub).mkdir()
         listing = disposition_listing() if listing is None else listing
@@ -5268,7 +5328,14 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         baseline = (listing or b'') if baseline is None else baseline
         if baseline is not False:
             (d / 'listing/dependency-baseline.txt').write_bytes(baseline)
-        marker = sentinel(listing or b'', tree or b'', pom or b'', baseline or b'') if marker is None else marker
+        profiles = disposition_profiles() if profiles is None else profiles
+        if profiles is not False:
+            (d / 'listing/maven-profiles.txt').write_bytes(profiles)
+        # The checkout the decide step reads the module's POM (and local parents) from.
+        (d / 'checkout/rest-villains').mkdir()
+        (d / 'checkout/rest-villains/pom.xml').write_bytes(disposition_module_pom() if module_pom is None else module_pom)
+        marker = (sentinel(listing or b'', tree or b'', pom or b'', baseline or b'', profiles or b'')
+                  if marker is None else marker)
         if marker is not False:
             (d / 'listing/complete').write_bytes(marker)
         if code is not None:
@@ -5281,7 +5348,8 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         env = {'MODULE': 'rest-villains', 'OUTPUT': output, 'ISSUE': issue, 'REPOSITORY': 'os-santiago/quarkus-super-heroes',
                'REVISION': revision, 'TIMESTAMP': '2026-12-25T08:00:00Z', 'MAVEN_EXIT_CODE_PATH': str(d / 'tekton/exit-code'),
                'RESULT': str(d / 'tekton/summary'), 'LISTING': str(d / 'listing'), 'WORK': str(d / 'decide'),
-               'PYTHONDONTWRITEBYTECODE': '1'}
+               'PYTHONDONTWRITEBYTECODE': '1', 'SOURCE': str(d / 'checkout'), 'HOME': str(d / 'home'),
+               'CACHE': str(d / 'cache')}
         result = execute(script, env)
         self.assertEqual(result.returncode, 0, result.stderr)
         text = Path(d, 'tekton/summary').read_text()
@@ -5300,8 +5368,9 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
                 self.assertEqual(summary['listingSHA256'], hashlib.sha256(disposition_listing()).hexdigest())
                 self.assertEqual(sorted(p.name for p in out.iterdir()), ['comment.md', 'dependency-baseline.txt', 'dependency-list.txt',
                                                                          'dependency-tree.txt', 'disposition.json', 'effective-pom.xml',
-                                                                         'summary.json', 'vex.json'])
+                                                                         'maven-profiles.txt', 'summary.json', 'vex.json'])
                 self.assertEqual(record_of(out)['resolution']['baseline']['artifacts'], 453)
+                self.assertEqual(record_of(out)['resolution']['profiles']['propertyKeyed'], ['it-coverage:it-coverage', 'native:native'])
                 record = json.loads(out.joinpath('disposition.json').read_text())
                 self.assertEqual((record['revision'], record['module'], record['resolution']['crossCheck']['artifacts']),
                                  (DISPOSITION_SHA, 'rest-villains', 453))
@@ -5346,6 +5415,23 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             'baseline-changed-after-the-sentinel': (dict(baseline=cut, marker=sentinel(listing, tree)), 'resolution-failed', False),
             'baseline-drift': (dict(baseline=listing.replace(b'commons-text:jar:1.15.0', b'commons-text:jar:1.14.0', 1)),
                                'resolution-drift', True),
+            'v3-sentinel': (dict(marker=b'ai-sdlc-dependency-listing v3\n' + sentinel(listing, tree).split(b'\n', 1)[1].rsplit(
+                b'profiles ', 1)[0]), 'resolution-failed', False),
+            # The profiles (#1732 stage 2 second delta audit): the reported block under the sentinel, the module's
+            # POM read from the checkout.
+            'no-profiles': (dict(profiles=False), 'resolution-failed', False),
+            'profiles-changed-after-the-sentinel': (dict(profiles=disposition_profiles()[:-20], marker=sentinel(listing, tree)),
+                                                    'resolution-failed', False),
+            'profiles-of-another-project': (dict(profiles=disposition_profiles().replace(b'rest-villains', b'rest-heroes')),
+                                            'resolution-malformed', True),
+            'profile-maven-did-not-report': (dict(profiles=disposition_profiles().replace(
+                b'  Profile Id: native (Active: false, Source: pom)\n', b'')), 'resolution-malformed', True),
+            'jdk-profile': (dict(module_pom=disposition_module_pom().replace(
+                b'<activation>\n        <property>\n          <name>native</name>\n        </property>\n      </activation>',
+                b'<activation><jdk>[11,25)</jdk></activation>', 1)), 'resolution-profile-conditional', True),
+            'local-repository-profile': (dict(module_pom=disposition_module_pom().replace(
+                b'<name>native</name>', b'<name>!maven.repo.local</name>', 1)), 'resolution-profile-conditional', True),
+            'no-module-pom': (dict(prepare=lambda d: (d / 'checkout/rest-villains/pom.xml').unlink()), 'resolution-failed', True),
             'no-pom': (dict(pom=False), 'resolution-failed', False),
             'pom-changed-after-the-sentinel': (dict(pom=pom.replace(b'<version>3.7.0</version>', b'<version>3.7.1</version>', 1),
                                                     marker=sentinel(listing, tree)), 'resolution-failed', False),
@@ -5376,6 +5462,37 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
                 (d / 'listing/effective-pom.xml').unlink()
                 (d / 'listing/effective-pom.xml').symlink_to(DISPOSITION_FIXTURES / 'rest-villains-cc84539e.effective-pom.xml')
             self.assertUndetermined(self.decide(directory, prepare=pom_link)[0], 'resolution-failed')
+
+    def test_decide_reads_parent_poms_where_maven_did(self):
+        # A repository parent: from the private local repository first, then the cache. Its profile must be
+        # one Maven reported, and its activation is checked like the module's.
+        parent = (b'<parent><groupId>org.example</groupId><artifactId>corp</artifactId><version>1</version>'
+                  b'<relativePath/></parent>')
+        module_pom = disposition_module_pom().replace(b'<modelVersion>4.0.0</modelVersion>',
+                                                      b'<modelVersion>4.0.0</modelVersion>' + parent, 1)
+        profiles = disposition_profiles().replace(b'  Profile Id: native', b'  Profile Id: corp-release (Active: false, '
+                                                  b'Source: pom)\n  Profile Id: native', 1)
+
+        def corp(activation):
+            return (b'<project><groupId>org.example</groupId><artifactId>corp</artifactId><version>1</version><profiles>'
+                    b'<profile><id>corp-release</id><activation>' + activation + b'</activation></profile></profiles></project>')
+
+        def place(where, activation):
+            def prepare(d):
+                path = d / where / 'repository/org/example/corp/1'
+                path.mkdir(parents=True)
+                path.joinpath('corp-1.pom').write_bytes(corp(activation))
+            return prepare
+        for where in ('home', 'cache'):
+            with self.subTest(where=where), tempfile.TemporaryDirectory() as directory:
+                release = b'<property><name>release</name></property>'
+                summary, out = self.decide(directory, module_pom=module_pom, profiles=profiles, prepare=place(where, release))
+                self.assertEqual(summary['outcome'], 'not_affected', summary)
+                self.assertEqual([m['source'] for m in record_of(out)['resolution']['profiles']['models']],
+                                 ['checkout', 'repository'])
+                summary, _ = self.decide(directory, module_pom=module_pom, profiles=profiles,
+                                         prepare=place(where, b'<jdk>[11,25)</jdk>'))
+                self.assertUndetermined(summary, 'resolution-profile-conditional', True)
 
     def test_decide_always_publishes_a_summary(self):
         with tempfile.TemporaryDirectory() as directory:
