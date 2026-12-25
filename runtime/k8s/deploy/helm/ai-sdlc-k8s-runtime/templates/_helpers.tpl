@@ -1,20 +1,34 @@
-{{/* A paused installation requires explicit frozen authority. PostgreSQL and
-the schema migrator remain available; every delivery Deployment uses this. */}}
+{{/* A paused or unbound installation requires explicit frozen authority.
+PostgreSQL, the schema migrator and the flow console remain available; every
+delivery Deployment uses this, as does the delivery controller when unbound.
+runtime.unbound (issue #1757) is the disconnect-only end state: the last
+policy stays in place, frozen, and no repository is served. */}}
 {{- define "ai-sdlc-k8s-runtime.replicas" -}}
-{{- if .Values.runtime.paused -}}
+{{- if or .Values.runtime.paused .Values.runtime.unbound -}}
+{{- $state := ternary "paused" "unbound" (.Values.runtime.paused | default false) -}}
 {{- $inner := .Values.authority.policyJSON | fromJson -}}
 {{- if ne (toJson $inner.freeze) "true" -}}
-{{- fail "paused installation requires explicit frozen inner authority" -}}
+{{- fail (printf "%s installation requires explicit frozen inner authority" $state) -}}
 {{- end -}}
 {{- if .Values.build.enabled -}}
 {{- $outer := .Values.build.outerPolicyJSON | fromJson -}}
 {{- if ne (toJson $outer.freeze) "true" -}}
-{{- fail "paused installation requires explicit frozen outer authority" -}}
+{{- fail (printf "%s installation requires explicit frozen outer authority" $state) -}}
 {{- end -}}
 {{- end -}}
 0
 {{- else -}}
 1
+{{- end -}}
+{{- end -}}
+
+{{/* The repository the installation serves, for the flow console: the
+authority policy's repository, or "" when the installation is unbound (or
+has no policy). */}}
+{{- define "ai-sdlc-k8s-runtime.boundRepository" -}}
+{{- if not .Values.runtime.unbound -}}
+{{- $policy := .Values.authority.policyJSON | default "{}" | fromJson -}}
+{{- $policy.repository | default "" -}}
 {{- end -}}
 {{- end -}}
 

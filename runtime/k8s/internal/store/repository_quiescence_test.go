@@ -234,6 +234,31 @@ const (
 	seedBrowserPod  = `INSERT INTO deployment_browser_pods(id,pod_uid) VALUES('browser-{hex:bi}',gen_random_uuid())`
 )
 
+// ago is a SQL timestamp d before the statement's clock.
+func ago(d time.Duration) string { return "clock_timestamp()-interval '" + seconds(d) + "'" }
+
+// Feedback intent seeds, one per journal, whose send started at the SQL
+// timestamp started (the feedback intent age rule, issue #1756).
+func stopFeedbackIntentSeed(started string) string {
+	return `INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,created_at,state,started_at)
+ VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day','intent',` + started + `)`
+}
+
+func stopFeedbackNoteIntentSeed(started string) string {
+	return `INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,created_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at)
+ VALUES('{repo}',8,'{item}',1,1,'verification','verification-stopped',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day','sent',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day',5,'intent',9,clock_timestamp()-interval '1 day',` + started + `)`
+}
+
+func admissionFeedbackIntentSeed(started string) string {
+	return `INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,created_at,state,started_at)
+ VALUES('{repo}',7,'{hex:rev}',1,'rejected','scope','["scope"]',clock_timestamp()-interval '1 day','intent',` + started + `)`
+}
+
+func readinessFeedbackIntentSeed(started string) string {
+	return `INSERT INTO readiness_feedback(repository,issue_number,held_since,cause,created_at,state,started_at)
+ VALUES('{repo}',7,clock_timestamp()-interval '1 day','baseline-red',clock_timestamp()-interval '1 day','intent',` + started + `)`
+}
+
 // quiescenceClasses seeds, for each class, the smallest state that puts one
 // row of the repository in it. Each must count exactly that class, refuse a
 // disconnect (except awaitingMerge, which the drain parks or waits for) and
@@ -295,6 +320,12 @@ var quiescenceClasses = []struct {
  VALUES('{repo}',7,'` + qhex("rev") + `',1,'rejected','scope','["scope"]','intent',clock_timestamp())`}, RepositoryQuiescence{FeedbackIntents: 1}, false},
 	{"readiness feedback intent", []string{`INSERT INTO readiness_feedback(repository,issue_number,held_since,cause,state,started_at)
  VALUES('{repo}',7,clock_timestamp(),'baseline-red','intent',clock_timestamp())`}, RepositoryQuiescence{FeedbackIntents: 1}, false},
+	// A feedback intent still inside its intent age (issue #1756) is work
+	// in flight: its send may be mid-request.
+	{"stop feedback intent inside its intent age", []string{stopFeedbackIntentSeed(ago(StopFeedbackIntentAge - time.Minute))}, RepositoryQuiescence{FeedbackIntents: 1}, false},
+	{"stop feedback note intent inside its intent age", []string{stopFeedbackNoteIntentSeed(ago(StopFeedbackIntentAge - time.Minute))}, RepositoryQuiescence{FeedbackIntents: 1}, false},
+	{"admission feedback intent inside its intent age", []string{admissionFeedbackIntentSeed(ago(AdmissionFeedbackIntentAge - time.Minute))}, RepositoryQuiescence{FeedbackIntents: 1}, false},
+	{"readiness feedback intent inside its intent age", []string{readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge - time.Minute))}, RepositoryQuiescence{FeedbackIntents: 1}, false},
 	{"sent verification handoff without request", []string{`INSERT INTO verification_handoffs(candidate_id,command_id,payload_digest,state)
  VALUES('{gen}','verification-{hex:vh}','{hex:vh}','sent')`}, RepositoryQuiescence{VerificationHandoffs: 1}, false},
 	{"pending stop feedback", []string{`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at)
@@ -504,6 +535,64 @@ func TestDisconnectRefusesTheServedRepository(t *testing.T) {
 	}
 	if result, err := admin.DisconnectRepository(ctx, quiescenceConnection(f.repository)); err != nil || result.WorkItems != 1 {
 		t.Fatal("the departing repository did not disconnect after the rebind", result, err)
+	}
+}
+
+// Stale feedback intents never hold a disconnect (issue #1756): with every
+// feedback journal's producer gone, intents at or past their intent age do
+// not refuse it, and the disconnect leaves them in intent for the release
+// manager's sweep rather than writing the journals itself. The same intents
+// inside their age refuse it, naming only the count.
+func TestDisconnectAdmitsStaleFeedbackIntents(t *testing.T) {
+	admin := testDB(t)
+	ctx := context.Background()
+	intents := func(f quiescenceFixture) string {
+		t.Helper()
+		var s string
+		if err := admin.Pool.QueryRow(`SELECT concat_ws('|',
+ (SELECT string_agg(issue_number||':'||state||':'||coalesce(note_state,''),',' ORDER BY issue_number) FROM stop_feedback WHERE repository=$1),
+ (SELECT string_agg(issue_number||':'||state,',' ORDER BY issue_number) FROM admission_feedback WHERE repository=$1),
+ (SELECT string_agg(issue_number||':'||state,',' ORDER BY issue_number) FROM readiness_feedback WHERE repository=$1))`, f.repository).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	seeds := func(stop, admission, readiness string) []string {
+		return []string{stopFeedbackIntentSeed(stop), stopFeedbackNoteIntentSeed(stop), admissionFeedbackIntentSeed(admission), readinessFeedbackIntentSeed(readiness)}
+	}
+
+	rebound(t, admin)
+	fresh := newQuiescenceFixture(t, admin)
+	fresh.seed(seeds(ago(StopFeedbackIntentAge-time.Minute), ago(AdmissionFeedbackIntentAge-time.Minute), ago(ReadinessFeedbackIntentAge-time.Minute))...)
+	before, journals := fresh.snapshot(), intents(fresh)
+	_, err := admin.DisconnectRepository(ctx, quiescenceConnection(fresh.repository))
+	var busy RepositoryBusyError
+	if !errors.As(err, &busy) || busy.Counts != (RepositoryQuiescence{FeedbackIntents: 4}) {
+		t.Fatal("fresh feedback intents did not refuse the disconnect with their count", err)
+	}
+	if fresh.snapshot() != before || intents(fresh) != journals {
+		t.Fatal("a refused disconnect changed the repository")
+	}
+
+	for name, started := range map[string][3]string{
+		"past":      {ago(StopFeedbackIntentAge + time.Minute), ago(AdmissionFeedbackIntentAge + time.Minute), ago(ReadinessFeedbackIntentAge + time.Minute)},
+		"just past": {ago(StopFeedbackIntentAge), ago(AdmissionFeedbackIntentAge), ago(ReadinessFeedbackIntentAge)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rebound(t, admin)
+			f := newQuiescenceFixture(t, admin)
+			f.seed(seeds(started[0], started[1], started[2])...)
+			if q := f.inspect(); q != (RepositoryQuiescence{}) {
+				t.Fatal("stale feedback intents are counted", q.Summary())
+			}
+			journals := intents(f)
+			if result, err := admin.DisconnectRepository(ctx, quiescenceConnection(f.repository)); err != nil || result.WorkItems != 1 {
+				t.Fatal("stale feedback intents held the disconnect", result, err)
+			}
+			if got := intents(f); got != journals || strings.Count(got, "intent") != 4 {
+				t.Fatal("the disconnect wrote the feedback journals", got)
+			}
+		})
 	}
 }
 
@@ -730,6 +819,17 @@ func TestRepositoryQuiescenceBoundsEachClass(t *testing.T) {
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'pending',9,clock_timestamp()-interval '25 hours')`},
 		"stop feedback note intent past its intent age": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'intent',9,clock_timestamp()-interval '20 minutes',clock_timestamp()-interval '11 minutes')`},
+		// The feedback intent age rule (issue #1756): an intent past its
+		// intent age, or that reached it by the time the inspection runs (seeded
+		// at exactly the age, so a few milliseconds past it), is no longer work
+		// in flight.
+		"stop feedback intent past its intent age":           {stopFeedbackIntentSeed(ago(StopFeedbackIntentAge + time.Minute))},
+		"stop feedback intent just past its intent age":      {stopFeedbackIntentSeed(ago(StopFeedbackIntentAge))},
+		"stop feedback note intent just past its intent age": {stopFeedbackNoteIntentSeed(ago(StopFeedbackIntentAge))},
+		"admission feedback intent past its intent age":      {admissionFeedbackIntentSeed(ago(AdmissionFeedbackIntentAge + time.Minute))},
+		"admission feedback intent just past its intent age": {admissionFeedbackIntentSeed(ago(AdmissionFeedbackIntentAge))},
+		"readiness feedback intent past its intent age":      {readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge + time.Minute))},
+		"readiness feedback intent just past its intent age": {readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge))},
 		"sent stop feedback note": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at,note_finished_at,note_comment_id)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'sent',9,clock_timestamp(),clock_timestamp(),clock_timestamp(),6)`},
 		"admission feedback past its pending age": {`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,created_at)
