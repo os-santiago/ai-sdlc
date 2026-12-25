@@ -706,22 +706,28 @@ This is the current status for this issue: it replaces any earlier ai-sdlc stop 
 The rules, all on journal values:
 
 - **Which stop.** Only the issue's newest stop comment that was posted
-  (`sent`) or may have been (`uncertain`). An older stop comment of the same
-  issue is already replaced by the newer one, and a stop comment that was
-  never posted (`pending`, `superseded`) needs no note.
-- **Which pull request.** A publication of a later attempt of the same work
-  item, or of another work item that covers the issue, published after the
+  (`sent`) or may have been (`uncertain`), stopped within the last 7 days.
+  An older stop comment of the same issue is already replaced by the newer
+  one, and a stop comment that was never posted (`pending`, `superseded`)
+  needs no note. A newer stop comment still to be sent only defers the
+  note: once it is posted it replaces the older one (whose note is then
+  `superseded`), and if it is superseded unsent, the older one gets its
+  note.
+- **Which pull request.** The newest publication, in the same repository,
+  of a later attempt of the same work item, or of another work item that
+  covers the issue, published after the
   stop and within the stop feedback history window (24 hours, so enabling
   the option never comments on old work). The number is the `pullRequest`
-  the publication's proof records; a proof without a well-formed number
-  gets no note.
+  the publication's proof records; a proof without a JSON integer in
+  1..2^31-1 there (or that is not JSON) gets no note and never fails the
+  step.
 - **At most once.** The note is journaled on the stop row itself
   (`stop_feedback.note_*`, migration 0096): `pending`, then `intent` before
   the forge call, then `sent` (with the note's comment ID) or `uncertain`,
-  never retried. A pending note whose stop row stops being the issue's newest
-  stop comment (a newer lane stopped and posted its own) or that is older
-  than the pending age is `superseded` and never sent; the write fence
-  re-checks both immediately before the forge call.
+  never retried. A pending note whose stop comment a newer posted stop
+  comment replaced (a newer lane stopped and posted its own), or that is
+  older than the pending age, is `superseded` and never sent; the write
+  fence re-checks the first immediately before the forge call.
 - **No generated content.** The note is built from fixed text and the stop
   row's identity and the pull request number only. It never edits or
   deletes the stop comment: the writer's only effect is still creating one

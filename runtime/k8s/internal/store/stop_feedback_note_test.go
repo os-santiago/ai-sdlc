@@ -243,3 +243,160 @@ func TestStopFeedbackNoteFenceAndSweep(t *testing.T) {
 		t.Fatal("stop rewritten")
 	}
 }
+
+// The newest publication superseding a stop names its pull request: an
+// automatic retry's attempt 2 opened #127, and its attempt 3 then opened
+// #140 (audit of #1751).
+func TestStopFeedbackNoteNamesTheNewestPullRequest(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	item := f.workItem(1, "failed")
+	f.execution(item, 1, "uncertain", 27, 90)
+	f.sentStop(1, item, 1, 90, "sent")
+	f.openedPullRequest(f.execution(item, 2, "candidate-captured", 0, 70), 60, "127")
+	f.openedPullRequest(f.execution(item, 3, "candidate-captured", 0, 30), 20, "140")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("recorded", n, err)
+	}
+	if state, pull := f.noteState(1, item); state != "pending" || pull != 140 {
+		t.Fatal("newest pull request", state, pull)
+	}
+}
+
+// The same issue number in another repository is another issue: its pull
+// request supersedes no stop of this repository (audit of #1751).
+func TestStopFeedbackNoteIgnoresAnotherRepositorysPullRequest(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	item := f.workItem(1, "failed")
+	f.execution(item, 1, "uncertain", 0, 60)
+	f.sentStop(1, item, 1, 60, "sent")
+	other := f
+	other.repository = f.repository + "-other"
+	other.openedPullRequest(other.execution(other.workItem(1, "failed"), 1, "candidate-captured", 0, 30), 20, "33")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 0 {
+		t.Fatal("recorded", n, err)
+	}
+	if state, _ := f.noteState(1, item); state != "" {
+		t.Fatal("note from another repository", state)
+	}
+}
+
+// A note recorded for a stop comment that a newer posted stop comment then
+// replaced is never begun, even before the sweep runs (audit of #1751).
+func TestStopFeedbackNoteBeginSkipsAReplacedStop(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	item := f.workItem(1, "failed")
+	f.execution(item, 1, "uncertain", 0, 60)
+	f.sentStop(1, item, 1, 60, "sent")
+	f.openedPullRequest(f.execution(item, 2, "candidate-captured", 0, 40), 30, "21")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("recorded", n, err)
+	}
+	// The newer stop comment may have been posted (uncertain).
+	later := f.workItem(1, "failed")
+	f.execution(later, 1, "uncertain", 0, 5)
+	f.sentStop(1, later, 1, 5, "uncertain")
+	if note, ok, err := f.sender.BeginStopFeedbackNote(ctx, f.repository); err != nil || ok {
+		t.Fatal("replaced note begun", note, ok, err)
+	}
+}
+
+// A newer stop comment still to be sent defers a note instead of
+// superseding it: when that comment is superseded unsent, the older posted
+// stop comment gets its note (audit of #1751).
+func TestStopFeedbackNoteWaitsForANewerUnsentStop(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	// Before recording: a pending newer stop defers the record.
+	first := f.workItem(1, "failed")
+	f.execution(first, 1, "uncertain", 0, 90)
+	f.sentStop(1, first, 1, 90, "sent")
+	newer := f.workItem(1, "failed")
+	f.execution(newer, 1, "uncertain", 0, 50)
+	f.sentStop(1, newer, 1, 50, "pending")
+	f.openedPullRequest(f.execution(f.workItem(1, "failed"), 1, "candidate-captured", 0, 20), 10, "51")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 0 {
+		t.Fatal("recorded under a pending newer stop", n, err)
+	}
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET state='superseded',finished_at=clock_timestamp() WHERE work_item_uuid='%s'`, newer))
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("recorded once the newer stop was superseded", n, err)
+	}
+	// After recording: a pending newer stop defers the send and the sweep
+	// keeps the note; once that stop is superseded unsent, the note is sent.
+	second := f.workItem(2, "failed")
+	f.execution(second, 1, "uncertain", 0, 90)
+	f.sentStop(2, second, 1, 90, "uncertain")
+	f.openedPullRequest(f.execution(second, 2, "candidate-captured", 0, 40), 30, "52")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("recorded second", n, err)
+	}
+	pending := f.workItem(2, "failed")
+	f.execution(pending, 1, "uncertain", 0, 5)
+	f.sentStop(2, pending, 1, 5, "pending")
+	if _, err := f.sender.SweepStopFeedbackNotes(ctx, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ := f.noteState(2, second); state != "pending" {
+		t.Fatal("deferred note superseded", state)
+	}
+	// Only the first issue's note can be begun now.
+	if note, ok := f.sendNote(700); !ok || note.Stop.IssueNumber != 1 || note.PullRequest != 51 {
+		t.Fatal("first note", note, ok)
+	}
+	if _, ok := f.sendNote(701); ok {
+		t.Fatal("note sent under a pending newer stop")
+	}
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET state='superseded',finished_at=clock_timestamp() WHERE work_item_uuid='%s'`, pending))
+	if note, ok := f.sendNote(702); !ok || note.Stop.WorkItem != second || note.PullRequest != 52 {
+		t.Fatal("deferred note", note, ok)
+	}
+}
+
+// The candidate scan is bounded: a stop older than StopFeedbackNoteStopAge
+// gets no note, and a proof that is not JSON or not UTF-8 names no pull
+// request without failing the step (audit of #1751).
+func TestStopFeedbackNoteBoundsAndToleratesProofs(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	old := f.workItem(1, "failed")
+	f.execution(old, 1, "uncertain", 0, 8*24*60)
+	f.sentStop(1, old, 1, 8*24*60, "sent")
+	f.openedPullRequest(f.execution(old, 2, "candidate-captured", 0, 30), 20, "61")
+	bad := map[int]string{}
+	for i, proof := range []string{`\xfffe00`, `\x7b`, `\x5b5d`} {
+		item := f.workItem(10+i, "failed")
+		f.execution(item, 1, "uncertain", 0, 60)
+		f.sentStop(10+i, item, 1, 60, "sent")
+		candidate := f.execution(item, 2, "candidate-captured", 0, 30)
+		f.openedPullRequest(candidate, 20, "62")
+		f.seed(fmt.Sprintf(`UPDATE published_records SET proof='%s' WHERE publication_id='publication-%s'`, proof, stopDigest("p", candidate)))
+		bad[10+i] = item
+	}
+	good := f.workItem(2, "failed")
+	f.execution(good, 1, "uncertain", 0, 60)
+	f.sentStop(2, good, 1, 60, "sent")
+	f.openedPullRequest(f.execution(good, 2, "candidate-captured", 0, 30), 20, "63")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("recorded", n, err)
+	}
+	if state, pull := f.noteState(2, good); state != "pending" || pull != 63 {
+		t.Fatal("good proof", state, pull)
+	}
+	if state, _ := f.noteState(1, old); state != "" {
+		t.Fatal("note for a stop past the stop age", state)
+	}
+	for issue, item := range bad {
+		if state, _ := f.noteState(issue, item); state != "" {
+			t.Fatal("note from a malformed proof", issue, state)
+		}
+	}
+	for proof, want := range map[string]int{`{"pullRequest":7}`: 7, `{"pullRequest":2147483647}`: 2147483647, `{"pullRequest":2147483648}`: 0, `{"pullRequest":"7"}`: 0,
+		`{"pullRequest":7.0}`: 0, `{"pullRequest":07}`: 0, `{}`: 0, `{"pullRequest":9999999999}`: 0, "\xff": 0} {
+		if got, ok := stopFeedbackNotePullRequest([]byte(proof)); got != want || ok != (want > 0) {
+			t.Fatal(proof, got, ok)
+		}
+	}
+}

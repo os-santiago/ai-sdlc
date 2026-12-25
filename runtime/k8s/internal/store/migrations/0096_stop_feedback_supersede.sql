@@ -42,3 +42,6 @@ ALTER TABLE stop_feedback
         AND (note_state IS NOT DISTINCT FROM 'pending') <= (note_started_at IS NULL)
         AND (note_finished_at IS NOT NULL) = COALESCE(note_state IN ('sent', 'uncertain', 'superseded'), false));
 CREATE INDEX stop_feedback_note_pending ON stop_feedback(note_created_at) WHERE note_state = 'pending';
+-- The note candidate scan reads only recent stop rows without a note
+-- (store.StopFeedbackNoteStopAge).
+CREATE INDEX stop_feedback_note_candidates ON stop_feedback(repository, stopped_at) WHERE note_state IS NULL AND state IN ('sent', 'uncertain');
