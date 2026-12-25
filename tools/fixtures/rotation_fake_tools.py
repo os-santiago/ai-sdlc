@@ -171,7 +171,75 @@ def podman(state, args):
         return json.dumps({'version': 'ai-sdlc.repository-binding-inspection/v1', 'repository': repository,
                            'stranded': stranded, 'cursor': {'present': present, 'hasWatermark': present},
                            'connections': list(reversed(database.get('connections', [])))[:20]})
+    if operation in ('inspect-repository-allowlist', 'record-repository-allowlist'):
+        return allowlist(database, operation, request)
     raise SystemExit('unexpected podman call')
+
+
+GENESIS = '0' * 64
+# The document of the running call, for a refusal that still changes state.
+CURRENT = {}
+
+
+def persist():
+    STATE.write_text(json.dumps(CURRENT['state']))
+
+
+def allowlist(database, operation, request):
+    """The allowlist commands (store.InspectRepositoryAllowlist and
+    store.RecordRepositoryAllowlist) over database['allowlist'] (the
+    revisions, oldest first). database['allowlistFail'] injects a refusal:
+    'unknown' (a migrator that predates the commands), 'invalid-chain',
+    'maintenance-identity'. database['allowlistBusy'] record calls are
+    refused generically (a busy maintenance lock) and, with
+    database['allowlistLostAnswer'], one revision commits but its answer is
+    lost."""
+    failure = database.get('allowlistFail')
+    if failure == 'unknown':
+        sys.stderr.write('2026/12/25 10:00:00 unknown migrator operation\n')
+        raise SystemExit(1)
+    prefix = 'repository allowlist inspection denied' if operation == 'inspect-repository-allowlist' else \
+        'repository allowlist denied'
+    if failure in ('invalid-chain', 'maintenance-identity') and (operation == 'inspect-repository-allowlist'
+                                                                 or failure == 'invalid-chain'):
+        sys.stderr.write('2026/12/25 10:00:00 ' + prefix + ': ' + failure + '\n')
+        raise SystemExit(1)
+    revisions = database.get('allowlist', [])
+    head = revisions[-1]['digest'] if revisions else GENESIS
+    if operation == 'inspect-repository-allowlist':
+        if set(request) != {'databaseURL'}:
+            raise SystemExit('unexpected allowlist inspection request')
+        history = [{key: row[key] for key in ('revision', 'digest', 'previousDigest', 'actor', 'reason')}
+                   for row in reversed(revisions[-20:])]
+        return json.dumps({'version': 'ai-sdlc.repository-allowlist-inspection/v1', 'revisions': len(revisions),
+                           'headDigest': head, 'document': json.loads(revisions[-1]['document']) if revisions else None,
+                           'history': history})
+    if set(request) != {'databaseURL', 'documentJSON', 'previousDigest', 'actor', 'reason'}:
+        raise SystemExit('unexpected allowlist record request')
+    if database.get('allowlistBusy'):
+        database['allowlistBusy'] -= 1
+        persist()
+        sys.stderr.write('2026/12/25 10:00:00 repository allowlist denied\n')
+        raise SystemExit(1)
+    document = request['documentJSON']
+    canonical = json.dumps(json.loads(document), sort_keys=True, separators=(',', ':'))
+    if canonical != document or not request['actor'].startswith('gh:'):
+        sys.stderr.write('2026/12/25 10:00:00 repository allowlist denied\n')
+        raise SystemExit(1)
+    if request['previousDigest'] != head:
+        sys.stderr.write('2026/12/25 10:00:00 repository allowlist denied: stale-chain\n')
+        raise SystemExit(1)
+    digest = hashlib.sha256(document.encode()).hexdigest()
+    revisions = database.setdefault('allowlist', [])
+    revisions.append({'revision': len(revisions) + 1, 'document': document, 'digest': digest, 'previousDigest': head,
+                      'actor': request['actor'], 'reason': request['reason']})
+    if database.pop('allowlistLostAnswer', False):
+        # The revision committed, but its answer was lost.
+        persist()
+        sys.stderr.write('2026/12/25 10:00:00 repository allowlist denied\n')
+        raise SystemExit(1)
+    return json.dumps({'version': 'ai-sdlc.repository-allowlist-revision/v1', 'revision': len(revisions), 'digest': digest,
+                       'previousDigest': head, 'entries': len(json.loads(document)['entries'])})
 
 
 def revision(policy_json):
@@ -216,6 +284,7 @@ def main():
     with open(STATE.with_suffix('.lock'), 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = json.loads(STATE.read_text())
+        CURRENT['state'] = state
         state['log'].append([tool] + sys.argv[1:])
         if tool == 'kubectl' and 'port-forward' in sys.argv:
             STATE.write_text(json.dumps(state))
