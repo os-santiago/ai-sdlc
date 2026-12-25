@@ -710,6 +710,8 @@ class Issue1745AuditTests(unittest.TestCase):
     def test_pom_values_in_cdata_or_with_comments_are_read(self):
         for snippet in ('<groupId><![CDATA[log4j]]></groupId><artifactId>log4j</artifactId>',
                         '<groupId>log<!-- the group -->4j</groupId><artifactId>log4j</artifactId>',
+                        '<groupId>log<!-- the group --!>4j</groupId><artifactId>log4j</artifactId>',
+                        '<groupId>log<!-- a <!-- b -->4j</groupId><artifactId>log4j</artifactId>',
                         '<!-- <dependency><groupId>log4j</groupId><artifactId>log4j</artifactId></dependency> -->',
                         '<groupId>log4j</groupId><!-- unterminated <artifactId>log4j</artifactId>',
                         '<groupId>log<!-- c -->4j</groupId><!-- unterminated <artifactId>log4j</artifactId>',

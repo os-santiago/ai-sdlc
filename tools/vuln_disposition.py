@@ -200,24 +200,24 @@ MAX_POM_PAIRS = 64  # per element: all groupId x artifactId pairs up to this, el
 
 
 CDATA_MARK = re.compile(r'<!\[CDATA\[|\]\]>')
-COMMENT_MARK = re.compile(r'<!--|-->')
+# A comment opens with <!-- and ends with --> or --!> (HTML parsers accept both).
+COMMENT_MARK = re.compile(r'<!--|--!?>')
 
 
 def _pom_readings(text):
     """text with CDATA markers removed (<![CDATA[log4j]]> is log4j), read once without its comments
     (log<!-- x -->4j is log4j) and once with only the comment markers removed (a commented-out
-    dependency still names its package). A comment that never closes is kept. Linear: each find
-    starts where the previous one ended."""
+    dependency still names its package). A comment that never closes is kept. Linear: one scan over
+    the markers."""
     text = CDATA_MARK.sub('', text)
-    kept, at = [], 0
-    while True:
-        start = text.find('<!--', at)
-        end = text.find('-->', start + 4) if start >= 0 else -1
-        if end < 0:
-            kept.append(text[at:])
-            break
-        kept.append(text[at:start])
-        at = end + 3
+    kept, at, opened = [], 0, None
+    for mark in COMMENT_MARK.finditer(text):
+        if opened is None and mark.group() == '<!--':
+            opened = mark.start()
+        elif opened is not None and mark.group() != '<!--':
+            kept.append(text[at:opened])
+            at, opened = mark.end(), None
+    kept.append(text[at:])
     return {''.join(kept), COMMENT_MARK.sub('', text)}
 
 
