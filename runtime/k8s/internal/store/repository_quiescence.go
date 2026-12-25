@@ -62,10 +62,13 @@ type RepositoryQuiescence struct {
 	ExternalReviewRounds int `json:"externalReviewRounds"`
 	// External review replies or resolutions in intent (possibly mid-send).
 	ExternalReviewReplies int `json:"externalReviewReplies"`
-	// Stop, admission and readiness feedback comments in intent (possibly
+	// Stop comments, superseding notes, admission and readiness feedback
+	// comments in intent and younger than their intent age (possibly
 	// mid-send), or pending and younger than their pending age (the sender
-	// can still post them; an older one is only ever superseded, so a
-	// disabled sender cannot hold a drain past that age).
+	// can still post them). Past either age a row can produce no effect: an
+	// older pending row is only ever superseded, and an older intent is only
+	// ever recorded uncertain (see repositoryQuiescenceQuery). A disabled or
+	// removed sender therefore cannot hold a drain or a disconnect past them.
 	FeedbackIntents int `json:"feedbackIntents"`
 	// Verification handoffs sent with no verification request yet, while
 	// the generation is unexpired: a request can still appear.
@@ -276,6 +279,36 @@ func seconds(d time.Duration) string { return strconv.FormatInt(int64(d/time.Sec
 // statement (one snapshot). A row belongs to the repository through its
 // generation (execution_requests.repository), as the stranding journal's
 // selection does, or through its own repository column where it has one.
+//
+// The feedback intent age rule (issue #1756) is the one rule for how old a
+// feedback intent may be and still count as work in flight: a stop comment
+// or superseding note intent counts while it started within
+// StopFeedbackIntentAge, an admission feedback intent within
+// AdmissionFeedbackIntentAge and a readiness feedback intent within
+// ReadinessFeedbackIntentAge. An intent exactly at its age no longer counts,
+// the same instant its sweep records it uncertain (started_at <= now - age)
+// and the configuration upgrade fence stops counting it.
+//
+// Why quiescence ignores a stale intent rather than the disconnect aging it:
+//   - safety: a send is bounded by its sender's 30-second step context (and
+//     the forge client's shorter timeout), so after the intent age no forge
+//     request of that send can still be in flight. Its outcome is unknown
+//     for good, which is what uncertain records. A send begins only from
+//     pending, and every write fence and every release back to pending
+//     admits an intent only while it is younger than its intent age less
+//     FeedbackSendWindow (feedbackSendable): an intent that passed its fence
+//     is counted until its forge write has ended, and a stale intent is
+//     never fenced live or released to be sent again. A stale intent can
+//     produce no further effect, so it is not work in flight;
+//   - liveness: the drain polls this same read-only definition before any
+//     disconnect runs. Aging inside DisconnectRepository alone would leave a
+//     drain waiting forever once the release manager is gone or its
+//     feedback option is off (Sender.Step returns before its sweep);
+//   - ownership: the feedback journals stay written only by the release
+//     manager's sweep. The stale row stays in intent until a release
+//     manager for the repository sweeps it; quiescence, the drain,
+//     DisconnectRepository and any later unbind read the rule, none of them
+//     writes it.
 var repositoryQuiescenceQuery = `WITH
  gen AS (SELECT id,work_item_uuid,expires_at,state,payload FROM public.execution_requests WHERE repository=$1),
  pub AS (SELECT p.id,p.state FROM public.publication_requests p WHERE p.candidate_id IN (SELECT id FROM gen)),
@@ -306,13 +339,13 @@ SELECT
   + (SELECT count(*) FROM public.publication_effects f WHERE f.request_id IN (SELECT id FROM pub) AND f.completed_at IS NULL AND f.not_sent_at IS NULL),
  (SELECT count(*) FROM public.external_review_rounds x WHERE x.publication_id IN (SELECT id FROM pub) AND x.state='planned'),
  (SELECT count(*) FROM public.external_review_replies x WHERE x.publication_id IN (SELECT id FROM pub) AND (x.state='intent' OR x.resolve_state='intent')),
- (SELECT count(*) FROM public.stop_feedback s WHERE s.repository=$1 AND (s.state='intent'
+ (SELECT count(*) FROM public.stop_feedback s WHERE s.repository=$1 AND ((s.state='intent' AND s.started_at>clock_timestamp()-interval '` + seconds(StopFeedbackIntentAge) + `')
    OR (s.state='pending' AND s.created_at>clock_timestamp()-interval '` + seconds(StopFeedbackPendingAge) + `')
    OR (s.note_state='intent' AND s.note_started_at>clock_timestamp()-interval '` + seconds(StopFeedbackIntentAge) + `')
    OR (s.note_state='pending' AND s.note_created_at>clock_timestamp()-interval '` + seconds(StopFeedbackPendingAge) + `')))
-  + (SELECT count(*) FROM public.admission_feedback s WHERE s.repository=$1 AND (s.state='intent'
+  + (SELECT count(*) FROM public.admission_feedback s WHERE s.repository=$1 AND ((s.state='intent' AND s.started_at>clock_timestamp()-interval '` + seconds(AdmissionFeedbackIntentAge) + `')
    OR (s.state='pending' AND s.created_at>clock_timestamp()-interval '` + seconds(AdmissionFeedbackPendingAge) + `')))
-  + (SELECT count(*) FROM public.readiness_feedback s WHERE s.repository=$1 AND (s.state='intent'
+  + (SELECT count(*) FROM public.readiness_feedback s WHERE s.repository=$1 AND ((s.state='intent' AND s.started_at>clock_timestamp()-interval '` + seconds(ReadinessFeedbackIntentAge) + `')
    OR (s.state='pending' AND s.created_at>clock_timestamp()-interval '` + seconds(ReadinessFeedbackPendingAge) + `'))),
  (SELECT count(*) FROM public.verification_handoffs h JOIN gen ON gen.id=h.candidate_id
    WHERE h.state='sent' AND gen.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM public.verification_requests v WHERE v.candidate_id=h.candidate_id)),
