@@ -10,7 +10,7 @@ import (
 )
 
 // StopFeedbackNote is the one note that supersedes a posted stop comment
-// (issue #1744, migration 0096): the stop row it supersedes and the pull
+// (issue #1744, migration 0097): the stop row it supersedes and the pull
 // request a later attempt of the issue opened, a journal value read from
 // the publication's proof.
 type StopFeedbackNote struct {

@@ -722,7 +722,7 @@ The rules, all on journal values:
   1..2^31-1 there (or that is not JSON) gets no note and never fails the
   step.
 - **At most once.** The note is journaled on the stop row itself
-  (`stop_feedback.note_*`, migration 0096): `pending`, then `intent` before
+  (`stop_feedback.note_*`, migration 0097): `pending`, then `intent` before
   the forge call, then `sent` (with the note's comment ID) or `uncertain`,
   never retried. A pending note whose stop comment a newer posted stop
   comment replaced (a newer lane stopped and posted its own), or that is
@@ -738,13 +738,13 @@ most one comment. The release manager logs `stop feedback: note-sent`,
 `note-uncertain` or `note-superseded`; journal failures count as stop
 feedback stops, as above.
 
-Migration 0096 adds the six nullable `note_*` columns, their checks and a
+Migration 0097 adds the six nullable `note_*` columns, their checks and a
 partial index to `stop_feedback`; it fills no row, so every existing stop row
 has no note. Role provisioning grants the release manager `UPDATE` on those
 columns with the option. **Roles must be re-provisioned with the
 migration**; against a schema or role without them, the note step fails,
 counted and logged, and stop comments are posted as before. A configuration
-upgrade admits a source without 0096 (`store.StopFeedbackNoteMigrations`),
+upgrade admits a source without 0097 (`store.StopFeedbackNoteMigrations`),
 and a note send in `intent` younger than 10 minutes blocks an upgrade and a
 repository disconnect like a stop comment send.
 
