@@ -159,12 +159,14 @@ def visible_text(text):
 
 
 # A pom.xml snippet: <groupId>g</groupId> and <artifactId>a</artifactId> in one element. POM_TAG is
-# any tag (a namespace prefix and attributes allowed) and the text up to the next tag; the name is
-# followed only by whitespace, `/` or `>`, and every repetition is bounded, so a scan is linear.
-POM_TAG = re.compile(r'<\s*(/?)\s*(?:[A-Za-z_][\w.-]{0,99}:)?([A-Za-z_][\w.-]{0,99})(?:[\s/][^<>]{0,500})?>([^<]*)',
+# any tag (a namespace prefix and attributes allowed; a trailing `/` closes it at once) and the text
+# up to the next tag. Whitespace after `/` is matched only once a `/` is consumed, the name is
+# followed only by whitespace, `/` or `>`, and every other repetition is bounded, so a scan is linear.
+POM_TAG = re.compile(r'<\s*(?:(/)\s*)?(?:[A-Za-z_][\w.-]{0,99}:)?([A-Za-z_][\w.-]{0,99})((?:[\s/][^<>]{0,500})?)>([^<]*)',
                      re.ASCII)
-# Elements that hold a groupId/artifactId pair of their own: their tags separate one pair from the
-# next. An unknown element separates nothing, so its fields can only pair with too many others.
+# Elements that hold a groupId/artifactId pair of their own: each keeps its own fields, and its
+# parent's fields are restored when it closes (an <exclusions> block between a dependency's groupId
+# and artifactId). An unknown element separates nothing, so its fields can only pair with more.
 POM_ELEMENTS = frozenset(('project', 'parent', 'dependencies', 'dependency', 'dependencymanagement', 'exclusions',
                           'exclusion', 'build', 'plugins', 'plugin', 'pluginmanagement', 'extensions', 'extension',
                           'annotationprocessorpaths', 'path', 'profiles', 'profile', 'reporting', 'reportplugins',
@@ -175,31 +177,38 @@ MAX_POM_PAIRS = 64  # per element: all groupId x artifactId pairs up to this, el
 def pom_coordinates(text):
     """The group:artifact pairs of pom XML in text: in each element, every groupId with every
     artifactId (or, past MAX_POM_PAIRS, each field with the nearest earlier field of the other kind,
-    so the output stays linear)."""
-    named, fields = set(), []
+    so the output stays linear). Only values that are coordinates are paired, so no pair is longer
+    than two coordinates. A snippet may open or close elements it does not show: a closing tag
+    without an opening one ends the current fields, and fields still open at the end are paired."""
+    named, fields, parents = set(), [], []
 
-    def pair():
-        groups = [value for kind, value in fields if kind == 'groupid']
-        artifacts = [value for kind, value in fields if kind == 'artifactid']
+    def pair(fields):
+        groups = [value for kind, value in fields if kind == 'groupid' and COORDINATE.fullmatch(value)]
+        artifacts = [value for kind, value in fields if kind == 'artifactid' and COORDINATE.fullmatch(value)]
         if len(groups) * len(artifacts) <= MAX_POM_PAIRS:
             named.update(f'{g}:{a}' for g in groups for a in artifacts)
         else:
             last = {}
             for kind, value in fields:
                 other = last.get('artifactid' if kind == 'groupid' else 'groupid')
-                if other is not None:
+                if other is not None and COORDINATE.fullmatch(value) and COORDINATE.fullmatch(other):
                     named.add(f'{value}:{other}' if kind == 'groupid' else f'{other}:{value}')
                 last[kind] = value
-        fields.clear()
 
     for match in POM_TAG.finditer(text):
-        closing, name, value = match.groups()
+        closing, name, attributes, value = match.groups()
         name = name.lower()
         if name in POM_ELEMENTS:
-            pair()
+            if closing:
+                pair(fields)
+                fields = parents.pop() if parents else []
+            elif not attributes.endswith('/'):
+                parents.append(fields)
+                fields = []
         elif name in ('groupid', 'artifactid') and not closing:
             fields.append((name, value.strip()))
-    pair()
+    for level in (fields, *parents):
+        pair(level)
     return named
 
 

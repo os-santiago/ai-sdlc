@@ -575,6 +575,21 @@ class Issue1745Tests(unittest.TestCase):
                '<groupId>g.b</groupId><artifactId>y</artifactId></exclusion></exclusions></dependency>'
                '<dependency><groupId>g.c</groupId><artifactId>z</artifactId></dependency></dependencies>')
         self.assertEqual(self.named(two), ['g.a:x', 'g.b:y', 'g.c:z'])
+        # A child element between a dependency's fields keeps the dependency's pair (CodeRabbit on ce7b8467).
+        for between in ('<exclusions/>', '<exclusions />',
+                        '<exclusions><exclusion><groupId>g.b</groupId><artifactId>y</artifactId></exclusion></exclusions>'):
+            with self.subTest(between=between):
+                named = self.named(f'<dependency><groupId>log4j</groupId>{between}<artifactId>log4j</artifactId></dependency>')
+                self.assertIn('log4j:log4j', named)
+                self.assertNotIn('log4j:y', named)
+                self.assertNotIn('g.b:log4j', named)
+        hidden = body(124) + '\n<dependency><groupId>log4j</groupId><exclusions/><artifactId>log4j</artifactId></dependency>\n'
+        self.assertEqual(run(hidden)['reason'], 'unchecked-package')
+        # A snippet may start inside an element or leave one open.
+        self.assertEqual(self.named('<groupId>g.a</groupId><artifactId>x</artifactId></dependency>'
+                                    '<dependency><groupId>g.c</groupId><artifactId>z</artifactId>'), ['g.a:x', 'g.c:z'])
+        self.assertEqual(self.named('<dependency><groupId>log4j</groupId><artifactId>log4j</artifactId><exclusions>'),
+                         ['log4j:log4j'])
         # Past the pair bound, every field still pairs with its nearest neighbour (no quadratic output).
         many = '<list>' + ''.join(f'<groupId>g{n}</groupId><artifactId>a{n}</artifactId>' for n in range(9)) + '</list>'
         named = set(self.named(many))
@@ -588,17 +603,44 @@ class Issue1745Tests(unittest.TestCase):
         self.assertEqual(run(125)['justification'], 'vulnerable_code_not_present')
 
     def test_the_detectors_are_linear(self):
+        # Each adversarial pattern at n and 4n bytes (4n within the body bound): a linear scan takes about 4 times
+        # as long, a quadratic one about 16 times. The best of three runs damps runner noise.
         import time
-        unit = disposition.MAX_BODY_BYTES // 8
         advisory = disposition.parse_advisory(body(124))[0]
-        for text in ('a:' * unit, 'a.' * unit + ':', '{a:' * (unit // 2), '${' * unit, '<' * unit, '<a' * unit,
-                     '<a ' + 'x' * unit, '<groupId>' * (unit // 5), '&#' * unit, '&amp;' * (unit // 3),
-                     '\u200b' * (unit // 2), 'a\u200b:' * (unit // 3), '\\:' * unit, 'a:a/' * (unit // 2),
-                     'a:a:[' * (unit // 3), '<groupId>g</groupId><artifactId>a</artifactId>' * (unit // 24)):
-            with self.subTest(text=text[:12]):
+        n = disposition.MAX_BODY_BYTES // 16
+        patterns = ('a:', 'a.', '{a:', '${', '<', '<a', '&#', '&amp;', '\u200b', 'a\u200b:', '\\:', 'a:a/', 'a:a:[', '<groupId>',
+                    '<groupId>g</groupId><artifactId>a</artifactId>', '< ', '</ ')
+
+        def seconds(text):
+            best = float('inf')
+            for _ in range(3):
                 started = time.monotonic()
-                disposition.unchecked_packages(body(124) + '\n' + text, advisory)
-                self.assertLess(time.monotonic() - started, 2.0)
+                disposition.unchecked_packages(text, advisory)
+                best = min(best, time.monotonic() - started)
+            return best
+
+        cases = [(p, lambda size, p=p: p * (size // len(p))) for p in patterns]
+        cases += [(name, build) for name, build in (
+            ('<a x', lambda size: '<a ' + 'x' * size), ('< spaces !', lambda size: '<' + ' ' * size + '!'),
+            ('</ spaces !', lambda size: '</' + ' ' * size + '!'), ('a.: then x', lambda size: 'a.' * (size // 2) + ':'))]
+        for name, build in cases:
+            with self.subTest(pattern=name):
+                small, large = seconds(build(n)), seconds(build(4 * n))
+                self.assertLess(large, 2.0)
+                self.assertLess(large, 9 * max(small, 0.002))
+
+    def test_the_fallback_pairs_only_coordinates(self):
+        # Past the pair bound, a 120,000-letter groupId next to 4,000 artifactIds must not build 4,000 long strings.
+        valid = ''.join(f'<groupId>g{n}</groupId><artifactId>a{n}</artifactId>' for n in range(9))
+        text = '<list>' + valid + '<groupId>' + 'g' * 120000 + '</groupId>' + ''.join(
+            f'<artifactId>b{n}</artifactId>' for n in range(4000)) + '</list>'
+        named = disposition.pom_coordinates(text)
+        self.assertTrue({f'g{n}:a{n}' for n in range(9)} <= named)
+        self.assertTrue(all(len(c) <= 2 * 100 + 1 for c in named))
+        self.assertEqual(disposition.pom_coordinates(text.replace('<list>' + valid, '<list>')), set())
+        self.assertEqual(disposition.pom_coordinates('<list>' + '<groupId>g.x</groupId>' * 9 + '<artifactId>a</artifactId>' * 9
+                                                     + '</list>'), {'g.x:a'})
+        self.assertEqual(disposition.pom_coordinates('<groupId>${g}</groupId><artifactId>a</artifactId>'), set())
 
 
 class CommandLineTests(unittest.TestCase):
