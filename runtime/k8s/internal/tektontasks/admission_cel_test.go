@@ -702,3 +702,145 @@ func TestOpenShiftCIAdmissionPoliciesLimitTheMavenUpdatePipelineToAdministrators
 		}
 	}
 }
+
+// dependencyDispositionRun is the PipelineRun tools/tekton_ci_run.py renders
+// for the dependency disposition (#1732 stage 2).
+func dependencyDispositionRun(t *testing.T) map[string]any {
+	t.Helper()
+	pod := map[string]any{"automountServiceAccountToken": false,
+		"securityContext": map[string]any{"runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532}}
+	issue := "A scanner reports CVE-2022-22965.\n\n> rest-villains: CVE-2022-22965 critical, package org.springframework:spring-beans@5.3.17, fixed in 5.3.18.\n"
+	return plain(t, map[string]any{
+		"apiVersion": "tekton.dev/v1", "kind": "PipelineRun",
+		"metadata": map[string]any{"generateName": "maven-dependency-disposition-", "namespace": "ai-sdlc-ci",
+			"labels": map[string]any{"app.kubernetes.io/part-of": "ai-sdlc", "ai-sdlc.io/pipeline": "ai-sdlc-maven-dependency-disposition"}},
+		"spec": map[string]any{
+			"pipelineRef": map[string]any{"name": "ai-sdlc-maven-dependency-disposition"},
+			"params": []any{
+				map[string]any{"name": "repository", "value": "os-santiago/quarkus-super-heroes"},
+				map[string]any{"name": "revision", "value": strings.Repeat("c", 40)},
+				map[string]any{"name": "module", "value": "rest-villains"},
+				map[string]any{"name": "issue", "value": issue},
+				map[string]any{"name": "timestamp", "value": "2026-12-25T08:00:00Z"},
+			},
+			"timeouts":        map[string]any{"pipeline": "1h0m0s"},
+			"taskRunTemplate": map[string]any{"serviceAccountName": "ai-sdlc-ci-runner", "podTemplate": pod},
+			"workspaces": []any{
+				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
+					"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "4Gi"}}}}},
+				map[string]any{"name": "maven-cache", "persistentVolumeClaim": map[string]any{
+					"claimName": "ai-sdlc-ci-maven-cache-0123456789abcdef", "readOnly": true}},
+				map[string]any{"name": "maven-settings", "configMap": map[string]any{"name": "ai-sdlc-maven-settings"}},
+			},
+		},
+	})
+}
+
+func TestCIAdmissionPoliciesLimitTheDependencyDispositionPipelineToAdministrators(t *testing.T) {
+	runs := loadPolicies(t)["ai-sdlc-ci-pipelineruns"]
+	run := dependencyDispositionRun(t)
+	create := func(object map[string]any, user string, groups ...string) string {
+		return verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: user, groups: groups, object: object})
+	}
+	for _, group := range []string{"system:masters", "kubeadm:cluster-admins"} {
+		if got := create(run, "kubernetes-admin", group); got != "admit" {
+			t.Fatal("the rendered disposition run is refused for an administrator", group, got)
+		}
+	}
+	// No controller identity runs it until factory routing (#1732 stage 3).
+	for _, user := range []string{controllerSA, "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller", "developer"} {
+		if got := create(run, user, "system:authenticated"); got != "deny" {
+			t.Fatal("the disposition run is admitted for a non-administrator", user, got)
+		}
+	}
+	params := func(s map[string]any) []any { return s["params"].([]any) }
+	setParam := func(name string, value any) func(map[string]any) {
+		return func(s map[string]any) {
+			for _, p := range params(s) {
+				if p.(map[string]any)["name"] == name {
+					p.(map[string]any)["value"] = value
+				}
+			}
+		}
+	}
+	without := func(name string) func(map[string]any) {
+		return func(s map[string]any) {
+			kept := []any{}
+			for _, p := range params(s) {
+				if p.(map[string]any)["name"] != name {
+					kept = append(kept, p)
+				}
+			}
+			s["params"] = kept
+		}
+	}
+	workspace := func(s map[string]any, name string) map[string]any {
+		for _, w := range s["workspaces"].([]any) {
+			if w.(map[string]any)["name"] == name {
+				return w.(map[string]any)
+			}
+		}
+		t.Fatal("no workspace", name)
+		return nil
+	}
+	// At most 16384 characters, whatever their encoding.
+	if got := create(func() map[string]any {
+		copied := plain(t, run)
+		setParam("issue", strings.Repeat("é", 16384))(copied["spec"].(map[string]any))
+		return copied
+	}(), "kubernetes-admin", "system:masters"); got != "admit" {
+		t.Fatal("an issue of 16384 characters is refused", got)
+	}
+	for name, change := range map[string]func(map[string]any){
+		"short-revision":  setParam("revision", "main"),
+		"oversized-issue": setParam("issue", strings.Repeat("x", 16385)),
+		"empty-issue":     setParam("issue", ""),
+		"array-issue":     setParam("issue", []any{"x"}),
+		"local-timestamp": setParam("timestamp", "2026-12-25T08:00:00-03:00"),
+		"no-timestamp":    without("timestamp"),
+		"no-issue":        without("issue"),
+		"no-revision":     without("revision"),
+		"two-issues":      func(s map[string]any) { s["params"] = append(params(s), map[string]any{"name": "issue", "value": "x"}) },
+		"two-timestamps": func(s map[string]any) {
+			s["params"] = append(params(s), map[string]any{"name": "timestamp", "value": "2026-12-25T08:00:00Z"})
+		},
+		"writable-cache": func(s map[string]any) {
+			workspace(s, "maven-cache")["persistentVolumeClaim"].(map[string]any)["readOnly"] = false
+		},
+		"other-settings": func(s map[string]any) { workspace(s, "maven-settings")["configMap"] = map[string]any{"name": "other"} },
+		"step-image": func(s map[string]any) {
+			s["params"] = append(params(s), map[string]any{"name": "step-image", "value": "x"})
+		},
+		"egress-label": func(s map[string]any) {
+			s["taskRunSpecs"] = []any{map[string]any{"pipelineTaskName": "disposition",
+				"metadata": map[string]any{"labels": map[string]any{"ai-sdlc.io/ci-egress": "fetch"}}}}
+		},
+	} {
+		copied := plain(t, run)
+		change(copied["spec"].(map[string]any))
+		if got := create(copied, "kubernetes-admin", "system:masters"); got != "deny" {
+			t.Fatal("mutated disposition run admitted:", name, got)
+		}
+	}
+}
+
+func TestOpenShiftCIAdmissionPoliciesLimitTheDependencyDispositionPipelineToAdministrators(t *testing.T) {
+	runs := loadPolicyFile(t, openshiftPolicies)["ai-sdlc-ci-pipelineruns"]
+	for _, c := range []struct {
+		user   string
+		groups []string
+		want   string
+	}{
+		{"kube:admin", []string{"system:cluster-admins"}, "admit"},
+		{"someone", []string{"ai-sdlc-admins"}, "admit"},
+		{"system:serviceaccount:ai-sdlc-system:ai-sdlc-installer", nil, "admit"},
+		{"developer", []string{"system:authenticated"}, "deny"},
+		{controllerSA, nil, "deny"},
+	} {
+		got := verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: c.user, groups: c.groups,
+			object: dependencyDispositionRun(t)})
+		if got != c.want {
+			t.Fatal("OpenShift disposition run verdict", c.user, got)
+		}
+	}
+}
