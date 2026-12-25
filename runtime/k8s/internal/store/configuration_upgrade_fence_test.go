@@ -453,10 +453,10 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if !slices.Contains(RelaxationMigrations, "0095_engine_metrics_stopped_before_exit.sql") || catalog[len(catalog)-2].Filename != "0095_engine_metrics_stopped_before_exit.sql" {
 		t.Fatal("engine metrics stopped-before-exit relaxation misclassified")
 	}
-	// 0096 adds the stop feedback superseding note columns (issue #1744):
-	// an additive journal change, not a relaxation.
-	if !slices.Equal(StopFeedbackNoteMigrations, []string{catalog[len(catalog)-1].Filename}) || catalog[len(catalog)-1].Filename != "0096_stop_feedback_supersede.sql" || slices.Contains(RelaxationMigrations, "0096_stop_feedback_supersede.sql") {
-		t.Fatal("stop feedback note migration misclassified")
+	// 0096 admits the model call stop gateway (issue #1747): a relaxation,
+	// as 0095 was.
+	if !slices.Contains(RelaxationMigrations, "0096_model_stop_gateway.sql") || catalog[len(catalog)-1].Filename != "0096_model_stop_gateway.sql" {
+		t.Fatal("model stop gateway relaxation misclassified")
 	}
 	changed := slices.Clone(catalog)
 	changed[len(changed)-1].SHA256 = strings.Repeat("0", 64)

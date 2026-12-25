@@ -77,8 +77,11 @@ func (db *DB) RecordExecutionFailureDiagnosed(ctx context.Context, l Lifecycle, 
 // the call with HTTP 429 once the gateway's retry window or the call's
 // budget was spent; "provider" any other provider failure or a gateway
 // deadline; "provider-request-too-large" a request the upstream cannot take;
-// "deadline" a call whose deadline left no time to dispatch it.
-var ModelStops = []string{"provider", "provider-request-too-large", "provider-rate-limited", "deadline"}
+// "deadline" a call whose deadline left no time to dispatch it; "gateway"
+// (migration 0096, issue #1747) a call the worker's model gateway refused
+// before forwarding it, or whose request never reached the gateway, which
+// the model provider never saw.
+var ModelStops = []string{"provider", "provider-request-too-large", "provider-rate-limited", "deadline", "gateway"}
 
 // RecordExecutionFailureModelStop is RecordExecutionFailure that also names
 // the model call stop (ModelStops) after which the controller stopped the

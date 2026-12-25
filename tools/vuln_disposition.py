@@ -49,6 +49,7 @@ is.
 import argparse
 import datetime
 import hashlib
+import html
 import json
 import os
 import re
@@ -106,12 +107,16 @@ def finding_like(line):
 # err towards naming too much (a false name costs a disposition, a missed one would be unsafe).
 # NAMED_COORDINATE: dotted or not (log4j:log4j, g.b:2fa, g.b:_core): an artifact with a letter or _
 # (not a time such as 16:36), not preceded by `$`, `{` or a name character, and followed by neither
-# a name character, `/`, an address (@host) nor another name segment (urn:ai-sdlc:x,
-# ${script:javascript:x}); a version may follow (@1, :1, or :jar:1 as in group:artifact[:type]:version).
+# a name character, a `/` that starts no version (pkg:maven/g/a; log4j:log4j/1.2.17 counts), an
+# address (@host) nor another name segment (urn:ai-sdlc:x, ${script:javascript:x}). What may follow
+# a `:` is a version or what stands for one: a digit (:1, as in group:artifact[:type]:version), a
+# range (:[1.2,1.3), :(,1.3]), a property (:${v}), RELEASE or LATEST, or a packaging then `:`
+# (:jar:1).
 NAMED_COORDINATE = re.compile(
     r'(?<![\w.:/@${-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):'
     r'((?=[A-Za-z0-9_.-]*[A-Za-z_])[A-Za-z0-9_][A-Za-z0-9_.-]*)'
-    r'(?![A-Za-z0-9_./-]|:(?![0-9]|(?:jar|pom|war|test-jar|aar|zip|bundle|maven-plugin):)|@[^0-9])',
+    r'(?![A-Za-z0-9_.-]|/(?![0-9])'
+    r'|:(?![0-9]|[\[(]|\$\{|RELEASE|LATEST|(?:jar|pom|war|test-jar|aar|zip|bundle|maven-plugin):)|@[^0-9])',
     re.ASCII)
 # NAMED_DOTTED: any dotted group:artifact, digit-led too (g.b:2fa, g.b:123), whatever follows it
 # (g.b:a: prose, g.b:a:RELEASE, g.b:a:[1.0,2.0), g.b:a:${v}, g.b:a/..., g.b:a@host, $g.b:a) except
@@ -120,6 +125,200 @@ NAMED_COORDINATE = re.compile(
 # detector (3424d787) named.
 NAMED_DOTTED = re.compile(
     r'(?<![\w.:/@-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):([A-Za-z0-9_][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-]|//)', re.ASCII)
+# NAMED_WRAPPED: a coordinate in braces, ${log4j:log4j} or {log4j:log4j}: NAMED_COORDINATE refuses
+# `$` and `{` before a group for ${script:javascript:x}, which has a further segment before `}`.
+# A lookup such as ${env:HOME} counts too (a false name only costs a disposition).
+NAMED_WRAPPED = re.compile(
+    r'\{([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):((?=[A-Za-z0-9_.-]*[A-Za-z_])[A-Za-z0-9_][A-Za-z0-9_.-]*)\}', re.ASCII)
+
+# What a rendered body shows but its source hides: HTML entities (log4j&#58;log4j renders as
+# log4j:log4j; decoded up to a few nested levels, each pass linear), Markdown backslash escapes of
+# ASCII punctuation (log4j\:log4j) and invisible characters inside a coordinate (a zero-width space,
+# a soft hyphen, a variation selector): every format character (Cf) and the other default-ignorable
+# code points, which render as nothing.
+MAX_ENTITY_PASSES = 4
+MARKDOWN_ESCAPE = re.compile(r'\\([!-/:-@\[-`{-~])', re.ASCII)
+IGNORABLE = frozenset((0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, *range(0x180B, 0x1810),
+                       *range(0xFE00, 0xFE10), *range(0xE0000, 0xE1000)))
+
+
+def _invisible(char):
+    return unicodedata.category(char) == 'Cf' or ord(char) in IGNORABLE
+
+
+# A decimal character reference above U+10FFFF renders as U+FFFD, but html.unescape converts its
+# digits with int(), which refuses more than 4300 of them (ValueError, leading zeros included). Each
+# one is bounded first, exactly as html.unescape renders it: leading zeros dropped, and a number of
+# more than 7 digits (above U+10FFFF) replaced by U+FFFD. Hexadecimal references convert without a
+# limit.
+DECIMAL_REFERENCE = re.compile(r'&#([0-9]+)(;?)', re.ASCII)
+
+
+def _bounded_reference(match):
+    digits = match[1].lstrip('0') or '0'
+    return '\ufffd' if len(digits) > 7 else f'&#{digits}{match[2]}'
+
+
+# Characters that render as a colon but that NFKC keeps (U+2236 RATIO, U+A789 MODIFIER LETTER COLON
+# and the colon confusables of Unicode's confusables.txt; U+FE30 before NFKC turns it into '..').
+COLON_LOOKALIKES = str.maketrans(dict.fromkeys(map(chr, (
+    0x02D0, 0x02F8, 0x0589, 0x05C3, 0x0703, 0x0704, 0x0903, 0x0A83, 0x1361, 0x1365, 0x16EC, 0x1803, 0x1804,
+    0x1809, 0x205A, 0x2236, 0x2982, 0xA4FD, 0xA789, 0xFE30)), ':'))
+
+
+def _decoded(text):
+    """text with its character references decoded, nested up to MAX_ENTITY_PASSES levels;
+    AdvisoryError if the decoder still refuses (fail closed: the body is refused rather than read
+    without its entities)."""
+    for _ in range(MAX_ENTITY_PASSES):
+        try:
+            decoded = html.unescape(DECIMAL_REFERENCE.sub(_bounded_reference, text))
+        except (ValueError, OverflowError) as error:
+            raise AdvisoryError('the body holds a character reference that cannot be decoded') from error
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _colons(text):
+    return text.translate(COLON_LOOKALIKES)
+
+
+def _nfkc(text):
+    return unicodedata.normalize('NFKC', text)
+
+
+def _without_invisible(text):
+    return ''.join(char for char in text if not _invisible(char))
+
+
+def _unescaped(text):
+    return MARKDOWN_ESCAPE.sub(r'\1', text)
+
+
+# The steps from the written body to what it renders, in order. Each step can reveal a coordinate
+# but can also hide one: a decoded or mapped colon after an artifact reads as a further name segment
+# (log4j&#58;log4j∶ x), and a removed character joins a coordinate to the next word. So the
+# detectors read every subset of the steps (readings), never only the end of the chain.
+READING_STEPS = (_decoded, _colons, _nfkc, _without_invisible, _unescaped)
+
+
+def readings(body):
+    """Every text that applies a subset of READING_STEPS to body, in order: at most 32, and as many
+    as the steps change (one for a body they leave alone). Each step is linear."""
+    texts = {body}
+    for step in READING_STEPS:
+        texts |= {step(text) for text in texts}
+    return texts
+
+
+def visible_text(text):
+    """text as it renders: every step of READING_STEPS (entities decoded, colon look-alikes read as
+    colons, NFKC, invisible characters removed, Markdown escapes resolved)."""
+    for step in READING_STEPS:
+        text = step(text)
+    return text
+
+
+# A pom.xml snippet: <groupId>g</groupId> and <artifactId>a</artifactId> in one element. POM_TAG is
+# any tag (a namespace prefix and attributes allowed; a trailing `/` closes it at once) and the text
+# up to the next tag. Whitespace after `/` is matched only once a `/` is consumed, the name is
+# followed only by whitespace, `/` or `>`, and the attributes stop at the first `<` or `>`, so a
+# scan is linear.
+POM_TAG = re.compile(r'<\s*(?:(/)\s*)?(?:[A-Za-z_][\w.-]{0,99}:)?([A-Za-z_][\w.-]{0,99})((?:[\s/][^<>]*)?)>([^<]*)',
+                     re.ASCII)
+# The same tag with quoted attribute values, which may hold `>` (<groupId data-x=">">). Every
+# alternative starts with a different character and none crosses a `<`, so a failed match gives
+# back each repetition once and every scan stops at the next `<`: linear without a length bound,
+# which would only drop a long tag's pair. POM_TAG reads the same text too, so an unclosed quote
+# (<groupId a=">) still ends at the first `>`.
+POM_TAG_QUOTED = re.compile(
+    r'<\s*(?:(/)\s*)?(?:[A-Za-z_][\w.-]{0,99}:)?([A-Za-z_][\w.-]{0,99})'
+    r'((?:[\s/](?:[^<>"\']|"[^"<]*"|\'[^\'<]*\')*)?)>([^<]*)', re.ASCII)
+# Elements that hold a groupId/artifactId pair of their own: each keeps its own fields, and its
+# parent's fields are restored when it closes (an <exclusions> block between a dependency's groupId
+# and artifactId). An unknown element separates nothing, so its fields can only pair with more.
+POM_ELEMENTS = frozenset(('project', 'parent', 'dependencies', 'dependency', 'dependencymanagement', 'exclusions',
+                          'exclusion', 'build', 'plugins', 'plugin', 'pluginmanagement', 'extensions', 'extension',
+                          'annotationprocessorpaths', 'path', 'profiles', 'profile', 'reporting', 'reportplugins',
+                          'reportplugin', 'modules', 'module', 'executions', 'execution', 'configuration'))
+MAX_POM_PAIRS = 64  # per element: all groupId x artifactId pairs up to this, else each with its nearest
+
+
+CDATA_MARK = re.compile(r'<!\[CDATA\[|\]\]>')
+# A comment opens with <!-- and ends with --> or --!> (HTML parsers accept both).
+COMMENT_MARK = re.compile(r'<!--|--!?>')
+
+
+def _pom_readings(text):
+    """text with CDATA markers removed (<![CDATA[log4j]]> is log4j), read once without its comments
+    (log<!-- x -->4j is log4j) and once with only the comment markers removed (a commented-out
+    dependency still names its package). A comment that never closes is kept. Linear: one scan over
+    the markers."""
+    text = CDATA_MARK.sub('', text)
+    kept, at, opened = [], 0, None
+    for mark in COMMENT_MARK.finditer(text):
+        if opened is None and mark.group() == '<!--':
+            opened = mark.start()
+        elif opened is not None and mark.group() != '<!--':
+            kept.append(text[at:opened])
+            at, opened = mark.end(), None
+    kept.append(text[at:])
+    return {''.join(kept), COMMENT_MARK.sub('', text)}
+
+
+def pom_coordinates(text):
+    """The group:artifact pairs of pom XML in text (in each of _pom_readings): in each element, every
+    groupId with every artifactId, read with POM_TAG and with POM_TAG_QUOTED (or, past MAX_POM_PAIRS, each field with the nearest earlier field
+    of the other kind, so the output stays linear). Only values that are coordinates are paired, so
+    no pair is longer than two coordinates. A snippet may open or close elements it does not show: a
+    closing tag outside any open element ends the current fields, one that names an element open
+    further out closes every element up to it, one that names no open element is ignored, and
+    fields still open at the end are paired."""
+    named = set()
+
+    def pair(fields):
+        groups = [value for kind, value in fields if kind == 'groupid' and COORDINATE.fullmatch(value)]
+        artifacts = [value for kind, value in fields if kind == 'artifactid' and COORDINATE.fullmatch(value)]
+        if len(groups) * len(artifacts) <= MAX_POM_PAIRS:
+            named.update(f'{g}:{a}' for g in groups for a in artifacts)
+        else:
+            last = {}
+            for kind, value in fields:
+                other = last.get('artifactid' if kind == 'groupid' else 'groupid')
+                if other is not None and COORDINATE.fullmatch(value) and COORDINATE.fullmatch(other):
+                    named.add(f'{value}:{other}' if kind == 'groupid' else f'{other}:{value}')
+                last[kind] = value
+
+    for reading, tag in [(r, t) for r in _pom_readings(text) for t in (POM_TAG, POM_TAG_QUOTED)]:
+        current, fields, parents, open_count = None, [], [], {}
+        for match in tag.finditer(reading):
+            closing, name, attributes, value = match.groups()
+            name = name.lower()
+            if name in POM_ELEMENTS:
+                if not closing:
+                    if not attributes.endswith('/'):
+                        parents.append((current, fields))
+                        open_count[name] = open_count.get(name, 0) + 1
+                        current, fields = name, []
+                elif open_count.get(name):
+                    while True:  # each pop matches one push: linear
+                        pair(fields)
+                        closed = current
+                        open_count[closed] -= 1
+                        current, fields = parents.pop()
+                        if closed == name:
+                            break
+                elif current is None:
+                    pair(fields)
+                    fields = []
+            elif name in ('groupid', 'artifactid') and not closing:
+                fields.append((name, value.strip()))
+        for level in (fields, *(f for _, f in parents)):
+            pair(level)
+    return named
+
 
 # One resolved artifact of `maven-dependency-plugin:list -DoutputFile=...`:
 # group:artifact:type[:classifier]:version:scope, then optionally " (optional)" and the JPMS module
@@ -319,11 +518,19 @@ def parse_findings(body):
 def unchecked_packages(body, advisory):
     """The group:artifact coordinates an issue body names that the advisory does not check, sorted.
     A finding that names spring-beans while the issue also names another package of the same
-    advisory must not read as the advisory's disposition."""
+    advisory must not read as the advisory's disposition.
+
+    The body is read in every reading (readings): as written, as it renders (visible_text) and every
+    reading in between, since each step can reveal one coordinate and hide another; the union of all
+    is checked."""
     checked = {p['coordinates'] for p in advisory['packages']}
-    text = unicodedata.normalize('NFKC', body)
-    named = {f'{g}:{a.rstrip(".")}' for rx in (NAMED_COORDINATE, NAMED_DOTTED) for g, a in rx.findall(text)}
-    return sorted(c for c in named - checked if all(COORDINATE.fullmatch(part) for part in c.split(':')))
+    named = set()
+    for text in readings(body):
+        named.update(f'{g}:{a.rstrip(".")}' for rx in (NAMED_COORDINATE, NAMED_DOTTED, NAMED_WRAPPED)
+                     for g, a in rx.findall(text))
+        named.update(pom_coordinates(text))
+    return sorted(c for c in named - checked
+                  if len(c.split(':')) == 2 and all(COORDINATE.fullmatch(part) for part in c.split(':')))
 
 
 def parse_advisory(body):
@@ -719,7 +926,7 @@ def main(argv=None):
                         module=args.module, resolver_exit=args.resolver_exit, unchecked=unchecked_packages(body, found))
         vex = vex_document(record, args.timestamp)
         comment = render_comment(record)
-    except (AdvisoryError, OSError, UnicodeDecodeError) as error:
+    except (AdvisoryError, OSError, UnicodeDecodeError, ValueError) as error:
         print(f'refused: {error}', file=sys.stderr)
         return 2
     try:

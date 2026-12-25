@@ -158,8 +158,10 @@ func TestProviderHeaderWaitHonorsEarlierCancellation(t *testing.T) {
 	cancel()
 	select {
 	case err := <-done:
-		if !errors.Is(err, ErrProvider) {
-			t.Fatal("cancellation accepted")
+		// The request reached the gateway, which logs the call as
+		// abandoned: not an unreached gateway (issue #1747).
+		if !errors.Is(err, ErrProvider) || errors.Is(err, ErrGatewayUnreached) {
+			t.Fatal("cancellation accepted", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("header cancellation did not terminate")
