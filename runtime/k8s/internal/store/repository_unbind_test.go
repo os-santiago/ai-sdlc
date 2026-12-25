@@ -118,7 +118,7 @@ func TestUnbindRepositoryRefusesARepositoryNotBound(t *testing.T) {
 	}
 	// Another repository is bound (rebound recorded a home).
 	refused("another repository is bound")
-	if _, err := admin.Pool.Exec(`TRUNCATE repository_connections`); err != nil {
+	if _, err := admin.Pool.Exec(emptyRepositoryConnections); err != nil {
 		t.Fatal(err)
 	}
 	refused("no connection record")

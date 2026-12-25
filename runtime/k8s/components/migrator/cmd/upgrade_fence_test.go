@@ -62,13 +62,22 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 99 {
+	if count < 34 || count > 100 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 99 || source[98].Filename != "0099_repository_connection_unbound.sql" || source[97].Filename != "0098_repository_allowlist.sql" || source[96].Filename != "0097_stop_feedback_supersede.sql" || source[95].Filename != "0096_model_stop_gateway.sql" || source[94].Filename != "0095_engine_metrics_stopped_before_exit.sql" || source[93].Filename != "0094_execution_engine_metrics.sql" || source[92].Filename != "0093_review_model_stop.sql" || source[91].Filename != "0092_repository_connections.sql" || source[90].Filename != "0091_model_stop_diagnostic.sql" || source[89].Filename != "0090_merge_non_required_check_stop.sql" || source[88].Filename != "0089_merge_stranding_retried.sql" || source[87].Filename != "0088_stop_feedback_terminal_verification.sql" || source[86].Filename != "0087_ci_failure_check_items.sql" || source[85].Filename != "0086_review_findings.sql" || source[84].Filename != "0085_flow_console_held_decision.sql" || source[83].Filename != "0084_merge_strandings.sql" || source[82].Filename != "0083_validate_stop_feedback_detail.sql" || source[81].Filename != "0082_stop_feedback_detail_followups.sql" || source[80].Filename != "0081_module_mismatch_decision.sql" || source[79].Filename != "0080_required_check_infra_retry.sql" || source[78].Filename != "0079_verification_stop_review.sql" || source[77].Filename != "0078_repository_readiness.sql" || source[76].Filename != "0077_review_criterion_conflict.sql" || source[75].Filename != "0076_no_change_diagnostic.sql" || source[74].Filename != "0075_stop_feedback.sql" || source[73].Filename != "0074_verification_kill_stop_decisions.sql" || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 100 || source[99].Filename != "0100_append_only_truncate.sql" || source[98].Filename != "0099_repository_connection_unbound.sql" || source[97].Filename != "0098_repository_allowlist.sql" || source[96].Filename != "0097_stop_feedback_supersede.sql" || source[95].Filename != "0096_model_stop_gateway.sql" || source[94].Filename != "0095_engine_metrics_stopped_before_exit.sql" || source[93].Filename != "0094_execution_engine_metrics.sql" || source[92].Filename != "0093_review_model_stop.sql" || source[91].Filename != "0092_repository_connections.sql" || source[90].Filename != "0091_model_stop_diagnostic.sql" || source[89].Filename != "0090_merge_non_required_check_stop.sql" || source[88].Filename != "0089_merge_stranding_retried.sql" || source[87].Filename != "0088_stop_feedback_terminal_verification.sql" || source[86].Filename != "0087_ci_failure_check_items.sql" || source[85].Filename != "0086_review_findings.sql" || source[84].Filename != "0085_flow_console_held_decision.sql" || source[83].Filename != "0084_merge_strandings.sql" || source[82].Filename != "0083_validate_stop_feedback_detail.sql" || source[81].Filename != "0082_stop_feedback_detail_followups.sql" || source[80].Filename != "0081_module_mismatch_decision.sql" || source[79].Filename != "0080_required_check_infra_retry.sql" || source[78].Filename != "0079_verification_stop_review.sql" || source[77].Filename != "0078_repository_readiness.sql" || source[76].Filename != "0077_review_criterion_conflict.sql" || source[75].Filename != "0076_no_change_diagnostic.sql" || source[74].Filename != "0075_stop_feedback.sql" || source[73].Filename != "0074_verification_kill_stop_decisions.sql" || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 100 {
+		// Reverse 0100: the TRUNCATE guards of the append-only repository records.
+		if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER repository_connection_no_truncate ON public.repository_connections;
+DROP TRIGGER repository_allowlist_revision_no_truncate ON public.repository_allowlist_revisions;
+DELETE FROM public.schema_migrations WHERE filename='0100_append_only_truncate.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:99]
 	}
 	if count < 99 {
 		// Reverse 0099: the unbound repository connection state.
@@ -1310,8 +1319,9 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 	}
 }
 
-// The configuration protocol admits the current catalog (99), a source
-// missing only the repository connection unbound relaxation (98), a source
+// The configuration protocol admits the current catalog (100), a source
+// missing only the append-only TRUNCATE guards (99), a source missing the
+// repository connection unbound relaxation too (98), a source
 // missing the repository allowlist chain too (97), a source missing the
 // stop feedback superseding note columns too (96), a source
 // missing the model stop gateway relaxation too (95), a source missing the
@@ -1354,67 +1364,72 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 // console's policy relaxation (46), and a source missing the additive tool
 // journal (0042), and refuses a started tool call.
 func TestConfigurationUpgradeFenceProtocolAdmitsToolJournalSource(t *testing.T) {
-	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99} {
-		db, name, connection, catalog := upgradeProtocolFixture(t, count)
-		seed, err := os.ReadFile("../../../internal/store/testdata/browser_upgrade_history.sql")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = db.Pool.Exec(string(seed)); err != nil {
-			t.Fatal(err)
-		}
-		scenarios := []string{"held"}
-		if count == 42 {
-			scenarios = append(scenarios, "started-tool-call")
-		}
-		for _, scenario := range scenarios {
-			if scenario == "started-tool-call" {
-				if _, err = db.Pool.Exec(`INSERT INTO tool_calls(allocation_id,sequence,request_sha256) SELECT id,1,repeat('a',64) FROM model_allocations LIMIT 1`); err != nil {
-					t.Fatal(err)
-				}
-			}
-			input, send := io.Pipe()
-			receive, output := io.Pipe()
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			done := make(chan error, 1)
-			go func() { done <- holdSelectedUpgradeFence(ctx, input, output, configurationFence) }()
-			encoder := json.NewEncoder(send)
-			decoder := json.NewDecoder(receive)
-			if err = encoder.Encode(map[string]any{"databaseURL": connection, "database": name, "sourceCatalog": catalog}); err != nil {
+	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100} {
+		// One subtest per source, so each fixture database and its pools close
+		// before the next opens: fifty open fixtures exhaust a default
+		// max_connections of 100 and the fence is then denied.
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			db, name, connection, catalog := upgradeProtocolFixture(t, count)
+			seed, err := os.ReadFile("../../../internal/store/testdata/browser_upgrade_history.sql")
+			if err != nil {
 				t.Fatal(err)
 			}
-			var first map[string]any
-			if err = decoder.Decode(&first); err != nil {
-				t.Fatal(scenario, count, err)
+			if _, err = db.Pool.Exec(string(seed)); err != nil {
+				t.Fatal(err)
 			}
-			if first["version"] != "ai-sdlc.configuration-upgrade-fence/v1" || first["workflowRowsWritten"] != false || first["upgradeAuthorized"] != false {
-				t.Fatal("protocol authority mismatch", scenario)
+			scenarios := []string{"held"}
+			if count == 42 {
+				scenarios = append(scenarios, "started-tool-call")
 			}
-			if scenario == "started-tool-call" {
-				if first["state"] != "rejected" || first["reason"] != "history" {
-					t.Fatal("started tool call admitted", first)
+			for _, scenario := range scenarios {
+				if scenario == "started-tool-call" {
+					if _, err = db.Pool.Exec(`INSERT INTO tool_calls(allocation_id,sequence,request_sha256) SELECT id,1,repeat('a',64) FROM model_allocations LIMIT 1`); err != nil {
+						t.Fatal(err)
+					}
 				}
-				if err = <-done; err == nil {
-					t.Fatal("in-flight tool call returned success")
-				}
-			} else {
-				if first["state"] != "held" {
-					t.Fatal("configuration fence not held", count, first)
-				}
-				if err = encoder.Encode(map[string]any{"operation": "release", "nonce": first["nonce"]}); err != nil {
+				input, send := io.Pipe()
+				receive, output := io.Pipe()
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				done := make(chan error, 1)
+				go func() { done <- holdSelectedUpgradeFence(ctx, input, output, configurationFence) }()
+				encoder := json.NewEncoder(send)
+				decoder := json.NewDecoder(receive)
+				if err = encoder.Encode(map[string]any{"databaseURL": connection, "database": name, "sourceCatalog": catalog}); err != nil {
 					t.Fatal(err)
 				}
-				var next map[string]any
-				if err = decoder.Decode(&next); err != nil || next["state"] != "released" {
-					t.Fatal("configuration fence not released", next, err)
+				var first map[string]any
+				if err = decoder.Decode(&first); err != nil {
+					t.Fatal(scenario, count, err)
 				}
-				if err = <-done; err != nil {
-					t.Fatal(err)
+				if first["version"] != "ai-sdlc.configuration-upgrade-fence/v1" || first["workflowRowsWritten"] != false || first["upgradeAuthorized"] != false {
+					t.Fatal("protocol authority mismatch", scenario)
 				}
+				if scenario == "started-tool-call" {
+					if first["state"] != "rejected" || first["reason"] != "history" {
+						t.Fatal("started tool call admitted", first)
+					}
+					if err = <-done; err == nil {
+						t.Fatal("in-flight tool call returned success")
+					}
+				} else {
+					if first["state"] != "held" {
+						t.Fatal("configuration fence not held", count, first)
+					}
+					if err = encoder.Encode(map[string]any{"operation": "release", "nonce": first["nonce"]}); err != nil {
+						t.Fatal(err)
+					}
+					var next map[string]any
+					if err = decoder.Decode(&next); err != nil || next["state"] != "released" {
+						t.Fatal("configuration fence not released", next, err)
+					}
+					if err = <-done; err != nil {
+						t.Fatal(err)
+					}
+				}
+				cancel()
+				send.Close()
+				receive.Close()
 			}
-			cancel()
-			send.Close()
-			receive.Close()
-		}
+		})
 	}
 }

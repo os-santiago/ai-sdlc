@@ -135,12 +135,24 @@ func TestRepositoryAllowlistRejectsInvalidDocuments(t *testing.T) {
 	}
 }
 
+// The append-only repository records refuse TRUNCATE (migration 0100).
+// Owned disposable fixtures empty them with that one guard disabled for the
+// statement; the row immutability triggers stay enabled throughout.
+const (
+	emptyAllowlistChain = `ALTER TABLE public.repository_allowlist_revisions DISABLE TRIGGER repository_allowlist_revision_no_truncate;
+TRUNCATE public.repository_allowlist_revisions;
+ALTER TABLE public.repository_allowlist_revisions ENABLE TRIGGER repository_allowlist_revision_no_truncate;`
+	emptyRepositoryConnections = `ALTER TABLE repository_connections DISABLE TRIGGER repository_connection_no_truncate;
+TRUNCATE repository_connections;
+ALTER TABLE repository_connections ENABLE TRIGGER repository_connection_no_truncate;`
+)
+
 func resetRepositoryAllowlist(t *testing.T, db *DB) {
 	t.Helper()
-	if _, err := db.Pool.Exec(`TRUNCATE public.repository_allowlist_revisions`); err != nil {
+	if _, err := db.Pool.Exec(emptyAllowlistChain); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = db.Pool.Exec(`TRUNCATE public.repository_allowlist_revisions`) })
+	t.Cleanup(func() { _, _ = db.Pool.Exec(emptyAllowlistChain) })
 }
 
 // Against a real database: the first revision names the genesis digest,
@@ -277,6 +289,50 @@ func TestRepositoryAllowlistTableIsAnAppendOnlyChain(t *testing.T) {
 	}
 	if !forced || policies != 0 || public {
 		t.Fatal("row security is not forced with no policy and no PUBLIC grant", forced, policies, public)
+	}
+}
+
+// TRUNCATE bypasses row triggers, so the append-only repository records
+// (0092, 0098) carry a statement-level BEFORE TRUNCATE guard (0100): the
+// owner itself cannot empty either one, alone, together or by CASCADE, and a
+// recorded revision survives every attempt.
+func TestAppendOnlyRepositoryRecordsRefuseTruncate(t *testing.T) {
+	db := testDB(t)
+	resetRepositoryAllowlist(t, db)
+	ctx := context.Background()
+	if _, err := db.RecordRepositoryAllowlist(ctx, RepositoryAllowlistChange{Document: allowlistFixture(allowlistEntry("example/alpha", false)),
+		PreviousDigest: RepositoryAllowlistGenesis, Actor: "gh:operator", Reason: "allow alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`TRUNCATE public.repository_allowlist_revisions`,
+		`TRUNCATE public.repository_allowlist_revisions CASCADE`,
+		`TRUNCATE public.repository_connections`,
+		`TRUNCATE ONLY public.repository_connections RESTART IDENTITY`,
+		`TRUNCATE public.repository_connections, public.repository_allowlist_revisions`,
+	} {
+		_, err := db.Pool.ExecContext(ctx, statement)
+		if err == nil || !strings.Contains(err.Error(), "is immutable") {
+			t.Fatal("TRUNCATE was not refused by the immutability guard:", statement, err)
+		}
+	}
+	var revisions int
+	if err := db.Pool.QueryRowContext(ctx, `SELECT count(*) FROM public.repository_allowlist_revisions`).Scan(&revisions); err != nil || revisions != 1 {
+		t.Fatal("a refused TRUNCATE removed a revision", revisions, err)
+	}
+	// Each guard is an enabled, statement-level BEFORE TRUNCATE trigger.
+	var guards int
+	if err := db.Pool.QueryRowContext(ctx, `SELECT count(*) FROM pg_trigger
+ WHERE tgenabled='O' AND tgtype=(32|2) AND ((tgname='repository_connection_no_truncate' AND tgrelid='public.repository_connections'::regclass)
+  OR (tgname='repository_allowlist_revision_no_truncate' AND tgrelid='public.repository_allowlist_revisions'::regclass))`).Scan(&guards); err != nil || guards != 2 {
+		t.Fatal("the TRUNCATE guards are not enabled statement-level BEFORE TRUNCATE triggers", guards, err)
+	}
+	// Positive control: the fixture's guarded empty works and re-enables it.
+	if _, err := db.Pool.ExecContext(ctx, emptyAllowlistChain); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.ExecContext(ctx, `TRUNCATE public.repository_allowlist_revisions`); err == nil {
+		t.Fatal("the fixture left the TRUNCATE guard disabled")
 	}
 }
 
