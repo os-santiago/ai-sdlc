@@ -858,8 +858,95 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
     checks). S7 binds the connect to in-cluster or database authority.
   - `repository status`, `./install.sh status` and `openshift status` report `bound` and `parkedOn` (the parked
     repository, from the record or, with the annotation alone, from the live policy).
-  - Nothing writes the unbound state yet: `repository disconnect` does (S6), and `repository connect` leaves it
-    (S7). Tests: `tools/test_install_unbound_gate.py`.
+  - `repository disconnect` (S6, below) writes the unbound state, and `repository connect` leaves it (S7). Tests:
+    `tools/test_install_unbound_gate.py`.
+- **Repository disconnect (#1757 S6):** `./install.sh repository disconnect --config LOCAL.json [--end-home-work]
+  [--park-awaiting-merge] [--drain-timeout N] (--plan | --confirm T [--resume] | --abandon --confirm T |
+  --rollback --confirm T)` and
+  `./install.sh openshift repository disconnect --config FILE ...` (the same base, `tools/install_repository_disconnect.py`,
+  through the installer identity's session on OpenShift) leave the served repository and serve none, without a
+  reinstall. The plan is read-only and deterministic (no timestamp; its digest is the token). The intent shares the
+  rotation's intent file, lock and write block (`plan.operation: disconnect`), so a disconnect and a rotation never
+  overlap, every command that changes the installation is refused while one is interrupted (with the disconnect's own
+  `--resume` pointer), `repository rotate --resume` refuses a disconnect intent, and `--rotation-intent` never accepts
+  one.
+  - Refused before any effect: an installation already unbound (the local served record or the authority annotation);
+    the vulnerability intake installed for the departing repository (its CronJob is outside the chart, so
+    `runtime.unbound` does not stop it; unreadable settings refuse too); the home repository without
+    `--end-home-work`; a repository the database's connection records cannot name (`repository-name-unsupported`:
+    `store.laneRepository` needs an alphanumeric first character and at most 100 characters per part, stricter than
+    `authority.ValidRepository`, for example `owner/.github`); and the rotation plan's refusals that apply
+    (platform, build bundle, a built-in reference home, the verification profile, drain bounds, an unavailable
+    quiescence inspection, credentials that do not name the served repository and one account); a database that does
+    not record the installation bound to the departing repository (`bound`, and its newest connected-or-unbound
+    connection record a connected one naming it: `store.UnbindRepository`'s own condition), checked again at validate;
+    and a missing intake configuration (the binding inspection and the unbind need it). A disconnect makes no GitHub
+    call and re-scopes no credential. validate records the home repository when it is not recorded yet, as a
+    rotation's does, so a later connect finds it.
+  - Phases: validate (the plan's checks again), snapshot (`phase_snapshot`: the departing binding a restore needs),
+    drain (§6.6), unbind-release, unbind-record and verify. unbind-release first checks, with no effect, that the
+    repository is still quiescent (one quiescence inspection judged as the drain judges it, so with
+    `--park-awaiting-merge` a pull request merged after the drain refuses here) and that the database still records
+    it bound. It then annotates the authority ConfigMap
+    `ai-sdlc.io/binding-state=unbound` (from here on the in-cluster gate refuses a plain installer run), then upgrades
+    the release with the inner (and, with build, outer) policy frozen, `runtime.unbound=true` and intake paused, and
+    waits until every Deployment the release scales to zero reports `status.replicas` 0 at its observed generation and
+    no Pod of it is left, running or terminating (spec replicas alone are not enough). The intake and producer
+    Deployments must be among them. A Pod that outlives the wait (300 s) refuses resumably. unbind-record runs the
+    migrator's `unbind-repository` with the live installed (frozen) policy and intake configuration, so `not-frozen`
+    checks what is installed; the report must name the departing repository and the live project digest. A generic
+    denial (the maintenance try-lock held by another operation) is retried up to three times. On `not-bound` the
+    binding inspection is read: a record an interrupted attempt of this intent already committed (unbound, the
+    repository and project, actor `repository-disconnect` and this intent's exact reason, which names the plan
+    digest's first 16 characters) is recognised (`recovered`), never written twice; any other record, an older or
+    foreign unbind included, refuses. `busy` refuses. verify checks the annotation, zero Pods, the vulnerability
+    intake again, and the database's newest connection record (this intent's unbound record, at the revision
+    unbind-record reported, `bound` false), then writes the served record v2 with state `unbound`.
+  - Every `execute()` pass, a `--resume` too, re-reads the cluster identity and the live binding-state annotation:
+    before unbind-release the installation must still be bound (unbound since the plan refuses: abandon the intent);
+    from unbind-record on it must still be unbound (turned back refuses, before the unbind is recorded).
+  - `--abandon --confirm T` applies at validate, snapshot or drain (`install_repository_rotate.abandon`).
+  - `--rollback --confirm T` is the way out past the drain, for an intent stopped at unbind-release or unbind-record
+    (work in flight again, which can last: merge requests, outbox rows and claimed requests have no age bound and
+    their workers are stopped; a database no longer bound; Pods that would not stop) while the database still
+    records the installation bound to the departing repository. It applies the snapshot's release values again (the
+    departing policy as recorded, `runtime.unbound` gone, intake as before the drain; the result must equal the
+    snapshot's values digest), waits until the runtime Deployments roll out, and removes the binding-state annotation
+    last, so the in-cluster gate holds until the runtime serves again. The archived intent
+    (`<state>/repository-disconnects-rolled-back/`) is the audit record. Once the unbind is recorded (the database is
+    unbound, or the intent reached verify) only `--resume` finishes it, and a connect serves again.
+  - Rolling back by hand, when `--rollback` refuses because the release values differ from the snapshot beyond what
+    the disconnect changes, or because the snapshot is missing or changed. Keep the intent. Take the departing policy
+    and the intake setting before the drain from the snapshot (`<state>/repository-bindings/<owner>__<name>.json`:
+    `authority.policyJSON` and `release.intakePaused`). Without a valid snapshot, take them from the release history
+    instead (`helm history ai-sdlc -n ai-sdlc-runtime`, then `helm get values ai-sdlc -n ai-sdlc-runtime --revision N`
+    of the last revision before the one with `runtime.unbound`): its `authority.policyJSON` must hash (sha256 of the
+    exact text) to the intent's `plan.source.policySHA256` (`<state>/repository-rotation.json`), and intake was
+    running before the drain exactly when the intent's `completed.drain.pausedByDrain` is true. If no revision gives
+    a policy with that digest, stop: do not remove the annotation. Then upgrade
+    the release with that policy as `authority.policyJSON`, `runtime.unbound` removed and `runtime.intakePaused` as
+    recorded; wait for the runtime Deployments to roll out; check the database still records the repository bound
+    (`repository status`); remove the annotation (`kubectl annotate configmap ai-sdlc-authority -n ai-sdlc-runtime
+    ai-sdlc.io/binding-state-`); then move the intent file `<state>/repository-rotation.json` aside. Removing the
+    annotation earlier would open the in-cluster gate on a stopped runtime.
+  - `openshift down --forget-state` warns when the local served record says unbound (the cluster stays unbound and
+    only that state names what it is parked on). An interrupted disconnect is named in its plan and refused, as any
+    interrupted rotation is (#1643): only that state resumes or rolls it back, so it must be resumed, rolled back or
+    abandoned first.
+  - Known limit, left to S7: the status history scan and the variant check read disconnect intents as rotation
+    intents where they read only common fields; S7's connect revisits both.
+  - Threat model: the operator who runs it is trusted; the disconnect protects the served repository from stray work
+    (an installer run, a rotation, the intake or a producer) after the operator decided to leave it. The in-cluster
+    annotation is set before the release changes, the release is frozen as a second barrier, and the database records
+    the unbind only after every Pod of the scaled Deployments is gone. Limits: the connect marker S7 adds is still an
+    unkeyed local digest (§ unbound gate); the vulnerability intake is refused, not stopped; a writer that holds the
+    state directory can edit the local records (the in-cluster annotation and the database stay authoritative).
+  - Tests: `tools/test_install_repository_disconnect.py` (happy path, every refusal, a crash before and after each
+    phase with resume, the deterministic plan, a Pod stuck terminating, status replicas, the annotation re-read on
+    resume, bounded retries and a recovered commit, a foreign unbound record refused, the database checks at plan,
+    validate and unbind-release, the gate set before the release changes, rollback from each refusal and its
+    refusals, abandon, the front-door parity, and every cluster call of a disconnect, an abandon and a rollback mapped
+    to a grant of the installer identity).
 - **Intents written before #1644:** their plan names no phases, or (the shape #1678 wrote) names the seven phases
   validate..verify for a rotation whose source is not the home repository (a current plan names the
   disconnect there). They resume with the phases their rotation needs
