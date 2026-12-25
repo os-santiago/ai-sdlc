@@ -94,6 +94,19 @@ const SupersessionTimeout = 60 * time.Second
 // succeeded is still recorded.
 const SupersessionFinishTimeout = 5 * time.Second
 
+// finishBound is the bound of one recorded supersession or branch deletion
+// outcome: Runtime.StrandingFinishTimeout, never more than
+// SupersessionFinishTimeout (zero means SupersessionFinishTimeout). The cap
+// keeps one fenced forge write (mergewriter.RequestTimeout) plus its record
+// inside store.FeedbackSendWindow, so repository quiescence still counts the
+// row until its outcome is recorded (issue #1761).
+func (r Runtime) finishBound() time.Duration {
+	if r.StrandingFinishTimeout <= 0 || r.StrandingFinishTimeout > SupersessionFinishTimeout {
+		return SupersessionFinishTimeout
+	}
+	return r.StrandingFinishTimeout
+}
+
 var errStrandingStale = errors.New("stranded publication no longer current")
 
 // StrandingLine is the bounded log line of a newly stranded publication.
@@ -172,10 +185,7 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 	if !found {
 		return StrandingIdle, nil
 	}
-	bound := r.StrandingFinishTimeout
-	if bound <= 0 {
-		bound = SupersessionFinishTimeout
-	}
+	bound := r.finishBound()
 	// finish records an outcome with a fresh, detached bound started now.
 	finish := func(outcome string, comment int64) error {
 		record, done := context.WithTimeout(context.WithoutCancel(ctx), bound)

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -227,5 +228,63 @@ func TestReadinessFeedbackFenceAndReleaseRespectTheSendBound(t *testing.T) {
 		if _, err := f.admin.Pool.Exec(`UPDATE readiness_feedback SET state='pending',started_at=NULL WHERE repository=$1 AND issue_number=32`, f.repository); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// "Counted by repository quiescence" is the exact complement of "changed by
+// the release manager's sweep" for every feedback journal (issues #1756,
+// #1761): intents seeded at fixed offsets on both sides of the intent age
+// (each at least 30 seconds from it, so the clock cannot carry one across
+// between the inspection and the sweep) are either counted or swept to
+// uncertain, never both and never neither.
+func TestFeedbackQuiescenceIsTheComplementOfTheSweeps(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	fresh := []time.Duration{-2 * time.Minute, -30 * time.Second}
+	aged := []time.Duration{30 * time.Second, 5 * time.Minute}
+	issue := 50
+	seed := func(offset time.Duration) {
+		for _, s := range []string{
+			fmt.Sprintf(`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,created_at,state,started_at)
+ VALUES('%s',%d,'%s',1,1,'verification','verification-stopped',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day','intent',%s)`, f.repository, issue, NewID(), ago(StopFeedbackIntentAge+offset)),
+			fmt.Sprintf(`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,created_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at)
+ VALUES('%s',%d,'%s',1,1,'verification','verification-stopped',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day','sent',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day',5,'intent',9,clock_timestamp()-interval '1 day',%s)`, f.repository, issue+1, NewID(), ago(StopFeedbackIntentAge+offset)),
+			fmt.Sprintf(`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,created_at,state,started_at)
+ VALUES('%s',%d,'%s',1,'rejected','scope','["scope"]',clock_timestamp()-interval '1 day','intent',%s)`, f.repository, issue, rev('a'), ago(AdmissionFeedbackIntentAge+offset)),
+			fmt.Sprintf(`INSERT INTO readiness_feedback(repository,issue_number,held_since,cause,created_at,state,started_at)
+ VALUES('%s',%d,clock_timestamp()-interval '1 day','baseline-red',clock_timestamp()-interval '1 day','intent',%s)`, f.repository, issue, ago(ReadinessFeedbackIntentAge+offset)),
+		} {
+			f.seed(s)
+		}
+		issue += 2
+	}
+	for _, d := range fresh {
+		seed(d)
+	}
+	for _, d := range aged {
+		seed(d)
+	}
+	total, wantFresh := 4*(len(fresh)+len(aged)), 4*len(fresh)
+	q, err := f.admin.InspectRepositoryQuiescence(ctx, f.repository)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sweep := range []func(context.Context, string) (int64, error){f.sender.SweepStopFeedback, f.sender.SweepStopFeedbackNotes, f.sender.SweepAdmissionFeedback, f.sender.SweepReadinessFeedback} {
+		if _, err := sweep(ctx, f.repository); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var swept, left int
+	if err := f.admin.Pool.QueryRow(`SELECT
+ (SELECT count(*) FROM stop_feedback WHERE repository=$1 AND (state='uncertain' OR note_state='uncertain'))
+ +(SELECT count(*) FROM admission_feedback WHERE repository=$1 AND state='uncertain')
+ +(SELECT count(*) FROM readiness_feedback WHERE repository=$1 AND state='uncertain'),
+ (SELECT count(*) FROM stop_feedback WHERE repository=$1 AND ((state='intent' AND note_state IS NULL) OR note_state='intent'))
+ +(SELECT count(*) FROM admission_feedback WHERE repository=$1 AND state='intent')
+ +(SELECT count(*) FROM readiness_feedback WHERE repository=$1 AND state='intent')`, f.repository).Scan(&swept, &left); err != nil {
+		t.Fatal(err)
+	}
+	if q.FeedbackIntents != wantFresh || swept != total-wantFresh || left != wantFresh || q.FeedbackIntents+swept != total {
+		t.Fatal("quiescence and the sweeps disagree", q.FeedbackIntents, swept, left, total)
 	}
 }
