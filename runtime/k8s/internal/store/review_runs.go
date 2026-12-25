@@ -200,7 +200,9 @@ var ReviewModelStopReasons = []string{"model-provider", "model-provider-request-
 // ReviewModelStopReason is the review stop reason of the model call stop
 // stop (one of ModelStops), or "" for any other value.
 func ReviewModelStopReason(stop string) string {
-	if !slices.Contains(ModelStops, stop) {
+	// A model call stop the review reasons do not admit (gateway, issue
+	// #1747, a generation stop only) names none.
+	if !slices.Contains(ModelStops, stop) || !slices.Contains(ReviewModelStopReasons, "model-"+stop) {
 		return ""
 	}
 	return "model-" + stop

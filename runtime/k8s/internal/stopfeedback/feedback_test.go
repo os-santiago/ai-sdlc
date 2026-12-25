@@ -601,6 +601,8 @@ func TestSenderNamesTheModelProviderAsAGenerationStopsCause(t *testing.T) {
 		"rate-limited": {outcome: store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"}, want: "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) for longer than the installation's retry window"},
 		"provider":     {outcome: store.StopFeedbackOutcome{ModelStop: "provider"}, want: "Cause: a model call to the model provider failed or did not answer in time (`model-provider`)."},
 		"too-large":    {outcome: store.StopFeedbackOutcome{ModelStop: "provider-request-too-large"}, want: "`model-provider-request-too-large`"},
+		// Issue #1747: a call the provider never saw is not blamed on it.
+		"gateway":      {outcome: store.StopFeedbackOutcome{ModelStop: "gateway"}, want: "Cause: a model call did not reach the model provider: the installation's model gateway refused it before forwarding it, or could not be reached (`model-gateway`)."},
 		"deadline":     {outcome: store.StopFeedbackOutcome{ModelStop: "deadline"}},
 		"unknown":      {outcome: store.StopFeedbackOutcome{ModelStop: "provider-exploded"}},
 		"none":         {},

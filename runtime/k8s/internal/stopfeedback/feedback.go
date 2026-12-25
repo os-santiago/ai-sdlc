@@ -235,22 +235,26 @@ func Render(row store.StopFeedback, outcome store.StopFeedbackOutcome) (string, 
 	return render(row.Stop, identity, line)
 }
 
-// modelStopCauses names the model provider as a generation or review stop's
-// cause, in fixed words, for each model call stop that the provider caused
-// (store.ModelStops, issues #1634 and #1650). A "deadline" stop (the call's own time
-// left no room to dispatch it) is not the provider's and is not named.
+// modelStopCauses names a generation or review stop's model call cause, in
+// fixed words (store.ModelStops, issues #1634 and #1650): the model
+// provider for each stop the provider caused, and the installation's model
+// gateway for a call the provider never saw ("gateway", issue #1747; a
+// generation stop only). A "deadline" stop (the call's own time left no room
+// to dispatch it) is not named.
 var modelStopCauses = map[string]string{
 	"provider-rate-limited": "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) for longer than the installation's retry window, while time and steps were still left (`model-provider-rate-limited`). " +
 		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider's rate limits or quota, or to widen the model gateway's retry window.",
 	"provider": "Cause: a model call to the model provider failed or did not answer in time (`model-provider`). " +
 		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider.",
+	"gateway": "Cause: a model call did not reach the model provider: the installation's model gateway refused it before forwarding it, or could not be reached (`model-gateway`). " +
+		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the worker's model gateway.",
 	"provider-request-too-large": "Cause: the model provider could not take one of this attempt's model call requests, even with earlier tool results shortened (`model-provider-request-too-large`). " +
 		"Splitting the issue into smaller issues may help; the installation's operator can check the provider's request limit.",
 }
 
 // ModelStopLine renders a generation or review stop's model call stop as one
-// fixed line naming the model provider, or "" when the stop is not the
-// provider's or is outside the closed set.
+// fixed line naming its cause, or "" for a deadline stop or a value outside
+// the closed set.
 func ModelStopLine(stop string) string { return modelStopCauses[stop] }
 
 // flowIdentity names the stopped lane from journal values only.

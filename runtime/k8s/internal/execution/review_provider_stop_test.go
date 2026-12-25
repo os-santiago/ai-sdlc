@@ -31,6 +31,9 @@ func TestReviewProviderFailureStopsWithTheModelStop(t *testing.T) {
 	}{
 		"rate-limited": {modelbroker.RateLimitedFailure, "provider-rate-limited", "model-provider-rate-limited"},
 		"provider":     {"", "provider", "model-provider"},
+		// Issue #1747 names a gateway refusal for generation only; a
+		// review keeps model-provider, a reason migration 0093 admits.
+		"gateway-refused": {modelbroker.GatewayRefusedFailure, "provider", "model-provider"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			profile := []byte(`{"version":"ai-sdlc.reviewer-profile/v1","model":"review-model","maxSteps":2,"maxSeconds":90,"maxTokens":2048,"aDevSHA256":"` + strings.Repeat("a", 64) + `"}`)

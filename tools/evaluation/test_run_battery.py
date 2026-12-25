@@ -763,6 +763,19 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(totals, {'calls': 4, 'prompt': 157, 'completion': 26, 'estimatedCalls': 2, 'withoutUsage': 1, 'failedCalls': 1,
                                   'retriedCalls': 0, 'transientRetries': 0, 'retriedStatus': {}, 'retryWaitSeconds': 0.0})
 
+    def test_refused_requests_are_not_calls_and_abandoned_calls_are_failed(self):
+        # Issue #1747: the gateway logs requests it refused before forwarding
+        # (never a model call) and calls whose caller disconnected (a
+        # forwarded call that failed without usage).
+        events = [{'event': 'model-call', 'outcome': 'ok', 'promptTokens': 10, 'completionTokens': 2, 'estimated': False},
+                  {'event': 'model-call', 'outcome': 'refused', 'reason': 'unauthorized'},
+                  {'event': 'model-call', 'outcome': 'refused', 'reason': 'unknown-endpoint'},
+                  {'event': 'model-call', 'outcome': 'refused', 'reason': 'busy', 'budgetSeconds': 120},
+                  {'event': 'model-call', 'outcome': 'abandoned', 'reason': 'caller-disconnected', 'budgetSeconds': 120}]
+        self.assertEqual(run_battery.aggregate_tokens(events), {
+            'calls': 2, 'prompt': 10, 'completion': 2, 'estimatedCalls': 0, 'withoutUsage': 1, 'failedCalls': 1,
+            'retriedCalls': 0, 'transientRetries': 0, 'retriedStatus': {}, 'retryWaitSeconds': 0.0})
+
     def test_guard_retries_are_counted_and_make_tokens_incomplete(self):
         events = [{'event': 'model-call', 'outcome': 'ok', 'promptTokens': 1, 'completionTokens': 1, 'estimated': False, key: 1}
                   for key in run_battery.GUARD_RETRIES]
