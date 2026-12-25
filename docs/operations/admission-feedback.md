@@ -678,7 +678,74 @@ outcome read at send time degrades, to a comment without the outcome line.
 The comment is posted by the same writer, with the same publication
 credential and the same single effect (create one comment), as admission
 feedback. Stop feedback never edits an earlier comment: each stopped lane
-gets its own comment, and the newest one names itself the current stop.
+gets its own comment, the newest one names itself the current stop, and a
+stop that a later pull request replaced gets one
+[superseding note](#superseded-stop-comments).
+
+### Superseded stop comments
+
+A stop comment asks the author to retry. Before issue #1744, when the retry
+then delivered (an automatic retry, the next attempt of the same work item,
+or a manual retry, a new lane after the trigger label was applied again),
+the stop comment stayed the issue's newest ai-sdlc comment, so a delivered
+issue still read as stopped. Now, when a later attempt of the issue opens a
+pull request, the release manager posts **one short note** that supersedes
+the issue's newest stop comment and names the pull request:
+
+```markdown
+<!-- ai-sdlc:stop-feedback v1 -->
+**The earlier ai-sdlc stop on this issue no longer applies.**
+
+A later attempt for this issue opened pull request #127. It supersedes the `generation-no-change` stop reported for work item `8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b`, attempt 1, stopped at 2027-01-15T08:00:00Z: no retry is needed for that stop. Follow the pull request for the result.
+
+This is the current status for this issue: it replaces any earlier ai-sdlc stop comment here. Superseded stops are described in https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/admission-feedback.md#superseded-stop-comments.
+
+<sub>Posted once for this stop by ai-sdlc stop feedback. It contains no generated content.</sub>
+```
+
+The rules, all on journal values:
+
+- **Which stop.** Only the issue's newest stop comment that was posted
+  (`sent`) or may have been (`uncertain`). An older stop comment of the same
+  issue is already replaced by the newer one, and a stop comment that was
+  never posted (`pending`, `superseded`) needs no note.
+- **Which pull request.** A publication of a later attempt of the same work
+  item, or of another work item that covers the issue, published after the
+  stop and within the stop feedback history window (24 hours, so enabling
+  the option never comments on old work). The number is the `pullRequest`
+  the publication's proof records; a proof without a well-formed number
+  gets no note.
+- **At most once.** The note is journaled on the stop row itself
+  (`stop_feedback.note_*`, migration 0096): `pending`, then `intent` before
+  the forge call, then `sent` (with the note's comment ID) or `uncertain`,
+  never retried. A pending note whose stop row stops being the issue's newest
+  stop comment (a newer lane stopped and posted its own) or that is older
+  than the pending age is `superseded` and never sent; the write fence
+  re-checks both immediately before the forge call.
+- **No generated content.** The note is built from fixed text and the stop
+  row's identity and the pull request number only. It never edits or
+  deletes the stop comment: the writer's only effect is still creating one
+  comment.
+
+A stop comment is sent before any note in the same step, so a step posts at
+most one comment. The release manager logs `stop feedback: note-sent`,
+`note-uncertain` or `note-superseded`; journal failures count as stop
+feedback stops, as above.
+
+Migration 0096 adds the six nullable `note_*` columns, their checks and a
+partial index to `stop_feedback`; it fills no row, so every existing stop row
+has no note. Role provisioning grants the release manager `UPDATE` on those
+columns with the option. **Roles must be re-provisioned with the
+migration**; against a schema or role without them, the note step fails,
+counted and logged, and stop comments are posted as before. A configuration
+upgrade admits a source without 0096 (`store.StopFeedbackNoteMigrations`),
+and a note send in `intent` younger than 10 minutes blocks an upgrade and a
+repository disconnect like a stop comment send.
+
+```sql
+SELECT issue_number, work_item_uuid, stop, note_state, note_pull_request, note_comment_id, note_finished_at
+FROM stop_feedback WHERE note_state IS NOT NULL ORDER BY note_created_at DESC LIMIT 20;
+```
 
 ## Readiness feedback
 

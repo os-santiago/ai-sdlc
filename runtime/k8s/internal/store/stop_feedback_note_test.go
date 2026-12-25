@@ -1,0 +1,245 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"testing"
+)
+
+// sentStop records a posted generation-stopped comment for attempt of item
+// on issue, stopped minutes ago, in state (sent, uncertain, pending or
+// superseded). The fixtures use failed work items: a running one with a
+// stopped attempt and no candidate is execution recovery work, which would
+// crowd other tests' recovery scans on the shared test database.
+func (f stopFixture) sentStop(issue int, item string, attempt int, minutes float64, state string) {
+	comment, started, finished := "NULL", minutesAgo(minutes-1), minutesAgo(minutes-1)
+	switch state {
+	case "sent":
+		comment = "4242"
+	case "pending":
+		started, finished = "NULL", "NULL"
+	case "superseded":
+		started = "NULL"
+	}
+	f.seed(fmt.Sprintf(`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,comment_id,created_at,started_at,finished_at)
+ VALUES('%s',%d,'%s',%d,1,'generation','generation-stopped',%s,'%s',%s,%s,%s,%s)`, f.repository, issue, item, attempt, minutesAgo(minutes), state, comment, minutesAgo(minutes), started, finished))
+}
+
+// openedPullRequest records candidate's publication as published minutes
+// ago, its proof naming pull request number (a raw JSON value).
+func (f stopFixture) openedPullRequest(candidate string, minutes float64, number string) {
+	id := "publication-" + stopDigest("p", candidate)
+	f.seed(fmt.Sprintf(`INSERT INTO publication_requests(id,review_id,verification_id,candidate_id,repository,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,plan_digest,commit_time,proof,created_at)
+ VALUES('%s','review-%s','verification-%s','%s','%s','%s','\x01','\x01',clock_timestamp()+interval '1 hour','published','%s',clock_timestamp()+interval '10 minutes','%s',%s,'\x01',%s)`,
+		id, stopDigest("r", candidate), stopDigest("v", candidate), candidate, f.repository, stopDigest(id), NewID(), stopDigest(id, "plan"), minutesAgo(minutes+1), minutesAgo(minutes+1)),
+		fmt.Sprintf(`INSERT INTO published_records(publication_id,payload_digest,payload,receipt,proof_digest,proof,effects_digest,effects,authority_expires_at,published_at)
+ VALUES('%s','%s','\x01','\x01','%s',convert_to('{"branch":"ai-sdlc/issue-1","pullRequest":%s}','UTF8'),'%s','\x01',clock_timestamp()+interval '1 hour',%s)`,
+			id, stopDigest(id), stopDigest(id, "proof"), number, stopDigest(id, "effects"), minutesAgo(minutes)))
+}
+
+func (f stopFixture) noteState(issue int, item string) (string, int) {
+	var state string
+	var pull int
+	if f.admin.Pool.QueryRow(`SELECT COALESCE(note_state,''),COALESCE(note_pull_request,0) FROM stop_feedback WHERE repository=$1 AND issue_number=$2 AND work_item_uuid=$3`,
+		f.repository, issue, item).Scan(&state, &pull) != nil {
+		return "absent", 0
+	}
+	return state, pull
+}
+
+// sendNote begins, fences and finishes the next note as sent, and returns
+// it, or false when none is pending.
+func (f stopFixture) sendNote(id int64) (StopFeedbackNote, bool) {
+	f.t.Helper()
+	ctx := context.Background()
+	note, ok, err := f.sender.BeginStopFeedbackNote(ctx, f.repository)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if !ok {
+		return note, false
+	}
+	if live, err := f.sender.StopFeedbackNoteLive(ctx, note); err != nil || !live {
+		f.t.Fatal("note fence", live, err)
+	}
+	if err := f.sender.FinishStopFeedbackNote(ctx, note, "sent", id); err != nil {
+		f.t.Fatal(err)
+	}
+	return note, true
+}
+
+// Issue #1744: a posted stop comment is superseded once, by a note naming
+// the pull request, when a later attempt of the same work item (an
+// automatic retry) or a later lane of the same issue (a manual retry)
+// opened one after the stop. Recording again and sending again do nothing.
+func TestStopFeedbackNoteSupersedesAPostedStopOnceAfterARetry(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	// stop -> automatic retry (attempt 2 of the same work item) -> PR #127.
+	auto := f.workItem(1, "failed")
+	f.execution(auto, 1, "uncertain", 27, 60)
+	f.sentStop(1, auto, 1, 60, "sent")
+	f.openedPullRequest(f.execution(auto, 2, "candidate-captured", 0, 30), 20, "127")
+	// stop -> manual retry (a relabeled issue's new work item) -> PR #131.
+	stopped := f.workItem(2, "failed")
+	f.execution(stopped, 1, "uncertain", 0, 90)
+	f.sentStop(2, stopped, 1, 90, "uncertain")
+	relabeled := f.workItem(2, "failed")
+	f.openedPullRequest(f.execution(relabeled, 1, "candidate-captured", 0, 40), 10, "131")
+
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 2 {
+		t.Fatal("recorded", n, err)
+	}
+	if state, pull := f.noteState(1, auto); state != "pending" || pull != 127 {
+		t.Fatal("automatic retry note", state, pull)
+	}
+	if state, pull := f.noteState(2, stopped); state != "pending" || pull != 131 {
+		t.Fatal("manual retry note", state, pull)
+	}
+	sent := map[int]StopFeedbackNote{}
+	for i := 0; i < 2; i++ {
+		note, ok := f.sendNote(int64(900 + i))
+		if !ok {
+			t.Fatal("note not begun", i)
+		}
+		sent[note.Stop.IssueNumber] = note
+	}
+	if sent[1].PullRequest != 127 || sent[1].Stop.WorkItem != auto || sent[1].Stop.Attempt != 1 || sent[1].Stop.Stop != "generation-stopped" ||
+		sent[2].PullRequest != 131 || sent[2].Stop.WorkItem != stopped {
+		t.Fatalf("notes %+v", sent)
+	}
+	// Idempotent: nothing is recorded or begun again, and the stop rows are
+	// unchanged.
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 0 {
+		t.Fatal("recorded again", n, err)
+	}
+	if _, ok := f.sendNote(999); ok {
+		t.Fatal("note sent twice")
+	}
+	if state, _ := f.noteState(1, auto); state != "sent" || f.stopState(1, auto) != "sent" || f.stopState(2, stopped) != "uncertain" {
+		t.Fatal("states", state, f.stopState(1, auto), f.stopState(2, stopped))
+	}
+	var comment int64
+	if f.admin.Pool.QueryRow(`SELECT note_comment_id FROM stop_feedback WHERE work_item_uuid=$1`, auto).Scan(&comment) != nil || comment < 900 {
+		t.Fatal("note comment id", comment)
+	}
+}
+
+// Only the issue's current posted stop comment is superseded, only by a
+// later pull request of the same issue, published after the stop and within
+// the history window, whose proof names a well-formed number.
+func TestStopFeedbackNoteNeedsALaterPullRequestOfTheIssue(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	stop := func(issue int, state string, minutes float64) string {
+		item := f.workItem(issue, "failed")
+		f.execution(item, 1, "uncertain", 0, minutes)
+		f.sentStop(issue, item, 1, minutes, state)
+		return item
+	}
+	// A pull request opened before the stop.
+	before := stop(1, "sent", 30)
+	f.openedPullRequest(f.execution(f.workItem(1, "failed"), 1, "candidate-captured", 0, 50), 40, "11")
+	// Another issue's pull request.
+	other := stop(2, "sent", 30)
+	f.openedPullRequest(f.execution(f.workItem(3, "failed"), 1, "candidate-captured", 0, 20), 10, "12")
+	// A stop comment that was never posted (pending, superseded).
+	pending := stop(4, "pending", 30)
+	f.openedPullRequest(f.execution(pending, 2, "candidate-captured", 0, 20), 10, "13")
+	superseded := stop(5, "superseded", 30)
+	f.openedPullRequest(f.execution(superseded, 2, "candidate-captured", 0, 20), 10, "14")
+	// A publication older than the history window.
+	stale := stop(6, "sent", 26*60)
+	f.openedPullRequest(f.execution(stale, 2, "candidate-captured", 0, 25*60+30), 25*60, "15")
+	// A proof without a well-formed number.
+	for i, number := range []string{`"16"`, `0`, `-3`, `2147483648`, `null`, `1.5`} {
+		item := stop(10+i, "sent", 30)
+		f.openedPullRequest(f.execution(item, 2, "candidate-captured", 0, 20), 10, number)
+	}
+	// The stopped attempt's own publication (an attempt never publishes
+	// after its stop; the row is fabricated to pin the rule).
+	same := stop(8, "sent", 30)
+	f.openedPullRequest("execution-"+stopDigest(same, 1), 10, "18")
+	// A newer stop row that was never posted does not replace a posted one.
+	posted := stop(9, "sent", 60)
+	stop(9, "superseded", 30)
+	f.openedPullRequest(f.execution(posted, 2, "candidate-captured", 0, 20), 10, "19")
+	// An older stop comment of an issue with a newer one: only the newest.
+	older := stop(7, "sent", 120)
+	newer := stop(7, "sent", 60)
+	f.openedPullRequest(f.execution(f.workItem(7, "failed"), 1, "candidate-captured", 0, 20), 10, "17")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 2 {
+		t.Fatal("recorded", n, err)
+	}
+	if state, pull := f.noteState(9, posted); state != "pending" || pull != 19 {
+		t.Fatal("posted stop under a superseded newer row", state, pull)
+	}
+	for issue, item := range map[int]string{1: before, 2: other, 4: pending, 5: superseded, 6: stale, 7: older, 8: same} {
+		if state, _ := f.noteState(issue, item); state != "" {
+			t.Fatal("unexpected note", issue, state)
+		}
+	}
+	if state, pull := f.noteState(7, newer); state != "pending" || pull != 17 {
+		t.Fatal("newest stop note", state, pull)
+	}
+}
+
+// A pending note whose stop comment stopped being the issue's current one (a
+// newer lane stopped and posted its own) is never sent: the fence refuses it
+// and the sweep supersedes it. A note send left in intent ages to uncertain.
+func TestStopFeedbackNoteFenceAndSweep(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	item := f.workItem(1, "failed")
+	f.execution(item, 1, "uncertain", 0, 60)
+	f.sentStop(1, item, 1, 60, "sent")
+	f.openedPullRequest(f.execution(item, 2, "candidate-captured", 0, 40), 30, "21")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("recorded", n, err)
+	}
+	note, ok, err := f.sender.BeginStopFeedbackNote(ctx, f.repository)
+	if err != nil || !ok {
+		t.Fatal("begin", ok, err)
+	}
+	// A newer lane stops and posts its own stop comment.
+	later := f.workItem(1, "failed")
+	f.execution(later, 1, "uncertain", 0, 5)
+	f.sentStop(1, later, 1, 5, "sent")
+	if live, err := f.sender.StopFeedbackNoteLive(ctx, note); err != nil || live {
+		t.Fatal("stale note live", live, err)
+	}
+	if err := f.sender.ReleaseStopFeedbackNote(ctx, note); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.sender.SweepStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("sweep", n, err)
+	}
+	if state, _ := f.noteState(1, item); state != "superseded" {
+		t.Fatal("stale note", state)
+	}
+	if _, ok, err := f.sender.BeginStopFeedbackNote(ctx, f.repository); err != nil || ok {
+		t.Fatal("superseded note begun", ok, err)
+	}
+	// An intent older than StopFeedbackIntentAge is uncertain, never resent.
+	second := f.workItem(2, "failed")
+	f.execution(second, 1, "uncertain", 0, 60)
+	f.sentStop(2, second, 1, 60, "sent")
+	f.openedPullRequest(f.execution(second, 2, "candidate-captured", 0, 40), 30, "22")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("recorded second", n, err)
+	}
+	if _, ok, err := f.sender.BeginStopFeedbackNote(ctx, f.repository); err != nil || !ok {
+		t.Fatal("begin second", ok, err)
+	}
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET note_started_at=%s WHERE work_item_uuid='%s'`, minutesAgo(11), second))
+	if n, err := f.sender.SweepStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("intent sweep", n, err)
+	}
+	if state, _ := f.noteState(2, second); state != "uncertain" {
+		t.Fatal("aged intent", state)
+	}
+	// The release manager cannot rewrite the stop it supersedes.
+	if _, err := f.sender.Pool.Exec(`UPDATE stop_feedback SET stop='verification-refused' WHERE work_item_uuid=$1`, item); err == nil {
+		t.Fatal("stop rewritten")
+	}
+}

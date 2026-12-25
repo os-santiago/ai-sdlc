@@ -58,6 +58,10 @@ var stopFeedbackSenderPrivileges = []string{
 	`GRANT SELECT ON stop_feedback TO aisdlc_release_manager`,
 	`GRANT INSERT(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at) ON stop_feedback TO aisdlc_release_manager`,
 	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON stop_feedback TO aisdlc_release_manager`,
+	// The note that supersedes a posted stop comment once a later attempt
+	// of the issue opened a pull request (migration 0096, issue #1744):
+	// its own state, pull request, comment ID and times, never the stop.
+	`GRANT UPDATE(note_state,note_pull_request,note_comment_id,note_created_at,note_started_at,note_finished_at) ON stop_feedback TO aisdlc_release_manager`,
 	// The model call stop of a model-failure exit (migration 0091) names the
 	// model provider as a generation stop's cause (issue #1634).
 	`GRANT SELECT(request_id,exit_code,model_stop) ON execution_failures TO aisdlc_release_manager`,

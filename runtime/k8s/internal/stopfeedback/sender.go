@@ -19,6 +19,13 @@ type Journal interface {
 	ReleaseStopFeedback(context.Context, store.StopFeedback) error
 	FinishStopFeedback(context.Context, store.StopFeedback, string, int64) error
 	ReadStopFeedbackOutcome(context.Context, store.StopFeedback) (store.StopFeedbackOutcome, error)
+	// The note that supersedes a posted stop comment (issue #1744).
+	SweepStopFeedbackNotes(context.Context, string) (int64, error)
+	RecordStopFeedbackNotes(context.Context, string) (int64, error)
+	BeginStopFeedbackNote(context.Context, string) (store.StopFeedbackNote, bool, error)
+	StopFeedbackNoteLive(context.Context, store.StopFeedbackNote) (bool, error)
+	ReleaseStopFeedbackNote(context.Context, store.StopFeedbackNote) error
+	FinishStopFeedbackNote(context.Context, store.StopFeedbackNote, string, int64) error
 }
 
 // Sender records terminal stops and posts at most one journaled comment per
@@ -40,7 +47,9 @@ type Sender struct {
 var errStale = errors.New("stop feedback no longer current")
 
 // Step sweeps the journal, records the terminal stops found since the last
-// step, then sends the oldest current pending comment, if any. It returns a
+// step, then sends the oldest current pending comment, if any; when there is
+// none, it sends at most one note that supersedes a stop comment (note,
+// issue #1744). It returns a
 // bounded outcome: disabled, idle, sent, uncertain or superseded, or an
 // error (a journal failure, including a write fence whose currency read
 // failed: that row returns to pending, unsent). The row
@@ -73,8 +82,12 @@ func (s Sender) Step(ctx context.Context) (string, error) {
 		}
 	}
 	row, ok, err := s.Journal.BeginStopFeedback(ctx, s.Repository)
-	if err != nil || !ok {
+	if err != nil {
 		return "idle", err
+	}
+	if !ok {
+		// No stop comment to send: the step may send a note instead.
+		return s.note(ctx)
 	}
 	// The enumerated outcome is optional: a failed read sends the comment
 	// without it.
@@ -119,4 +132,53 @@ func (s Sender) Step(ctx context.Context) (string, error) {
 		return "uncertain", s.Journal.FinishStopFeedback(finish, row, "uncertain", 0)
 	}
 	return "sent", s.Journal.FinishStopFeedback(finish, row, "sent", id)
+}
+
+// note sweeps the notes, records the stop comments a later pull request of
+// their issue supersedes, then sends the oldest current pending note, if any
+// (issue #1744). A note reaches intent before the forge call and an intent
+// is never sent again, so each stop comment gets at most one note. Its
+// outcomes are note-sent, note-uncertain and note-superseded, or idle.
+func (s Sender) note(ctx context.Context) (string, error) {
+	if _, err := s.Journal.SweepStopFeedbackNotes(ctx, s.Repository); err != nil {
+		return "", err
+	}
+	if _, err := s.Journal.RecordStopFeedbackNotes(ctx, s.Repository); err != nil {
+		return "", err
+	}
+	note, ok, err := s.Journal.BeginStopFeedbackNote(ctx, s.Repository)
+	if err != nil || !ok {
+		return "idle", err
+	}
+	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelFinish()
+	body, err := RenderNote(note)
+	if err != nil {
+		return "note-superseded", s.Journal.FinishStopFeedbackNote(finish, note, "superseded", 0)
+	}
+	var fenceErr error
+	fence := func(ctx context.Context) error {
+		if !s.Enabled() {
+			return errStale
+		}
+		live, err := s.Journal.StopFeedbackNoteLive(ctx, note)
+		if err != nil {
+			fenceErr = err
+			return err
+		}
+		if !live {
+			return errStale
+		}
+		return nil
+	}
+	id, err := s.Writer.Comment(ctx, fence, note.Stop.IssueNumber, body)
+	switch {
+	case fenceErr != nil && errors.Is(err, admissionfeedback.ErrNotSent):
+		return "", errors.Join(fenceErr, s.Journal.ReleaseStopFeedbackNote(finish, note))
+	case errors.Is(err, admissionfeedback.ErrNotSent):
+		return "note-superseded", s.Journal.FinishStopFeedbackNote(finish, note, "superseded", 0)
+	case err != nil:
+		return "note-uncertain", s.Journal.FinishStopFeedbackNote(finish, note, "uncertain", 0)
+	}
+	return "note-sent", s.Journal.FinishStopFeedbackNote(finish, note, "sent", id)
 }
