@@ -4896,7 +4896,7 @@ def status(config, cluster, installer=None):
             served = json.loads(authority.get('data', {}).get('policy.json', '{}')).get('repository')
         except ValueError:
             served = None
-        report['repository'] = rotation.binding_summary(state, served)
+        report['repository'] = rotation.binding_summary(state, served, authority)
     report['installerIdentity'] = installer_identity_status(cluster, config, cluster_uid, recorded)
     if config['install'].get('tektonCI'):
         observation = tekton_ci_install.observe_openshift(cluster.run, cluster.kubectl)
@@ -4954,6 +4954,15 @@ def refuse_other_repository(config):
     import install_repository_rotate
     install_repository_rotate.refuse_other_repository(install.state_dir(config['cluster']),
                                                       config['install']['repository'])
+
+
+def refuse_unbound(config, action):
+    """An openshift action of an unbound installation (#1757 S5): up would
+    serve a repository again and is refused before prerequisites, the
+    operator credential bootstrap or the production role run; down and
+    bridge-sync (install.UNBOUND_SAFE) still run."""
+    import install_repository_rotate
+    install_repository_rotate.refuse_unbound(install.state_dir(config['cluster']), 'openshift ' + action)
 
 
 def session_lock_path(config):
@@ -5161,6 +5170,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         # starts as a child takes the rotation lock itself. Checked again
         # once the session lock is held (a rotation holds it too).
         refuse_interrupted_rotation(config)
+        refuse_unbound(config, args.action)
         if args.action == 'up':
             # Before the operator credential bootstrap (an effect) too.
             refuse_other_repository(config)
@@ -5223,6 +5233,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         return 0
     with session_lock(config):
         refuse_interrupted_rotation(config)
+        refuse_unbound(config, args.action)
         if args.action == 'up':
             refuse_other_repository(config)
             print(json.dumps(up(config, cluster, installer), indent=2))

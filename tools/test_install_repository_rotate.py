@@ -1802,6 +1802,12 @@ class LocalGateWiringTests(unittest.TestCase):
         self.assertEqual(set(install.COMMAND_EFFECTS), dispatched | set(install.ARGPARSE_COMMANDS))
         self.assertEqual(set(install.PARSED_COMMANDS), set(install.ARGPARSE_COMMANDS) - dispatched)
         self.assertTrue(set(install.COMMAND_EFFECTS.values()) <= {install.WRITES, install.DELEGATES, install.READS})
+        # The unbound gate (#1757 S5) exempts only named commands: a table
+        # command or a subcommand of a dispatched one, never a new name.
+        for name in install.UNBOUND_SAFE:
+            with self.subTest(unbound_safe=name):
+                self.assertTrue(name in install.COMMAND_EFFECTS or name.split(' ')[0] in dispatched)
+        self.assertEqual({name for name in install.UNBOUND_SAFE if name in install.COMMAND_EFFECTS}, {'uninstall'})
 
     def test_rotation_intent_is_only_accepted_inside_the_running_rotation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1895,7 +1901,7 @@ class LocalGateWiringTests(unittest.TestCase):
             with patch.dict(os.environ, {'XDG_STATE_HOME': str(root / 'state')}):
                 state = install.state_dir(config['cluster'])
                 rotation.write_state(state / openshift_install.MARKER, {'clusterUID': UID})
-                rotation.write_state(state / rotation.SERVED, {'version': rotation.SERVED_VERSION, 'repository': TARGET,
+                rotation.write_state(state / rotation.SERVED, {'version': rotation.SERVED_VERSION_V1, 'repository': TARGET,
                                                                'planDigest': 'a' * 64, 'clusterUID': UID})
 
                 @contextlib.contextmanager
