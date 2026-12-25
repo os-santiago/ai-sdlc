@@ -385,6 +385,10 @@ def main(argv=None):
     with ExitStack() as stack:
         platform.lock_state(state, stack)
         platform.select_provider(args.provider, state, args.cluster)
+        # An unbound installation (#1757 S5): the live authority annotation
+        # refuses before any effect, whatever the local state.
+        import install_repository_rotate
+        install_repository_rotate.refuse_unbound_live(install.run, kubectl)
         prep = Preparation(install.run, kubectl, args.provider, args.cluster, state, lock)
         path = state/'bootstrap-preparation.json'
         if path.is_symlink():

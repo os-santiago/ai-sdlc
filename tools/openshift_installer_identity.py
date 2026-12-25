@@ -203,7 +203,8 @@ LOCAL_RULES = {
         (('',), ('secrets',), ('patch',), RUNTIME_PATCHED_SECRETS, 'the model credentials it refreshes'),
         (('',), ('pods/portforward',), ('create', 'get'), (DATABASE_POD,),
          'the repository rotation\'s maintenance database forward (#1686): its migrator inspects quiescence, records '
-         'the connection, disconnects the departing repository and inspects the binding through it'),
+         'the connection, disconnects the departing repository and inspects the binding through it; repository '
+         'allowlist (#1757) inspects and records allowlist revisions through it'),
     ),
     CI_NAMESPACE: (
         (('',), ('secrets',), ('create',), (), 'the external repository manager credential and the chart\'s pusher '

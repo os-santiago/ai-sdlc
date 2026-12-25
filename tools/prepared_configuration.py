@@ -331,6 +331,12 @@ def install_prepared(args,state,binaries,provider,execution_values):
     import offline_runtime
     import provenance_runtime_install
     import release_runtime_install
+    import install_repository_rotate
+    # An unbound installation (#1757 S5): the live authority annotation
+    # refuses before the durable intent or any effect, whatever the local
+    # state (install.py local's own check runs after this path returns).
+    install_repository_rotate.refuse_unbound_live(install.run,[binaries['kubectl'],'--kubeconfig',str(state/'kubeconfig'),
+        '--context','kind-'+args.cluster,'--request-timeout=10s'])
     lock=install.image_lock(args.images)
     bundle,foundation=derive_bundle(args.build_bundle,lock,args.build_images,state)
     approved=build_foundation_install.bounded_json(args.provenance_trust)

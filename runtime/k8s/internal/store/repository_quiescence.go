@@ -51,16 +51,23 @@ type RepositoryQuiescence struct {
 	DeliveryRequests int `json:"deliveryRequests"`
 	// Terminal requests that are queued or claimed.
 	TerminalRequests int `json:"terminalRequests"`
-	// Supersession intents (a supersession may be mid-send).
+	// Supersession intents younger than SupersessionIntentAge (a
+	// supersession may be mid-send; an older one is only ever recorded
+	// uncertain).
 	StrandingIntents int `json:"strandingIntents"`
-	// Retired branches whose deletion is still pending.
+	// Retired branches whose deletion is still pending and younger than
+	// RetiredBranchAge (an older one is abandoned and never sent).
 	RetiredBranchDeletions int `json:"retiredBranchDeletions"`
 	// Merge and publication effects begun and neither acknowledged nor
 	// known unsent: the forge may hold an effect no row records yet.
 	UncertainEffects int `json:"uncertainEffects"`
-	// External review rounds still planned.
+	// External review rounds still planned and before their deadline (no
+	// repair is derived or pushed for a round past it; an effect already
+	// begun is counted as an uncertain effect).
 	ExternalReviewRounds int `json:"externalReviewRounds"`
-	// External review replies or resolutions in intent (possibly mid-send).
+	// External review replies or resolutions in intent and younger than
+	// ExternalReviewIntentAge (possibly mid-send; an older one is only ever
+	// recorded uncertain).
 	ExternalReviewReplies int `json:"externalReviewReplies"`
 	// Stop comments, superseding notes, admission and readiness feedback
 	// comments in intent and younger than their intent age (possibly
@@ -309,6 +316,24 @@ func seconds(d time.Duration) string { return strconv.FormatInt(int64(d/time.Sec
 //     manager for the repository sweeps it; quiescence, the drain,
 //     DisconnectRepository and any later unbind read the rule, none of them
 //     writes it.
+//
+// The same rule bounds the release manager's other forge journals (issue
+// #1761): a planned external review round counts until its deadline (the
+// bound ExpireExternalReviewRounds and the derivation and push gates use), a
+// supersession intent counts while it started within
+// SupersessionIntentAge, an external review reply or resolution intent
+// within ExternalReviewIntentAge, and a pending retired branch deletion
+// within RetiredBranchAge of its supersession. Each age is the one its sweep
+// uses (ObserveMergeStrandings and DisconnectRepository for supersessions,
+// SweepExternalReviewIntents for replies; a branch deletion has no sweep and
+// is abandoned in place), and each write fence (MergeSupersessionLive,
+// ExternalReviewIntentLive, RetiredBranchLive), selection (NextRetiredBranch)
+// and release (FinishMergeSupersession not-sent) admits a row only within
+// the age less FeedbackSendWindow. Every other class needs no age: it is
+// queued work or a decision its stage ends (aging would drop work), it has
+// an expiry already in its predicate, or it is resolved by an operator by
+// design (an uncertain effect, an undelivered message);
+// docs/operations/merge-controller.md lists each.
 var repositoryQuiescenceQuery = `WITH
  gen AS (SELECT id,work_item_uuid,expires_at,state,payload FROM public.execution_requests WHERE repository=$1),
  pub AS (SELECT p.id,p.state FROM public.publication_requests p WHERE p.candidate_id IN (SELECT id FROM gen)),
@@ -333,12 +358,14 @@ SELECT
  (SELECT count(*) FROM (SELECT state FROM bld UNION ALL SELECT state FROM prv UNION ALL SELECT state FROM prm UNION ALL SELECT state FROM dep) q
    WHERE q.state IN ('queued','claimed')),
  (SELECT count(*) FROM public.terminal_requests t WHERE t.deployment_id IN (SELECT id FROM dep) AND t.state IN ('queued','claimed')),
- (SELECT count(*) FROM public.merge_strandings s WHERE s.repository=$1 AND s.state='intent'),
- (SELECT count(*) FROM public.merge_strandings s WHERE s.repository=$1 AND s.branch_state='pending'),
+ (SELECT count(*) FROM public.merge_strandings s WHERE s.repository=$1 AND s.state='intent' AND s.started_at>clock_timestamp()-interval '` + seconds(SupersessionIntentAge) + `'),
+ (SELECT count(*) FROM public.merge_strandings s WHERE s.repository=$1 AND s.branch_state='pending' AND s.finished_at>clock_timestamp()-interval '` + seconds(RetiredBranchAge) + `'),
  (SELECT count(*) FROM public.merge_effects f WHERE f.request_id IN (SELECT id FROM mrg) AND f.completed_at IS NULL AND f.not_sent_at IS NULL)
   + (SELECT count(*) FROM public.publication_effects f WHERE f.request_id IN (SELECT id FROM pub) AND f.completed_at IS NULL AND f.not_sent_at IS NULL),
- (SELECT count(*) FROM public.external_review_rounds x WHERE x.publication_id IN (SELECT id FROM pub) AND x.state='planned'),
- (SELECT count(*) FROM public.external_review_replies x WHERE x.publication_id IN (SELECT id FROM pub) AND (x.state='intent' OR x.resolve_state='intent')),
+ (SELECT count(*) FROM public.external_review_rounds x WHERE x.publication_id IN (SELECT id FROM pub) AND x.state='planned' AND x.deadline_at>clock_timestamp()),
+ (SELECT count(*) FROM public.external_review_replies x WHERE x.publication_id IN (SELECT id FROM pub)
+   AND ((x.state='intent' AND x.created_at>clock_timestamp()-interval '` + seconds(ExternalReviewIntentAge) + `')
+    OR (x.resolve_state='intent' AND x.resolve_started_at>clock_timestamp()-interval '` + seconds(ExternalReviewIntentAge) + `'))),
  (SELECT count(*) FROM public.stop_feedback s WHERE s.repository=$1 AND ((s.state='intent' AND s.started_at>clock_timestamp()-interval '` + seconds(StopFeedbackIntentAge) + `')
    OR (s.state='pending' AND s.created_at>clock_timestamp()-interval '` + seconds(StopFeedbackPendingAge) + `')
    OR (s.note_state='intent' AND s.note_started_at>clock_timestamp()-interval '` + seconds(StopFeedbackIntentAge) + `')

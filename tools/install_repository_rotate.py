@@ -16,7 +16,10 @@ installer:
 Phases, each recorded in a resumable intent file before the next starts:
 
 0. validate: no cluster change. The target is checked strictly and against
-   the allowlist (the recorded home repository or ``<home owner>/ai-sdlc-eval-*``),
+   the allowlist (the built-in default: the recorded home repository or
+   ``<home owner>/ai-sdlc-eval-*``; or an entry of the operator allowlist,
+   ``./install.sh repository allowlist``, pinned to the target manifest's
+   digest, #1757), which is read again here and before phase 3,
    the source-reader Secret must not belong to another repository, the same
    gh account is re-checked against the target, the target's native merge
    ruleset is reconciled (its own receipt) and the manifest filled with it.
@@ -90,8 +93,31 @@ ROTATION_ANNOTATION = 'ai-sdlc.io/repository-rotation'
 CONNECTION_VERSION = 'ai-sdlc.repository-connection/v1'
 DISCONNECT_VERSION = 'ai-sdlc.repository-disconnect/v1'
 BINDING_INSPECTION_VERSION = 'ai-sdlc.repository-binding-inspection/v1'
-SERVED_VERSION = 'ai-sdlc.repository-served/v1'
+# The served record (#1644). v2 (#1757 S5) adds the binding state: bound
+# (serving repository) or unbound (parked on repository, serving none). v1
+# records are still read, as bound.
+SERVED_VERSION = 'ai-sdlc.repository-served/v2'
+SERVED_VERSION_V1 = 'ai-sdlc.repository-served/v1'
+SERVED_STATES = ('bound', 'unbound')
+# The authority ConfigMap annotation of an unbound installation (#1757): the
+# in-cluster layer of the unbound gate, which holds when the local state is
+# lost. Written by repository disconnect (S6), removed by repository connect.
+BINDING_STATE_ANNOTATION = 'ai-sdlc.io/binding-state'
 STATUS_VERSION = 'ai-sdlc.repository-status/v1'
+# The operator allowlist (#1757): its migrator inspection and document.
+ALLOWLIST_INSPECTION_VERSION = 'ai-sdlc.repository-allowlist-inspection/v1'
+ALLOWLIST_REVISION_VERSION = 'ai-sdlc.repository-allowlist-revision/v1'
+ALLOWLIST_DOCUMENT_VERSION = 'ai-sdlc.repository-allowlist/v1'
+ALLOWLIST_GENESIS = '0' * 64
+MAX_ALLOWLIST_ENTRIES = 64
+MAX_ALLOWLIST_DOCUMENT = 32 * 1024
+# The named refusals of the allowlist (#1757), each made before any intent
+# exists, except allowlist-changed, which phases 0 and 3 make too.
+NOT_ALLOWLISTED = 'not-allowlisted'
+ALLOWLIST_MANIFEST_DIFFERS = 'allowlist-manifest-differs'
+ALLOWLIST_UNREADABLE = 'allowlist-unreadable'
+ALLOWLIST_OTHER_CLUSTER = 'allowlist-other-cluster'
+ALLOWLIST_CHANGED = 'allowlist-changed'
 MAX_STATUS_ROTATIONS = 10
 # The stranding reasons a rotation can cause (a configuration the
 # publication no longer meets); a restored binding clears them. 'retried'
@@ -127,10 +153,40 @@ REFUSED_PLATFORMS = {'konflux': 'a Konflux installation is the reviewed Saferus 
 OWNER = re.compile(r'[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}')
 NAME = re.compile(r'[a-z0-9_][a-z0-9_.-]{0,99}')
 DIGEST = re.compile(r'[a-f0-9]{64}')
+# Kubernetes object UIDs (the cluster UID an allowlist document names).
+UUID = re.compile(r'[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}')
+# The store's repository grammar (store.laneRepository) and delivery
+# environment grammar: what a recorded allowlist entry may hold.
+ALLOWLIST_REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
+ALLOWLIST_ENVIRONMENT = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 
 
 class Refused(ValueError):
     """A refusal of the rotation; it names no Secret value."""
+
+
+class AllowlistRefused(Refused):
+    """A named refusal of the operator allowlist (#1757): reason is one of
+    NOT_ALLOWLISTED, ALLOWLIST_MANIFEST_DIFFERS, ALLOWLIST_UNREADABLE,
+    ALLOWLIST_OTHER_CLUSTER and ALLOWLIST_CHANGED."""
+
+    def __init__(self, reason, message):
+        super().__init__(message + ' (' + reason + ')')
+        self.reason = reason
+
+
+class AllowlistUnsupported(ValueError):
+    """The release's migrator predates the allowlist commands (#1757): it
+    answers "unknown migrator operation"."""
+
+
+class AllowlistStale(ValueError):
+    """record-repository-allowlist refused with ": stale-chain"."""
+
+
+class AllowlistInvalid(ValueError):
+    """The migrator refused with ": invalid-chain": the recorded chain does
+    not validate (tamper evidence)."""
 
 
 def repository(value):
@@ -148,8 +204,8 @@ def binding_name(value):
     return repository(value).replace('/', '__')
 
 
-def allowed(target, home):
-    """The epic's allowlist: the recorded home repository, or an evaluation
+def built_in(target, home):
+    """The built-in default: the recorded home repository, or an evaluation
     repository of the home's owner (<owner>/ai-sdlc-eval-<suffix>). It is
     not configurable: no input widens it."""
     target, home = repository(target), repository(home)
@@ -157,6 +213,28 @@ def allowed(target, home):
     suffix = name[len(EVAL_PREFIX):]
     return target == home or (owner == home.split('/')[0] and name.startswith(EVAL_PREFIX)
                               and re.fullmatch(r'[a-z0-9][a-z0-9_.-]*', suffix) is not None)
+
+
+def allowlist_entry(allowlist, target):
+    """The operator allowlist's entry for target (compared
+    case-insensitively, as GitHub does), or None. allowlist: read_allowlist's
+    result, or None."""
+    document = (allowlist or {}).get('document')
+    if not document:
+        return None
+    return next((entry for entry in document['entries'] if entry['repository'].lower() == target.lower()), None)
+
+
+def allowed(target, home, allowlist=None, manifest_sha256=None):
+    """The rotation allowlist (#1757): the built-in default (built_in), or
+    an entry of the operator allowlist whose pinned manifest digest is
+    manifest_sha256 (the target manifest as loaded, before phase 0 fills its
+    ruleset). Only `repository allowlist`, a recorded and attributed
+    revision, widens it."""
+    if built_in(target, home):
+        return True
+    entry = allowlist_entry(allowlist, target)
+    return entry is not None and manifest_sha256 is not None and entry['manifestSHA256'] == manifest_sha256
 
 
 def canonical(value):
@@ -627,6 +705,9 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
         raise Refused('Invalid drain bounds')
     uid = cluster_uid(adapter)
     live = live_binding(adapter, uid)
+    # The live annotation, not only the local record: a rotation from an
+    # unbound installation would re-serve a repository (#1757 S5).
+    refuse_unbound_cluster({'metadata': {'annotations': live['annotations']}})
     source = repository(live['policy']['repository'])
     home = home_of(adapter, source)
     if restore:
@@ -634,11 +715,21 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     elif target == home and source != home:
         raise Refused('Returning to the home repository is ./install.sh repository rotate --restore: it restores the '
                       'recorded home binding byte for byte')
-    if not allowed(source, home):
+    # The operator allowlist (#1757), read-only, before anything else is
+    # checked against it, and only when it can admit something: a source or
+    # a target outside the built-in default. Between built-in repositories
+    # (and on a restore, which returns to the built-in home and only
+    # narrows) it is neither read nor rechecked, so an unreadable or changed
+    # allowlist never blocks a rotation it could not have widened, nor
+    # strands an installation away from home.
+    consulted = not restore and not (built_in(target, home) and built_in(source, home))
+    allowlist, entry = planned_allowlist(adapter, uid, target, home) if consulted else (None, None)
+    if not restore and not built_in(source, home) and allowlist_entry(allowlist, source) is None:
         raise Refused('The installation serves ' + source + ', which is outside the rotation allowlist of ' + home)
-    if not allowed(target, home):
-        raise Refused('Target ' + target + ' is outside the rotation allowlist: the home repository ' + home
-                      + ' or ' + home.split('/')[0] + '/' + EVAL_PREFIX + '*')
+    if not built_in(target, home) and entry is None:
+        raise AllowlistRefused(NOT_ALLOWLISTED, 'Target ' + target + ' is outside the rotation allowlist: the home '
+                               'repository ' + home + ', ' + home.split('/')[0] + '/' + EVAL_PREFIX + '* or an entry '
+                               'added with ./install.sh repository allowlist --add')
     if target == source:
         raise Refused('The installation already serves ' + target)
     # A built-in reference home has no project manifest to return to
@@ -674,6 +765,10 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
             manifest = project_install.load(manifest_path, target)
         except ValueError as error:
             raise Refused(str(error)) from None
+    if not allowed(target, home, allowlist, manifest_digest(manifest)):
+        raise AllowlistRefused(ALLOWLIST_MANIFEST_DIFFERS, 'The project manifest of ' + target + ' is not the one its '
+                               'allowlist entry pins (' + entry['manifestSHA256'][:16] + '); add it again with this '
+                               'manifest')
     # Phase 0 writes the (filled) manifest to the state as write_state renders
     # it, and loads it back under project_install.MAX_BYTES: refused here,
     # before any intent exists (64 bytes leave room for the ruleset ID).
@@ -716,6 +811,10 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
             'residual': residual(variant.dropped),
             'drain': {'parkAwaitingMerge': park, 'timeoutSeconds': timeout},
             'restore': restored,
+            # The allowlist the target was admitted by (#1757): phases 0 and 3
+            # refuse once its head changes.
+            'allowlist': (None if allowlist is None else
+                          {'revision': allowlist['revision'], 'digest': allowlist['digest'], 'entry': entry}),
             'phases': list(FROM_HOME_PHASES if source == home else PHASES)}
 
 
@@ -840,6 +939,9 @@ def phase_validate(adapter, intent, context):
     uid = cluster_uid(adapter)
     if uid != plan_['clusterUID']:
         raise Refused('Cluster identity changed since the plan')
+    # Again before the first GitHub write (the ruleset here, the credentials
+    # in phase 3), also on --resume: unbound since the plan is refused.
+    refuse_unbound_cluster(read_resource(adapter, 'configmap', AUTHORITY), intent)
     if plan_.get('restore'):
         # The home manifest is the recorded one, written from the binding
         # the plan named (unchanged since).
@@ -848,6 +950,7 @@ def phase_validate(adapter, intent, context):
     manifest = project_install.load(plan_['manifest']['path'], target)
     if manifest_digest(manifest) != plan_['manifest']['sha256']:
         raise Refused('The target manifest changed since the plan')
+    recheck_allowlist(adapter, plan_, 'validate')
     reader = source_reader_repository(adapter, uid)
     if reader is not None and reader != target:
         raise Refused('The source read credential Secret ' + SOURCE_READER + ' belongs to another repository')
@@ -945,7 +1048,7 @@ def migrator(adapter, operation, payload):
     private stdin. Its output is parsed, its stderr never shown: only the
     permanent identity refusal is told apart."""
     if operation not in ('inspect-repository-quiescence', 'record-repository-connection', 'disconnect-repository',
-                         'inspect-repository-binding'):
+                         'inspect-repository-binding', 'inspect-repository-allowlist', 'record-repository-allowlist'):
         raise Refused('Unsupported migrator operation')
     values = helm_values(adapter)
     image = str((values.get('image') or {}).get('repository', '')) + '@' + str((values.get('migrator') or {}).get('digest', ''))
@@ -975,6 +1078,16 @@ def migrator(adapter, operation, payload):
                           'after the target connection is recorded')
         if operation == 'disconnect-repository' and result.stderr.rstrip().endswith(': busy'):
             raise Refused('The departing repository has work in flight again; drain it, then resume')
+        # The allowlist commands' fixed refusal suffixes (#1757); only the
+        # class is read from stderr, never shown.
+        if operation in ('inspect-repository-allowlist', 'record-repository-allowlist'):
+            ending = result.stderr.rstrip()
+            if ending.endswith('unknown migrator operation'):
+                raise AllowlistUnsupported(operation)
+            if ending.endswith(': invalid-chain'):
+                raise AllowlistInvalid(operation)
+            if operation == 'record-repository-allowlist' and ending.endswith(': stale-chain'):
+                raise AllowlistStale(operation)
         raise ValueError('The migrator refused ' + operation)
     if len(result.stdout) > 65536:
         if quiescence:
@@ -1033,6 +1146,116 @@ def probe_quiescence(adapter, repository_):
                       'or changed') from None
 
 
+# --- the operator allowlist (#1757) -----------------------------------------------
+
+def allowlist_document(value):
+    """value when it is an allowlist document (ai-sdlc.repository-allowlist/v1)
+    as the store validates it (store.RepositoryAllowlist.Validate), else
+    ValueError: the cluster UID, at most MAX_ALLOWLIST_ENTRIES entries sorted
+    by repository (byte order) with no repository twice (case-insensitive),
+    each an exact owner/name pinned to a manifest digest with a delivery
+    grant or none."""
+    if (not isinstance(value, dict) or set(value) != {'clusterUID', 'entries', 'version'}
+            or value['version'] != ALLOWLIST_DOCUMENT_VERSION or not isinstance(value['clusterUID'], str)
+            or not UUID.fullmatch(value['clusterUID']) or not isinstance(value['entries'], list)
+            or len(value['entries']) > MAX_ALLOWLIST_ENTRIES):
+        raise ValueError('invalid allowlist document')
+    seen, previous = set(), None
+    for entry in value['entries']:
+        if (not isinstance(entry, dict) or set(entry) != {'delivery', 'manifestSHA256', 'repository'}
+                or not isinstance(entry['repository'], str) or not ALLOWLIST_REPOSITORY.fullmatch(entry['repository'])
+                or not isinstance(entry['manifestSHA256'], str) or not DIGEST.fullmatch(entry['manifestSHA256'])
+                or entry['repository'].lower() in seen
+                or (previous is not None and previous.encode() >= entry['repository'].encode())):
+            raise ValueError('invalid allowlist entry')
+        delivery = entry['delivery']
+        if delivery is not None and (
+                not isinstance(delivery, dict) or set(delivery) != {'environment', 'optionsSHA256'}
+                or not isinstance(delivery['environment'], str) or not ALLOWLIST_ENVIRONMENT.fullmatch(delivery['environment'])
+                or not isinstance(delivery['optionsSHA256'], str) or not DIGEST.fullmatch(delivery['optionsSHA256'])):
+            raise ValueError('invalid allowlist delivery grant')
+        seen.add(entry['repository'].lower())
+        previous = entry['repository']
+    if len(canonical(value)) > MAX_ALLOWLIST_DOCUMENT:
+        raise ValueError('allowlist document exceeds its bound')
+    return value
+
+
+def read_allowlist(adapter, uid):
+    """The operator allowlist, read-only, through the release's migrator
+    (inspect-repository-allowlist, as the quiescence probe reads): {revision,
+    digest, document}, the document None for an empty chain (the built-in
+    default only). The migrator validates the whole chain; the head is
+    validated again here (its digest is the SHA-256 of its canonical JSON)
+    and must name this cluster. Raises AllowlistUnsupported for a migrator
+    that predates the command, AllowlistRefused otherwise."""
+    try:
+        with adapter.database() as url:
+            report = migrator(adapter, 'inspect-repository-allowlist', {'databaseURL': url})
+    except AllowlistUnsupported:
+        raise
+    except AllowlistInvalid:
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The recorded repository allowlist does not validate (its hash chain '
+                               'is broken: tamper evidence); nothing was changed') from None
+    except Refused:
+        raise
+    except Exception:  # the forward, the migrator or its output; never its text
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The repository allowlist could not be read; nothing was '
+                               'changed') from None
+    try:
+        if (not isinstance(report, dict) or report.get('version') != ALLOWLIST_INSPECTION_VERSION
+                or type(report.get('revisions')) is not int or report['revisions'] < 0
+                or not isinstance(report.get('headDigest'), str) or not DIGEST.fullmatch(report['headDigest'])
+                or not isinstance(report.get('history'), list)):
+            raise ValueError('invalid report')
+        document = report.get('document')
+        if document is None:
+            if report['revisions'] != 0 or report['headDigest'] != ALLOWLIST_GENESIS:
+                raise ValueError('invalid empty chain')
+        elif report['revisions'] < 1 or digest(allowlist_document(document)) != report['headDigest']:
+            raise ValueError('invalid head')
+    except ValueError:
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The repository allowlist inspection returned an invalid report; '
+                               'nothing was changed') from None
+    if document is not None and document['clusterUID'] != uid:
+        raise AllowlistRefused(ALLOWLIST_OTHER_CLUSTER, 'The repository allowlist names another cluster ('
+                               + document['clusterUID'] + ') than this installation\'s; it is not used here')
+    return {'revision': report['revisions'], 'digest': report['headDigest'], 'document': document}
+
+
+def planned_allowlist(adapter, uid, target, home):
+    """The plan's allowlist and the target's entry (None for a built-in
+    target), for a rotation whose source or target is outside the built-in
+    default: it needs a readable allowlist, so a migrator that predates the
+    allowlist is refused (allowlist-unreadable)."""
+    try:
+        allowlist = read_allowlist(adapter, uid)
+    except AllowlistUnsupported:
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The release\'s migrator predates the repository allowlist, so '
+                               'this rotation cannot be checked against it; upgrade the runtime first') from None
+    entry = None if built_in(target, home) else allowlist_entry(allowlist, target)
+    return allowlist, entry
+
+
+def recheck_allowlist(adapter, plan_, phase):
+    """Phases 0 and 3 (#1757): the allowlist the plan was confirmed against is
+    still the recorded head (its digest: recording the planned document again
+    restores it). A plan without an allowlist record (written before #1757,
+    or between built-in repositories: nothing it admits) is not checked."""
+    planned = plan_.get('allowlist')
+    if planned is None:
+        return
+    try:
+        current = read_allowlist(adapter, plan_['clusterUID'])
+    except AllowlistUnsupported:
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The repository allowlist is no longer readable in phase '
+                               + phase) from None
+    if current['digest'] != planned['digest']:
+        raise AllowlistRefused(ALLOWLIST_CHANGED, 'The repository allowlist changed since the plan (revision %d, now '
+                               '%d); record the planned allowlist again to resume, or abandon the rotation'
+                               % (planned['revision'], current['revision']))
+
+
 def phase_drain(adapter, intent, context):
     plan_ = intent['plan']
     source = plan_['source']['repository']
@@ -1052,6 +1275,8 @@ def phase_credentials(adapter, intent, context):
     api = secrets_api(adapter)
     account = (plan_['account']['actorID'], plan_['account']['actorLogin'])
     versions = intent['completed']['snapshot']['credentialVersions']
+    # Before the credentials move to the target (#1757).
+    recheck_allowlist(adapter, plan_, 'credentials')
     rescoped = {}
     for name in plan_['account']['credentials']:
         rescoped[name] = github_client.rescope(api, adapter.kubectl, uid, name, source, target, intent, account,
@@ -1325,9 +1550,7 @@ def execute(adapter, intent, context=None):
     # What the installation serves now, for the installer's early refusal of
     # a run for another repository (local_gate).
     # Bound to the cluster: a recreated cluster (a new UID) ignores it.
-    write_state(Path(adapter.state) / SERVED, {'version': SERVED_VERSION, 'repository': intent['plan']['target'],
-                                                'planDigest': intent['planDigest'],
-                                                'clusterUID': intent['plan']['clusterUID']})
+    write_served(adapter.state, intent['plan']['target'], intent['planDigest'], intent['plan']['clusterUID'])
     os.unlink(Path(adapter.state) / INTENT)
     result = {'version': VERSION, 'rotated': True, 'source': intent['plan']['source']['repository'],
               'target': intent['plan']['target'], 'planDigest': intent['planDigest'],
@@ -1503,12 +1726,21 @@ class Rotation:
         self.source_project = plan_['source']['projectSHA256']
         self.manifest_sha256 = intent['completed']['validate']['manifestSHA256']
         self.restore = plan_.get('restore')
+        # The allowlist entry the plan admitted the target by (#1757), with
+        # the unfilled manifest digest it pins.
+        self.allowlist = plan_.get('allowlist')
+        self.planned_manifest = (plan_.get('manifest') or {}).get('sha256')
 
     def allows_scope(self, policy, repository_, environment):
         """The one scope change a rotation makes: the policy's repository
-        from the source to the target, in the same environment."""
+        from the source to the target, in the same environment, to a target
+        the built-in default or the plan's allowlist entry admits."""
+        entry = (getattr(self, 'allowlist', None) or {}).get('entry')
+        admitted = built_in(self.target, self.home) or (
+            entry is not None and allowed(self.target, self.home, {'document': {'entries': [entry]}},
+                                    getattr(self, 'planned_manifest', None)))
         return (policy.get('repository') == self.source and repository_ == self.target
-                and policy.get('environment') == environment and allowed(self.target, self.home))
+                and policy.get('environment') == environment and admitted)
 
     def allows_project(self, policy, manifest):
         """The project binding moves only from the source's digest, to the
@@ -1622,27 +1854,116 @@ def owned_cluster_uids(state):
     return uids
 
 
+def write_served(state, repository_, plan_digest, cluster_uid, binding_state='bound'):
+    """Record what the installation serves (v2): bound to repository_, or
+    unbound and parked on it. Bound to the cluster: a recreated cluster (a
+    new UID) ignores it."""
+    if binding_state not in SERVED_STATES:
+        raise Refused('Invalid binding state: ' + str(binding_state))
+    write_state(Path(state) / SERVED, {'version': SERVED_VERSION, 'state': binding_state, 'repository': repository_,
+                                       'planDigest': plan_digest, 'clusterUID': cluster_uid})
+
+
 def served_record(state):
-    """The served repository record (validated) or None."""
+    """The served repository record (validated) or None. A v1 record (no
+    binding state) reads as bound."""
     record = read_state(Path(state) / SERVED)
     if record is None:
         return None
-    if (not isinstance(record, dict) or set(record) != {'version', 'repository', 'planDigest', 'clusterUID'}
-            or record['version'] != SERVED_VERSION or not isinstance(record['clusterUID'], str)):
+    fields = {'version', 'repository', 'planDigest', 'clusterUID'}
+    if not isinstance(record, dict) or not isinstance(record.get('clusterUID'), str) or not (
+            (record.get('version') == SERVED_VERSION_V1 and set(record) == fields)
+            or (record.get('version') == SERVED_VERSION and set(record) == fields | {'state'}
+                and record['state'] in SERVED_STATES)):
         raise Refused('Invalid served repository record: ' + str(Path(state) / SERVED))
     repository(record['repository'])
-    return record
+    return dict(record, state=record.get('state', 'bound'))
 
 
 def served_repository(state):
     """The repository the last finished rotation left this cluster serving,
-    or None before any rotation. A record of another cluster (the cluster
-    was recreated, its ownership record removed or replaced) is stale: it
-    is ignored, because that cluster and its binding are gone."""
+    or None before any rotation or while unbound (unbound_record). A record
+    of another cluster (the cluster was recreated, its ownership record
+    removed or replaced) is stale: it is ignored, because that cluster and
+    its binding are gone."""
     record = served_record(state)
-    if record is None or record['clusterUID'] not in owned_cluster_uids(state):
+    if record is None or record['clusterUID'] not in owned_cluster_uids(state) or record['state'] != 'bound':
         return None
     return record['repository']
+
+
+def unbound_record(state):
+    """This cluster's served record when it is unbound (parked on its
+    repository, serving none), else None. A record of another cluster is
+    stale, as for served_repository."""
+    record = served_record(state)
+    if record is None or record['clusterUID'] not in owned_cluster_uids(state) or record['state'] != 'unbound':
+        return None
+    return record
+
+
+UNBOUND_WAY_OUT = ('connect it first: ./install.sh repository connect --to OWNER/NAME --project-manifest F, or '
+                   './install.sh repository connect --restore to serve the parked repository again')
+
+
+def refuse_unbound(state, command):
+    """The local layer of the unbound gate (#1757 S5): while the
+    installation is unbound, a command that would serve a repository again
+    (install.py COMMAND_EFFECTS WRITES outside install.UNBOUND_SAFE, openshift
+    up, repository rotate, eval's install phase) is refused before any
+    effect, with the way out. READS commands and the UNBOUND_SAFE ones
+    (uninstall, openshift down and bridge-sync, runtime-upgrade status) run.
+    The connect's own installer run passes through local_gate's
+    --rotation-intent branch instead."""
+    import install
+    if command in install.UNBOUND_SAFE or install.COMMAND_EFFECTS.get(command) == install.READS:
+        return
+    record = unbound_record(state)
+    if record is not None:
+        raise Refused('The installation is unbound (parked on ' + record['repository'] + ', serving no repository): '
+                      + command + ' is refused; ' + UNBOUND_WAY_OUT)
+
+
+def binding_state_annotation(resource):
+    """The binding state an authority ConfigMap (kubectl JSON, or None)
+    records in its annotation: 'unbound', or None (bound, as before #1757)."""
+    annotations = ((resource or {}).get('metadata') or {}).get('annotations') or {}
+    value = annotations.get(BINDING_STATE_ANNOTATION)
+    if value is None or value == 'bound':
+        return None
+    if value != 'unbound':
+        raise Refused('Invalid ' + BINDING_STATE_ANNOTATION + ' annotation on the authority ConfigMap')
+    return value
+
+
+def connect_rotation(rotation):
+    """Whether rotation (a Rotation, an intent, or None) is a repository
+    connect's: its plan says connect: true. The marker is an unkeyed local
+    plan digest (#1757 S7 binds it to in-cluster authority)."""
+    intent = getattr(rotation, 'intent', rotation)
+    return isinstance(intent, dict) and isinstance(intent.get('plan'), dict) and intent['plan'].get('connect') is True
+
+
+def refuse_unbound_cluster(resource, rotation=None):
+    """The in-cluster layer of the unbound gate: the authority ConfigMap
+    (kubectl JSON, or None before the first install) of an unbound
+    installation refuses every installer run but a connect's (a rotation
+    whose plan says connect: true), even when the local state that
+    refuse_unbound reads is lost."""
+    if binding_state_annotation(resource) == 'unbound' and not connect_rotation(rotation):
+        raise Refused('The cluster\'s authority ConfigMap records the installation unbound (' + BINDING_STATE_ANNOTATION
+                      + '=unbound): an installer run would serve a repository again; ' + UNBOUND_WAY_OUT)
+
+
+def refuse_unbound_live(run, kubectl, rotation=None):
+    """refuse_unbound_cluster over the live authority ConfigMap, for the
+    writers that render the chart outside install.py local (runtime-upgrade,
+    initial-runtime, prepare, local --configure-prepared). A read error
+    (RBAC, API, invalid JSON) raises: the gate fails closed."""
+    import install
+    result = run(kubectl + ['get', 'configmap', AUTHORITY, '-n', install.NAMESPACE, '--ignore-not-found', '-o', 'json'],
+                 capture_output=True)
+    refuse_unbound_cluster(json.loads(result.stdout) if result.stdout.strip() else None, rotation)
 
 
 def refuse_other_repository(state, repository_):
@@ -1670,11 +1991,28 @@ def writing_gate(state, stack):
     refuse_interrupted(state)
 
 
-def front_gate(argv, stack):
+def positional(argv):
+    """The first positional argument of a runtime-upgrade argv, wherever the
+    options stand: every runtime-upgrade option takes a value (--cluster X or
+    --cluster=X). None when there is none."""
+    value = False
+    for token in argv:
+        if value:
+            value = False
+        elif token.startswith('-'):
+            value = '=' not in token
+        else:
+            return token
+    return None
+
+
+def front_gate(argv, stack, command=None):
     """install.py's gate for the WRITES commands with their own front door:
     their required --cluster names the installation. Without one (the
     command refuses it itself) or before the installation has state, there
-    is no rotation to protect."""
+    is no rotation to protect. command (install.py's) is checked against the
+    unbound gate (refuse_unbound); a runtime-upgrade status subcommand only
+    reads."""
     import install
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--cluster')
@@ -1687,6 +2025,10 @@ def front_gate(argv, stack):
         return
     if state.is_dir():
         writing_gate(state, stack)
+        if command is not None:
+            if command == 'runtime-upgrade' and (positional(argv) or '').endswith('status'):
+                command = 'runtime-upgrade status'
+            refuse_unbound(state, command)
 
 
 def local_gate(state, args, stack=None):
@@ -1703,6 +2045,7 @@ def local_gate(state, args, stack=None):
             if stack is None:
                 raise Refused('A command that changes the installation runs under the rotation gate')
             writing_gate(state, stack)
+            refuse_unbound(state, args.command)
             refuse_other_repository(state, getattr(args, 'repository', None))
         return None
     intent = read_intent(state)
@@ -1711,6 +2054,10 @@ def local_gate(state, args, stack=None):
     if (args.command != 'local' or intent is None or intent['planDigest'] != token
             or intent['phase'] not in ('identities', 'upgrade') or 'validate' not in intent['completed']):
         raise Refused('--rotation-intent is only for the installer run of an interrupted or running repository rotation')
+    if unbound_record(state) is not None and intent['plan'].get('connect') is not True:
+        # Only a connect (#1757 S7) serves a repository again from unbound.
+        raise Refused('The installation is unbound: only a repository connect\'s installer run serves a repository again; '
+                      + UNBOUND_WAY_OUT)
     validated = intent['completed']['validate']
     if (args.repository != intent['plan']['target'] or args.project_manifest is None
             or str(Path(args.project_manifest).resolve()) != validated['manifestPath']
@@ -1739,11 +2086,17 @@ def add_arguments(parser):
                         help='Seconds the drain waits for quiescence (1 to %d)' % repository_drain.MAX_TIMEOUT_SECONDS)
 
 
-def binding_summary(state, served=None):
+def binding_summary(state, served=None, authority=None):
     """What the installation's local state records about its repository
     binding (no cluster access): the served repository (as given, from the
     installed policy), the recorded home, an interrupted rotation, and the
-    newest finished rotations. Public names and digests only."""
+    newest finished rotations. Public names and digests only.
+
+    bound (#1757): false while the installation is unbound, by its local
+    served record or by the authority ConfigMap's binding-state annotation
+    (authority: the ConfigMap as read, when the caller has it); parkedOn is
+    then the repository it left (the record's, else the policy's) and served
+    is None, since nothing is served."""
     try:
         home = recorded_home(state)
     except Refused:
@@ -1767,7 +2120,19 @@ def binding_summary(state, served=None):
                           'target': record['plan'].get('target'), 'restore': bool(record['plan'].get('restore')),
                           'startedAt': record.get('startedAt'), 'finishedAt': record.get('finishedAt'),
                           'disconnected': (record.get('completed', {}).get('disconnect') or {}).get('repository')})
-    return {'served': served, 'home': home, 'interrupted': interrupted, 'rotations': rotations}
+    try:
+        parked = unbound_record(state)
+    except Refused:
+        parked = None
+    try:
+        annotated = binding_state_annotation(authority) == 'unbound'
+    except Refused:
+        annotated = True
+    if parked is not None or annotated:
+        return {'served': None, 'bound': False, 'parkedOn': parked['repository'] if parked is not None else served,
+                'home': home, 'interrupted': interrupted, 'rotations': rotations}
+    return {'served': served, 'bound': True, 'parkedOn': None, 'home': home, 'interrupted': interrupted,
+            'rotations': rotations}
 
 
 def repository_status(adapter):
@@ -1780,7 +2145,7 @@ def repository_status(adapter):
     live = live_binding(adapter, uid)
     served = repository(live['policy']['repository'])
     intake = (read_resource(adapter, 'configmap', INTAKE) or {}).get('data', {}).get('config.json', '')
-    summary = binding_summary(adapter.state, served)
+    summary = binding_summary(adapter.state, served, {'metadata': {'annotations': live['annotations']}})
     result = {'version': STATUS_VERSION, 'cluster': adapter.cluster, **summary,
               'policySHA256': text_digest(live['policyJSON']), 'projectSHA256': live['policy'].get('projectSHA256', ''),
               'intakeSHA256': text_digest(intake) if intake else '',
@@ -1800,6 +2165,8 @@ def run_from_args(adapter, args, context=None):
         if args.confirm is None:
             raise Refused('--abandon needs --confirm <the interrupted rotation\'s digest>')
         return abandon(adapter, args.confirm)
+    # A rotation serves its target: from unbound only a connect does (#1757).
+    refuse_unbound(adapter.state, 'repository rotate')
     if args.restore and args.project_manifest is not None:
         raise Refused('--restore takes no --project-manifest: it installs the recorded home manifest')
     if not args.restore and args.project_manifest is None:
@@ -1924,13 +2291,19 @@ def local_adapter(config_path, extra=()):
 
 USAGE = ('Usage: ./install.sh repository rotate --config LOCAL.json (--to OWNER/NAME --project-manifest FILE | --restore) '
          '[--plan | --confirm TOKEN [--resume]] [-- INSTALLER-ARGS], ./install.sh repository rotate --config LOCAL.json '
-         '--abandon --confirm TOKEN, or ./install.sh repository status --config LOCAL.json')
+         '--abandon --confirm TOKEN, ./install.sh repository status --config LOCAL.json, or ./install.sh repository '
+         'allowlist --config LOCAL.json (--add OWNER/NAME --project-manifest FILE [--grant-delivery] | --remove OWNER/NAME) '
+         '--reason TEXT (--plan | --confirm TOKEN) | --show')
 
 
 def main(argv=None):
     selected = list(sys.argv[1:] if argv is None else argv)
-    if not selected or selected[0] not in ('rotate', 'status'):
+    if not selected or selected[0] not in ('rotate', 'status', 'allowlist'):
         raise ValueError(USAGE)
+    if selected[0] == 'allowlist':
+        # The operator allowlist (#1757): install_repository_allowlist.
+        import install_repository_allowlist
+        return install_repository_allowlist.main(selected[1:])
     if selected[0] == 'status':
         parser = argparse.ArgumentParser(prog='install.sh repository status', description=repository_status.__doc__.split('\n')[0])
         parser.add_argument('--config', type=Path, required=True, help='The installation\'s reviewed LocalInstallation JSON')

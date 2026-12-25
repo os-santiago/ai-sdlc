@@ -764,8 +764,11 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   phase 4; the installer has no effect-free preflight mode for them yet, and the storage-class keep refusals are
   not in the table.
   - Phase 0 (validate) changes nothing in the cluster. It checks the target name strictly and against the allowlist:
-    the recorded home repository (`<state>/repository-home.json`, written once from the served repository) or
-    `<home owner>/ai-sdlc-eval-*`. No input widens it. It refuses a source-reader Secret of another repository and
+    the built-in default (the recorded home repository, `<state>/repository-home.json`, written once from the served
+    repository, or `<home owner>/ai-sdlc-eval-*`), or an entry of the operator allowlist pinned to the target
+    manifest's digest (§6.8). No installer input widens it; only a recorded `repository allowlist` revision does. The
+    plan reads the allowlist and records `allowlist {revision, digest, entry}`; phases 0 and 3 read it again and refuse
+    `allowlist-changed` once its head digest differs. It refuses a source-reader Secret of another repository and
     re-checks the same gh account against the target: the stored token's account must have write access, and the
     ambient `gh` must be that account. It reconciles the target's ruleset into the target's own receipt
     (`<state>/merge-protection/<owner>__<name>.json`; the first repository keeps `merge-protection.json`) and fills
@@ -824,6 +827,39 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   cluster (the cluster was recreated, so its ownership record is gone or names another UID) is ignored with a
   note. Without a record there is no early refusal; `configure_identities`' scope check still refuses another
   repository than the installed policy's, later in the run.
+- **The unbound gate (#1757 S5):** the served record is `ai-sdlc.repository-served/v2`
+  (`{version, state, repository, planDigest, clusterUID}`, `state` `bound` or `unbound`); a v1 record (no `state`)
+  still reads as bound. While the record of the owned cluster says `unbound` (parked on `repository`, serving
+  none), every command that would serve a repository again is refused before any effect, with `repository connect
+  --to OWNER/NAME --project-manifest F` or `repository connect --restore` as the way out:
+  - Refused: every `COMMAND_EFFECTS` WRITES command not in `install.UNBOUND_SAFE` (`local`, `credentials`,
+    `sandbox`, `runtime-upgrade` and the other cluster writers; in `local_gate` and in the front gate), `openshift
+    up` (before and again inside its session lock), `repository rotate`, and the `eval` kit's cluster (install)
+    phase. `runtime_upgrade_pause` refuses itself when run directly.
+  - Allowed: every READS command, `uninstall`, `openshift down`, `openshift bridge-sync`, `runtime-upgrade
+    status|backup-status` (wherever the options stand: `runtime-upgrade --cluster X status` too), and the installer
+    run of a connect: a `--rotation-intent` whose plan says `connect: true` (a rotation intent without it is refused
+    while unbound). A test keeps `UNBOUND_SAFE` to named commands.
+  - In-cluster layer, which holds when the local state is lost (for example after `openshift down --forget-state`):
+    the authority ConfigMap's `ai-sdlc.io/binding-state=unbound` refuses every installer run but a connect's (a
+    rotation whose plan says `connect: true`; any other rotation is refused too). It is read:
+    - early in `install.py local` (after the ownership check, before any apply) for every WRITES command, and again
+      in `configure_identities`;
+    - by `repository rotate` in its plan and again at the start of phase 0 (validate), also on `--resume`, before
+      its first GitHub write (the ruleset reconciliation, then the credential re-scope in phase 3);
+    - by the writers that render the chart outside `install.py local`, before any effect
+      (`install_repository_rotate.refuse_unbound_live`): `runtime-upgrade` (every non-status subcommand),
+      `initial-runtime`, `prepare`, and konflux `local --configure-prepared`.
+    An absent ConfigMap (before the first install) passes; a read error (RBAC, API, an unreadable answer) refuses,
+    and so does any value other than `bound` or `unbound`. The installer identity already reads that ConfigMap
+    (`InstallerIdentityContractTests`).
+  - Limit until S7: the `connect: true` marker is part of an unkeyed local plan digest, so whoever can write the
+    state directory can forge a connect intent that passes both layers (and then meets the ordinary intent binding
+    checks). S7 binds the connect to in-cluster or database authority.
+  - `repository status`, `./install.sh status` and `openshift status` report `bound` and `parkedOn` (the parked
+    repository, from the record or, with the annotation alone, from the live policy).
+  - Nothing writes the unbound state yet: `repository disconnect` does (S6), and `repository connect` leaves it
+    (S7). Tests: `tools/test_install_unbound_gate.py`.
 - **Intents written before #1644:** their plan names no phases, or (the shape #1678 wrote) names the seven phases
   validate..verify for a rotation whose source is not the home repository (a current plan names the
   disconnect there). They resume with the phases their rotation needs
@@ -885,11 +921,47 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   - Connection records keep their write order: each insert's `at` is strictly after every recorded row's, under
     the maintenance advisory lock every writer holds, so a clock step back never hides a newer record.
 
-### 6.8 Repository allowlist store (#1757 S1)
+### 6.8 Repository allowlist (#1757 S1, S2)
 
-**Not yet consumed.** This stage adds only the store. `repository allowlist` and phase 0 of every repository
-operation read it from S2 (#1757) on. Until then the built-in default (the current home and the
-`ai-sdlc-eval-*` rule) is the only rule, and an empty store means exactly that default.
+The built-in default (the recorded home and the `ai-sdlc-eval-*` rule of its owner) always applies; an empty store
+means exactly that default. Beyond it, `repository rotate` admits only repositories of the operator allowlist,
+which only `repository allowlist` changes, one recorded revision at a time.
+
+- **Command (S2):** `./install.sh repository allowlist --config LOCAL.json` and
+  `./install.sh openshift repository allowlist --config FILE`, the shared base `tools/install_repository_allowlist.py`:
+  - `--add OWNER/NAME --project-manifest M [--grant-delivery] --reason TEXT (--plan | --confirm TOKEN)`. The name is
+    strict and lowercase, never a built-in reference (`project_install.REFERENCES`) and never already allowed by
+    the built-in default. `project_install.load(M, OWNER/NAME)` must accept the manifest; the entry pins its SHA-256
+    as loaded (before phase 0 fills the ruleset). The installed credentials' account must have write access to the
+    repository (`github_client.inspect` with the stored token) and the ambient `gh` must be that account; the
+    revision's actor is `gh:<login>`. `--grant-delivery` needs delivery configured and a `delivery` section in the
+    manifest; it records `{environment, optionsSHA256}` (the SHA-256 of the configured delivery options, path options
+    by file content). Nothing uses the grant before S3. A second `--add` of a listed repository replaces its pin.
+  - `--remove OWNER/NAME --reason TEXT (--plan | --confirm TOKEN)`, never the repository the installation serves.
+  - `--show`: the recorded allowlist and the built-in default, read-only.
+  - It holds the rotation lock and is refused while a rotation is interrupted. The plan reads the head (revision
+    and digest) and the next document; its digest is the `--confirm` token. The change is one
+    `record-repository-allowlist` call compared and swapped on that head. A refusal without a reason class (a busy
+    maintenance lock) is retried up to 3 times after reading the head again: still the planned head, the same
+    record is sent; already the planned document at the planned revision, it was recorded (a lost answer); anything
+    else is `allowlist-changed`, with no second write (never recorded over, never rebased onto the new head, so a
+    concurrent `--remove` stands). A head that cannot be read again leaves the outcome unknown: check it with
+    `--show`. Home is `home_of`, as in `repository rotate`.
+- **Phase 0 consumption (S2):** when the source or the target is outside the built-in default, `plan()` reads
+  `inspect-repository-allowlist` through the migrator (read-only, as the quiescence probe does), validates the head
+  again (its digest is the SHA-256 of its canonical JSON) and binds its `clusterUID` to the live cluster. Named
+  refusals, each before any intent exists: `not-allowlisted`, `allowlist-manifest-differs`, `allowlist-unreadable`
+  (fail closed, including a migrator that predates the commands) and `allowlist-other-cluster`. Phases 0 and 3
+  refuse `allowlist-changed`; recording the planned document again restores the planned digest, and the rotation
+  resumes. A rotation between built-in repositories cannot be widened by the allowlist, so it neither reads nor
+  rechecks it (the plan records `allowlist: null`), as before #1757. `--restore` returns to the built-in home, so it
+  neither reads nor rechecks the allowlist either: a broken or changed allowlist never strands an installation away
+  from home.
+  `Rotation.allows_scope` admits the plan's entry.
+  Repositories are compared case-insensitively.
+- **Installer identity:** the command's cluster calls are the rotation's (the cluster UID, the authority ConfigMap,
+  the credential Secrets, the database Secret and Pod, and the database forward); `--confirm` runs in the installer
+  session on OpenShift, `--plan` and `--show` as the operator credential.
 
 - **Store:** migration `0098_repository_allowlist.sql` adds `repository_allowlist_revisions`, an append-only hash
   chain. Each row is one whole allowlist document with these fields:
@@ -922,9 +994,16 @@ operation read it from S2 (#1757) on. Until then the built-in default (the curre
   it. The actor, reason and time are attribution and are not covered by the digest. A database restore rolls
   the allowlist back. Truncating the table returns the installation to the built-in default, so it narrows
   the allowlist and never widens it.
+- **Threat model of the command (S2):** an installer flag, configuration change or agent run cannot widen the
+  rotation allowlist: only a confirmed `repository allowlist` run records a revision, attributed to the gh account
+  verified to write the repository, and a rotation is bound to the head digest it was planned against. The ambient
+  gh check and the attribution are not authentication against an operator with that account or cluster-admin.
+  TRUNCATE by the database owner is still possible (a narrowing, and an S2 follow-up adds a trigger for it).
 - **Tests:** real-database tests are in `runtime/k8s/internal/store/repository_allowlist_test.go` and
   `runtime/k8s/components/migrator/cmd/repository_allowlist_test.go`. The upgrade fence admits a source
-  without 0098 (`RepositoryAllowlistMigrations`).
+  without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_rotate.py` covers the command
+  (`AllowlistCommandTests`), the rotation's consumption, refusals and resume (`AllowlistRotationTests`), parity of
+  the front doors and the installer identity.
 
 ---
 
