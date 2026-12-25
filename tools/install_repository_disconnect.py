@@ -43,7 +43,11 @@ hold (repository-name-unsupported), and every refusal of the rotation plan
 that applies (platform, build bundle, built-in reference home, profile,
 drain bounds, an unavailable quiescence inspection). --abandon archives an
 intent interrupted at validate, snapshot or drain (install_repository_rotate
-.abandon).
+.abandon). --rollback --confirm TOKEN returns an intent interrupted at
+unbind-release or unbind-record, while the database still records the
+installation bound, to the bound installation of its snapshot: the release
+values are applied again, the runtime rolls out, and the binding-state
+annotation is removed last (rollback).
 """
 import argparse
 import os
@@ -78,6 +82,11 @@ UNBIND_ATTEMPTS = 3
 UNBIND_RETRY_SECONDS = 2
 # Phases before unbind-release: the installation must still be bound.
 BOUND_PHASES = ('validate', 'snapshot', 'drain')
+# Phases a rollback accepts: past the drain, before the unbind is recorded.
+ROLLBACK_PHASES = ('unbind-release', 'unbind-record')
+ROLLBACK_VERSION = 'ai-sdlc.repository-disconnect-rollback/v1'
+ROLLED_BACK = 'repository-disconnects-rolled-back'
+ROLLBACK_HINT = ('; or return to the bound installation: ./install.sh repository disconnect --rollback --confirm ')
 
 
 def disconnecting(intent):
@@ -88,6 +97,45 @@ def binding_state(adapter):
     """The authority ConfigMap's binding-state annotation ('unbound' or
     None); an invalid value refuses (rotation.binding_state_annotation)."""
     return rotation.binding_state_annotation(rotation.read_resource(adapter, 'configmap', rotation.AUTHORITY))
+
+
+def unbind_reason(intent):
+    """The reason this intent's unbind-repository records (and recovery
+    requires): the repository and the plan digest's prefix."""
+    return 'repository disconnect ' + intent['plan']['source']['repository'] + ' plan ' + intent['planDigest'][:16]
+
+
+def intake_config(adapter):
+    """The installed intake configuration (ai-sdlc-intake config.json): the
+    database's binding inspection and the unbind need it."""
+    intake = (rotation.read_resource(adapter, 'configmap', rotation.INTAKE) or {}).get('data', {}).get('config.json', '')
+    if not isinstance(intake, str) or not intake:
+        raise Refused('The intake configuration (ConfigMap ' + rotation.NAMESPACE + '/' + rotation.INTAKE + ', config.json) '
+                      'is missing: the database\'s binding cannot be inspected or the unbind recorded')
+    return intake
+
+
+def served_row(report):
+    """The newest connected-or-unbound connection record of a binding
+    inspection (a rotation's disconnected rows come after its connect),
+    or None."""
+    return next((row for row in report['connections'] if isinstance(row, dict)
+                 and row.get('state') in ('connected', 'unbound')), None)
+
+
+def refuse_unless_bound(adapter, source, intake, effect='nothing was changed'):
+    """The database must record the installation bound to source: bound,
+    and its newest connected-or-unbound record a connected one naming source
+    (store.UnbindRepository's own condition). Else the unbind would be
+    refused (not-bound) after the runtime is already stopped."""
+    report = rotation.inspect_binding(adapter, source, intake)
+    row = served_row(report)
+    if (report.get('bound') is not True or row is None or row.get('state') != 'connected'
+            or row.get('repository') != source):
+        raise Refused('The database does not record the installation bound to ' + source + ' (its newest connection '
+                      'record is ' + ('missing' if row is None else str(row.get('state'))[:20] + ' for '
+                                      + str(row.get('repository'))[:201]) + '); ' + effect)
+    return row
 
 
 def refuse_vulnerability_intake(adapter, repository_):
@@ -169,6 +217,7 @@ def plan(adapter, park=False, timeout=repository_drain.DEFAULT_TIMEOUT_SECONDS, 
                       'manifest, which only it accepts')
     refuse_vulnerability_intake(adapter, source)
     account = account_of(adapter, uid, source)
+    refuse_unless_bound(adapter, source, intake_config(adapter))
     # Last, as for a rotation (#1686): the drain's inspection must work.
     rotation.probe_quiescence(adapter, source)
     return {'version': rotation.VERSION, 'operation': OPERATION, 'platform': adapter.platform, 'cluster': adapter.cluster,
@@ -188,11 +237,18 @@ def phase_validate(adapter, intent, context):
     live = rotation.live_binding(adapter, uid)
     if live['policy'].get('repository') != source or rotation.text_digest(live['policyJSON']) != plan_['source']['policySHA256']:
         raise Refused('The installed authority policy changed since the plan')
-    if rotation.recorded_home(adapter.state) not in (None, plan_['home']):
+    recorded = rotation.recorded_home(adapter.state)
+    if recorded not in (None, plan_['home']):
         raise Refused('The recorded home repository changed since the plan')
     refuse_vulnerability_intake(adapter, source)
     if account_of(adapter, uid, source) != plan_['account']:
         raise Refused('The installed GitHub credentials changed since the plan')
+    refuse_unless_bound(adapter, source, intake_config(adapter))
+    if recorded is None:
+        # As a rotation's validate does: from here on a rotation ran, so the
+        # home must be recorded (home_of, a later connect --restore).
+        rotation.write_state(Path(adapter.state) / rotation.HOME, {'version': rotation.HOME_VERSION,
+                                                                    'repository': plan_['home']})
     return {'policySHA256': plan_['source']['policySHA256']}
 
 
@@ -315,6 +371,28 @@ def wait_scaled_down(adapter, context):
         sleep(POD_POLL_SECONDS)
 
 
+def refuse_busy(adapter, intent):
+    """One quiescence inspection, judged as the drain judges it (with
+    --park-awaiting-merge, publications awaiting merge do not block)."""
+    plan_ = intent['plan']
+    source = plan_['source']['repository']
+    try:
+        counts = repository_drain.counts_of(rotation.inspect_quiescence(adapter, source), source)
+    except repository_drain.InspectionUnavailable as failure:
+        raise Refused('The quiescence inspection of ' + source + ' is unavailable (' + failure.label + '); nothing was '
+                      'changed; resume to check again') from None
+    except Refused:
+        raise
+    except ValueError:
+        raise Refused('The quiescence inspection of ' + source + ' returned an invalid report; nothing was changed; resume '
+                      'to check again') from None
+    blocking = repository_drain.blocking(counts, plan_['drain']['parkAwaitingMerge'])
+    if blocking:
+        raise Refused('The departing repository has work in flight again since the drain ('
+                      + repository_drain.summary(counts, blocking) + '); nothing was changed; resume once it is '
+                      'quiescent' + ROLLBACK_HINT + intent['planDigest'])
+
+
 def phase_unbind_release(adapter, intent, context):
     plan_ = intent['plan']
     source, uid = plan_['source']['repository'], plan_['clusterUID']
@@ -322,6 +400,12 @@ def phase_unbind_release(adapter, intent, context):
     live = rotation.live_binding(adapter, uid)
     if live['policy'].get('repository') != source or not same_but_freeze(live['policy'], original):
         raise Refused('The installed authority policy changed since the snapshot')
+    # Before any effect: the repository is still quiescent and the database
+    # still records it bound, so the unbind that follows is not refused
+    # (busy, not-bound) after the runtime is already stopped.
+    refuse_busy(adapter, intent)
+    refuse_unless_bound(adapter, source, intake_config(adapter),
+                        'nothing was changed' + ROLLBACK_HINT + intent['planDigest'])
     # The in-cluster gate first: from here on a plain installer run is
     # refused (install_repository_rotate.refuse_unbound_cluster), whatever
     # the local state.
@@ -341,14 +425,18 @@ def phase_unbind_release(adapter, intent, context):
     return {'policySHA256': rotation.text_digest(live['policyJSON']), 'scaledDown': zero}
 
 
-def unbound_row(adapter, source, intake_json, project):
-    """The newest connection record when it records this repository unbound
-    (an attempt that committed before its intent was saved), else None."""
+def unbound_row(adapter, source, intake_json, project, reason):
+    """The newest connection record when this intent wrote it (an attempt
+    that committed before its intent was saved): unbound, naming the
+    repository and project, by this command's actor with this intent's
+    reason. Else None: an older or foreign unbound record is never taken
+    for this disconnect's."""
     report = rotation.inspect_binding(adapter, source, intake_json)
     connections = report['connections']
     newest = connections[0] if connections else None
     if (report.get('bound') is False and isinstance(newest, dict) and newest.get('state') == 'unbound'
             and newest.get('repository') == source and newest.get('projectSHA256') == project
+            and newest.get('actor') == ACTOR and newest.get('reason') == reason
             and rotation.DIGEST.fullmatch(str(newest.get('authorityRevision')))):
         return newest
     return None
@@ -363,7 +451,8 @@ def phase_unbind_record(adapter, intent, context):
             or live['annotations'].get(rotation.BINDING_STATE_ANNOTATION) != 'unbound'):
         raise Refused('The runtime does not hold the frozen, unbound authority policy phase 3 installed')
     project = live['policy'].get('projectSHA256', '')
-    intake = (rotation.read_resource(adapter, 'configmap', rotation.INTAKE) or {}).get('data', {}).get('config.json', '')
+    intake = intake_config(adapter)
+    reason = unbind_reason(intent)
     sleep = context.get('sleep', time.sleep)
     counts = ('workItems', 'executions', 'strandings', 'staleIntents')
     for attempt in range(1, UNBIND_ATTEMPTS + 1):
@@ -371,21 +460,23 @@ def phase_unbind_record(adapter, intent, context):
             with adapter.database() as url:
                 report = rotation.migrator(adapter, 'unbind-repository', {
                     'databaseURL': url, 'policyJSON': live['policyJSON'], 'intakeConfigJSON': intake, 'actor': ACTOR,
-                    'reason': 'repository disconnect ' + source + ' plan ' + intent['planDigest'][:16]})
+                    'reason': reason})
         except rotation.MigratorRefusal as refusal:
             if refusal.suffix == 'busy':
-                raise Refused('The departing repository has work in flight again; drain it, then resume') from None
+                raise Refused('The departing repository has work in flight again; nothing was unbound; resume once it is '
+                              'quiescent' + ROLLBACK_HINT + intent['planDigest']) from None
             if refusal.suffix == 'not-frozen':
                 raise Refused('The migrator found the installed policy not frozen; resume to install it again') from None
             if refusal.suffix == 'not-bound':
                 # A record an interrupted (or denied-after-commit) attempt
                 # already wrote is the result, never written twice.
-                recorded = unbound_row(adapter, source, intake, project)
+                recorded = unbound_row(adapter, source, intake, project, reason)
                 if recorded is not None:
                     return {'repository': source, 'authorityRevision': recorded['authorityRevision'], 'recovered': True,
                             'policySHA256': released['policySHA256'], 'attempts': attempt}
                 raise Refused('The database does not record the installation bound to ' + source + ' (its newest '
-                              'connection record names another state or repository); nothing was unbound') from None
+                              'connection record names another state, repository or writer); nothing was unbound'
+                              + ROLLBACK_HINT + intent['planDigest']) from None
             if attempt == UNBIND_ATTEMPTS:
                 raise Refused('The repository unbind was denied %d times (the maintenance lock may be held by another '
                               'operation); resume to retry' % UNBIND_ATTEMPTS) from None
@@ -412,8 +503,10 @@ def phase_verify(adapter, intent, context):
     zero, blocking = scaled_down(adapter)
     if blocking:
         raise Refused('Intake or delivery Pods run again (' + '; '.join(blocking[:10]) + '); resume once they are gone')
-    intake = (rotation.read_resource(adapter, 'configmap', rotation.INTAKE) or {}).get('data', {}).get('config.json', '')
-    row = unbound_row(adapter, source, intake, live['policy'].get('projectSHA256', ''))
+    # Installed since the plan, it would file issues in the parked repository.
+    refuse_vulnerability_intake(adapter, source)
+    row = unbound_row(adapter, source, intake_config(adapter), live['policy'].get('projectSHA256', ''),
+                      unbind_reason(intent))
     if row is None or row['authorityRevision'] != recorded['authorityRevision']:
         raise Refused('The database\'s newest connection record does not record ' + source + ' unbound at the revision '
                       'the unbind reported')
@@ -458,6 +551,144 @@ def execute(adapter, intent, context=None):
             'drain': {key: intent['completed']['drain'].get(key) for key in ('quiescent', 'parkedAwaitingMerge')},
             'ended': {key: intent['completed']['unbind-record'].get(key) for key in
                       ('workItems', 'executions', 'strandings', 'staleIntents')}}
+
+
+# --- rollback: back to the bound installation, before the unbind is recorded ------
+
+def snapshot_binding(intent):
+    """The departing binding phase 1 recorded, unchanged."""
+    snapshot = intent['completed']['snapshot']
+    binding = rotation.read_state(snapshot['path'])
+    if (not isinstance(binding, dict) or rotation.digest(binding) != snapshot['sha256']
+            or binding.get('repository') != intent['plan']['source']['repository']):
+        raise Refused('The departing repository\'s recorded binding is missing or changed since phase 1; roll back by '
+                      'hand (docs/architecture/installation-modes.md section 6.7)')
+    return binding
+
+
+def bound_values(values, binding, intake_paused):
+    """The release values of the snapshot, from the live ones: the departing
+    policy as recorded, runtime.unbound gone (or false, as the snapshot had
+    it) and intake as it was before the drain; nothing else changes. None
+    when no candidate equals the snapshot's values digest."""
+    import copy
+    build = values.get('build')
+    if isinstance(build, dict) and build.get('enabled'):
+        return None
+    result = copy.deepcopy(values)
+    authority = result.get('authority')
+    if not isinstance(authority, dict) or not isinstance(result.get('runtime'), dict):
+        return None
+    authority['policyJSON'] = binding['authority']['policyJSON']
+    result['runtime']['intakePaused'] = intake_paused
+    for unbound in (None, False):
+        candidate = copy.deepcopy(result)
+        if unbound is None:
+            candidate['runtime'].pop('unbound', None)
+        else:
+            candidate['runtime']['unbound'] = unbound
+        if rotation.digest(candidate) == binding['release']['valuesSHA256']:
+            return candidate
+    return None
+
+
+def rolled_back(adapter, intake_paused):
+    """What still keeps the runtime from serving: a Deployment not rolled
+    out, or one the bound release runs still at zero replicas (intake when
+    the snapshot had it paused excepted)."""
+    blocking = []
+    for name in REQUIRED_ZERO:
+        resource = rotation.read_resource(adapter, 'deployment', 'ai-sdlc-' + name)
+        if resource is None:
+            raise Refused('The runtime deployment ai-sdlc-' + name + ' is missing')
+        spec, status = resource.get('spec', {}), resource.get('status', {})
+        wanted = spec.get('replicas', 1)
+        if wanted == 0 and not (name == 'intake' and intake_paused):
+            blocking.append('ai-sdlc-%s is still scaled to zero' % name)
+        elif (status.get('observedGeneration', 0) < resource.get('metadata', {}).get('generation', 1)
+                or status.get('updatedReplicas', 0) != wanted or status.get('availableReplicas', 0) < wanted):
+            blocking.append('ai-sdlc-%s has not rolled out' % name)
+    return blocking
+
+
+def rollback(adapter, confirm, context=None):
+    """repository disconnect --rollback --confirm <intent digest>: an intent
+    interrupted at unbind-release or unbind-record (a refusal there: work in
+    flight again, the database no longer bound, Pods that would not stop),
+    while the database still records the installation bound to the departing
+    repository, returns to the bound installation of its snapshot. The
+    release values of the snapshot are applied again (intake as before the
+    drain), the runtime must roll out, and only then is the binding-state
+    annotation removed: until the last step the in-cluster gate holds. The
+    archived intent is the audit record
+    (<state>/repository-disconnects-rolled-back/<digest>-<attempt start>.json)."""
+    context = context or {}
+    with rotation.rotation_lock(adapter.state), rotation.evaluation_exclusion(adapter.state):
+        intent = rotation.read_intent(adapter.state)
+        if intent is None:
+            raise Refused('No interrupted repository disconnect to roll back')
+        if not disconnecting(intent):
+            raise Refused('The interrupted operation is a repository rotation; it is not rolled back: '
+                          './install.sh repository rotate --resume --confirm ' + intent['planDigest'])
+        if confirm != intent['planDigest']:
+            raise Refused('The plan-digest token does not match the interrupted disconnect')
+        if intent['phase'] not in ROLLBACK_PHASES:
+            if intent['phase'] in BOUND_PHASES:
+                raise Refused('The interrupted disconnect stopped at ' + intent['phase'] + ', before the runtime was '
+                              'unbound: abandon it instead (--abandon --confirm ' + intent['planDigest'] + ')')
+            raise Refused('The interrupted disconnect recorded its unbind (phase ' + intent['phase'] + '); it is not '
+                          'rolled back: resume it (--resume --confirm ' + intent['planDigest'] + ')')
+        plan_ = intent['plan']
+        source = plan_['source']['repository']
+        if rotation.cluster_uid(adapter) != plan_['clusterUID']:
+            raise Refused('Cluster identity changed since the plan')
+        binding = snapshot_binding(intent)
+        snapshot = intent['completed']['snapshot']
+        # The database decides: once the unbind committed, only a resume
+        # finishes (verify) and a connect serves again.
+        refuse_unless_bound(adapter, source, intake_config(adapter),
+                            'the unbind may have been recorded, so it is not rolled back: resume it (--resume '
+                            '--confirm ' + intent['planDigest'] + ')')
+        values = rotation.helm_values(adapter)
+        target = bound_values(values, binding, snapshot['intakePaused'])
+        if target is None:
+            raise Refused('The runtime release values differ from the snapshot beyond what the disconnect changes; roll '
+                          'back by hand (docs/architecture/installation-modes.md section 6.7)')
+        if rotation.digest(target) != rotation.digest(values):
+            rotation.apply_values(adapter, target)
+        sleep = context.get('sleep', time.sleep)
+        clock = context.get('clock', time.monotonic)
+        deadline = clock() + context.get('podSeconds', POD_WAIT_SECONDS)
+        while True:
+            blocking = rolled_back(adapter, snapshot['intakePaused'])
+            if not blocking:
+                break
+            if clock() >= deadline:
+                raise Refused('The bound release has not rolled out yet (' + '; '.join(blocking[:10]) + '); the '
+                              'installation stays annotated unbound; roll back again to check')
+            sleep(POD_POLL_SECONDS)
+        live = rotation.live_binding(adapter, plan_['clusterUID'])
+        if rotation.text_digest(live['policyJSON']) != binding['authority']['policySHA256']:
+            raise Refused('The runtime does not hold the departing policy of the snapshot; the installation stays '
+                          'annotated unbound')
+        # Last: the in-cluster gate opens only on a rolled-out bound runtime.
+        if rotation.BINDING_STATE_ANNOTATION in live['annotations']:
+            rotation._kubectl(adapter, 'annotate', 'configmap', rotation.AUTHORITY, '-n', rotation.NAMESPACE,
+                              rotation.BINDING_STATE_ANNOTATION + '-')
+        if binding_state(adapter) is not None:
+            raise Refused('The authority ConfigMap still records the installation unbound; roll back again')
+        started = str(intent.get('startedAt', 'unknown'))
+        at = rotation.utc_now()
+        path = rotation.private_dir(Path(adapter.state) / ROLLED_BACK) / (
+            intent['planDigest'] + '-' + re.sub(r'[^0-9A-Za-z-]', '', started) + '.json')
+        rotation.write_state(path, dict(intent, rolledBack={'version': ROLLBACK_VERSION, 'at': at, 'actor': ACTOR,
+                                                            'phase': intent['phase'], 'completed': sorted(intent['completed']),
+                                                            'valuesSHA256': binding['release']['valuesSHA256']}))
+        os.unlink(Path(adapter.state) / rotation.INTENT)
+    print('repository disconnect: rolled back plan %s at phase %s; %s is served again'
+          % (intent['planDigest'], intent['phase'], source), file=sys.stderr, flush=True)
+    return {'version': rotation.VERSION, 'rolledBack': True, 'planDigest': intent['planDigest'], 'phase': intent['phase'],
+            'served': source, 'record': str(path), 'at': at}
 
 
 def disconnect(adapter, confirm=None, show_plan=False, resume=False, park=False,
@@ -505,6 +736,9 @@ def add_arguments(parser):
     parser.add_argument('--resume', action='store_true', help='Resume an interrupted disconnect (with its --confirm)')
     parser.add_argument('--abandon', action='store_true', help='Archive an interrupted disconnect that changed nothing '
                         'durable (stopped at validate, snapshot or drain) and release its write block (with its --confirm)')
+    parser.add_argument('--rollback', action='store_true', help='Return an interrupted disconnect stopped at unbind-release '
+                        'or unbind-record, while the database still records it bound, to the bound installation of its '
+                        'snapshot (with its --confirm)')
     parser.add_argument('--park-awaiting-merge', action='store_true',
                         help='Let publications awaiting merge stay open (they resume when the repository is served again)')
     parser.add_argument('--drain-timeout', type=int, default=repository_drain.DEFAULT_TIMEOUT_SECONDS,
@@ -513,6 +747,13 @@ def add_arguments(parser):
 
 def run_from_args(adapter, args, context=None):
     """The disconnect command of a front door's parsed arguments (add_arguments)."""
+    if args.rollback:
+        if (args.abandon or args.plan or args.resume or args.park_awaiting_merge or args.end_home_work
+                or args.drain_timeout != repository_drain.DEFAULT_TIMEOUT_SECONDS):
+            raise Refused('--rollback takes only --confirm <the interrupted disconnect\'s digest>')
+        if args.confirm is None:
+            raise Refused('--rollback needs --confirm <the interrupted disconnect\'s digest>')
+        return rollback(adapter, args.confirm, context)
     if args.abandon:
         if (args.plan or args.resume or args.park_awaiting_merge or args.end_home_work
                 or args.drain_timeout != repository_drain.DEFAULT_TIMEOUT_SECONDS):

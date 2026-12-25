@@ -328,9 +328,16 @@ def read_intent(state):
     intent = read_state(Path(state) / INTENT)
     if intent is not None and (not isinstance(intent, dict) or intent.get('version') != VERSION
                                or not DIGEST.fullmatch(str(intent.get('planDigest')))
-                               or intent.get('phase') not in PHASES + DISCONNECT_PHASES + (DONE,)
+                               or not isinstance(intent.get('plan'), dict)
                                or digest(intent.get('plan')) != intent['planDigest']):
         raise Refused('Invalid repository rotation intent: ' + str(Path(state) / INTENT))
+    if intent is not None:
+        # The phase belongs to the intent's own operation (#1757 S6): a
+        # disconnect phase in a rotation intent, or the reverse, is refused.
+        operation = 'disconnect' if disconnecting(intent) else 'rotation'
+        if intent.get('phase') not in (DISCONNECT_PHASES if disconnecting(intent) else PHASES) + (DONE,):
+            raise Refused('Invalid repository ' + operation + ' intent: phase ' + str(intent.get('phase'))[:40]
+                          + ' is not one of its phases: ' + str(Path(state) / INTENT))
     return intent
 
 
@@ -1591,14 +1598,14 @@ def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume
         raise Refused('--plan is read-only; it takes no --confirm or --resume')
     with rotation_lock(adapter.state), evaluation_exclusion(adapter.state):
         intent = read_intent(adapter.state)
-        if intent is not None and not resume:
-            raise Refused('An interrupted repository rotation (plan ' + intent['planDigest'] + ', phase '
-                          + intent['phase'] + ') must be resumed first: --resume --confirm ' + intent['planDigest']
-                          + abandon_hint(intent))
         if intent is not None and disconnecting(intent):
             raise Refused('An interrupted repository disconnect (plan ' + intent['planDigest'] + ', phase '
                           + intent['phase'] + ') must be resumed with ' + resume_command(intent) + ' --resume --confirm '
                           + intent['planDigest'] + abandon_hint(intent))
+        if intent is not None and not resume:
+            raise Refused('An interrupted repository rotation (plan ' + intent['planDigest'] + ', phase '
+                          + intent['phase'] + ') must be resumed first: --resume --confirm ' + intent['planDigest']
+                          + abandon_hint(intent))
         if intent is not None:
             plan_ = intent['plan']
             if (restore != bool(plan_.get('restore'))
@@ -2082,6 +2089,9 @@ def local_gate(state, args, stack=None):
     intent = read_intent(state)
     if not lock_held(state):
         raise Refused('--rotation-intent is only for the installer run inside a running repository rotation')
+    if intent is not None and disconnecting(intent):
+        # A disconnect runs no installer (#1757 S6): its intent never admits one.
+        raise Refused('--rotation-intent never applies to a repository disconnect (plan ' + intent['planDigest'] + ')')
     if (args.command != 'local' or intent is None or intent['planDigest'] != token
             or intent['phase'] not in ('identities', 'upgrade') or 'validate' not in intent['completed']):
         raise Refused('--rotation-intent is only for the installer run of an interrupted or running repository rotation')
@@ -2150,7 +2160,9 @@ def binding_summary(state, served=None, authority=None):
         rotations.append({'planDigest': record.get('planDigest'), 'source': record['plan'].get('source', {}).get('repository'),
                           'target': record['plan'].get('target'), 'restore': bool(record['plan'].get('restore')),
                           'startedAt': record.get('startedAt'), 'finishedAt': record.get('finishedAt'),
-                          'disconnected': (record.get('completed', {}).get('disconnect') or {}).get('repository')})
+                          # A rotation's disconnect phase, or a disconnect's unbind (#1757 S6).
+                          'disconnected': (record.get('completed', {}).get('disconnect')
+                                           or record.get('completed', {}).get('unbind-record') or {}).get('repository')})
     try:
         parked = unbound_record(state)
     except Refused:
@@ -2323,7 +2335,7 @@ def local_adapter(config_path, extra=()):
 USAGE = ('Usage: ./install.sh repository rotate --config LOCAL.json (--to OWNER/NAME --project-manifest FILE | --restore) '
          '[--plan | --confirm TOKEN [--resume]] [-- INSTALLER-ARGS], ./install.sh repository rotate --config LOCAL.json '
          '--abandon --confirm TOKEN, ./install.sh repository disconnect --config LOCAL.json [--end-home-work] '
-         '[--plan | --confirm TOKEN [--resume] | --abandon --confirm TOKEN], ./install.sh repository status --config '
+         '[--plan | --confirm TOKEN [--resume] | --abandon --confirm TOKEN | --rollback --confirm TOKEN], ./install.sh repository status --config '
          'LOCAL.json, or ./install.sh repository allowlist --config LOCAL.json (--add OWNER/NAME --project-manifest FILE '
          '[--grant-delivery] | --remove OWNER/NAME) --reason TEXT (--plan | --confirm TOKEN) | --show')
 

@@ -72,6 +72,10 @@ def kubectl(state, args):
         kind, name, pairs = words[0], words[1], words[2:]
         resource = state['configmaps'][name]
         for pair in pairs:
+            if '=' not in pair and pair.endswith('-'):
+                # kubectl annotate KEY-: the annotation is removed.
+                resource['metadata'].setdefault('annotations', {}).pop(pair[:-1], None)
+                continue
             key, value = pair.split('=', 1)
             resource['metadata'].setdefault('annotations', {})[key] = value
         return ''
@@ -95,12 +99,31 @@ def helm(state, args):
         if values.get('runtime', {}).get('unbound'):
             unbind(state)
             return ''
+        bind(state)
         intake = state['deployments']['ai-sdlc-intake']
         replicas = 0 if values.get('runtime', {}).get('intakePaused') else 1
         intake['spec']['replicas'] = replicas
         intake['status'].update(updatedReplicas=replicas, availableReplicas=replicas)
         return ''
     raise SystemExit('unexpected helm call: ' + ' '.join(args))
+
+
+def bind(state):
+    """A bound release (#1757 S6 rollback): a Deployment an unbound release
+    left at zero runs again (intake follows intakePaused below), unless it
+    is named in keptAtZero (it stays at zero), or in stuckRollout, whose
+    status lags its new generation."""
+    kept = state.get('keptDeployments', ['ai-sdlc-flow-console'])
+    for name, deployment in state['deployments'].items():
+        if (name in kept or name == 'ai-sdlc-intake' or deployment['spec'].get('replicas', 1) != 0
+                or name in state.get('keptAtZero', [])):
+            continue
+        deployment['metadata']['generation'] = deployment['metadata'].get('generation', 1) + 1
+        deployment['spec']['replicas'] = 1
+        if name in state.get('stuckRollout', []):
+            continue
+        deployment['status'].update(observedGeneration=deployment['metadata']['generation'], updatedReplicas=1,
+                                    availableReplicas=1, replicas=1)
 
 
 def unbind(state):

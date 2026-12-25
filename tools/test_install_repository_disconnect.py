@@ -147,7 +147,12 @@ class HomeTests(DisconnectHarness):
 
     def test_the_home_repository_needs_end_home_work(self):
         self.assert_refused('home repository .*--end-home-work', end_home_work=False)
+        self.assertIsNone(rotation.recorded_home(self.state))
         self.assert_unbound(self.confirmed(end_home_work=True), HOME)
+        # Validate recorded the home, as a rotation's does: a later connect
+        # (home_of) finds it although a rotation ran.
+        self.assertEqual(rotation.recorded_home(self.state), HOME)
+        self.assertEqual(rotation.home_of(self.adapter(), HOME), HOME)
 
 
 class PlanTests(DisconnectHarness):
@@ -436,7 +441,7 @@ class UnbindRecordTests(DisconnectHarness):
 
 class AbandonTests(DisconnectHarness):
     def args(self, **values):
-        defaults = dict(abandon=False, plan=False, confirm=None, resume=False, park_awaiting_merge=False,
+        defaults = dict(abandon=False, rollback=False, plan=False, confirm=None, resume=False, park_awaiting_merge=False,
                         end_home_work=False, drain_timeout=repository_drain.DEFAULT_TIMEOUT_SECONDS)
         defaults.update(values)
         return SimpleNamespace(**defaults)
@@ -472,8 +477,11 @@ class InterplayTests(DisconnectHarness):
         # The installer's --rotation-intent never accepts a disconnect intent.
         args = SimpleNamespace(command='local', rotation_intent=token, repository=TARGET, project_manifest=self.manifest)
         with patch.object(rotation, 'lock_held', return_value=True), \
-                self.assertRaisesRegex(rotation.Refused, 'only for the installer run'):
+                self.assertRaisesRegex(rotation.Refused, '--rotation-intent never applies to a repository disconnect'):
             rotation.local_gate(self.state, args)
+        # A plain rotate (no --resume) names the disconnect too.
+        with self.assertRaisesRegex(rotation.Refused, 'resumed with ./install.sh repository disconnect --resume'):
+            self.run_rotation(confirm=token)
         self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
 
     def test_a_disconnect_does_not_resume_an_interrupted_rotation(self):
@@ -536,7 +544,7 @@ class FrontDoorParityTests(unittest.TestCase):
         disconnection.add_arguments(parser)
         options = sorted(o for action in parser._actions for o in action.option_strings)
         self.assertEqual(options, sorted(['-h', '--help', '--end-home-work', '--plan', '--confirm', '--resume', '--abandon',
-                                          '--park-awaiting-merge', '--drain-timeout']))
+                                          '--rollback', '--park-awaiting-merge', '--drain-timeout']))
 
 
 class ForgetStateTests(unittest.TestCase):
@@ -554,6 +562,23 @@ class ForgetStateTests(unittest.TestCase):
                 plan_ = openshift_up.forget_plan(config)
         warning, = plan_['warnings']
         self.assertIn('unbound (parked on ' + TARGET + ')', warning)
+
+    def test_forgetting_an_interrupted_disconnect_warns(self):
+        import openshift_install
+        import openshift_up
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'XDG_STATE_HOME': directory}):
+            config = {'cluster': 'ai-sdlc-beta'}
+            state = Path(directory) / 'ai-sdlc' / 'ai-sdlc-beta'
+            state.mkdir(parents=True, mode=0o700)
+            (state / openshift_install.MARKER).write_text(json.dumps({'clusterUID': UID}))
+            plan_ = {'operation': 'disconnect', 'p': 1}
+            rotation.save(SimpleNamespace(state=state), {'version': rotation.VERSION, 'planDigest': rotation.digest(plan_),
+                                                         'plan': plan_, 'phase': 'unbind-record', 'completed': {}})
+            with patch.object(openshift_up.bridge_egress, 'settings', return_value=None):
+                plan_ = openshift_up.forget_plan(config)
+        warning, = plan_['warnings']
+        self.assertIn('repository disconnect is interrupted', warning)
+        self.assertIn('phase unbind-record', warning)
 
 
 class InstallerIdentityContractTests(DisconnectHarness):
@@ -585,7 +610,22 @@ class InstallerIdentityContractTests(DisconnectHarness):
         self.assertIn(namespace, (identity.RUNTIME_NAMESPACE, identity.VULNERABILITY_INTAKE_NAMESPACE))
         return identity.covers(group, resource, verb, name=name, namespace=namespace)
 
-    def test_every_call_of_a_disconnect_and_an_abandon_is_granted_to_the_installer(self):
+    def test_every_call_of_a_disconnect_an_abandon_and_a_rollback_is_granted_to_the_installer(self):
+        # An abandon (after a drain timeout), a rollback (after work in
+        # flight again at unbind-record), then a confirmed disconnect.
+        self.update(lambda c: c['database']['busy'].update({TARGET: {'executions': 1}}))
+        token = self.planned(timeout=1)['confirm']
+        with self.assertRaises(repository_drain.DrainTimeout):
+            self.run_disconnect(confirm=token, timeout=1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(disconnection.run_from_args(self.adapter(), AbandonTests.args(self, abandon=True,
+                                                                                          confirm=token))['abandoned'])
+        self.update(lambda c: c['database']['busy'].pop(TARGET))
+        token = busy_at_unbind_record(self)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(disconnection.run_from_args(self.adapter(), AbandonTests.args(self, rollback=True,
+                                                                                          confirm=token))['rolledBack'])
+        self.update(lambda c: c['database']['busy'].pop(TARGET))
         self.confirmed()
         seen = set()
         for entry in self.cluster()['log']:
@@ -599,6 +639,367 @@ class InstallerIdentityContractTests(DisconnectHarness):
                        ('', 'configmaps', 'get', 'ai-sdlc-vuln-intake', disconnection.VULN_SETTINGS),
                        ('batch', 'cronjobs', 'get', 'ai-sdlc-vuln-intake', disconnection.VULN_CRONJOB)):
             self.assertIn(wanted, seen)
+
+
+def busy_at_unbind_record(harness):
+    """A disconnect refused at unbind-record (work in flight again after the
+    runtime stopped): annotated unbound, scaled to zero, the database still
+    bound. Returns its token."""
+    token = harness.planned()['confirm']
+    real = disconnection.phase_unbind_record
+
+    def busy_then(adapter, intent, context):
+        harness.update(lambda c: c['database']['busy'].update({TARGET: {'executions': 1}}))
+        return real(adapter, intent, context)
+    with patch.dict(disconnection.PHASE_FUNCTIONS, {'unbind-record': busy_then}), \
+            harness.assertRaisesRegex(rotation.Refused, 'work in flight again; nothing was unbound.*--rollback --confirm '
+                                      + token):
+        harness.run_disconnect(confirm=token)
+    return token
+
+
+def foreign_unbound_row(repository_, **override):
+    return dict({'repository': repository_, 'state': 'unbound', 'authorityRevision': 'e' * 64, 'projectSHA256': 'd' * 64,
+                 'intakeDigest': 'b' * 64, 'actor': 'someone-else', 'reason': 'an older unbind'}, **override)
+
+
+class DatabaseBindingTests(DisconnectHarness):
+    """The database must record the installation bound to the departing
+    repository (store.UnbindRepository's condition) at plan, validate and
+    unbind-release; a recovered unbind must be this intent's own record."""
+
+    def test_the_plan_refuses_a_database_not_bound_to_the_repository(self):
+        for rows, pattern in (([connected_row(TARGET), foreign_unbound_row(TARGET)], 'newest connection record is unbound'),
+                              ([connected_row(HOME)], 'is connected for ' + HOME),
+                              ([], 'record is missing')):
+            with self.subTest(pattern=pattern):
+                self.update(lambda c: c['database'].update(connections=list(rows)))
+                self.assert_refused('database does not record the installation bound to ' + TARGET + ' .*' + pattern)
+
+    def test_an_inconsistent_inspection_refuses(self):
+        # bound but its newest served record unbound: fail closed, whatever
+        # the inspection's own bound says.
+        report = {'bound': True, 'connections': [foreign_unbound_row(TARGET)]}
+        with patch.object(rotation, 'inspect_binding', return_value=report), \
+                self.assertRaisesRegex(rotation.Refused, 'newest connection record is unbound'):
+            disconnection.refuse_unless_bound(self.adapter(), TARGET, '{}')
+        with patch.object(rotation, 'inspect_binding', return_value=dict(report, connections=[connected_row(TARGET)])):
+            self.assertEqual(disconnection.refuse_unless_bound(self.adapter(), TARGET, '{}'), connected_row(TARGET))
+
+    def test_a_rotation_s_disconnected_row_does_not_hide_the_connection(self):
+        # After a rotation, the departing repository's disconnected record
+        # comes after the target's connected one.
+        self.update(lambda c: c['database'].update(connections=[connected_row(TARGET), dict(
+            connected_row(HOME), state='disconnected')]))
+        self.assert_unbound(self.confirmed())
+
+    def test_validate_resumed_rechecks_the_database(self):
+        token = self.planned()['confirm']
+        with ResumeTests.crash(self, 'validate', False), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token)
+        self.update(lambda c: c['database']['connections'].append(connected_row(HOME)))
+        with self.assertRaisesRegex(rotation.Refused, 'does not record the installation bound to ' + TARGET):
+            self.run_disconnect(confirm=token, resume=True)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'validate')
+
+    def test_a_foreign_unbound_record_is_never_taken_for_this_unbind(self):
+        for override in ({}, {'actor': disconnection.ACTOR}, {'actor': disconnection.ACTOR,
+                                                              'reason': 'repository disconnect ' + TARGET + ' plan 0123456789abcdef'}):
+            with self.subTest(override=override):
+                self.setUp()
+                token = self.planned()['confirm']
+                with ResumeTests.crash(self, 'unbind-record', False), self.assertRaises(Crash):
+                    self.run_disconnect(confirm=token)
+                self.update(lambda c: c['database']['connections'].append(foreign_unbound_row(TARGET, **override)))
+                with self.assertRaisesRegex(rotation.Refused, 'does not record the installation bound to ' + TARGET
+                                            + '.*writer'):
+                    self.run_disconnect(confirm=token, resume=True)
+                self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-record')
+                self.assertEqual(len(self.unbound_rows()), 1, 'only the foreign record')
+
+    def test_unbound_row_requires_every_field_of_this_intent(self):
+        intake = json.dumps({'repository': TARGET})
+        reason = 'repository disconnect ' + TARGET + ' plan ' + 'a' * 16
+        own = foreign_unbound_row(TARGET, actor=disconnection.ACTOR, reason=reason)
+
+        def found(row, bound=False):
+            report = {'bound': bound, 'connections': [row]}
+            with patch.object(rotation, 'inspect_binding', return_value=report):
+                return disconnection.unbound_row(self.adapter(), TARGET, intake, 'd' * 64, reason)
+        self.assertEqual(found(own), own)
+        self.assertIsNone(found(own, bound=True), 'the inspection must report the installation unbound')
+        for key, value in (('state', 'connected'), ('repository', HOME), ('projectSHA256', 'c' * 64),
+                           ('actor', 'install'), ('reason', reason + 'x'), ('authorityRevision', 'nope')):
+            with self.subTest(key=key):
+                self.assertIsNone(found(dict(own, **{key: value})))
+
+    def test_the_unbind_report_must_name_the_live_project(self):
+        real = rotation.migrator
+
+        def other_project(adapter, operation, payload):
+            report = real(adapter, operation, payload)
+            if operation == 'unbind-repository':
+                report = dict(report, projectSHA256='c' * 64)
+            return report
+        token = self.planned()['confirm']
+        with patch.object(rotation, 'migrator', other_project), \
+                self.assertRaisesRegex(rotation.Refused, 'unbind was not recorded'):
+            self.run_disconnect(confirm=token)
+
+    def test_a_missing_intake_configuration_is_named(self):
+        self.update(lambda c: c['configmaps'].pop('ai-sdlc-intake'))
+        self.assert_refused('intake configuration \\(ConfigMap ai-sdlc-runtime/ai-sdlc-intake, config.json\\) is missing')
+
+
+class VulnerabilityRecheckTests(DisconnectHarness):
+    def install_intake(self):
+        self.update(lambda c: c.setdefault('namespaces', {}).update({disconnection.VULN_NAMESPACE: {
+            'configmap': {disconnection.VULN_SETTINGS: {'data': {'schedule.json': json.dumps({'repository': TARGET})}}},
+            'cronjob': {disconnection.VULN_CRONJOB: {'spec': {'suspend': False}}}}}))
+
+    def test_validate_and_verify_recheck_the_vulnerability_intake(self):
+        for phase in ('validate', 'verify'):
+            with self.subTest(phase=phase):
+                self.setUp()
+                token = self.planned()['confirm']
+                with ResumeTests.crash(self, phase, False), self.assertRaises(Crash):
+                    self.run_disconnect(confirm=token)
+                self.install_intake()
+                with self.assertRaisesRegex(rotation.Refused, 'vulnerability intake is installed for ' + TARGET):
+                    self.run_disconnect(confirm=token, resume=True)
+                self.assertEqual(rotation.read_intent(self.state)['phase'], phase)
+
+
+class OrderTests(DisconnectHarness):
+    def assert_annotated_before_the_unbound_upgrade(self):
+        log = self.cluster()['log']
+        annotate = [i for i, entry in enumerate(log) if entry[0] == 'kubectl' and 'annotate' in entry]
+        upgrades = [i for i, entry in enumerate(log) if entry[0] == 'helm' and 'upgrade' in entry]
+        self.assertTrue(annotate and upgrades)
+        # The drain's upgrade (intake paused) comes first; the last one is
+        # the unbound release, after the in-cluster gate.
+        self.assertLess(annotate[0], upgrades[-1])
+        self.assertGreater(annotate[0], upgrades[0])
+
+    def test_the_gate_is_set_before_the_release_changes(self):
+        self.confirmed()
+        self.assert_annotated_before_the_unbound_upgrade()
+
+    def test_also_on_resume(self):
+        token = self.planned()['confirm']
+        with ResumeTests.crash(self, 'unbind-release', False), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token)
+        self.assertNotIn(rotation.BINDING_STATE_ANNOTATION,
+                         self.cluster()['configmaps']['ai-sdlc-authority']['metadata'].get('annotations', {}))
+        self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
+        self.assert_annotated_before_the_unbound_upgrade()
+
+
+class UnbindReleaseGuardTests(DisconnectHarness):
+    """Before the in-cluster gate and the scale-down: the repository is
+    still quiescent and the database still bound, else nothing changes."""
+
+    def interrupted_before_unbind_release(self, park=False):
+        token = self.planned(park=park)['confirm']
+        with ResumeTests.crash(self, 'unbind-release', False), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token, park=park)
+        return token
+
+    def assert_unchanged(self, before):
+        after = self.cluster()
+        for document in (before, after):
+            document['log'] = []
+        self.assertEqual(after, before, 'the refusal changed the cluster')
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-release')
+
+    def test_work_in_flight_again_refuses_before_any_effect(self):
+        token = self.interrupted_before_unbind_release()
+        self.update(lambda c: c['database']['busy'].update({TARGET: {'executions': 2}}))
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, 'work in flight again since the drain \\(executions=2\\); nothing '
+                                    'was changed.*--rollback --confirm ' + token):
+            self.run_disconnect(confirm=token, resume=True)
+        self.assert_unchanged(before)
+
+    def test_a_merge_after_a_parked_drain_refuses_but_awaiting_merge_does_not(self):
+        token = self.interrupted_before_unbind_release(park=True)
+        self.update(lambda c: c['database']['busy'].update({TARGET: {'awaitingMerge': 1}}))
+        self.update(lambda c: c['database']['busy'][TARGET].update(merges=1))
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, 'work in flight again since the drain'):
+            self.run_disconnect(confirm=token, resume=True, park=True)
+        self.assert_unchanged(before)
+        self.update(lambda c: c['database']['busy'][TARGET].pop('merges'))
+        self.assert_unbound(self.run_disconnect(confirm=token, resume=True, park=True))
+
+    def test_a_database_no_longer_bound_refuses_before_any_effect(self):
+        token = self.interrupted_before_unbind_release()
+        self.update(lambda c: c['database']['connections'].append(connected_row(HOME)))
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, 'does not record the installation bound to ' + TARGET
+                                    + '.*nothing was changed.*--rollback'):
+            self.run_disconnect(confirm=token, resume=True)
+        self.assert_unchanged(before)
+
+
+class RollbackTests(DisconnectHarness):
+    def rollback(self, token):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return disconnection.run_from_args(self.adapter(), AbandonTests.args(self, rollback=True, confirm=token))
+
+    def assert_bound_again(self, result, token, annotated=True):
+        cluster = self.cluster()
+        self.assertTrue(result['rolledBack'])
+        self.assertEqual(result['served'], TARGET)
+        authority = cluster['configmaps']['ai-sdlc-authority']
+        self.assertNotIn(rotation.BINDING_STATE_ANNOTATION, authority['metadata'].get('annotations', {}))
+        rotation.refuse_unbound_cluster(authority)  # the in-cluster gate is open again
+        intent = rotation.read_state(Path(result['record']))
+        snapshot = rotation.read_state(intent['completed']['snapshot']['path'])
+        self.assertEqual(rotation.digest(rotation.helm_values(self.adapter())), snapshot['release']['valuesSHA256'])
+        self.assertEqual(authority['data']['policy.json'], snapshot['authority']['policyJSON'])
+        self.assertNotIn('unbound', cluster['release']['runtime'])
+        self.assertIs(cluster['release']['runtime']['intakePaused'], False)
+        for name in rotation.DEPLOYMENTS:
+            self.assertEqual(cluster['deployments']['ai-sdlc-' + name]['spec']['replicas'], 1, name)
+        self.assertIsNone(rotation.read_intent(self.state))
+        self.assertIsNone(rotation.unbound_record(self.state))
+        self.assertEqual((intent['planDigest'], intent['rolledBack']['phase']), (token, intent['phase']))
+        self.assertEqual(self.unbound_rows(), [])
+        # The annotation goes last: after the bound release's upgrade.
+        log = cluster['log']
+        removal = [i for i, entry in enumerate(log) if entry[0] == 'kubectl' and 'annotate' in entry
+                   and rotation.BINDING_STATE_ANNOTATION + '-' in entry]
+        upgrades = [i for i, entry in enumerate(log) if entry[0] == 'helm' and 'upgrade' in entry]
+        if not annotated:
+            self.assertEqual(removal, [], 'nothing to remove: the refusal came before the gate')
+            return
+        self.assertEqual(len(removal), 1)
+        self.assertGreater(removal[0], upgrades[-1])
+
+    def test_a_busy_unbind_record_rolls_back_to_the_bound_installation(self):
+        token = busy_at_unbind_record(self)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-record')
+        with self.assertRaisesRegex(rotation.Refused, 'cannot be abandoned'):
+            disconnection.run_from_args(self.adapter(), AbandonTests.args(self, abandon=True, confirm=token))
+        self.assert_bound_again(self.rollback(token), token)
+        # Bound again: once the work ends, a new disconnect plans and runs.
+        self.update(lambda c: c['database']['busy'].pop(TARGET))
+        self.assert_unbound(self.confirmed())
+
+    def test_a_refused_unbind_release_rolls_back(self):
+        token = UnbindReleaseGuardTests.interrupted_before_unbind_release(self)
+        self.update(lambda c: c['database']['busy'].update({TARGET: {'executions': 1}}))
+        with self.assertRaisesRegex(rotation.Refused, 'work in flight again since the drain'):
+            self.run_disconnect(confirm=token, resume=True)
+        self.assert_bound_again(self.rollback(token), token, annotated=False)
+
+    def test_pods_that_would_not_stop_roll_back(self):
+        self.update(lambda c: c.update(stuckPods=['ai-sdlc-worker-0']))
+        token = self.planned()['confirm']
+        with self.assertRaisesRegex(rotation.Refused, 'is terminating'):
+            self.run_disconnect(confirm=token)
+        self.assert_bound_again(self.rollback(token), token)
+
+    def test_a_rollout_that_lags_keeps_the_gate_and_rolls_back_again(self):
+        token = busy_at_unbind_record(self)
+        self.update(lambda c: c.update(stuckRollout=['ai-sdlc-worker']))
+        with self.assertRaisesRegex(rotation.Refused, 'ai-sdlc-worker has not rolled out.*stays annotated unbound; '
+                                    'roll back again'):
+            self.rollback(token)
+        annotations = self.cluster()['configmaps']['ai-sdlc-authority']['metadata']['annotations']
+        self.assertEqual(annotations[rotation.BINDING_STATE_ANNOTATION], 'unbound')
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-record')
+
+        def rolled(cluster):
+            worker = cluster['deployments']['ai-sdlc-worker']
+            worker['status'].update(observedGeneration=worker['metadata']['generation'], updatedReplicas=1,
+                                    availableReplicas=1)
+        self.update(rolled)
+        self.assert_bound_again(self.rollback(token), token)
+
+    def test_a_deployment_left_at_zero_keeps_the_gate(self):
+        token = busy_at_unbind_record(self)
+        self.update(lambda c: c.update(keptAtZero=['ai-sdlc-relay']))
+        with self.assertRaisesRegex(rotation.Refused, 'ai-sdlc-relay is still scaled to zero.*stays annotated unbound'):
+            self.rollback(token)
+        self.assertEqual(self.cluster()['configmaps']['ai-sdlc-authority']['metadata']['annotations'][
+            rotation.BINDING_STATE_ANNOTATION], 'unbound')
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-record')
+
+    def test_a_recorded_unbind_is_not_rolled_back(self):
+        token = self.planned()['confirm']
+        with ResumeTests.crash(self, 'unbind-record', True), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token)
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, 'the unbind may have been recorded.*resume it'):
+            self.rollback(token)
+        self.assertEqual(self.cluster()['release'], before['release'])
+        self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
+
+    def test_only_past_the_drain_and_before_verify(self):
+        for phase, pattern in (('drain', 'abandon it instead'), ('verify', 'recorded its unbind .*resume it')):
+            with self.subTest(phase=phase):
+                self.setUp()
+                token = self.planned()['confirm']
+                with ResumeTests.crash(self, phase, False), self.assertRaises(Crash):
+                    self.run_disconnect(confirm=token)
+                with self.assertRaisesRegex(rotation.Refused, pattern):
+                    self.rollback(token)
+                self.assertEqual(rotation.read_intent(self.state)['phase'], phase)
+
+    def test_release_values_changed_otherwise_are_rolled_back_by_hand(self):
+        token = busy_at_unbind_record(self)
+        self.update(lambda c: c['release'].update(extra={'changed': True}))
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, 'beyond what the disconnect changes; roll back by hand '
+                                    '\\(docs/architecture/installation-modes.md section 6.7\\)'):
+            self.rollback(token)
+        self.assertEqual(self.cluster()['release'], before['release'])
+        self.assertEqual(self.cluster()['configmaps']['ai-sdlc-authority']['metadata']['annotations'][
+            rotation.BINDING_STATE_ANNOTATION], 'unbound')
+
+    def test_the_inputs_are_checked(self):
+        with self.assertRaisesRegex(rotation.Refused, 'No interrupted repository disconnect to roll back'):
+            self.rollback('a' * 64)
+        token = busy_at_unbind_record(self)
+        with self.assertRaisesRegex(rotation.Refused, 'token does not match'):
+            self.rollback('f' * 64)
+        with self.assertRaisesRegex(rotation.Refused, '--rollback takes only --confirm'):
+            disconnection.run_from_args(self.adapter(), AbandonTests.args(self, rollback=True, confirm=token, resume=True))
+        with self.assertRaisesRegex(rotation.Refused, '--rollback needs --confirm'):
+            disconnection.run_from_args(self.adapter(), AbandonTests.args(self, rollback=True))
+        self.update(lambda c: c.update(uid='another-uid'))
+        with self.assertRaisesRegex(rotation.Refused, 'Cluster identity'):
+            self.rollback(token)
+
+
+class IntentPhaseTests(DisconnectHarness):
+    def test_a_phase_of_the_other_operation_is_refused(self):
+        token = self.planned()['confirm']
+        with ResumeTests.crash(self, 'snapshot', False), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token)
+        intent = rotation.read_intent(self.state)
+        rotation.save(self.adapter(), dict(intent, phase='credentials'))
+        with self.assertRaisesRegex(rotation.Refused, 'Invalid repository disconnect intent: phase credentials is not one '
+                                    'of its phases'):
+            rotation.read_intent(self.state)
+        rotation.save(self.adapter(), {'version': rotation.VERSION, 'planDigest': rotation.digest({'p': 1}),
+                                       'plan': {'p': 1}, 'phase': 'unbind-release', 'completed': {}})
+        with self.assertRaisesRegex(rotation.Refused, 'Invalid repository rotation intent: phase unbind-release'):
+            rotation.read_intent(self.state)
+        rotation.save(self.adapter(), {'version': rotation.VERSION, 'planDigest': rotation.digest([1]), 'plan': [1],
+                                       'phase': 'validate', 'completed': {}})
+        with self.assertRaisesRegex(rotation.Refused, 'Invalid repository rotation intent'):
+            rotation.read_intent(self.state)
+
+
+class StatusTests(DisconnectHarness):
+    def test_the_finished_disconnect_names_the_repository_it_left(self):
+        result = self.confirmed()
+        summary = rotation.binding_summary(self.state, TARGET)
+        newest = summary['rotations'][-1]
+        self.assertEqual((newest['planDigest'], newest['disconnected']), (result['planDigest'], TARGET))
 
 
 if __name__ == '__main__':

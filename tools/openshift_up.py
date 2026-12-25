@@ -1692,7 +1692,7 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
                          '--project-manifest FILE | --restore) [--plan | --confirm TOKEN [--resume]], '
                          './install.sh openshift repository rotate --config FILE --abandon --confirm TOKEN, '
                          './install.sh openshift repository disconnect --config FILE [--end-home-work] [--plan | '
-                         '--confirm TOKEN [--resume] | --abandon --confirm TOKEN], '
+                         '--confirm TOKEN [--resume] | --abandon --confirm TOKEN | --rollback --confirm TOKEN], '
                          './install.sh openshift repository status --config FILE, or ./install.sh openshift repository '
                          'allowlist --config FILE (--add OWNER/NAME --project-manifest FILE [--grant-delivery] | '
                          '--remove OWNER/NAME) --reason TEXT (--plan | --confirm TOKEN) | --show')
@@ -4798,12 +4798,25 @@ def forget_plan(config):
             parked = install_repository_rotate.unbound_record(state)
         except install_repository_rotate.Refused:
             parked = {'repository': 'an unreadable served record'}
+        warnings = []
         if parked is not None:
             # #1757 S6: the cluster stays unbound, and only this state names
             # what it is parked on (a later connect --restore needs it).
-            plan['warnings'] = ['The installation is unbound (parked on ' + str(parked.get('repository')) + '): '
-                                'forgetting its state drops the parked binding and its restore records while the '
-                                'cluster stays unbound; connect or restore it first, or run down to remove it']
+            warnings.append('The installation is unbound (parked on ' + str(parked.get('repository')) + '): '
+                            'forgetting its state drops the parked binding and its restore records while the '
+                            'cluster stays unbound; connect or restore it first, or run down to remove it')
+        try:
+            intent = install_repository_rotate.read_intent(state)
+        except install_repository_rotate.Refused:
+            intent = {'planDigest': 'unreadable', 'phase': 'unreadable', 'plan': {'operation': 'disconnect'}}
+        if intent is not None and install_repository_rotate.disconnecting(intent):
+            # Only this state can resume or roll back the disconnect; the
+            # cluster may already be annotated unbound and scaled down.
+            warnings.append('A repository disconnect is interrupted (plan ' + str(intent['planDigest']) + ', phase '
+                            + str(intent['phase']) + '): forgetting its state drops the intent that resumes or rolls '
+                            'it back while the cluster may stay annotated unbound; resume or roll it back first')
+        if warnings:
+            plan['warnings'] = warnings
     if marker.exists() and bridge_egress.settings(config):
         record = ownership_record(config)
         uid = record.get('clusterUID') if isinstance(record, dict) else None
