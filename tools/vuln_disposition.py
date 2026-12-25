@@ -146,15 +146,40 @@ def _invisible(char):
     return unicodedata.category(char) == 'Cf' or ord(char) in IGNORABLE
 
 
+# A decimal character reference above U+10FFFF renders as U+FFFD, but html.unescape converts its
+# digits with int(), which refuses more than 4300 of them (ValueError, leading zeros included). Each
+# one is bounded first, exactly as html.unescape renders it: leading zeros dropped, and a number of
+# more than 7 digits (above U+10FFFF) replaced by U+FFFD. Hexadecimal references convert without a
+# limit.
+DECIMAL_REFERENCE = re.compile(r'&#([0-9]+)(;?)', re.ASCII)
+
+
+def _bounded_reference(match):
+    digits = match[1].lstrip('0') or '0'
+    return '\ufffd' if len(digits) > 7 else f'&#{digits}{match[2]}'
+
+
+# Characters that render as a colon but that NFKC keeps (U+2236 RATIO, U+A789 MODIFIER LETTER COLON
+# and the colon confusables of Unicode's confusables.txt; U+FE30 before NFKC turns it into '..').
+COLON_LOOKALIKES = str.maketrans(dict.fromkeys(map(chr, (
+    0x02D0, 0x02F8, 0x0589, 0x05C3, 0x0703, 0x0704, 0x0903, 0x0A83, 0x1361, 0x1365, 0x16EC, 0x1803, 0x1804,
+    0x1809, 0x205A, 0x2236, 0x2982, 0xA4FD, 0xA789, 0xFE30)), ':'))
+
+
 def visible_text(text):
-    """text as it renders: entities decoded, then NFKC, Markdown escapes resolved and invisible
-    characters removed."""
+    """text as it renders: entities decoded, colon look-alikes read as colons, then NFKC, Markdown
+    escapes resolved and invisible characters removed. AdvisoryError if the decoder still refuses
+    (fail closed: the body is refused rather than read without its entities)."""
     for _ in range(MAX_ENTITY_PASSES):
-        decoded = html.unescape(text)
+        try:
+            decoded = html.unescape(DECIMAL_REFERENCE.sub(_bounded_reference, text))
+        except (ValueError, OverflowError) as error:
+            raise AdvisoryError('the body holds a character reference that cannot be decoded') from error
         if decoded == text:
             break
         text = decoded
-    text = MARKDOWN_ESCAPE.sub(r'\1', unicodedata.normalize('NFKC', text))
+    text = unicodedata.normalize('NFKC', text.translate(COLON_LOOKALIKES)).translate(COLON_LOOKALIKES)
+    text = MARKDOWN_ESCAPE.sub(r'\1', text)
     return ''.join(char for char in text if not _invisible(char))
 
 
@@ -174,13 +199,37 @@ POM_ELEMENTS = frozenset(('project', 'parent', 'dependencies', 'dependency', 'de
 MAX_POM_PAIRS = 64  # per element: all groupId x artifactId pairs up to this, else each with its nearest
 
 
+CDATA_MARK = re.compile(r'<!\[CDATA\[|\]\]>')
+COMMENT_MARK = re.compile(r'<!--|-->')
+
+
+def _pom_readings(text):
+    """text with CDATA markers removed (<![CDATA[log4j]]> is log4j), read once without its comments
+    (log<!-- x -->4j is log4j) and once with only the comment markers removed (a commented-out
+    dependency still names its package). A comment that never closes is kept. Linear: each find
+    starts where the previous one ended."""
+    text = CDATA_MARK.sub('', text)
+    kept, at = [], 0
+    while True:
+        start = text.find('<!--', at)
+        end = text.find('-->', start + 4) if start >= 0 else -1
+        if end < 0:
+            kept.append(text[at:])
+            break
+        kept.append(text[at:start])
+        at = end + 3
+    return {''.join(kept), COMMENT_MARK.sub('', text)}
+
+
 def pom_coordinates(text):
-    """The group:artifact pairs of pom XML in text: in each element, every groupId with every
-    artifactId (or, past MAX_POM_PAIRS, each field with the nearest earlier field of the other kind,
-    so the output stays linear). Only values that are coordinates are paired, so no pair is longer
-    than two coordinates. A snippet may open or close elements it does not show: a closing tag
-    without an opening one ends the current fields, and fields still open at the end are paired."""
-    named, fields, parents = set(), [], []
+    """The group:artifact pairs of pom XML in text (in each of _pom_readings): in each element, every
+    groupId with every artifactId (or, past MAX_POM_PAIRS, each field with the nearest earlier field
+    of the other kind, so the output stays linear). Only values that are coordinates are paired, so
+    no pair is longer than two coordinates. A snippet may open or close elements it does not show: a
+    closing tag outside any open element ends the current fields, one that names an element open
+    further out closes every element up to it, one that names no open element is ignored, and
+    fields still open at the end are paired."""
+    named = set()
 
     def pair(fields):
         groups = [value for kind, value in fields if kind == 'groupid' and COORDINATE.fullmatch(value)]
@@ -195,20 +244,32 @@ def pom_coordinates(text):
                     named.add(f'{value}:{other}' if kind == 'groupid' else f'{other}:{value}')
                 last[kind] = value
 
-    for match in POM_TAG.finditer(text):
-        closing, name, attributes, value = match.groups()
-        name = name.lower()
-        if name in POM_ELEMENTS:
-            if closing:
-                pair(fields)
-                fields = parents.pop() if parents else []
-            elif not attributes.endswith('/'):
-                parents.append(fields)
-                fields = []
-        elif name in ('groupid', 'artifactid') and not closing:
-            fields.append((name, value.strip()))
-    for level in (fields, *parents):
-        pair(level)
+    for reading in _pom_readings(text):
+        current, fields, parents, open_count = None, [], [], {}
+        for match in POM_TAG.finditer(reading):
+            closing, name, attributes, value = match.groups()
+            name = name.lower()
+            if name in POM_ELEMENTS:
+                if not closing:
+                    if not attributes.endswith('/'):
+                        parents.append((current, fields))
+                        open_count[name] = open_count.get(name, 0) + 1
+                        current, fields = name, []
+                elif open_count.get(name):
+                    while True:  # each pop matches one push: linear
+                        pair(fields)
+                        closed = current
+                        open_count[closed] -= 1
+                        current, fields = parents.pop()
+                        if closed == name:
+                            break
+                elif current is None:
+                    pair(fields)
+                    fields = []
+            elif name in ('groupid', 'artifactid') and not closing:
+                fields.append((name, value.strip()))
+        for level in (fields, *(f for _, f in parents)):
+            pair(level)
     return named
 
 
@@ -818,7 +879,7 @@ def main(argv=None):
                         module=args.module, resolver_exit=args.resolver_exit, unchecked=unchecked_packages(body, found))
         vex = vex_document(record, args.timestamp)
         comment = render_comment(record)
-    except (AdvisoryError, OSError, UnicodeDecodeError) as error:
+    except (AdvisoryError, OSError, UnicodeDecodeError, ValueError) as error:
         print(f'refused: {error}', file=sys.stderr)
         return 2
     try:

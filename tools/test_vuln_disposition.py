@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 
 import vuln_disposition as disposition
 
@@ -609,7 +610,8 @@ class Issue1745Tests(unittest.TestCase):
         advisory = disposition.parse_advisory(body(124))[0]
         n = disposition.MAX_BODY_BYTES // 16
         patterns = ('a:', 'a.', '{a:', '${', '<', '<a', '&#', '&amp;', '\u200b', 'a\u200b:', '\\:', 'a:a/', 'a:a:[', '<groupId>',
-                    '<groupId>g</groupId><artifactId>a</artifactId>', '< ', '</ ')
+                    '<groupId>g</groupId><artifactId>a</artifactId>', '< ', '</ ', '<!--', '-->', '<![CDATA[', '<dependency>',
+                    '</dependency>', '</exclusion>', '<dependency><exclusions></dependency>', '&#0', '&#9', '\u2236')
 
         def seconds(text):
             best = float('inf')
@@ -622,7 +624,9 @@ class Issue1745Tests(unittest.TestCase):
         cases = [(p, lambda size, p=p: p * (size // len(p))) for p in patterns]
         cases += [(name, build) for name, build in (
             ('<a x', lambda size: '<a ' + 'x' * size), ('< spaces !', lambda size: '<' + ' ' * size + '!'),
-            ('</ spaces !', lambda size: '</' + ' ' * size + '!'), ('a.: then x', lambda size: 'a.' * (size // 2) + ':'))]
+            ('</ spaces !', lambda size: '</' + ' ' * size + '!'), ('a.: then x', lambda size: 'a.' * (size // 2) + ':'),
+            ('one huge reference', lambda size: '&#' + '9' * size), ('zeros then 58', lambda size: '&#' + '0' * size + '58;'),
+            ('open then close', lambda size: '<dependency>' * (size // 24) + '</dependency>' * (size // 26)))]
         for name, build in cases:
             with self.subTest(pattern=name):
                 small, large = seconds(build(n)), seconds(build(4 * n))
@@ -641,6 +645,99 @@ class Issue1745Tests(unittest.TestCase):
         self.assertEqual(disposition.pom_coordinates('<list>' + '<groupId>g.x</groupId>' * 9 + '<artifactId>a</artifactId>' * 9
                                                      + '</list>'), {'g.x:a'})
         self.assertEqual(disposition.pom_coordinates('<groupId>${g}</groupId><artifactId>a</artifactId>'), set())
+
+
+class Issue1745AuditTests(unittest.TestCase):
+    """The audit of #1748 at 9e018046."""
+
+    def named(self, text):
+        return disposition.unchecked_packages(f'{body(124)}\nsee {text} here\n', disposition.parse_advisory(body(124))[0])
+
+    def test_a_huge_decimal_reference_is_read_as_it_renders(self):
+        # int() refuses more than 4300 digits; html.unescape renders a reference above U+10FFFF as U+FFFD.
+        for huge in ('&#' + '9' * 5000 + ';', '&#' + '9' * 5000, '&#' + '0' * 5000 + '58;', '&amp;#' + '9' * 9000 + ';'):
+            with self.subTest(huge=huge[:8]):
+                self.assertEqual(self.named(huge), [])
+                self.assertEqual(self.named(huge + ' log4j&#58;log4j'), ['log4j:log4j'])
+        self.assertEqual(self.named('log4j&#' + '0' * 5000 + '58;log4j'), ['log4j:log4j'])
+        self.assertEqual(self.named('log4j&#0000058;log4j'), ['log4j:log4j'])
+        for text in ('&#58;', '&#0058', '&#99999999;', '&#1114111;', '&#1114112;', '&#0;', '&#00;x', '&#' + '9' * 8,
+                     '&#5;8', '&#0005;8', '&#00000000000005;8'):
+            with self.subTest(text=text):
+                import html
+                self.assertEqual(disposition.visible_text(text), disposition.visible_text(html.unescape(text)))
+
+    def test_a_decoder_refusal_refuses_the_body(self):
+        def refuse(*args):
+            raise ValueError('refused')
+        with unittest.mock.patch.object(disposition.html, 'unescape', refuse):
+            with self.assertRaises(disposition.AdvisoryError):
+                self.named('x')
+            with tempfile.TemporaryDirectory() as directory:
+                code, _, err = CommandLineTests.cli(self, 'decide', '--issue', str(FIXTURES / 'issue-124.md'),
+                                                    '--dependency-list', str(FIXTURES / 'rest-villains-cc84539e.list'),
+                                                    '--module', 'rest-villains', '--repository', REPO, '--revision', SHA,
+                                                    '--timestamp', TIME, '--out', directory)
+                self.assertEqual(code, 2)
+                self.assertIn('refused', err)
+        # Any other ValueError on the way to a record is a refusal too (exit 2, no traceback).
+        with unittest.mock.patch.object(disposition, 'unchecked_packages', refuse), tempfile.TemporaryDirectory() as directory:
+            code, _, err = CommandLineTests.cli(self, 'decide', '--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list',
+                                                str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains',
+                                                '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)
+            self.assertEqual((code, 'refused' in err), (2, True))
+
+    def test_the_cli_decides_a_body_with_a_huge_reference(self):
+        for extra, expected in (('', ('not_affected', None)), (' log4j&#58;log4j', ('undetermined', 'unchecked-package'))):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as directory:
+                issue = Path(directory) / 'issue.md'
+                issue.write_text(body(124) + '\n&#' + '9' * 5000 + ';' + extra + '\n')
+                code, out, _ = CommandLineTests.cli(self, 'decide', '--issue', str(issue), '--dependency-list',
+                                                    str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains',
+                                                    '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)
+                self.assertEqual(code, 0)
+                self.assertEqual((json.loads(out)['outcome'], json.loads(out)['reason']), expected)
+                self.assertTrue((Path(directory) / 'disposition.json').is_file())
+
+    def test_colon_look_alikes_that_survive_nfkc_are_colons(self):
+        for code in (0x02D0, 0x02F8, 0x0589, 0x05C3, 0x0703, 0x0704, 0x0903, 0x0A83, 0x1361, 0x1365, 0x16EC, 0x1803,
+                     0x1804, 0x1809, 0x205A, 0x2236, 0x2982, 0xA4FD, 0xA789, 0xFE30, 0xFE13, 0xFE55):
+            with self.subTest(code=hex(code)):
+                self.assertEqual(self.named(f'log4j{chr(code)}log4j'), ['log4j:log4j'])
+        # Only the rendered reading maps them: the written reading keeps the character.
+        self.assertNotIn(':', disposition.unicodedata.normalize('NFKC', '∶꞉'))
+
+    def test_pom_values_in_cdata_or_with_comments_are_read(self):
+        for snippet in ('<groupId><![CDATA[log4j]]></groupId><artifactId>log4j</artifactId>',
+                        '<groupId>log<!-- the group -->4j</groupId><artifactId>log4j</artifactId>',
+                        '<!-- <dependency><groupId>log4j</groupId><artifactId>log4j</artifactId></dependency> -->',
+                        '<groupId>log4j</groupId><!-- unterminated <artifactId>log4j</artifactId>',
+                        '<groupId>log<!-- c -->4j</groupId><!-- unterminated <artifactId>log4j</artifactId>',
+                        '<dependency><groupId>log4j</groupId></exclusion><artifactId>log4j</artifactId></dependency>'):
+            with self.subTest(snippet=snippet):
+                self.assertIn('log4j:log4j', self.named(snippet))
+
+    def test_closing_an_outer_element_closes_the_inner_ones(self):
+        text = ('<dependency><groupId>g.a</groupId><artifactId>x</artifactId><exclusions><exclusion><groupId>g.b</groupId>'
+                '</dependency><dependency><groupId>g.c</groupId><artifactId>z</artifactId></dependency>')
+        self.assertEqual(disposition.pom_coordinates(text), {'g.a:x', 'g.c:z'})
+        # After the outer close nothing is open: a stray closing tag restores no inner level's fields.
+        self.assertEqual(disposition.pom_coordinates('<dependency><groupId>g.a</groupId><exclusions><exclusion></dependency>'
+                                                     '</exclusions><artifactId>y</artifactId>'), set())
+        # A closing tag outside any open element ends the fields before it (a snippet that starts inside one).
+        self.assertEqual(disposition.pom_coordinates('<groupId>g.a</groupId></dependency><artifactId>x</artifactId>'), set())
+
+    def test_every_group_of_an_element_pairs_with_its_artifact(self):
+        # Under the pair bound every groupId pairs with every artifactId, not only the nearest one.
+        self.assertEqual(disposition.pom_coordinates('<dependency><groupId>g.a</groupId><groupId>g.b</groupId>'
+                                                     '<artifactId>x</artifactId></dependency>'), {'g.a:x', 'g.b:x'})
+
+    def test_the_fallback_checks_the_field_it_reads(self):
+        # Past the pair bound, a long artifactId read after a valid groupId builds no long string.
+        valid = ''.join(f'<groupId>g{n}</groupId><artifactId>a{n}</artifactId>' for n in range(9))
+        named = disposition.pom_coordinates('<list>' + valid + '<artifactId>' + 'a' * 120000 + '</artifactId></list>')
+        self.assertTrue({f'g{n}:a{n}' for n in range(9)} <= named)
+        self.assertTrue(all(len(c) <= 2 * 100 + 1 for c in named))
 
 
 class CommandLineTests(unittest.TestCase):
