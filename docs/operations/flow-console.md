@@ -364,7 +364,9 @@ tooltips and the *Definitions* panel).
   reads the model call stop recorded with it (migration 0091, issue #1634)
   instead of `worker-exit-27`: `model-provider-rate-limited` when the model
   provider kept answering HTTP 429 past the gateway's retry window,
-  `model-provider`, `model-provider-request-too-large` or `model-deadline`;
+  `model-provider`, `model-provider-request-too-large`, `model-gateway` (a
+  call the model gateway refused before forwarding it, or never received;
+  migration 0096, issue #1747) or `model-deadline`;
   an observation without one (an older worker, or a role provisioned before
   the column grant) keeps `worker-exit-27`. When the stop
   recorded its operator-only [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)

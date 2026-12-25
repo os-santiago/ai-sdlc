@@ -63,18 +63,29 @@ broker names apart from any other provider failure. Each call's event
 records the upstream body's size (``requestBytes``) and, when nonzero, the
 tool results compacted (``toolResultsCompacted``) and the size retry
 (``sizeRetried``).
+
+Every completion request has exactly one ``model-call`` event (issue #1747):
+a request answered without forwarding it is ``refused`` (unauthenticated,
+still benchmarking, busy, malformed, or refused by the tool allowlist; a
+reason from ``REFUSAL_REASONS``) and its answer carries
+``X-AI-SDLC-Model-Failure: gateway-refused``, so the broker never names the
+model provider for it; a forwarded call whose caller disconnects is
+``abandoned`` as soon as the gateway sees it leave, and the upstream's later
+answer logs nothing more.
 """
 import hmac
 import json
 import os
 import random
+import select
+import socket
 import sys
 import threading
 import time
 from http.server import HTTPServer
 from socketserver import ThreadingMixIn
 
-from codexcli_openai_wrapper import Handler, narrow_tools, tool_allowlist
+from codexcli_openai_wrapper import REFUSAL_REASONS, Handler, narrow_tools, tool_allowlist
 from model_adapters import adapter_from_environ
 from model_benchmark import BenchmarkFailed, benchmark
 from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, FAILURE_CLASSES,  # noqa: F401
@@ -115,6 +126,15 @@ CALL_WINDOW_ENV = "AI_SDLC_MODEL_CALL_WINDOW_SECONDS"
 # (modelbroker.ModelFailureHeader); only RATE_LIMITED_FAILURE is ever sent.
 MODEL_FAILURE_HEADER = "X-AI-SDLC-Model-Failure"
 RATE_LIMITED_FAILURE = "upstream-rate-limited"
+# The header value of a call the gateway refused before forwarding it to the
+# upstream (issue #1747): any status, so the broker never names the model
+# provider for a call the provider never saw.
+REFUSED_FAILURE = "gateway-refused"
+# How often a forwarded call checks that its caller is still connected
+# (watch_caller); a caller that left is logged as abandoned within this.
+ABANDON_POLL_SECONDS = 0.25
+# The name of a forwarded call's caller watch thread (watch_caller).
+WATCH_THREAD = "model-call-caller-watch"
 # The transient retry policy (issues #1006, #1550, #1604, #1634) lives in
 # upstream_policy, shared with the startup benchmark and the installer's
 # probe; its names stay importable from here.
@@ -142,8 +162,16 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     error records the status (``upstreamStatus``: 401, 403, 429, ...), so an
     operator can tell a refused credential from a rate limit. Never request or
     response content, tool names or paths.
+    The outcome is ``ok``, ``failed`` (the upstream call failed or a bound
+    refused its answer), ``refused`` (the gateway refused the request before
+    forwarding it, by one of ``REFUSAL_REASONS``; issue #1747) or
+    ``abandoned`` (the caller disconnected while the call was forwarded; the
+    seconds are those until the gateway saw it leave). ``budgetSeconds`` is
+    absent when no budget was derived (a refusal before one could be).
     Logging never changes the response: a failed write is ignored."""
-    event = {"event": "model-call", "outcome": outcome, "seconds": round(time.monotonic() - started, 1), "budgetSeconds": seconds}
+    event = {"event": "model-call", "outcome": outcome, "seconds": round(time.monotonic() - started, 1)}
+    if type(seconds) is int:
+        event["budgetSeconds"] = seconds
     if reason is not None:
         event["reason"] = reason
     if isinstance(prompt, int) and isinstance(completion, int):
@@ -174,8 +202,12 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
         event["toolResultsCompacted"] = compacted
     if type(size_retries) is int and size_retries == 1:
         event["sizeRetried"] = 1
+    # One write per event line: events are logged from several threads (a
+    # refusal outside the model slot, an abandoned call's watcher), and
+    # print() writes the line and its newline separately.
     try:
-        print(json.dumps(event), flush=True)
+        sys.stdout.write(json.dumps(event) + "\n")
+        sys.stdout.flush()
     except (OSError, ValueError):
         pass
 
@@ -220,7 +252,99 @@ def rate_limited(error):
     return failure_class(error) in TRANSIENT_CLASSES and getattr(error, "upstream_status", None) == BUSY_STATUS
 
 
+class CallEvent:
+    """The one ``model-call`` event of a forwarded call: whichever of the
+    call's end (ok or failed) and its caller's disconnect (abandoned) comes
+    first is logged, and the other is dropped."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._done = False
+
+    def emit(self, write):
+        with self._lock:
+            if self._done:
+                return False
+            self._done = True
+        write()
+        return True
+
+
+def caller_left(connection):
+    """Whether the caller of a forwarded call has closed or reset its
+    connection: the socket reads end-of-file or fails. Bytes waiting are not
+    a disconnect, and leave the question open (``None``); so does a socket
+    with nothing to read (``False``). Readiness is polled with ``poll``,
+    which has no descriptor limit (``select`` refuses descriptors from 1024
+    on, which must never read as a disconnect).
+
+    End-of-file is also what a caller that only half-closes its side reads
+    as. The broker's HTTP client never half-closes: it closes the connection
+    when it gives up on a call. A half-closing caller would still get its
+    answer, but the call is logged ``abandoned`` (without its token counts),
+    never twice."""
+    try:
+        poller = select.poll()
+        poller.register(connection, select.POLLIN | select.POLLPRI)
+        ready = poller.poll(0)
+    except (OSError, ValueError):
+        # A socket that is already closed or failed.
+        return True
+    if not ready:
+        return False
+    if ready[0][1] & (select.POLLERR | select.POLLNVAL):
+        return True
+    try:
+        data = connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except (BlockingIOError, InterruptedError, TimeoutError):
+        return False
+    except OSError:
+        return True
+    return True if data == b"" else None
+
+
+def watch_caller(connection, abandoned, poll=ABANDON_POLL_SECONDS):
+    """Calls ``abandoned`` once if the caller disconnects before the returned
+    event is set (the call ended). The broker closes its connection when it
+    gives up on a call (its deadline or a cancellation); the upstream call
+    still runs to its own budget, which the broker's call-seconds header
+    already bounds, but its event is logged now, so a stop the broker names
+    is backed by one. Watching ends at the first bytes the caller sends
+    after its request, which this protocol never has."""
+    finished = threading.Event()
+
+    def run():
+        while not finished.wait(poll):
+            left = caller_left(connection)
+            if left is None:
+                return
+            if left:
+                if not finished.is_set():
+                    abandoned()
+                return
+
+    threading.Thread(target=run, name=WATCH_THREAD, daemon=True).start()
+    return finished
+
+
 class GatewayHandler(Handler):
+    def refused(self, reason):
+        """Logs a request refused before forwarding (``outcome: refused``)
+        and names the refusal to the broker (``REFUSED_FAILURE``), so it never
+        reads as a model provider failure (issue #1747)."""
+        log_call("refused", getattr(self, "request_started", time.monotonic()), self.budget_hint(),
+                 reason=reason if reason in REFUSAL_REASONS else "gateway-error")
+        return {MODEL_FAILURE_HEADER: REFUSED_FAILURE}
+
+    def budget_hint(self):
+        """The broker's call-seconds header as the refused call's budget,
+        when it is well formed; None otherwise. Only reported."""
+        headers = getattr(self, "headers", None)
+        values = (headers.get_all(CALL_SECONDS_HEADER) if headers is not None else None) or []
+        if len(values) == 1 and values[0].isascii() and values[0].isdigit() and 1 <= int(values[0]) <= 600:
+            return int(values[0])
+        return None
+
     def complete_request(self, request):
         profile = self.server.profile
         if profile is None:
@@ -232,42 +356,51 @@ class GatewayHandler(Handler):
             # The installation's tool allowlist (review gateway only) narrows
             # what the model is offered; the broker's own records and policy
             # are unchanged. Proposals for a withheld tool are then unknown.
+            # A request it refuses is never forwarded (do_POST logs it).
             request, withheld = narrow_tools(request, self.server.tools)
         except Exception as error:
-            log_call("failed", started, seconds, reason=failure_class(error), withheld=withheld)
+            error.refusal = "tool-allowlist"
             raise
+        self.forwarded = True
+        event = CallEvent()
+        finished = watch_caller(self.connection, lambda: event.emit(
+            lambda: log_call("abandoned", started, seconds, reason="caller-disconnected", withheld=withheld)))
         try:
-            # The same logical call: one broker request, one response and one
-            # event; a failed attempt's partial answer is discarded.
-            completion, attempts = call_with_retries(
-                lambda budget: self.server.adapter.complete(request, budget), seconds,
-                getattr(self.server.adapter, "honors_deadline", False), started=started,
-                window=self.server.retry_window, last_chance=TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
-            failures, waited = attempts.failures, attempts.waited
-        except Exception as error:
-            spent = getattr(error, "attempts", None)
-            failures, waited = (spent.failures, spent.waited) if spent is not None else ([], 0.0)
-            log_call("failed", started, seconds, reason=failure_class(error),
-                     degenerate_retries=_retries(failures, error, "degenerate_retries"), withheld=withheld,
-                     rewrite_retries=_retries(failures, error, "rewrite_retries"),
-                     copy_retries=_retries(failures, error, "copy_retries"),
-                     delete_retries=_retries(failures, error, "delete_retries"),
-                     upstream_status=getattr(error, "upstream_status", None),
-                     **self._retried(failures, waited), **_sizes(failures, error))
-            if rate_limited(error):
-                raise UpstreamRateLimited() from error
-            raise
-        log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens, estimated=completion.estimated,
-                 recounted=getattr(completion, "edit_patches_recounted", 0),
-                 degenerate_retries=_retries(failures, completion, "degenerate_retries"), withheld=withheld,
-                 rewrite_retries=_retries(failures, completion, "rewrite_retries"),
-                 rewrite_passed=getattr(completion, "rewrite_passed", 0),
-                 copy_retries=_retries(failures, completion, "copy_retries"),
-                 copy_passed=getattr(completion, "copy_passed", 0),
-                 delete_retries=_retries(failures, completion, "delete_retries"),
-                 delete_passed=getattr(completion, "delete_passed", 0),
-                 **self._retried(failures, waited), **_sizes(failures, completion))
-        return completion.message
+            try:
+                # The same logical call: one broker request, one response and
+                # one event; a failed attempt's partial answer is discarded.
+                completion, attempts = call_with_retries(
+                    lambda budget: self.server.adapter.complete(request, budget), seconds,
+                    getattr(self.server.adapter, "honors_deadline", False), started=started,
+                    window=self.server.retry_window, last_chance=TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+                failures, waited = attempts.failures, attempts.waited
+            except Exception as error:
+                spent = getattr(error, "attempts", None)
+                failures, waited = (spent.failures, spent.waited) if spent is not None else ([], 0.0)
+                event.emit(lambda: log_call("failed", started, seconds, reason=failure_class(error),
+                                            degenerate_retries=_retries(failures, error, "degenerate_retries"), withheld=withheld,
+                                            rewrite_retries=_retries(failures, error, "rewrite_retries"),
+                                            copy_retries=_retries(failures, error, "copy_retries"),
+                                            delete_retries=_retries(failures, error, "delete_retries"),
+                                            upstream_status=getattr(error, "upstream_status", None),
+                                            **self._retried(failures, waited), **_sizes(failures, error)))
+                if rate_limited(error):
+                    raise UpstreamRateLimited() from error
+                raise
+            event.emit(lambda: log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens,
+                                        estimated=completion.estimated,
+                                        recounted=getattr(completion, "edit_patches_recounted", 0),
+                                        degenerate_retries=_retries(failures, completion, "degenerate_retries"), withheld=withheld,
+                                        rewrite_retries=_retries(failures, completion, "rewrite_retries"),
+                                        rewrite_passed=getattr(completion, "rewrite_passed", 0),
+                                        copy_retries=_retries(failures, completion, "copy_retries"),
+                                        copy_passed=getattr(completion, "copy_passed", 0),
+                                        delete_retries=_retries(failures, completion, "delete_retries"),
+                                        delete_passed=getattr(completion, "delete_passed", 0),
+                                        **self._retried(failures, waited), **_sizes(failures, completion)))
+            return completion.message
+        finally:
+            finished.set()
 
     @staticmethod
     def _retried(failures, waited):
@@ -288,8 +421,8 @@ class GatewayHandler(Handler):
                               getattr(self.server.adapter, "honors_deadline", False), window=self.server.retry_window)
 
     def failure_headers(self, error):
-        """The broker's failure header for a call that still failed with an
-        upstream 429 (``UpstreamRateLimited``); none otherwise."""
+        """The broker's failure header for a forwarded call that still failed
+        with an upstream 429 (``UpstreamRateLimited``); none otherwise."""
         return {MODEL_FAILURE_HEADER: RATE_LIMITED_FAILURE} if isinstance(error, UpstreamRateLimited) else {}
 
     def call_seconds(self, profile):
@@ -320,15 +453,17 @@ class GatewayHandler(Handler):
             self.reply(200, {"timeoutSeconds": profile["timeoutSeconds"]})
 
     def do_POST(self):
+        self.forwarded = False
         # Authenticate before revealing benchmark state or taking the slot.
+        # Each refusal here is logged and named (refused).
         if not _authorized(self):
-            self.reply(401, {"error": {"message": "authentication required"}})
+            self.reply(401, {"error": {"message": "authentication required"}}, self.refused("unauthorized"))
             return
         if self.server.profile is None:
-            self.reply(503, {"error": {"message": "model gateway benchmarking"}})
+            self.reply(503, {"error": {"message": "model gateway benchmarking"}}, self.refused("benchmarking"))
             return
         if not self.server.model_slot.acquire(blocking=False):
-            self.reply(429, {"error": {"message": "completion gateway busy"}})
+            self.reply(429, {"error": {"message": "completion gateway busy"}}, self.refused("busy"))
             return
         try:
             super().do_POST()
