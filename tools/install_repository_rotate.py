@@ -636,6 +636,9 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
         raise Refused('Invalid drain bounds')
     uid = cluster_uid(adapter)
     live = live_binding(adapter, uid)
+    # The live annotation, not only the local record: a rotation from an
+    # unbound installation would re-serve a repository (#1757 S5).
+    refuse_unbound_cluster({'metadata': {'annotations': live['annotations']}})
     source = repository(live['policy']['repository'])
     home = home_of(adapter, source)
     if restore:
@@ -849,6 +852,9 @@ def phase_validate(adapter, intent, context):
     uid = cluster_uid(adapter)
     if uid != plan_['clusterUID']:
         raise Refused('Cluster identity changed since the plan')
+    # Again before the first GitHub write (the ruleset here, the credentials
+    # in phase 3), also on --resume: unbound since the plan is refused.
+    refuse_unbound_cluster(read_resource(adapter, 'configmap', AUTHORITY), intent)
     if plan_.get('restore'):
         # The home manifest is the recorded one, written from the binding
         # the plan named (unchanged since).
@@ -1711,15 +1717,34 @@ def binding_state_annotation(resource):
     return value
 
 
+def connect_rotation(rotation):
+    """Whether rotation (a Rotation, an intent, or None) is a repository
+    connect's: its plan says connect: true. The marker is an unkeyed local
+    plan digest (#1757 S7 binds it to in-cluster authority)."""
+    intent = getattr(rotation, 'intent', rotation)
+    return isinstance(intent, dict) and isinstance(intent.get('plan'), dict) and intent['plan'].get('connect') is True
+
+
 def refuse_unbound_cluster(resource, rotation=None):
     """The in-cluster layer of the unbound gate: the authority ConfigMap
     (kubectl JSON, or None before the first install) of an unbound
-    installation refuses an installer run that is not a connect's
-    (rotation, under --rotation-intent), even when the local state that
+    installation refuses every installer run but a connect's (a rotation
+    whose plan says connect: true), even when the local state that
     refuse_unbound reads is lost."""
-    if binding_state_annotation(resource) == 'unbound' and rotation is None:
+    if binding_state_annotation(resource) == 'unbound' and not connect_rotation(rotation):
         raise Refused('The cluster\'s authority ConfigMap records the installation unbound (' + BINDING_STATE_ANNOTATION
                       + '=unbound): an installer run would serve a repository again; ' + UNBOUND_WAY_OUT)
+
+
+def refuse_unbound_live(run, kubectl, rotation=None):
+    """refuse_unbound_cluster over the live authority ConfigMap, for the
+    writers that render the chart outside install.py local (runtime-upgrade,
+    initial-runtime, prepare, local --configure-prepared). A read error
+    (RBAC, API, invalid JSON) raises: the gate fails closed."""
+    import install
+    result = run(kubectl + ['get', 'configmap', AUTHORITY, '-n', install.NAMESPACE, '--ignore-not-found', '-o', 'json'],
+                 capture_output=True)
+    refuse_unbound_cluster(json.loads(result.stdout) if result.stdout.strip() else None, rotation)
 
 
 def refuse_other_repository(state, repository_):
@@ -1747,6 +1772,21 @@ def writing_gate(state, stack):
     refuse_interrupted(state)
 
 
+def positional(argv):
+    """The first positional argument of a runtime-upgrade argv, wherever the
+    options stand: every runtime-upgrade option takes a value (--cluster X or
+    --cluster=X). None when there is none."""
+    value = False
+    for token in argv:
+        if value:
+            value = False
+        elif token.startswith('-'):
+            value = '=' not in token
+        else:
+            return token
+    return None
+
+
 def front_gate(argv, stack, command=None):
     """install.py's gate for the WRITES commands with their own front door:
     their required --cluster names the installation. Without one (the
@@ -1767,7 +1807,7 @@ def front_gate(argv, stack, command=None):
     if state.is_dir():
         writing_gate(state, stack)
         if command is not None:
-            if command == 'runtime-upgrade' and argv and argv[0].endswith('status'):
+            if command == 'runtime-upgrade' and (positional(argv) or '').endswith('status'):
                 command = 'runtime-upgrade status'
             refuse_unbound(state, command)
 

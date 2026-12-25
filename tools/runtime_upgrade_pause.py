@@ -234,10 +234,10 @@ def main(argv=None):
         raise ValueError('Approval files are accepted only by explicit reapprove')
     if not re.fullmatch('[a-z][a-z0-9-]{0,35}',args.cluster):raise ValueError('Selected original local cluster required')
     state=Path(os.environ.get('XDG_STATE_HOME',Path.home()/'.local/state'))/'ai-sdlc'/args.cluster
+    import install_repository_rotate
     if not args.command.endswith('status'):
         # An unbound installation cannot runtime-upgrade in v1.1 (#1757 S5);
         # install.py's front gate refuses it too, before dispatch.
-        import install_repository_rotate
         install_repository_rotate.refuse_unbound(state,'runtime-upgrade')
     release_target_install.private_directory(state)
     with ExitStack() as stack:
@@ -245,6 +245,10 @@ def main(argv=None):
         provider=platform.select_provider(args.provider,state,args.cluster)
         binaries=install.tools(Path(os.environ.get('XDG_CACHE_HOME',Path.home()/'.cache'))/'ai-sdlc/tools')
         kubectl=[binaries['kubectl'],'--kubeconfig',str(state/'kubeconfig'),'--context','kind-'+args.cluster,'--request-timeout=10s']
+        if not args.command.endswith('status'):
+            # The in-cluster layer too (#1757 S5): holds when the local
+            # state is lost.
+            install_repository_rotate.refuse_unbound_live(install.run,kubectl)
         config=prepared_configuration.Configuration(install.run,kubectl,binaries,provider,args.cluster,state,{})
         plan=None
         if args.command=='pause':

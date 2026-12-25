@@ -240,5 +240,10 @@ def main(argv):
         platform.lock_state(state,stack);provider=platform.select_provider(args.provider,state,args.cluster)
         binaries=install.tools(Path(os.environ.get('XDG_CACHE_HOME',Path.home()/'.cache'))/'ai-sdlc/tools')
         kubectl=[binaries['kubectl'],'--kubeconfig',str(state/'kubeconfig'),'--context','kind-'+args.cluster,'--request-timeout=10s']
+        if args.command=='activate':
+            # An unbound installation (#1757 S5) serves no repository: the
+            # live authority annotation refuses, whatever the local state.
+            import install_repository_rotate
+            install_repository_rotate.refuse_unbound_live(install.run,kubectl)
         config=prepared_configuration.Configuration(install.run,kubectl,binaries,provider,args.cluster,state,{})
         print(json.dumps(Activation(config).activate(args.command=='status'),indent=2));return 0

@@ -166,13 +166,18 @@ class LocalLayerTests(unittest.TestCase):
             state = install.state_dir('rot')
             own(state)
             unbound(state)
-            for command, argv in (('runtime-upgrade', ['pause', '--cluster', 'rot']), ('initial-runtime', ['--cluster', 'rot']),
+            for command, argv in (('runtime-upgrade', ['pause', '--cluster', 'rot']), ('runtime-upgrade', ['--cluster', 'rot', 'pause']),
+                                  # A status-named option value is not the subcommand.
+                                  ('runtime-upgrade', ['--cluster', 'rot', '--provider', 'status', 'pause']), ('runtime-upgrade', ['--cluster', 'rot']),
+                                  ('initial-runtime', ['--cluster', 'rot']),
                                   ('supply-chain', ['--cluster', 'rot'])):
                 with self.subTest(command=command), contextlib.ExitStack() as stack, \
                         self.assertRaisesRegex(rotation.Refused, 'unbound.*' + WAY_OUT):
                     rotation.front_gate(argv, stack, command)
             for command, argv in (('uninstall', ['--cluster', 'rot']), ('runtime-upgrade', ['status', '--cluster', 'rot']),
-                                  ('runtime-upgrade', ['backup-status', '--cluster', 'rot'])):
+                                  ('runtime-upgrade', ['backup-status', '--cluster', 'rot']),
+                                  ('runtime-upgrade', ['--cluster', 'rot', 'status']),
+                                  ('runtime-upgrade', ['--cluster=rot', '--provider', 'podman', 'diagnostic-status'])):
                 with self.subTest(command=command, argv=argv), contextlib.ExitStack() as stack:
                     rotation.front_gate(argv, stack, command)
 
@@ -225,9 +230,66 @@ class ClusterLayerTests(unittest.TestCase):
         rotation.refuse_unbound_cluster(authority('bound'))
         with self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound.*' + WAY_OUT):
             rotation.refuse_unbound_cluster(authority('unbound'))
-        rotation.refuse_unbound_cluster(authority('unbound'), rotation=object())
+        # Only a connect's rotation passes; any other rotation is refused
+        # (the local record may be lost, so this layer cannot rely on it).
+        for intent in (object(), {'plan': {'target': HOME}}, {'plan': {'connect': False}}, {'plan': {'connect': 'true'}},
+                       {'plan': None}, SimpleNamespace(intent={'plan': {'target': HOME}})):
+            with self.subTest(intent=intent), self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+                rotation.refuse_unbound_cluster(authority('unbound'), rotation=intent)
+        rotation.refuse_unbound_cluster(authority('unbound'), rotation={'plan': {'connect': True}})
+        rotation.refuse_unbound_cluster(authority('unbound'), rotation=SimpleNamespace(intent={'plan': {'connect': True}}))
         with self.assertRaisesRegex(rotation.Refused, 'Invalid ai-sdlc.io/binding-state annotation'):
             rotation.refuse_unbound_cluster(authority('Unbound'))
+
+    def test_the_live_read_fails_closed(self):
+        import subprocess
+        calls = []
+
+        def answer(stdout=None, error=None):
+            def run(args, **kwargs):
+                calls.append(args)
+                if error is not None:
+                    raise error
+                return SimpleNamespace(stdout=stdout, returncode=0)
+            return run
+        rotation.refuse_unbound_live(answer(''), ['kubectl'])
+        rotation.refuse_unbound_live(answer(json.dumps(authority('bound'))), ['kubectl'])
+        self.assertEqual(calls[-1], ['kubectl', 'get', 'configmap', 'ai-sdlc-authority', '-n', install.NAMESPACE,
+                                     '--ignore-not-found', '-o', 'json'])
+        with self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+            rotation.refuse_unbound_live(answer(json.dumps(authority('unbound'))), ['kubectl'])
+        rotation.refuse_unbound_live(answer(json.dumps(authority('unbound'))), ['kubectl'], {'plan': {'connect': True}})
+        # RBAC or API failure, or an unreadable answer: refused, not passed.
+        with self.assertRaises(subprocess.CalledProcessError):
+            rotation.refuse_unbound_live(answer(error=subprocess.CalledProcessError(1, ['kubectl'], stderr='Forbidden')),
+                                         ['kubectl'])
+        with self.assertRaises(ValueError):
+            rotation.refuse_unbound_live(answer('{not json'), ['kubectl'])
+
+    def test_install_local_fails_closed_when_the_annotation_cannot_be_read(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'ai-sdlc' / 'rot'
+            own(state)
+            calls = []
+            runner = self.cluster_runner(state, None, calls)
+
+            def forbidden(args, **kwargs):
+                words = [str(a) for a in args]
+                if words[0] == 'kubectl' and 'ai-sdlc-authority' in words:
+                    calls.append(words)
+                    raise subprocess.CalledProcessError(1, words, stderr='Forbidden')
+                return runner(args, **kwargs)
+            argv = ['sandbox', '--cluster', 'rot', '--provider', 'podman', '--repository', PARKED, '--profile', 'maintenance']
+            with patch.dict(os.environ, {'XDG_STATE_HOME': directory}), \
+                 patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}), \
+                 patch.object(install.shutil, 'which', return_value='/usr/bin/podman'), \
+                 patch.object(install, 'run', side_effect=forbidden):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    install.main(argv)
+            # The early read itself refused: nothing ran after it.
+            self.assertIn('ai-sdlc-authority', calls[-1])
+            self.assertEqual(sum('ai-sdlc-authority' in c for c in calls), 1, calls)
 
     @staticmethod
     def cluster_runner(state, configmap, calls):
@@ -282,6 +344,115 @@ class ClusterLayerTests(unittest.TestCase):
         import openshift_installer_identity as identity
         self.assertTrue(identity.covers('', 'configmaps', 'get', name='ai-sdlc-authority',
                                         namespace=identity.RUNTIME_NAMESPACE))
+
+
+class OtherWritersTests(unittest.TestCase):
+    """The writers that render the chart outside install.py local check the
+    live annotation themselves, before any effect, with no local record."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.state = Path(self.directory.name) / 'ai-sdlc' / 'rot'
+        own(self.state)
+        self.calls = []
+        environment = patch.dict(os.environ, {'XDG_STATE_HOME': self.directory.name,
+                                              'XDG_CACHE_HOME': self.directory.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def run_unbound(self, args, **kwargs):
+        words = [str(a) for a in args]
+        self.calls.append(words)
+        if words[:1] == ['kubectl'] and words[words.index('get') + 1:words.index('get') + 3] == ['configmap', 'ai-sdlc-authority']:
+            return SimpleNamespace(stdout=json.dumps(authority('unbound')), returncode=0)
+        raise AssertionError('an effect past the unbound gate: ' + ' '.join(words[:4]))
+
+    def patches(self, module):
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}))
+        stack.enter_context(patch.object(install, 'run', side_effect=self.run_unbound))
+        if hasattr(module, 'platform'):
+            stack.enter_context(patch.object(module.platform, 'select_provider', return_value='podman'))
+        return stack
+
+    def assert_refused_before_any_effect(self):
+        self.assertTrue(self.calls)
+        self.assertTrue(all('ai-sdlc-authority' in c for c in self.calls), self.calls)
+
+    def test_runtime_upgrade_pause(self):
+        import runtime_upgrade_pause
+        with self.patches(runtime_upgrade_pause), self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+            runtime_upgrade_pause.main(['pause', '--cluster', 'rot'])
+        self.assert_refused_before_any_effect()
+
+    def test_initial_activation(self):
+        import initial_activation
+        with self.patches(initial_activation), self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+            initial_activation.main(['activate', '--cluster', 'rot'])
+        self.assert_refused_before_any_effect()
+
+    def test_bootstrap_prepare(self):
+        import bootstrap_prepare
+        with self.patches(bootstrap_prepare), patch.object(install, 'image_lock', return_value={}), \
+                patch.object(bootstrap_prepare, 'Preparation', side_effect=AssertionError('an effect')), \
+                self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+            bootstrap_prepare.main(['--cluster', 'rot', '--images', str(self.state / 'images.json')])
+        self.assert_refused_before_any_effect()
+
+    def test_local_configure_prepared(self):
+        import prepared_configuration
+        args = SimpleNamespace(cluster='rot', images=self.state / 'images.json')
+        with self.patches(prepared_configuration), \
+                patch.object(install, 'image_lock', side_effect=AssertionError('read past the gate')), \
+                self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+            prepared_configuration.install_prepared(args, self.state, {'kubectl': 'kubectl', 'helm': 'helm'}, 'podman', {})
+        self.assert_refused_before_any_effect()
+
+
+class LostLocalStateRotationTests(unittest.TestCase):
+    """openshift down --forget-state drops the served record and leaves the
+    cluster parked; a later rotation must not re-serve a repository."""
+
+    def test_the_plan_refuses_an_annotated_unbound_cluster(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            own(state)
+            adapter = SimpleNamespace(state=state, platform='podman', options={}, cluster='rot')
+            live = {'policy': {'repository': PARKED}, 'policyJSON': '{}',
+                    'annotations': {rotation.BINDING_STATE_ANNOTATION: 'unbound'}}
+            with patch.object(rotation, 'cluster_uid', return_value=UID), \
+                    patch.object(rotation, 'live_binding', return_value=live), \
+                    patch.object(rotation, 'home_of', side_effect=AssertionError('planned past the gate')):
+                with self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+                    rotation.plan(adapter, HOME, '/x')
+                args = SimpleNamespace(abandon=False, restore=False, project_manifest='/x', to=HOME, confirm=None, plan=True,
+                                       resume=False, park_awaiting_merge=False, drain_timeout=600)
+                # No served record, so the local layer passes; the live one
+                # refuses through the command itself.
+                self.assertIsNone(rotation.unbound_record(state))
+                with patch.object(rotation, 'check_account', side_effect=AssertionError('a GitHub call')), \
+                        self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+                    rotation.run_from_args(adapter, args)
+
+    def test_validate_refuses_before_any_github_write_also_on_resume(self):
+        adapter = SimpleNamespace(state=Path('/nowhere'), platform='podman', options={})
+        for plan in ({'target': HOME, 'home': HOME, 'clusterUID': UID},
+                     {'target': HOME, 'home': HOME, 'clusterUID': UID, 'connect': False}):
+            intent = {'plan': plan}
+            with self.subTest(plan=plan), patch.object(rotation, 'cluster_uid', return_value=UID), \
+                    patch.object(rotation, 'read_resource', return_value=authority('unbound')), \
+                    patch.object(rotation, 'check_account', side_effect=AssertionError('a GitHub call')), \
+                    patch.object(rotation.project_install, 'load', side_effect=AssertionError('validated past the gate')):
+                with self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+                    rotation.phase_validate(adapter, intent, None)
+        # A connect's intent passes this gate (and goes on validating).
+        with patch.object(rotation, 'cluster_uid', return_value=UID), \
+                patch.object(rotation, 'read_resource', return_value=authority('unbound')), \
+                patch.object(rotation.project_install, 'load', side_effect=AssertionError('validated past the gate')):
+            with self.assertRaisesRegex(AssertionError, 'validated past the gate'):
+                rotation.phase_validate(adapter, {'plan': {'target': HOME, 'home': HOME, 'clusterUID': UID, 'connect': True,
+                                                           'manifest': {'path': '/x'}}}, None)
 
 
 class StatusTests(unittest.TestCase):
