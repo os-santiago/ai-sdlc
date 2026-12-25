@@ -2079,6 +2079,12 @@ class UnboundChartTests(unittest.TestCase):
         env = console['spec']['template']['spec']['containers'][0]['env']
         return next(e['value'] for e in env if e['name'] == 'AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY')
 
+    @staticmethod
+    def unbound_signal(docs):
+        console = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-flow-console')
+        env = console['spec']['template']['spec']['containers'][0]['env']
+        return [e['value'] for e in env if e['name'] == 'AI_SDLC_FLOW_CONSOLE_UNBOUND']
+
     def test_unbound_scales_intake_and_delivery_to_zero_and_keeps_postgres_and_console(self):
         values = self.frozen(dict(ChartTests().build_values(), console={'enabled': True}))
         bound, unbound = self.docs(values, False), self.docs(values, True)
@@ -2091,16 +2097,20 @@ class UnboundChartTests(unittest.TestCase):
         self.assertTrue(all(n == 1 for n in before.values()), before)
         self.assertEqual({name: n for name, n in after.items() if name not in kept}, {name: 0 for name in after if name not in kept})
         self.assertEqual({name: after[name] for name in kept}, {name: 1 for name in kept})
-        # Only the replica counts and the console's bound repository differ.
+        # Only the replica counts and the console's binding differ: the
+        # explicit unbound signal, so the page tells unbound from unknown.
         self.assertEqual(self.bound_repository(bound), 'os-santiago/saferus')
         self.assertEqual(self.bound_repository(unbound), '')
+        self.assertEqual((self.unbound_signal(bound), self.unbound_signal(unbound)), ([], ['true']))
         def strip(docs):
             docs = copy.deepcopy(docs)
             for d in docs:
                 if d['kind'] in ('Deployment', 'StatefulSet'):
                     d['spec'].pop('replicas')
                 if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-flow-console':
-                    for e in d['spec']['template']['spec']['containers'][0]['env']:
+                    container = d['spec']['template']['spec']['containers'][0]
+                    container['env'] = [e for e in container['env'] if e['name'] != 'AI_SDLC_FLOW_CONSOLE_UNBOUND']
+                    for e in container['env']:
                         if e['name'] == 'AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY':
                             e['value'] = None
             return docs

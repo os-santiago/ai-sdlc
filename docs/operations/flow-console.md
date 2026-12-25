@@ -1647,9 +1647,13 @@ verification looked like a 6-second step (see
   a policy freeze) are not journal rows and are not shown as events.
 - The status line names an unbound installation (issue #1757). The chart
   passes `AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY` (`-bound-repository`): the
-  authority policy's repository, or empty when `runtime.unbound` is set. In
-  journal mode an empty value is shown as "no bound repository". The status
-  carries it as `boundRepository`. The console does not filter or scope
+  authority policy's repository (any name the policy admits, such as
+  `example/.github`), or empty when `runtime.unbound` is set, and then also
+  `AI_SDLC_FLOW_CONSOLE_UNBOUND=true` (`-unbound`). In journal mode only that
+  explicit signal is shown as "no bound repository"; an empty repository
+  without it (an older chart) is an unknown binding and shows nothing. The
+  status carries them as `boundRepository` and `unbound`; an unbound console
+  naming a repository refuses to start. The console does not filter or scope
   anything by it; that is #1647.
 - Repair, build, provenance, promotion and deployment stages are not derived
   yet; their journals can be added to the contract as new stages.

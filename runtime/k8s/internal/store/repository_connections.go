@@ -92,9 +92,18 @@ func (db *DB) maintenanceTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	})
 }
 
+// insertRepositoryConnection records one connection row. Its at is strictly
+// after every recorded row's, whatever the clock says: the table's order
+// ("ORDER BY at DESC,id DESC", newestServedRecord and the inspection) is the
+// order the records were written in, so a record is never hidden behind an
+// older one when the clock steps back. Every writer runs in a maintenance
+// transaction, which holds the maintenance advisory lock until it commits,
+// so the max read here cannot race another insert. The id is a random UUID
+// and the table is immutable, so at is the one monotonic key.
 func insertRepositoryConnection(ctx context.Context, tx *sql.Tx, c RepositoryConnection, state string) error {
-	result, err := tx.ExecContext(ctx, `INSERT INTO public.repository_connections(id,repository,state,authority_revision,project_sha256,intake_digest,actor,reason)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, NewID(), c.Repository, state, c.AuthorityRevision, c.ProjectSHA256, c.IntakeDigest, c.Actor, c.Reason)
+	result, err := tx.ExecContext(ctx, `INSERT INTO public.repository_connections(id,repository,state,authority_revision,project_sha256,intake_digest,actor,reason,at)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,GREATEST(clock_timestamp(),(SELECT max(at) FROM public.repository_connections)+interval '1 microsecond')`,
+		NewID(), c.Repository, state, c.AuthorityRevision, c.ProjectSHA256, c.IntakeDigest, c.Actor, c.Reason)
 	if err != nil {
 		return ErrRepositoryConnection
 	}

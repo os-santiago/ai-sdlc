@@ -1644,9 +1644,10 @@
     if (!s.healthy && s.problem === 'journal-connecting') return setSource(t('src.connecting', { source }), 'down');
     if (!s.healthy) return setSource(t('src.unavailable', { source }) + gap, 'down');
     const when = s.observedAt ? t('src.read', { t: fmtClock(Date.parse(s.observedAt), true) }) : '';
-    // Journal mode names an unbound installation (issue #1757): the chart
-    // passes no bound repository.
-    const unbound = s.source === 'journal' && !s.boundRepository ? t('src.unbound') : '';
+    // Journal mode names an unbound installation (issue #1757) only on the
+    // chart's explicit signal; an absent binding (an older chart) is unknown
+    // and shows nothing.
+    const unbound = s.source === 'journal' && s.unbound ? t('src.unbound') : '';
     setSource(t('src.live', { source }) + (s.problem === 'window-truncated' ? t('src.truncated') : s.problem === 'journal-partial' ? t('src.partial') : '') + unbound + when + gap, gap ? 'down' : 'live');
   }
   let stream = null, cursor = '', retryDelay = 1000;

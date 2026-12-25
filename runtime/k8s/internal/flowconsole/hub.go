@@ -2,10 +2,10 @@ package flowconsole
 
 import (
 	"maps"
-	"regexp"
 	"sync"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
 )
 
@@ -29,19 +29,28 @@ type Status struct {
 	Window     string    `json:"window,omitempty"`
 	// BoundRepository is the repository the installation serves (issue
 	// #1757), as the chart passes it: the authority policy's repository, or
-	// empty when the installation is unbound. The page shows an empty one
-	// in journal mode as "no bound repository". The console scopes nothing
-	// by it (#1647).
+	// empty when the installation is unbound. The console scopes nothing by
+	// it (#1647).
 	BoundRepository string `json:"boundRepository,omitempty"`
+	// Unbound is set only on the explicit signal (the chart's
+	// runtime.unbound): the page then shows "no bound repository". An empty
+	// BoundRepository alone (an older chart, or a console started without
+	// the setting) is an unknown binding and shows nothing.
+	Unbound bool `json:"unbound,omitempty"`
 }
 
-// boundRepository is the repository grammar the store admits.
-var boundRepository = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+// ValidBinding reports whether a bound repository and the explicit unbound
+// signal agree: an unbound installation names no repository.
+func ValidBinding(repository string, unbound bool) bool {
+	return ValidBoundRepository(repository) && !(unbound && repository != "")
+}
 
 // ValidBoundRepository reports whether raw is empty (no bound repository)
-// or one owner/name repository.
+// or one owner/name repository the authority policy admits: the chart passes
+// the policy's repository, so the console accepts exactly what the policy
+// does (authority.ValidRepository), example/.github included.
 func ValidBoundRepository(raw string) bool {
-	return raw == "" || boundRepository.MatchString(raw)
+	return raw == "" || authority.ValidRepository(raw)
 }
 
 // ProblemConnecting is the status problem while the console has not yet
@@ -60,6 +69,7 @@ type Hub struct {
 	seen        map[string]time.Time
 	status      Status
 	bound       string // Status.BoundRepository, kept across SetStatus
+	unbound     bool   // Status.Unbound, kept across SetStatus
 	partial     bool
 	evicted     uint64 // highest cursor dropped by the capacity bound
 	subscribers map[chan struct{}]struct{}
@@ -232,25 +242,25 @@ func (h *Hub) Forget(cutoff time.Time, current map[string]bool) {
 	}
 }
 
-// SetBoundRepository sets the repository every later status names
-// (Status.BoundRepository) and wakes subscribers when it changes. The
-// source's own status updates never change it.
-func (h *Hub) SetBoundRepository(repository string) {
+// SetBinding sets the binding every later status names
+// (Status.BoundRepository and Status.Unbound) and wakes subscribers when it
+// changes. The source's own status updates never change it.
+func (h *Hub) SetBinding(repository string, unbound bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.bound = repository
-	if h.status.BoundRepository != repository {
-		h.status.BoundRepository = repository
+	h.bound, h.unbound = repository, unbound
+	if h.status.BoundRepository != repository || h.status.Unbound != unbound {
+		h.status.BoundRepository, h.status.Unbound = repository, unbound
 		h.notify()
 	}
 }
 
 // SetStatus records the source state and wakes subscribers when it changes.
-// The bound repository is the hub's (SetBoundRepository), whatever s names.
+// The binding is the hub's (SetBinding), whatever s names.
 func (h *Hub) SetStatus(s Status) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	s.BoundRepository = h.bound
+	s.BoundRepository, s.Unbound = h.bound, h.unbound
 	changed := s.Healthy != h.status.Healthy || s.Problem != h.status.Problem || s.Truncated != h.status.Truncated
 	h.status = s
 	if changed {

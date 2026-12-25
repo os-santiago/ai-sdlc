@@ -239,3 +239,52 @@ func TestDisconnectAfterUnbind(t *testing.T) {
 		t.Fatal("the newly connected repository did not unbind", err)
 	}
 }
+
+// The order of the connection records is the order they were written in,
+// not the clock's (a step back, or two records in one clock tick): a
+// connected record dated in the future stands for a clock that has since
+// stepped back. The unbind still records the newest row, the inspection
+// reads unbound, a second unbind is refused, and every later record (a
+// connection, a disconnect) is newer than the one before it.
+func TestConnectionRecordsKeepTheirWriteOrderWhenTheClockStepsBack(t *testing.T) {
+	admin := testDB(t)
+	ctx := context.Background()
+	rebound(t, admin)
+	f := newQuiescenceFixture(t, admin)
+	other := newQuiescenceFixture(t, admin)
+	c := quiescenceConnection(f.repository)
+	if _, err := admin.Pool.Exec(`INSERT INTO repository_connections(id,repository,state,authority_revision,project_sha256,intake_digest,actor,reason,at)
+ VALUES($1,$2,'connected',$3,$4,$5,$6,$7,clock_timestamp()+interval '1 hour')`, NewID(), c.Repository, c.AuthorityRevision, c.ProjectSHA256,
+		c.IntakeDigest, c.Actor, c.Reason); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.UnbindRepository(ctx, frozenConnection(f.repository)); err != nil {
+		t.Fatal("the unbind was refused", err)
+	}
+	if repository, state, _ := newestConnection(t, admin); repository != f.repository || state != RepositoryUnbound {
+		t.Fatal("the unbound record is hidden behind an older one", repository, state)
+	}
+	if bound(t, admin, f.repository) {
+		t.Fatal("an unbound installation reads bound after the clock stepped back")
+	}
+	if _, err := admin.UnbindRepository(ctx, frozenConnection(f.repository)); !errors.Is(err, ErrRepositoryNotBound) {
+		t.Fatal("a second unbind was admitted", err)
+	}
+	// Two records in quick succession, both behind the future-dated one.
+	for _, repository := range []string{other.repository, f.repository} {
+		if err := admin.RecordRepositoryConnection(ctx, quiescenceConnection(repository)); err != nil {
+			t.Fatal(err)
+		}
+		if newest, state, _ := newestConnection(t, admin); newest != repository || state != RepositoryConnected {
+			t.Fatal("a connection is hidden behind an older record", newest, state)
+		}
+	}
+	if !bound(t, admin, f.repository) {
+		t.Fatal("a connection after an unbind reads unbound")
+	}
+	var ordered bool
+	if err := admin.Pool.QueryRow(`SELECT bool_and(at > previous) FROM (SELECT at,lag(at) OVER (ORDER BY at,id) AS previous FROM repository_connections) r WHERE previous IS NOT NULL`).
+		Scan(&ordered); err != nil || !ordered {
+		t.Fatal("two connection records share a timestamp", ordered, err)
+	}
+}

@@ -880,7 +880,10 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
     to be frozen; otherwise rendering fails. It renders the intake, every delivery Deployment and the delivery
     controller with 0 replicas. PostgreSQL, the flow console and the shared dependency proxy and repository
     manager keep running. The flow console receives `AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY` (the policy's
-    repository, or empty when unbound) and shows "no bound repository" when it is empty.
+    repository, or empty when unbound) and, only when unbound, `AI_SDLC_FLOW_CONSOLE_UNBOUND=true`. It shows "no
+    bound repository" only on that explicit signal; an empty repository alone (an older chart) shows nothing.
+  - Connection records keep their write order: each insert's `at` is strictly after every recorded row's, under
+    the maintenance advisory lock every writer holds, so a clock step back never hides a newer record.
 
 ### 6.8 Repository allowlist store (#1757 S1)
 

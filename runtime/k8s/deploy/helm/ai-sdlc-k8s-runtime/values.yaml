@@ -40,7 +40,9 @@ runtime:
   # policy stays in place and must be frozen (inner, and outer with build);
   # the intake and every delivery Deployment render 0 replicas, while
   # PostgreSQL and the flow console keep running. Only the installer's
-  # repository disconnect sets it, after the migrator's unbind-repository.
+  # repository disconnect sets it: it renders unbound=true first, waits until
+  # no intake or delivery pod runs, and only then runs the migrator's
+  # unbind-repository (store.UnbindRepository's precondition).
   unbound: false
 candidate:
   credentialRevision: ""

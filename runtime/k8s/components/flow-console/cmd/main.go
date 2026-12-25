@@ -57,7 +57,8 @@ func run() error {
 	replay := flag.Int("replay", 5000, "events replayed to a new browser before live updates")
 	outer := flag.Bool("outer-loop", os.Getenv("AI_SDLC_FLOW_CONSOLE_OUTER_LOOP") == "true", "count the delivery milestones after merged (built, released, deployed, production-verified) in the progress bars")
 	production := flag.String("production-url", os.Getenv("AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL"), "production address linked from the flow view (absolute http or https URL); empty shows none")
-	bound := flag.String("bound-repository", os.Getenv("AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY"), "repository the installation serves (owner/name); empty shows no bound repository in journal mode")
+	bound := flag.String("bound-repository", os.Getenv("AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY"), "repository the installation serves (owner/name); empty when unknown or unbound")
+	unbound := flag.Bool("unbound", os.Getenv("AI_SDLC_FLOW_CONSOLE_UNBOUND") == "true", "the installation is unbound (serves no repository): journal mode shows no bound repository")
 	synthetic := flag.Int("fixture-synthetic", 0, "instead of a fixture file, generate this many synthetic work items over the last day (UI load testing)")
 	flag.Parse()
 	if v := os.Getenv("AI_SDLC_FLOW_CONSOLE_LIMIT"); v != "" {
@@ -75,6 +76,9 @@ func run() error {
 	}
 	if !flowconsole.ValidBoundRepository(*bound) {
 		return errors.New("invalid bound repository: use owner/name or empty")
+	}
+	if !flowconsole.ValidBinding(*bound, *unbound) {
+		return errors.New("an unbound installation names no bound repository")
 	}
 	databaseURL := os.Getenv("DATABASE_URL")
 	if *synthetic < 0 || *synthetic > 5000 {
@@ -121,7 +125,7 @@ func run() error {
 		// PostgreSQL and its role are ready), readiness stays false and the
 		// page says it is waiting. Only a wrong database identity is fatal.
 		hub = flowconsole.NewHub(*capacity, "journal")
-		hub.SetBoundRepository(*bound)
+		hub.SetBinding(*bound, *unbound)
 		hub.SetStatus(flowconsole.Status{Source: "journal", Problem: flowconsole.ProblemConnecting, Window: window.String()})
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
