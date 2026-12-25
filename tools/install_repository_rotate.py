@@ -90,7 +90,16 @@ ROTATION_ANNOTATION = 'ai-sdlc.io/repository-rotation'
 CONNECTION_VERSION = 'ai-sdlc.repository-connection/v1'
 DISCONNECT_VERSION = 'ai-sdlc.repository-disconnect/v1'
 BINDING_INSPECTION_VERSION = 'ai-sdlc.repository-binding-inspection/v1'
-SERVED_VERSION = 'ai-sdlc.repository-served/v1'
+# The served record (#1644). v2 (#1757 S5) adds the binding state: bound
+# (serving repository) or unbound (parked on repository, serving none). v1
+# records are still read, as bound.
+SERVED_VERSION = 'ai-sdlc.repository-served/v2'
+SERVED_VERSION_V1 = 'ai-sdlc.repository-served/v1'
+SERVED_STATES = ('bound', 'unbound')
+# The authority ConfigMap annotation of an unbound installation (#1757): the
+# in-cluster layer of the unbound gate, which holds when the local state is
+# lost. Written by repository disconnect (S6), removed by repository connect.
+BINDING_STATE_ANNOTATION = 'ai-sdlc.io/binding-state'
 STATUS_VERSION = 'ai-sdlc.repository-status/v1'
 MAX_STATUS_ROTATIONS = 10
 # The stranding reasons a rotation can cause (a configuration the
@@ -1325,9 +1334,7 @@ def execute(adapter, intent, context=None):
     # What the installation serves now, for the installer's early refusal of
     # a run for another repository (local_gate).
     # Bound to the cluster: a recreated cluster (a new UID) ignores it.
-    write_state(Path(adapter.state) / SERVED, {'version': SERVED_VERSION, 'repository': intent['plan']['target'],
-                                                'planDigest': intent['planDigest'],
-                                                'clusterUID': intent['plan']['clusterUID']})
+    write_served(adapter.state, intent['plan']['target'], intent['planDigest'], intent['plan']['clusterUID'])
     os.unlink(Path(adapter.state) / INTENT)
     result = {'version': VERSION, 'rotated': True, 'source': intent['plan']['source']['repository'],
               'target': intent['plan']['target'], 'planDigest': intent['planDigest'],
@@ -1622,27 +1629,97 @@ def owned_cluster_uids(state):
     return uids
 
 
+def write_served(state, repository_, plan_digest, cluster_uid, binding_state='bound'):
+    """Record what the installation serves (v2): bound to repository_, or
+    unbound and parked on it. Bound to the cluster: a recreated cluster (a
+    new UID) ignores it."""
+    if binding_state not in SERVED_STATES:
+        raise Refused('Invalid binding state: ' + str(binding_state))
+    write_state(Path(state) / SERVED, {'version': SERVED_VERSION, 'state': binding_state, 'repository': repository_,
+                                       'planDigest': plan_digest, 'clusterUID': cluster_uid})
+
+
 def served_record(state):
-    """The served repository record (validated) or None."""
+    """The served repository record (validated) or None. A v1 record (no
+    binding state) reads as bound."""
     record = read_state(Path(state) / SERVED)
     if record is None:
         return None
-    if (not isinstance(record, dict) or set(record) != {'version', 'repository', 'planDigest', 'clusterUID'}
-            or record['version'] != SERVED_VERSION or not isinstance(record['clusterUID'], str)):
+    fields = {'version', 'repository', 'planDigest', 'clusterUID'}
+    if not isinstance(record, dict) or not isinstance(record.get('clusterUID'), str) or not (
+            (record.get('version') == SERVED_VERSION_V1 and set(record) == fields)
+            or (record.get('version') == SERVED_VERSION and set(record) == fields | {'state'}
+                and record['state'] in SERVED_STATES)):
         raise Refused('Invalid served repository record: ' + str(Path(state) / SERVED))
     repository(record['repository'])
-    return record
+    return dict(record, state=record.get('state', 'bound'))
 
 
 def served_repository(state):
     """The repository the last finished rotation left this cluster serving,
-    or None before any rotation. A record of another cluster (the cluster
-    was recreated, its ownership record removed or replaced) is stale: it
-    is ignored, because that cluster and its binding are gone."""
+    or None before any rotation or while unbound (unbound_record). A record
+    of another cluster (the cluster was recreated, its ownership record
+    removed or replaced) is stale: it is ignored, because that cluster and
+    its binding are gone."""
     record = served_record(state)
-    if record is None or record['clusterUID'] not in owned_cluster_uids(state):
+    if record is None or record['clusterUID'] not in owned_cluster_uids(state) or record['state'] != 'bound':
         return None
     return record['repository']
+
+
+def unbound_record(state):
+    """This cluster's served record when it is unbound (parked on its
+    repository, serving none), else None. A record of another cluster is
+    stale, as for served_repository."""
+    record = served_record(state)
+    if record is None or record['clusterUID'] not in owned_cluster_uids(state) or record['state'] != 'unbound':
+        return None
+    return record
+
+
+UNBOUND_WAY_OUT = ('connect it first: ./install.sh repository connect --to OWNER/NAME --project-manifest F, or '
+                   './install.sh repository connect --restore to serve the parked repository again')
+
+
+def refuse_unbound(state, command):
+    """The local layer of the unbound gate (#1757 S5): while the
+    installation is unbound, a command that would serve a repository again
+    (install.py COMMAND_EFFECTS WRITES outside install.UNBOUND_SAFE, openshift
+    up, repository rotate, eval's install phase) is refused before any
+    effect, with the way out. READS commands and the UNBOUND_SAFE ones
+    (uninstall, openshift down and bridge-sync, runtime-upgrade status) run.
+    The connect's own installer run passes through local_gate's
+    --rotation-intent branch instead."""
+    import install
+    if command in install.UNBOUND_SAFE or install.COMMAND_EFFECTS.get(command) == install.READS:
+        return
+    record = unbound_record(state)
+    if record is not None:
+        raise Refused('The installation is unbound (parked on ' + record['repository'] + ', serving no repository): '
+                      + command + ' is refused; ' + UNBOUND_WAY_OUT)
+
+
+def binding_state_annotation(resource):
+    """The binding state an authority ConfigMap (kubectl JSON, or None)
+    records in its annotation: 'unbound', or None (bound, as before #1757)."""
+    annotations = ((resource or {}).get('metadata') or {}).get('annotations') or {}
+    value = annotations.get(BINDING_STATE_ANNOTATION)
+    if value is None or value == 'bound':
+        return None
+    if value != 'unbound':
+        raise Refused('Invalid ' + BINDING_STATE_ANNOTATION + ' annotation on the authority ConfigMap')
+    return value
+
+
+def refuse_unbound_cluster(resource, rotation=None):
+    """The in-cluster layer of the unbound gate: the authority ConfigMap
+    (kubectl JSON, or None before the first install) of an unbound
+    installation refuses an installer run that is not a connect's
+    (rotation, under --rotation-intent), even when the local state that
+    refuse_unbound reads is lost."""
+    if binding_state_annotation(resource) == 'unbound' and rotation is None:
+        raise Refused('The cluster\'s authority ConfigMap records the installation unbound (' + BINDING_STATE_ANNOTATION
+                      + '=unbound): an installer run would serve a repository again; ' + UNBOUND_WAY_OUT)
 
 
 def refuse_other_repository(state, repository_):
@@ -1670,11 +1747,13 @@ def writing_gate(state, stack):
     refuse_interrupted(state)
 
 
-def front_gate(argv, stack):
+def front_gate(argv, stack, command=None):
     """install.py's gate for the WRITES commands with their own front door:
     their required --cluster names the installation. Without one (the
     command refuses it itself) or before the installation has state, there
-    is no rotation to protect."""
+    is no rotation to protect. command (install.py's) is checked against the
+    unbound gate (refuse_unbound); a runtime-upgrade status subcommand only
+    reads."""
     import install
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--cluster')
@@ -1687,6 +1766,10 @@ def front_gate(argv, stack):
         return
     if state.is_dir():
         writing_gate(state, stack)
+        if command is not None:
+            if command == 'runtime-upgrade' and argv and argv[0].endswith('status'):
+                command = 'runtime-upgrade status'
+            refuse_unbound(state, command)
 
 
 def local_gate(state, args, stack=None):
@@ -1703,6 +1786,7 @@ def local_gate(state, args, stack=None):
             if stack is None:
                 raise Refused('A command that changes the installation runs under the rotation gate')
             writing_gate(state, stack)
+            refuse_unbound(state, args.command)
             refuse_other_repository(state, getattr(args, 'repository', None))
         return None
     intent = read_intent(state)
@@ -1711,6 +1795,10 @@ def local_gate(state, args, stack=None):
     if (args.command != 'local' or intent is None or intent['planDigest'] != token
             or intent['phase'] not in ('identities', 'upgrade') or 'validate' not in intent['completed']):
         raise Refused('--rotation-intent is only for the installer run of an interrupted or running repository rotation')
+    if unbound_record(state) is not None and intent['plan'].get('connect') is not True:
+        # Only a connect (#1757 S7) serves a repository again from unbound.
+        raise Refused('The installation is unbound: only a repository connect\'s installer run serves a repository again; '
+                      + UNBOUND_WAY_OUT)
     validated = intent['completed']['validate']
     if (args.repository != intent['plan']['target'] or args.project_manifest is None
             or str(Path(args.project_manifest).resolve()) != validated['manifestPath']
@@ -1739,11 +1827,17 @@ def add_arguments(parser):
                         help='Seconds the drain waits for quiescence (1 to %d)' % repository_drain.MAX_TIMEOUT_SECONDS)
 
 
-def binding_summary(state, served=None):
+def binding_summary(state, served=None, authority=None):
     """What the installation's local state records about its repository
     binding (no cluster access): the served repository (as given, from the
     installed policy), the recorded home, an interrupted rotation, and the
-    newest finished rotations. Public names and digests only."""
+    newest finished rotations. Public names and digests only.
+
+    bound (#1757): false while the installation is unbound, by its local
+    served record or by the authority ConfigMap's binding-state annotation
+    (authority: the ConfigMap as read, when the caller has it); parkedOn is
+    then the repository it left (the record's, else the policy's) and served
+    is None, since nothing is served."""
     try:
         home = recorded_home(state)
     except Refused:
@@ -1767,7 +1861,19 @@ def binding_summary(state, served=None):
                           'target': record['plan'].get('target'), 'restore': bool(record['plan'].get('restore')),
                           'startedAt': record.get('startedAt'), 'finishedAt': record.get('finishedAt'),
                           'disconnected': (record.get('completed', {}).get('disconnect') or {}).get('repository')})
-    return {'served': served, 'home': home, 'interrupted': interrupted, 'rotations': rotations}
+    try:
+        parked = unbound_record(state)
+    except Refused:
+        parked = None
+    try:
+        annotated = binding_state_annotation(authority) == 'unbound'
+    except Refused:
+        annotated = True
+    if parked is not None or annotated:
+        return {'served': None, 'bound': False, 'parkedOn': parked['repository'] if parked is not None else served,
+                'home': home, 'interrupted': interrupted, 'rotations': rotations}
+    return {'served': served, 'bound': True, 'parkedOn': None, 'home': home, 'interrupted': interrupted,
+            'rotations': rotations}
 
 
 def repository_status(adapter):
@@ -1780,7 +1886,7 @@ def repository_status(adapter):
     live = live_binding(adapter, uid)
     served = repository(live['policy']['repository'])
     intake = (read_resource(adapter, 'configmap', INTAKE) or {}).get('data', {}).get('config.json', '')
-    summary = binding_summary(adapter.state, served)
+    summary = binding_summary(adapter.state, served, {'metadata': {'annotations': live['annotations']}})
     result = {'version': STATUS_VERSION, 'cluster': adapter.cluster, **summary,
               'policySHA256': text_digest(live['policyJSON']), 'projectSHA256': live['policy'].get('projectSHA256', ''),
               'intakeSHA256': text_digest(intake) if intake else '',
@@ -1800,6 +1906,8 @@ def run_from_args(adapter, args, context=None):
         if args.confirm is None:
             raise Refused('--abandon needs --confirm <the interrupted rotation\'s digest>')
         return abandon(adapter, args.confirm)
+    # A rotation serves its target: from unbound only a connect does (#1757).
+    refuse_unbound(adapter.state, 'repository rotate')
     if args.restore and args.project_manifest is not None:
         raise Refused('--restore takes no --project-manifest: it installs the recorded home manifest')
     if not args.restore and args.project_manifest is None:

@@ -826,6 +826,10 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
     if len(set(passwords.values())) != len(passwords):
         raise ValueError('Component database credentials must be distinct')
     current_policy = api.read_resource(kubectl, 'configmap', 'ai-sdlc-authority')
+    # The in-cluster unbound gate again (#1757 S5), on the read the
+    # identities are configured from: only a connect serves from unbound.
+    import install_repository_rotate
+    install_repository_rotate.refuse_unbound_cluster(current_policy, rotation)
     if current_policy is not None:
         if current_policy.get('metadata', {}).get('annotations', {}).get('ai-sdlc.io/cluster-uid') != cluster_uid:
             raise ValueError('Authority policy ownership does not match this installation')
@@ -1045,6 +1049,13 @@ COMMAND_EFFECTS = {
     'sandbox': WRITES,
 }
 
+# The WRITES commands that still run while the installation is unbound
+# (#1757 S5, install_repository_rotate.refuse_unbound): they never serve a
+# repository again. Every other WRITES command is refused while unbound, and
+# every READS command runs; openshift down and bridge-sync are the openshift
+# front door's, runtime-upgrade status its read-only subcommands.
+UNBOUND_SAFE = frozenset({'uninstall', 'openshift down', 'openshift bridge-sync', 'runtime-upgrade status'})
+
 
 def _main(argv, stack):
     selected = sys.argv[1:] if argv is None else argv
@@ -1053,7 +1064,7 @@ def _main(argv, stack):
         # required --cluster; the argparse ones are gated once their
         # configuration is resolved (local_gate below).
         import install_repository_rotate
-        install_repository_rotate.front_gate(selected[1:], stack)
+        install_repository_rotate.front_gate(selected[1:], stack, selected[0])
     if selected and selected[0] == 'runtime-upgrade':
         import runtime_upgrade_pause
         return runtime_upgrade_pause.main(selected[1:])
@@ -1897,6 +1908,14 @@ def _main(argv, stack):
         else:
             check_ownership(marker, args.cluster, provider, cluster_uid)
 
+    # The in-cluster layer of the unbound gate (#1757 S5), before any apply:
+    # the authority ConfigMap of an unbound installation refuses every
+    # changing run but a connect's (rotation), even when the local served
+    # record (local_gate) is lost. configure_identities checks it again.
+    if COMMAND_EFFECTS.get(args.command) == WRITES:
+        install_repository_rotate.refuse_unbound_cluster(read_resource(kubectl, 'configmap', 'ai-sdlc-authority'),
+                                                         rotation)
+
     # The derived production link, read on every install once the cluster is
     # known to be ours: the address changes when the cluster is recreated,
     # so a recorded URL would go stale. Read before any namespace, Secret or
@@ -2012,7 +2031,7 @@ def _main(argv, stack):
             served = json.loads(authority.get('data', {}).get('policy.json', '{}')).get('repository')
         except ValueError:
             served = None
-        print(json.dumps({'repository': install_repository_rotate.binding_summary(state, served)}, indent=2))
+        print(json.dumps({'repository': install_repository_rotate.binding_summary(state, served, authority)}, indent=2))
         if args.tekton_ci:
             observation = (tekton_ci_install.observe_openshift(run, kubectl) if openshift
                            else tekton_ci_install.observe(run, kubectl))

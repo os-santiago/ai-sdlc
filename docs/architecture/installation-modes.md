@@ -824,6 +824,27 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   cluster (the cluster was recreated, so its ownership record is gone or names another UID) is ignored with a
   note. Without a record there is no early refusal; `configure_identities`' scope check still refuses another
   repository than the installed policy's, later in the run.
+- **The unbound gate (#1757 S5):** the served record is `ai-sdlc.repository-served/v2`
+  (`{version, state, repository, planDigest, clusterUID}`, `state` `bound` or `unbound`); a v1 record (no `state`)
+  still reads as bound. While the record of the owned cluster says `unbound` (parked on `repository`, serving
+  none), every command that would serve a repository again is refused before any effect, with `repository connect
+  --to OWNER/NAME --project-manifest F` or `repository connect --restore` as the way out:
+  - Refused: every `COMMAND_EFFECTS` WRITES command not in `install.UNBOUND_SAFE` (`local`, `credentials`,
+    `sandbox`, `runtime-upgrade` and the other cluster writers; in `local_gate` and in the front gate), `openshift
+    up` (before and again inside its session lock), `repository rotate`, and the `eval` kit's cluster (install)
+    phase. `runtime_upgrade_pause` refuses itself when run directly.
+  - Allowed: every READS command, `uninstall`, `openshift down`, `openshift bridge-sync`, `runtime-upgrade
+    status|backup-status`, and the installer run of a connect: a `--rotation-intent` whose plan says `connect:
+    true` (a rotation intent without it is refused while unbound). A test keeps `UNBOUND_SAFE` to named commands.
+  - In-cluster layer, which holds when the local state is lost: early in `install.py local` (after the ownership
+    check, before any apply) every WRITES command reads the authority ConfigMap and refuses when it carries
+    `ai-sdlc.io/binding-state=unbound` and no connect rotation runs; `configure_identities` checks it again. Any
+    other value than `bound` or `unbound` is refused as invalid. The installer identity already reads that
+    ConfigMap (`InstallerIdentityContractTests`).
+  - `repository status`, `./install.sh status` and `openshift status` report `bound` and `parkedOn` (the parked
+    repository, from the record or, with the annotation alone, from the live policy).
+  - Nothing writes the unbound state yet: `repository disconnect` does (S6), and `repository connect` leaves it
+    (S7). Tests: `tools/test_install_unbound_gate.py`.
 - **Intents written before #1644:** their plan names no phases, or (the shape #1678 wrote) names the seven phases
   validate..verify for a rotation whose source is not the home repository (a current plan names the
   disconnect there). They resume with the phases their rotation needs
