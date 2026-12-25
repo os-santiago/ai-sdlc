@@ -1123,7 +1123,16 @@ forwarded or its caller leaves (issue #1747):
   upstream call still runs to its budget (which the broker's call-seconds
   header already bounds) and holds the model slot until it ends. Its answer
   is discarded and logs no second event, so its token counts are not
-  reported.
+  reported. The gateway sees the caller leave as end-of-file on its socket,
+  which a caller that only half-closes its side also produces: such a caller
+  still gets its answer, but the call is logged `abandoned`, without its
+  token counts. The broker's HTTP client never half-closes; it closes the
+  connection when it gives up on a call.
+
+Events are written one whole line at a time, so lines from concurrent calls
+never interleave. Evaluation batteries count `refused` events as no model
+call at all, and an `abandoned` call as a failed call without usage
+(`tools/evaluation/run_battery.py`).
 
 ```json
 {"event": "model-call", "outcome": "refused", "seconds": 0.0, "reason": "busy"}

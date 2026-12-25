@@ -945,7 +945,10 @@ class GatewayTests(unittest.TestCase):
         self.benchmarked()
         real = self.adapter.complete
         def slow(request, seconds=None, probe=False):
-            time.sleep(4 * model_gateway.ABANDON_POLL_SECONDS)
+            # A real delay: setUp patches time.sleep (the module's time is the
+            # global one), so it would return at once and the watcher would
+            # never poll during the call.
+            threading.Event().wait(4 * model_gateway.ABANDON_POLL_SECONDS)
             return real(request, seconds, probe)
         self.adapter.complete = slow
         out = io.StringIO()
@@ -985,6 +988,44 @@ class GatewayTests(unittest.TestCase):
         finally:
             a.close()
         self.assertIs(model_gateway.caller_left(a), True)
+
+    def test_caller_left_reads_a_high_descriptor(self):
+        # select() refuses descriptors from 1024 on; that must never read as
+        # a disconnect (a false abandoned event).
+        import resource, socket
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard <= 1500:
+            self.skipTest("descriptor limit too low")
+        if soft != resource.RLIM_INFINITY and soft <= 1500:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(4096, hard) if hard != resource.RLIM_INFINITY else 4096, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        a, b = socket.socketpair()
+        high = socket.socket(fileno=os.dup2(a.fileno(), 1500))
+        a.close()
+        try:
+            self.assertGreaterEqual(high.fileno(), 1024)
+            self.assertIs(model_gateway.caller_left(high), False)
+            b.sendall(b"x")
+            self.assertIsNone(model_gateway.caller_left(high))
+            self.assertEqual(high.recv(1), b"x")
+            b.close()
+            self.assertIs(model_gateway.caller_left(high), True)
+        finally:
+            high.close()
+            b.close()
+
+    def test_event_lines_are_written_whole(self):
+        # One write per line: events come from several threads.
+        writes = []
+        class Out:
+            def write(self, text):
+                writes.append(text)
+            def flush(self):
+                pass
+        with unittest.mock.patch.object(model_gateway.sys, "stdout", Out()):
+            model_gateway.log_call("refused", time.monotonic(), None, reason="busy")
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(writes[0].endswith("\n") and json.loads(writes[0])["outcome"] == "refused")
 
     def test_degenerate_retries_are_logged_with_the_bounded_reason(self):
         original = model_benchmark.time.monotonic

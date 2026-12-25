@@ -202,8 +202,12 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
         event["toolResultsCompacted"] = compacted
     if type(size_retries) is int and size_retries == 1:
         event["sizeRetried"] = 1
+    # One write per event line: events are logged from several threads (a
+    # refusal outside the model slot, an abandoned call's watcher), and
+    # print() writes the line and its newline separately.
     try:
-        print(json.dumps(event), flush=True)
+        sys.stdout.write(json.dumps(event) + "\n")
+        sys.stdout.flush()
     except (OSError, ValueError):
         pass
 
@@ -270,15 +274,31 @@ def caller_left(connection):
     """Whether the caller of a forwarded call has closed or reset its
     connection: the socket reads end-of-file or fails. Bytes waiting are not
     a disconnect, and leave the question open (``None``); so does a socket
-    with nothing to read (``False``)."""
+    with nothing to read (``False``). Readiness is polled with ``poll``,
+    which has no descriptor limit (``select`` refuses descriptors from 1024
+    on, which must never read as a disconnect).
+
+    End-of-file is also what a caller that only half-closes its side reads
+    as. The broker's HTTP client never half-closes: it closes the connection
+    when it gives up on a call. A half-closing caller would still get its
+    answer, but the call is logged ``abandoned`` (without its token counts),
+    never twice."""
     try:
-        readable, _, _ = select.select([connection], [], [], 0)
-        if not readable:
-            return False
-        data = connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
-    except (BlockingIOError, InterruptedError):
-        return False
+        poller = select.poll()
+        poller.register(connection, select.POLLIN | select.POLLPRI)
+        ready = poller.poll(0)
     except (OSError, ValueError):
+        # A socket that is already closed or failed.
+        return True
+    if not ready:
+        return False
+    if ready[0][1] & (select.POLLERR | select.POLLNVAL):
+        return True
+    try:
+        data = connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except (BlockingIOError, InterruptedError, TimeoutError):
+        return False
+    except OSError:
         return True
     return True if data == b"" else None
 
