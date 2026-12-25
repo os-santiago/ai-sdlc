@@ -287,6 +287,10 @@ var quiescenceClasses = []struct {
 		RepositoryQuiescence{ExternalReviewReplies: 1}, false},
 	{"stop feedback intent", []string{`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'intent',clock_timestamp())`}, RepositoryQuiescence{FeedbackIntents: 1}, false},
+	{"stop feedback note intent", []string{`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at)
+ VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'intent',9,clock_timestamp(),clock_timestamp())`}, RepositoryQuiescence{FeedbackIntents: 1}, false},
+	{"pending stop feedback note", []string{`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at)
+ VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'uncertain',clock_timestamp(),clock_timestamp(),NULL,'pending',9,clock_timestamp())`}, RepositoryQuiescence{FeedbackIntents: 1}, false},
 	{"admission feedback intent", []string{`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,state,started_at)
  VALUES('{repo}',7,'` + qhex("rev") + `',1,'rejected','scope','["scope"]','intent',clock_timestamp())`}, RepositoryQuiescence{FeedbackIntents: 1}, false},
 	{"readiness feedback intent", []string{`INSERT INTO readiness_feedback(repository,issue_number,held_since,cause,state,started_at)
@@ -722,6 +726,12 @@ func TestRepositoryQuiescenceBoundsEachClass(t *testing.T) {
 			`UPDATE work_items SET status='completed' WHERE uuid='{item}'`},
 		"stop feedback past its pending age": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,created_at)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),clock_timestamp()-interval '25 hours')`},
+		"stop feedback note past its pending age": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at)
+ VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'pending',9,clock_timestamp()-interval '25 hours')`},
+		"stop feedback note intent past its intent age": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at)
+ VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'intent',9,clock_timestamp()-interval '20 minutes',clock_timestamp()-interval '11 minutes')`},
+		"sent stop feedback note": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at,note_finished_at,note_comment_id)
+ VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'sent',9,clock_timestamp(),clock_timestamp(),clock_timestamp(),6)`},
 		"admission feedback past its pending age": {`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,created_at)
  VALUES('{repo}',7,'{hex:rev}',1,'rejected','scope','["scope"]',clock_timestamp()-interval '8 days')`},
 		"readiness feedback past its pending age": {`INSERT INTO readiness_feedback(repository,issue_number,held_since,cause,created_at) VALUES('{repo}',7,clock_timestamp(),'baseline-red',clock_timestamp()-interval '25 hours')`},

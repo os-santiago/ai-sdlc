@@ -192,6 +192,7 @@ type fakeJournal struct {
 	outcomes     map[string]store.StopFeedbackOutcome
 	outcomeErr   error
 	outcomeReads int
+	fakeNotes
 }
 
 func (j *fakeJournal) ReadStopFeedbackOutcome(_ context.Context, f store.StopFeedback) (store.StopFeedbackOutcome, error) {
@@ -246,7 +247,77 @@ func (j *fakeJournal) FinishStopFeedback(_ context.Context, _ store.StopFeedback
 	return nil
 }
 
+// fakeNotes is the note half of fakeJournal (issue #1744): supersedes are
+// the stop comments a later pull request supersedes, recorded by
+// RecordStopFeedbackNotes at most once each.
+type fakeNotes struct {
+	supersedes   []store.StopFeedbackNote
+	noted        map[string]bool
+	notes        []store.StopFeedbackNote
+	noteLive     bool
+	noteLiveErr  error
+	noteSweepErr error
+	noteFinished map[string]int64
+	noteReleased int
+	noteBegun    int
+	// noteFinishLeft is the time the finishing context had left when the
+	// outcome was recorded.
+	noteFinishLeft time.Duration
+}
+
+func (j *fakeJournal) SweepStopFeedbackNotes(context.Context, string) (int64, error) {
+	return 0, j.noteSweepErr
+}
+func (j *fakeJournal) RecordStopFeedbackNotes(context.Context, string) (int64, error) {
+	if j.noted == nil {
+		j.noted = map[string]bool{}
+	}
+	var n int64
+	for _, note := range j.supersedes {
+		if !j.noted[note.Stop.WorkItem] {
+			j.noted[note.Stop.WorkItem] = true
+			j.notes = append(j.notes, note)
+			n++
+		}
+	}
+	return n, nil
+}
+func (j *fakeJournal) BeginStopFeedbackNote(context.Context, string) (store.StopFeedbackNote, bool, error) {
+	if len(j.notes) == 0 {
+		return store.StopFeedbackNote{}, false, nil
+	}
+	n := j.notes[0]
+	j.notes = j.notes[1:]
+	j.noteBegun++
+	return n, true, nil
+}
+func (j *fakeJournal) StopFeedbackNoteLive(context.Context, store.StopFeedbackNote) (bool, error) {
+	if j.noteLiveErr != nil {
+		return false, j.noteLiveErr
+	}
+	return j.noteLive, nil
+}
+func (j *fakeJournal) ReleaseStopFeedbackNote(_ context.Context, n store.StopFeedbackNote) error {
+	j.noteReleased++
+	j.notes = append(j.notes, n)
+	return nil
+}
+func (j *fakeJournal) FinishStopFeedbackNote(ctx context.Context, _ store.StopFeedbackNote, state string, id int64) error {
+	if deadline, ok := ctx.Deadline(); ok {
+		j.noteFinishLeft = time.Until(deadline)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if j.noteFinished == nil {
+		j.noteFinished = map[string]int64{}
+	}
+	j.noteFinished[state] = id
+	return nil
+}
+
 type fakeCommenter struct {
+	delay  time.Duration
 	calls  int
 	id     int64
 	err    error
@@ -260,6 +331,7 @@ func (c *fakeCommenter) Comment(ctx context.Context, fence admissionfeedback.Fen
 	}
 	c.calls++
 	c.number, c.body = number, body
+	time.Sleep(c.delay)
 	return c.id, c.err
 }
 
@@ -699,5 +771,145 @@ func TestSenderPostsAReviewStopNamingTheModelProvider(t *testing.T) {
 	}
 	if Stage(ReviewStopped) != store.StopStageReview {
 		t.Fatal("review-stopped stage")
+	}
+}
+
+func supersede(item string, pull int) store.StopFeedbackNote {
+	return store.StopFeedbackNote{PullRequest: pull, Stop: store.StopFeedback{Repository: "o/r", IssueNumber: 87, WorkItem: item, Attempt: 1, IntakeGeneration: 3,
+		Stage: store.StopStageGeneration, Stop: GenerationNoChange, StoppedAt: time.Unix(1_800_000_000, 0)}}
+}
+
+// Issue #1744: with no stop comment to send, a step posts the one note that
+// supersedes a stop comment a later pull request replaced, naming the pull
+// request and the stop, with no generated content; a second step posts
+// nothing. A pending stop comment is always sent first.
+func TestSenderPostsTheSupersedingNoteOnce(t *testing.T) {
+	on := func() bool { return true }
+	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b"
+	journal := &fakeJournal{candidates: []store.StopCandidate{noChange()}, live: true}
+	journal.supersedes, journal.noteLive = []store.StopFeedbackNote{supersede(item, 127)}, true
+	writer := &fakeCommenter{id: 41}
+	sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "sent" || journal.noteBegun != 0 {
+		t.Fatal("stop comment first", outcome, err, journal.noteBegun)
+	}
+	journal.candidates = nil
+	writer.id = 42
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "note-sent" || writer.calls != 2 || journal.noteFinished["sent"] != 42 {
+		t.Fatal("note", outcome, err, writer.calls, journal.noteFinished)
+	}
+	body := writer.body
+	for _, want := range []string{Marker + "\n", "pull request #127.", "`" + GenerationNoChange + "`", "`" + item + "`", "attempt 1", "2027-01-15T08:00:00Z",
+		NoteDocsURL, "no generated content"} {
+		if !strings.Contains(body, want) || writer.number != 87 {
+			t.Fatalf("note lacks %q:\n%s", want, body)
+		}
+	}
+	if !strings.HasPrefix(body, Marker+"\n") || len(body) > admissionfeedback.MaxBody {
+		t.Fatal("note shape", body)
+	}
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 2 {
+		t.Fatal("note sent twice", outcome, err, writer.calls)
+	}
+}
+
+// A note's outcomes follow the stop comment's: a stale fence or a disabled
+// option supersedes it before any forge call, a forge failure is uncertain,
+// a fence read failure returns it to pending, and a journal failure fails
+// the step before any forge call. A note that does not render is superseded
+// unsent.
+func TestSenderNoteOutcomes(t *testing.T) {
+	on := func() bool { return true }
+	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b"
+	cases := map[string]struct {
+		live    bool
+		liveErr error
+		err     error
+		note    store.StopFeedbackNote
+		outcome string
+		state   string
+		calls   int
+		fails   bool
+	}{
+		"stale":         {live: false, note: supersede(item, 9), outcome: "note-superseded", state: "superseded"},
+		"forge failure": {live: true, err: admissionfeedback.ErrForge, note: supersede(item, 9), outcome: "note-uncertain", state: "uncertain", calls: 1},
+		"refused":       {live: true, err: admissionfeedback.ErrNotSent, note: supersede(item, 9), outcome: "note-superseded", state: "superseded", calls: 1},
+		"fence read":    {live: true, liveErr: errors.New("reset"), note: supersede(item, 9), fails: true},
+		"no number":     {live: true, note: supersede(item, 0), outcome: "note-superseded", state: "superseded"},
+		"bad item":      {live: true, note: supersede("not-a-uuid", 9), outcome: "note-superseded", state: "superseded"},
+	}
+	for name, c := range cases {
+		journal := &fakeJournal{}
+		journal.supersedes, journal.noteLive, journal.noteLiveErr = []store.StopFeedbackNote{c.note}, c.live, c.liveErr
+		writer := &fakeCommenter{id: 5, err: c.err}
+		outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}.Step(context.Background())
+		if c.fails {
+			if err == nil || outcome != "" || writer.calls != 0 || len(journal.noteFinished) != 0 || journal.noteReleased != 1 {
+				t.Fatal(name, outcome, err, writer.calls, journal.noteFinished, journal.noteReleased)
+			}
+			continue
+		}
+		if _, ok := journal.noteFinished[c.state]; err != nil || outcome != c.outcome || writer.calls != c.calls || !ok || len(journal.noteFinished) != 1 {
+			t.Fatal(name, outcome, err, writer.calls, journal.noteFinished)
+		}
+	}
+	// The option is re-read by the fence.
+	calls := 0
+	journal := &fakeJournal{}
+	journal.supersedes, journal.noteLive = []store.StopFeedbackNote{supersede(item, 9)}, true
+	writer := &fakeCommenter{id: 5}
+	if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { calls++; return calls == 1 }}).Step(context.Background()); err != nil || outcome != "note-superseded" || writer.calls != 0 {
+		t.Fatal("disabled fence", outcome, err, writer.calls)
+	}
+	// A failed note sweep fails the step before any forge call.
+	journal = &fakeJournal{}
+	journal.supersedes, journal.noteLive, journal.noteSweepErr = []store.StopFeedbackNote{supersede(item, 9)}, true, errors.New("x")
+	if _, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err == nil || writer.calls != 0 || journal.noteBegun != 0 {
+		t.Fatal("note sweep failure ignored", err)
+	}
+}
+
+// RenderNote refuses a row the stop feedback would not render, and its body
+// carries only journal values: no stop reason text or failure data.
+func TestRenderNoteRefusesUnrenderableRows(t *testing.T) {
+	ok := supersede("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", 3)
+	if _, err := RenderNote(ok); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*store.StopFeedbackNote){
+		"unknown stop":  func(n *store.StopFeedbackNote) { n.Stop.Stop = "retired-stop" },
+		"wrong stage":   func(n *store.StopFeedbackNote) { n.Stop.Stage = store.StopStageVerification },
+		"zero pull":     func(n *store.StopFeedbackNote) { n.PullRequest = 0 },
+		"huge pull":     func(n *store.StopFeedbackNote) { n.PullRequest = 2147483648 },
+		"attempt 0":     func(n *store.StopFeedbackNote) { n.Stop.Attempt = 0 },
+		"attempt 17":    func(n *store.StopFeedbackNote) { n.Stop.Attempt = 17 },
+		"no stop time":  func(n *store.StopFeedbackNote) { n.Stop.StoppedAt = time.Time{} },
+		"markdown item": func(n *store.StopFeedbackNote) { n.Stop.WorkItem = "`x`" },
+	} {
+		n := ok
+		mutate(&n)
+		if body, err := RenderNote(n); err == nil {
+			t.Fatal(name, body)
+		}
+	}
+	if _, err := RenderNote(func() store.StopFeedbackNote { n := ok; n.PullRequest = 2147483647; n.Stop.Attempt = 16; return n }()); err != nil {
+		t.Fatal("bounds", err)
+	}
+}
+
+// A note's outcome is recorded with its own bound that starts after the
+// forge call: a post slower than part of that bound is still recorded sent
+// with its comment ID, and the bound is whole when the outcome is written
+// (CodeRabbit on #1751).
+func TestSenderRecordsASlowNotePostWithAFreshBound(t *testing.T) {
+	journal := &fakeJournal{}
+	journal.supersedes, journal.noteLive = []store.StopFeedbackNote{supersede("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", 9)}, true
+	writer := &fakeCommenter{id: 77, delay: 1500 * time.Millisecond}
+	outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}.Step(context.Background())
+	if err != nil || outcome != "note-sent" || journal.noteFinished["sent"] != 77 {
+		t.Fatal(outcome, err, journal.noteFinished)
+	}
+	if journal.noteFinishLeft < 4500*time.Millisecond {
+		t.Fatal("finishing bound started before the forge call", journal.noteFinishLeft)
 	}
 }
