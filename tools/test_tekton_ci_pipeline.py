@@ -4932,6 +4932,14 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         echo "[INFO] ------------------------< org.example:app >------------------------"
       fi
       lines=1; [ "$mode" = twice ] && lines=2; [ "$mode" = none ] && lines=0
+      [ "$mode" = forged ] && echo "[INFO] The following files have been resolved:"
+      if [ "$mode" = hollow ]; then
+        # One header, but before the goal line: the block itself is empty.
+        echo "[INFO] The following files have been resolved:"
+        echo "[INFO] --- dependency:3.8.1:list (default-cli) @ app ---"
+        echo "[INFO] ------------------------------------------------------------------------"
+        exit 0
+      fi
       i=0; while [ "$i" -lt "$lines" ]; do echo "[INFO] --- dependency:3.8.1:list (default-cli) @ app ---"; i=$((i + 1)); done
       [ "$mode" = silent ] || sed 's/^/[INFO] /' "$STUB_DIR/baseline.txt"
       [ "$mode" = noise ] && echo "Downloading from a build extension"
@@ -5163,6 +5171,8 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             # The all-profiles block: for two projects or none, empty, or not followed by the next goal.
             'profiles-reactor': ({'profiles': 'twice'}, 3), 'profiles-no-goal-line': ({'profiles': 'none'}, 3),
             'profiles-silent': ({'profiles': 'silent'}, 3), 'profiles-last': ({'profiles': 'last'}, 3),
+            # A relocation message logged verbatim could forge a listing block: a second header refuses it.
+            'baseline-forged-header': ({'baseline': 'forged'}, 3), 'baseline-empty-block': ({'baseline': 'hollow'}, 3),
         }
         for name, (modes, code) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
@@ -5228,6 +5238,35 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         config.unlink()
         return result.returncode, args is not None
 
+    def test_every_mvn_from_the_module_up_to_the_root_is_checked(self):
+        # #1732 stage 2 third delta audit: a build run in the module (cd svc && mvn) reads the nearest .mvn, so a
+        # module's .mvn could set -Dwithyaml=true or -Pextra for that build only.
+        refused = [('maven.config', '-Pextra\n'), ('jvm.config', '-Dwithyaml=true\n'), ('maven.config', '-DexcludeTransitive=true\n'),
+                   ('extensions.xml', '<extensions/>\n')]
+        with tempfile.TemporaryDirectory() as directory:
+            for module, level in (('app', 'app'), ('a/b', 'a'), ('a/b', 'a/b')):
+                for name, text in refused:
+                    with self.subTest(module=module, level=level, name=name):
+                        mvn = Path(directory, 'source', level, '.mvn')
+                        mvn.mkdir(parents=True, exist_ok=True)
+                        mvn.joinpath(name).write_text(text)
+                        result, args, _ = self.maven(directory, module=module)
+                        mvn.joinpath(name).unlink()
+                        self.assertEqual((result.returncode, args), (2, None), result.stderr)
+                        self.assertIn(level + '/.mvn/' + name, result.stderr)
+            # A wrapper-only .mvn, and allowed switches, pass at any level.
+            Path(directory, 'source/app/.mvn/wrapper').mkdir(parents=True)
+            Path(directory, 'source/app/.mvn/wrapper/maven-wrapper.properties').write_text('distributionUrl=x\n')
+            Path(directory, 'source/app/.mvn/maven.config').write_text('-B -T 1C\n')
+            Path(directory, 'source/app/.mvn/jvm.config').write_text('-Xmx2g -Dfile.encoding=UTF-8\n')
+            self.assertEqual(self.maven(directory)[0].returncode, 0)
+            # A .mvn that is a symbolic link is refused.
+            shutil.rmtree(Path(directory, 'source/app/.mvn'))
+            Path(directory, 'elsewhere').mkdir()
+            Path(directory, 'source/app/.mvn').symlink_to(Path(directory, 'elsewhere'))
+            result, args, _ = self.maven(directory)
+            self.assertEqual((result.returncode, args), (2, None))
+
     def test_the_mvn_configs_are_a_fail_closed_allowlist(self):
         with tempfile.TemporaryDirectory() as directory:
             # Every accepted token, together and one by one.
@@ -5270,7 +5309,7 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         accepted = {'maven.config': set(DISPOSITION_MAVEN_TOKENS), 'jvm.config': set(DISPOSITION_JVM_TOKENS)}
         script = step('maven-dependency-disposition', 'maven')['script']
         functions = (script[script.index('matches() {'):script.index('rm -f --')]
-                     + script[script.index('plain='):script.index('for config in')])
+                     + script[script.index('plain='):script.index('for level in', script.index('plain='))])
         checker = functions + textwrap_dedent(r"""
             verdict() {
               if ! matches "$2" "$plain"; then echo refused; return; fi

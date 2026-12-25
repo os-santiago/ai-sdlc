@@ -823,7 +823,7 @@ characters); the advisory must name the `module` parameter.
    `[INFO]` lines between the goal line and Maven's next separator, leaves
    out `[WARNING]` lines (a relocation notice; a dropped line only makes the
    comparison refuse), and any other line there, or no separator, is exit
-   3. The baseline first runs `maven-help-plugin:3.6.0:all-profiles`, whose
+   3. The log must hold exactly one listing header. The baseline first runs `maven-help-plugin:3.6.0:all-profiles`, whose
    block (up to the next goal) is kept for the profile check. Every goal parameter a pom property
    could set is given on the command line, which wins over properties: at its
    default or empty, and the tree's `scope` as `test`, the widest filter
@@ -847,11 +847,19 @@ characters); the advisory must name the `module` parameter.
      file, or writes an empty one, fails the step (exit 3).
    - **Bounds.** 900 seconds for the baseline run and 1800 for the main run
      (exit 124 or 137), and 4 MiB of log each (exit 141).
-   - **`.mvn`.** Every token of the root `.mvn/maven.config` and
-     `.mvn/jvm.config` is checked against an allowlist (batch mode,
-     transfer-progress, error and version output, thread counts; heap,
+   - **`.mvn`.** A build run in the module (`cd module && mvn`) reads the
+     nearest `.mvn`, so every `.mvn` from the module directory up to the
+     checkout root is checked, not only the root's. Every token of its
+     `maven.config` and `jvm.config` is checked against an allowlist (batch
+     mode, transfer-progress, error and version output, thread counts; heap,
      stack and boolean `-XX` flags, `--add-opens`/`--add-exports`, encoding
-     and locale). Anything else is refused, as is `.mvn/extensions.xml`.
+     and locale). Anything else (`-P`, `-D`, filters) is refused, as are
+     `extensions.xml` and a `.mvn` that is a symbolic link. A wrapper-only
+     `.mvn`, as in each quarkus-super-heroes service, passes.
+   - **One listing header.** Maven logs a dependency POM's relocation
+     message verbatim, so a line break in it could forge a listing block in
+     the baseline log. The plugin always logs its own header, so a log with
+     more than one is exit 3.
    The step's exit code is the resolver's: 2 for a refused input, 3 for an
    integrity failure, otherwise Maven's or the time bound's.
 2. The `decide` step runs no repository code and opens no connection. The
