@@ -47,7 +47,8 @@ class RealWorkflowTests(unittest.TestCase):
     def test_a_narrowed_pattern_loses_the_files_it_no_longer_matches(self):
         text = self.mutate("-p 'test_install_*.py'", "-p 'test_install_[!r]*.py'")
         lost = sorted(path for path, message in self.findings(text) if 'no part' in message)
-        self.assertEqual(lost, ['tools/test_install_read_retry.py', 'tools/test_install_repository_drain.py',
+        self.assertEqual(lost, ['tools/test_install_read_retry.py', 'tools/test_install_repository_disconnect.py',
+                                'tools/test_install_repository_drain.py',
                                 'tools/test_install_repository_rotate.py', 'tools/test_install_rotation.py'])
 
     def test_a_part_under_a_condition_is_reported(self):
@@ -73,7 +74,8 @@ class RealWorkflowTests(unittest.TestCase):
         line = "          python3 -m unittest discover -s tools -p test_install.py -v\n"
         found = self.findings(self.mutate(line, line + line.replace('test_install.py', "'test_install_r*.py'")))
         self.assertEqual(sorted(path for path, _ in found), [
-            'tools/test_install_read_retry.py', 'tools/test_install_repository_drain.py',
+            'tools/test_install_read_retry.py', 'tools/test_install_repository_disconnect.py',
+            'tools/test_install_repository_drain.py',
             'tools/test_install_repository_rotate.py', 'tools/test_install_rotation.py'])
         self.assertTrue(all(message.startswith('runs 2 times in %s' % WORKFLOW) for _, message in found), found)
 
