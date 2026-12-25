@@ -5238,7 +5238,7 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         config.unlink()
         return result.returncode, args is not None
 
-    def test_every_mvn_from_the_module_up_to_the_root_is_checked(self):
+    def test_every_mvn_of_the_checkout_is_checked(self):
         # #1732 stage 2 third delta audit: a build run in the module (cd svc && mvn) reads the nearest .mvn, so a
         # module's .mvn could set -Dwithyaml=true or -Pextra for that build only.
         refused = [('maven.config', '-Pextra\n'), ('jvm.config', '-Dwithyaml=true\n'), ('maven.config', '-DexcludeTransitive=true\n'),
@@ -5260,6 +5260,33 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             Path(directory, 'source/app/.mvn/maven.config').write_text('-B -T 1C\n')
             Path(directory, 'source/app/.mvn/jvm.config').write_text('-Xmx2g -Dfile.encoding=UTF-8\n')
             self.assertEqual(self.maven(directory)[0].returncode, 0)
+            # #1732 stage 2 fourth delta audit: a .mvn anywhere in the checkout counts, as an aggregator elsewhere
+            # (build/pom.xml with <module>../app</module>) builds the module from there; so does a case variant.
+            for path, text in (('build/.mvn/maven.config', '-Pextra\n'), ('build/.mvn/jvm.config', '-Dwithyaml=true\n'),
+                               ('other/deep/.mvn/extensions.xml', '<extensions/>\n'), ('build/.MVN/maven.config', '-B\n'),
+                               ('build/.Mvn/wrapper/x', 'x\n'), ('app/.mvn/MAVEN.CONFIG', '-B\n'), ('build/.mvn/Jvm.config', '-Xmx1g\n'),
+                               ('build/.mvn/EXTENSIONS.XML', '<extensions/>\n')):
+                with self.subTest(path=path):
+                    target = Path(directory, 'source', path)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(text)
+                    result, args, _ = self.maven(directory)
+                    shutil.rmtree(Path(directory, 'source', path.split('/')[0]) if path.split('/')[0] != 'app'
+                                  else target.parent / 'MAVEN.CONFIG', ignore_errors=True)
+                    target.unlink(missing_ok=True)
+                    self.assertEqual((result.returncode, args), (2, None), (path, result.stderr))
+            # A file named .mvn is refused; a wrapper-only .mvn anywhere passes; .git is not searched.
+            Path(directory, 'source/build').mkdir()
+            Path(directory, 'source/build/.mvn').write_text('x')
+            self.assertEqual(self.maven(directory)[0].returncode, 2)
+            Path(directory, 'source/build/.mvn').unlink()
+            Path(directory, 'source/build/.mvn/wrapper').mkdir(parents=True)
+            Path(directory, 'source/build/.mvn/wrapper/maven-wrapper.properties').write_text('distributionUrl=x\n')
+            Path(directory, 'source/.git/.mvn').mkdir(parents=True)
+            Path(directory, 'source/.git/.mvn/maven.config').write_text('-Pextra\n')
+            self.assertEqual(self.maven(directory)[0].returncode, 0)
+            shutil.rmtree(Path(directory, 'source/build'))
+            shutil.rmtree(Path(directory, 'source/.git'))
             # A .mvn that is a symbolic link is refused.
             shutil.rmtree(Path(directory, 'source/app/.mvn'))
             Path(directory, 'elsewhere').mkdir()
@@ -5309,7 +5336,7 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         accepted = {'maven.config': set(DISPOSITION_MAVEN_TOKENS), 'jvm.config': set(DISPOSITION_JVM_TOKENS)}
         script = step('maven-dependency-disposition', 'maven')['script']
         functions = (script[script.index('matches() {'):script.index('rm -f --')]
-                     + script[script.index('plain='):script.index('for level in', script.index('plain='))])
+                     + script[script.index('plain='):script.index('for found in', script.index('plain='))])
         checker = functions + textwrap_dedent(r"""
             verdict() {
               if ! matches "$2" "$plain"; then echo refused; return; fi

@@ -20,8 +20,8 @@
 #   the task adds as few profile-activation inputs as it can. The outputs go
 #   to temporary names; only after Maven exited 0 and each goal ran for
 #   exactly one project are they renamed, and a sentinel with the five
-#   SHA-256 digests is written last. Every narrowing switch a .mvn from the
-#   module directory up to the root could add is refused:
+#   SHA-256 digests is written last. Every narrowing switch any .mvn of the
+#   checkout (found case-insensitively) could add is refused:
 #   maven.config and jvm.config tokens are an allowlist and extensions.xml is
 #   not accepted. The step's exit code is the resolver's (2: refused input,
 #   3: integrity, 124/137: time bound, otherwise Maven's).
@@ -274,20 +274,32 @@ spec:
           echo "$MODULE/pom.xml declares modules: the listing binds one module, never an aggregator" >&2; exit 3
         fi
         # The launcher reads switches from the root .mvn (pinned below), but a
-        # build run in the module (cd module && mvn) reads the nearest .mvn
-        # from there up. A switch could narrow the listing (excludeTransitive,
-        # scope, group or artifact filters, mdep.skip, quiet logs) or activate
-        # a profile (-P, -Dname) in that build only, so every .mvn from the
-        # module directory up to the checkout root is checked: every token
-        # against an allowlist, anything else refused. A wrapper-only .mvn
-        # passes. Core extensions load Maven code before the build: refused.
-        levels=("$dir")
-        while [ "${levels[-1]}" != "$src" ]; do levels+=("${levels[-1]%/*}"); done
-        for level in "${levels[@]}"; do
-          where="${level#"$src"}"; where="${where#/}${where:+/}.mvn"
-          if [ -e "$level/.mvn/extensions.xml" ] || [ -L "$level/.mvn/extensions.xml" ]; then
-            refuse "$where/extensions.xml (Maven core extensions) is not accepted by maven-dependency-disposition"
-          fi
+        # build run elsewhere reads the .mvn nearest to where it starts: the
+        # module (cd module && mvn), any directory above it, or an aggregator
+        # anywhere that lists the module (cd build && mvn, with
+        # <module>../svc</module>). A switch could narrow the listing
+        # (excludeTransitive, scope, group or artifact filters, mdep.skip,
+        # quiet logs) or activate a profile (-P, -Dname) in that build only,
+        # so every .mvn of the checkout is checked, found case-insensitively
+        # (.MVN is .mvn on a case-insensitive file system) and never through
+        # a symbolic link: every token against an allowlist, anything else
+        # refused. A name that only case-folds to .mvn, maven.config or
+        # jvm.config is refused, a wrapper-only .mvn passes, and core
+        # extensions (they load Maven code before the build) are refused.
+        mvn_dirs=()
+        while IFS= read -r -d '' found; do mvn_dirs+=("$found"); done \
+          < <(find "$src" -path "$src/.git" -prune -o -iname .mvn -print0)
+        for found in "${mvn_dirs[@]}"; do
+          where="${found#"$src"/}"
+          case "$where" in *[[:cntrl:]]*) refuse 'a .mvn path has a control character';; esac
+          [ "${found##*/}" = .mvn ] || refuse "$where: only .mvn, in lower case, may name a Maven configuration directory"
+          [ ! -L "$found" ] && [ -d "$found" ] || refuse "$where is a symbolic link or not a directory"
+          while IFS= read -r -d '' entry; do
+            case "${entry##*/}" in
+              maven.config|jvm.config) ;;
+              *) refuse "$where/${entry##*/} is not accepted by maven-dependency-disposition (core extensions, or a case variant)";;
+            esac
+          done < <(find "$found" -mindepth 1 -maxdepth 1 \( -iname extensions.xml -o -iname maven.config -o -iname jvm.config \) -print0)
         done
         # A token must be plain: Maven 3.9 strips quotes in maven.config and the
         # mvn script evals jvm.config.
@@ -306,10 +318,9 @@ spec:
           esac
           matches "$1" "-Xm[sx]$size|-Xss$size|-XX:[+-][A-Za-z0-9]{1,80}|-XX:(MaxRAMPercentage|InitialRAMPercentage|MinRAMPercentage)=[0-9]{1,3}(\.[0-9]{1,3})?|-XX:(MaxMetaspaceSize|ReservedCodeCacheSize)=$size|-XX:TieredStopAtLevel=[0-4]|-Dfile\.encoding=[A-Za-z0-9_-]{1,40}|-Duser\.(language|country)=[A-Za-z]{2,3}|--add-(opens|exports)=[A-Za-z0-9.]+/[A-Za-z0-9.]+=[A-Za-z0-9.,-]+"
         }
-        for level in "${levels[@]}"; do
-          where="${level#"$src"}"; where="${where#/}${where:+/}.mvn"
-          [ ! -L "$level/.mvn" ] || refuse "$where is a symbolic link"
-          for config in "$level/.mvn/maven.config" "$level/.mvn/jvm.config"; do
+        for found in "${mvn_dirs[@]}"; do
+          where="${found#"$src"/}"
+          for config in "$found/maven.config" "$found/jvm.config"; do
             if [ -e "$config" ] || [ -L "$config" ]; then
               name="${config##*/}"
               [ -f "$config" ] && [ ! -L "$config" ] || refuse "$where/$name is not a regular file"

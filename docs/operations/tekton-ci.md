@@ -847,14 +847,19 @@ characters); the advisory must name the `module` parameter.
      file, or writes an empty one, fails the step (exit 3).
    - **Bounds.** 900 seconds for the baseline run and 1800 for the main run
      (exit 124 or 137), and 4 MiB of log each (exit 141).
-   - **`.mvn`.** A build run in the module (`cd module && mvn`) reads the
-     nearest `.mvn`, so every `.mvn` from the module directory up to the
-     checkout root is checked, not only the root's. Every token of its
+   - **`.mvn`.** A build run elsewhere reads the `.mvn` nearest to where it
+     starts: the module (`cd module && mvn`), a directory above it, or an
+     aggregator anywhere that lists the module (`cd build && mvn` with
+     `<module>../svc</module>`). So every `.mvn` of the checkout is checked,
+     found case-insensitively (`.MVN` is `.mvn` on a case-insensitive file
+     system) and never through a symbolic link; a name that only case-folds
+     to `.mvn`, `maven.config`, `jvm.config` or `extensions.xml` is refused.
+     Every token of its
      `maven.config` and `jvm.config` is checked against an allowlist (batch
      mode, transfer-progress, error and version output, thread counts; heap,
      stack and boolean `-XX` flags, `--add-opens`/`--add-exports`, encoding
      and locale). Anything else (`-P`, `-D`, filters) is refused, as are
-     `extensions.xml` and a `.mvn` that is a symbolic link. A wrapper-only
+     `extensions.xml` and a `.mvn` that is a symbolic link or a file. A wrapper-only
      `.mvn`, as in each quarkus-super-heroes service, passes.
    - **One listing header.** Maven logs a dependency POM's relocation
      message verbatim, so a line break in it could forge a listing block in
