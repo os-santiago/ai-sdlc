@@ -429,8 +429,9 @@ metadata:
     {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
     app.kubernetes.io/component: delivery-controller
 spec:
-  # One delivery at a time: the journal's claims are exclusive anyway.
-  replicas: 1
+  # One delivery at a time: the journal's claims are exclusive anyway. An
+  # unbound installation (runtime.unbound) delivers nothing.
+  replicas: {{ if .Values.runtime.unbound }}{{ include "ai-sdlc-k8s-runtime.replicas" . }}{{ else }}1{{ end }}
   strategy: {type: Recreate}
   selector:
     matchLabels:

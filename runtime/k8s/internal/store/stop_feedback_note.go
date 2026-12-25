@@ -252,7 +252,7 @@ func (db *DB) BeginStopFeedbackNote(ctx context.Context, repository string) (Sto
 }
 
 // StopFeedbackNoteLive is the note's write fence: the note is still in
-// intent and no newer posted stop comment replaced its stop row
+// intent, started within its send bound (feedbackSendable), and no newer posted stop comment replaced its stop row
 // (stopFeedbackNoteReplaced). A newer stop comment recorded after the note
 // began but not yet posted does not stop it: refusing would supersede the
 // note for good even if that comment is never posted, and the newer comment,
@@ -269,7 +269,7 @@ func (db *DB) StopFeedbackNoteLive(ctx context.Context, n StopFeedbackNote) (boo
 	}
 	var live bool
 	if err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stop_feedback f
- WHERE f.repository=$1 AND f.issue_number=$2 AND f.work_item_uuid=$3 AND f.note_state='intent' AND f.note_pull_request=$4 AND NOT `+stopFeedbackNoteReplaced("f")+`)`,
+ WHERE f.repository=$1 AND f.issue_number=$2 AND f.work_item_uuid=$3 AND f.note_state='intent' AND `+feedbackSendable("f.note_started_at", StopFeedbackIntentAge)+` AND f.note_pull_request=$4 AND NOT `+stopFeedbackNoteReplaced("f")+`)`,
 		n.Stop.Repository, n.Stop.IssueNumber, n.Stop.WorkItem, n.PullRequest).Scan(&live); err != nil {
 		return false, ErrStopFeedback
 	}
@@ -277,8 +277,8 @@ func (db *DB) StopFeedbackNoteLive(ctx context.Context, n StopFeedbackNote) (boo
 }
 
 // ReleaseStopFeedbackNote returns an intent note to pending when its write
-// fence could not be evaluated, so no forge call happened (as
-// ReleaseStopFeedback).
+// fence could not be evaluated, so no forge call happened, and not past its
+// send bound (as ReleaseStopFeedback).
 func (db *DB) ReleaseStopFeedbackNote(ctx context.Context, n StopFeedbackNote) error {
 	if !n.valid() {
 		return ErrStopFeedback
@@ -289,7 +289,7 @@ func (db *DB) ReleaseStopFeedbackNote(ctx context.Context, n StopFeedbackNote) e
 		return ErrStopFeedback
 	}
 	result, err := db.Pool.ExecContext(ctx, `UPDATE stop_feedback SET note_state='pending',note_started_at=NULL
- WHERE repository=$1 AND issue_number=$2 AND work_item_uuid=$3 AND note_state='intent'`, n.Stop.Repository, n.Stop.IssueNumber, n.Stop.WorkItem)
+ WHERE repository=$1 AND issue_number=$2 AND work_item_uuid=$3 AND note_state='intent' AND `+feedbackSendable("note_started_at", StopFeedbackIntentAge), n.Stop.Repository, n.Stop.IssueNumber, n.Stop.WorkItem)
 	if err != nil {
 		return ErrStopFeedback
 	}
