@@ -308,7 +308,8 @@ SELECT
  (SELECT count(*) FROM public.external_review_replies x WHERE x.publication_id IN (SELECT id FROM pub) AND (x.state='intent' OR x.resolve_state='intent')),
  (SELECT count(*) FROM public.stop_feedback s WHERE s.repository=$1 AND (s.state='intent'
    OR (s.state='pending' AND s.created_at>clock_timestamp()-interval '` + seconds(StopFeedbackPendingAge) + `')
-   OR s.note_state='intent' OR (s.note_state='pending' AND s.note_created_at>clock_timestamp()-interval '` + seconds(StopFeedbackPendingAge) + `')))
+   OR (s.note_state='intent' AND s.note_started_at>clock_timestamp()-interval '` + seconds(StopFeedbackIntentAge) + `')
+   OR (s.note_state='pending' AND s.note_created_at>clock_timestamp()-interval '` + seconds(StopFeedbackPendingAge) + `')))
   + (SELECT count(*) FROM public.admission_feedback s WHERE s.repository=$1 AND (s.state='intent'
    OR (s.state='pending' AND s.created_at>clock_timestamp()-interval '` + seconds(AdmissionFeedbackPendingAge) + `')))
   + (SELECT count(*) FROM public.readiness_feedback s WHERE s.repository=$1 AND (s.state='intent'

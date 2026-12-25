@@ -150,11 +150,11 @@ func (s Sender) note(ctx context.Context) (string, error) {
 	if err != nil || !ok {
 		return "idle", err
 	}
-	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelFinish()
 	body, err := RenderNote(note)
 	if err != nil {
-		return "note-superseded", s.Journal.FinishStopFeedbackNote(finish, note, "superseded", 0)
+		unrendered, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return "note-superseded", s.Journal.FinishStopFeedbackNote(unrendered, note, "superseded", 0)
 	}
 	var fenceErr error
 	fence := func(ctx context.Context) error {
@@ -172,6 +172,11 @@ func (s Sender) note(ctx context.Context) (string, error) {
 		return nil
 	}
 	id, err := s.Writer.Comment(ctx, fence, note.Stop.IssueNumber, body)
+	// The outcome's own bound starts after the forge call, which may take
+	// longer than it (as Step does): a slow, successful post is still
+	// recorded sent with its comment ID.
+	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelFinish()
 	switch {
 	case fenceErr != nil && errors.Is(err, admissionfeedback.ErrNotSent):
 		return "", errors.Join(fenceErr, s.Journal.ReleaseStopFeedbackNote(finish, note))

@@ -728,6 +728,8 @@ func TestRepositoryQuiescenceBoundsEachClass(t *testing.T) {
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),clock_timestamp()-interval '25 hours')`},
 		"stop feedback note past its pending age": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'pending',9,clock_timestamp()-interval '25 hours')`},
+		"stop feedback note intent past its intent age": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at)
+ VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'intent',9,clock_timestamp()-interval '20 minutes',clock_timestamp()-interval '11 minutes')`},
 		"sent stop feedback note": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at,note_finished_at,note_comment_id)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'sent',9,clock_timestamp(),clock_timestamp(),clock_timestamp(),6)`},
 		"admission feedback past its pending age": {`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,created_at)

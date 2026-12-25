@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 )
 
 // sentStop records a posted generation-stopped comment for attempt of item
@@ -465,5 +466,67 @@ func TestStopFeedbackNoteBreaksAStopTimeTieByWorkItem(t *testing.T) {
 	}
 	if state, _ := f.noteState(1, older); state != "" {
 		t.Fatal("older of the tie noted", state)
+	}
+}
+
+// A pending note past StopFeedbackPendingAge is never begun, even before the
+// sweep runs, and one that expires while Begin waits to move it to intent
+// (a repository disconnect holds its share lock) stays pending: the update
+// re-checks the age (CodeRabbit on #1751).
+func TestStopFeedbackNoteBeginRefusesAnExpiredNote(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	item := f.workItem(1, "failed")
+	f.execution(item, 1, "uncertain", 0, 60)
+	f.sentStop(1, item, 1, 60, "sent")
+	f.openedPullRequest(f.execution(item, 2, "candidate-captured", 0, 40), 30, "71")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("recorded", n, err)
+	}
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET note_created_at=%s WHERE work_item_uuid='%s'`, minutesAgo(25*60), item))
+	if note, ok, err := f.sender.BeginStopFeedbackNote(ctx, f.repository); err != nil || ok {
+		t.Fatal("expired note begun", note, ok, err)
+	}
+	// Expiring while blocked: the note is 1.5 s short of the pending age
+	// when Begin reads it; a share lock (as a disconnect takes) holds its
+	// update until the note is past the age.
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET note_created_at=clock_timestamp()-interval '%d seconds'+interval '1.5 seconds' WHERE work_item_uuid='%s'`,
+		int(StopFeedbackPendingAge/time.Second), item))
+	lock, err := f.admin.Pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	if _, err := lock.Exec(`LOCK TABLE stop_feedback IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		ok  bool
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, ok, err := f.sender.BeginStopFeedbackNote(ctx, f.repository)
+		done <- result{ok, err}
+	}()
+	waiting := false
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline) && !waiting; time.Sleep(20 * time.Millisecond) {
+		if f.admin.Pool.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'UPDATE stop_feedback f SET note_state=''intent''%')`).Scan(&waiting) != nil {
+			t.Fatal("activity")
+		}
+	}
+	if !waiting {
+		t.Fatal("Begin did not wait on the share lock")
+	}
+	time.Sleep(1600 * time.Millisecond)
+	if err := lock.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	if r.ok {
+		t.Fatal("note begun after it expired")
+	}
+	if state, _ := f.noteState(1, item); state != "pending" {
+		t.Fatal("expired note", state)
 	}
 }

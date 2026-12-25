@@ -260,6 +260,9 @@ type fakeNotes struct {
 	noteFinished map[string]int64
 	noteReleased int
 	noteBegun    int
+	// noteFinishLeft is the time the finishing context had left when the
+	// outcome was recorded.
+	noteFinishLeft time.Duration
 }
 
 func (j *fakeJournal) SweepStopFeedbackNotes(context.Context, string) (int64, error) {
@@ -299,7 +302,13 @@ func (j *fakeJournal) ReleaseStopFeedbackNote(_ context.Context, n store.StopFee
 	j.notes = append(j.notes, n)
 	return nil
 }
-func (j *fakeJournal) FinishStopFeedbackNote(_ context.Context, _ store.StopFeedbackNote, state string, id int64) error {
+func (j *fakeJournal) FinishStopFeedbackNote(ctx context.Context, _ store.StopFeedbackNote, state string, id int64) error {
+	if deadline, ok := ctx.Deadline(); ok {
+		j.noteFinishLeft = time.Until(deadline)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if j.noteFinished == nil {
 		j.noteFinished = map[string]int64{}
 	}
@@ -308,6 +317,7 @@ func (j *fakeJournal) FinishStopFeedbackNote(_ context.Context, _ store.StopFeed
 }
 
 type fakeCommenter struct {
+	delay  time.Duration
 	calls  int
 	id     int64
 	err    error
@@ -321,6 +331,7 @@ func (c *fakeCommenter) Comment(ctx context.Context, fence admissionfeedback.Fen
 	}
 	c.calls++
 	c.number, c.body = number, body
+	time.Sleep(c.delay)
 	return c.id, c.err
 }
 
@@ -883,5 +894,22 @@ func TestRenderNoteRefusesUnrenderableRows(t *testing.T) {
 	}
 	if _, err := RenderNote(func() store.StopFeedbackNote { n := ok; n.PullRequest = 2147483647; n.Stop.Attempt = 16; return n }()); err != nil {
 		t.Fatal("bounds", err)
+	}
+}
+
+// A note's outcome is recorded with its own bound that starts after the
+// forge call: a post slower than part of that bound is still recorded sent
+// with its comment ID, and the bound is whole when the outcome is written
+// (CodeRabbit on #1751).
+func TestSenderRecordsASlowNotePostWithAFreshBound(t *testing.T) {
+	journal := &fakeJournal{}
+	journal.supersedes, journal.noteLive = []store.StopFeedbackNote{supersede("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", 9)}, true
+	writer := &fakeCommenter{id: 77, delay: 1500 * time.Millisecond}
+	outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}.Step(context.Background())
+	if err != nil || outcome != "note-sent" || journal.noteFinished["sent"] != 77 {
+		t.Fatal(outcome, err, journal.noteFinished)
+	}
+	if journal.noteFinishLeft < 4500*time.Millisecond {
+		t.Fatal("finishing bound started before the forge call", journal.noteFinishLeft)
 	}
 }

@@ -212,13 +212,18 @@ func (db *DB) BeginStopFeedbackNote(ctx context.Context, repository string) (Sto
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	found := false
+	// A note past StopFeedbackPendingAge is never begun, even before the
+	// sweep supersedes it: the update re-checks the age when it runs, so a
+	// note that expired while the step waited (for example on a repository
+	// disconnect's lock) stays pending, and a disconnect no longer counts it.
+	pendingAge := `f.note_created_at>clock_timestamp()-interval '` + strconv.FormatInt(stopSeconds(StopFeedbackPendingAge), 10) + ` seconds'`
 	err := db.WithTx(ctx, func(tx *sql.Tx) error {
 		if AssertComponent(ctx, tx, "release-manager") != nil {
 			return ErrStopFeedback
 		}
 		f := &n.Stop
 		err := tx.QueryRowContext(ctx, `SELECT `+stopFeedbackColumns+`,f.note_pull_request FROM stop_feedback f
- WHERE f.repository=$1 AND f.note_state='pending' AND `+stopFeedbackNoteCurrent("f")+`
+ WHERE f.repository=$1 AND f.note_state='pending' AND `+pendingAge+` AND `+stopFeedbackNoteCurrent("f")+`
  ORDER BY f.note_created_at,f.issue_number LIMIT 1 FOR UPDATE OF f SKIP LOCKED`, repository).Scan(&f.Repository, &f.IssueNumber, &f.WorkItem, &f.Attempt, &f.IntakeGeneration, &f.Stage, &f.Stop, &f.StoppedAt, &n.PullRequest)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -226,8 +231,8 @@ func (db *DB) BeginStopFeedbackNote(ctx context.Context, repository string) (Sto
 		if err != nil || !n.valid() {
 			return ErrStopFeedback
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE stop_feedback SET note_state='intent',note_started_at=clock_timestamp()
- WHERE repository=$1 AND issue_number=$2 AND work_item_uuid=$3 AND note_state='pending'`, f.Repository, f.IssueNumber, f.WorkItem)
+		result, err := tx.ExecContext(ctx, `UPDATE stop_feedback f SET note_state='intent',note_started_at=clock_timestamp()
+ WHERE f.repository=$1 AND f.issue_number=$2 AND f.work_item_uuid=$3 AND f.note_state='pending' AND `+pendingAge, f.Repository, f.IssueNumber, f.WorkItem)
 		if err != nil {
 			return ErrStopFeedback
 		}
