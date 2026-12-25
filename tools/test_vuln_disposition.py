@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 
 import vuln_disposition as disposition
 
@@ -491,7 +492,7 @@ class SecondDeltaAuditTests(unittest.TestCase):
     def test_the_colon_refusing_lookahead_is_killed(self):
         pattern = disposition.NAMED_COORDINATE.pattern
         self.assertIn(r'|:(?![0-9]|', pattern)
-        self.mutated('NAMED_COORDINATE', pattern[:pattern.index('(?![A-Za-z0-9_./-]|:')] + COLON_REFUSING_LOOKAHEAD)
+        self.mutated('NAMED_COORDINATE', pattern[:pattern.index('(?![A-Za-z0-9_.-]|/')] + COLON_REFUSING_LOOKAHEAD)
         advisory = disposition.parse_advisory(body(124))[0]
         for named in ('log4j:log4j:1.2.17', '`log4j:log4j:jar:1.2.17`', 'x:y:pom:1'):
             with self.subTest(named=named):
@@ -500,9 +501,278 @@ class SecondDeltaAuditTests(unittest.TestCase):
     def test_dropping_the_dotted_detector_is_killed(self):
         self.mutated('NAMED_DOTTED', r'(?!)(.)(.)')
         advisory = disposition.parse_advisory(body(124))[0]
-        for named in ('g.b:a: it is affected', 'g.b:a:RELEASE', 'g.b:a:[1.0,2.0)', 'g.b:a@host'):
+        # Forms only the dotted detector names (RELEASE and ranges now count for undotted groups too).
+        for named in ('g.b:a: it is affected', 'g.b:a:sources', 'g.b:a@host', '$g.b:a'):
             with self.subTest(named=named):
                 self.assertEqual(disposition.unchecked_packages(f'{body(124)}\nsee {named} here\n', advisory), [])
+
+
+class Issue1745Tests(unittest.TestCase):
+    """The low follow-ups of the #1739 audit (#1745): more coordinate forms, hidden coordinates, NFKC."""
+
+    def named(self, text):
+        return disposition.unchecked_packages(f'{body(124)}\nsee {text} here\n', disposition.parse_advisory(body(124))[0])
+
+    def test_undotted_coordinates_with_a_version_keyword_range_or_path_are_named(self):
+        for named in ('log4j:log4j:RELEASE', 'log4j:log4j:LATEST', 'log4j:log4j:[1.2,1.3)', 'log4j:log4j:(,1.2.17]',
+                      'log4j:log4j:${log4j.version}', 'log4j:log4j/1.2.17', '`log4j:log4j/1.2.17`'):
+            with self.subTest(named=named):
+                self.assertEqual(self.named(named), ['log4j:log4j'])
+
+    def test_a_coordinate_in_braces_is_named(self):
+        for named in ('${log4j:log4j}', '{log4j:log4j}', '`${log4j:log4j}`', '${org.x:y}'):
+            with self.subTest(named=named):
+                self.assertEqual(self.named(named), [named.strip('`${}')])
+
+    def test_the_noise_exclusions_hold(self):
+        for noise in ('${script:javascript:1+1}', '${jndi:ldap://x.invalid/a}', 'urn:ai-sdlc:vex:00', 'a:b:c',
+                      'x:z:jarx:1', 'x:z:release', 'https://example.invalid:8443/x', 'mailto:a@b.invalid', '16:36:48Z',
+                      'pkg:maven/org.x/y@1', 'pkg:maven/x/y', 'ratio 1:1', '12:30', 'at 16:36/2', '${a:b:c}'):
+            with self.subTest(noise=noise):
+                self.assertEqual(self.named(noise), [])
+
+    def test_a_coordinate_hidden_by_an_invisible_character_is_named(self):
+        for named in ('log4j\u200b:log4j', 'log4j:\u200blog4j', 'log\u20604j:log4j',
+                      'log4j\u00ad:log4j', 'log4j\ufeff:log4j', 'log4j\u034f:log4j', 'log4j\ufe0f:log4j',
+                      'log4j\U000e0020:log4j', 'log4j\u200d\u200c:log4j'):
+            with self.subTest(named=named):
+                self.assertIn('log4j:log4j', self.named(named))
+
+    def test_a_coordinate_hidden_by_an_entity_or_an_escape_is_named(self):
+        for named in ('log4j&#58;log4j', 'log4j&#x3A;log4j', 'log4j&colon;log4j', 'log4j&amp;#58;log4j',
+                      'log4j&#8203;:log4j', 'log4j\\:log4j', '`log4j&#58;log4j:1.2.17`'):
+            with self.subTest(named=named):
+                self.assertEqual(self.named(named), ['log4j:log4j'])
+
+    def test_removing_a_character_never_loses_the_coordinate_before_it(self):
+        # Read as rendered, log4j:log4j\u200bcore is log4j:log4jcore; read as written it names log4j:log4j.
+        self.assertEqual(self.named('log4j:log4j\u200bcore'), ['log4j:log4j', 'log4j:log4jcore'])
+        # Both readings are normalized: NFKC as written finds what the rendered reading joins away.
+        self.assertIn('log4j:log4j', self.named('log4j\uff1alog4j\u200bcore'))
+
+    def test_a_full_width_colon_is_a_colon(self):
+        # NFKC maps the full-width colon (and full-width letters) to ASCII before any detector runs.
+        for named in ('log4j\uff1alog4j', 'org.example\uff1awidget', '\uff4c\uff4f\uff47\uff14\uff4a:log4j',
+                      'log4j\u200b\uff1alog4j'):
+            with self.subTest(named=named):
+                self.assertEqual(len(self.named(named)), 1)
+        record = run(body(125) + '\nAlso org.apache.commons\uff1acommons-configuration2.\n')
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'unchecked-package'))
+
+    def test_pom_xml_names_its_coordinates(self):
+        pom = ('<dependency>\n  <groupId>log4j</groupId>\n  <version>1.2.17</version>\n'
+               '  <artifactId> log4j </artifactId>\n</dependency>')
+        self.assertEqual(self.named(pom), ['log4j:log4j'])
+        for named in ('<groupId>log4j</groupId><artifactId>log4j</artifactId>',
+                      '<artifactId>log4j</artifactId><groupId>log4j</groupId>',
+                      '<GroupId>log4j</GroupId>\n<ArtifactId >log4j</ArtifactId>',
+                      '&lt;groupId&gt;log4j&lt;/groupId&gt;&lt;artifactId&gt;log4j&lt;/artifactId&gt;',
+                      '<groupId>log4j</groupId><scope>test</scope><unknown/><artifactId>log4j</artifactId>',
+                      '<m:groupId>log4j</m:groupId><m:artifactId>log4j</m:artifactId>'):
+            with self.subTest(named=named):
+                self.assertIn('log4j:log4j', self.named(named))
+        # Each element pairs only its own fields; an exclusion is its own element.
+        two = ('<dependencies><dependency><groupId>g.a</groupId><artifactId>x</artifactId><exclusions><exclusion>'
+               '<groupId>g.b</groupId><artifactId>y</artifactId></exclusion></exclusions></dependency>'
+               '<dependency><groupId>g.c</groupId><artifactId>z</artifactId></dependency></dependencies>')
+        self.assertEqual(self.named(two), ['g.a:x', 'g.b:y', 'g.c:z'])
+        # A child element between a dependency's fields keeps the dependency's pair (CodeRabbit on ce7b8467).
+        for between in ('<exclusions/>', '<exclusions />',
+                        '<exclusions><exclusion><groupId>g.b</groupId><artifactId>y</artifactId></exclusion></exclusions>'):
+            with self.subTest(between=between):
+                named = self.named(f'<dependency><groupId>log4j</groupId>{between}<artifactId>log4j</artifactId></dependency>')
+                self.assertIn('log4j:log4j', named)
+                self.assertNotIn('log4j:y', named)
+                self.assertNotIn('g.b:log4j', named)
+        hidden = body(124) + '\n<dependency><groupId>log4j</groupId><exclusions/><artifactId>log4j</artifactId></dependency>\n'
+        self.assertEqual(run(hidden)['reason'], 'unchecked-package')
+        # A snippet may start inside an element or leave one open.
+        self.assertEqual(self.named('<groupId>g.a</groupId><artifactId>x</artifactId></dependency>'
+                                    '<dependency><groupId>g.c</groupId><artifactId>z</artifactId>'), ['g.a:x', 'g.c:z'])
+        self.assertEqual(self.named('<dependency><groupId>log4j</groupId><artifactId>log4j</artifactId><exclusions>'),
+                         ['log4j:log4j'])
+        # Past the pair bound, every field still pairs with its nearest neighbour (no quadratic output).
+        many = '<list>' + ''.join(f'<groupId>g{n}</groupId><artifactId>a{n}</artifactId>' for n in range(9)) + '</list>'
+        named = set(self.named(many))
+        self.assertTrue({f'g{n}:a{n}' for n in range(9)} <= named)
+        self.assertLessEqual(len(named), 17)
+        # A property groupId is no coordinate.
+        self.assertEqual(self.named('<groupId>${project.groupId}</groupId><artifactId>x</artifactId>'), [])
+
+    def test_the_seeded_cases_keep_their_dispositions(self):
+        self.assertEqual(run(124)['justification'], 'component_not_present')
+        self.assertEqual(run(125)['justification'], 'vulnerable_code_not_present')
+
+    def test_the_detectors_are_linear(self):
+        # Each adversarial pattern at n and 4n bytes (4n within the body bound): a linear scan takes about 4 times
+        # as long, a quadratic one about 16 times. The best of three runs damps runner noise.
+        import time
+        advisory = disposition.parse_advisory(body(124))[0]
+        n = disposition.MAX_BODY_BYTES // 16
+        patterns = ('a:', 'a.', '{a:', '${', '<', '<a', '&#', '&amp;', '\u200b', 'a\u200b:', '\\:', 'a:a/', 'a:a:[', '<groupId>',
+                    '<groupId>g</groupId><artifactId>a</artifactId>', '< ', '</ ', '<!--', '-->', '<![CDATA[', '<dependency>',
+                    '</dependency>', '</exclusion>', '<dependency><exclusions></dependency>', '&#0', '&#9', '\u2236',
+                    '<a "', '<a "x"', "<a '", '<a b=">" ', '"', '&#58;\u2236\uff1a\u200b\\:')
+
+        def seconds(text):
+            best = float('inf')
+            for _ in range(3):
+                started = time.monotonic()
+                disposition.unchecked_packages(text, advisory)
+                best = min(best, time.monotonic() - started)
+            return best
+
+        cases = [(p, lambda size, p=p: p * (size // len(p))) for p in patterns]
+        cases += [(name, build) for name, build in (
+            ('<a x', lambda size: '<a ' + 'x' * size), ('< spaces !', lambda size: '<' + ' ' * size + '!'),
+            ('</ spaces !', lambda size: '</' + ' ' * size + '!'), ('a.: then x', lambda size: 'a.' * (size // 2) + ':'),
+            ('one huge reference', lambda size: '&#' + '9' * size), ('zeros then 58', lambda size: '&#' + '0' * size + '58;'),
+            ('open then close', lambda size: '<dependency>' * (size // 24) + '</dependency>' * (size // 26)),
+            ('long attributes', lambda size: '<groupId ' + 'a=">" ' * (size // 7)),
+            ('unclosed quote', lambda size: '<groupId a="' + 'x' * size))]
+        for name, build in cases:
+            with self.subTest(pattern=name):
+                small, large = seconds(build(n)), seconds(build(4 * n))
+                self.assertLess(large, 2.0)
+                self.assertLess(large, 9 * max(small, 0.002))
+
+    def test_the_fallback_pairs_only_coordinates(self):
+        # Past the pair bound, a 120,000-letter groupId next to 4,000 artifactIds must not build 4,000 long strings.
+        valid = ''.join(f'<groupId>g{n}</groupId><artifactId>a{n}</artifactId>' for n in range(9))
+        text = '<list>' + valid + '<groupId>' + 'g' * 120000 + '</groupId>' + ''.join(
+            f'<artifactId>b{n}</artifactId>' for n in range(4000)) + '</list>'
+        named = disposition.pom_coordinates(text)
+        self.assertTrue({f'g{n}:a{n}' for n in range(9)} <= named)
+        self.assertTrue(all(len(c) <= 2 * 100 + 1 for c in named))
+        self.assertEqual(disposition.pom_coordinates(text.replace('<list>' + valid, '<list>')), set())
+        self.assertEqual(disposition.pom_coordinates('<list>' + '<groupId>g.x</groupId>' * 9 + '<artifactId>a</artifactId>' * 9
+                                                     + '</list>'), {'g.x:a'})
+        self.assertEqual(disposition.pom_coordinates('<groupId>${g}</groupId><artifactId>a</artifactId>'), set())
+
+
+class Issue1745AuditTests(unittest.TestCase):
+    """The audit of #1748 at 9e018046."""
+
+    def named(self, text):
+        return disposition.unchecked_packages(f'{body(124)}\nsee {text} here\n', disposition.parse_advisory(body(124))[0])
+
+    def test_a_huge_decimal_reference_is_read_as_it_renders(self):
+        # int() refuses more than 4300 digits; html.unescape renders a reference above U+10FFFF as U+FFFD.
+        for huge in ('&#' + '9' * 5000 + ';', '&#' + '9' * 5000, '&#' + '0' * 5000 + '58;', '&amp;#' + '9' * 9000 + ';'):
+            with self.subTest(huge=huge[:8]):
+                self.assertEqual(self.named(huge), [])
+                self.assertEqual(self.named(huge + ' log4j&#58;log4j'), ['log4j:log4j'])
+        self.assertEqual(self.named('log4j&#' + '0' * 5000 + '58;log4j'), ['log4j:log4j'])
+        self.assertEqual(self.named('log4j&#0000058;log4j'), ['log4j:log4j'])
+        for text in ('&#58;', '&#0058', '&#99999999;', '&#1114111;', '&#1114112;', '&#0;', '&#00;x', '&#' + '9' * 8,
+                     '&#5;8', '&#0005;8', '&#00000000000005;8'):
+            with self.subTest(text=text):
+                import html
+                self.assertEqual(disposition.visible_text(text), disposition.visible_text(html.unescape(text)))
+
+    def test_a_decoder_refusal_refuses_the_body(self):
+        def refuse(*args):
+            raise ValueError('refused')
+        with unittest.mock.patch.object(disposition.html, 'unescape', refuse):
+            with self.assertRaises(disposition.AdvisoryError):
+                self.named('x')
+            with tempfile.TemporaryDirectory() as directory:
+                code, _, err = CommandLineTests.cli(self, 'decide', '--issue', str(FIXTURES / 'issue-124.md'),
+                                                    '--dependency-list', str(FIXTURES / 'rest-villains-cc84539e.list'),
+                                                    '--module', 'rest-villains', '--repository', REPO, '--revision', SHA,
+                                                    '--timestamp', TIME, '--out', directory)
+                self.assertEqual(code, 2)
+                self.assertIn('refused', err)
+        # Any other ValueError on the way to a record is a refusal too (exit 2, no traceback).
+        with unittest.mock.patch.object(disposition, 'unchecked_packages', refuse), tempfile.TemporaryDirectory() as directory:
+            code, _, err = CommandLineTests.cli(self, 'decide', '--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list',
+                                                str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains',
+                                                '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)
+            self.assertEqual((code, 'refused' in err), (2, True))
+
+    def test_the_cli_decides_a_body_with_a_huge_reference(self):
+        for extra, expected in (('', ('not_affected', None)), (' log4j&#58;log4j', ('undetermined', 'unchecked-package'))):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as directory:
+                issue = Path(directory) / 'issue.md'
+                issue.write_text(body(124) + '\n&#' + '9' * 5000 + ';' + extra + '\n')
+                code, out, _ = CommandLineTests.cli(self, 'decide', '--issue', str(issue), '--dependency-list',
+                                                    str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains',
+                                                    '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)
+                self.assertEqual(code, 0)
+                self.assertEqual((json.loads(out)['outcome'], json.loads(out)['reason']), expected)
+                self.assertTrue((Path(directory) / 'disposition.json').is_file())
+
+    def test_colon_look_alikes_that_survive_nfkc_are_colons(self):
+        for code in (0x02D0, 0x02F8, 0x0589, 0x05C3, 0x0703, 0x0704, 0x0903, 0x0A83, 0x1361, 0x1365, 0x16EC, 0x1803,
+                     0x1804, 0x1809, 0x205A, 0x2236, 0x2982, 0xA4FD, 0xA789, 0xFE30, 0xFE13, 0xFE55):
+            with self.subTest(code=hex(code)):
+                self.assertEqual(self.named(f'log4j{chr(code)}log4j'), ['log4j:log4j'])
+        # Only the rendered reading maps them: the written reading keeps the character.
+        self.assertNotIn(':', disposition.unicodedata.normalize('NFKC', '∶꞉'))
+
+    def test_pom_values_in_cdata_or_with_comments_are_read(self):
+        for snippet in ('<groupId><![CDATA[log4j]]></groupId><artifactId>log4j</artifactId>',
+                        '<groupId>log<!-- the group -->4j</groupId><artifactId>log4j</artifactId>',
+                        '<groupId>log<!-- the group --!>4j</groupId><artifactId>log4j</artifactId>',
+                        '<groupId>log<!-- a <!-- b -->4j</groupId><artifactId>log4j</artifactId>',
+                        '<!-- <dependency><groupId>log4j</groupId><artifactId>log4j</artifactId></dependency> -->',
+                        '<groupId>log4j</groupId><!-- unterminated <artifactId>log4j</artifactId>',
+                        '<groupId>log<!-- c -->4j</groupId><!-- unterminated <artifactId>log4j</artifactId>',
+                        '<dependency><groupId>log4j</groupId></exclusion><artifactId>log4j</artifactId></dependency>'):
+            with self.subTest(snippet=snippet):
+                self.assertIn('log4j:log4j', self.named(snippet))
+
+    def test_closing_an_outer_element_closes_the_inner_ones(self):
+        text = ('<dependency><groupId>g.a</groupId><artifactId>x</artifactId><exclusions><exclusion><groupId>g.b</groupId>'
+                '</dependency><dependency><groupId>g.c</groupId><artifactId>z</artifactId></dependency>')
+        self.assertEqual(disposition.pom_coordinates(text), {'g.a:x', 'g.c:z'})
+        # After the outer close nothing is open: a stray closing tag restores no inner level's fields.
+        self.assertEqual(disposition.pom_coordinates('<dependency><groupId>g.a</groupId><exclusions><exclusion></dependency>'
+                                                     '</exclusions><artifactId>y</artifactId>'), set())
+        # A closing tag outside any open element ends the fields before it (a snippet that starts inside one).
+        self.assertEqual(disposition.pom_coordinates('<groupId>g.a</groupId></dependency><artifactId>x</artifactId>'), set())
+
+    def test_every_group_of_an_element_pairs_with_its_artifact(self):
+        # Under the pair bound every groupId pairs with every artifactId, not only the nearest one.
+        self.assertEqual(disposition.pom_coordinates('<dependency><groupId>g.a</groupId><groupId>g.b</groupId>'
+                                                     '<artifactId>x</artifactId></dependency>'), {'g.a:x', 'g.b:x'})
+
+    def test_the_fallback_checks_the_field_it_reads(self):
+        # Past the pair bound, a long artifactId read after a valid groupId builds no long string.
+        valid = ''.join(f'<groupId>g{n}</groupId><artifactId>a{n}</artifactId>' for n in range(9))
+        named = disposition.pom_coordinates('<list>' + valid + '<artifactId>' + 'a' * 120000 + '</artifactId></list>')
+        self.assertTrue({f'g{n}:a{n}' for n in range(9)} <= named)
+        self.assertTrue(all(len(c) <= 2 * 100 + 1 for c in named))
+
+
+class Issue1745SecondReviewTests(unittest.TestCase):
+    """CodeRabbit on 7ac15cf1: no rendering step may hide what an earlier reading showed."""
+
+    def named(self, text):
+        return disposition.unchecked_packages(f'{body(124)}\nsee {text} here\n', disposition.parse_advisory(body(124))[0])
+
+    def test_a_step_that_adds_a_colon_after_the_artifact_keeps_the_earlier_reading(self):
+        # Decoded, log4j&#58;log4j∶ x reads log4j:log4j∶ x (named); mapped, log4j:log4j: x (a further segment).
+        for text in ('log4j&#58;log4j\u2236 text', 'log4j&#58;log4j\\:x', 'log4j\u2236log4j\\:x', 'log4j&#58;log4j\u200b:x',
+                     'log4j\uff1alog4j&#58;x', 'log4j\\:log4j\u2236x', 'log4j\u200b:log4j\uff1ax',
+                     # Full-width letters need NFKC and U+FE30 must be mapped before it (NFKC turns it into '..').
+                     '\uff4c\uff4f\uff47\uff14\uff4a\ufe30log4j'):
+            with self.subTest(text=text):
+                self.assertIn('log4j:log4j', self.named(text))
+
+    def test_readings_are_every_subset_of_the_steps(self):
+        self.assertEqual(disposition.readings('plain text'), {'plain text'})
+        self.assertEqual(len(disposition.readings('&#58;\u2236\uff1a\u200b\\:')), 32)
+        self.assertIn(disposition.visible_text('a&#58;\u2236'), disposition.readings('a&#58;\u2236'))
+
+    def test_a_quoted_attribute_may_hold_a_greater_than_sign(self):
+        for snippet in ('<groupId data-x=">">log4j</groupId><artifactId>log4j</artifactId>',
+                        "<groupId a='>'>log4j</groupId><artifactId b=\"x>y\">log4j</artifactId>",
+                        '<dependency a=">"><groupId>log4j</groupId><exclusions b=">"/><artifactId>log4j</artifactId></dependency>',
+                        '<groupId a=">log4j</groupId><artifactId>log4j</artifactId>',
+                        '<groupId ' + 'a="1" ' * 400 + '>log4j</groupId><artifactId>log4j</artifactId>'):
+            with self.subTest(snippet=snippet[:40]):
+                self.assertIn('log4j:log4j', self.named(snippet))
 
 
 class CommandLineTests(unittest.TestCase):
