@@ -118,6 +118,15 @@ ALLOWLIST_MANIFEST_DIFFERS = 'allowlist-manifest-differs'
 ALLOWLIST_UNREADABLE = 'allowlist-unreadable'
 ALLOWLIST_OTHER_CLUSTER = 'allowlist-other-cluster'
 ALLOWLIST_CHANGED = 'allowlist-changed'
+# Per-target delivery (#1757 S3): the refusals of a non-home target that
+# keeps the configuration's delivery options under its allowlist grant.
+DELIVERY_COLLISION = 'delivery-collision'
+DELIVERY_GRANT_DIFFERS = 'delivery-grant-differs'
+# Why a recorded grant does not keep delivery (the plan says so; delivery is
+# then dropped exactly as without a grant).
+GRANT_ENVIRONMENT_DIFFERS = 'environment-differs'
+GRANT_NO_DELIVERY_SECTION = 'no-delivery-section'
+GRANT_OPTIONS_DIFFER = 'options-differ'
 MAX_STATUS_ROTATIONS = 10
 # The stranding reasons a rotation can cause (a configuration the
 # publication no longer meets); a restored binding clears them. 'retried'
@@ -781,11 +790,22 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     if reader is not None and reader != target:
         raise Refused('The source read credential Secret ' + SOURCE_READER + ' belongs to another repository; replace '
                       'it with one for ' + target + ' (or remove it) before rotating')
+    # The target's delivery grant (#1757 S3), offered to the variant only for
+    # the live environment: a target shares the environment namespace.
+    grant = None
+    if not restore and target != home and entry is not None and entry.get('delivery') is not None:
+        if entry['delivery'].get('environment') == live['policy'].get('environment'):
+            grant = entry['delivery']
     if not restore:
         account = check_account(adapter, uid, target, source)
-        document, variant = adapter.variant(target, Path(manifest_path).resolve(), home)
-    if target != home and any(variant.options.get(flag) not in (None, False) for flag in install_rotation.DELIVERY_FLAGS):
-        raise Refused('Delivery settings never cross repositories')
+        document, variant = adapter.variant(target, Path(manifest_path).resolve(), home,
+                                            **({'delivery_grant': grant} if grant is not None else {}))
+    delivered = any(variant.options.get(flag) not in (None, False) for flag in install_rotation.DELIVERY_FLAGS)
+    delivery_grant = planned_delivery_grant(entry if target != home else None, grant, delivered, manifest)
+    if target != home and delivered and (delivery_grant is None or delivery_grant['state'] != 'kept'):
+        raise Refused('Delivery settings never cross repositories without a matching allowlist delivery grant')
+    if delivery_grant is not None and delivery_grant['state'] == 'kept':
+        refuse_delivery_collisions(adapter, uid, manifest, source, home)
     # Before any effect (#1689): what phase 4's installer run would refuse
     # after phase 3 re-scoped the credentials.
     require_immutable_kept(adapter, variant.options)
@@ -815,6 +835,9 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
             # refuse once its head changes.
             'allowlist': (None if allowlist is None else
                           {'revision': allowlist['revision'], 'digest': allowlist['digest'], 'entry': entry}),
+            # The target's delivery grant (#1757 S3): None without one (the
+            # pre-S3 plan, delivery dropped); kept, or not applied and why.
+            'deliveryGrant': delivery_grant,
             'phases': list(FROM_HOME_PHASES if source == home else PHASES)}
 
 
@@ -886,7 +909,8 @@ def recheck_validated_variant(adapter, intent):
     manifest = project_install.load(validated['manifestPath'], plan_['target'])
     if manifest_digest(manifest) != validated['manifestSHA256']:
         raise Refused('The validated target manifest changed since phase 0')
-    _, variant = adapter.variant(plan_['target'], Path(validated['manifestPath']), plan_['home'])
+    recheck_delivery_grant(adapter, plan_, 'resume')
+    _, variant = adapter.variant(plan_['target'], Path(validated['manifestPath']), plan_['home'], **grant_arguments(plan_))
     if not same_variant(variant, intent):
         raise Refused('The rotation variant changed since the plan')
     require_immutable_kept(adapter, variant.options)
@@ -918,7 +942,8 @@ def correct_dropped_immutables(adapter, intent):
         manifest = project_install.load(validated['manifestPath'], plan_['target'])
         if manifest_digest(manifest) != validated['manifestSHA256']:
             raise Refused('The validated target manifest changed since phase 0')
-        document, variant = adapter.variant(plan_['target'], Path(validated['manifestPath']), plan_['home'])
+        document, variant = adapter.variant(plan_['target'], Path(validated['manifestPath']), plan_['home'],
+                                            **grant_arguments(plan_))
         if not same_variant(variant, intent):
             raise Refused('The corrected rotation variant differs from the plan beyond the immutable options it '
                           'restores')
@@ -951,6 +976,7 @@ def phase_validate(adapter, intent, context):
     if manifest_digest(manifest) != plan_['manifest']['sha256']:
         raise Refused('The target manifest changed since the plan')
     recheck_allowlist(adapter, plan_, 'validate')
+    recheck_delivery_grant(adapter, plan_, 'validate')
     reader = source_reader_repository(adapter, uid)
     if reader is not None and reader != target:
         raise Refused('The source read credential Secret ' + SOURCE_READER + ' belongs to another repository')
@@ -972,7 +998,7 @@ def phase_validate(adapter, intent, context):
         manifest = filled_manifest(manifest, ruleset)
     path = Path(adapter.state) / BINDINGS / 'manifests' / (binding_name(target) + '.project.json')
     write_state(path, manifest)
-    document, variant = adapter.variant(target, path, home)
+    document, variant = adapter.variant(target, path, home, **grant_arguments(plan_))
     if not same_variant(variant, intent):
         raise Refused('The rotation variant changed since the plan')
     require_immutable_kept(adapter, variant.options)
@@ -1256,6 +1282,103 @@ def recheck_allowlist(adapter, plan_, phase):
                                % (planned['revision'], current['revision']))
 
 
+def planned_delivery_grant(entry, offered, delivered, manifest):
+    """The plan's record of a non-home target's delivery grant (#1757 S3):
+    None when the target has none (delivery dropped as before), else
+    {state, reason, environment, optionsSHA256}: kept when the variant kept
+    the delivery options under it, otherwise not applied, with the first
+    condition that failed (the delivery options are then dropped)."""
+    if entry is None or entry.get('delivery') is None:
+        return None
+    grant = entry['delivery']
+    record = {'environment': grant.get('environment'), 'optionsSHA256': grant.get('optionsSHA256')}
+    if delivered and offered is not None:
+        return dict(record, state='kept', reason=None)
+    if offered is None:
+        reason = GRANT_ENVIRONMENT_DIFFERS
+    elif not project_install.has_delivery(manifest):
+        reason = GRANT_NO_DELIVERY_SECTION
+    else:
+        reason = GRANT_OPTIONS_DIFFER
+    return dict(record, state='not-applied', reason=reason)
+
+
+def kept_delivery_grant(plan_):
+    """The grant a plan kept a non-home target's delivery under, or None."""
+    granted = plan_.get('deliveryGrant')
+    if isinstance(granted, dict) and granted.get('state') == 'kept':
+        return {'environment': granted['environment'], 'optionsSHA256': granted['optionsSHA256']}
+    return None
+
+
+def grant_arguments(plan_):
+    """adapter.variant's keyword for the plan's kept grant (none otherwise,
+    so a plan without one derives the pre-S3 variant)."""
+    grant = kept_delivery_grant(plan_)
+    return {'delivery_grant': grant} if grant is not None else {}
+
+
+def delivery_modules(manifest):
+    """{deployment names}, {node ports} of a project manifest's delivery
+    modules (empty without a delivery section)."""
+    delivery = manifest.get('delivery') if isinstance(manifest, dict) else None
+    modules = (delivery.get('modules') if isinstance(delivery, dict) else None) or []
+    deployments = {module['deployment'] for module in modules if isinstance(module, dict) and isinstance(module.get('deployment'), str)}
+    ports = {module['nodePort'] for module in modules
+             if isinstance(module, dict) and type(module.get('nodePort')) is int and module['nodePort'] != 0}
+    return deployments, ports
+
+
+def refuse_delivery_collisions(adapter, uid, manifest, source, home):
+    """A non-home target that delivers shares the environment namespace
+    with the home repository's production (and the departing source's, when
+    it is another granted target): its modules must name no Deployment and
+    no NodePort theirs do, or its delivery would roll another repository's
+    production Deployment to its own image, or collide on a node port. The
+    installed manifest is the source's; the home's is its recorded binding."""
+    others = []
+    installed = (helm_values(adapter).get('project') or {}).get('manifestJSON', '')
+    others.append((source, installed))
+    if source != home:
+        _, binding, _ = home_binding(adapter, home, uid)
+        others.append((home, binding['project']['manifestJSON']))
+    deployments, ports = delivery_modules(manifest)
+    for name, text in others:
+        try:
+            other = json.loads(text) if text else {}
+        except ValueError:
+            raise AllowlistRefused(DELIVERY_COLLISION, 'The installed project manifest of ' + name + ' cannot be read to '
+                                   'check delivery collisions') from None
+        taken_deployments, taken_ports = delivery_modules(other)
+        clash = sorted(deployments & taken_deployments)
+        if clash:
+            raise AllowlistRefused(DELIVERY_COLLISION, 'The delivery modules of the target name the Deployment '
+                                   + ', '.join(clash) + ' that ' + name + ' delivers in the shared environment '
+                                   'namespace; rename them in the target manifest')
+        clash = sorted(ports & taken_ports)
+        if clash:
+            raise AllowlistRefused(DELIVERY_COLLISION, 'The delivery modules of the target declare the NodePort '
+                                   + ', '.join(map(str, clash)) + ' that ' + name + ' already uses; choose another')
+
+
+def recheck_delivery_grant(adapter, plan_, phase):
+    """Before a phase that acts on a kept grant (validate, before the
+    credentials are re-scoped, and before the installer runs): the
+    configuration's delivery options digest is still the grant's, with every
+    file an option names read again."""
+    grant = kept_delivery_grant(plan_)
+    if grant is None:
+        return
+    try:
+        current = install_rotation.delivery_options_digest(adapter.options)
+    except ValueError:
+        current = None
+    if current != grant['optionsSHA256']:
+        raise AllowlistRefused(DELIVERY_GRANT_DIFFERS, 'The delivery options changed since the plan (phase ' + phase
+                               + '): they are no longer the ones the allowlist grant of ' + plan_['target']
+                               + ' records; restore them, or abandon the rotation')
+
+
 def phase_drain(adapter, intent, context):
     plan_ = intent['plan']
     source = plan_['source']['repository']
@@ -1277,6 +1400,7 @@ def phase_credentials(adapter, intent, context):
     versions = intent['completed']['snapshot']['credentialVersions']
     # Before the credentials move to the target (#1757).
     recheck_allowlist(adapter, plan_, 'credentials')
+    recheck_delivery_grant(adapter, plan_, 'credentials')
     rescoped = {}
     for name in plan_['account']['credentials']:
         rescoped[name] = github_client.rescope(api, adapter.kubectl, uid, name, source, target, intent, account,
@@ -1305,6 +1429,8 @@ def phase_install(adapter, intent, context):
     document = read_state(validated['variantPath'])
     if digest(document) != validated['variantSHA256']:
         raise Refused('The rotation variant document changed')
+    # The installer reads the delivery option files now: still the grant's.
+    recheck_delivery_grant(adapter, intent['plan'], 'upgrade')
     adapter.install(Path(validated['variantPath']), intent['planDigest'])
     current = read_intent(adapter.state)
     if current is None or current['planDigest'] != intent['planDigest'] or 'identities' not in current['completed']:
@@ -1741,6 +1867,14 @@ class Rotation:
                                     getattr(self, 'planned_manifest', None)))
         return (policy.get('repository') == self.source and repository_ == self.target
                 and policy.get('environment') == environment and admitted)
+
+    def allows_delivery(self, delivery_namespace):
+        """Whether the installer may configure the delivery station under
+        this rotation (#1757 S3): always without it and back home; for
+        another target only under the delivery grant the plan kept."""
+        if delivery_namespace is None or self.target == self.home:
+            return True
+        return kept_delivery_grant(self.intent['plan']) is not None
 
     def allows_project(self, policy, manifest):
         """The project binding moves only from the source's digest, to the
@@ -2267,8 +2401,8 @@ def local_adapter(config_path, extra=()):
     helm = [binaries.get('helm', 'helm'), '--kubeconfig', kubeconfig, '--kube-context', context]
     provider = container_provider(config['provider'])
 
-    def variant(target, manifest, home):
-        document = install_config.rotation_variant(config, target, manifest, home)
+    def variant(target, manifest, home, delivery_grant=None):
+        document = install_config.rotation_variant(config, target, manifest, home, delivery_grant)
         # The installer's own contract, checked at plan time on a private copy.
         with tempfile.TemporaryDirectory() as scratch:
             checked = Path(scratch) / 'variant.json'
@@ -2278,7 +2412,7 @@ def local_adapter(config_path, extra=()):
             except ValueError as error:
                 raise Refused('The rotation variant is not a valid installation: ' + str(error)) from None
         flags_ = {flags[key]: value for key, value in config.items() if key in flags}
-        return document, install_rotation.rotation_variant(flags_, target, manifest, home)
+        return document, install_rotation.rotation_variant(flags_, target, manifest, home, delivery_grant)
 
     def run_installer(document, token):
         code = install.main(['local', '--config', str(document), '--rotation-intent', token, *extra])

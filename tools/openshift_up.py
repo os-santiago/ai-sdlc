@@ -1640,7 +1640,7 @@ def install_section_options(config):
     return options
 
 
-def rotation_variant(config, target, manifest, home=None):
+def rotation_variant(config, target, manifest, home=None, delivery_grant=None):
     """The openshift-beta configuration of this installation re-pointed at the
     target repository (the OpenShift overlay of
     install_rotation.rotation_variant, issue #1640). Only the install section
@@ -1652,10 +1652,11 @@ def rotation_variant(config, target, manifest, home=None):
     production role (production.bootstrap requires install.delivery) is not
     re-run, because a rotation never runs that role. Offline; it applies
     nothing (`repository rotate`, #1643). home: the recorded home repository
-    (delivery is kept only for it)."""
+    (delivery is kept for it, and for another target only under its
+    allowlist delivery_grant, #1757 S3)."""
     import install_rotation
     options = install_section_options(config)
-    variant = install_rotation.rotation_variant(options, target, manifest, home)
+    variant = install_rotation.rotation_variant(options, target, manifest, home, delivery_grant)
     result = copy.deepcopy(config)
     section = result['install']
     for flag in variant.dropped:
@@ -1723,9 +1724,9 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     def adapter(bound):
         cluster = Cluster(bound, binaries, runner)
 
-        def variant(target, manifest, home):
+        def variant(target, manifest, home, delivery_grant=None):
             import install_rotation
-            document = rotation_variant(bound, target, manifest, home)
+            document = rotation_variant(bound, target, manifest, home, delivery_grant)
             # The configuration contract, checked at plan time: up's own
             # validation (without the production role, which a rotation
             # never runs), the model requirement and the installer argv.
@@ -1743,7 +1744,7 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
                 installer_args(document, 'local')
             except ValueError as error:
                 raise rotation.Refused('The rotation variant is not a valid installation: ' + str(error)) from None
-            return document, install_rotation.rotation_variant(options, target, manifest, home)
+            return document, install_rotation.rotation_variant(options, target, manifest, home, delivery_grant)
 
         def run_variant(document_path, token):
             # The variant was written by the session that validated it; on

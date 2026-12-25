@@ -830,6 +830,11 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
     # identities are configured from: only a connect serves from unbound.
     import install_repository_rotate
     install_repository_rotate.refuse_unbound_cluster(current_policy, rotation)
+    # A rotation configures delivery for a non-home target only under the
+    # allowlist delivery grant its plan kept (#1757 S3).
+    if rotation is not None and not rotation.allows_delivery(delivery_namespace):
+        raise ValueError('The rotation\'s plan keeps no delivery grant for ' + repository + '; delivery never crosses '
+                         'repositories without one')
     if current_policy is not None:
         if current_policy.get('metadata', {}).get('annotations', {}).get('ai-sdlc.io/cluster-uid') != cluster_uid:
             raise ValueError('Authority policy ownership does not match this installation')

@@ -30,14 +30,12 @@ is ``main`` (below) and the OpenShift one ``openshift_up.repository_rotate``.
 No output or state carries Secret content.
 """
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re
 import sys
 import time
 
-import install_options
 import install_repository_rotate as rotation
 import install_rotation
 import project_install
@@ -65,24 +63,17 @@ def built_in_rule(home):
 
 
 def delivery_options_digest(options):
-    """The SHA-256 of the installation's delivery options (#1757): every
-    configured option of install_rotation.DELIVERY_FLAGS, a path option by
-    the SHA-256 of the file it names. Stage S3 keeps a non-home target's
-    delivery only while this digest is the grant's."""
-    selected = {}
-    for flag in sorted(install_rotation.DELIVERY_FLAGS):
-        value = options.get(flag)
-        if value in (None, False, [], ''):
-            continue
-        if install_options.BY_FLAG[flag].kind == install_options.PATH:
-            try:
-                value = {'sha256': hashlib.sha256(Path(value).read_bytes()).hexdigest()}
-            except OSError:
-                raise rotation.Refused('The delivery option ' + flag + ' names a file that cannot be read') from None
-        selected[flag] = rotation.plain(value)
-    if not selected.get('--delivery'):
+    """The SHA-256 of the installation's delivery options
+    (install_rotation.delivery_options_digest, the one the rotation compares
+    with the grant), refused when delivery is off or an option's file cannot
+    be read."""
+    try:
+        value = install_rotation.delivery_options_digest(options)
+    except ValueError as error:
+        raise rotation.Refused(str(error)) from None
+    if value is None:
         raise rotation.Refused('--grant-delivery needs delivery enabled in the installation\'s configuration')
-    return rotation.digest(selected)
+    return value
 
 
 def account_actor(adapter, uid, target, served):

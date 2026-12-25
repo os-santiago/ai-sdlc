@@ -880,9 +880,10 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   plan, and so a new `--confirm` token, for the same inputs: a new rotation is planned again with `--plan`.
 - **Home-only options:** the vulnerability intake and external review options are dropped for every target but
   the recorded home; back home (`--restore`) they are kept, so the restored policy is the recorded one.
-- **Delivery never crosses repositories:** `install_rotation.rotation_variant(..., home)` drops every delivery
-  option (approval, registry and its push secret, images) for any target other than the recorded home, whatever the
-  target manifest declares. Back home, delivery enabled with a manifest that has no delivery section is refused.
+- **Delivery never crosses repositories without a grant:** `install_rotation.rotation_variant(..., home)` drops
+  every delivery option (approval, registry and its push secret, images) for any target other than the recorded
+  home, whatever the target manifest declares, unless the target's allowlist delivery grant applies (§6.9, #1757
+  S3). Back home, delivery enabled with a manifest that has no delivery section is refused.
   `--production-url` is installation-scoped and travels with `production.*`, which a rotation never touches. It is
   only the console's link.
 - **Thin overlays:** the local overlay (`install_repository_rotate.local_adapter`) reads the LocalInstallation
@@ -936,7 +937,7 @@ which only `repository allowlist` changes, one recorded revision at a time.
     repository (`github_client.inspect` with the stored token) and the ambient `gh` must be that account; the
     revision's actor is `gh:<login>`. `--grant-delivery` needs delivery configured and a `delivery` section in the
     manifest; it records `{environment, optionsSHA256}` (the SHA-256 of the configured delivery options, path options
-    by file content). Nothing uses the grant before S3. A second `--add` of a listed repository replaces its pin.
+    by file content). §6.9 describes how a rotation uses it. A second `--add` of a listed repository replaces its pin.
   - `--remove OWNER/NAME --reason TEXT (--plan | --confirm TOKEN)`, never the repository the installation serves.
   - `--show`: the recorded allowlist and the built-in default, read-only.
   - It holds the rotation lock and is refused while a rotation is interrupted. The plan reads the head (revision
@@ -1006,6 +1007,41 @@ which only `repository allowlist` changes, one recorded revision at a time.
   without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_rotate.py` covers the command
   (`AllowlistCommandTests`), the rotation's consumption, refusals and resume (`AllowlistRotationTests`), parity of
   the front doors and the installer identity.
+
+### 6.9 Per-target delivery (#1757 S3)
+
+- **Rule:** a rotation to a target other than the recorded home keeps the configuration's delivery options only
+  when all three hold: the target's allowlist entry has a delivery grant whose environment is the live
+  environment, the target manifest has a `delivery` section, and `install_rotation.delivery_options_digest` of the
+  configuration (path options by file content) is the grant's `optionsSHA256`. The allowlist command records the
+  grant with the same function. Without a grant the variant, and so the plan, is exactly the pre-S3 one.
+- **Plan:** `deliveryGrant` is `null` without a grant, else `{state, reason, environment, optionsSHA256}`.
+  `state` is `kept`, or `not-applied` with the first condition that failed (`environment-differs`,
+  `no-delivery-section`, `options-differ`); delivery is then dropped as without a grant. A variant that keeps
+  delivery without a kept grant is refused ("never cross repositories without a matching allowlist delivery
+  grant").
+- **Shared namespace:** the target delivers in the environment namespace, where the home repository's production
+  runs. A kept grant is refused with `delivery-collision` when a target delivery module names a Deployment, or
+  declares a NodePort, that a module of the installed (departing) manifest or of the recorded home binding's
+  manifest does: its delivery would roll another repository's production Deployment to its own image, or collide on
+  a node port. These checks are offline, from the manifests.
+- **Barriers:** the configuration's delivery options digest is checked again, as `delivery-grant-differs`:
+  - in phase 0 before it writes anything;
+  - on every resume before the next phase;
+  - before phase 3 re-scopes the credentials;
+  - before phase 4 runs the installer, which reads the option files then.
+
+  The allowlist head itself is rechecked as in S2 (`allowlist-changed`).
+- **Installer gate:** under `--rotation-intent`, `configure_identities` refuses a delivery station for a non-home
+  target unless the intent's plan kept a grant (`Rotation.allows_delivery`), before any identity write.
+- **Threat model:** the grant answers "the home's delivery settings are safe to reuse for this exact target in
+  this environment". It is recorded only by a confirmed, attributed allowlist revision, pinned to the options
+  digest, so an edited approval, registry, push secret or images file stops applying it. It is not a second
+  production: the target shares the namespace and the registry push credential the operator granted. A local
+  installation's implicit `delivery-images.json` beside the image lock is installation-scoped and not in the digest;
+  the OpenShift `install.deliveryImages` option is.
+- **Tests:** `tools/test_install_delivery_grant.py` covers the plan, the refusals and their positive twins, the
+  barriers' order (no credential moved, installer not run), the installer gate and the shared digest.
 
 ---
 

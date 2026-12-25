@@ -211,11 +211,11 @@ class RotationHarness(unittest.TestCase):
         name = path[len('/repos/'):]
         return {'full_name': name, 'permissions': {'push': self.push.get(name, False)}, 'archived': False, 'private': False}
 
-    def variant(self, target, manifest, home):
-        document = install_config.rotation_variant(self.config, target, manifest, home)
+    def variant(self, target, manifest, home, delivery_grant=None):
+        document = install_config.rotation_variant(self.config, target, manifest, home, delivery_grant)
         flags = {option.local: option.flag for option in __import__('install_options').OPTIONS if option.local}
         options = {flags[key]: value for key, value in self.config.items() if key in flags}
-        return document, install_rotation.rotation_variant(options, target, manifest, home)
+        return document, install_rotation.rotation_variant(options, target, manifest, home, delivery_grant)
 
     def install(self, document_path, token):
         """What install.py local does under --rotation-intent, on the stubs:
@@ -229,6 +229,9 @@ class RotationHarness(unittest.TestCase):
         args = SimpleNamespace(command='local', rotation_intent=token, repository=document['repository'],
                                project_manifest=Path(document['projectManifest']), refresh_github_credential=False)
         gate = rotation.local_gate(self.state, args)
+        # The installer's delivery gate (#1757 S3): its delivery station is
+        # configured only when the variant keeps delivery.
+        self.assertTrue(gate.allows_delivery(ENVIRONMENT if document.get('delivery') else None))
         live = json.loads(self.cluster()['configmaps']['ai-sdlc-authority']['data']['policy.json'])
         manifest = json.loads(Path(document['projectManifest']).read_text())
         compiled = self.compile(manifest)
@@ -1662,7 +1665,7 @@ class IdentityRotationTests(unittest.TestCase):
                                 'home': self.SOURCE},
                        'completed': {'validate': {'manifestSHA256': rotation.manifest_digest(self.manifest)}}}
 
-    def configure(self, rotation_=None, environment='production-test', manifest=None):
+    def configure(self, rotation_=None, environment='production-test', manifest=None, delivery_namespace=None):
         lock = {'image': {'repository': 'quay.io/os-santiago/ai-sdlc'}, 'migrator': {'digest': 'sha256:' + 'a' * 64}}
         compiled = hashlib.sha256(b'{"m":2}').hexdigest()
 
@@ -1677,7 +1680,8 @@ class IdentityRotationTests(unittest.TestCase):
              patch.object(install, 'run', side_effect=run), \
              patch.object(install, 'create_owned_secret') as create:
             result = install.configure_identities(['kubectl'], 'podman', lock, 'owned-uid', self.ROTATED, environment,
-                                                  project_manifest=manifest or self.manifest, rotation=rotation_)
+                                                  project_manifest=manifest or self.manifest, rotation=rotation_,
+                                                  delivery_namespace=delivery_namespace)
             create.assert_not_called()
         return json.loads(result['authority']['policyJSON']), compiled
 
@@ -2197,8 +2201,8 @@ class OpenShiftStatusAndContractTests(unittest.TestCase):
                  'no model': lambda document: document['install'].pop('modelUpstream', None)}
         for name, breaks in cases.items():
             with self.subTest(case=name):
-                def broken(config, target, manifest, home=None):
-                    document = original(config, target, manifest, home)
+                def broken(config, target, manifest, home=None, delivery_grant=None):
+                    document = original(config, target, manifest, home, delivery_grant)
                     breaks(document)
                     return document
                 seen = {}
@@ -2894,10 +2898,10 @@ class ToolBudgetRotationTests(RotationHarness):
         values.update(override)
         return super().adapter(**values)
 
-    def variant(self, target, manifest, home):
+    def variant(self, target, manifest, home, delivery_grant=None):
         import openshift_up
-        document = openshift_up.rotation_variant(self.openshift, target, manifest, home)
-        return document, install_rotation.rotation_variant(self.flags(), target, manifest, home)
+        document = openshift_up.rotation_variant(self.openshift, target, manifest, home, delivery_grant)
+        return document, install_rotation.rotation_variant(self.flags(), target, manifest, home, delivery_grant)
 
     def install(self, document_path, token):
         """The installer's budget guard on the variant, then the harness's
