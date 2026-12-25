@@ -161,17 +161,25 @@ func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session
 }
 
 // serveSPDY plays the kubelet's V4 exec server: it accepts the streams the
-// query asks for, reads stdin to EOF, lets answer write the outputs and then
-// closes every stream and the connection.
+// query asks for, waits until each one's reply is sent, reads stdin to EOF,
+// lets answer write the outputs and then closes every stream and the
+// connection. Like the kubelet, it answers only once every reply is on the
+// wire: the handler hands a stream over before its reply is written, so an
+// answer that drops the connection could otherwise leave the client waiting
+// for a reply that never comes, until the exchange's deadline (#1746).
 func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func(*spdyExchange), skipStdin bool) {
 	if _, err := httpstream.Handshake(r, w, []string{protocol.StreamProtocolV4Name}); err != nil {
 		t.Errorf("protocol: %v", err)
 		return
 	}
-	streams := make(chan httpstream.Stream, 4)
+	type accepted struct {
+		stream    httpstream.Stream
+		replySent <-chan struct{}
+	}
+	streams := make(chan accepted, 4)
 	capture := &hijackCapture{ResponseWriter: w}
-	conn := spdyserver.NewResponseUpgrader().UpgradeResponse(capture, r, func(s httpstream.Stream, _ <-chan struct{}) error {
-		streams <- s
+	conn := spdyserver.NewResponseUpgrader().UpgradeResponse(capture, r, func(s httpstream.Stream, replySent <-chan struct{}) error {
+		streams <- accepted{s, replySent}
 		return nil
 	})
 	if conn == nil {
@@ -185,9 +193,12 @@ func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func
 	}
 	exchange := &spdyExchange{r: r, conn: conn, netConn: capture.conn}
 	var stdin httpstream.Stream
+	var replies []<-chan struct{}
 	for range want {
 		select {
-		case s := <-streams:
+		case a := <-streams:
+			s := a.stream
+			replies = append(replies, a.replySent)
 			switch s.Headers().Get(core.StreamType) {
 			case core.StreamTypeError:
 				exchange.status = s
@@ -203,6 +214,14 @@ func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func
 			}
 		case <-time.After(2 * time.Second):
 			t.Error("streams not created")
+			return
+		}
+	}
+	for _, sent := range replies {
+		select {
+		case <-sent:
+		case <-time.After(2 * time.Second):
+			t.Error("stream replies not sent")
 			return
 		}
 	}
