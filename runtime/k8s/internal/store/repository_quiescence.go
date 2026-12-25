@@ -293,9 +293,13 @@ func seconds(d time.Duration) string { return strconv.FormatInt(int64(d/time.Sec
 //   - safety: a send is bounded by its sender's 30-second step context (and
 //     the forge client's shorter timeout), so after the intent age no forge
 //     request of that send can still be in flight. Its outcome is unknown
-//     for good, which is what uncertain records, and an intent is never
-//     returned to a sender again (only pending rows begin). A stale intent
-//     can produce no further effect, so it is not work in flight;
+//     for good, which is what uncertain records. A send begins only from
+//     pending, and every write fence and every release back to pending
+//     admits an intent only while it is younger than its intent age less
+//     FeedbackSendWindow (feedbackSendable): an intent that passed its fence
+//     is counted until its forge write has ended, and a stale intent is
+//     never fenced live or released to be sent again. A stale intent can
+//     produce no further effect, so it is not work in flight;
 //   - liveness: the drain polls this same read-only definition before any
 //     disconnect runs. Aging inside DisconnectRepository alone would leave a
 //     drain waiting forever once the release manager is gone or its

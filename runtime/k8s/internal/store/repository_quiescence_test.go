@@ -575,8 +575,8 @@ func TestDisconnectAdmitsStaleFeedbackIntents(t *testing.T) {
 	}
 
 	for name, started := range map[string][3]string{
-		"past": {ago(StopFeedbackIntentAge + time.Minute), ago(AdmissionFeedbackIntentAge + time.Minute), ago(ReadinessFeedbackIntentAge + time.Minute)},
-		"at":   {ago(StopFeedbackIntentAge), ago(AdmissionFeedbackIntentAge), ago(ReadinessFeedbackIntentAge)},
+		"past":      {ago(StopFeedbackIntentAge + time.Minute), ago(AdmissionFeedbackIntentAge + time.Minute), ago(ReadinessFeedbackIntentAge + time.Minute)},
+		"just past": {ago(StopFeedbackIntentAge), ago(AdmissionFeedbackIntentAge), ago(ReadinessFeedbackIntentAge)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rebound(t, admin)
@@ -820,14 +820,16 @@ func TestRepositoryQuiescenceBoundsEachClass(t *testing.T) {
 		"stop feedback note intent past its intent age": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'intent',9,clock_timestamp()-interval '20 minutes',clock_timestamp()-interval '11 minutes')`},
 		// The feedback intent age rule (issue #1756): an intent past its
-		// intent age, or exactly at it, is no longer work in flight.
-		"stop feedback intent past its intent age":      {stopFeedbackIntentSeed(ago(StopFeedbackIntentAge + time.Minute))},
-		"stop feedback intent at its intent age":        {stopFeedbackIntentSeed(ago(StopFeedbackIntentAge))},
-		"stop feedback note intent at its intent age":   {stopFeedbackNoteIntentSeed(ago(StopFeedbackIntentAge))},
-		"admission feedback intent past its intent age": {admissionFeedbackIntentSeed(ago(AdmissionFeedbackIntentAge + time.Minute))},
-		"admission feedback intent at its intent age":   {admissionFeedbackIntentSeed(ago(AdmissionFeedbackIntentAge))},
-		"readiness feedback intent past its intent age": {readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge + time.Minute))},
-		"readiness feedback intent at its intent age":   {readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge))},
+		// intent age, or that reached it by the time the inspection runs (seeded
+		// at exactly the age, so a few milliseconds past it), is no longer work
+		// in flight.
+		"stop feedback intent past its intent age":           {stopFeedbackIntentSeed(ago(StopFeedbackIntentAge + time.Minute))},
+		"stop feedback intent just past its intent age":      {stopFeedbackIntentSeed(ago(StopFeedbackIntentAge))},
+		"stop feedback note intent just past its intent age": {stopFeedbackNoteIntentSeed(ago(StopFeedbackIntentAge))},
+		"admission feedback intent past its intent age":      {admissionFeedbackIntentSeed(ago(AdmissionFeedbackIntentAge + time.Minute))},
+		"admission feedback intent just past its intent age": {admissionFeedbackIntentSeed(ago(AdmissionFeedbackIntentAge))},
+		"readiness feedback intent past its intent age":      {readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge + time.Minute))},
+		"readiness feedback intent just past its intent age": {readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge))},
 		"sent stop feedback note": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at,note_finished_at,note_comment_id)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'sent',9,clock_timestamp(),clock_timestamp(),clock_timestamp(),6)`},
 		"admission feedback past its pending age": {`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,created_at)

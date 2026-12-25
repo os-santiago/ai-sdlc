@@ -236,8 +236,8 @@ func (db *DB) BeginReadinessFeedback(ctx context.Context, repository string) (Re
 	return h, true, nil
 }
 
-// ReadinessFeedbackLive is the write fence: the row is still in intent and
-// its hold continues.
+// ReadinessFeedbackLive is the write fence: the row is still in intent,
+// started within its send bound (feedbackSendable), and its hold continues.
 func (db *DB) ReadinessFeedbackLive(ctx context.Context, h ReadinessHold) (bool, error) {
 	if !h.valid() {
 		return false, ErrReadinessFeedback
@@ -249,17 +249,18 @@ func (db *DB) ReadinessFeedbackLive(ctx context.Context, h ReadinessHold) (bool,
 	}
 	var live bool
 	if err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM readiness_feedback f
- WHERE f.repository=$1 AND f.issue_number=$2 AND f.held_since=$3 AND f.state='intent' AND `+readinessFeedbackCurrent+`)`, h.Repository, h.IssueNumber, h.HeldSince).Scan(&live); err != nil {
+ WHERE f.repository=$1 AND f.issue_number=$2 AND f.held_since=$3 AND f.state='intent' AND `+feedbackSendable("f.started_at", ReadinessFeedbackIntentAge)+` AND `+readinessFeedbackCurrent+`)`, h.Repository, h.IssueNumber, h.HeldSince).Scan(&live); err != nil {
 		return false, ErrReadinessFeedback
 	}
 	return live, nil
 }
 
 // ReleaseReadinessFeedback returns an intent to pending when its write fence
-// could not be evaluated, so no forge call happened.
+// could not be evaluated, so no forge call happened. An intent past its send
+// bound is not released (as ReleaseStopFeedback).
 func (db *DB) ReleaseReadinessFeedback(ctx context.Context, h ReadinessHold) error {
 	return db.readinessFeedbackTransition(ctx, h, `UPDATE readiness_feedback SET state='pending',started_at=NULL
- WHERE repository=$1 AND issue_number=$2 AND held_since=$3 AND state='intent'`)
+ WHERE repository=$1 AND issue_number=$2 AND held_since=$3 AND state='intent' AND `+feedbackSendable("started_at", ReadinessFeedbackIntentAge))
 }
 
 // FinishReadinessFeedback records a send's outcome exactly once from intent:

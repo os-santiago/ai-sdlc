@@ -334,9 +334,19 @@ age the rows, for three reasons:
 - **Safety.** A send runs inside its sender's 30-second step context, and the
   forge client times out sooner. After 10 minutes, no forge request of that
   send can still be in flight. Whether the comment was posted is unknown for
-  good, which is what `uncertain` records. An intent is never handed to a
-  sender again (only `pending` rows begin a send), so a stale intent can
-  produce no further effect.
+  good, which is what `uncertain` records. A send begins only from
+  `pending`. Every write fence (`StopFeedbackLive`, `StopFeedbackNoteLive`,
+  `AdmissionFeedbackLive`, `ReadinessFeedbackLive`), and every release of an
+  intent back to `pending` when its fence could not be evaluated
+  (`ReleaseStopFeedback`, `ReleaseStopFeedbackNote`,
+  `ReleaseReadinessFeedback`), admits an intent only while it is younger than
+  its intent age less `store.FeedbackSendWindow` (1 minute, well over the
+  forge writer's 15-second timeout). A send that passed its fence is
+  therefore still counted until its forge write has ended. A stale intent is
+  never fenced live or released to be sent again, so it can produce no
+  further effect. One case is left: a process frozen between a passed fence
+  and its forge write (for example a suspended VM), which no database fence
+  can stop.
 - **Liveness.** The drain polls this same read-only report before any
   disconnect runs. If only `store.DisconnectRepository` aged the rows, a drain
   would wait forever once the release manager is gone or its feedback option
