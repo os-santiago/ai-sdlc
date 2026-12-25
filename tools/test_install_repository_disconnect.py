@@ -845,7 +845,10 @@ class UnbindReleaseGuardTests(DisconnectHarness):
 class RollbackTests(DisconnectHarness):
     def rollback(self, token):
         with contextlib.redirect_stderr(io.StringIO()):
-            return disconnection.run_from_args(self.adapter(), AbandonTests.args(self, rollback=True, confirm=token))
+            # The harness clock: a rollout that never finishes ends the wait
+            # at once, not after POD_WAIT_SECONDS of real time.
+            return disconnection.run_from_args(self.adapter(), AbandonTests.args(self, rollback=True, confirm=token),
+                                               context=self.context)
 
     def assert_bound_again(self, result, token, annotated=True):
         cluster = self.cluster()
