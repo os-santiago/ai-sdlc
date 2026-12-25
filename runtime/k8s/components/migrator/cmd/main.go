@@ -80,6 +80,11 @@ func run() error {
 			return errors.New("unexpected repository disconnect arguments")
 		}
 		return disconnectRepository(os.Stdin, os.Stdout)
+	case "unbind-repository":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository unbind arguments")
+		}
+		return unbindRepository(os.Stdin, os.Stdout)
 	case "inspect-repository-binding":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected repository binding arguments")
