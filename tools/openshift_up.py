@@ -4813,8 +4813,9 @@ def forget_plan(config):
             # Only this state can resume or roll back the disconnect; the
             # cluster may already be annotated unbound and scaled down.
             warnings.append('A repository disconnect is interrupted (plan ' + str(intent['planDigest']) + ', phase '
-                            + str(intent['phase']) + '): forgetting its state drops the intent that resumes or rolls '
-                            'it back while the cluster may stay annotated unbound; resume or roll it back first')
+                            + str(intent['phase']) + '): forgetting its state would drop the intent that resumes or '
+                            'rolls it back while the cluster may stay annotated unbound, so --forget-state is refused '
+                            'until it is resumed, rolled back or abandoned')
         if warnings:
             plan['warnings'] = warnings
     if marker.exists() and bridge_egress.settings(config):

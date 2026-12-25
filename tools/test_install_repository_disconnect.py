@@ -578,6 +578,7 @@ class ForgetStateTests(unittest.TestCase):
                 plan_ = openshift_up.forget_plan(config)
         warning, = plan_['warnings']
         self.assertIn('repository disconnect is interrupted', warning)
+        self.assertIn('--forget-state is refused until it is resumed, rolled back or abandoned', warning)
         self.assertIn('phase unbind-record', warning)
 
 
@@ -1003,6 +1004,44 @@ class StatusTests(DisconnectHarness):
         summary = rotation.binding_summary(self.state, TARGET)
         newest = summary['rotations'][-1]
         self.assertEqual((newest['planDigest'], newest['disconnected']), (result['planDigest'], TARGET))
+
+
+class ReviewThreadTests(DisconnectHarness):
+    def test_pods_running_again_stop_the_unbind_record_on_resume(self):
+        token = self.planned()['confirm']
+        with ResumeTests.crash(self, 'unbind-record', False), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token)
+        self.update(lambda c: c['pods'].update({'ai-sdlc-worker-0': {'metadata': {
+            'name': 'ai-sdlc-worker-0', 'labels': {'app': 'ai-sdlc-worker'}}}}))
+        with self.assertRaisesRegex(rotation.Refused, 'pod ai-sdlc-worker-0 of ai-sdlc-worker is running'):
+            self.run_disconnect(confirm=token, resume=True)
+        self.assertEqual(self.unbound_rows(), [], 'nothing is recorded while a Pod runs')
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-record')
+        self.update(lambda c: c['pods'].pop('ai-sdlc-worker-0'))
+        self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
+
+    def test_a_resume_at_done_rechecks_the_cluster_and_the_annotation(self):
+        for change, pattern in (
+                (lambda c: c['configmaps']['ai-sdlc-authority']['metadata']['annotations'].update(
+                    {rotation.BINDING_STATE_ANNOTATION: 'bound'}), 'no longer records the installation unbound'),
+                (lambda c: c.update(uid='another-uid'), 'Cluster identity')):
+            with self.subTest(pattern=pattern):
+                self.setUp()
+                token = self.planned()['confirm']
+                with patch.object(rotation, 'write_served', side_effect=Crash('done')), self.assertRaises(Crash):
+                    self.run_disconnect(confirm=token)
+                self.assertEqual(rotation.read_intent(self.state)['phase'], rotation.DONE)
+                self.update(change)
+                with self.assertRaisesRegex(rotation.Refused, pattern):
+                    self.run_disconnect(confirm=token, resume=True)
+                self.assertIsNone(rotation.unbound_record(self.state), 'no unbound record was written')
+                self.assertIsNotNone(rotation.read_intent(self.state))
+
+    def test_a_resume_at_done_finishes_when_nothing_changed(self):
+        token = self.planned()['confirm']
+        with patch.object(rotation, 'write_served', side_effect=Crash('done')), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token)
+        self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
 
 
 if __name__ == '__main__':

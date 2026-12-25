@@ -916,16 +916,23 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
     (`<state>/repository-disconnects-rolled-back/`) is the audit record. Once the unbind is recorded (the database is
     unbound, or the intent reached verify) only `--resume` finishes it, and a connect serves again.
   - Rolling back by hand, when `--rollback` refuses because the release values differ from the snapshot beyond what
-    the disconnect changes (or the snapshot is missing): keep the intent; read the snapshot
-    (`<state>/repository-bindings/<owner>__<name>.json`) for the departing policy and `release.intakePaused`; upgrade
+    the disconnect changes, or because the snapshot is missing or changed. Keep the intent. Take the departing policy
+    and the intake setting before the drain from the snapshot (`<state>/repository-bindings/<owner>__<name>.json`:
+    `authority.policyJSON` and `release.intakePaused`). Without a valid snapshot, take them from the release history
+    instead (`helm history ai-sdlc -n ai-sdlc-runtime`, then `helm get values ai-sdlc -n ai-sdlc-runtime --revision N`
+    of the last revision before the one with `runtime.unbound`): its `authority.policyJSON` must hash (sha256 of the
+    exact text) to the intent's `plan.source.policySHA256` (`<state>/repository-rotation.json`), and intake was
+    running before the drain exactly when the intent's `completed.drain.pausedByDrain` is true. If no revision gives
+    a policy with that digest, stop: do not remove the annotation. Then upgrade
     the release with that policy as `authority.policyJSON`, `runtime.unbound` removed and `runtime.intakePaused` as
     recorded; wait for the runtime Deployments to roll out; check the database still records the repository bound
     (`repository status`); remove the annotation (`kubectl annotate configmap ai-sdlc-authority -n ai-sdlc-runtime
     ai-sdlc.io/binding-state-`); then move the intent file `<state>/repository-rotation.json` aside. Removing the
     annotation earlier would open the in-cluster gate on a stopped runtime.
   - `openshift down --forget-state` warns when the local served record says unbound (the cluster stays unbound and
-    only that state names what it is parked on) and while a disconnect is interrupted (only that state resumes or
-    rolls it back).
+    only that state names what it is parked on). An interrupted disconnect is named in its plan and refused, as any
+    interrupted rotation is (#1643): only that state resumes or rolls it back, so it must be resumed, rolled back or
+    abandoned first.
   - Known limit, left to S7: the status history scan and the variant check read disconnect intents as rotation
     intents where they read only common fields; S7's connect revisits both.
   - Threat model: the operator who runs it is trusted; the disconnect protects the served repository from stray work

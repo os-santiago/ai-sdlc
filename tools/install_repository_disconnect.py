@@ -450,6 +450,10 @@ def phase_unbind_record(adapter, intent, context):
     if (rotation.text_digest(live['policyJSON']) != released['policySHA256'] or live['policy'].get('freeze') is not True
             or live['annotations'].get(rotation.BINDING_STATE_ANNOTATION) != 'unbound'):
         raise Refused('The runtime does not hold the frozen, unbound authority policy phase 3 installed')
+    # Again on every pass (a resume too): nothing of the scaled Deployments
+    # runs when the database records the unbind (store.UnbindRepository's
+    # contract); verify checks again after it.
+    wait_scaled_down(adapter, context)
     project = live['policy'].get('projectSHA256', '')
     intake = intake_config(adapter)
     reason = unbind_reason(intent)
@@ -540,6 +544,13 @@ def execute(adapter, intent, context=None):
         intent['completed'][phase] = PHASE_FUNCTIONS[phase](adapter, intent, context)
         intent['phase'] = PHASES[PHASES.index(phase) + 1] if phase != PHASES[-1] else rotation.DONE
         rotation.save(adapter, intent)
+    # Before the result is written, also when a resume starts at done (an
+    # interruption after verify was saved): the same cluster, still unbound.
+    if rotation.cluster_uid(adapter) != intent['plan']['clusterUID']:
+        raise Refused('Cluster identity changed since the plan')
+    if binding_state(adapter) != 'unbound':
+        raise Refused('The authority ConfigMap no longer records the installation unbound ('
+                      + rotation.BINDING_STATE_ANNOTATION + '); refusing to record the disconnect as finished')
     intent['finishedAt'] = rotation.utc_now()
     history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
     rotation.write_state(history / (intent['planDigest'] + '.json'), intent)
