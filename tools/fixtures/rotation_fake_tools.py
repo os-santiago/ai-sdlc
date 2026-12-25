@@ -42,7 +42,16 @@ def kubectl(state, args):
     if args[:2] == ['get', 'namespace']:
         return state['uid']
     if args[0] == 'get':
-        kind, name = args[1], args[2]
+        namespace = args[args.index('-n') + 1] if '-n' in args else NAMESPACE
+        words = [a for a in strip(args, {'-n', '-o'}) if a != '--ignore-not-found']
+        if len(words) == 2:
+            # A list (repository disconnect's scale-down wait, #1757 S6).
+            store = {'deployments': 'deployments', 'pods': 'pods'}[words[1]]
+            return json.dumps({'items': list(state[store].values())})
+        kind, name = words[1], words[2]
+        if namespace != NAMESPACE:
+            resource = state.get('namespaces', {}).get(namespace, {}).get(kind, {}).get(name)
+            return json.dumps(resource) if resource is not None else ''
         store = {'configmap': 'configmaps', 'secret': 'secrets', 'deployment': 'deployments', 'pod': 'pods'}[kind]
         resource = state[store].get(name)
         return json.dumps(resource) if resource is not None else ''
@@ -80,12 +89,42 @@ def helm(state, args):
     if args[:2] == ['upgrade', 'ai-sdlc']:
         values = json.loads(Path(args[args.index('-f') + 1]).read_text())
         state['release'] = values
+        if values.get('authority', {}).get('policyJSON'):
+            # The chart installs the release's authority policy.
+            state['configmaps']['ai-sdlc-authority']['data']['policy.json'] = values['authority']['policyJSON']
+        if values.get('runtime', {}).get('unbound'):
+            unbind(state)
+            return ''
         intake = state['deployments']['ai-sdlc-intake']
         replicas = 0 if values.get('runtime', {}).get('intakePaused') else 1
         intake['spec']['replicas'] = replicas
         intake['status'].update(updatedReplicas=replicas, availableReplicas=replicas)
         return ''
     raise SystemExit('unexpected helm call: ' + ' '.join(args))
+
+
+def unbind(state):
+    """runtime.unbound (#1757 S4): every Deployment but the kept ones
+    renders 0 replicas; its Pods go, but a Pod named in stuckPods stays
+    terminating, and a Deployment named in lagging still reports replicas."""
+    kept = state.get('keptDeployments', ['ai-sdlc-flow-console'])
+    zeroed = []
+    for name, deployment in state['deployments'].items():
+        if name in kept:
+            continue
+        deployment['metadata']['generation'] = deployment['metadata'].get('generation', 1) + 1
+        deployment['spec']['replicas'] = 0
+        lagging = name in state.get('lagging', [])
+        deployment['status'].update(observedGeneration=deployment['metadata']['generation'], updatedReplicas=0,
+                                    availableReplicas=0, replicas=1 if lagging else 0)
+        zeroed.append((deployment.get('spec', {}).get('selector') or {}).get('matchLabels') or {})
+    for name, pod in list(state['pods'].items()):
+        labels = pod['metadata'].get('labels') or {}
+        if any(selector and all(labels.get(k) == v for k, v in selector.items()) for selector in zeroed):
+            if name in state.get('stuckPods', []):
+                pod['metadata']['deletionTimestamp'] = '2026-12-25T00:00:00Z'
+            else:
+                del state['pods'][name]
 
 
 def podman(state, args):
@@ -157,6 +196,42 @@ def podman(state, args):
         return json.dumps({'version': 'ai-sdlc.repository-disconnect/v1', 'state': 'disconnected',
                            **{key: row[key] for key in ('repository', 'authorityRevision', 'projectSHA256', 'intakeDigest')},
                            **ended})
+    if operation == 'unbind-repository':
+        # store.UnbindRepository (#1757 S4): the policy must be frozen; the
+        # newest connected-or-unbound record must be a connected one naming
+        # the repository; no work in flight. lockCollisions generic denials
+        # first (the maintenance try-lock held elsewhere).
+        if database.get('lockCollisions', 0):
+            database['lockCollisions'] -= 1
+            STATE.write_text(json.dumps(state))  # the count survives the failed call
+            sys.stderr.write('Error: repository unbind denied\n')
+            raise SystemExit(1)
+        policy = json.loads(request['policyJSON'])
+        config = json.loads(request['intakeConfigJSON'])
+        if not policy.get('keys') or not policy.get('grants') or config['repository'] != policy['repository']:
+            sys.stderr.write('Error: repository unbind denied\n')
+            raise SystemExit(1)
+        if policy.get('freeze') is not True:
+            sys.stderr.write('Error: repository unbind denied: not-frozen\n')
+            raise SystemExit(1)
+        repository = policy['repository']
+        served = [row for row in database.get('connections', []) if row.get('state', 'connected') in ('connected', 'unbound')]
+        if not served or served[-1].get('state', 'connected') != 'connected' or served[-1]['repository'] != repository:
+            sys.stderr.write('Error: repository unbind denied: not-bound\n')
+            raise SystemExit(1)
+        busy = database.get('busy', {}).get(repository, {})
+        if any(count for name, count in busy.items() if name != 'awaitingMerge'):
+            sys.stderr.write('Error: repository unbind denied: busy\n')
+            raise SystemExit(1)
+        ended = database.setdefault('work', {}).pop(repository, {'workItems': 0, 'executions': 0, 'strandings': 0,
+                                                                  'staleIntents': 0})
+        row = {'repository': repository, 'state': 'unbound', 'authorityRevision': revision(request['policyJSON']),
+               'projectSHA256': policy['projectSHA256'], 'intakeDigest': intake_digest(request['intakeConfigJSON']),
+               'actor': request['actor'], 'reason': request['reason']}
+        database.setdefault('connections', []).append(row)
+        return json.dumps({'version': 'ai-sdlc.repository-unbind/v1', 'state': 'unbound',
+                           **{key: row[key] for key in ('repository', 'authorityRevision', 'projectSHA256', 'intakeDigest')},
+                           **ended})
     if operation == 'inspect-repository-binding':
         repository = request['repository']
         config = json.loads(request['intakeConfigJSON'])
@@ -168,7 +243,9 @@ def podman(state, args):
         sequence = database.get('stranded', {}).get(repository) or [{}]
         stranded = sequence.pop(0) if len(sequence) > 1 else sequence[0]
         present = intake_digest(request['intakeConfigJSON']) in database.get('cursors', {}).get(repository, [])
+        served = [row for row in database.get('connections', []) if row.get('state', 'connected') in ('connected', 'unbound')]
         return json.dumps({'version': 'ai-sdlc.repository-binding-inspection/v1', 'repository': repository,
+                           'bound': not served or served[-1].get('state', 'connected') != 'unbound',
                            'stranded': stranded, 'cursor': {'present': present, 'hasWatermark': present},
                            'connections': list(reversed(database.get('connections', [])))[:20]})
     raise SystemExit('unexpected podman call')

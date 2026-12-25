@@ -1684,11 +1684,14 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     and helm to the installation, through the installer identity's session
     when the configuration uses one."""
     import install_repository_rotate as rotation
+    import install_repository_disconnect as disconnection
     selected = list(argv)
-    if not selected or selected[0] not in ('rotate', 'status'):
+    if not selected or selected[0] not in ('rotate', 'status', 'disconnect'):
         raise ValueError('Usage: ./install.sh openshift repository rotate --config FILE (--to OWNER/NAME '
                          '--project-manifest FILE | --restore) [--plan | --confirm TOKEN [--resume]], '
-                         './install.sh openshift repository rotate --config FILE --abandon --confirm TOKEN, or '
+                         './install.sh openshift repository rotate --config FILE --abandon --confirm TOKEN, '
+                         './install.sh openshift repository disconnect --config FILE [--end-home-work] [--plan | '
+                         '--confirm TOKEN [--resume] | --abandon --confirm TOKEN], or '
                          './install.sh openshift repository status --config FILE')
     command = selected[0]
     parser = argparse.ArgumentParser(prog='install.sh openshift repository ' + command,
@@ -1696,6 +1699,9 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration of the installation')
     if command == 'rotate':
         rotation.add_arguments(parser)
+    elif command == 'disconnect':
+        # repository disconnect (#1757 S6): the same base and session.
+        disconnection.add_arguments(parser)
     args = parser.parse_args(selected[1:])
     # --abandon only reads the cluster (and writes local state): no renewal,
     # no installer session.
@@ -1754,6 +1760,8 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     def rotate(bound):
         if command == 'status':
             return rotation.report(rotation.repository_status(adapter(bound)))
+        if command == 'disconnect':
+            return rotation.report(disconnection.run_from_args(adapter(bound), args))
         return rotation.report(rotation.run_from_args(adapter(bound), args))
 
     if command == 'status':
@@ -4771,7 +4779,19 @@ def forget_plan(config):
         entries = list(state.iterdir())
         if len(entries) != 1 or entries[0].name != PENDING or not entries[0].is_file() or entries[0].is_symlink():
             raise ValueError('The state of cluster ' + config['cluster'] + ' is not an OpenShift installation; refusing')
-    elif bridge_egress.settings(config):
+    else:
+        import install_repository_rotate
+        try:
+            parked = install_repository_rotate.unbound_record(state)
+        except install_repository_rotate.Refused:
+            parked = {'repository': 'an unreadable served record'}
+        if parked is not None:
+            # #1757 S6: the cluster stays unbound, and only this state names
+            # what it is parked on (a later connect --restore needs it).
+            plan['warnings'] = ['The installation is unbound (parked on ' + str(parked.get('repository')) + '): '
+                                'forgetting its state drops the parked binding and its restore records while the '
+                                'cluster stays unbound; connect or restore it first, or run down to remove it']
+    if marker.exists() and bridge_egress.settings(config):
         record = ownership_record(config)
         uid = record.get('clusterUID') if isinstance(record, dict) else None
         if not isinstance(uid, str) or not uid.strip() or record.get('cluster', config['cluster']) != config['cluster']:

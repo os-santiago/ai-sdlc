@@ -76,6 +76,9 @@ PHASES = ('validate', 'snapshot', 'drain', 'credentials', 'identities', 'upgrade
 # installation returns to it); every other departing repository is
 # disconnected once the target's connection is recorded.
 FROM_HOME_PHASES = tuple(phase for phase in PHASES if phase != 'disconnect')
+# repository disconnect's phases (#1757 S6, install_repository_disconnect):
+# its intent shares this module's intent file, lock and write block.
+DISCONNECT_PHASES = ('validate', 'snapshot', 'drain', 'unbind-release', 'unbind-record', 'verify')
 DONE = 'done'
 NAMESPACE = 'ai-sdlc-runtime'
 RELEASE = 'ai-sdlc'
@@ -140,6 +143,16 @@ DIGEST = re.compile(r'[a-f0-9]{64}')
 
 class Refused(ValueError):
     """A refusal of the rotation; it names no Secret value."""
+
+
+class MigratorRefusal(ValueError):
+    """unbind-repository's refusal (#1757 S6): suffix is its fixed reason
+    (not-frozen, not-bound or busy), or '' for the generic denial (a malformed
+    request, or the maintenance lock held by another operation)."""
+
+    def __init__(self, suffix):
+        super().__init__('The migrator refused unbind-repository' + (': ' + suffix if suffix else ''))
+        self.suffix = suffix
 
 
 def repository(value):
@@ -246,7 +259,7 @@ def read_intent(state):
     intent = read_state(Path(state) / INTENT)
     if intent is not None and (not isinstance(intent, dict) or intent.get('version') != VERSION
                                or not DIGEST.fullmatch(str(intent.get('planDigest')))
-                               or intent.get('phase') not in PHASES + (DONE,)
+                               or intent.get('phase') not in PHASES + DISCONNECT_PHASES + (DONE,)
                                or digest(intent.get('plan')) != intent['planDigest']):
         raise Refused('Invalid repository rotation intent: ' + str(Path(state) / INTENT))
     return intent
@@ -960,7 +973,7 @@ def migrator(adapter, operation, payload):
     private stdin. Its output is parsed, its stderr never shown: only the
     permanent identity refusal is told apart."""
     if operation not in ('inspect-repository-quiescence', 'record-repository-connection', 'disconnect-repository',
-                         'inspect-repository-binding'):
+                         'inspect-repository-binding', 'unbind-repository'):
         raise Refused('Unsupported migrator operation')
     values = helm_values(adapter)
     image = str((values.get('image') or {}).get('repository', '')) + '@' + str((values.get('migrator') or {}).get('digest', ''))
@@ -990,6 +1003,10 @@ def migrator(adapter, operation, payload):
                           'after the target connection is recorded')
         if operation == 'disconnect-repository' and result.stderr.rstrip().endswith(': busy'):
             raise Refused('The departing repository has work in flight again; drain it, then resume')
+        if operation == 'unbind-repository':
+            # Only the fixed suffix is read, never the rest of stderr.
+            raise MigratorRefusal(next((suffix for suffix in ('not-frozen', 'not-bound', 'busy')
+                                        if result.stderr.rstrip().endswith(': ' + suffix)), ''))
         raise ValueError('The migrator refused ' + operation)
     if len(result.stdout) > 65536:
         if quiescence:
@@ -1367,6 +1384,10 @@ def rotate(adapter, target, manifest_path, confirm=None, show_plan=False, resume
             raise Refused('An interrupted repository rotation (plan ' + intent['planDigest'] + ', phase '
                           + intent['phase'] + ') must be resumed first: --resume --confirm ' + intent['planDigest']
                           + abandon_hint(intent))
+        if intent is not None and disconnecting(intent):
+            raise Refused('An interrupted repository disconnect (plan ' + intent['planDigest'] + ', phase '
+                          + intent['phase'] + ') must be resumed with ' + resume_command(intent) + ' --resume --confirm '
+                          + intent['planDigest'] + abandon_hint(intent))
         if intent is not None:
             plan_ = intent['plan']
             if (restore != bool(plan_.get('restore'))
@@ -1600,6 +1621,15 @@ def lock_held(state):
     return False
 
 
+def disconnecting(intent):
+    """Whether intent is a repository disconnect's (#1757 S6)."""
+    return isinstance(intent.get('plan'), dict) and intent['plan'].get('operation') == 'disconnect'
+
+
+def resume_command(intent):
+    return './install.sh repository ' + ('disconnect' if disconnecting(intent) else 'rotate')
+
+
 def abandon_hint(intent):
     """For an intent abandon would accept (by its phases): the pointer."""
     if intent['phase'] in ABANDONABLE and set(intent.get('completed', {})) <= set(EFFECT_FREE):
@@ -1613,9 +1643,9 @@ def refuse_interrupted(state):
     back, a policy or intake restored) under the rotation's stored "done"."""
     intent = read_intent(state)
     if intent is not None:
-        raise Refused('A repository rotation is interrupted (plan ' + intent['planDigest'] + ', phase '
-                      + intent['phase'] + '); resume it: ./install.sh repository rotate --resume --confirm '
-                      + intent['planDigest'] + abandon_hint(intent))
+        raise Refused('A repository ' + ('disconnect' if disconnecting(intent) else 'rotation') + ' is interrupted '
+                      '(plan ' + intent['planDigest'] + ', phase ' + intent['phase'] + '); resume it: '
+                      + resume_command(intent) + ' --resume --confirm ' + intent['planDigest'] + abandon_hint(intent))
 
 
 # The front doors' ownership records (install.py local and
@@ -2072,13 +2102,18 @@ def local_adapter(config_path, extra=()):
 
 USAGE = ('Usage: ./install.sh repository rotate --config LOCAL.json (--to OWNER/NAME --project-manifest FILE | --restore) '
          '[--plan | --confirm TOKEN [--resume]] [-- INSTALLER-ARGS], ./install.sh repository rotate --config LOCAL.json '
-         '--abandon --confirm TOKEN, or ./install.sh repository status --config LOCAL.json')
+         '--abandon --confirm TOKEN, ./install.sh repository disconnect --config LOCAL.json [--end-home-work] '
+         '[--plan | --confirm TOKEN [--resume] | --abandon --confirm TOKEN], or ./install.sh repository status --config '
+         'LOCAL.json')
 
 
 def main(argv=None):
     selected = list(sys.argv[1:] if argv is None else argv)
-    if not selected or selected[0] not in ('rotate', 'status'):
+    if not selected or selected[0] not in ('rotate', 'status', 'disconnect'):
         raise ValueError(USAGE)
+    if selected[0] == 'disconnect':
+        import install_repository_disconnect
+        return install_repository_disconnect.main(selected[1:])
     if selected[0] == 'status':
         parser = argparse.ArgumentParser(prog='install.sh repository status', description=repository_status.__doc__.split('\n')[0])
         parser.add_argument('--config', type=Path, required=True, help='The installation\'s reviewed LocalInstallation JSON')
