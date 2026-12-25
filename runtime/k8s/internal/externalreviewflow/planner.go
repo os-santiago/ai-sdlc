@@ -309,6 +309,23 @@ func (p Planner) threadFence(fence externalreview.WriteFence, cfg externalreview
 	}
 }
 
+// intentFence adds the journal half of the write fence (issue #1761): the
+// thread's reply (or, with resolve, its resolution) is still in an intent
+// within its send bound (store.ExternalReviewIntentLive), checked last, right
+// before the forge write. A write is never sent for an intent that
+// repository quiescence stopped counting.
+func (p Planner) intentFence(fence externalreview.WriteFence, publicationID, thread string, resolve bool) externalreview.WriteFence {
+	return func(ctx context.Context) error {
+		if e := fence(ctx); e != nil {
+			return e
+		}
+		if live, e := p.DB.ExternalReviewIntentLive(ctx, publicationID, thread, resolve); e != nil || !live {
+			return errStopped
+		}
+		return nil
+	}
+}
+
 func sortedActors(actors []string) []string {
 	out := slices.Clone(actors)
 	slices.Sort(out)
@@ -345,7 +362,7 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 		wrote := false
 		if created {
 			wrote = true
-			state, comment := sentReply(p.Forge.Reply(ctx, p.threadFence(fence, cfg, s, t.Thread), t.Thread, body))
+			state, comment := sentReply(p.Forge.Reply(ctx, p.intentFence(p.threadFence(fence, cfg, s, t.Thread), s.PublicationID, t.Thread, false), t.Thread, body))
 			if p.finish(func(c context.Context) error {
 				return p.DB.FinishExternalReviewReply(c, s.PublicationID, t.Thread, state, comment)
 			}) != nil {
@@ -368,7 +385,7 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 			if begun {
 				wrote = true
 				resolved := "resolved"
-				if p.Forge.Resolve(ctx, p.threadFence(fence, cfg, s, t.Thread), t.Thread) != nil {
+				if p.Forge.Resolve(ctx, p.intentFence(p.threadFence(fence, cfg, s, t.Thread), s.PublicationID, t.Thread, true), t.Thread) != nil {
 					resolved = "uncertain"
 				}
 				if p.finish(func(c context.Context) error {

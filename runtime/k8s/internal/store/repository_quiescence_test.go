@@ -259,6 +259,36 @@ func readinessFeedbackIntentSeed(started string) string {
  VALUES('{repo}',7,clock_timestamp()-interval '1 day','baseline-red',clock_timestamp()-interval '1 day','intent',` + started + `)`
 }
 
+// Seeds of the release manager's other forge journals (issue #1761), each
+// with its bounded timestamp at the SQL timestamp at.
+func strandingIntentSeed(started string) string {
+	return `INSERT INTO merge_strandings(publication_id,repository,issue_number,generation,pull_request,branch,reason,first_observed_at,observed_at,state,started_at)
+ VALUES('{pub}','{repo}',7,1,70,'ai-sdlc/issue-7-` + strings.Repeat("a", 32) + `','authority',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day','intent',` + started + `)`
+}
+
+func retiredBranchSeed(finished string) string {
+	return `INSERT INTO merge_strandings(publication_id,repository,issue_number,generation,pull_request,branch,reason,first_observed_at,observed_at,state,comment_id,started_at,finished_at,branch_state)
+ VALUES('publication-{hex:rb}','{repo}',8,1,71,'ai-sdlc/issue-8-` + strings.Repeat("b", 32) + `','retried',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day','superseded',4242,clock_timestamp()-interval '1 day',` + finished + `,'pending')`
+}
+
+func replyIntentSeed(created string) string {
+	return `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,created_at)
+ VALUES('{pub}','PRRT_reply','not-applicable','outdated','` + qhex("body") + `',false,` + created + `)`
+}
+
+func resolveIntentSeed(started string) string {
+	return `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,created_at,state,finished_at,comment_id,resolve_state,resolve_started_at)
+ VALUES('{pub}','PRRT_resolve','not-applicable','outdated','` + qhex("body") + `',true,clock_timestamp()-interval '1 day','sent',clock_timestamp()-interval '1 day','c1','intent',` + started + `)`
+}
+
+func roundSeed(deadline string) string {
+	return `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,created_at,deadline_at)
+ VALUES('external-repair-{hex:er}','{pub}',1,'[]','` + qhex("l") + `','[]','` + qhex("fb") + `',clock_timestamp()-interval '1 day',` + deadline + `)`
+}
+
+// in is a SQL timestamp d after the statement's clock.
+func in(d time.Duration) string { return "clock_timestamp()+interval '" + seconds(d) + "'" }
+
 // quiescenceClasses seeds, for each class, the smallest state that puts one
 // row of the repository in it. Each must count exactly that class, refuse a
 // disconnect (except awaitingMerge, which the drain parks or waits for) and
@@ -298,6 +328,13 @@ var quiescenceClasses = []struct {
 	{"pending retired branch deletion", []string{`INSERT INTO merge_strandings(publication_id,repository,issue_number,generation,pull_request,branch,reason,state,comment_id,started_at,finished_at,branch_state)
  VALUES('{pub}','{repo}',7,1,70,'ai-sdlc/issue-7-` + strings.Repeat("b", 32) + `','retried','superseded',4242,clock_timestamp(),clock_timestamp(),'pending')`},
 		RepositoryQuiescence{RetiredBranchDeletions: 1}, false},
+	// Issue #1761: inside the send window, 30 seconds before the age (or
+	// the deadline), a row is still work in flight.
+	{"stranding intent inside its intent age", []string{strandingIntentSeed(ago(SupersessionIntentAge - 30*time.Second))}, RepositoryQuiescence{StrandingIntents: 1}, false},
+	{"retired branch deletion inside its age", []string{retiredBranchSeed(ago(RetiredBranchAge - 30*time.Second))}, RepositoryQuiescence{RetiredBranchDeletions: 1}, false},
+	{"external review reply intent inside its intent age", []string{replyIntentSeed(ago(ExternalReviewIntentAge - 30*time.Second))}, RepositoryQuiescence{ExternalReviewReplies: 1}, false},
+	{"external review resolve intent inside its intent age", []string{resolveIntentSeed(ago(ExternalReviewIntentAge - 30*time.Second))}, RepositoryQuiescence{ExternalReviewReplies: 1}, false},
+	{"planned external review round before its deadline", []string{roundSeed(in(30 * time.Second))}, RepositoryQuiescence{ExternalReviewRounds: 1}, false},
 	{"uncertain merge effect", []string{`INSERT INTO merge_effects(request_id,token,request_digest) VALUES('{merge}',gen_random_uuid(),'{hex:me}')`},
 		RepositoryQuiescence{UncertainEffects: 1}, false},
 	{"uncertain publication effect", []string{`INSERT INTO publication_effects(request_id,kind,token,request_digest) VALUES('{pub}','branch',gen_random_uuid(),'{hex:pe}')`},
@@ -596,6 +633,57 @@ func TestDisconnectAdmitsStaleFeedbackIntents(t *testing.T) {
 	}
 }
 
+// Issue #1761: with every producer gone (nothing sweeps, selects or sends),
+// a repository whose only rows are aged ones, one of every bounded class, is
+// quiescent, so the drain, which polls only this report, ends, and the
+// disconnect is admitted. Aging changes no row: only the disconnect records
+// its stale supersession intent uncertain, as before.
+func TestRepositoryQuiescenceWithOnlyAgedRowsAndNoProducers(t *testing.T) {
+	admin := testDB(t)
+	ctx := context.Background()
+	rebound(t, admin)
+	f := newQuiescenceFixture(t, admin)
+	f.seed(stopFeedbackIntentSeed(ago(StopFeedbackIntentAge+time.Minute)), stopFeedbackNoteIntentSeed(ago(StopFeedbackIntentAge+time.Minute)),
+		admissionFeedbackIntentSeed(ago(AdmissionFeedbackIntentAge+time.Minute)), readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge+time.Minute)),
+		strandingIntentSeed(ago(SupersessionIntentAge+time.Minute)), retiredBranchSeed(ago(RetiredBranchAge+time.Minute)),
+		replyIntentSeed(ago(ExternalReviewIntentAge+time.Minute)), resolveIntentSeed(ago(ExternalReviewIntentAge+time.Minute)), roundSeed(ago(time.Minute)))
+	rows := func() string {
+		t.Helper()
+		var s string
+		if err := admin.Pool.QueryRow(`SELECT concat_ws('|',
+ (SELECT string_agg(issue_number||':'||state||':'||coalesce(note_state,''),',' ORDER BY issue_number) FROM stop_feedback WHERE repository=$1),
+ (SELECT string_agg(state,',') FROM admission_feedback WHERE repository=$1),
+ (SELECT string_agg(state,',') FROM readiness_feedback WHERE repository=$1),
+ (SELECT string_agg(issue_number||':'||state||':'||coalesce(branch_state,''),',' ORDER BY issue_number) FROM merge_strandings WHERE repository=$1),
+ (SELECT string_agg(thread_id||':'||state||':'||resolve_state,',' ORDER BY thread_id) FROM external_review_replies WHERE publication_id=$2),
+ (SELECT string_agg(state,',') FROM external_review_rounds WHERE publication_id=$2))`, f.repository, f.publication).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	const seeded = "7:intent:,8:sent:intent|intent|intent|7:intent:,8:superseded:pending|PRRT_reply:intent:none,PRRT_resolve:sent:intent|planned"
+	if got := rows(); got != seeded {
+		t.Fatal("seeded rows", got)
+	}
+	// Every poll of the drain sees the same quiescent report: no producer
+	// has to run for the rows to stop counting.
+	for range 3 {
+		if q := f.inspect(); q != (RepositoryQuiescence{}) || !q.Quiescent(false) {
+			t.Fatal("aged rows hold the drain", q.Summary())
+		}
+	}
+	if rows() != seeded {
+		t.Fatal("an inspection changed a row")
+	}
+	result, err := admin.DisconnectRepository(ctx, quiescenceConnection(f.repository))
+	if err != nil || result.WorkItems != 1 || result.StaleIntents != 1 {
+		t.Fatal("aged rows held the disconnect", result, err)
+	}
+	if got := rows(); got != strings.Replace(seeded, "7:intent:,8:superseded", "7:uncertain:,8:superseded", 1) {
+		t.Fatal("the disconnect changed more than its stale supersession intent", got)
+	}
+}
+
 // A verification handoff written concurrently with a disconnect, at READ
 // COMMITTED, is never missed: the disconnect waits for the writer's commit
 // and then refuses, naming the handoff, with nothing changed.
@@ -830,6 +918,19 @@ func TestRepositoryQuiescenceBoundsEachClass(t *testing.T) {
 		"admission feedback intent just past its intent age": {admissionFeedbackIntentSeed(ago(AdmissionFeedbackIntentAge))},
 		"readiness feedback intent past its intent age":      {readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge + time.Minute))},
 		"readiness feedback intent just past its intent age": {readinessFeedbackIntentSeed(ago(ReadinessFeedbackIntentAge))},
+		// Issue #1761: past its age (or deadline), or just past it, a
+		// row of the release manager's other forge journals is no longer
+		// work in flight.
+		"stranding intent past its intent age":                 {strandingIntentSeed(ago(SupersessionIntentAge + time.Minute))},
+		"stranding intent just past its intent age":            {strandingIntentSeed(ago(SupersessionIntentAge))},
+		"retired branch deletion past its age":                 {retiredBranchSeed(ago(RetiredBranchAge + time.Minute))},
+		"retired branch deletion just past its age":            {retiredBranchSeed(ago(RetiredBranchAge))},
+		"external review reply intent past its intent age":     {replyIntentSeed(ago(ExternalReviewIntentAge + time.Minute))},
+		"external review reply intent just past its age":       {replyIntentSeed(ago(ExternalReviewIntentAge))},
+		"external review resolve intent past its intent age":   {resolveIntentSeed(ago(ExternalReviewIntentAge + time.Minute))},
+		"external review resolve intent just past its age":     {resolveIntentSeed(ago(ExternalReviewIntentAge))},
+		"planned external review round past its deadline":      {roundSeed(ago(time.Minute))},
+		"planned external review round just past its deadline": {roundSeed("clock_timestamp()")},
 		"sent stop feedback note": {`INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at,state,started_at,finished_at,comment_id,note_state,note_pull_request,note_created_at,note_started_at,note_finished_at,note_comment_id)
  VALUES('{repo}',7,'{item}',1,1,'verification','verification-stopped',clock_timestamp(),'sent',clock_timestamp(),clock_timestamp(),5,'sent',9,clock_timestamp(),clock_timestamp(),clock_timestamp(),6)`},
 		"admission feedback past its pending age": {`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,created_at)
