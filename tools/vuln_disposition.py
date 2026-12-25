@@ -166,10 +166,10 @@ COLON_LOOKALIKES = str.maketrans(dict.fromkeys(map(chr, (
     0x1809, 0x205A, 0x2236, 0x2982, 0xA4FD, 0xA789, 0xFE30)), ':'))
 
 
-def visible_text(text):
-    """text as it renders: entities decoded, colon look-alikes read as colons, then NFKC, Markdown
-    escapes resolved and invisible characters removed. AdvisoryError if the decoder still refuses
-    (fail closed: the body is refused rather than read without its entities)."""
+def _decoded(text):
+    """text with its character references decoded, nested up to MAX_ENTITY_PASSES levels;
+    AdvisoryError if the decoder still refuses (fail closed: the body is refused rather than read
+    without its entities)."""
     for _ in range(MAX_ENTITY_PASSES):
         try:
             decoded = html.unescape(DECIMAL_REFERENCE.sub(_bounded_reference, text))
@@ -178,17 +178,64 @@ def visible_text(text):
         if decoded == text:
             break
         text = decoded
-    text = unicodedata.normalize('NFKC', text.translate(COLON_LOOKALIKES)).translate(COLON_LOOKALIKES)
-    text = MARKDOWN_ESCAPE.sub(r'\1', text)
+    return text
+
+
+def _colons(text):
+    return text.translate(COLON_LOOKALIKES)
+
+
+def _nfkc(text):
+    return unicodedata.normalize('NFKC', text)
+
+
+def _without_invisible(text):
     return ''.join(char for char in text if not _invisible(char))
+
+
+def _unescaped(text):
+    return MARKDOWN_ESCAPE.sub(r'\1', text)
+
+
+# The steps from the written body to what it renders, in order. Each step can reveal a coordinate
+# but can also hide one: a decoded or mapped colon after an artifact reads as a further name segment
+# (log4j&#58;log4j∶ x), and a removed character joins a coordinate to the next word. So the
+# detectors read every subset of the steps (readings), never only the end of the chain.
+READING_STEPS = (_decoded, _colons, _nfkc, _without_invisible, _unescaped)
+
+
+def readings(body):
+    """Every text that applies a subset of READING_STEPS to body, in order: at most 32, and as many
+    as the steps change (one for a body they leave alone). Each step is linear."""
+    texts = {body}
+    for step in READING_STEPS:
+        texts |= {step(text) for text in texts}
+    return texts
+
+
+def visible_text(text):
+    """text as it renders: every step of READING_STEPS (entities decoded, colon look-alikes read as
+    colons, NFKC, invisible characters removed, Markdown escapes resolved)."""
+    for step in READING_STEPS:
+        text = step(text)
+    return text
 
 
 # A pom.xml snippet: <groupId>g</groupId> and <artifactId>a</artifactId> in one element. POM_TAG is
 # any tag (a namespace prefix and attributes allowed; a trailing `/` closes it at once) and the text
 # up to the next tag. Whitespace after `/` is matched only once a `/` is consumed, the name is
-# followed only by whitespace, `/` or `>`, and every other repetition is bounded, so a scan is linear.
-POM_TAG = re.compile(r'<\s*(?:(/)\s*)?(?:[A-Za-z_][\w.-]{0,99}:)?([A-Za-z_][\w.-]{0,99})((?:[\s/][^<>]{0,500})?)>([^<]*)',
+# followed only by whitespace, `/` or `>`, and the attributes stop at the first `<` or `>`, so a
+# scan is linear.
+POM_TAG = re.compile(r'<\s*(?:(/)\s*)?(?:[A-Za-z_][\w.-]{0,99}:)?([A-Za-z_][\w.-]{0,99})((?:[\s/][^<>]*)?)>([^<]*)',
                      re.ASCII)
+# The same tag with quoted attribute values, which may hold `>` (<groupId data-x=">">). Every
+# alternative starts with a different character and none crosses a `<`, so a failed match gives
+# back each repetition once and every scan stops at the next `<`: linear without a length bound,
+# which would only drop a long tag's pair. POM_TAG reads the same text too, so an unclosed quote
+# (<groupId a=">) still ends at the first `>`.
+POM_TAG_QUOTED = re.compile(
+    r'<\s*(?:(/)\s*)?(?:[A-Za-z_][\w.-]{0,99}:)?([A-Za-z_][\w.-]{0,99})'
+    r'((?:[\s/](?:[^<>"\']|"[^"<]*"|\'[^\'<]*\')*)?)>([^<]*)', re.ASCII)
 # Elements that hold a groupId/artifactId pair of their own: each keeps its own fields, and its
 # parent's fields are restored when it closes (an <exclusions> block between a dependency's groupId
 # and artifactId). An unknown element separates nothing, so its fields can only pair with more.
@@ -223,7 +270,7 @@ def _pom_readings(text):
 
 def pom_coordinates(text):
     """The group:artifact pairs of pom XML in text (in each of _pom_readings): in each element, every
-    groupId with every artifactId (or, past MAX_POM_PAIRS, each field with the nearest earlier field
+    groupId with every artifactId, read with POM_TAG and with POM_TAG_QUOTED (or, past MAX_POM_PAIRS, each field with the nearest earlier field
     of the other kind, so the output stays linear). Only values that are coordinates are paired, so
     no pair is longer than two coordinates. A snippet may open or close elements it does not show: a
     closing tag outside any open element ends the current fields, one that names an element open
@@ -244,9 +291,9 @@ def pom_coordinates(text):
                     named.add(f'{value}:{other}' if kind == 'groupid' else f'{other}:{value}')
                 last[kind] = value
 
-    for reading in _pom_readings(text):
+    for reading, tag in [(r, t) for r in _pom_readings(text) for t in (POM_TAG, POM_TAG_QUOTED)]:
         current, fields, parents, open_count = None, [], [], {}
-        for match in POM_TAG.finditer(reading):
+        for match in tag.finditer(reading):
             closing, name, attributes, value = match.groups()
             name = name.lower()
             if name in POM_ELEMENTS:
@@ -473,12 +520,12 @@ def unchecked_packages(body, advisory):
     A finding that names spring-beans while the issue also names another package of the same
     advisory must not read as the advisory's disposition.
 
-    The body is read twice, NFKC-normalized as written and as it renders (visible_text): removing a
-    character can join a coordinate to the next word, so each reading may name what the other does
-    not, and the union of both is checked."""
+    The body is read in every reading (readings): as written, as it renders (visible_text) and every
+    reading in between, since each step can reveal one coordinate and hide another; the union of all
+    is checked."""
     checked = {p['coordinates'] for p in advisory['packages']}
     named = set()
-    for text in {unicodedata.normalize('NFKC', body), visible_text(body)}:
+    for text in readings(body):
         named.update(f'{g}:{a.rstrip(".")}' for rx in (NAMED_COORDINATE, NAMED_DOTTED, NAMED_WRAPPED)
                      for g, a in rx.findall(text))
         named.update(pom_coordinates(text))

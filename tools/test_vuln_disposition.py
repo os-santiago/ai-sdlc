@@ -611,7 +611,8 @@ class Issue1745Tests(unittest.TestCase):
         n = disposition.MAX_BODY_BYTES // 16
         patterns = ('a:', 'a.', '{a:', '${', '<', '<a', '&#', '&amp;', '\u200b', 'a\u200b:', '\\:', 'a:a/', 'a:a:[', '<groupId>',
                     '<groupId>g</groupId><artifactId>a</artifactId>', '< ', '</ ', '<!--', '-->', '<![CDATA[', '<dependency>',
-                    '</dependency>', '</exclusion>', '<dependency><exclusions></dependency>', '&#0', '&#9', '\u2236')
+                    '</dependency>', '</exclusion>', '<dependency><exclusions></dependency>', '&#0', '&#9', '\u2236',
+                    '<a "', '<a "x"', "<a '", '<a b=">" ', '"', '&#58;\u2236\uff1a\u200b\\:')
 
         def seconds(text):
             best = float('inf')
@@ -626,7 +627,9 @@ class Issue1745Tests(unittest.TestCase):
             ('<a x', lambda size: '<a ' + 'x' * size), ('< spaces !', lambda size: '<' + ' ' * size + '!'),
             ('</ spaces !', lambda size: '</' + ' ' * size + '!'), ('a.: then x', lambda size: 'a.' * (size // 2) + ':'),
             ('one huge reference', lambda size: '&#' + '9' * size), ('zeros then 58', lambda size: '&#' + '0' * size + '58;'),
-            ('open then close', lambda size: '<dependency>' * (size // 24) + '</dependency>' * (size // 26)))]
+            ('open then close', lambda size: '<dependency>' * (size // 24) + '</dependency>' * (size // 26)),
+            ('long attributes', lambda size: '<groupId ' + 'a=">" ' * (size // 7)),
+            ('unclosed quote', lambda size: '<groupId a="' + 'x' * size))]
         for name, build in cases:
             with self.subTest(pattern=name):
                 small, large = seconds(build(n)), seconds(build(4 * n))
@@ -740,6 +743,36 @@ class Issue1745AuditTests(unittest.TestCase):
         named = disposition.pom_coordinates('<list>' + valid + '<artifactId>' + 'a' * 120000 + '</artifactId></list>')
         self.assertTrue({f'g{n}:a{n}' for n in range(9)} <= named)
         self.assertTrue(all(len(c) <= 2 * 100 + 1 for c in named))
+
+
+class Issue1745SecondReviewTests(unittest.TestCase):
+    """CodeRabbit on 7ac15cf1: no rendering step may hide what an earlier reading showed."""
+
+    def named(self, text):
+        return disposition.unchecked_packages(f'{body(124)}\nsee {text} here\n', disposition.parse_advisory(body(124))[0])
+
+    def test_a_step_that_adds_a_colon_after_the_artifact_keeps_the_earlier_reading(self):
+        # Decoded, log4j&#58;log4j∶ x reads log4j:log4j∶ x (named); mapped, log4j:log4j: x (a further segment).
+        for text in ('log4j&#58;log4j\u2236 text', 'log4j&#58;log4j\\:x', 'log4j\u2236log4j\\:x', 'log4j&#58;log4j\u200b:x',
+                     'log4j\uff1alog4j&#58;x', 'log4j\\:log4j\u2236x', 'log4j\u200b:log4j\uff1ax',
+                     # Full-width letters need NFKC and U+FE30 must be mapped before it (NFKC turns it into '..').
+                     '\uff4c\uff4f\uff47\uff14\uff4a\ufe30log4j'):
+            with self.subTest(text=text):
+                self.assertIn('log4j:log4j', self.named(text))
+
+    def test_readings_are_every_subset_of_the_steps(self):
+        self.assertEqual(disposition.readings('plain text'), {'plain text'})
+        self.assertEqual(len(disposition.readings('&#58;\u2236\uff1a\u200b\\:')), 32)
+        self.assertIn(disposition.visible_text('a&#58;\u2236'), disposition.readings('a&#58;\u2236'))
+
+    def test_a_quoted_attribute_may_hold_a_greater_than_sign(self):
+        for snippet in ('<groupId data-x=">">log4j</groupId><artifactId>log4j</artifactId>',
+                        "<groupId a='>'>log4j</groupId><artifactId b=\"x>y\">log4j</artifactId>",
+                        '<dependency a=">"><groupId>log4j</groupId><exclusions b=">"/><artifactId>log4j</artifactId></dependency>',
+                        '<groupId a=">log4j</groupId><artifactId>log4j</artifactId>',
+                        '<groupId ' + 'a="1" ' * 400 + '>log4j</groupId><artifactId>log4j</artifactId>'):
+            with self.subTest(snippet=snippet[:40]):
+                self.assertIn('log4j:log4j', self.named(snippet))
 
 
 class CommandLineTests(unittest.TestCase):
