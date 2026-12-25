@@ -97,6 +97,8 @@ type plannerForge struct {
 	beforeReply func()
 	// afterReply runs once a reply was sent, before any resolution.
 	afterReply func()
+	// beforeResolve runs before a resolution's write fence.
+	beforeResolve func()
 }
 
 func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFence, thread, body string) (string, error) {
@@ -124,6 +126,9 @@ func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFenc
 }
 
 func (f *plannerForge) Resolve(ctx context.Context, fence externalreview.WriteFence, thread string) error {
+	if f.beforeResolve != nil {
+		f.beforeResolve()
+	}
 	if fence(ctx) != nil {
 		return errors.New("fenced")
 	}

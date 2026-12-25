@@ -301,11 +301,11 @@ refuses on it, so they never disagree about what "busy" means:
 | `deliveryRuns` | delivery runs `queued` or `claimed` |
 | `deliveryRequests` | build, provenance, promotion and deployment requests `queued` or `claimed` |
 | `terminalRequests` | terminal requests `queued` or `claimed` |
-| `strandingIntents` | supersession intents (a supersession may be mid-send) |
-| `retiredBranchDeletions` | retired branches whose deletion is still `pending` |
+| `strandingIntents` | supersession intents younger than `store.SupersessionIntentAge` (10 minutes): a supersession may be mid-send; an older one is only ever recorded `uncertain` |
+| `retiredBranchDeletions` | retired branches whose deletion is still `pending` and was recorded less than `store.RetiredBranchAge` (1 hour) ago; an older one is abandoned and never sent |
 | `uncertainEffects` | merge and publication effects begun and neither acknowledged nor known unsent |
-| `externalReviewRounds` | external review rounds still `planned` |
-| `externalReviewReplies` | external review replies or resolutions in `intent` |
+| `externalReviewRounds` | external review rounds still `planned` and before their deadline; no repair is derived or pushed for a round past it |
+| `externalReviewReplies` | external review replies or resolutions in `intent` and younger than `store.ExternalReviewIntentAge` (10 minutes); an older one is only ever recorded `uncertain` |
 | `feedbackIntents` | stop comments, superseding notes, admission and readiness feedback comments in `intent` and younger than their intent age (`store.StopFeedbackIntentAge`, `store.AdmissionFeedbackIntentAge`, `store.ReadinessFeedbackIntentAge`, 10 minutes each), or `pending` and younger than their pending age (`store.StopFeedbackPendingAge`, `store.AdmissionFeedbackPendingAge`, `store.ReadinessFeedbackPendingAge`). An older pending comment is only ever superseded and an older intent is only ever recorded `uncertain`, so a sender that is turned off or gone holds a drain at most that long (see [feedback intent age](#feedback-intent-age)) |
 | `verificationHandoffs` | verification handoffs `sent` with no verification request yet, while the generation is unexpired (a request can still appear) |
 | `pendingHandoffs` | unexpired results a stage reconciler can still hand on: a captured candidate with no verification handoff, a passed verification with no review, a passed review of a running work item with no publication handoff, a publication handoff with no publication request yet |
@@ -355,6 +355,30 @@ age the rows, for three reasons:
   sweep alone. The drain, the disconnect and any later unbind only read the
   rule. A stale row stays in `intent` until a release manager for that
   repository sweeps it.
+
+#### Age bounds of every class
+
+Issue #1761 applies the same rule to the release manager's other forge
+journals, and checks every other class for a row that no running component
+would ever end. Each bounded class uses the age its sweep uses. Every path
+that could still send for a row (a write fence, a selection, a release back
+to a sendable state) admits it only while it is younger than that age less
+`store.FeedbackSendWindow`.
+
+| Class | Bound | Paths that refuse an aged row |
+|---|---|---|
+| `feedbackIntents` | `*FeedbackIntentAge` (intent) and `*FeedbackPendingAge` (pending), shared with the `Sweep*Feedback` sweeps | the four feedback fences and three releases ([feedback intent age](#feedback-intent-age)) |
+| `strandingIntents` | `store.SupersessionIntentAge`, shared with `ObserveMergeStrandings` and `DisconnectRepository`, which record an older intent `uncertain` | `MergeSupersessionLive`; `FinishMergeSupersession` with `not-sent` (an aged intent is not returned to `stranded`) |
+| `externalReviewReplies` | `store.ExternalReviewIntentAge` from `created_at` (reply) or `resolve_started_at` (resolution), shared with `SweepExternalReviewIntents` | `ExternalReviewIntentLive`, checked last in the planner's write fence before every reply and resolution |
+| `retiredBranchDeletions` | `store.RetiredBranchAge` (1 hour, about six attempts at `store.RetiredBranchRetryAfter`) from the supersession (`finished_at`). There is no sweep: migration 0089's branch states have no "abandoned" value, so an older deletion stays `pending` as history and is told apart by its age. Its branch stays on the forge | `NextRetiredBranch`, `RetiredBranchLive` |
+| `externalReviewRounds` | the round's `deadline_at`, shared with `ExpireExternalReviewRounds` | the derivation and push gates already require the deadline. A push already begun is an uncertain effect (`uncertainEffects`), so republish recovery past the deadline creates no new effect |
+
+Every other class needs no age:
+
+- **Work, not an intent.** `executions`, `verifications`, `reviews`, `publications`, `merges`, `deliveryRuns`, `deliveryRequests`, `terminalRequests`, `cleanups` and `pendingRepairs` are queued or claimed work, pods to clean up, or repair decisions. The stage that owns each one ends it, and a drain keeps every stage but intake running. Aging them would drop real work, so a stage turned off with work still queued holds the drain, and the timeout names the count. The disconnect stops queued generations itself.
+- **Expiry already in the predicate.** `verificationHandoffs` and `pendingHandoffs` count only while their generation or result is unexpired. `releaseHandoffs` before the terminal step (merged, built, verified, planned or deployed with no next request) count only while the issue's intake observation is at most 300 s old, so a paused intake ends them within that time. The last one, a completed terminal request with no production handoff, has no such bound: it counts until the production handoff is recorded or its work item is no longer `running` or `blocked`. The disconnect ends it, and every other release handoff, when it fails the work item.
+- **Not work in flight.** `awaitingMerge` is a separate class that the drain parks or waits for.
+- **Needs an operator, by design.** `uncertainEffects` is an effect the forge may hold: it is resolved from a read-only observation and never aged, because aging it would drop an effect that may exist. `outbox` and `authorizedOutbox` are messages a relay must deliver or exhaust; dropping one would lose work. A drain that times out names them.
 
 The repair readers (`store.NextRepairFeedback`, `store.NextVerificationRefusal`)
 and the rejected-stop readers (`store.NextRejectedStop`,
@@ -439,7 +463,9 @@ It refuses, and changes nothing:
   Publications awaiting merge do not refuse a disconnect: their work items
   are failed with the rest. Feedback intents that have reached their intent
   age do not refuse it either ([feedback intent age](#feedback-intent-age)),
-  and the disconnect leaves them in `intent`.
+  and the disconnect leaves them in `intent`. The same holds for external
+  review intents, abandoned branch deletions and planned rounds past their
+  deadline ([age bounds of every class](#age-bounds-of-every-class)).
 
 The check and the disconnect are atomic against concurrent writers, by two
 mechanisms:
@@ -469,9 +495,10 @@ repository's writers included, for up to about 2 s.
 
 Some classes do not drain by themselves and need an operator:
 `uncertainEffects` (an effect the forge may hold; the reconcilers resolve it
-from a read-only observation), `retiredBranchDeletions` (a branch deletion
-that keeps failing) and `outbox` (plain outbox rows, which no deployed relay
-publishes today). A drain that times out names them.
+from a read-only observation) and `outbox` (plain outbox rows, which no
+deployed relay publishes today). A drain that times out names them. A branch
+deletion that keeps failing no longer holds a drain: it stops counting
+`store.RetiredBranchAge` after its supersession (issue #1761).
 
 `repository rotate` (#1643) records the connection once the rebind is
 observed, as the maintenance identity, with the connection on stdin only:

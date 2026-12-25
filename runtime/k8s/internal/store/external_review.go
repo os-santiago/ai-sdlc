@@ -254,6 +254,33 @@ func (db *DB) FinishExternalReviewResolve(ctx context.Context, publicationID, th
 // seconds), so the sweep never races a live write.
 const ExternalReviewIntentAge = 10 * time.Minute
 
+// ExternalReviewIntentLive is the journal half of a reply's or resolution's
+// write fence (issue #1761): the row is still in intent (the reply, or with
+// resolve its resolution) and started within its send bound
+// (ExternalReviewIntentAge less FeedbackSendWindow, feedbackSendable), so
+// repository quiescence counts it until its forge request has ended and a
+// write is never sent for an intent quiescence stopped counting.
+func (db *DB) ExternalReviewIntentLive(ctx context.Context, publicationID, threadID string, resolve bool) (bool, error) {
+	if !publicationIDPattern.MatchString(publicationID) || !externalThreadID.MatchString(threadID) {
+		return false, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return false, ErrExternalReview
+	}
+	predicate := `state='intent' AND ` + feedbackSendable("created_at", ExternalReviewIntentAge)
+	if resolve {
+		predicate = `resolve_state='intent' AND ` + feedbackSendable("resolve_started_at", ExternalReviewIntentAge)
+	}
+	var live bool
+	if e := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_review_replies WHERE publication_id=$1 AND thread_id=$2 AND `+predicate+`)`,
+		publicationID, threadID).Scan(&live); e != nil {
+		return false, ErrExternalReview
+	}
+	return live, nil
+}
+
 // SweepExternalReviewIntents records every reply or resolution left in
 // intent for longer than ExternalReviewIntentAge (a release manager killed
 // between the intent and its outcome, or a failed finish) as uncertain, and
