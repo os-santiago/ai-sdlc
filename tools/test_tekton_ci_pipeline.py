@@ -134,7 +134,8 @@ class ManifestTests(unittest.TestCase):
             ('NetworkPolicy', 'ai-sdlc-ci-repository-manager'),
             ('Task', 'oci-image-append'), ('Task', 'source-checkout'), ('Task', 'apply-candidate'), ('Task', 'maven-build-test'), ('Task', 'maven-dependencies'),
             ('Task', 'npm-lock-update'), ('Task', 'dependency-audit'), ('Task', 'maven-dependency-overlay'),
-            ('Task', 'dependency-overlay-claim'), ('Task', 'maven-update')] + [('Pipeline', p) for p in tekton.PIPELINES]))
+            ('Task', 'dependency-overlay-claim'), ('Task', 'maven-update'), ('Task', 'maven-dependency-disposition')]
+            + [('Pipeline', p) for p in tekton.PIPELINES]))
         for doc in documents():
             if doc['kind'] not in ('Namespace', 'ValidatingAdmissionPolicy', 'ValidatingAdmissionPolicyBinding', 'PriorityClass'):
                 self.assertEqual(doc['metadata']['namespace'], 'ai-sdlc-ci', doc['metadata']['name'])
@@ -424,10 +425,10 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(labels.get('ai-sdlc.io/ci-egress'), 'fetch', name)
             elif name == 'oci-image-append':
                 self.assertEqual(labels.get('ai-sdlc.io/ci-egress'), 'registry', name)
-            elif name in ('maven-dependency-overlay', 'maven-update'):
+            elif name in ('maven-dependency-overlay', 'maven-update', 'maven-dependency-disposition'):
                 # Trusted inputs only (coordinates, no repository; or a
-                # trusted revision with a deterministic edit): the
-                # repository manager alone.
+                # trusted revision with a deterministic edit or listing):
+                # the repository manager alone.
                 self.assertEqual(labels.get('ai-sdlc.io/ci-egress'), 'repository-manager', name)
             elif name == 'dependency-overlay-claim':
                 # The sealer tasks: the Kubernetes API alone (the chart's
@@ -4785,8 +4786,555 @@ class MavenUpdateRunToolTests(unittest.TestCase):
         self.assertNotIn('serviceaccount', mine[0], 'no controller identity until factory routing (#1570 stage 3)')
         self.assertIn("p.value.size() <= 4096", mine[1])
         workspaces = next(r for r in rules if "w.name == 'maven-settings'" in r)
-        self.assertIn("object.spec.pipelineRef.name in ['ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-update', 'ai-sdlc-maven-update-browser']",
-                      workspaces)
+        self.assertIn("object.spec.pipelineRef.name in ['ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-update', 'ai-sdlc-maven-update-browser',\n"
+                      "                                    'ai-sdlc-maven-dependency-disposition']", workspaces)
+
+
+DISPOSITION_TOOL = Path(__file__).resolve().parent / 'vuln_disposition.py'
+DISPOSITION_FIXTURES = Path(__file__).resolve().parent / 'fixtures/vulnerability-intake/dependency-disposition'
+DISPOSITION_SHA = 'cc84539e37aa9fb5d2fee0939bc8af7ea668f2ba'
+# Every token the .mvn allowlist accepts (task-maven-dependency-disposition.yaml), by file.
+DISPOSITION_MAVEN_TOKENS = ('-B', '--batch-mode', '-ntp', '--no-transfer-progress', '-e', '--errors', '-V', '--show-version',
+                            '-T', '--threads', '-T4', '-T1C', '-T1.5C', '--threads=2', '4', '2C', '-Dstyle.color=never',
+                            '-Dstyle.color=auto')
+DISPOSITION_JVM_TOKENS = ('-Xmx2g', '-Xms512m', '-Xss4m', '-XX:+UseG1GC', '-XX:-UsePerfData', '-XX:MaxRAMPercentage=75.0',
+                          '-XX:MaxMetaspaceSize=512m', '-XX:TieredStopAtLevel=1', '-Dfile.encoding=UTF-8', '-Duser.language=en',
+                          '-Duser.country=US', '-Djava.awt.headless=true', '-Djava.net.preferIPv4Stack=true',
+                          '--add-opens=java.base/java.lang=ALL-UNNAMED', '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED')
+
+
+def disposition_listing():
+    return (DISPOSITION_FIXTURES / 'rest-villains-cc84539e.list').read_bytes()
+
+
+def disposition_tree():
+    return (DISPOSITION_FIXTURES / 'rest-villains-cc84539e.tree').read_bytes()
+
+
+def sentinel(listing, tree):
+    return ('ai-sdlc-dependency-listing v1\nlist %s\ntree %s\n' % (hashlib.sha256(listing).hexdigest(),
+                                                                   hashlib.sha256(tree).hexdigest())).encode()
+
+
+class MavenDependencyDispositionTaskTests(unittest.TestCase):
+    """#1732 stage 2: the trusted listing producer and the embedded disposition check."""
+
+    def test_decide_step_embeds_the_check_byte_for_byte(self):
+        script = step('maven-dependency-disposition', 'decide')['script']
+        start = script.index("<<'PY'\n") + len("<<'PY'\n")
+        embedded = script[start:script.index('\nPY\n', start) + 1]
+        self.assertEqual(embedded, DISPOSITION_TOOL.read_text(), 'the task embeds tools/vuln_disposition.py unchanged')
+        self.assertNotIn('$(', embedded, 'Tekton would substitute it')
+
+    def test_task_and_pipeline_shape(self):
+        task = by_kind('Task')['maven-dependency-disposition']
+        spec = task['spec']
+        self.assertEqual(task['metadata']['labels']['ai-sdlc.io/ci-egress'], 'repository-manager')
+        self.assertEqual([s['name'] for s in spec['steps']], ['egress-gate', 'maven', 'decide'])
+        steps = {s['name']: s for s in spec['steps']}
+        self.assertEqual(steps['egress-gate'], step('maven-dependencies', 'egress-gate'))
+        self.assertNotIn('onError', steps['egress-gate'], 'a failed gate stops the task before Maven')
+        self.assertEqual(steps['maven']['onError'], 'continue', 'the decide step must still publish a result')
+        self.assertNotIn('onError', steps['decide'])
+        self.assertNotIn('sidecars', spec, 'no tests run: no services')
+        self.assertEqual(steps['maven']['image'], tekton.MAVEN_IMAGE, 'the pinned Maven image; no step-image parameter')
+        self.assertNotIn('step-image', {p['name'] for p in spec['params']})
+        self.assertEqual(steps['decide']['image'], step('maven-update', 'summarize')['image'], 'the pinned Python image')
+        self.assertEqual({w['name']: w.get('readOnly') for w in spec['workspaces']},
+                         {'source': None, 'maven-cache': True, 'maven-settings': True})
+        self.assertNotIn('secret', json.dumps(spec).lower())
+        for _, container in containers(task):
+            self.assertFalse([e for e in container.get('env', []) if 'valueFrom' in e], container['name'])
+        # Only the maven step writes the listing; only the decide step reads it, read-only,
+        # and only the decide step holds its own copy of the check.
+        mounts = {n: sorted((m['name'], m.get('readOnly', False)) for m in st.get('volumeMounts', [])) for n, st in steps.items()}
+        self.assertEqual(mounts, {'egress-gate': [], 'maven': [('listing', False)], 'decide': [('decide', False), ('listing', True)]})
+        self.assertNotIn('listing', json.dumps(spec['stepTemplate']))
+        # The issue body reaches the decide step alone, never Maven.
+        env = {n: {e['name'] for e in st.get('env', [])} for n, st in steps.items()}
+        self.assertIn('ISSUE', env['decide'])
+        self.assertNotIn('ISSUE', env['maven'] | {e['name'] for e in spec['stepTemplate']['env']})
+        self.assertEqual({e['name']: e['value'] for e in steps['decide']['env']}['MAVEN_EXIT_CODE_PATH'],
+                         '$(steps.step-maven.exitCode.path)')
+        maven = steps['maven']['script']
+        for required in ('-N', '-DexcludeTransitive=false', '-s "$MAVEN_SETTINGS_FILE"', '"-Dmaven.repo.local=$HOME/repository"',
+                         '"-Dmaven.repo.local.tail=$CACHE/repository"', 'export MAVEN_BASEDIR="$SOURCE"',
+                         'maven-dependency-plugin:3.8.1', 'timeout -k 30', 'head -c 4194304'):
+            self.assertIn(required, maven)
+        self.assertEqual({e['name']: e['value'] for e in steps['maven']['env']}['MAVEN_ARGS'], '')
+        pipeline = by_kind('Pipeline')['ai-sdlc-maven-dependency-disposition']['spec']
+        self.assertEqual([(t['name'], t['taskRef']['name']) for t in pipeline['tasks']],
+                         [('checkout', 'source-checkout'), ('disposition', 'maven-dependency-disposition')])
+        params = {p['name']: p['value'] for p in pipeline['tasks'][1]['params']}
+        self.assertEqual(params['revision'], '$(tasks.checkout.results.commit)', 'the record names the checked-out commit')
+        self.assertEqual({w['name'] for w in pipeline['workspaces']}, {'source', 'maven-cache', 'maven-settings'})
+        self.assertEqual({r['name']: r['value'] for r in pipeline['results']},
+                         {'commit': '$(tasks.checkout.results.commit)', 'summary': '$(tasks.disposition.results.summary)'})
+
+    # -- maven step ------------------------------------------------------------------------------
+
+    STUB = r"""#!/bin/sh
+    # A stand-in for mvn: records its arguments, prints the goal line, writes the output file.
+    printf '%s\n' "$@" >> "$HOME/mvn-args"
+    echo "basedir=$MAVEN_BASEDIR" >> "$HOME/mvn-args"
+    goal=list; out=
+    for a in "$@"; do
+      case "$a" in *:tree) goal=tree;; -DoutputFile=*) out="${a#-DoutputFile=}";; esac
+    done
+    mode="$(cat "$STUB_DIR/mode-$goal" 2>/dev/null || echo ok)"
+    case "$mode" in
+      fail) echo "[ERROR] boom"; exit 1;;
+      sleep) sleep 30;;
+      flood) head -c 6000000 /dev/zero | tr '\0' 'x';;
+    esac
+    lines=1; [ "$mode" = twice ] && lines=2; [ "$mode" = none ] && lines=0
+    i=0; while [ "$i" -lt "$lines" ]; do echo "[INFO] --- dependency:3.8.1:$goal (default-cli) @ app ---"; i=$((i + 1)); done
+    case "$mode" in
+      silent) ;;
+      empty) : > "$out";;
+      *) cat "$STUB_DIR/$goal.txt" > "$out";;
+    esac
+    exit 0
+    """
+
+    def maven(self, directory, module='app', modes=None, settings=True, pom='<project/>', env=None):
+        d = Path(directory)
+        source = d / 'source' / module if module != '.' else d / 'source'
+        source.mkdir(parents=True, exist_ok=True)
+        if pom is not None:
+            source.joinpath('pom.xml').write_text(pom)
+        for sub in ('bin', 'home', 'listing', 'stub', 'tmp'):
+            (d / sub).mkdir(exist_ok=True)
+        (d / 'home/mvn-args').unlink(missing_ok=True)
+        stub = d / 'bin/mvn'
+        stub.write_text('\n'.join(line[4:] if line.startswith('    ') else line for line in self.STUB.split('\n')))
+        stub.chmod(0o755)
+        (d / 'stub/list.txt').write_bytes(disposition_listing())
+        (d / 'stub/tree.txt').write_bytes(disposition_tree())
+        for goal in ('list', 'tree'):
+            (d / ('stub/mode-' + goal)).write_text((modes or {}).get(goal, 'ok'))
+        settings_file = d / 'settings/settings.xml'
+        settings_file.parent.mkdir(exist_ok=True)
+        settings_file.write_text('<settings/>') if settings else settings_file.unlink(missing_ok=True)
+        script = isolated(step('maven-dependency-disposition', 'maven')['script'], directory)
+        values = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache', 'MODULE': module,
+                  'MAVEN_SETTINGS_FILE': str(settings_file), 'LISTING': directory + '/listing', 'STUB_DIR': directory + '/stub',
+                  'LIST_TIMEOUT': '60', 'TREE_TIMEOUT': '60', **(env or {})}
+        result = subprocess.run(['bash', '-c', script], env=dict(values, PATH=directory + '/bin:/usr/local/bin:/usr/bin:/bin'),
+                                capture_output=True, text=True, timeout=120)
+        called = d / 'home/mvn-args'
+        listing = sorted(p.name for p in (d / 'listing').iterdir())
+        return result, called.read_text().split('\n') if called.exists() else None, listing
+
+    def test_maven_writes_both_outputs_atomically_with_a_sentinel_last(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, args, listing = self.maven(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(listing, ['complete', 'dependency-list.txt', 'dependency-tree.txt'], 'no partial file remains')
+            out = Path(directory, 'listing')
+            self.assertEqual(out.joinpath('complete').read_bytes(), sentinel(disposition_listing(), disposition_tree()))
+            self.assertEqual(out.joinpath('dependency-list.txt').read_bytes(), disposition_listing())
+            # One module, never a reactor, through the manager's settings into a private repository.
+            self.assertEqual(args.count('-N'), 2)
+            self.assertEqual(args.count('-DexcludeTransitive=false'), 1)
+            self.assertEqual(args[args.index('-s') + 1], directory + '/settings/settings.xml')
+            self.assertIn('-Dmaven.repo.local=' + directory + '/home/repository', args)
+            self.assertIn('-Dmaven.repo.local.tail=' + directory + '/cache/repository', args)
+            self.assertIn('basedir=' + directory + '/source', args)
+            goals = [a for a in args if a.startswith('org.apache.maven.plugins:maven-dependency-plugin:')]
+            self.assertEqual(goals, ['org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list',
+                                     'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree'])
+            self.assertIn('-DoutputFile=' + directory + '/listing/.list.partial', args, 'a temporary name first')
+            # A root module works too.
+            result, _, listing = self.maven(directory + '/root', module='.') if os.makedirs(directory + '/root') is None else None
+            self.assertEqual((result.returncode, 'complete' in listing), (0, True), result.stderr)
+
+    def test_a_failed_or_partial_resolution_leaves_no_listing(self):
+        cases = {
+            # (modes, exit code): Maven's own failure, a time bound, a flooded log,
+            # a goal run for two projects or none, no output, an empty output.
+            'list-fails': ({'list': 'fail'}, 1), 'tree-fails': ({'tree': 'fail'}, 1),
+            'reactor': ({'list': 'twice'}, 3), 'tree-reactor': ({'tree': 'twice'}, 3), 'no-goal-line': ({'list': 'none'}, 3),
+            'no-output': ({'list': 'silent'}, 3), 'empty-output': ({'tree': 'empty'}, 3),
+        }
+        for name, (modes, code) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                result, args, listing = self.maven(directory, modes=modes)
+                self.assertEqual(result.returncode, code, (name, result.stderr))
+                self.assertFalse({'complete', 'dependency-list.txt', 'dependency-tree.txt'} & set(listing), (name, listing))
+                if name == 'list-fails':
+                    self.assertFalse([a for a in args if a.endswith(':tree')], 'the tree goal never runs after a failed list')
+        with tempfile.TemporaryDirectory() as directory:
+            result, _, listing = self.maven(directory, modes={'list': 'sleep'}, env={'LIST_TIMEOUT': '1'})
+            self.assertEqual(result.returncode, 124)
+            self.assertNotIn('complete', listing)
+            result, _, listing = self.maven(directory, modes={'tree': 'flood'})
+            self.assertNotEqual(result.returncode, 0, 'a log over 4 MiB stops the goal')
+            self.assertNotIn('complete', listing)
+            self.assertLessEqual(Path(directory, 'tmp/disposition/tree.log').stat().st_size, 4194304)
+
+    def test_one_module_per_run_refuses_an_aggregator(self):
+        poms = ('<project><modules><module>a</module></modules></project>', '<project>\n  <modules>\n</project>',
+                '<project><!-- <modules/> --></project>', '<p:project><p:modules></p:modules></p:project>',
+                '<project><subprojects><subproject>a</subproject></subprojects></project>',
+                '<project><profiles><profile><modules>\n<module>x</module></modules></profile></profiles></project>')
+        with tempfile.TemporaryDirectory() as directory:
+            for pom in poms:
+                result, args, listing = self.maven(directory, pom=pom)
+                self.assertEqual((result.returncode, args, listing), (3, None, []), pom)
+            for pom in ('<project><module>x</module></project>', '<project><modulesX/></project>',
+                        '<project><properties><modules.dir>x</modules.dir></properties></project>'):
+                self.assertEqual(self.maven(directory, pom=pom)[0].returncode, 0, pom)
+
+    def test_unsafe_inputs_never_start_maven(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, args, _ = self.maven(directory, settings=False)
+            self.assertEqual((result.returncode, args), (2, None))
+            self.assertIn('ai-sdlc-maven-settings', result.stderr)
+            for module in ('../app', '/etc', 'app/../..', 'app\n../x', 'missing', 'a b'):
+                result, args, _ = self.maven(directory, module=module, pom=None) if module != 'missing' else self.maven(
+                    directory, module='other', pom=None)
+                if module == 'missing':
+                    Path(directory, 'source/other/pom.xml').unlink(missing_ok=True)
+                    result, args, _ = self.maven(directory, module='other', pom=None)
+                self.assertEqual((result.returncode, args), (2, None), module)
+            outside = Path(directory, 'outside')
+            outside.mkdir()
+            outside.joinpath('pom.xml').write_text('<project/>')
+            Path(directory, 'source/linked').symlink_to(outside)
+            result, args, _ = self.maven(directory, module='linked', pom=None)
+            self.assertEqual((result.returncode, args), (2, None))
+            Path(directory, 'source/app/pom.xml').unlink()
+            Path(directory, 'source/app/pom.xml').symlink_to(outside / 'pom.xml')
+            result, args, _ = self.maven(directory, pom=None)
+            self.assertEqual((result.returncode, args), (2, None), 'a pom that is a symbolic link')
+
+    def config_verdict(self, directory, name, text):
+        mvn = Path(directory, 'source/.mvn')
+        mvn.mkdir(parents=True, exist_ok=True)
+        config = mvn / name
+        config.unlink(missing_ok=True)
+        config.write_text(text)
+        result, args, _ = self.maven(directory)
+        config.unlink()
+        return result.returncode, args is not None
+
+    def test_the_mvn_configs_are_a_fail_closed_allowlist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # Every accepted token, together and one by one.
+            self.assertEqual(self.config_verdict(directory, 'maven.config', '\n'.join(DISPOSITION_MAVEN_TOKENS) + '\n'), (0, True))
+            self.assertEqual(self.config_verdict(directory, 'jvm.config', ' '.join(DISPOSITION_JVM_TOKENS)
+                                                 + ' --add-opens java.base/java.util=ALL-UNNAMED\n'), (0, True))
+            refused = {
+                'maven.config': ['-DexcludeTransitive=true', '-DincludeScope=compile', '-DexcludeScope=test', '-DexcludeGroupIds=g',
+                                 '-DincludeArtifactIds=a', '-DexcludeTypes=jar', '-Dmdep.skip=true', '-Dmdep.outputScope=false',
+                                 '-DappendOutput=true', '-Dsort=true', '-Dsilent=true', '-q', '--quiet', '-N', '-o', '-f', 'x.xml',
+                                 '-s', '-gs', '-P', 'ci', '-Pci', '-pl', '-am', '--fail-never', '-fn', '-X', '-Dstyle.color=always',
+                                 '-Dmaven.repo.local=/x', '-Dmaven.ext.class.path=/x.jar', '"-B"', "'-B'", '-B"', '-\\B', '-B;',
+                                 '-$x', '-T0', '-Ttwo', '-BeV', '--batch-mode=true', '-e=true', 'clean'],
+                'jvm.config': ['-DincludeScope=compile', '-Dmdep.skip=true', '-DexcludeTransitive=true', '-Dx=y',
+                               '-XX:Flags=.hotspotrc', '-XX:VMOptionsFile=x', '-XX:+UseG1GC"', '-javaagent:x.jar', '-agentlib:jdwp',
+                               '-Xbootclasspath/a:x', '-cp', 'x', '-Dmaven.ext.class.path=/x.jar', '-Dfile.encoding=$X',
+                               'java.base/java.lang=ALL-UNNAMED', '--add-opens', '--add-modules=x', '-Xmx', '-Xmx2t'],
+            }
+            for name, tokens in refused.items():
+                for token in tokens:
+                    with self.subTest(name=name, token=token):
+                        self.assertEqual(self.config_verdict(directory, name, token + '\n'), (2, False))
+                        # Not hidden by an accepted neighbour or a missing final newline.
+                        self.assertEqual(self.config_verdict(directory, name, ('-B ' if name == 'maven.config' else '-Xmx1g ')
+                                                             + token), (2, False))
+            # A symbolic link, an oversized file and core extensions are refused too.
+            mvn = Path(directory, 'source/.mvn')
+            mvn.joinpath('jvm.config').symlink_to('/etc/hostname')
+            self.assertEqual(self.maven(directory)[0].returncode, 2)
+            mvn.joinpath('jvm.config').unlink()
+            self.assertEqual(self.config_verdict(directory, 'jvm.config', '-Xmx1g\n' * 9400), (2, False))
+            mvn.joinpath('extensions.xml').write_text('<extensions/>')
+            result, args, _ = self.maven(directory)
+            self.assertEqual((result.returncode, args), (2, None))
+            self.assertIn('extensions.xml', result.stderr)
+
+    def test_the_allowlist_admits_no_mutation_of_an_accepted_token(self):
+        # Generated mutations (case, quoting, escapes, prefixes, suffixes, separators) of every
+        # accepted token: each is either itself accepted (it is in the list) or refused.
+        accepted = {'maven.config': set(DISPOSITION_MAVEN_TOKENS), 'jvm.config': set(DISPOSITION_JVM_TOKENS)}
+        script = step('maven-dependency-disposition', 'maven')['script']
+        functions = (script[script.index('matches() {'):script.index('rm -f --')]
+                     + script[script.index('plain='):script.index('for config in')])
+        checker = functions + textwrap_dedent(r"""
+            verdict() {
+              if ! matches "$2" "$plain"; then echo refused; return; fi
+              if [ "$1" = maven.config ]; then maven_token "$2" && echo accepted || echo refused
+              else jvm_token "$2" && echo accepted || echo refused; fi
+            }
+            while IFS='	' read -r file token; do printf '%s\n' "$(verdict "$file" "$token")"; done
+            """)
+        mutations = []
+        for name, tokens in accepted.items():
+            for token in sorted(tokens):
+                for mutated in {token.upper(), token.lower(), token.swapcase(), '"%s"' % token, "'%s'" % token, '\\' + token,
+                                token + '=true', token + 'x', 'x' + token, '-' + token, token[1:], token[:-1], token + ';',
+                                token + '$x', token.replace('=', '=='), token.replace('-', '_'), token.replace('.', '-'),
+                                token + '/', token.replace('D', 'd', 1)}:
+                    if mutated and '\t' not in mutated and '\n' not in mutated and ' ' not in mutated:
+                        mutations.append((name, mutated))
+        result = subprocess.run(['bash', '-c', checker], input=''.join('%s\t%s\n' % m for m in mutations), capture_output=True,
+                                text=True, timeout=300)
+        verdicts = result.stdout.split('\n')[:-1]
+        self.assertEqual(len(verdicts), len(mutations), result.stderr)
+        false_accepts = [m for m, v in zip(mutations, verdicts) if v == 'accepted' and m[1] not in accepted[m[0]]
+                         and not self.equivalent_shape(*m)]
+        self.assertEqual(false_accepts, [])
+        self.assertGreater(len(mutations), 500)
+
+    @staticmethod
+    def equivalent_shape(name, token):
+        # The allowlist accepts value patterns, not only listed literals: another size or thread
+        # count, another JVM boolean flag or another encoding is the same reviewed switch.
+        return bool(re.fullmatch(r'(-T|--threads=)?[1-9][0-9]{0,2}(\.[0-9])?C?' if name == 'maven.config' else
+                                 r'-Xm[sx][1-9][0-9]{0,5}[kKmMgG]?|-Xss[1-9][0-9]{0,5}[kKmMgG]?|-XX:[+-][A-Za-z0-9]{1,80}'
+                                 r'|-XX:(MaxRAMPercentage|InitialRAMPercentage|MinRAMPercentage)=[0-9]{1,3}(\.[0-9]{1,3})?'
+                                 r'|-XX:(MaxMetaspaceSize|ReservedCodeCacheSize)=[1-9][0-9]{0,5}[kKmMgG]?|-XX:TieredStopAtLevel=[0-4]'
+                                 r'|-Dfile\.encoding=[A-Za-z0-9_-]{1,40}|-Duser\.(language|country)=[A-Za-z]{2,3}'
+                                 r'|--add-(opens|exports)=[A-Za-z0-9.]+/[A-Za-z0-9.]+=[A-Za-z0-9.,-]+', token))
+
+    # -- decide step -----------------------------------------------------------------------------
+
+    def decide(self, directory, code='0', issue=None, listing=None, tree=None, marker=None, revision=DISPOSITION_SHA,
+               output=None, prepare=None):
+        d = Path(directory)
+        for sub in ('listing', 'decide', 'tekton'):
+            shutil.rmtree(d / sub, ignore_errors=True)
+            (d / sub).mkdir()
+        listing = disposition_listing() if listing is None else listing
+        tree = disposition_tree() if tree is None else tree
+        if listing is not False:
+            (d / 'listing/dependency-list.txt').write_bytes(listing)
+        if tree is not False:
+            (d / 'listing/dependency-tree.txt').write_bytes(tree)
+        marker = sentinel(listing or b'', tree or b'') if marker is None else marker
+        if marker is not False:
+            (d / 'listing/complete').write_bytes(marker)
+        if code is not None:
+            (d / 'tekton/exit-code').write_text(code)
+        if prepare:
+            prepare(d)
+        issue = (DISPOSITION_FIXTURES / 'issue-124.md').read_text() if issue is None else issue
+        script = step('maven-dependency-disposition', 'decide')['script']
+        output = output or str(d / 'ws/dependency-disposition')
+        env = {'MODULE': 'rest-villains', 'OUTPUT': output, 'ISSUE': issue, 'REPOSITORY': 'os-santiago/quarkus-super-heroes',
+               'REVISION': revision, 'TIMESTAMP': '2026-12-25T08:00:00Z', 'MAVEN_EXIT_CODE_PATH': str(d / 'tekton/exit-code'),
+               'RESULT': str(d / 'tekton/summary'), 'LISTING': str(d / 'listing'), 'WORK': str(d / 'decide'),
+               'PYTHONDONTWRITEBYTECODE': '1'}
+        result = execute(script, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = Path(d, 'tekton/summary').read_text()
+        # Within the kubelet's share for this pod's five containers (two init containers, three steps).
+        self.assertLessEqual(len(termination_message(text)), 12288 // 5, text)
+        return json.loads(text), Path(output)
+
+    def test_decide_reports_the_seeded_dispositions_with_their_evidence(self):
+        for number, justification in ((124, 'component_not_present'), (125, 'vulnerable_code_not_present')):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as directory:
+                summary, out = self.decide(directory, issue=(DISPOSITION_FIXTURES / ('issue-%d.md' % number)).read_text())
+                self.assertEqual((summary['outcome'], summary['justification'], summary['reason']), ('not_affected', justification, None))
+                self.assertEqual((summary['mavenExitCode'], summary['listingVerified'], summary['listingArtifacts'],
+                                  summary['treeArtifacts'], summary['comment'], summary['vex']), (0, True, 453, 453, True, True))
+                self.assertEqual(summary['recordSHA256'], hashlib.sha256(out.joinpath('disposition.json').read_bytes()).hexdigest())
+                self.assertEqual(summary['listingSHA256'], hashlib.sha256(disposition_listing()).hexdigest())
+                self.assertEqual(sorted(p.name for p in out.iterdir()), ['comment.md', 'dependency-list.txt', 'dependency-tree.txt',
+                                                                         'disposition.json', 'summary.json', 'vex.json'])
+                record = json.loads(out.joinpath('disposition.json').read_text())
+                self.assertEqual((record['revision'], record['module'], record['resolution']['crossCheck']['artifacts']),
+                                 (DISPOSITION_SHA, 'rest-villains', 453))
+
+    def assertUndetermined(self, summary, reason, verified=False):
+        self.assertEqual((summary['outcome'], summary['justification'], summary['reason'], summary['listingVerified'],
+                          summary['comment'], summary['vex']), ('undetermined', None, reason, verified, False, False))
+
+    def test_every_resolver_or_integrity_failure_is_undetermined(self):
+        listing, tree = disposition_listing(), disposition_tree()
+        cut = b'\n'.join(listing.split(b'\n')[:100]) + b'\n'
+        cases = {
+            'maven-failed': (dict(code='1'), 'resolution-failed', False),
+            'timed-out': (dict(code='124'), 'resolution-failed', False),
+            'refused-input': (dict(code='2'), 'resolution-failed', False),
+            'integrity': (dict(code='3'), 'resolution-failed', False),
+            'no-exit-code': (dict(code=None), 'resolution-failed', False),
+            'garbled-exit-code': (dict(code='0x'), 'resolution-failed', False),
+            'no-sentinel': (dict(marker=False), 'resolution-failed', False),
+            'malformed-sentinel': (dict(marker=sentinel(listing, tree) + b'x'), 'resolution-failed', False),
+            'listing-cut-after-the-sentinel': (dict(listing=cut, marker=sentinel(listing, tree)), 'resolution-failed', False),
+            'tree-changed-after-the-sentinel': (dict(tree=tree[:-50], marker=sentinel(listing, tree)), 'resolution-failed', False),
+            'no-listing': (dict(listing=False), 'resolution-failed', False),
+            'no-tree': (dict(tree=False), 'resolution-failed', False),
+            # Maven itself cut the listing at a line boundary: the sentinel matches, the tree does not.
+            'cut-before-the-sentinel': (dict(listing=cut), 'resolution-incomplete', True),
+            'empty-listing': (dict(listing=b''), 'resolution-failed', True),
+            'tree-of-another-run': (dict(tree=tree.replace(b'commons-text:jar:1.15.0', b'commons-text:jar:1.14.0')),
+                                    'resolution-incomplete', True),
+            'oversized-listing': (dict(listing=listing * 60), 'resolution-too-large', True),
+        }
+        for name, (kwargs, reason, verified) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                summary, out = self.decide(directory, **kwargs)
+                self.assertUndetermined(summary, reason, verified)
+                self.assertFalse(out.joinpath('vex.json').exists(), name)
+                # The record carries Maven's real exit code (255 when unreadable), never a forced 0.
+                code = kwargs.get('code', '0')
+                expected = int(code) if code is not None and re.fullmatch('[0-9]{1,3}', code) else 255
+                record = json.loads(out.joinpath('disposition.json').read_text())
+                self.assertEqual((summary['mavenExitCode'], record['resolution']['exitCode']), (expected, expected), name)
+        with tempfile.TemporaryDirectory() as directory:
+            def links(d):
+                (d / 'listing/dependency-list.txt').unlink()
+                (d / 'listing/dependency-list.txt').symlink_to(DISPOSITION_FIXTURES / 'rest-villains-cc84539e.list')
+            self.assertUndetermined(self.decide(directory, prepare=links)[0], 'resolution-failed')
+
+    def test_decide_always_publishes_a_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary, _ = self.decide(directory, issue='No advisory here.\n')
+            self.assertEqual((summary['outcome'], summary['reason']), (None, 'no-advisory'))
+            summary, _ = self.decide(directory, issue='x' * (64 * 1024 + 1))
+            self.assertUndetermined(summary, 'issue-too-large', True)
+            summary, _ = self.decide(directory, revision='main')
+            self.assertUndetermined(summary, 'check-refused', True)
+            self.assertIsNone(summary['revision'])
+            # An output directory that cannot be created is a check error, still a summary.
+            Path(directory, 'blocker').write_text('')
+            summary, _ = self.decide(directory, output=directory + '/blocker/out')
+            self.assertUndetermined(summary, 'check-error')
+            # A stale or planted output is replaced, never followed.
+            target = Path(directory, 'elsewhere')
+            target.mkdir()
+            target.joinpath('vex.json').write_text('{}')
+            Path(directory, 'planted').symlink_to(target)
+            summary, out = self.decide(directory, output=directory + '/planted')
+            self.assertEqual(summary['outcome'], 'not_affected')
+            self.assertFalse(out.is_symlink())
+            self.assertEqual(sorted(p.name for p in target.iterdir()), ['vex.json'])
+            summary, out = self.decide(directory, code='1', output=directory + '/planted')
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ['disposition.json', 'summary.json'], 'no stale comment or VEX')
+
+
+def textwrap_dedent(text):
+    import textwrap
+    return textwrap.dedent(text)
+
+
+class MavenDependencyDispositionRunToolTests(unittest.TestCase):
+    OTEL = PROJECTS_DIR / 'otel-example-quarkus.json'
+
+    def issue_file(self, directory, text=None):
+        path = Path(directory, 'issue.md')
+        path.write_text((DISPOSITION_FIXTURES / 'issue-124.md').read_text() if text is None else text)
+        return str(path)
+
+    def test_the_issue_is_checked_before_any_cluster_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            text, advisory = runner.disposition_issue(self.issue_file(directory))
+            self.assertEqual(advisory['module'], 'rest-villains')
+            for bad, message in (('no advisory\n', 'no dependency advisory'), ('', '1 to'), ('x' * 16385, '1 to'),
+                                 ('> a: CVE-2022-1234 high, package g:a, fixed in soon.\n', 'no valid')):
+                with self.assertRaisesRegex(ValueError, message):
+                    runner.disposition_issue(self.issue_file(directory, bad))
+            Path(directory, 'issue.md').write_bytes(b'\xff')
+            with self.assertRaisesRegex(ValueError, 'UTF-8'):
+                runner.disposition_issue(str(Path(directory, 'issue.md')))
+        self.assertEqual(runner.disposition_timestamp(lambda: __import__('datetime').datetime(
+            2026, 12, 25, 5, 0, 0, tzinfo=__import__('datetime').timezone(__import__('datetime').timedelta(hours=-3)))),
+            '2026-12-25T08:00:00Z')
+
+    def test_rendered_run_binds_the_read_only_cache_and_the_manager_settings(self):
+        issue = (DISPOSITION_FIXTURES / 'issue-124.md').read_text()
+        rendered = runner.maven_dependency_disposition_run('os-santiago/quarkus-super-heroes', SHA, 'rest-villains', issue,
+                                                           '2026-12-25T08:00:00Z')
+        spec = rendered['spec']
+        self.assertEqual(spec['pipelineRef'], {'name': 'ai-sdlc-maven-dependency-disposition'})
+        self.assertEqual({p['name']: p['value'] for p in spec['params']}, {
+            'repository': 'os-santiago/quarkus-super-heroes', 'revision': SHA, 'module': 'rest-villains', 'issue': issue,
+            'timestamp': '2026-12-25T08:00:00Z'})
+        self.assertEqual(spec['workspaces'][1:], [
+            {'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': tekton.cache_claim('os-santiago/quarkus-super-heroes'),
+                                                               'readOnly': True}},
+            {'name': 'maven-settings', 'configMap': {'name': 'ai-sdlc-maven-settings'}}])
+        self.assertNotIn('taskRunSpecs', spec)
+        for bad in ('2026-12-25 08:00:00', '2026-12-25T08:00:00+00:00', ''):
+            with self.assertRaisesRegex(ValueError, 'timestamp'):
+                runner.maven_dependency_disposition_run('os-santiago/quarkus-super-heroes', SHA, 'rest-villains', issue, bad)
+        with self.assertRaisesRegex(ValueError, 'issue body'):
+            runner.maven_dependency_disposition_run('os-santiago/quarkus-super-heroes', SHA, 'rest-villains', 'x' * 16385,
+                                                    '2026-12-25T08:00:00Z')
+
+    def test_only_the_current_base_head_a_catalog_module_and_the_manager(self):
+        with tempfile.TemporaryDirectory() as directory:
+            issue = self.issue_file(directory)
+            cli = ['maven-dependency-disposition', '--project', str(PROJECT), '--issue-file', issue]
+            with patch.object(runner, 'base_head', return_value='0' * 40), self.assertRaisesRegex(ValueError, 'base-branch head'):
+                runner.main(cli + ['--revision', SHA])
+            with self.assertRaisesRegex(ValueError, 'needs --issue-file'):
+                runner.main(['maven-dependency-disposition', '--project', str(PROJECT)])
+            with self.assertRaisesRegex(ValueError, 'maven-dependency-disposition only'):
+                runner.main(['maven-build-test', '--project', str(PROJECT), '--revision', SHA, '--issue-file', issue])
+            with patch.object(runner, 'base_head', side_effect=AssertionError('no GitHub read for a bad issue')), \
+                    self.assertRaisesRegex(ValueError, 'no dependency advisory'):
+                runner.main(['maven-dependency-disposition', '--project', str(PROJECT), '--issue-file', self.bad_issue(directory)])
+            with patch.object(runner, 'base_head', return_value=SHA), self.assertRaisesRegex(ValueError, 'not in the project catalog'):
+                runner.main(['maven-dependency-disposition', '--project', str(self.OTEL), '--issue-file', self.issue_file(directory)])
+            with patch.object(runner, 'base_head', return_value=SHA), self.assertRaisesRegex(ValueError, 'differs from the module'):
+                runner.main(cli + ['--module', 'rest-heroes'])
+            calls = []
+
+            def fake_run(argv, **kwargs):
+                calls.append(argv)
+                if 'configmap' in argv and tekton.MAVEN_SETTINGS_CONFIGMAP in argv:
+                    return Mock(returncode=1, stdout='', stderr='not found')
+                raise AssertionError('no run is created: %r' % argv)
+            with patch.object(runner, 'base_head', return_value=SHA), patch.object(runner, 'connect', return_value=['kubectl']), \
+                    patch.object(runner, 'run', side_effect=fake_run), self.assertRaisesRegex(ValueError, 'repository manager'):
+                runner.main(cli)
+            self.assertEqual(len(calls), 1)
+            created = []
+
+            def fake_create(argv, **kwargs):
+                if 'create' in argv:
+                    created.append(json.loads(kwargs['input']))
+                    return Mock(returncode=0, stdout=json.dumps({'metadata': {'name': 'run-1', 'namespace': 'ai-sdlc-ci'}}), stderr='')
+                return Mock(returncode=0, stdout='', stderr='')
+            with patch.object(runner, 'base_head', return_value=SHA), patch.object(runner, 'connect', return_value=['kubectl']), \
+                    patch.object(runner, 'run', side_effect=fake_create), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(runner.main(cli), 0)
+            params = {p['name']: p['value'] for p in created[0]['spec']['params']}
+            self.assertEqual((created[0]['spec']['pipelineRef']['name'], params['revision'], params['module']),
+                             ('ai-sdlc-maven-dependency-disposition', SHA, 'rest-villains'))
+            self.assertRegex(params['timestamp'], r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$')
+
+    def bad_issue(self, directory):
+        path = Path(directory, 'bad.md')
+        path.write_text('nothing to decide\n')
+        return str(path)
+
+    def test_passes_only_with_a_decided_outcome_from_a_verified_listing(self):
+        summary = {'listingVerified': True, 'mavenExitCode': 0, 'outcome': 'not_affected', 'justification': 'component_not_present'}
+        observed = {'succeeded': True, 'commit': SHA, 'summary': summary}
+        self.assertTrue(runner.passed(observed, SHA))
+        self.assertTrue(runner.passed(dict(observed, summary=dict(summary, outcome='affected')), SHA))
+        for change in ({'outcome': 'undetermined'}, {'outcome': None}, {'listingVerified': False}, {'listingVerified': 'true'},
+                       {'mavenExitCode': 1}, {'mavenExitCode': None}, {'mavenExitCode': True}):
+            self.assertFalse(runner.passed(dict(observed, summary=dict(summary, **change)), SHA), change)
+        self.assertFalse(runner.passed(dict(observed, commit='0' * 40), SHA))
+        self.assertFalse(runner.passed(dict(observed, succeeded=False), SHA))
+
+    def test_admission_limits_the_pipeline_to_administrators_with_bounded_inputs(self):
+        rules = [v['expression'] for v in by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelineruns']['spec']['validations']]
+        mine = [r for r in rules if r.startswith("object.spec.pipelineRef.name != 'ai-sdlc-maven-dependency-disposition'")]
+        self.assertEqual(len(mine), 2)
+        self.assertIn("request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')", mine[0])
+        self.assertNotIn('serviceaccount', mine[0], 'no controller identity until factory routing (#1732 stage 3)')
+        self.assertIn('p.value.size() <= 16384', mine[1])
+        self.assertEqual(runner.MAX_ISSUE_CHARACTERS, 16384)
 
 
 if __name__ == '__main__':

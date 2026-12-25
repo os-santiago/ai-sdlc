@@ -610,7 +610,7 @@ class OpenShiftCatalogTests(unittest.TestCase):
     def test_openshift_administrators_and_ca_publishers(self):
         docs = self.render()
         runs = '\n'.join(v['expression'] for v in self.policy(docs, 'ai-sdlc-ci-pipelineruns')['spec']['validations'])
-        self.assertEqual(runs.count("g == 'system:cluster-admins'"), 6)
+        self.assertEqual(runs.count("g == 'system:cluster-admins'"), 7)
         for name, subject in (('ai-sdlc-ci-candidate-configmaps', 'object'), ('ai-sdlc-ci-candidate-configmap-deletes', 'oldObject')):
             conditions = {c['name']: c['expression'] for c in self.policy(docs, name)['spec']['matchConditions']}
             self.assertIn("'system:cluster-admins'", conditions['not-cluster-admin'])
@@ -641,18 +641,18 @@ class OpenShiftCatalogTests(unittest.TestCase):
         def render(**options):
             return tekton.openshift_ci_files(committed_texts(), **options)['admission-policy.yaml']
         default = render()
-        self.assertEqual(counts(default, 'system:cluster-admins'), (6, 2))
+        self.assertEqual(counts(default, 'system:cluster-admins'), (7, 2))
         self.assertEqual(counts(default, 'ai-sdlc-admins'), (0, 0), 'no extra Group unless selected')
         self.assertEqual(default, render(admin_groups=[]))
         selected = render(admin_groups=['ai-sdlc-admins'])
-        self.assertEqual(counts(selected, 'system:cluster-admins'), (6, 0))
-        self.assertEqual(counts(selected, 'ai-sdlc-admins'), (6, 2))
+        self.assertEqual(counts(selected, 'system:cluster-admins'), (7, 0))
+        self.assertEqual(counts(selected, 'ai-sdlc-admins'), (7, 2))
         chosen = render(admin_groups=['platform-admins', 'ops.Admins_1'])
         self.assertEqual(counts(chosen, 'ai-sdlc-admins'), (0, 0))
-        self.assertEqual(counts(chosen, 'platform-admins')[0], 6)
-        self.assertEqual(counts(chosen, 'ops.Admins_1'), (6, 2))
+        self.assertEqual(counts(chosen, 'platform-admins')[0], 7)
+        self.assertEqual(counts(chosen, 'ops.Admins_1'), (7, 2))
         none = render(admin_groups=[])
-        self.assertEqual(counts(none, 'system:cluster-admins'), (6, 2))
+        self.assertEqual(counts(none, 'system:cluster-admins'), (7, 2))
         self.assertEqual(counts(none, 'ai-sdlc-admins'), (0, 0))
         self.assertEqual(tekton.openshift_admin_groups(), tekton.OPENSHIFT_ADMIN_GROUPS)
         plan = tekton.plan('openshift', admin_groups=['platform-admins'])
@@ -682,8 +682,8 @@ class OpenShiftCatalogTests(unittest.TestCase):
         self.assertNotIn(INSTALLER_USER, default)
         self.assertEqual(default, render(admin_users=[]))
         selected = render(admin_users=[INSTALLER_USER], admin_groups=['ai-sdlc-admins'])
-        self.assertEqual(selected.count(named), 8)
-        self.assertEqual(selected.count('(request.userInfo.groups.exists(g, ' + "g == 'system:masters'"), 6)
+        self.assertEqual(selected.count(named), 9)
+        self.assertEqual(selected.count('(request.userInfo.groups.exists(g, ' + "g == 'system:masters'"), 7)
         self.assertEqual(selected.count('!(request.userInfo.groups.exists(g, g in ['), 2)
         # Without it the groups are rendered exactly as before.
         self.assertEqual(selected.replace(' || ' + named + ')', '').replace('(request.userInfo.groups', 'request.userInfo.groups')
@@ -716,7 +716,7 @@ class OpenShiftCatalogTests(unittest.TestCase):
     def test_identity_rewrite_counts_and_spares_scripts(self):
         texts = committed_texts()
         texts['task-source-checkout.yaml'] += '\n---\n# extra\nsecurityContext:\n  runAsUser: 1000\n'
-        with self.assertRaisesRegex(ValueError, 'Expected 32 fixed identity'):
+        with self.assertRaisesRegex(ValueError, 'Expected 34 fixed identity'):
             tekton.openshift_ci_files(texts)
         script = 'steps:\n  - script: |\n      echo x\n      runAsUser: 5\n    securityContext:\n      runAsUser: 7\n'
         rewritten, count = tekton.openshift_manifests.without_fixed_identity(script)

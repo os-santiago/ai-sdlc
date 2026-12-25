@@ -5,7 +5,9 @@ Fixtures (tools/fixtures/vulnerability-intake/dependency-disposition/):
   (CVE-2022-22965 against rest-villains, which has no Spring Framework dependency) and #125
   (CVE-2022-42889 in commons-text, managed at 1.15.0 by the Quarkus 3.40.1 BOM);
 - rest-villains-cc84539e.list: the real `maven-dependency-plugin:3.8.1:list` output of rest-villains at
-  cc84539e (the battery's revision), resolved with the catalog's pinned Maven image.
+  cc84539e (the battery's revision), resolved with the catalog's pinned Maven image;
+- rest-villains-cc84539e.tree: the `maven-dependency-plugin:3.8.1:tree` output of the same module and
+  revision (Maven 3.9.16), the independent count that detects a cut-off listing (#1732 stage 2).
 No test touches the network.
 """
 import contextlib
@@ -35,10 +37,36 @@ def listing():
     return (FIXTURES / 'rest-villains-cc84539e.list').read_text()
 
 
-def run(number_or_body, text=None, module='rest-villains', exit_code=0):
+def tree():
+    """The dependency:tree output of rest-villains at cc84539e (Maven 3.9.16, maven-dependency-plugin
+    3.8.1): the same 453 artifacts as the listing fixture."""
+    return (FIXTURES / 'rest-villains-cc84539e.tree').read_text()
+
+
+def tree_of(text):
+    """A flat dependency:tree output that resolves exactly the artifacts of listing text, or '' when
+    the text is no listing (those cases are refused before the cross-check)."""
+    try:
+        artifacts = disposition.parse_listing(text)
+    except disposition.ListingError:
+        return ''
+    lines = ['org.example:root:jar:1']
+    for index, a in enumerate(artifacts):
+        branch = '\\- ' if index == len(artifacts) - 1 else '+- '
+        classifier = ':' + a['classifier'] if a['classifier'] else ''
+        lines.append(f"{branch}{a['group']}:{a['artifact']}:{a['type']}{classifier}:{a['version']}:{a['scope']}")
+    return '\n'.join(lines) + '\n'
+
+
+def run(number_or_body, text=None, module='rest-villains', exit_code=0, tree_text=None):
+    """decide() on an issue; the tree defaults to the fixture's for the fixture listing and to a
+    matching flat tree for any other listing, so a test changes only what it means to test."""
     issue = body(number_or_body) if isinstance(number_or_body, int) else number_or_body
     advisory, source = disposition.parse_advisory(issue)
-    return disposition.decide(advisory, source, listing() if text is None else text, repository=REPO, revision=SHA,
+    text = listing() if text is None else text
+    if tree_text is None:
+        tree_text = tree() if text == listing() else tree_of(text)
+    return disposition.decide(advisory, source, text, repository=REPO, revision=SHA, tree=tree_text,
                               module=module, resolver_exit=exit_code, unchecked=disposition.unchecked_packages(issue, advisory))
 
 
@@ -131,7 +159,8 @@ class FailClosedTests(unittest.TestCase):
         self.assertUndetermined(run(124, exit_code=1), 'resolution-failed')
 
     def test_an_empty_or_headerless_listing_is_malformed(self):
-        self.assertUndetermined(run(124, ''), 'resolution-malformed')
+        # An empty file is a resolver failure (#1732 stage 2), never a parsed listing.
+        self.assertUndetermined(run(124, ''), 'resolution-failed')
         # Cut after its header: never "nothing resolved".
         self.assertUndetermined(run(124, '\n' + disposition.LIST_HEADER + '\n\n'), 'resolution-malformed')
         headerless = listing().replace(disposition.LIST_HEADER + '\n', '')
@@ -307,15 +336,19 @@ class EvidenceTests(unittest.TestCase):
     def test_decide_refuses_invalid_identity(self):
         advisory, source = disposition.parse_advisory(body(124))
         for kwargs in ({'repository': 'not a repo'}, {'revision': 'cc84539e'}, {'module': '/abs'}):
-            args = dict(dict(repository=REPO, revision=SHA, module='rest-villains', unchecked=[]), **kwargs)
+            args = dict(dict(repository=REPO, revision=SHA, module='rest-villains', unchecked=[], tree=tree()), **kwargs)
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(disposition.AdvisoryError):
                     disposition.decide(advisory, source, listing(), **args)
         # unchecked has no default: an embedder must pass unchecked_packages' result.
         with self.assertRaises(TypeError):
-            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains')
+            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', tree=tree())
         with self.assertRaises(disposition.AdvisoryError):
-            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=None)
+            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=None,
+                               tree=tree())
+        # Nor has the tree: no embedder can decide a listing without its cut-off check (#1732 stage 2).
+        with self.assertRaises(TypeError):
+            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=[])
 
 
 MAVEN_ORDER = FIXTURES / 'maven-version-order.tsv'
@@ -775,8 +808,176 @@ class Issue1745SecondReviewTests(unittest.TestCase):
                 self.assertIn('log4j:log4j', self.named(snippet))
 
 
+class ListingIntegrityTests(unittest.TestCase):
+    """#1732 stage 2: a missing, empty, partial or cut-off listing is never decided."""
+
+    def assertUndetermined(self, record, reason):
+        self.assertEqual((record['outcome'], record['reason'], record['justification']), ('undetermined', reason, None))
+
+    def test_the_seeded_cases_pass_the_cross_check_of_the_real_tree(self):
+        for number, justification in ((124, 'component_not_present'), (125, 'vulnerable_code_not_present')):
+            record = run(number)
+            self.assertEqual((record['outcome'], record['justification']), ('not_affected', justification))
+            self.assertEqual(record['resolution']['crossCheck'], {
+                'tool': disposition.TREE_RESOLVER, 'artifacts': 453,
+                'sha256': disposition.hashlib.sha256(tree().encode()).hexdigest()})
+            self.assertEqual(record['resolution']['artifacts'], 453)
+
+    def test_a_missing_or_oversized_tree_is_never_decided(self):
+        self.assertUndetermined(run(124, tree_text=''), 'resolution-incomplete')
+        # None in run() means "pick the matching tree", so pass None to decide() directly.
+        advisory, source = disposition.parse_advisory(body(124))
+        record = disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains',
+                                    unchecked=[], tree=None)
+        self.assertUndetermined(record, 'resolution-too-large')
+        self.assertUndetermined(run(124, tree_text=tree() * 60), 'resolution-too-large')
+
+    def test_a_listing_cut_at_any_line_boundary_is_incomplete(self):
+        lines = listing().split('\n')
+        artifacts = [i for i, line in enumerate(lines) if line.startswith('   ')]
+        self.assertEqual(len(artifacts), 453)
+        for cut in artifacts:  # keeps every line before the cut artifact
+            with self.subTest(cut=cut):
+                self.assertUndetermined(run(124, '\n'.join(lines[:cut]) + '\n', tree_text=tree()),
+                                        'resolution-incomplete' if cut > artifacts[0] else 'resolution-malformed')
+
+    def test_a_tree_cut_at_any_line_boundary_is_incomplete(self):
+        lines = tree().split('\n')
+        for cut in range(1, len(lines) - 1):
+            with self.subTest(cut=cut):
+                self.assertUndetermined(run(124, tree_text='\n'.join(lines[:cut]) + '\n'), 'resolution-incomplete')
+
+    def test_a_listing_cut_inside_its_last_line_is_incomplete(self):
+        # The last line cut inside its module name still matches a listed artifact; only the missing
+        # final newline shows the cut.
+        text = listing().rstrip('\n')
+        self.assertTrue(text.endswith(' -- module org.yaml.snakeyaml'))
+        cut = text[:-4]
+        self.assertTrue(disposition.LISTED.fullmatch(cut.split('\n')[-1]))
+        self.assertUndetermined(run(124, cut, tree_text=tree()), 'resolution-incomplete')
+        self.assertUndetermined(run(124, text, tree_text=tree()), 'resolution-incomplete')
+        # The tree needs its final newline too.
+        self.assertUndetermined(run(124, tree_text=tree().rstrip('\n')), 'resolution-incomplete')
+
+    def test_every_byte_prefix_of_the_listing_is_undetermined(self):
+        text = listing()
+        last = text.rindex('\n   ') + 1  # the start of the last artifact line
+        end = text.index('\n', last) + 1
+        for size in list(range(0, len(text), 61)) + list(range(last, end)):
+            if size >= end:
+                continue
+            with self.subTest(size=size):
+                self.assertEqual(run(124, text[:size], tree_text=tree())['outcome'], 'undetermined')
+        for size in range(end, len(text) + 1):  # every artifact line is whole
+            self.assertEqual(run(124, text[:size], tree_text=tree())['outcome'], 'not_affected')
+
+    def test_a_tree_that_disagrees_with_the_listing_is_incomplete(self):
+        changes = [
+            ('commons-text:jar:1.15.0:compile', 'commons-text:jar:1.14.0:compile'),  # another version
+            ('commons-text:jar:1.15.0:compile', 'commons-text:jar:1.15.0:test'),      # another scope
+            ('org.apache.commons:commons-text', 'org.apache.commons:commons-texts'),   # another artifact
+        ]
+        for old, new in changes:
+            with self.subTest(old=old, new=new):
+                self.assertIn(old, tree())
+                self.assertUndetermined(run(125, tree_text=tree().replace(old, new, 1)), 'resolution-incomplete')
+        # A duplicated node: the same set, another multiset.
+        line = next(line for line in tree().split('\n') if 'commons-text' in line)
+        self.assertUndetermined(run(125, tree_text=tree().replace(line, line + '\n' + line, 1)), 'resolution-incomplete')
+        # The listing loses the line the tree keeps, and the other way round.
+        listed = next(line for line in listing().split('\n') if 'commons-text:jar' in line)
+        self.assertUndetermined(run(125, listing().replace(listed + '\n', ''), tree_text=tree()), 'resolution-incomplete')
+
+    def test_the_tree_is_read_strictly(self):
+        root = 'org.example:app:jar:1\n'
+        good = root + '+- g:a:jar:1:compile\n|  \\- g:b:jar:1:compile\n\\- g:c:jar:1:test (optional)\n'
+        self.assertEqual(disposition.parse_tree(good), [('g', 'a', 'jar', '', '1', 'compile'), ('g', 'b', 'jar', '', '1', 'compile'),
+                                                        ('g', 'c', 'jar', '', '1', 'test')])
+        self.assertEqual(disposition.parse_tree(root), [])
+        self.assertEqual(disposition.parse_tree(root + '\\- g:a:test-jar:tests:1:test\n'), [('g', 'a', 'test-jar', 'tests', '1', 'test')])
+        bad = {
+            'no project line': '+- g:a:jar:1:compile\n',
+            'cut inside a branch': root + '+- g:a:jar:1:compile\n',
+            'cut below an open branch': root + '+- g:a:jar:1:compile\n|  \\- g:b:jar:1:compile\n',
+            'an open child branch': root + '+- g:a:jar:1:compile\n|  +- g:b:jar:1:compile\n\\- g:c:jar:1:compile\n',
+            'a sibling after the last child': root + '\\- g:a:jar:1:compile\n\\- g:c:jar:1:compile\n',
+            'a skipped level': root + '\\- g:a:jar:1:compile\n      \\- g:b:jar:1:compile\n',
+            'a wrong ancestor rail': root + '+- g:a:jar:1:compile\n   \\- g:b:jar:1:compile\n\\- g:c:jar:1:compile\n',
+            'a rail below a last child': root + '\\- g:a:jar:1:compile\n|  \\- g:b:jar:1:compile\n',
+            'log noise': root + '[INFO] BUILD SUCCESS\n\\- g:a:jar:1:compile\n',
+            'no scope': root + '\\- g:a:jar:1\n',
+            'verbose omission': root + '\\- (g:a:jar:1:compile - omitted for duplicate)\n',
+            'no final newline': root + '\\- g:a:jar:1:compile',
+            'empty': '',
+        }
+        for name, text in bad.items():
+            with self.subTest(name), self.assertRaises(disposition.ListingError) as caught:
+                disposition.parse_tree(text)
+            self.assertEqual(caught.exception.code, 'resolution-incomplete', name)
+
+    def test_a_module_without_dependencies_needs_a_tree_without_nodes(self):
+        none = disposition.LIST_HEADER + '\n   none\n\n'
+        self.assertEqual(run(124, none, tree_text='org.example:app:pom:1\n')['justification'], 'component_not_present')
+        self.assertUndetermined(run(124, none, tree_text='org.example:app:pom:1\n\\- g:a:jar:1:compile\n'),
+                                'resolution-incomplete')
+
+    def test_the_cli_treats_a_missing_empty_or_unreadable_listing_as_a_resolver_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            empty = Path(directory) / 'empty.list'
+            empty.write_text('')
+            for path in (Path(directory) / 'missing.list', empty, Path(directory)):
+                with self.subTest(path=path.name):
+                    code, out, _ = CommandLineTests.cli(self, 'decide', '--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list',
+                                                        str(path), '--module', 'rest-villains', '--repository', REPO,
+                                                        '--revision', SHA, '--timestamp', TIME, '--out', directory + '/out')
+                    self.assertEqual((code, json.loads(out)['reason']), (0, 'resolution-failed'))
+                    self.assertFalse((Path(directory) / 'out' / 'vex.json').exists())
+            # Undecodable bytes never pass a line check: a record, not a refusal.
+            broken = Path(directory) / 'broken.list'
+            broken.write_bytes(listing().encode().replace(b'commons-text', b'commons-t\xffxt', 1))
+            code, out, _ = CommandLineTests.cli(self, 'decide', '--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list',
+                                                str(broken), '--module', 'rest-villains', '--repository', REPO,
+                                                '--revision', SHA, '--timestamp', TIME, '--out', directory + '/out')
+            self.assertEqual((code, json.loads(out)['reason']), (0, 'resolution-malformed'))
+
+    def test_the_cli_requires_the_tree_and_refuses_to_decide_without_it(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                CommandLineTests.cli(self, 'decide', '--no-tree', '--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list',
+                                     str(FIXTURES / 'rest-villains-cc84539e.list'), '--module', 'rest-villains',
+                                     '--repository', REPO, '--revision', SHA, '--timestamp', TIME, '--out', directory)
+            self.assertEqual(caught.exception.code, 2)
+            for tree_path, reason in ((Path(directory) / 'missing.tree', 'resolution-incomplete'), (Path(directory), 'resolution-incomplete')):
+                code, out, _ = CommandLineTests.cli(self, 'decide', '--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list',
+                                                    str(FIXTURES / 'rest-villains-cc84539e.list'), '--dependency-tree', str(tree_path),
+                                                    '--module', 'rest-villains', '--repository', REPO, '--revision', SHA,
+                                                    '--timestamp', TIME, '--out', directory + '/out')
+                self.assertEqual((code, json.loads(out)['reason']), (0, reason))
+            big = Path(directory) / 'big.tree'
+            big.write_text(tree() * 60)
+            code, out, _ = CommandLineTests.cli(self, 'decide', '--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list',
+                                                str(FIXTURES / 'rest-villains-cc84539e.list'), '--dependency-tree', str(big),
+                                                '--module', 'rest-villains', '--repository', REPO, '--revision', SHA,
+                                                '--timestamp', TIME, '--out', directory + '/out')
+            self.assertEqual((code, json.loads(out)['reason']), (0, 'resolution-too-large'))
+
+    def test_a_non_zero_exit_reads_neither_file(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(disposition, '_resolver_output', side_effect=AssertionError('read')):
+            code, out, _ = CommandLineTests.cli(self, 'decide', '--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list',
+                                                str(FIXTURES / 'rest-villains-cc84539e.list'), '--resolver-exit', '124',
+                                                '--module', 'rest-villains', '--repository', REPO, '--revision', SHA,
+                                                '--timestamp', TIME, '--out', directory)
+            self.assertEqual((code, json.loads(out)['reason']), (0, 'resolution-failed'))
+
+
 class CommandLineTests(unittest.TestCase):
     def cli(self, *argv):
+        # A decide call that names no tree gets the fixture's, the tree of the listing fixture's run;
+        # ListingIntegrityTests covers the tree argument itself, including its absence.
+        if argv and argv[0] == 'decide' and '--dependency-tree' not in argv and '--no-tree' not in argv:
+            argv = argv + ('--dependency-tree', str(FIXTURES / 'rest-villains-cc84539e.tree'))
+        argv = tuple(a for a in argv if a != '--no-tree')
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = disposition.main(list(argv))

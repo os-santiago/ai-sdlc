@@ -34,12 +34,14 @@ Installed by `./install.sh local --tekton-ci` into namespace `ai-sdlc-ci`
 | `maven-build-test` | `mvn -o verify` for one module, test services as sidecars | **none** | module, services, reviewed Maven switches | exit code, test counts, failing test names (≤10) with bounded failure messages (≤10 × 600 bytes, trimmed to fit the result), compiler errors (≤5), missing-dependency flag |
 | `maven-dependencies` | `mvn verify` with test failures ignored, filling the shared cache | DNS + public HTTPS, or the proxy | module, services, mirror URL | as above |
 | `npm-lock-update` | `npm update <pkgs> --package-lock-only --ignore-scripts` or `npm audit fix --package-lock-only --ignore-scripts` | DNS + public HTTPS, or the proxy | directory, mode, package specs | changed entries (≤25), diff size and SHA-256 |
+| `maven-dependency-disposition` | `dependency:list` and `dependency:tree` (plugin 3.8.1) for one module on the base-branch head, then the embedded `tools/vuln_disposition.py` (no network) decides a [dependency advisory](vulnerability-intake.md) (#1732 stage 2) | the repository manager only | module, issue body, timestamp | outcome, justification and reason, Maven exit code, listing verification, artifact counts and the listing and record SHA-256 |
 | `maven-update` | `tools/maven_update.py` applies a [maven-update marker](vulnerability-intake.md#deterministic-maven-update) plan (no network), then `mvn -B verify` on the base-branch head (#1570 stage 2) | the repository manager only | module, plan, services, the catalog Surefire/Failsafe split only | applied edits, diff size and SHA-256 or the refusal code, Maven exit code, test counts, failing tests (≤10), compiler errors (≤5) |
 | `dependency-audit` | `npm audit --json` (npm); `osv-scanner` (Maven) | DNS + public HTTPS, or the proxy | ecosystem, directory or module | severity counts, up to 20 findings within the result budget, `complete` verdict |
 | `sast-results` | code-scanning alerts for a SHA | GitHub API | revision | alert list (optional, planned) |
 
 Each pipeline (`ai-sdlc-maven-build-test`, `ai-sdlc-maven-dependencies`,
-`ai-sdlc-npm-lock-update`, `ai-sdlc-maven-update`) is `source-checkout`
+`ai-sdlc-npm-lock-update`, `ai-sdlc-maven-update`,
+`ai-sdlc-maven-dependency-disposition`) is `source-checkout`
 followed by one task, and publishes `commit` and `summary`.
 
 Common properties: every image pinned by digest; every container non-root,

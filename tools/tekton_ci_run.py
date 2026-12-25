@@ -13,6 +13,13 @@ Pipelines (installed by `./install.sh local --tekton-ci`, docs/operations/tekton
                       mvn -B verify through the repository manager (cluster
                       administrators; needs --repository-manager); a
                       "browser": true module runs its -browser pipeline
+  maven-dependency-disposition
+                      decide a dependency advisory (an issue body,
+                      --issue-file) against one catalog module's dependency
+                      listing on the current base-branch head (#1732 stage 2):
+                      not_affected, affected or undetermined, through the
+                      repository manager (cluster administrators; needs
+                      --repository-manager)
   dependency-audit    known vulnerabilities of an npm lockfile or Maven module
   maven-image         package one module offline and push its runtime image to
                       the delivery registry by digest (cluster administrators);
@@ -39,6 +46,7 @@ pushed image are in the OpenShift integrated registry under
 installation's rewritten push Task requires (tools/delivery_registry.py).
 """
 import argparse
+import datetime
 import ipaddress
 import json
 import os
@@ -51,6 +59,7 @@ import time
 import delivery_registry
 import maven_update
 import tekton_ci_install
+import vuln_disposition
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTS = tekton_ci_install.DESIRED / 'projects'
@@ -398,13 +407,62 @@ def maven_update_run(repository, revision, plan, services, maven_args, browser=F
                         module)
 
 
+# The issue body a disposition run carries as a parameter: admission admits at
+# most 16384 characters (task-maven-dependency-disposition.yaml reads at most
+# 64 KiB of UTF-8, and a pod's environment holds it).
+MAX_ISSUE_CHARACTERS = 16384
+
+
+def disposition_issue(issue_file):
+    """The issue body and the advisory it names (vuln_disposition.parse_advisory, as the
+    task parses it again), checked before any cluster access."""
+    try:
+        raw = Path(issue_file).read_bytes()[:4 * MAX_ISSUE_CHARACTERS + 1]
+        text = raw.decode('utf-8', 'strict')
+    except UnicodeDecodeError as error:
+        raise ValueError('The issue file is not UTF-8') from error
+    if not text or len(text) > MAX_ISSUE_CHARACTERS:
+        raise ValueError('The issue body must hold 1 to %d characters' % MAX_ISSUE_CHARACTERS)
+    try:
+        advisory, _ = vuln_disposition.parse_advisory(text)
+    except vuln_disposition.AdvisoryError as error:
+        raise ValueError('The issue names no valid dependency advisory: ' + str(error)) from error
+    if advisory is None:
+        raise ValueError('The issue names no dependency advisory')
+    return text, advisory
+
+
+def disposition_timestamp(clock=None):
+    now = clock() if clock else datetime.datetime.now(datetime.timezone.utc)
+    return now.astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def maven_dependency_disposition_run(repository, revision, module, issue, timestamp):
+    """The disposition run: one module, the issue body that names its advisory, and the
+    VEX timestamp. The advisory must name the module (the task's check refuses another
+    module as module-mismatch). The repository's shared cache is a read-only tail;
+    resolution goes through the repository manager settings."""
+    if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', timestamp or ''):
+        raise ValueError('The timestamp must be RFC 3339 UTC (YYYY-MM-DDTHH:MM:SSZ)')
+    if not isinstance(issue, str) or not issue or len(issue) > MAX_ISSUE_CHARACTERS:
+        raise ValueError('The issue body must hold 1 to %d characters' % MAX_ISSUE_CHARACTERS)
+    return pipeline_run('ai-sdlc-maven-dependency-disposition', repository, revision,
+                        [{'name': 'module', 'value': validate_path(module)},
+                         {'name': 'issue', 'value': issue},
+                         {'name': 'timestamp', 'value': timestamp}],
+                        [{'name': 'maven-cache', 'persistentVolumeClaim': {
+                            'claimName': tekton_ci_install.cache_claim(repository.lower()), 'readOnly': True}},
+                         {'name': 'maven-settings', 'configMap': {'name': tekton_ci_install.MAVEN_SETTINGS_CONFIGMAP}}],
+                        module)
+
+
 def require_repository_manager(kubectl):
     """maven-update resolves only through the repository manager: its consumer
     settings ConfigMap must exist in the CI namespace before a run is created
     (without it the task pod could not start)."""
     if run(kubectl + ['get', 'configmap', tekton_ci_install.MAVEN_SETTINGS_CONFIGMAP, '-n', tekton_ci_install.CI_NAMESPACE,
                       '-o', 'name'], capture_output=True, check=False, timeout=60).returncode != 0:
-        raise ValueError('maven-update resolves through the repository manager, and ConfigMap '
+        raise ValueError('maven-update and maven-dependency-disposition resolve through the repository manager, and ConfigMap '
                          + tekton_ci_install.CI_NAMESPACE + '/' + tekton_ci_install.MAVEN_SETTINGS_CONFIGMAP
                          + ' is absent; install with --repository-manager nexus or --repository-manager-url')
 
@@ -457,6 +515,14 @@ def passed(observed, revision, registry=DELIVERY_REGISTRY, image_name=None):
         code = summary.get('mavenExitCode')
         return (observed.get('succeeded') is True and observed.get('commit') == revision and built
                 and type(code) is int and code == 0)
+    if 'listingVerified' in summary:
+        # A disposition run passes only when it decided: Maven exited 0, the
+        # listing's sentinel matched and the outcome is not_affected or
+        # affected. An undetermined or missing outcome fails the run.
+        code = summary.get('mavenExitCode')
+        return (observed.get('succeeded') is True and observed.get('commit') == revision
+                and type(code) is int and code == 0 and summary.get('listingVerified') is True
+                and summary.get('outcome') in ('not_affected', 'affected'))
     if 'applied' in summary:
         # maven-update passes only when the plan applied and Maven verified it
         # with tests: exit code 0, at least one test report and test, no
@@ -641,6 +707,15 @@ def render_from_args(args, project, browser=None):
         services = args.services.split(',') if args.services else entry['services']
         maven_args = args.maven_arg if args.maven_arg is not None else entry['mavenArgs']
         return maven_update_run(repository, args.revision, plan, services, maven_args, bool(entry.get('browser', False)))
+    if args.pipeline == 'maven-dependency-disposition':
+        if project is None:
+            raise ValueError('maven-dependency-disposition needs the project catalog (its modules and base branch)')
+        issue, advisory = disposition_issue(args.issue_file)
+        module = advisory['module']
+        if args.module not in ('.', module):
+            raise ValueError('--module differs from the module the advisory names')
+        module_entry(project, module, args.allow_unverified)
+        return maven_dependency_disposition_run(repository, args.revision, module, issue, disposition_timestamp())
     entry = module_entry(project, args.module, args.allow_unverified) if project else None
     services = args.services.split(',') if args.services else (entry['services'] if entry else ['none'])
     maven_args = args.maven_arg if args.maven_arg is not None else (entry['mavenArgs'] if entry else [])
@@ -679,11 +754,11 @@ def render_runs(args, project):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('pipeline', choices=['maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit', 'maven-image',
-                                             'maven-update'])
+                                             'maven-update', 'maven-dependency-disposition'])
     parser.add_argument('--cluster', default='ai-sdlc')
     parser.add_argument('--project', type=Path, help='Catalog, for example ' + str((PROJECTS / 'quarkus-super-heroes.json').relative_to(ROOT)))
     parser.add_argument('--repository', help='owner/name; defaults to the catalog repository')
-    parser.add_argument('--revision', help='Full 40-character commit SHA; maven-dependencies, maven-update and maven-image default to the base-branch head')
+    parser.add_argument('--revision', help='Full 40-character commit SHA; maven-dependencies, maven-update, maven-dependency-disposition and maven-image default to the base-branch head')
     parser.add_argument('--module', default='.')
     parser.add_argument('--services', help='Comma-separated services; defaults to the catalog entry or none')
     parser.add_argument('--maven-arg', action='append', default=None, help='Extra Maven switch; replaces the catalog arguments')
@@ -699,6 +774,8 @@ def main(argv=None):
     parser.add_argument('--registry-url', default='', help='npm-lock-update: registry or proxy URL')
     parser.add_argument('--plan', help='maven-update: the JSON object of a maven-update marker, exactly as the marker carries it')
     parser.add_argument('--marker-file', help='maven-update: a file, such as an intake issue body, holding the one maven-update marker line')
+    parser.add_argument('--issue-file', help='maven-dependency-disposition: the issue body (UTF-8, at most 16384 characters) '
+                                             'that names the dependency advisory and its module')
     parser.add_argument('--allow-unverified', action='store_true', help='Run a catalog module whose status is unverified')
     parser.add_argument('--image', help='maven-image: the image repository name, one lowercase path segment; '
                                         'defaults to --module, and is required for a root module (--module .)')
@@ -718,14 +795,21 @@ def main(argv=None):
     project = load_project(args.project) if args.project else None
     if args.pipeline != 'maven-update' and (args.plan is not None or args.marker_file is not None):
         raise ValueError('--plan and --marker-file apply to maven-update only')
-    if args.pipeline in ('maven-dependencies', 'maven-update'):
-        # maven-dependencies writes the shared cache; maven-update runs the
-        # module's code with the repository manager's egress: trusted inputs only.
+    if args.pipeline != 'maven-dependency-disposition' and args.issue_file is not None:
+        raise ValueError('--issue-file applies to maven-dependency-disposition only')
+    if args.pipeline == 'maven-dependency-disposition' and args.issue_file is None:
+        raise ValueError('maven-dependency-disposition needs --issue-file')
+    if args.pipeline in ('maven-dependencies', 'maven-update', 'maven-dependency-disposition'):
+        # maven-dependencies writes the shared cache; maven-update and
+        # maven-dependency-disposition run the module's build extensions with
+        # the repository manager's egress: trusted inputs only.
         if project is None:
             raise ValueError(args.pipeline + ' needs the project catalog to name its base branch')
         if args.pipeline == 'maven-update':
             # Refuse a malformed plan before reading GitHub.
             update_plan(args.plan, args.marker_file)
+        if args.pipeline == 'maven-dependency-disposition':
+            disposition_issue(args.issue_file)
         head = base_head(project['repository'], project['baseBranch'])
         args.revision = args.revision or head
         if args.revision != head:
@@ -748,7 +832,7 @@ def main(argv=None):
         # The fills write one cache: the second starts only after the first passed.
         raise ValueError('A browser module fills the cache twice (plain, then browser); pass --wait')
     kubectl = connect(args.cluster, args.platform) if args.platform != 'kind' else connect(args.cluster)
-    if args.pipeline == 'maven-update':
+    if args.pipeline in ('maven-update', 'maven-dependency-disposition'):
         require_repository_manager(kubectl)
     if 'taskRunSpecs' in runs[0]['spec']:
         require_runtime_class(kubectl, args.runtime_class)

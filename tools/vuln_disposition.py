@@ -64,6 +64,8 @@ MARKER_SUFFIX = ' -->'
 MARKER_NAME = re.compile(r'ai[\W_]*sdlc[\W_]*dependency[\W_]*check', re.ASCII | re.IGNORECASE)
 COMMENT_MARKER = '<!-- ai-sdlc:dependency-disposition v1 -->'
 RESOLVER = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list'
+# The independent count of the same run (check_complete): the same plugin's tree goal.
+TREE_RESOLVER = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree'
 
 MAX_MARKER_BYTES = 4096
 MAX_BODY_BYTES = 256 * 1024
@@ -329,6 +331,14 @@ LISTED = re.compile(
     r'(?P<scope>compile|provided|runtime|test|system|import)'
     r'(?: \(optional\))?(?: -- module [A-Za-z0-9_.$]{1,200}(?: \(auto\)| \[auto\])?)?')
 LIST_HEADER = 'The following files have been resolved:'
+# `maven-dependency-plugin:tree -DoutputFile=...` (text): the project line group:artifact:packaging:version,
+# then one line per resolved artifact, indented by depth: each ancestor level is "|  " while that
+# ancestor has a later sibling and "   " once it was the last ("\- "), then "+- " or "\- ".
+TREE_ROOT = re.compile(rf'(?P<group>{TOKEN}):(?P<artifact>{TOKEN}):(?P<type>{TOKEN}):(?P<version>{TOKEN})')
+TREE_NODE = re.compile(
+    rf'(?P<indent>(?:\|  |   )*)(?P<branch>[+\\])- '
+    rf'(?P<group>{TOKEN}):(?P<artifact>{TOKEN}):(?P<type>{TOKEN})(?::(?P<classifier>{TOKEN}))?:(?P<version>{TOKEN}):'
+    r'(?P<scope>compile|provided|runtime|test|system|import)(?: \(optional\))?')
 
 # Outcomes and justifications (OpenVEX / CSAF VEX justification names).
 NOT_AFFECTED = 'not_affected'
@@ -346,7 +356,8 @@ UNKNOWN = 'unknown'
 REASONS = frozenset((
     'resolution-failed',     # the resolver did not exit 0
     'resolution-malformed',  # the listing is not the resolver's output (unknown line, no header)
-    'resolution-too-large',  # the listing exceeds its bound
+    'resolution-too-large',  # the listing (or its tree) exceeds its bound
+    'resolution-incomplete', # the listing may be cut off: no final newline, or no matching tree of the same run
     'module-mismatch',       # the listing was resolved for another module than the advisory names
     'version-order-unknown', # a resolved version cannot be ordered against the fixed version
     'related-package-present',  # a named package is absent but a possible relocation or sibling resolves
@@ -584,6 +595,64 @@ def parse_listing(text):
     return artifacts
 
 
+def parse_tree(text):
+    """The resolved artifacts of a maven-dependency-plugin tree output (text), as the multiset of
+    (group, artifact, type, classifier, version, scope) keys, or ListingError resolution-incomplete.
+
+    The tree is read strictly: the project line first, then nodes whose indentation follows from the
+    branches above them. A tree cut at a line boundary leaves a "+- " branch without its later
+    sibling, which is refused, unless the cut falls exactly after the last child of every open
+    level; check_complete then also needs the listing to agree."""
+    if len(text.encode()) > MAX_LIST_BYTES or text.count('\n') > MAX_LIST_LINES:
+        raise ListingError('resolution-too-large', 'the dependency tree exceeds its bound')
+    if not text.endswith('\n'):
+        raise ListingError('resolution-incomplete', 'the dependency tree does not end with a newline')
+    lines = [line for line in text.split('\n') if line.strip()]
+    if not lines or not TREE_ROOT.fullmatch(lines[0]):
+        raise ListingError('resolution-incomplete', 'the dependency tree has no project line')
+    keys, open_levels = [], []  # open_levels[d]: the branch of the latest node at depth d ('+' or '\\')
+    for line in lines[1:]:
+        match = TREE_NODE.fullmatch(line)
+        if not match:
+            raise ListingError('resolution-incomplete', 'the dependency tree holds a line that is not a node')
+        indent, depth = match['indent'], len(match['indent']) // 3
+        if depth > len(open_levels):
+            raise ListingError('resolution-incomplete', 'a dependency tree node skips a level')
+        # Every ancestor level reads "|  " while its branch has a later sibling ("+- "), else "   ".
+        if any(indent[3 * d:3 * d + 3] != ('|  ' if open_levels[d] == '+' else '   ') for d in range(depth)):
+            raise ListingError('resolution-incomplete', 'a dependency tree node is indented inconsistently')
+        if depth < len(open_levels):
+            # A sibling at this depth: the previous one must have announced it ("+- "), and every
+            # deeper level must have closed with its last child ("\\- ").
+            if open_levels[depth] != '+' or any(b == '+' for b in open_levels[depth + 1:]):
+                raise ListingError('resolution-incomplete', 'a dependency tree branch ends without its last child')
+            del open_levels[depth:]
+        open_levels.append(match['branch'])
+        keys.append(tuple(match[k] or '' for k in ('group', 'artifact', 'type', 'classifier', 'version', 'scope')))
+    if '+' in open_levels:
+        raise ListingError('resolution-incomplete', 'the dependency tree ends inside a branch')
+    return keys
+
+
+def check_complete(listing, artifacts, tree):
+    """ListingError unless the listing is whole: it ends with a newline (the plugin ends it with a
+    blank line, so a cut inside the last line shows), and the tree goal of the same run resolved
+    exactly the same artifacts (a multiset of keys; the listing's order and its module names do not
+    count). A listing cut at a line boundary looks complete on its own; this independent count is
+    what refuses it. tree None stands for a tree that exceeded its bound."""
+    if not listing.endswith('\n'):
+        raise ListingError('resolution-incomplete', 'the dependency listing does not end with a newline')
+    if tree is None:
+        raise ListingError('resolution-too-large', 'the dependency tree exceeds its bound')
+    if not isinstance(tree, str) or not tree:
+        raise ListingError('resolution-incomplete', 'no dependency tree of the same run')
+    listed = sorted(tuple(a[k] for k in ('group', 'artifact', 'type', 'classifier', 'version', 'scope')) for a in artifacts)
+    keys = parse_tree(tree)
+    if sorted(keys) != listed:
+        raise ListingError('resolution-incomplete', 'the dependency listing and the tree of the same run differ')
+    return keys
+
+
 # -- Version order ---------------------------------------------------------------------------------
 
 def _split(version):
@@ -677,12 +746,15 @@ def related_artifacts(coordinates, artifacts, present=False):
                         or (prefix is not None and _related_group(a['group'], group) and a['artifact'].split('-')[:need] == prefix))})
 
 
-def decide(advisory, source, listing, *, repository, revision, module, unchecked, resolver_exit=0):
+def decide(advisory, source, listing, *, repository, revision, module, unchecked, tree, resolver_exit=0):
     """The disposition record of advisory against the resolved listing of module at revision.
 
     resolver_exit is the resolver's exit code: anything but 0 is undetermined. The listing must
     have been resolved for the advisory's module; None stands for a listing that exceeded its bound
-    when it was read. unchecked is required (no default, so an embedder cannot forget it): the
+    when it was read, and '' for a missing or empty one (a resolver failure). tree is required (no
+    default): the dependency:tree output of the same run, which check_complete compares with the
+    listing; '' (missing) or a tree that disagrees makes the result undetermined, and None stands for
+    a tree that exceeded its bound. unchecked is required (no default, so an embedder cannot forget it): the
     packages the issue names that the advisory does not check (unchecked_packages); any makes the
     result undetermined. The record holds only validated tokens and
     counts."""
@@ -701,7 +773,8 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
               'ecosystem': 'maven', 'advisories': advisory_ids(advisory), 'advisorySource': source,
               'outcome': UNDETERMINED, 'justification': None, 'reason': None, 'packages': [],
               'resolution': {'tool': RESOLVER, 'exitCode': resolver_exit if isinstance(resolver_exit, int) else None,
-                             'artifacts': None, 'sha256': None}}
+                             'artifacts': None, 'sha256': None,
+                             'crossCheck': {'tool': TREE_RESOLVER, 'artifacts': None, 'sha256': None}}}
     try:
         if module != advisory['module']:
             raise ListingError('module-mismatch', 'the listing was resolved for another module')
@@ -709,14 +782,19 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
             raise ListingError('resolution-failed', 'the resolver did not complete')
         if listing is None:
             raise ListingError('resolution-too-large', 'the dependency listing exceeds its bound')
+        if not isinstance(listing, str) or not listing:
+            # A missing or empty file is a resolver failure, never "nothing resolved".
+            raise ListingError('resolution-failed', 'the dependency listing is missing or empty')
+        artifacts = parse_listing(listing)
+        tree_keys = check_complete(listing, artifacts, tree)
         if unchecked:
             raise ListingError('unchecked-package', 'the issue names a package the advisory does not check')
-        artifacts = parse_listing(listing)
     except ListingError as error:
         record['reason'] = error.code
         record['packages'] = [dict(p, status=UNKNOWN, resolved=[]) for p in advisory['packages']]
         return record
     record['resolution'].update(artifacts=len(artifacts), sha256=_digest(listing))
+    record['resolution']['crossCheck'].update(artifacts=len(tree_keys), sha256=_digest(tree))
     for package in advisory['packages']:
         group, artifact = package['coordinates'].split(':')
         found = sorted({(a['version'], a['scope'], a['type'], a['classifier']) for a in artifacts
@@ -877,12 +955,26 @@ class Oversized(AdvisoryError):
     pass
 
 
-def _read(path, bound):
+def _read(path, bound, errors='strict'):
     with open(path, 'rb') as handle:
         data = handle.read(bound + 1)
     if len(data) > bound:
         raise Oversized(f'{os.path.basename(path)} exceeds its size bound')
-    return data.decode('utf-8')
+    return data.decode('utf-8', errors)
+
+
+def _resolver_output(path):
+    """A resolver output file as text: '' when it is missing or unreadable (a resolver failure), None
+    when it exceeds its bound. Undecodable bytes become U+FFFD, which no listing or tree line accepts
+    (resolution-malformed or resolution-incomplete, never a refusal without a record)."""
+    try:
+        if not os.path.isfile(path):
+            return ''
+        return _read(path, MAX_LIST_BYTES, errors='replace')
+    except Oversized:
+        return None
+    except OSError:
+        return ''
 
 
 def _write(directory, name, text):
@@ -900,6 +992,9 @@ def main(argv=None):
     check = sub.add_parser('decide', help='decide the disposition from a resolved dependency listing')
     check.add_argument('--issue', required=True, help='the issue body (Markdown)')
     check.add_argument('--dependency-list', required=True, help='maven-dependency-plugin list output for the module')
+    check.add_argument('--dependency-tree', required=True,
+                       help='maven-dependency-plugin tree output of the same run, the independent count that '
+                            'detects a cut-off listing')
     check.add_argument('--resolver-exit', type=int, default=0, help="the resolver's exit code")
     check.add_argument('--module', required=True, help='the module the listing was resolved for')
     check.add_argument('--repository', required=True)
@@ -916,13 +1011,12 @@ def main(argv=None):
         if found is None:
             print('the issue names no dependency advisory', file=sys.stderr)
             return 3
-        listing = ''
+        listing, tree = '', ''
         if args.resolver_exit == 0:
-            try:
-                listing = _read(args.dependency_list, MAX_LIST_BYTES)
-            except Oversized:
-                listing = None  # recorded as undetermined: resolution-too-large
-        record = decide(found, source, listing, repository=args.repository, revision=args.revision,
+            # Missing or empty: resolution-failed; oversized: resolution-too-large.
+            listing = _resolver_output(args.dependency_list)
+            tree = _resolver_output(args.dependency_tree)
+        record = decide(found, source, listing, repository=args.repository, revision=args.revision, tree=tree,
                         module=args.module, resolver_exit=args.resolver_exit, unchecked=unchecked_packages(body, found))
         vex = vex_document(record, args.timestamp)
         comment = render_comment(record)
