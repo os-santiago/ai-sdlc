@@ -13,6 +13,10 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
+const emptyAllowlistChain = `ALTER TABLE public.repository_allowlist_revisions DISABLE TRIGGER repository_allowlist_revision_no_truncate;
+TRUNCATE public.repository_allowlist_revisions;
+ALTER TABLE public.repository_allowlist_revisions ENABLE TRIGGER repository_allowlist_revision_no_truncate;`
+
 func allowlistDocument(t *testing.T, repositories ...string) (string, string) {
 	t.Helper()
 	document := store.RepositoryAllowlist{Version: store.RepositoryAllowlistVersion, ClusterUID: "0f1e2d3c-4b5a-4987-8a6b-5c4d3e2f1a0b",
@@ -87,10 +91,12 @@ func TestRepositoryAllowlistCommandsAgainstRealDatabase(t *testing.T) {
 	if err = db.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Pool.Exec(`TRUNCATE public.repository_allowlist_revisions`); err != nil {
+	// The chain refuses TRUNCATE (migration 0100): this owned disposable
+	// fixture empties it with that one guard disabled for the statement.
+	if _, err := db.Pool.Exec(emptyAllowlistChain); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = db.Pool.Exec(`TRUNCATE public.repository_allowlist_revisions`) })
+	t.Cleanup(func() { _, _ = db.Pool.Exec(emptyAllowlistChain) })
 	inspect := func() (RepositoryAllowlistInspectionReport, error) {
 		var output bytes.Buffer
 		err := inspectRepositoryAllowlist(strings.NewReader(connectionInput(map[string]any{"databaseURL": connection})), &output)

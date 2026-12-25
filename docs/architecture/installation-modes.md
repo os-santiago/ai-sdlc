@@ -1072,13 +1072,15 @@ which only `repository allowlist` changes, one recorded revision at a time.
   without a recorded, attributed revision that changes the head digest. The chain gives tamper evidence, not
   forgery resistance: an identity that can disable triggers (cluster-admin, the database owner) can rewrite
   it. The actor, reason and time are attribution and are not covered by the digest. A database restore rolls
-  the allowlist back. Truncating the table returns the installation to the built-in default, so it narrows
-  the allowlist and never widens it.
+  the allowlist back. Truncating the table would return the installation to the built-in default (a narrowing,
+  never a widening), and since migration 0100 a statement-level BEFORE TRUNCATE trigger refuses it for every
+  role, the owner included, unless the trigger is disabled first.
 - **Threat model of the command (S2):** an installer flag, configuration change or agent run cannot widen the
   rotation allowlist: only a confirmed `repository allowlist` run records a revision, attributed to the gh account
   verified to write the repository, and a rotation is bound to the head digest it was planned against. The ambient
   gh check and the attribution are not authentication against an operator with that account or cluster-admin.
-  TRUNCATE by the database owner is still possible (a narrowing, and an S2 follow-up adds a trigger for it).
+  TRUNCATE is refused by the trigger of migration 0100 (the S1 carry-over), on this chain and on
+  `repository_connections`.
 - **Tests:** real-database tests are in `runtime/k8s/internal/store/repository_allowlist_test.go` and
   `runtime/k8s/components/migrator/cmd/repository_allowlist_test.go`. The upgrade fence admits a source
   without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_rotate.py` covers the command

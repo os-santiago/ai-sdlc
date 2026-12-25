@@ -579,7 +579,8 @@ Every connection change is one row in `repository_connections` (migration
 0092): the repository, `connected` or `disconnected`, the authority revision,
 project manifest digest and intake configuration digest it names, the actor,
 the reason and the time. The table is append-only for every role, the owner
-included (a trigger refuses any update or delete). Row security is forced
+included (a row trigger refuses any update or delete, and since migration 0100
+a statement trigger refuses TRUNCATE). Row security is forced
 and no component role has a policy or grant on it.
 
 ## Waiting for the gate

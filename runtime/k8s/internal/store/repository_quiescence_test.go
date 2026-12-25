@@ -196,11 +196,11 @@ func quiescenceConnection(repository string) RepositoryConnection {
 
 // rebound starts the connection record over and records that the
 // installation serves another repository, as the rotation does before it
-// disconnects the departing one. The record refuses DELETE; the owner's
-// TRUNCATE is fixture-only.
+// disconnects the departing one. The record refuses DELETE and TRUNCATE;
+// emptying it with the TRUNCATE guard disabled is fixture-only.
 func rebound(t *testing.T, admin *DB) string {
 	t.Helper()
-	if _, err := admin.Pool.Exec(`TRUNCATE repository_connections`); err != nil {
+	if _, err := admin.Pool.Exec(emptyRepositoryConnections); err != nil {
 		t.Fatal(err)
 	}
 	home := "quiescence/home" + strings.ReplaceAll(NewID(), "-", "")[:8]
@@ -551,7 +551,7 @@ func TestDisconnectRefusesTheServedRepository(t *testing.T) {
 	ctx := context.Background()
 	rebound(t, admin)
 	f := newQuiescenceFixture(t, admin)
-	if _, err := admin.Pool.Exec(`TRUNCATE repository_connections`); err != nil {
+	if _, err := admin.Pool.Exec(emptyRepositoryConnections); err != nil {
 		t.Fatal(err)
 	}
 	before := f.snapshot()
