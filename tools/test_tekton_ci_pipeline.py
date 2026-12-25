@@ -4811,9 +4811,14 @@ def disposition_tree():
     return (DISPOSITION_FIXTURES / 'rest-villains-cc84539e.tree').read_bytes()
 
 
-def sentinel(listing, tree):
-    return ('ai-sdlc-dependency-listing v1\nlist %s\ntree %s\n' % (hashlib.sha256(listing).hexdigest(),
-                                                                   hashlib.sha256(tree).hexdigest())).encode()
+def disposition_pom():
+    return (DISPOSITION_FIXTURES / 'rest-villains-cc84539e.effective-pom.xml').read_bytes()
+
+
+def sentinel(listing, tree, pom=None):
+    pom = disposition_pom() if pom is None else pom
+    return ('ai-sdlc-dependency-listing v2\nlist %s\ntree %s\npom %s\n' % (
+        hashlib.sha256(listing).hexdigest(), hashlib.sha256(tree).hexdigest(), hashlib.sha256(pom).hexdigest())).encode()
 
 
 class MavenDependencyDispositionTaskTests(unittest.TestCase):
@@ -4877,9 +4882,12 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
     # A stand-in for mvn: records its arguments, prints the goal line, writes the output file.
     printf '%s\n' "$@" >> "$HOME/mvn-args"
     echo "basedir=$MAVEN_BASEDIR" >> "$HOME/mvn-args"
-    goal=list; out=
+    goal=list; out=; line=dependency:3.8.1
     for a in "$@"; do
-      case "$a" in *:tree) goal=tree;; -DoutputFile=*) out="${a#-DoutputFile=}";; esac
+      case "$a" in
+        *:tree) goal=tree;; *:effective-pom) goal=effective-pom; line=help:3.6.0;;
+        -DoutputFile=*) out="${a#-DoutputFile=}";; -Doutput=*) out="${a#-Doutput=}";;
+      esac
     done
     mode="$(cat "$STUB_DIR/mode-$goal" 2>/dev/null || echo ok)"
     case "$mode" in
@@ -4888,7 +4896,7 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
       flood) head -c 6000000 /dev/zero | tr '\0' 'x';;
     esac
     lines=1; [ "$mode" = twice ] && lines=2; [ "$mode" = none ] && lines=0
-    i=0; while [ "$i" -lt "$lines" ]; do echo "[INFO] --- dependency:3.8.1:$goal (default-cli) @ app ---"; i=$((i + 1)); done
+    i=0; while [ "$i" -lt "$lines" ]; do echo "[INFO] --- $line:$goal (default-cli) @ app ---"; i=$((i + 1)); done
     case "$mode" in
       silent) ;;
       empty) : > "$out";;
@@ -4911,7 +4919,8 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         stub.chmod(0o755)
         (d / 'stub/list.txt').write_bytes(disposition_listing())
         (d / 'stub/tree.txt').write_bytes(disposition_tree())
-        for goal in ('list', 'tree'):
+        (d / 'stub/effective-pom.txt').write_bytes(disposition_pom())
+        for goal in ('effective-pom', 'list', 'tree'):
             (d / ('stub/mode-' + goal)).write_text((modes or {}).get(goal, 'ok'))
         settings_file = d / 'settings/settings.xml'
         settings_file.parent.mkdir(exist_ok=True)
@@ -4919,7 +4928,7 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         script = isolated(step('maven-dependency-disposition', 'maven')['script'], directory)
         values = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache', 'MODULE': module,
                   'MAVEN_SETTINGS_FILE': str(settings_file), 'LISTING': directory + '/listing', 'STUB_DIR': directory + '/stub',
-                  'LIST_TIMEOUT': '60', 'TREE_TIMEOUT': '60', **(env or {})}
+                  'EFFECTIVE_POM_TIMEOUT': '60', 'LIST_TIMEOUT': '60', 'TREE_TIMEOUT': '60', **(env or {})}
         result = subprocess.run(['bash', '-c', script], env=dict(values, PATH=directory + '/bin:/usr/local/bin:/usr/bin:/bin'),
                                 capture_output=True, text=True, timeout=120)
         called = d / 'home/mvn-args'
@@ -4930,38 +4939,84 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result, args, listing = self.maven(directory)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(listing, ['complete', 'dependency-list.txt', 'dependency-tree.txt'], 'no partial file remains')
+            self.assertEqual(listing, ['complete', 'dependency-list.txt', 'dependency-tree.txt', 'effective-pom.xml'],
+                             'no partial file remains')
             out = Path(directory, 'listing')
             self.assertEqual(out.joinpath('complete').read_bytes(), sentinel(disposition_listing(), disposition_tree()))
             self.assertEqual(out.joinpath('dependency-list.txt').read_bytes(), disposition_listing())
+            self.assertEqual(out.joinpath('effective-pom.xml').read_bytes(), disposition_pom())
             # One module, never a reactor, through the manager's settings into a private repository.
-            self.assertEqual(args.count('-N'), 2)
+            self.assertEqual(args.count('-N'), 3)
             self.assertEqual(args.count('-DexcludeTransitive=false'), 1)
             self.assertEqual(args[args.index('-s') + 1], directory + '/settings/settings.xml')
             self.assertIn('-Dmaven.repo.local=' + directory + '/home/repository', args)
             self.assertIn('-Dmaven.repo.local.tail=' + directory + '/cache/repository', args)
             self.assertIn('basedir=' + directory + '/source', args)
-            goals = [a for a in args if a.startswith('org.apache.maven.plugins:maven-dependency-plugin:')]
-            self.assertEqual(goals, ['org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list',
+            goals = [a for a in args if a.startswith('org.apache.maven.plugins:')]
+            self.assertEqual(goals, ['org.apache.maven.plugins:maven-help-plugin:3.6.0:effective-pom',
+                                     'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list',
                                      'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree'])
             self.assertIn('-DoutputFile=' + directory + '/listing/.list.partial', args, 'a temporary name first')
+            self.assertIn('-Doutput=' + directory + '/listing/.effective-pom.partial', args)
             # A root module works too.
             result, _, listing = self.maven(directory + '/root', module='.') if os.makedirs(directory + '/root') is None else None
             self.assertEqual((result.returncode, 'complete' in listing), (0, True), result.stderr)
+
+    def test_every_parameter_a_property_can_set_is_given_on_the_command_line(self):
+        # A pom property named like a parameter sets it (#1732 stage 2 audit: <includeScope> with <scope>
+        # narrowed both goals alike); the command line wins. The oracle is each plugin's own descriptor.
+        descriptor = json.loads((DISPOSITION_FIXTURES / 'maven-plugin-parameters.json').read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            result, args, _ = self.maven(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        calls, current = {}, []
+        for arg in args:
+            if arg.startswith('basedir='):
+                calls[current[-1]] = current
+                current = []
+            else:
+                current.append(arg)
+        self.assertEqual(sorted(calls), sorted(plugin + ':' + goal for plugin, entry in descriptor['plugins'].items()
+                                               for goal in entry['goals']))
+        checked = 0
+        for plugin, entry in descriptor['plugins'].items():
+            for goal, parameters in entry['goals'].items():
+                values = dict(a[2:].split('=', 1) for a in calls[plugin + ':' + goal] if a.startswith('-D') and '=' in a)
+                for parameter in parameters:
+                    if parameter['expression'] is None:
+                        continue  # only a <configuration> sets it: the effective-POM check
+                    prop = re.fullmatch(r'\$\{([A-Za-z0-9._]+)\}', parameter['expression'])[1]
+                    name = (goal, parameter['name'])
+                    self.assertIn(prop, values, name)
+                    if parameter['name'] in ('output', 'outputFile'):
+                        self.assertRegex(values[prop], r'/listing/\.(effective-pom|list|tree)\.partial$', name)
+                    elif parameter['name'] == 'markersDirectory':
+                        self.assertTrue(values[prop].endswith('/tmp/disposition/markers'), name)
+                    elif parameter['name'] == 'outputEncoding':
+                        self.assertEqual(values[prop], 'UTF-8', name)
+                    elif name == ('tree', 'scope'):
+                        self.assertEqual(values[prop], 'test', 'an empty scope filter keeps nothing; test is the widest')
+                    else:
+                        self.assertEqual(values[prop], parameter['default'] or '', name)
+                    checked += 1
+        self.assertEqual(checked, 41)
 
     def test_a_failed_or_partial_resolution_leaves_no_listing(self):
         cases = {
             # (modes, exit code): Maven's own failure, a time bound, a flooded log,
             # a goal run for two projects or none, no output, an empty output.
-            'list-fails': ({'list': 'fail'}, 1), 'tree-fails': ({'tree': 'fail'}, 1),
+            'list-fails': ({'list': 'fail'}, 1), 'tree-fails': ({'tree': 'fail'}, 1), 'pom-fails': ({'effective-pom': 'fail'}, 1),
             'reactor': ({'list': 'twice'}, 3), 'tree-reactor': ({'tree': 'twice'}, 3), 'no-goal-line': ({'list': 'none'}, 3),
+            'pom-reactor': ({'effective-pom': 'twice'}, 3), 'no-pom-goal-line': ({'effective-pom': 'none'}, 3),
             'no-output': ({'list': 'silent'}, 3), 'empty-output': ({'tree': 'empty'}, 3),
+            'no-pom': ({'effective-pom': 'silent'}, 3), 'empty-pom': ({'effective-pom': 'empty'}, 3),
         }
         for name, (modes, code) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 result, args, listing = self.maven(directory, modes=modes)
                 self.assertEqual(result.returncode, code, (name, result.stderr))
-                self.assertFalse({'complete', 'dependency-list.txt', 'dependency-tree.txt'} & set(listing), (name, listing))
+                self.assertFalse({'complete', 'dependency-list.txt', 'dependency-tree.txt', 'effective-pom.xml'} & set(listing),
+                                 (name, listing))
                 if name == 'list-fails':
                     self.assertFalse([a for a in args if a.endswith(':tree')], 'the tree goal never runs after a failed list')
         with tempfile.TemporaryDirectory() as directory:
@@ -5102,18 +5157,21 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
     # -- decide step -----------------------------------------------------------------------------
 
     def decide(self, directory, code='0', issue=None, listing=None, tree=None, marker=None, revision=DISPOSITION_SHA,
-               output=None, prepare=None):
+               output=None, prepare=None, pom=None):
         d = Path(directory)
         for sub in ('listing', 'decide', 'tekton'):
             shutil.rmtree(d / sub, ignore_errors=True)
             (d / sub).mkdir()
         listing = disposition_listing() if listing is None else listing
         tree = disposition_tree() if tree is None else tree
+        pom = disposition_pom() if pom is None else pom
         if listing is not False:
             (d / 'listing/dependency-list.txt').write_bytes(listing)
         if tree is not False:
             (d / 'listing/dependency-tree.txt').write_bytes(tree)
-        marker = sentinel(listing or b'', tree or b'') if marker is None else marker
+        if pom is not False:
+            (d / 'listing/effective-pom.xml').write_bytes(pom)
+        marker = sentinel(listing or b'', tree or b'', pom or b'') if marker is None else marker
         if marker is not False:
             (d / 'listing/complete').write_bytes(marker)
         if code is not None:
@@ -5144,17 +5202,19 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
                 self.assertEqual(summary['recordSHA256'], hashlib.sha256(out.joinpath('disposition.json').read_bytes()).hexdigest())
                 self.assertEqual(summary['listingSHA256'], hashlib.sha256(disposition_listing()).hexdigest())
                 self.assertEqual(sorted(p.name for p in out.iterdir()), ['comment.md', 'dependency-list.txt', 'dependency-tree.txt',
-                                                                         'disposition.json', 'summary.json', 'vex.json'])
+                                                                         'disposition.json', 'effective-pom.xml', 'summary.json',
+                                                                         'vex.json'])
                 record = json.loads(out.joinpath('disposition.json').read_text())
                 self.assertEqual((record['revision'], record['module'], record['resolution']['crossCheck']['artifacts']),
                                  (DISPOSITION_SHA, 'rest-villains', 453))
+                self.assertEqual(record['resolution']['effectivePom']['sha256'], hashlib.sha256(disposition_pom()).hexdigest())
 
     def assertUndetermined(self, summary, reason, verified=False):
         self.assertEqual((summary['outcome'], summary['justification'], summary['reason'], summary['listingVerified'],
                           summary['comment'], summary['vex']), ('undetermined', None, reason, verified, False, False))
 
     def test_every_resolver_or_integrity_failure_is_undetermined(self):
-        listing, tree = disposition_listing(), disposition_tree()
+        listing, tree, pom = disposition_listing(), disposition_tree(), disposition_pom()
         cut = b'\n'.join(listing.split(b'\n')[:100]) + b'\n'
         cases = {
             'maven-failed': (dict(code='1'), 'resolution-failed', False),
@@ -5175,6 +5235,18 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             'tree-of-another-run': (dict(tree=tree.replace(b'commons-text:jar:1.15.0', b'commons-text:jar:1.14.0')),
                                     'resolution-incomplete', True),
             'oversized-listing': (dict(listing=listing * 60), 'resolution-too-large', True),
+            # The effective POM of the same run (#1732 stage 2 audit).
+            'v1-sentinel': (dict(marker=b'ai-sdlc-dependency-listing v1\n' + sentinel(listing, tree).split(b'\n', 1)[1].rsplit(
+                b'pom ', 1)[0]), 'resolution-failed', False),
+            'no-pom': (dict(pom=False), 'resolution-failed', False),
+            'pom-changed-after-the-sentinel': (dict(pom=pom.replace(b'<version>3.7.0</version>', b'<version>3.7.1</version>', 1),
+                                                    marker=sentinel(listing, tree)), 'resolution-failed', False),
+            'narrowing-pom': (dict(pom=pom.replace(b'<version>3.7.0</version>', b'<version>3.7.0</version><configuration>'
+                                                   b'<includeScope>compile</includeScope></configuration>', 1)),
+                              'resolution-narrowed', True),
+            'pom-of-another-project': (dict(pom=pom.replace(b'<artifactId>rest-villains</artifactId>',
+                                                            b'<artifactId>rest-heroes</artifactId>', 1)), 'resolution-malformed', True),
+            'oversized-pom': (dict(pom=pom * 20), 'resolution-too-large', True),
         }
         for name, (kwargs, reason, verified) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
@@ -5191,6 +5263,11 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
                 (d / 'listing/dependency-list.txt').unlink()
                 (d / 'listing/dependency-list.txt').symlink_to(DISPOSITION_FIXTURES / 'rest-villains-cc84539e.list')
             self.assertUndetermined(self.decide(directory, prepare=links)[0], 'resolution-failed')
+
+            def pom_link(d):
+                (d / 'listing/effective-pom.xml').unlink()
+                (d / 'listing/effective-pom.xml').symlink_to(DISPOSITION_FIXTURES / 'rest-villains-cc84539e.effective-pom.xml')
+            self.assertUndetermined(self.decide(directory, prepare=pom_link)[0], 'resolution-failed')
 
     def test_decide_always_publishes_a_summary(self):
         with tempfile.TemporaryDirectory() as directory:

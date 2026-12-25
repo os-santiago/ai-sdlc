@@ -15,7 +15,8 @@ The advisory only says what to check. The decision comes from the resolved depen
 output of `maven-dependency-plugin:list` for the module on the base revision, which resolves the
 whole tree (transitive dependencies, BOM imports, parents, exclusions and every scope). Anything
 the check cannot prove ends as `undetermined`, never as not_affected: a failed or truncated
-resolution, a malformed listing, a module mismatch, a version whose order against the fixed
+resolution, a malformed listing, a configuration that narrows the listing (check_effective_pom), a
+module mismatch, a version whose order against the fixed
 version depends on a qualifier or a separator (decide_version), an absent package next to a
 possible relocation or sibling (related_artifacts), or a package the issue names but no finding
 states (unchecked_packages). Relocations to unrelated names and shaded copies are invisible to a
@@ -55,6 +56,7 @@ import os
 import re
 import sys
 import unicodedata
+import xml.etree.ElementTree as ElementTree
 
 RESULT_SCHEMA = 'ai-sdlc.dependency-disposition/v1'
 MARKER_PREFIX = '<!-- ai-sdlc-dependency-check: '
@@ -66,11 +68,32 @@ COMMENT_MARKER = '<!-- ai-sdlc:dependency-disposition v1 -->'
 RESOLVER = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list'
 # The independent count of the same run (check_complete): the same plugin's tree goal.
 TREE_RESOLVER = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree'
+# The effective POM of the same run (check_effective_pom): what configures both goals.
+EFFECTIVE_POM_RESOLVER = 'org.apache.maven.plugins:maven-help-plugin:3.6.0:effective-pom'
+# Every editable parameter of maven-dependency-plugin 3.8.1's list and tree goals, as its plugin
+# descriptor (META-INF/maven/plugin.xml) declares them; a test compares this set with the
+# descriptor's, kept as fixtures/vulnerability-intake/dependency-disposition/
+# maven-dependency-plugin-3.8.1-list-tree-parameters.json. A pom <configuration> wins over -D, so any
+# of them configured for the plugin could narrow both goals alike, which the cross-check cannot see.
+DEPENDENCY_PLUGIN = 'maven-dependency-plugin'
+DEPENDENCY_PLUGIN_PARAMETERS = frozenset((
+    # list
+    'appendOutput', 'classifier', 'excludeArtifactIds', 'excludeClassifiers', 'excludeGroupIds', 'excludeReactor',
+    'excludeScope', 'excludeTransitive', 'excludeTypes', 'includeArtifactIds', 'includeClassifiers',
+    'includeGroupIds', 'includeParents', 'includeScope', 'includeTypes', 'markersDirectory',
+    'outputAbsoluteArtifactFilename', 'outputEncoding', 'outputFile', 'outputScope', 'overWriteIfNewer',
+    'overWriteReleases', 'overWriteSnapshots', 'prependGroupId', 'silent', 'skip', 'skipDuringIncrementalBuild',
+    'sort', 'type',
+    # tree (appendOutput, outputEncoding, outputFile and skip are shared)
+    'excludes', 'includes', 'outputType', 'scope', 'tokens', 'verbose',
+))
+POM_NAMESPACE = 'http://maven.apache.org/POM/4.0.0'
 
 MAX_MARKER_BYTES = 4096
 MAX_BODY_BYTES = 256 * 1024
 MAX_LIST_BYTES = 2 * 1024 * 1024
 MAX_LIST_LINES = 20000
+MAX_POM_BYTES = 8 * 1024 * 1024  # a Quarkus module's effective POM is about 440 KB (its BOMs)
 MAX_PACKAGES = 16
 MAX_ADVISORIES = 32
 MAX_RESOLVED_SHOWN = 8
@@ -355,9 +378,10 @@ UNKNOWN = 'unknown'
 # Stable reason codes of an undetermined result (result['reason']); the prose stays out of records.
 REASONS = frozenset((
     'resolution-failed',     # the resolver did not exit 0
-    'resolution-malformed',  # the listing is not the resolver's output (unknown line, no header)
+    'resolution-malformed',  # the listing or effective POM is not the resolver's output for this project
     'resolution-too-large',  # the listing (or its tree) exceeds its bound
     'resolution-incomplete', # the listing may be cut off: no final newline, or no matching tree of the same run
+    'resolution-narrowed',   # the effective POM configures a list or tree parameter of the dependency plugin
     'module-mismatch',       # the listing was resolved for another module than the advisory names
     'version-order-unknown', # a resolved version cannot be ordered against the fixed version
     'related-package-present',  # a named package is absent but a possible relocation or sibling resolves
@@ -653,6 +677,69 @@ def check_complete(listing, artifacts, tree):
     return keys
 
 
+def _local(tag):
+    return tag.rsplit('}', 1)[-1] if isinstance(tag, str) else ''
+
+
+def _children(element, name):
+    return [child for child in element if _local(child.tag) == name]
+
+
+def _child_text(element, name, default=None):
+    found = _children(element, name)
+    if len(found) > 1:
+        raise ListingError('resolution-malformed', 'the effective POM repeats an element')
+    return (found[0].text or '').strip() if found else default
+
+
+def check_effective_pom(text, tree):
+    """ListingError unless text is the effective POM of the project the tree resolved, and it configures
+    no parameter of the list or tree goal of maven-dependency-plugin.
+
+    A plugin <configuration> wins over the command line, so a filter configured there (in the pom,
+    its pluginManagement, a parent fetched through the repository manager, or an active profile)
+    narrows the listing and the tree alike, and the cross-check cannot see it. Every plugin element
+    of that artifactId anywhere in the document is read (build, pluginManagement, reporting, and
+    inactive profiles too, which only costs a disposition): its plugin-level configuration, the
+    default-cli execution's (the one command-line goals use) and every reportSet's. None stands for an
+    effective POM that exceeded its bound, '' for a missing one (a resolver failure)."""
+    if text is None:
+        raise ListingError('resolution-too-large', 'the effective POM exceeds its bound')
+    if not isinstance(text, str) or not text:
+        raise ListingError('resolution-failed', 'no effective POM of the same run')
+    if len(text.encode()) > MAX_POM_BYTES:
+        raise ListingError('resolution-too-large', 'the effective POM exceeds its bound')
+    # No document type, so no entity can be declared or expanded.
+    if '<!DOCTYPE' in text or '<!ENTITY' in text:
+        raise ListingError('resolution-malformed', 'the effective POM declares a document type')
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        raise ListingError('resolution-malformed', 'the effective POM is not well-formed XML') from None
+    if root.tag not in ('{%s}project' % POM_NAMESPACE, 'project'):
+        raise ListingError('resolution-malformed', 'the effective POM is not one project')
+    # Bound to the tree's project line: an effective POM of another artifact proves nothing.
+    match = TREE_ROOT.fullmatch(tree.split('\n', 1)[0])
+    coordinates = (_child_text(root, 'groupId'), _child_text(root, 'artifactId'), _child_text(root, 'packaging', 'jar'),
+                   _child_text(root, 'version'))
+    if not match or coordinates != (match['group'], match['artifact'], match['type'], match['version']):
+        raise ListingError('resolution-malformed', 'the effective POM is not the project the tree resolved')
+    for plugin in root.iter():
+        if _local(plugin.tag) != 'plugin' or _child_text(plugin, 'artifactId') != DEPENDENCY_PLUGIN:
+            continue
+        configurations = _children(plugin, 'configuration')
+        for executions in _children(plugin, 'executions'):
+            for execution in _children(executions, 'execution'):
+                if _child_text(execution, 'id', 'default') == 'default-cli':
+                    configurations += _children(execution, 'configuration')
+        for report_sets in _children(plugin, 'reportSets'):
+            for report_set in _children(report_sets, 'reportSet'):
+                configurations += _children(report_set, 'configuration')
+        for configuration in configurations:
+            if any(_local(child.tag) in DEPENDENCY_PLUGIN_PARAMETERS for child in configuration):
+                raise ListingError('resolution-narrowed', 'the effective POM configures the dependency plugin')
+
+
 # -- Version order ---------------------------------------------------------------------------------
 
 def _split(version):
@@ -746,7 +833,7 @@ def related_artifacts(coordinates, artifacts, present=False):
                         or (prefix is not None and _related_group(a['group'], group) and a['artifact'].split('-')[:need] == prefix))})
 
 
-def decide(advisory, source, listing, *, repository, revision, module, unchecked, tree, resolver_exit=0):
+def decide(advisory, source, listing, *, repository, revision, module, unchecked, tree, effective_pom, resolver_exit=0):
     """The disposition record of advisory against the resolved listing of module at revision.
 
     resolver_exit is the resolver's exit code: anything but 0 is undetermined. The listing must
@@ -754,7 +841,9 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
     when it was read, and '' for a missing or empty one (a resolver failure). tree is required (no
     default): the dependency:tree output of the same run, which check_complete compares with the
     listing; '' (missing) or a tree that disagrees makes the result undetermined, and None stands for
-    a tree that exceeded its bound. unchecked is required (no default, so an embedder cannot forget it): the
+    a tree that exceeded its bound. effective_pom is required too: the effective POM of the same run,
+    which check_effective_pom binds to the tree's project and refuses when it configures a list or
+    tree parameter of the dependency plugin. unchecked is required (no default, so an embedder cannot forget it): the
     packages the issue names that the advisory does not check (unchecked_packages); any makes the
     result undetermined. The record holds only validated tokens and
     counts."""
@@ -774,7 +863,8 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
               'outcome': UNDETERMINED, 'justification': None, 'reason': None, 'packages': [],
               'resolution': {'tool': RESOLVER, 'exitCode': resolver_exit if isinstance(resolver_exit, int) else None,
                              'artifacts': None, 'sha256': None,
-                             'crossCheck': {'tool': TREE_RESOLVER, 'artifacts': None, 'sha256': None}}}
+                             'crossCheck': {'tool': TREE_RESOLVER, 'artifacts': None, 'sha256': None},
+                             'effectivePom': {'tool': EFFECTIVE_POM_RESOLVER, 'sha256': None}}}
     try:
         if module != advisory['module']:
             raise ListingError('module-mismatch', 'the listing was resolved for another module')
@@ -787,6 +877,7 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
             raise ListingError('resolution-failed', 'the dependency listing is missing or empty')
         artifacts = parse_listing(listing)
         tree_keys = check_complete(listing, artifacts, tree)
+        check_effective_pom(effective_pom, tree)
         if unchecked:
             raise ListingError('unchecked-package', 'the issue names a package the advisory does not check')
     except ListingError as error:
@@ -795,6 +886,7 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
         return record
     record['resolution'].update(artifacts=len(artifacts), sha256=_digest(listing))
     record['resolution']['crossCheck'].update(artifacts=len(tree_keys), sha256=_digest(tree))
+    record['resolution']['effectivePom']['sha256'] = _digest(effective_pom)
     for package in advisory['packages']:
         group, artifact = package['coordinates'].split(':')
         found = sorted({(a['version'], a['scope'], a['type'], a['classifier']) for a in artifacts
@@ -963,14 +1055,14 @@ def _read(path, bound, errors='strict'):
     return data.decode('utf-8', errors)
 
 
-def _resolver_output(path):
+def _resolver_output(path, bound=MAX_LIST_BYTES):
     """A resolver output file as text: '' when it is missing or unreadable (a resolver failure), None
     when it exceeds its bound. Undecodable bytes become U+FFFD, which no listing or tree line accepts
     (resolution-malformed or resolution-incomplete, never a refusal without a record)."""
     try:
         if not os.path.isfile(path):
             return ''
-        return _read(path, MAX_LIST_BYTES, errors='replace')
+        return _read(path, bound, errors='replace')
     except Oversized:
         return None
     except OSError:
@@ -995,6 +1087,9 @@ def main(argv=None):
     check.add_argument('--dependency-tree', required=True,
                        help='maven-dependency-plugin tree output of the same run, the independent count that '
                             'detects a cut-off listing')
+    check.add_argument('--effective-pom', required=True,
+                       help='maven-help-plugin effective-pom output of the same run, refused when it configures '
+                            'the dependency plugin')
     check.add_argument('--resolver-exit', type=int, default=0, help="the resolver's exit code")
     check.add_argument('--module', required=True, help='the module the listing was resolved for')
     check.add_argument('--repository', required=True)
@@ -1011,12 +1106,14 @@ def main(argv=None):
         if found is None:
             print('the issue names no dependency advisory', file=sys.stderr)
             return 3
-        listing, tree = '', ''
+        listing, tree, effective_pom = '', '', ''
         if args.resolver_exit == 0:
             # Missing or empty: resolution-failed; oversized: resolution-too-large.
             listing = _resolver_output(args.dependency_list)
             tree = _resolver_output(args.dependency_tree)
+            effective_pom = _resolver_output(args.effective_pom, MAX_POM_BYTES)
         record = decide(found, source, listing, repository=args.repository, revision=args.revision, tree=tree,
+                        effective_pom=effective_pom,
                         module=args.module, resolver_exit=args.resolver_exit, unchecked=unchecked_packages(body, found))
         vex = vex_document(record, args.timestamp)
         comment = render_comment(record)

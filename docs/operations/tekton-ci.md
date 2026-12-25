@@ -810,22 +810,26 @@ dependency listing for no-change vulnerability dispositions
 characters); the advisory must name the `module` parameter.
 
 1. The egress gate runs, then the `maven` step runs
-   `maven-dependency-plugin:3.8.1:list` and then `:tree` in the module, with
-   `-N` and `-DexcludeTransitive=false` (and the other narrowing switches of
-   both goals set to their defaults on the command line). It resolves through
+   `maven-help-plugin:3.6.0:effective-pom`, `maven-dependency-plugin:3.8.1:list`
+   and `:tree` in the module, with `-N`. Every goal parameter a pom property
+   could set is given on the command line, which wins over properties: at its
+   default or empty, and the tree's `scope` as `test`, the widest filter
+   (`maven-plugin-parameters.json` in the disposition fixtures lists them from
+   the plugins' descriptors, and a test compares). It resolves through
    the repository manager's consumer settings into a private local
    repository, with the shared cache as a read-only tail, and `.mvn` pinned to
    the checkout root. Listing integrity:
    - **One module per run.** A `pom.xml` that declares `<modules>` or
      `<subprojects>` (anywhere, even in a profile or a comment) is refused,
      and each goal's log must show it ran for exactly one project.
-   - **Atomic write.** Each goal writes to a temporary name. Only after both
-     exited 0 are the files renamed, and a sentinel with both SHA-256 digests
-     is written last.
+   - **Atomic write.** Each goal writes to a temporary name. Only after all
+     three exited 0 are the files renamed, and a sentinel with the three
+     SHA-256 digests is written last.
    - **Missing, empty or partial.** A goal that exits 0 without writing its
      file, or writes an empty one, fails the step (exit 3).
-   - **Bounds.** 900 seconds for the list goal and 600 for the tree goal
-     (exit 124 or 137), and 4 MiB of log per goal (exit 141).
+   - **Bounds.** 600 seconds for the effective-pom goal, 900 for the list
+     goal and 600 for the tree goal (exit 124 or 137), and 4 MiB of log per
+     goal (exit 141).
    - **`.mvn`.** Every token of the root `.mvn/maven.config` and
      `.mvn/jvm.config` is checked against an allowlist (batch mode,
      transfer-progress, error and version output, thread counts; heap,
@@ -836,20 +840,26 @@ characters); the advisory must name the `module` parameter.
 2. The `decide` step has no network and runs no repository code. It runs
    after the maven step has ended, in the pinned Python image, with
    `tools/vuln_disposition.py` embedded byte for byte (a test keeps the copy
-   identical). It hands the check the listing and the tree only when the
-   maven step exited 0 and the sentinel names their exact digests. The check
-   then refuses:
-   - a missing or empty listing (`resolution-failed`);
+   identical). It hands the check the listing, the tree and the effective POM
+   only when the maven step exited 0 and the sentinel names their exact
+   digests. The check then refuses:
+   - a missing or empty listing or effective POM (`resolution-failed`);
    - a listing without its final newline, or a tree of the same run that
      resolved other artifacts (`resolution-incomplete`). The tree is the
-     independent count that detects a listing cut at a line boundary.
+     independent count that detects a listing cut at a line boundary;
+   - an effective POM that configures a list or tree parameter of
+     `maven-dependency-plugin` anywhere, including `pluginManagement` and an
+     inherited parent (`resolution-narrowed`): a plugin `<configuration>`
+     wins over the command line and narrows both goals alike;
+   - an effective POM that is malformed or belongs to another project
+     (`resolution-malformed`).
    Every failure is `undetermined`, never `not_affected`.
 
    The step writes these under `dependency-disposition/` in the source
    workspace, outside the checkout:
    - `disposition.json`, the record;
    - `comment.md` and `vex.json`, only for `not_affected`;
-   - `dependency-list.txt` and `dependency-tree.txt`;
+   - `dependency-list.txt`, `dependency-tree.txt` and `effective-pom.xml`;
    - `summary.json`.
 
 The summary carries `outcome`, `justification`, `reason`, `mavenExitCode`,
@@ -865,10 +875,13 @@ current base-branch head, for a catalog module, and only when the settings
 ConfigMap exists. A run passes only with Maven's exit code 0, a verified
 listing and a decided outcome (`not_affected` or `affected`).
 
-A plugin `<configuration>` in the pom that narrows `dependency:list` is
-part of the reviewed base revision and is not detected. A narrowing filter
-that reaches only the list goal (scope, group, artifact or type filters)
-still makes the listing disagree with the tree (`resolution-incomplete`).
+Parent POMs and imported BOMs come from the repository manager and are
+trusted as its content; their plugin configuration is in the effective POM
+and checked. Build extensions (`<extensions>`, and plugins with
+`<extensions>true</extensions>` such as every Quarkus module's) run in the
+Maven process, as in `maven-update`, and are trusted with the reviewed base
+revision: code there could write the outputs itself, which no configuration
+check rules out.
 
 **`dependency-audit`** reports known vulnerabilities of one npm lockfile or
 one Maven module (target must be a catalog npm directory or module). Neither
