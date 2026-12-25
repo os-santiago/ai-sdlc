@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergeflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -209,5 +210,38 @@ func TestStrandingAndExternalReviewQuiescenceIsTheComplementOfTheSweeps(t *testi
 	}
 	if q.ExternalReviewReplies != 2*fresh || replies != 2*(total-fresh) {
 		t.Fatal("external review quiescence and the sweep disagree", q.ExternalReviewReplies, replies, 2*total)
+	}
+}
+
+// The addressed-thread path (replyOnce) goes through the journal half of the
+// fence too: an addressed reply whose intent reached its send bound before
+// its write is never posted, and neither is a resolution whose intent did.
+func TestExternalReviewAddressedReplyFencesAnAgedIntent(t *testing.T) {
+	bot := externalreview.Thread{ID: "PRRT_bot", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Line: 3, Body: "The assertion is vacuous.",
+		Comments: 1, Authors: []string{"coderabbitai"}}
+	aged := agoSQL(store.ExternalReviewIntentAge - store.FeedbackSendWindow)
+
+	cfg := enabledPolicy()
+	f, threads, forge, planner, subject := plannerFixture(t, &cfg)
+	pushedRound(t, f, &planner, subject, []externalreview.Item{{Thread: bot.ID, Path: bot.Path, Line: 3, Text: "The assertion is vacuous."}})
+	threads.threads = []externalreview.Thread{bot}
+	forge.beforeReply = func() {
+		adminExec(t, f, `UPDATE external_review_replies SET created_at=`+aged+` WHERE state='intent' AND thread_id=$1`, bot.ID)
+	}
+	planner.Step(context.Background(), subject)
+	if len(forge.replies) != 0 || len(forge.resolves) != 0 {
+		t.Fatal("an aged addressed reply intent was sent", forge.replies, forge.resolves)
+	}
+
+	cfg2 := enabledPolicy()
+	f2, threads2, forge2, planner2, subject2 := plannerFixture(t, &cfg2)
+	pushedRound(t, f2, &planner2, subject2, []externalreview.Item{{Thread: bot.ID, Path: bot.Path, Line: 3, Text: "The assertion is vacuous."}})
+	threads2.threads = []externalreview.Thread{bot}
+	forge2.beforeResolve = func() {
+		adminExec(t, f2, `UPDATE external_review_replies SET resolve_started_at=`+aged+` WHERE resolve_state='intent' AND thread_id=$1`, bot.ID)
+	}
+	planner2.Step(context.Background(), subject2)
+	if len(forge2.replies) != 1 || len(forge2.resolves) != 0 {
+		t.Fatal("an aged addressed resolution intent was sent", forge2.replies, forge2.resolves)
 	}
 }

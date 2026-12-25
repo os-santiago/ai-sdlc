@@ -51,7 +51,7 @@ const (
 const StrandingSettle = 30 * time.Minute
 
 // SupersessionIntentAge bounds one supersession send (two forge requests of
-// at most 15 s each, plus the fences); an older intent is swept uncertain
+// at most 25 s each, mergewriter.RequestTimeout, plus the fences); an older intent is swept uncertain
 // (ObserveMergeStrandings, DisconnectRepository) and no longer counted by
 // repository quiescence (issue #1761).
 const SupersessionIntentAge = 10 * time.Minute
