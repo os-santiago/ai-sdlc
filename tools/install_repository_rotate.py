@@ -16,7 +16,10 @@ installer:
 Phases, each recorded in a resumable intent file before the next starts:
 
 0. validate: no cluster change. The target is checked strictly and against
-   the allowlist (the recorded home repository or ``<home owner>/ai-sdlc-eval-*``),
+   the allowlist (the built-in default: the recorded home repository or
+   ``<home owner>/ai-sdlc-eval-*``; or an entry of the operator allowlist,
+   ``./install.sh repository allowlist``, pinned to the target manifest's
+   digest, #1757), which is read again here and before phase 3,
    the source-reader Secret must not belong to another repository, the same
    gh account is re-checked against the target, the target's native merge
    ruleset is reconciled (its own receipt) and the manifest filled with it.
@@ -104,6 +107,20 @@ SERVED_STATES = ('bound', 'unbound')
 # lost. Written by repository disconnect (S6), removed by repository connect.
 BINDING_STATE_ANNOTATION = 'ai-sdlc.io/binding-state'
 STATUS_VERSION = 'ai-sdlc.repository-status/v1'
+# The operator allowlist (#1757): its migrator inspection and document.
+ALLOWLIST_INSPECTION_VERSION = 'ai-sdlc.repository-allowlist-inspection/v1'
+ALLOWLIST_REVISION_VERSION = 'ai-sdlc.repository-allowlist-revision/v1'
+ALLOWLIST_DOCUMENT_VERSION = 'ai-sdlc.repository-allowlist/v1'
+ALLOWLIST_GENESIS = '0' * 64
+MAX_ALLOWLIST_ENTRIES = 64
+MAX_ALLOWLIST_DOCUMENT = 32 * 1024
+# The named refusals of the allowlist (#1757), each made before any intent
+# exists, except allowlist-changed, which phases 0 and 3 make too.
+NOT_ALLOWLISTED = 'not-allowlisted'
+ALLOWLIST_MANIFEST_DIFFERS = 'allowlist-manifest-differs'
+ALLOWLIST_UNREADABLE = 'allowlist-unreadable'
+ALLOWLIST_OTHER_CLUSTER = 'allowlist-other-cluster'
+ALLOWLIST_CHANGED = 'allowlist-changed'
 MAX_STATUS_ROTATIONS = 10
 # The stranding reasons a rotation can cause (a configuration the
 # publication no longer meets); a restored binding clears them. 'retried'
@@ -139,10 +156,40 @@ REFUSED_PLATFORMS = {'konflux': 'a Konflux installation is the reviewed Saferus 
 OWNER = re.compile(r'[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}')
 NAME = re.compile(r'[a-z0-9_][a-z0-9_.-]{0,99}')
 DIGEST = re.compile(r'[a-f0-9]{64}')
+# Kubernetes object UIDs (the cluster UID an allowlist document names).
+UUID = re.compile(r'[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}')
+# The store's repository grammar (store.laneRepository) and delivery
+# environment grammar: what a recorded allowlist entry may hold.
+ALLOWLIST_REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
+ALLOWLIST_ENVIRONMENT = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 
 
 class Refused(ValueError):
     """A refusal of the rotation; it names no Secret value."""
+
+
+class AllowlistRefused(Refused):
+    """A named refusal of the operator allowlist (#1757): reason is one of
+    NOT_ALLOWLISTED, ALLOWLIST_MANIFEST_DIFFERS, ALLOWLIST_UNREADABLE,
+    ALLOWLIST_OTHER_CLUSTER and ALLOWLIST_CHANGED."""
+
+    def __init__(self, reason, message):
+        super().__init__(message + ' (' + reason + ')')
+        self.reason = reason
+
+
+class AllowlistUnsupported(ValueError):
+    """The release's migrator predates the allowlist commands (#1757): it
+    answers "unknown migrator operation"."""
+
+
+class AllowlistStale(ValueError):
+    """record-repository-allowlist refused with ": stale-chain"."""
+
+
+class AllowlistInvalid(ValueError):
+    """The migrator refused with ": invalid-chain": the recorded chain does
+    not validate (tamper evidence)."""
 
 
 class MigratorRefusal(ValueError):
@@ -170,8 +217,8 @@ def binding_name(value):
     return repository(value).replace('/', '__')
 
 
-def allowed(target, home):
-    """The epic's allowlist: the recorded home repository, or an evaluation
+def built_in(target, home):
+    """The built-in default: the recorded home repository, or an evaluation
     repository of the home's owner (<owner>/ai-sdlc-eval-<suffix>). It is
     not configurable: no input widens it."""
     target, home = repository(target), repository(home)
@@ -179,6 +226,28 @@ def allowed(target, home):
     suffix = name[len(EVAL_PREFIX):]
     return target == home or (owner == home.split('/')[0] and name.startswith(EVAL_PREFIX)
                               and re.fullmatch(r'[a-z0-9][a-z0-9_.-]*', suffix) is not None)
+
+
+def allowlist_entry(allowlist, target):
+    """The operator allowlist's entry for target (compared
+    case-insensitively, as GitHub does), or None. allowlist: read_allowlist's
+    result, or None."""
+    document = (allowlist or {}).get('document')
+    if not document:
+        return None
+    return next((entry for entry in document['entries'] if entry['repository'].lower() == target.lower()), None)
+
+
+def allowed(target, home, allowlist=None, manifest_sha256=None):
+    """The rotation allowlist (#1757): the built-in default (built_in), or
+    an entry of the operator allowlist whose pinned manifest digest is
+    manifest_sha256 (the target manifest as loaded, before phase 0 fills its
+    ruleset). Only `repository allowlist`, a recorded and attributed
+    revision, widens it."""
+    if built_in(target, home):
+        return True
+    entry = allowlist_entry(allowlist, target)
+    return entry is not None and manifest_sha256 is not None and entry['manifestSHA256'] == manifest_sha256
 
 
 def canonical(value):
@@ -659,11 +728,21 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     elif target == home and source != home:
         raise Refused('Returning to the home repository is ./install.sh repository rotate --restore: it restores the '
                       'recorded home binding byte for byte')
-    if not allowed(source, home):
+    # The operator allowlist (#1757), read-only, before anything else is
+    # checked against it, and only when it can admit something: a source or
+    # a target outside the built-in default. Between built-in repositories
+    # (and on a restore, which returns to the built-in home and only
+    # narrows) it is neither read nor rechecked, so an unreadable or changed
+    # allowlist never blocks a rotation it could not have widened, nor
+    # strands an installation away from home.
+    consulted = not restore and not (built_in(target, home) and built_in(source, home))
+    allowlist, entry = planned_allowlist(adapter, uid, target, home) if consulted else (None, None)
+    if not restore and not built_in(source, home) and allowlist_entry(allowlist, source) is None:
         raise Refused('The installation serves ' + source + ', which is outside the rotation allowlist of ' + home)
-    if not allowed(target, home):
-        raise Refused('Target ' + target + ' is outside the rotation allowlist: the home repository ' + home
-                      + ' or ' + home.split('/')[0] + '/' + EVAL_PREFIX + '*')
+    if not built_in(target, home) and entry is None:
+        raise AllowlistRefused(NOT_ALLOWLISTED, 'Target ' + target + ' is outside the rotation allowlist: the home '
+                               'repository ' + home + ', ' + home.split('/')[0] + '/' + EVAL_PREFIX + '* or an entry '
+                               'added with ./install.sh repository allowlist --add')
     if target == source:
         raise Refused('The installation already serves ' + target)
     # A built-in reference home has no project manifest to return to
@@ -699,6 +778,10 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
             manifest = project_install.load(manifest_path, target)
         except ValueError as error:
             raise Refused(str(error)) from None
+    if not allowed(target, home, allowlist, manifest_digest(manifest)):
+        raise AllowlistRefused(ALLOWLIST_MANIFEST_DIFFERS, 'The project manifest of ' + target + ' is not the one its '
+                               'allowlist entry pins (' + entry['manifestSHA256'][:16] + '); add it again with this '
+                               'manifest')
     # Phase 0 writes the (filled) manifest to the state as write_state renders
     # it, and loads it back under project_install.MAX_BYTES: refused here,
     # before any intent exists (64 bytes leave room for the ruleset ID).
@@ -741,6 +824,10 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
             'residual': residual(variant.dropped),
             'drain': {'parkAwaitingMerge': park, 'timeoutSeconds': timeout},
             'restore': restored,
+            # The allowlist the target was admitted by (#1757): phases 0 and 3
+            # refuse once its head changes.
+            'allowlist': (None if allowlist is None else
+                          {'revision': allowlist['revision'], 'digest': allowlist['digest'], 'entry': entry}),
             'phases': list(FROM_HOME_PHASES if source == home else PHASES)}
 
 
@@ -876,6 +963,7 @@ def phase_validate(adapter, intent, context):
     manifest = project_install.load(plan_['manifest']['path'], target)
     if manifest_digest(manifest) != plan_['manifest']['sha256']:
         raise Refused('The target manifest changed since the plan')
+    recheck_allowlist(adapter, plan_, 'validate')
     reader = source_reader_repository(adapter, uid)
     if reader is not None and reader != target:
         raise Refused('The source read credential Secret ' + SOURCE_READER + ' belongs to another repository')
@@ -973,7 +1061,8 @@ def migrator(adapter, operation, payload):
     private stdin. Its output is parsed, its stderr never shown: only the
     permanent identity refusal is told apart."""
     if operation not in ('inspect-repository-quiescence', 'record-repository-connection', 'disconnect-repository',
-                         'inspect-repository-binding', 'unbind-repository'):
+                         'inspect-repository-binding', 'inspect-repository-allowlist', 'record-repository-allowlist',
+                         'unbind-repository'):
         raise Refused('Unsupported migrator operation')
     values = helm_values(adapter)
     image = str((values.get('image') or {}).get('repository', '')) + '@' + str((values.get('migrator') or {}).get('digest', ''))
@@ -1007,6 +1096,16 @@ def migrator(adapter, operation, payload):
             # Only the fixed suffix is read, never the rest of stderr.
             raise MigratorRefusal(next((suffix for suffix in ('not-frozen', 'not-bound', 'busy')
                                         if result.stderr.rstrip().endswith(': ' + suffix)), ''))
+        # The allowlist commands' fixed refusal suffixes (#1757); only the
+        # class is read from stderr, never shown.
+        if operation in ('inspect-repository-allowlist', 'record-repository-allowlist'):
+            ending = result.stderr.rstrip()
+            if ending.endswith('unknown migrator operation'):
+                raise AllowlistUnsupported(operation)
+            if ending.endswith(': invalid-chain'):
+                raise AllowlistInvalid(operation)
+            if operation == 'record-repository-allowlist' and ending.endswith(': stale-chain'):
+                raise AllowlistStale(operation)
         raise ValueError('The migrator refused ' + operation)
     if len(result.stdout) > 65536:
         if quiescence:
@@ -1065,6 +1164,116 @@ def probe_quiescence(adapter, repository_):
                       'or changed') from None
 
 
+# --- the operator allowlist (#1757) -----------------------------------------------
+
+def allowlist_document(value):
+    """value when it is an allowlist document (ai-sdlc.repository-allowlist/v1)
+    as the store validates it (store.RepositoryAllowlist.Validate), else
+    ValueError: the cluster UID, at most MAX_ALLOWLIST_ENTRIES entries sorted
+    by repository (byte order) with no repository twice (case-insensitive),
+    each an exact owner/name pinned to a manifest digest with a delivery
+    grant or none."""
+    if (not isinstance(value, dict) or set(value) != {'clusterUID', 'entries', 'version'}
+            or value['version'] != ALLOWLIST_DOCUMENT_VERSION or not isinstance(value['clusterUID'], str)
+            or not UUID.fullmatch(value['clusterUID']) or not isinstance(value['entries'], list)
+            or len(value['entries']) > MAX_ALLOWLIST_ENTRIES):
+        raise ValueError('invalid allowlist document')
+    seen, previous = set(), None
+    for entry in value['entries']:
+        if (not isinstance(entry, dict) or set(entry) != {'delivery', 'manifestSHA256', 'repository'}
+                or not isinstance(entry['repository'], str) or not ALLOWLIST_REPOSITORY.fullmatch(entry['repository'])
+                or not isinstance(entry['manifestSHA256'], str) or not DIGEST.fullmatch(entry['manifestSHA256'])
+                or entry['repository'].lower() in seen
+                or (previous is not None and previous.encode() >= entry['repository'].encode())):
+            raise ValueError('invalid allowlist entry')
+        delivery = entry['delivery']
+        if delivery is not None and (
+                not isinstance(delivery, dict) or set(delivery) != {'environment', 'optionsSHA256'}
+                or not isinstance(delivery['environment'], str) or not ALLOWLIST_ENVIRONMENT.fullmatch(delivery['environment'])
+                or not isinstance(delivery['optionsSHA256'], str) or not DIGEST.fullmatch(delivery['optionsSHA256'])):
+            raise ValueError('invalid allowlist delivery grant')
+        seen.add(entry['repository'].lower())
+        previous = entry['repository']
+    if len(canonical(value)) > MAX_ALLOWLIST_DOCUMENT:
+        raise ValueError('allowlist document exceeds its bound')
+    return value
+
+
+def read_allowlist(adapter, uid):
+    """The operator allowlist, read-only, through the release's migrator
+    (inspect-repository-allowlist, as the quiescence probe reads): {revision,
+    digest, document}, the document None for an empty chain (the built-in
+    default only). The migrator validates the whole chain; the head is
+    validated again here (its digest is the SHA-256 of its canonical JSON)
+    and must name this cluster. Raises AllowlistUnsupported for a migrator
+    that predates the command, AllowlistRefused otherwise."""
+    try:
+        with adapter.database() as url:
+            report = migrator(adapter, 'inspect-repository-allowlist', {'databaseURL': url})
+    except AllowlistUnsupported:
+        raise
+    except AllowlistInvalid:
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The recorded repository allowlist does not validate (its hash chain '
+                               'is broken: tamper evidence); nothing was changed') from None
+    except Refused:
+        raise
+    except Exception:  # the forward, the migrator or its output; never its text
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The repository allowlist could not be read; nothing was '
+                               'changed') from None
+    try:
+        if (not isinstance(report, dict) or report.get('version') != ALLOWLIST_INSPECTION_VERSION
+                or type(report.get('revisions')) is not int or report['revisions'] < 0
+                or not isinstance(report.get('headDigest'), str) or not DIGEST.fullmatch(report['headDigest'])
+                or not isinstance(report.get('history'), list)):
+            raise ValueError('invalid report')
+        document = report.get('document')
+        if document is None:
+            if report['revisions'] != 0 or report['headDigest'] != ALLOWLIST_GENESIS:
+                raise ValueError('invalid empty chain')
+        elif report['revisions'] < 1 or digest(allowlist_document(document)) != report['headDigest']:
+            raise ValueError('invalid head')
+    except ValueError:
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The repository allowlist inspection returned an invalid report; '
+                               'nothing was changed') from None
+    if document is not None and document['clusterUID'] != uid:
+        raise AllowlistRefused(ALLOWLIST_OTHER_CLUSTER, 'The repository allowlist names another cluster ('
+                               + document['clusterUID'] + ') than this installation\'s; it is not used here')
+    return {'revision': report['revisions'], 'digest': report['headDigest'], 'document': document}
+
+
+def planned_allowlist(adapter, uid, target, home):
+    """The plan's allowlist and the target's entry (None for a built-in
+    target), for a rotation whose source or target is outside the built-in
+    default: it needs a readable allowlist, so a migrator that predates the
+    allowlist is refused (allowlist-unreadable)."""
+    try:
+        allowlist = read_allowlist(adapter, uid)
+    except AllowlistUnsupported:
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The release\'s migrator predates the repository allowlist, so '
+                               'this rotation cannot be checked against it; upgrade the runtime first') from None
+    entry = None if built_in(target, home) else allowlist_entry(allowlist, target)
+    return allowlist, entry
+
+
+def recheck_allowlist(adapter, plan_, phase):
+    """Phases 0 and 3 (#1757): the allowlist the plan was confirmed against is
+    still the recorded head (its digest: recording the planned document again
+    restores it). A plan without an allowlist record (written before #1757,
+    or between built-in repositories: nothing it admits) is not checked."""
+    planned = plan_.get('allowlist')
+    if planned is None:
+        return
+    try:
+        current = read_allowlist(adapter, plan_['clusterUID'])
+    except AllowlistUnsupported:
+        raise AllowlistRefused(ALLOWLIST_UNREADABLE, 'The repository allowlist is no longer readable in phase '
+                               + phase) from None
+    if current['digest'] != planned['digest']:
+        raise AllowlistRefused(ALLOWLIST_CHANGED, 'The repository allowlist changed since the plan (revision %d, now '
+                               '%d); record the planned allowlist again to resume, or abandon the rotation'
+                               % (planned['revision'], current['revision']))
+
+
 def phase_drain(adapter, intent, context):
     plan_ = intent['plan']
     source = plan_['source']['repository']
@@ -1084,6 +1293,8 @@ def phase_credentials(adapter, intent, context):
     api = secrets_api(adapter)
     account = (plan_['account']['actorID'], plan_['account']['actorLogin'])
     versions = intent['completed']['snapshot']['credentialVersions']
+    # Before the credentials move to the target (#1757).
+    recheck_allowlist(adapter, plan_, 'credentials')
     rescoped = {}
     for name in plan_['account']['credentials']:
         rescoped[name] = github_client.rescope(api, adapter.kubectl, uid, name, source, target, intent, account,
@@ -1537,12 +1748,21 @@ class Rotation:
         self.source_project = plan_['source']['projectSHA256']
         self.manifest_sha256 = intent['completed']['validate']['manifestSHA256']
         self.restore = plan_.get('restore')
+        # The allowlist entry the plan admitted the target by (#1757), with
+        # the unfilled manifest digest it pins.
+        self.allowlist = plan_.get('allowlist')
+        self.planned_manifest = (plan_.get('manifest') or {}).get('sha256')
 
     def allows_scope(self, policy, repository_, environment):
         """The one scope change a rotation makes: the policy's repository
-        from the source to the target, in the same environment."""
+        from the source to the target, in the same environment, to a target
+        the built-in default or the plan's allowlist entry admits."""
+        entry = (getattr(self, 'allowlist', None) or {}).get('entry')
+        admitted = built_in(self.target, self.home) or (
+            entry is not None and allowed(self.target, self.home, {'document': {'entries': [entry]}},
+                                    getattr(self, 'planned_manifest', None)))
         return (policy.get('repository') == self.source and repository_ == self.target
-                and policy.get('environment') == environment and allowed(self.target, self.home))
+                and policy.get('environment') == environment and admitted)
 
     def allows_project(self, policy, manifest):
         """The project binding moves only from the source's digest, to the
@@ -2103,15 +2323,21 @@ def local_adapter(config_path, extra=()):
 USAGE = ('Usage: ./install.sh repository rotate --config LOCAL.json (--to OWNER/NAME --project-manifest FILE | --restore) '
          '[--plan | --confirm TOKEN [--resume]] [-- INSTALLER-ARGS], ./install.sh repository rotate --config LOCAL.json '
          '--abandon --confirm TOKEN, ./install.sh repository disconnect --config LOCAL.json [--end-home-work] '
-         '[--plan | --confirm TOKEN [--resume] | --abandon --confirm TOKEN], or ./install.sh repository status --config '
-         'LOCAL.json')
+         '[--plan | --confirm TOKEN [--resume] | --abandon --confirm TOKEN], ./install.sh repository status --config '
+         'LOCAL.json, or ./install.sh repository allowlist --config LOCAL.json (--add OWNER/NAME --project-manifest FILE '
+         '[--grant-delivery] | --remove OWNER/NAME) --reason TEXT (--plan | --confirm TOKEN) | --show')
 
 
 def main(argv=None):
     selected = list(sys.argv[1:] if argv is None else argv)
-    if not selected or selected[0] not in ('rotate', 'status', 'disconnect'):
+    if not selected or selected[0] not in ('rotate', 'status', 'allowlist', 'disconnect'):
         raise ValueError(USAGE)
+    if selected[0] == 'allowlist':
+        # The operator allowlist (#1757): install_repository_allowlist.
+        import install_repository_allowlist
+        return install_repository_allowlist.main(selected[1:])
     if selected[0] == 'disconnect':
+        # repository disconnect (#1757 S6): install_repository_disconnect.
         import install_repository_disconnect
         return install_repository_disconnect.main(selected[1:])
     if selected[0] == 'status':

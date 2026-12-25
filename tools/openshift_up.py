@@ -1683,34 +1683,45 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     under --rotation-intent (never up's production phase), and binds kubectl
     and helm to the installation, through the installer identity's session
     when the configuration uses one."""
+    import install_repository_allowlist as allowlist
     import install_repository_rotate as rotation
     import install_repository_disconnect as disconnection
     selected = list(argv)
-    if not selected or selected[0] not in ('rotate', 'status', 'disconnect'):
+    if not selected or selected[0] not in ('rotate', 'status', 'allowlist', 'disconnect'):
         raise ValueError('Usage: ./install.sh openshift repository rotate --config FILE (--to OWNER/NAME '
                          '--project-manifest FILE | --restore) [--plan | --confirm TOKEN [--resume]], '
                          './install.sh openshift repository rotate --config FILE --abandon --confirm TOKEN, '
                          './install.sh openshift repository disconnect --config FILE [--end-home-work] [--plan | '
-                         '--confirm TOKEN [--resume] | --abandon --confirm TOKEN], or '
-                         './install.sh openshift repository status --config FILE')
+                         '--confirm TOKEN [--resume] | --abandon --confirm TOKEN], '
+                         './install.sh openshift repository status --config FILE, or ./install.sh openshift repository '
+                         'allowlist --config FILE (--add OWNER/NAME --project-manifest FILE [--grant-delivery] | '
+                         '--remove OWNER/NAME) --reason TEXT (--plan | --confirm TOKEN) | --show')
     command = selected[0]
     parser = argparse.ArgumentParser(prog='install.sh openshift repository ' + command,
-                                     description=rotation.__doc__.split('\n\n')[0])
+                                     description=(allowlist if command == 'allowlist' else disconnection if command == 'disconnect'
+                                                  else rotation).__doc__.split('\n\n')[0])
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration of the installation')
     if command == 'rotate':
         rotation.add_arguments(parser)
     elif command == 'disconnect':
         # repository disconnect (#1757 S6): the same base and session.
         disconnection.add_arguments(parser)
+    if command == 'allowlist':
+        # The operator allowlist (#1757): the shared base does everything;
+        # its one write is a migrator call through the database forward.
+        allowlist.add_arguments(parser)
     args = parser.parse_args(selected[1:])
+    # A disconnect's --abandon is the rotation's (#1757 S6): read-only too.
+    abandon = command in ('rotate', 'disconnect') and args.abandon
     # --abandon only reads the cluster (and writes local state): no renewal,
-    # no installer session.
-    read_only = command == 'status' or args.plan or args.abandon
+    # no installer session. An allowlist --plan or --show only reads.
+    read_only = command == 'status' or (command != 'status' and args.plan) or abandon or (
+        command == 'allowlist' and args.show)
     raw = read_configuration(args.config)
     # status needs only what a read needs (no model or bootstrap write checks).
     # --abandon only reads the cluster, so it needs only what a read needs
     # (a model CA file gone since the interruption does not block it).
-    config = load(args.config, 'status' if command == 'status' or args.abandon else 'up', raw=raw)
+    config = load(args.config, 'status' if command == 'status' or abandon else 'up', raw=raw)
     installer = installer or run_installer
     binaries = binaries or cluster_tools(False)
     config = activate_operator_credential(config, argparse.Namespace(action='rotate', config=args.config, plan=read_only),
@@ -1762,12 +1773,14 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
             return rotation.report(rotation.repository_status(adapter(bound)))
         if command == 'disconnect':
             return rotation.report(disconnection.run_from_args(adapter(bound), args))
+        if command == 'allowlist':
+            return rotation.report(allowlist.run_from_args(adapter(bound), args))
         return rotation.report(rotation.run_from_args(adapter(bound), args))
 
     if command == 'status':
         return rotate(config)
     with session_lock(config):
-        if not service_account_mode(config) or args.plan or args.abandon:
+        if not service_account_mode(config) or read_only:
             return rotate(config)
         with installer_session(Cluster(config, binaries, runner), config) as session:
             try:
