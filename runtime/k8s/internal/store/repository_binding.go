@@ -44,8 +44,16 @@ type RepositoryIntakeCursor struct {
 // reason (rows still stranded, not superseded or finished), its intake
 // cursor for one configuration digest, and the installation's newest
 // connection records (every repository, newest first).
+//
+// Bound is installation-wide (issue #1757): false only when the newest
+// connection record in state connected or unbound is an unbound record
+// (UnbindRepository), so the installation serves no repository until the
+// next connection. An installation with no such record serves the
+// repository its policy names, as before connection records existed, and
+// reads bound.
 type RepositoryBindingInspection struct {
 	Repository  string                       `json:"repository"`
+	Bound       bool                         `json:"bound"`
 	Stranded    map[string]int               `json:"stranded"`
 	Cursor      RepositoryIntakeCursor       `json:"cursor"`
 	Connections []RepositoryConnectionRecord `json:"connections"`
@@ -86,6 +94,11 @@ func (db *DB) InspectRepositoryBinding(ctx context.Context, repository, intakeDi
 		default:
 			out.Cursor = RepositoryIntakeCursor{Present: true, HasWatermark: watermark.Valid}
 		}
+		newest, err := newestServedRecord(ctx, tx)
+		if err != nil {
+			return ErrRepositoryBinding
+		}
+		out.Bound = !newest.found || newest.state != RepositoryUnbound
 		history, err := tx.QueryContext(ctx, `SELECT repository,state,authority_revision,project_sha256,intake_digest,actor,reason,at
  FROM public.repository_connections ORDER BY at DESC,id DESC LIMIT $1`, MaxRepositoryConnectionHistory)
 		if err != nil {

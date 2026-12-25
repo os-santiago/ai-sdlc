@@ -47,39 +47,17 @@ type RepositoryBindingReport struct {
 // connection does, and store.DisconnectRepository ends the repository's
 // work and records the disconnect. Every refusal is one message with no
 // driver error or input echoed; the two refusals a caller acts on end with
-// ": served" (the installation still serves it: rebind first) or ": busy"
+// ": served" (the installation still serves it: rebind or unbind first) or ": busy"
 // (work in flight: drain first).
 func disconnectRepository(input io.Reader, output io.Writer) error {
 	denied := errors.New("repository disconnect denied")
-	raw, err := io.ReadAll(io.LimitReader(input, 256*1024+1))
-	if err != nil || len(raw) > 256*1024 {
+	databaseURL, connection, _, ok := readRepositoryBinding(input)
+	if !ok {
 		return denied
 	}
-	var request struct {
-		DatabaseURL      string `json:"databaseURL"`
-		PolicyJSON       string `json:"policyJSON"`
-		IntakeConfigJSON string `json:"intakeConfigJSON"`
-		Actor            string `json:"actor"`
-		Reason           string `json:"reason"`
-	}
-	if !exactInstallFields(raw, []string{"databaseURL", "policyJSON", "intakeConfigJSON", "actor", "reason"}, nil) ||
-		authority.DecodeStrict(raw, &request) != nil || request.DatabaseURL == "" || len(request.DatabaseURL) > 8192 ||
-		!connectionActor.MatchString(request.Actor) || !connectionReason.MatchString(request.Reason) {
-		return denied
-	}
-	var policy authority.Policy
-	if authority.DecodeStrict([]byte(request.PolicyJSON), &policy) != nil || policy.Validate() != nil {
-		return denied
-	}
-	var config intake.Config
-	if authority.DecodeStrict([]byte(request.IntakeConfigJSON), &config) != nil || config.Validate(policy.Repository) != nil {
-		return denied
-	}
-	connection := store.RepositoryConnection{Repository: policy.Repository, AuthorityRevision: policy.Revision(),
-		ProjectSHA256: policy.ProjectSHA256, IntakeDigest: config.Digest(), Actor: request.Actor, Reason: request.Reason}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	db, err := store.Open(ctx, request.DatabaseURL)
+	db, err := store.Open(ctx, databaseURL)
 	if err != nil {
 		return denied
 	}
@@ -97,6 +75,41 @@ func disconnectRepository(input io.Reader, output io.Writer) error {
 		Repository: connection.Repository, AuthorityRevision: connection.AuthorityRevision, ProjectSHA256: connection.ProjectSHA256,
 		IntakeDigest: connection.IntakeDigest, WorkItems: ended.WorkItems, Executions: ended.Executions, Strandings: ended.Strandings,
 		StaleIntents: ended.StaleIntents})
+}
+
+// readRepositoryBinding reads {"databaseURL","policyJSON","intakeConfigJSON",
+// "actor","reason"} from private stdin (at most 256 KiB, exact fields) and
+// derives the connection record from the documents: the policy's
+// repository, revision and project digest and the intake configuration's
+// digest, as the runtime derives them. ok is false for any malformed input
+// or documents that do not bind one repository; nothing is echoed.
+func readRepositoryBinding(input io.Reader) (string, store.RepositoryConnection, authority.Policy, bool) {
+	raw, err := io.ReadAll(io.LimitReader(input, 256*1024+1))
+	if err != nil || len(raw) > 256*1024 {
+		return "", store.RepositoryConnection{}, authority.Policy{}, false
+	}
+	var request struct {
+		DatabaseURL      string `json:"databaseURL"`
+		PolicyJSON       string `json:"policyJSON"`
+		IntakeConfigJSON string `json:"intakeConfigJSON"`
+		Actor            string `json:"actor"`
+		Reason           string `json:"reason"`
+	}
+	if !exactInstallFields(raw, []string{"databaseURL", "policyJSON", "intakeConfigJSON", "actor", "reason"}, nil) ||
+		authority.DecodeStrict(raw, &request) != nil || request.DatabaseURL == "" || len(request.DatabaseURL) > 8192 ||
+		!connectionActor.MatchString(request.Actor) || !connectionReason.MatchString(request.Reason) {
+		return "", store.RepositoryConnection{}, authority.Policy{}, false
+	}
+	var policy authority.Policy
+	if authority.DecodeStrict([]byte(request.PolicyJSON), &policy) != nil || policy.Validate() != nil {
+		return "", store.RepositoryConnection{}, authority.Policy{}, false
+	}
+	var config intake.Config
+	if authority.DecodeStrict([]byte(request.IntakeConfigJSON), &config) != nil || config.Validate(policy.Repository) != nil {
+		return "", store.RepositoryConnection{}, authority.Policy{}, false
+	}
+	return request.DatabaseURL, store.RepositoryConnection{Repository: policy.Repository, AuthorityRevision: policy.Revision(),
+		ProjectSHA256: policy.ProjectSHA256, IntakeDigest: config.Digest(), Actor: request.Actor, Reason: request.Reason}, policy, true
 }
 
 // inspectRepositoryBinding reads {"databaseURL","repository",
