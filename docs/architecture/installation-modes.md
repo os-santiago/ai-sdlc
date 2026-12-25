@@ -1020,28 +1020,63 @@ which only `repository allowlist` changes, one recorded revision at a time.
   `no-delivery-section`, `options-differ`); delivery is then dropped as without a grant. A variant that keeps
   delivery without a kept grant is refused ("never cross repositories without a matching allowlist delivery
   grant").
-- **Shared namespace:** the target delivers in the environment namespace, where the home repository's production
-  runs. A kept grant is refused with `delivery-collision` when a target delivery module names a Deployment, or
-  declares a NodePort, that a module of the installed (departing) manifest or of the recorded home binding's
-  manifest does: its delivery would roll another repository's production Deployment to its own image, or collide on
-  a node port. These checks are offline, from the manifests.
-- **Barriers:** the configuration's delivery options digest is checked again, as `delivery-grant-differs`:
+- **The grant is the entry's, the entry the chain's:** the intent is local state, and anyone who can write the
+  state directory can recompute its `planDigest`. `deliveryGrant` only says the grant was applied: the grant used
+  is always `plan.allowlist.entry.delivery`, and a `deliveryGrant` that disagrees with it, names the home or
+  another repository is refused (`delivery-grant-differs`). Every allowlist recheck (and every grant check) reads
+  the database chain again and requires the planned entry, grant included, to be in the head document as recorded
+  (`allowlist-changed` otherwise), so a forged entry is refused at the next barrier.
+- **Shared namespace:** the target delivers in the environment namespace, where other repositories' production
+  runs. A kept grant is refused with `delivery-collision` when any target delivery module (every module, not the
+  first) names a module (its image repository is `registry/<name>`), a Deployment, or a NodePort that one of these
+  uses:
+  - the installed (departing) manifest;
+  - the recorded home binding's manifest;
+  - the validated manifest of every finished rotation that kept a grant (A to B granted, B to home, home to C: B's
+    production still runs), its digest verified.
+
+  A record that cannot be verified is refused rather than skipped. Abandoned rotations are archived apart and
+  installed nothing, so they are not in the set. The target's own earlier deliveries are not collisions.
+- **Barriers:** the grant is verified again (options digest, entry in the chain, collisions):
   - in phase 0 before it writes anything;
   - on every resume before the next phase;
   - before phase 3 re-scopes the credentials;
   - before phase 4 runs the installer, which reads the option files then.
 
-  The allowlist head itself is rechecked as in S2 (`allowlist-changed`).
-- **Installer gate:** under `--rotation-intent`, `configure_identities` refuses a delivery station for a non-home
-  target unless the intent's plan kept a grant (`Rotation.allows_delivery`), before any identity write.
-- **Threat model:** the grant answers "the home's delivery settings are safe to reuse for this exact target in
-  this environment". It is recorded only by a confirmed, attributed allowlist revision, pinned to the options
-  digest, so an edited approval, registry, push secret or images file stops applying it. It is not a second
-  production: the target shares the namespace and the registry push credential the operator granted. A local
-  installation's implicit `delivery-images.json` beside the image lock is installation-scoped and not in the digest;
-  the OpenShift `install.deliveryImages` option is.
-- **Tests:** `tools/test_install_delivery_grant.py` covers the plan, the refusals and their positive twins, the
-  barriers' order (no credential moved, installer not run), the installer gate and the shared digest.
+  An option file that cannot be read is refused (`delivery-grant-differs`), never passed. The allowlist head itself
+  is rechecked as in S2 (`allowlist-changed`).
+- **Installer gate:** `install.py local --delivery` for a repository other than the recorded home is admitted only
+  under a kept grant:
+  - under `--rotation-intent`, the intent's;
+  - in a plain run, the newest finished rotation's when it left the cluster serving that repository.
+
+  Without one it is refused (`delivery-not-granted`). The offline half (the grant is the entry's, the run's options
+  digest is the grant's) runs in `local_gate`, before any effect. The cluster half (the entry is in the chain, no
+  collision) runs once the cluster is known, before any apply. `configure_identities` also refuses a delivery
+  station without a kept grant (`Rotation.allows_delivery`), before any identity write.
+- **Threat model:**
+  - *What the grant answers:* "the home's delivery settings are safe to reuse for this exact target in this
+    environment". Only a confirmed, attributed allowlist revision in the database chain records it, pinned to the
+    options digest, so an edited approval, registry, push secret or images file stops applying it.
+  - *Prevented:* a forged or edited intent or history record granting delivery, at the next barrier or installer
+    gate. A plain installer run configuring delivery for a non-home repository without a still-recorded matching
+    grant. Delivery under changed or unreadable option files. A granted target naming a module, Deployment or
+    NodePort that any production known to be in the namespace uses.
+  - *Not prevented:* the grant is not a second production. The target shares the namespace and the registry push
+    credential the operator granted. Collisions are checked against the productions this installation's records
+    know of; a workload created in the namespace outside the installer is not seen. Someone who can write the
+    database chain (the migrator role) can record a grant, as with any allowlist entry. A local installation's
+    implicit `delivery-images.json` beside the image lock is installation-scoped and not in the digest; the
+    OpenShift `install.deliveryImages` option is.
+- **Tests:** `tools/test_install_delivery_grant.py` covers:
+  - the plan, the refusals and their positive twins;
+  - the forged intent and forged history (refused on resume, at the chain and at the installer gate);
+  - the plain installer run after an ungranted and a granted rotation;
+  - the barriers' order (no credential moved, installer not run) and the installer gate's order (`local_gate`
+    before any effect, the cluster half before any apply);
+  - the collision history, module names and every module;
+  - option file contents and unreadable files;
+  - the shared digest.
 
 ---
 

@@ -204,7 +204,8 @@ LOCAL_RULES = {
         (('',), ('pods/portforward',), ('create', 'get'), (DATABASE_POD,),
          'the repository rotation\'s maintenance database forward (#1686): its migrator inspects quiescence, records '
          'the connection, disconnects the departing repository and inspects the binding through it; repository '
-         'allowlist (#1757) inspects and records allowlist revisions through it'),
+         'allowlist (#1757) inspects and records allowlist revisions through it, and the installer\'s delivery gate '
+         '(#1757 S3) inspects the allowlist through it'),
     ),
     CI_NAMESPACE: (
         (('',), ('secrets',), ('create',), (), 'the external repository manager credential and the chart\'s pusher '

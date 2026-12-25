@@ -11,6 +11,7 @@ on it. Every refusal has a positive twin; every barrier an order assertion.
 """
 import copy
 import json
+from types import SimpleNamespace
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -26,12 +27,16 @@ from test_install_repository_rotate import (ENVIRONMENT, HOME, HOME_MANIFEST, OT
 THIRD = 'os-santiago/rest-heroes'
 
 
-def delivering(repository_, deployment, node_port):
+def delivering(repository_, deployment, node_port, name=None):
     """The home example manifest re-pointed at repository_, with its one
-    delivery module's Deployment and NodePort replaced."""
+    delivery module's name (its image repository; the module directory is
+    kept through path), Deployment and NodePort replaced. The name defaults
+    to the Deployment."""
     manifest = json.loads(HOME_MANIFEST.read_text())
     manifest['repository'] = repository_
     module = manifest['delivery']['modules'][0]
+    module.setdefault('path', module['name'])
+    module['name'] = name or deployment
     module['deployment'] = deployment
     module['nodePort'] = node_port
     return manifest
@@ -57,9 +62,9 @@ class DeliveryGrantHarness(AllowlistHarness):
             'environment': environment,
             'optionsSHA256': options_sha256 or install_rotation.delivery_options_digest(self.flags())})
 
-    def granted(self, deployment='rest-fights', node_port=30085, **kwargs):
+    def granted(self, deployment='rest-fights', node_port=30085, name=None, **kwargs):
         """OTHER allowlisted with a delivery grant for its delivering manifest."""
-        path = self.manifest_file('other-delivering.project.json', delivering(OTHER, deployment, node_port))
+        path = self.manifest_file('other-delivering.project.json', delivering(OTHER, deployment, node_port, name))
         self.record(allowlist_document(self.grant_entry(path, **kwargs)))
         return path
 
@@ -157,7 +162,7 @@ class DeliveryGrantPlanTests(DeliveryGrantHarness):
         self.assertEqual(self.planned(target=OTHER, manifest=path)['plan']['deliveryGrant']['state'], 'not-applied')
 
     def test_a_deployment_collision_with_the_home_production_is_refused(self):
-        path = self.granted(deployment='rest-villains')
+        path = self.granted(deployment='rest-villains', name='rest-fights')
         error = self.assert_refused_before_intent(rotation.DELIVERY_COLLISION, target=OTHER, manifest=path)
         self.assertIn('Deployment rest-villains', str(error))
         self.assertIn(HOME, str(error))
@@ -288,12 +293,351 @@ class DeliveryGrantBarrierTests(DeliveryGrantHarness):
         self.assertEqual(self.run_rotation(resume=True, confirm=token, target=OTHER, manifest=path)['target'], OTHER)
 
 
+class ForgedIntentTests(DeliveryGrantHarness):
+    """The intent is local state: whoever writes the state directory can
+    recompute its planDigest. A grant written into it is never trusted
+    (security audit of #1769, item 1)."""
+
+    credentials_repository = DeliveryGrantBarrierTests.credentials_repository
+
+    def interrupted_without_grant(self):
+        path = self.manifest_file('other-delivering.project.json', delivering(OTHER, 'rest-fights', 30085))
+        entry = allowlist_entry(OTHER, self.sha(path))
+        self.record(allowlist_document(entry))
+        token = self.planned(target=OTHER, manifest=path)['confirm']
+        with patch.dict(rotation.PHASE_FUNCTIONS, {'drain': lambda *a: (_ for _ in ()).throw(harness.Crash())}):
+            with self.assertRaises(harness.Crash):
+                self.run_rotation(confirm=token, target=OTHER, manifest=path)
+        return path
+
+    def forge(self, path, entry_too):
+        """What the auditor did: deliveryGrant kept, the granted variant
+        swapped in (the variant document too), planDigest recomputed."""
+        intent = rotation.read_intent(self.state)
+        plan_ = intent['plan']
+        grant = {'environment': ENVIRONMENT, 'optionsSHA256': install_rotation.delivery_options_digest(self.flags())}
+        plan_['deliveryGrant'] = dict(grant, state='kept', reason=None)
+        if entry_too:
+            plan_['allowlist']['entry'] = dict(plan_['allowlist']['entry'], delivery=grant)
+        validated = intent['completed']['validate']
+        document, variant = self.variant(OTHER, Path(validated['manifestPath']), HOME, delivery_grant=grant)
+        plan_['variant']['options'] = {flag: (str(Path(validated['manifestPath']).resolve()) if flag == '--project-manifest'
+                                              else rotation.plain(value)) for flag, value in sorted(variant.options.items())}
+        plan_['variant']['dropped'] = sorted(variant.dropped)
+        plan_['delivery'] = 'kept'
+        rotation.write_state(Path(validated['variantPath']), document)
+        validated['variantSHA256'] = rotation.digest(document)
+        intent['planDigest'] = rotation.digest(plan_)
+        rotation.save(self.adapter(), intent)
+        return intent['planDigest']
+
+    def assert_forgery_refused(self, path, token, reason):
+        with self.assertRaises(rotation.AllowlistRefused) as refused:
+            self.run_rotation(resume=True, confirm=token, target=OTHER, manifest=path)
+        self.assertEqual(refused.exception.reason, reason, str(refused.exception))
+        self.assertEqual(self.credentials_repository(), {HOME}, 'a credential moved')
+        self.assertEqual(self.installs, [], 'the installer ran')
+
+    def test_a_forged_delivery_grant_is_refused_on_resume(self):
+        path = self.interrupted_without_grant()
+        self.assert_forgery_refused(path, self.forge(path, entry_too=False), rotation.DELIVERY_GRANT_DIFFERS)
+
+    def test_a_forged_entry_grant_is_refused_against_the_chain(self):
+        path = self.interrupted_without_grant()
+        self.assert_forgery_refused(path, self.forge(path, entry_too=True), rotation.ALLOWLIST_CHANGED)
+
+    def test_a_forged_entry_alone_is_refused_by_the_allowlist_recheck(self):
+        # deliveryGrant left as the plan wrote it: only the chain shows the
+        # entry is not the recorded one.
+        path = self.interrupted_without_grant()
+        intent = rotation.read_intent(self.state)
+        grant = {'environment': ENVIRONMENT, 'optionsSHA256': install_rotation.delivery_options_digest(self.flags())}
+        intent['plan']['allowlist']['entry'] = dict(intent['plan']['allowlist']['entry'], delivery=grant)
+        intent['planDigest'] = rotation.digest(intent['plan'])
+        rotation.save(self.adapter(), intent)
+        self.assert_forgery_refused(path, intent['planDigest'], rotation.ALLOWLIST_CHANGED)
+
+    def test_a_collision_appearing_after_the_plan_is_refused_at_the_barrier(self):
+        # A granted production recorded after the plan (another rotation's
+        # record restored into the state): the resume barrier checks again.
+        path = self.granted()
+        token = self.planned(target=OTHER, manifest=path)['confirm']
+        with patch.dict(rotation.PHASE_FUNCTIONS, {'drain': lambda *a: (_ for _ in ()).throw(harness.Crash())}):
+            with self.assertRaises(harness.Crash):
+                self.run_rotation(confirm=token, target=OTHER, manifest=path)
+        third = delivering(THIRD, 'rest-fights', 30086, 'rest-heroes')
+        third_path = self.manifest_file('third-recorded.project.json', third)
+        history = self.state / rotation.HISTORY
+        history.mkdir(mode=0o700, exist_ok=True)
+        manifest = rotation.project_install.load(third_path, THIRD)
+        rotation.write_state(history / 'restored.json', {
+            'plan': {'target': THIRD, 'deliveryGrant': {'state': 'kept', 'reason': None}},
+            'phase': rotation.DONE, 'finishedAt': '2026-01-01T00:00:00Z',
+            'completed': {'validate': {'manifestPath': str(third_path), 'manifestSHA256': rotation.manifest_digest(manifest)}}})
+        self.assert_forgery_refused(path, token, rotation.DELIVERY_COLLISION)
+
+    def test_the_installer_gate_refuses_a_forged_grant(self):
+        # Even reaching install.py's gate, the plan's grant must be its entry's
+        # and the entry the chain's.
+        path = self.interrupted_without_grant()
+        self.forge(path, entry_too=True)
+        intent = rotation.read_intent(self.state)
+        args = SimpleNamespace(command='local', repository=OTHER, delivery=True,
+                               project_manifest=Path(intent['completed']['validate']['manifestPath']))
+        gate = rotation.Rotation(self.state, intent)
+        rotation.delivery_gate(self.state, args, gate)  # offline half: consistent forgery
+        with self.assertRaises(rotation.AllowlistRefused) as refused:
+            rotation.delivery_gate(self.state, args, gate, self.adapter(), UID)
+        self.assertEqual(refused.exception.reason, rotation.ALLOWLIST_CHANGED)
+        intent['plan']['allowlist']['entry']['delivery'] = None
+        with self.assertRaises(rotation.AllowlistRefused) as refused:
+            rotation.delivery_gate(self.state, args, rotation.Rotation(self.state, intent))
+        self.assertEqual(refused.exception.reason, rotation.DELIVERY_GRANT_DIFFERS)
+
+
+class PlainInstallerRunTests(DeliveryGrantHarness):
+    """A plain install.py local run while serving a non-home repository
+    (audit item 2): delivery only under the newest finished rotation's kept
+    grant, still recorded and still matching."""
+
+    def args(self, path, delivery=True, repository_=OTHER):
+        return SimpleNamespace(command='local', repository=repository_, delivery=delivery, project_manifest=path)
+
+    def served_path(self):
+        record = rotation.archived(self.state)[-1]
+        return Path(record['completed']['validate']['manifestPath'])
+
+    def test_after_a_rotation_without_a_grant_delivery_is_refused(self):
+        path = self.manifest_file('other-delivering.project.json', delivering(OTHER, 'rest-fights', 30085))
+        self.record(allowlist_document(allowlist_entry(OTHER, self.sha(path))))
+        self.confirmed(target=OTHER, manifest=path)
+        for reader in (None, self.adapter()):
+            with self.assertRaises(rotation.AllowlistRefused) as refused:
+                rotation.delivery_gate(self.state, self.args(self.served_path()), None, reader, UID)
+            self.assertEqual(refused.exception.reason, rotation.DELIVERY_NOT_GRANTED)
+        # Twins: without delivery, or for the home repository, nothing to admit.
+        rotation.delivery_gate(self.state, self.args(self.served_path(), delivery=False), None, self.adapter(), UID)
+        rotation.delivery_gate(self.state, self.args(HOME_MANIFEST, repository_=HOME), None, self.adapter(), UID)
+
+    def test_after_a_granted_rotation_delivery_is_admitted_while_the_grant_holds(self):
+        self.confirmed(target=OTHER, manifest=self.granted())
+        args = self.args(self.served_path())
+        rotation.delivery_gate(self.state, args, None)
+        rotation.delivery_gate(self.state, args, None, self.adapter(), UID)
+        # Options changed since: refused offline already.
+        with self.assertRaises(rotation.AllowlistRefused) as refused:
+            rotation.delivery_gate(self.state, SimpleNamespace(**vars(args), delivery_approval=True), None)
+        self.assertEqual(refused.exception.reason, rotation.DELIVERY_GRANT_DIFFERS)
+        # The grant removed from the chain: refused with the cluster.
+        self.record(allowlist_document())
+        with self.assertRaises(rotation.AllowlistRefused) as refused:
+            rotation.delivery_gate(self.state, args, None, self.adapter(), UID)
+        self.assertEqual(refused.exception.reason, rotation.ALLOWLIST_CHANGED)
+
+    def test_a_forged_history_record_is_refused(self):
+        path = self.manifest_file('other-delivering.project.json', delivering(OTHER, 'rest-fights', 30085))
+        self.record(allowlist_document(allowlist_entry(OTHER, self.sha(path))))
+        self.confirmed(target=OTHER, manifest=path)
+        history = sorted((self.state / rotation.HISTORY).glob('*.json'))[-1]
+        record = json.loads(history.read_text())
+        grant = {'environment': ENVIRONMENT, 'optionsSHA256': install_rotation.delivery_options_digest(self.flags())}
+        record['plan']['deliveryGrant'] = dict(grant, state='kept', reason=None)
+        history.write_text(json.dumps(record))
+        with self.assertRaises(rotation.AllowlistRefused) as refused:
+            rotation.delivery_gate(self.state, self.args(self.served_path()), None)
+        self.assertEqual(refused.exception.reason, rotation.DELIVERY_GRANT_DIFFERS)
+        record['plan']['allowlist']['entry']['delivery'] = grant
+        history.write_text(json.dumps(record))
+        rotation.delivery_gate(self.state, self.args(self.served_path()), None)  # consistent forgery, offline
+        with self.assertRaises(rotation.AllowlistRefused) as refused:
+            rotation.delivery_gate(self.state, self.args(self.served_path()), None, self.adapter(), UID)
+        self.assertEqual(refused.exception.reason, rotation.ALLOWLIST_CHANGED)
+
+
+class LocalGateOrderTests(DeliveryGrantHarness):
+    """The delivery gate's offline half runs in local_gate, before any
+    effect of install.py local (audit item 3)."""
+
+    def test_a_plain_run_with_ungranted_delivery_is_refused_before_any_effect(self):
+        import install
+        import shutil
+        import tempfile
+        path = self.manifest_file('other-delivering.project.json', delivering(OTHER, 'rest-fights', 30085))
+        self.record(allowlist_document(allowlist_entry(OTHER, self.sha(path))))
+        self.confirmed(target=OTHER, manifest=path)
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'ai-sdlc' / 'rot'
+            shutil.copytree(self.state, state)
+            effects = []
+
+            def render_only(argv, **kwargs):
+                if 'template' not in [str(a) for a in argv]:
+                    effects.append(argv[:3])
+                    raise AssertionError('an effect before the gate: ' + str(argv[:3]))
+                return SimpleNamespace(stdout='', returncode=0)
+            argv = ['local', '--cluster', 'rot', '--repository', OTHER, '--profile', 'verification',
+                    '--project-manifest', str(path), '--delivery', '--merge', '--publication', '--github-auth', 'gh-cli', '--independent-review', '--tekton-ci']
+            with patch.dict('os.environ', {'XDG_STATE_HOME': directory}), \
+                    patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}), \
+                    patch.object(install, 'run', side_effect=render_only), \
+                    patch.object(install, 'delivery_images', return_value='sha256:' + '0' * 64):
+                with self.assertRaises(rotation.AllowlistRefused) as refused:
+                    install.main(argv)
+            self.assertEqual(refused.exception.reason, rotation.DELIVERY_NOT_GRANTED)
+            self.assertEqual(effects, [])
+
+
+    def test_install_main_runs_the_cluster_half_before_any_apply(self):
+        # The gate's cluster half is wired in install.py after the cluster is
+        # known and before any apply: the runner below refuses every effect
+        # past the identity and authority reads.
+        import install
+        import shutil
+        import tempfile
+        import test_install_unbound_gate as unbound
+        path = self.granted()
+        self.confirmed(target=OTHER, manifest=path)
+        seen = []
+
+        class Reached(Exception):
+            pass
+
+        def gate(state, args, rotation_=None, reader=None, uid=None):
+            seen.append((reader is not None, uid))
+            if reader is not None:
+                self.assertTrue(callable(reader.run) and reader.kubectl and reader.helm)
+                raise Reached()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'ai-sdlc' / 'rot'
+            shutil.copytree(self.state, state)
+            unbound.own(state, UID)
+            calls = []
+            argv = ['local', '--cluster', 'rot', '--provider', 'podman', '--repository', OTHER, '--profile',
+                    'verification', '--project-manifest', str(path), '--delivery', '--merge', '--publication',
+                    '--github-auth', 'gh-cli', '--independent-review', '--tekton-ci']
+            with patch.dict('os.environ', {'XDG_STATE_HOME': directory}), \
+                    patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}), \
+                    patch.object(install.shutil, 'which', return_value='/usr/bin/podman'), \
+                    patch.object(install, 'delivery_images', return_value='sha256:' + '0' * 64), \
+                    patch.object(install, 'resource_preflight', return_value=None), \
+                    patch.object(install, 'identity_material', return_value={'policy': {}}), \
+                    patch.object(install.project_install, 'compile_installation', return_value=None), \
+                    patch.object(install, 'host_prerequisites', return_value=None), \
+                    patch.object(install, 'run', side_effect=unbound.ClusterLayerTests.cluster_runner(
+                        state, unbound.authority('bound', UID), calls)), \
+                    patch.object(unbound, 'UID', UID), \
+                    patch.object(rotation, 'delivery_gate', side_effect=gate):
+                with self.assertRaises(Reached):
+                    install.main(argv)
+        self.assertEqual(seen, [(False, None), (True, UID)])
+
+
+class CollisionCoverageTests(DeliveryGrantHarness):
+    """Audit item 4: every granted target's production, module names, every
+    module."""
+
+    restore_plan = harness.RestoreTests.restore_plan
+    restored = harness.RestoreTests.restored
+
+    def test_an_earlier_granted_target_still_running_collides(self):
+        self.confirmed(target=OTHER, manifest=self.granted(deployment='rest-fights', node_port=30085))
+        self.restored()
+        for deployment, port, name in (('rest-fights', 30086, 'rest-heroes'), ('rest-heroes', 30085, 'rest-heroes'),
+                                       ('rest-heroes', 30086, 'rest-fights')):
+            with self.subTest(deployment=deployment, port=port, name=name):
+                path = self.manifest_file('third.project.json', delivering(THIRD, deployment, port, name))
+                self.record(allowlist_document(self.grant_entry(path, THIRD)))
+                error = self.assert_refused_before_intent(rotation.DELIVERY_COLLISION, target=THIRD, manifest=path)
+                self.assertIn(OTHER, str(error))
+        path = self.manifest_file('third.project.json', delivering(THIRD, 'rest-heroes', 30086))
+        self.record(allowlist_document(self.grant_entry(path, THIRD)))
+        self.assert_delivery_kept(self.planned(target=THIRD, manifest=path)['plan'])
+
+    def test_a_module_name_of_the_home_collides(self):
+        path = self.granted(deployment='rest-fights', node_port=30085, name='rest-villains')
+        error = self.assert_refused_before_intent(rotation.DELIVERY_COLLISION, target=OTHER, manifest=path)
+        self.assertIn('module rest-villains', str(error))
+        self.assert_delivery_kept(self.planned(target=OTHER, manifest=self.granted(name='rest-fights'))['plan'])
+
+    def test_every_module_is_checked(self):
+        manifest = delivering(OTHER, 'rest-fights', 30085)
+        second = dict(manifest['delivery']['modules'][0], name='rest-fights-two', deployment='rest-fights-two',
+                      nodePort=30084)
+        manifest['delivery']['modules'].append(second)
+        path = self.manifest_file('two-modules.project.json', manifest)
+        self.record(allowlist_document(self.grant_entry(path)))
+        error = self.assert_refused_before_intent(rotation.DELIVERY_COLLISION, target=OTHER, manifest=path)
+        self.assertIn('NodePort 30084', str(error))
+        manifest['delivery']['modules'][1]['nodePort'] = 30087
+        path = self.manifest_file('two-modules.project.json', manifest)
+        self.record(allowlist_document(self.grant_entry(path)))
+        self.assert_delivery_kept(self.planned(target=OTHER, manifest=path)['plan'])
+
+    def test_an_abandoned_granted_rotation_delivered_nothing(self):
+        # Positive twin of the history check: abandon is admitted only with
+        # effect-free phases (and archived apart), so it is not a collision.
+        granted = self.granted(deployment='rest-fights', node_port=30085)
+        token = self.planned(target=OTHER, manifest=granted)['confirm']
+        with harness.ResumeTests.crash_at(self, 'drain', False), self.assertRaises(harness.Crash):
+            self.run_rotation(confirm=token, target=OTHER, manifest=granted)
+        rotation.abandon(self.adapter(), token)
+        path = self.manifest_file('third.project.json', delivering(THIRD, 'rest-fights', 30085, 'rest-fights'))
+        self.record(allowlist_document(self.grant_entry(path, THIRD)))
+        self.assert_delivery_kept(self.planned(target=THIRD, manifest=path)['plan'])
+
+    def test_an_unverifiable_earlier_grant_refuses(self):
+        self.confirmed(target=OTHER, manifest=self.granted(deployment='rest-fights', node_port=30085))
+        self.restored()
+        record = next(r for r in rotation.archived(self.state) if r['plan']['target'] == OTHER)
+        Path(record['completed']['validate']['manifestPath']).write_text('{}')
+        path = self.manifest_file('third.project.json', delivering(THIRD, 'rest-heroes', 30086))
+        self.record(allowlist_document(self.grant_entry(path, THIRD)))
+        error = self.assert_refused_before_intent(rotation.DELIVERY_COLLISION, target=THIRD, manifest=path)
+        self.assertIn('cannot be verified', str(error))
+
+
+class OptionFileTests(unittest.TestCase):
+    """Audit item 5: path options by content (X8), an unreadable file (X5)."""
+
+    def test_an_edited_option_file_stops_the_grant(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            images = Path(directory) / 'delivery-images.json'
+            images.write_text('{"a":1}')
+            options = {'--delivery': True, '--delivery-images': images}
+            document = delivering(OTHER, 'rest-fights', 30085)
+            grant = {'environment': ENVIRONMENT, 'optionsSHA256': install_rotation.delivery_options_digest(options)}
+            self.assertTrue(install_rotation.delivery_granted(options, document, grant))
+            rotation.delivery_options_of(options, grant, 'upgrade', OTHER)
+            images.write_text('{"a":2}')
+            self.assertFalse(install_rotation.delivery_granted(options, document, grant))
+            with self.assertRaises(rotation.AllowlistRefused) as refused:
+                rotation.delivery_options_of(options, grant, 'upgrade', OTHER)
+            self.assertIn('changed since the plan', str(refused.exception))
+
+    def test_an_unreadable_option_file_is_refused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            images = Path(directory) / 'delivery-images.json'
+            images.write_text('{"a":1}')
+            options = {'--delivery': True, '--delivery-images': images}
+            grant = {'environment': ENVIRONMENT, 'optionsSHA256': install_rotation.delivery_options_digest(options)}
+            images.unlink()
+            with self.assertRaises(rotation.AllowlistRefused) as refused:
+                rotation.delivery_options_of(options, grant, 'upgrade', OTHER)
+            self.assertEqual(refused.exception.reason, rotation.DELIVERY_GRANT_DIFFERS)
+            self.assertIn('cannot be read', str(refused.exception))
+            self.assertFalse(install_rotation.delivery_granted(options, delivering(OTHER, 'rest-fights', 30085), grant))
+
+
 class DeliveryGrantGateTests(unittest.TestCase):
     """install.py's gate: delivery for a non-home target only under the
     grant the plan kept."""
 
     def intent(self, target, granted):
+        entry = allowlist_entry(target, 'm' * 64, {'environment': ENVIRONMENT, 'optionsSHA256': 'a' * 64})
         return {'plan': {'source': {'repository': HOME, 'projectSHA256': 'p' * 64}, 'target': target, 'home': HOME,
+                         'allowlist': {'revision': 1, 'digest': 'd' * 64, 'entry': entry},
                          'deliveryGrant': ({'state': 'kept', 'reason': None, 'environment': ENVIRONMENT,
                                             'optionsSHA256': 'a' * 64} if granted else
                                            {'state': 'not-applied', 'reason': rotation.GRANT_OPTIONS_DIFFER,
@@ -311,6 +655,53 @@ class DeliveryGrantGateTests(unittest.TestCase):
         pre_s3 = self.intent(OTHER, False)
         del pre_s3['plan']['deliveryGrant']
         self.assertFalse(rotation.Rotation(Path('/nonexistent'), pre_s3).allows_delivery(ENVIRONMENT))
+
+    def test_the_plan_grant_must_be_the_entry_grant(self):
+        intent = self.intent(OTHER, True)
+        self.assertEqual(rotation.kept_delivery_grant(intent['plan']),
+                         {'environment': ENVIRONMENT, 'optionsSHA256': 'a' * 64})
+        self.assertIsNone(rotation.kept_delivery_grant(self.intent(OTHER, False)['plan']))
+        for name, change in (
+                ('options', lambda plan_: plan_['deliveryGrant'].update(optionsSHA256='b' * 64)),
+                ('environment', lambda plan_: plan_['deliveryGrant'].update(environment='elsewhere')),
+                ('entry without a grant', lambda plan_: plan_['allowlist']['entry'].update(delivery=None)),
+                ('entry of another repository', lambda plan_: plan_['allowlist']['entry'].update(repository=THIRD)),
+                ('home target', lambda plan_: plan_.update(target=HOME)),
+                ('no entry', lambda plan_: plan_.update(allowlist=None))):
+            with self.subTest(name):
+                forged = copy.deepcopy(intent)
+                change(forged['plan'])
+                with self.assertRaises(rotation.AllowlistRefused) as refused:
+                    rotation.kept_delivery_grant(forged['plan'])
+                self.assertEqual(refused.exception.reason, rotation.DELIVERY_GRANT_DIFFERS)
+
+    def test_local_gate_runs_the_delivery_gate_for_the_installer_run(self):
+        import tempfile
+        digest = install_rotation.delivery_options_digest({'--delivery': True})
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / 'other.project.json'
+            manifest.write_text('{}')
+
+            def run(granted, options_sha256):
+                intent = self.intent(OTHER, granted)
+                intent['plan']['allowlist']['entry']['delivery']['optionsSHA256'] = options_sha256
+                intent['plan']['deliveryGrant']['optionsSHA256'] = options_sha256
+                intent.update(planDigest='t' * 64, phase='upgrade')
+                intent['completed']['validate']['manifestPath'] = str(manifest.resolve())
+                args = SimpleNamespace(command='local', rotation_intent='t' * 64, repository=OTHER,
+                                       project_manifest=manifest, refresh_github_credential=False, delivery=True)
+                with patch.object(rotation, 'read_intent', return_value=intent), \
+                        patch.object(rotation, 'lock_held', return_value=True), \
+                        patch.object(rotation, 'unbound_record', return_value=None), \
+                        patch.object(rotation, 'recorded_home', return_value=HOME):
+                    return rotation.local_gate(Path(directory), args)
+            with self.assertRaises(rotation.AllowlistRefused) as refused:
+                run(False, digest)
+            self.assertEqual(refused.exception.reason, rotation.DELIVERY_NOT_GRANTED)
+            with self.assertRaises(rotation.AllowlistRefused) as refused:
+                run(True, 'a' * 64)
+            self.assertEqual(refused.exception.reason, rotation.DELIVERY_GRANT_DIFFERS)
+            self.assertTrue(run(True, digest).allows_delivery(ENVIRONMENT))
 
     def test_configure_identities_refuses_ungranted_delivery_before_any_write(self):
         identity = harness.IdentityRotationTests('test_the_intended_rebind_keeps_keys_and_environment')

@@ -232,6 +232,9 @@ class RotationHarness(unittest.TestCase):
         # The installer's delivery gate (#1757 S3): its delivery station is
         # configured only when the variant keeps delivery.
         self.assertTrue(gate.allows_delivery(ENVIRONMENT if document.get('delivery') else None))
+        # And the delivery gate's cluster half, as install.py runs it.
+        rotation.delivery_gate(self.state, SimpleNamespace(**vars(args), delivery=bool(document.get('delivery'))),
+                               gate, self.adapter(), UID)
         live = json.loads(self.cluster()['configmaps']['ai-sdlc-authority']['data']['policy.json'])
         manifest = json.loads(Path(document['projectManifest']).read_text())
         compiled = self.compile(manifest)

@@ -1920,6 +1920,14 @@ def _main(argv, stack):
     if COMMAND_EFFECTS.get(args.command) == WRITES:
         install_repository_rotate.refuse_unbound_cluster(read_resource(kubectl, 'configmap', 'ai-sdlc-authority'),
                                                          rotation)
+        # The delivery gate's cluster half (#1757 S3), before any apply: a
+        # non-home repository's delivery rests on its allowlist entry as the
+        # database chain records it, and on no collision in the shared
+        # namespace (its offline half ran in local_gate).
+        install_repository_rotate.delivery_gate(state, args, rotation, SimpleNamespace(
+            state=state, run=run, kubectl=kubectl, provider=provider,
+            helm=[binaries['helm'], '--kubeconfig', str(kubeconfig), '--kube-context', kube_context],
+            database=install_repository_rotate.database(kubectl)), cluster_uid)
 
     # The derived production link, read on every install once the cluster is
     # known to be ours: the address changes when the cluster is recreated,
