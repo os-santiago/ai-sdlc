@@ -49,6 +49,7 @@ is.
 import argparse
 import datetime
 import hashlib
+import html
 import json
 import os
 import re
@@ -106,12 +107,16 @@ def finding_like(line):
 # err towards naming too much (a false name costs a disposition, a missed one would be unsafe).
 # NAMED_COORDINATE: dotted or not (log4j:log4j, g.b:2fa, g.b:_core): an artifact with a letter or _
 # (not a time such as 16:36), not preceded by `$`, `{` or a name character, and followed by neither
-# a name character, `/`, an address (@host) nor another name segment (urn:ai-sdlc:x,
-# ${script:javascript:x}); a version may follow (@1, :1, or :jar:1 as in group:artifact[:type]:version).
+# a name character, a `/` that starts no version (pkg:maven/g/a; log4j:log4j/1.2.17 counts), an
+# address (@host) nor another name segment (urn:ai-sdlc:x, ${script:javascript:x}). What may follow
+# a `:` is a version or what stands for one: a digit (:1, as in group:artifact[:type]:version), a
+# range (:[1.2,1.3), :(,1.3]), a property (:${v}), RELEASE or LATEST, or a packaging then `:`
+# (:jar:1).
 NAMED_COORDINATE = re.compile(
     r'(?<![\w.:/@${-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):'
     r'((?=[A-Za-z0-9_.-]*[A-Za-z_])[A-Za-z0-9_][A-Za-z0-9_.-]*)'
-    r'(?![A-Za-z0-9_./-]|:(?![0-9]|(?:jar|pom|war|test-jar|aar|zip|bundle|maven-plugin):)|@[^0-9])',
+    r'(?![A-Za-z0-9_.-]|/(?![0-9])'
+    r'|:(?![0-9]|[\[(]|\$\{|RELEASE|LATEST|(?:jar|pom|war|test-jar|aar|zip|bundle|maven-plugin):)|@[^0-9])',
     re.ASCII)
 # NAMED_DOTTED: any dotted group:artifact, digit-led too (g.b:2fa, g.b:123), whatever follows it
 # (g.b:a: prose, g.b:a:RELEASE, g.b:a:[1.0,2.0), g.b:a:${v}, g.b:a/..., g.b:a@host, $g.b:a) except
@@ -120,6 +125,83 @@ NAMED_COORDINATE = re.compile(
 # detector (3424d787) named.
 NAMED_DOTTED = re.compile(
     r'(?<![\w.:/@-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):([A-Za-z0-9_][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-]|//)', re.ASCII)
+# NAMED_WRAPPED: a coordinate in braces, ${log4j:log4j} or {log4j:log4j}: NAMED_COORDINATE refuses
+# `$` and `{` before a group for ${script:javascript:x}, which has a further segment before `}`.
+# A lookup such as ${env:HOME} counts too (a false name only costs a disposition).
+NAMED_WRAPPED = re.compile(
+    r'\{([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):((?=[A-Za-z0-9_.-]*[A-Za-z_])[A-Za-z0-9_][A-Za-z0-9_.-]*)\}', re.ASCII)
+
+# What a rendered body shows but its source hides: HTML entities (log4j&#58;log4j renders as
+# log4j:log4j; decoded up to a few nested levels, each pass linear), Markdown backslash escapes of
+# ASCII punctuation (log4j\:log4j) and invisible characters inside a coordinate (a zero-width space,
+# a soft hyphen, a variation selector): every format character (Cf) and the other default-ignorable
+# code points, which render as nothing.
+MAX_ENTITY_PASSES = 4
+MARKDOWN_ESCAPE = re.compile(r'\\([!-/:-@\[-`{-~])', re.ASCII)
+IGNORABLE = frozenset((0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, *range(0x180B, 0x1810),
+                       *range(0xFE00, 0xFE10), *range(0xE0000, 0xE1000)))
+
+
+def _invisible(char):
+    return unicodedata.category(char) == 'Cf' or ord(char) in IGNORABLE
+
+
+def visible_text(text):
+    """text as it renders: entities decoded, then NFKC, Markdown escapes resolved and invisible
+    characters removed."""
+    for _ in range(MAX_ENTITY_PASSES):
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = decoded
+    text = MARKDOWN_ESCAPE.sub(r'\1', unicodedata.normalize('NFKC', text))
+    return ''.join(char for char in text if not _invisible(char))
+
+
+# A pom.xml snippet: <groupId>g</groupId> and <artifactId>a</artifactId> in one element. POM_TAG is
+# any tag (a namespace prefix and attributes allowed) and the text up to the next tag; the name is
+# followed only by whitespace, `/` or `>`, and every repetition is bounded, so a scan is linear.
+POM_TAG = re.compile(r'<\s*(/?)\s*(?:[A-Za-z_][\w.-]{0,99}:)?([A-Za-z_][\w.-]{0,99})(?:[\s/][^<>]{0,500})?>([^<]*)',
+                     re.ASCII)
+# Elements that hold a groupId/artifactId pair of their own: their tags separate one pair from the
+# next. An unknown element separates nothing, so its fields can only pair with too many others.
+POM_ELEMENTS = frozenset(('project', 'parent', 'dependencies', 'dependency', 'dependencymanagement', 'exclusions',
+                          'exclusion', 'build', 'plugins', 'plugin', 'pluginmanagement', 'extensions', 'extension',
+                          'annotationprocessorpaths', 'path', 'profiles', 'profile', 'reporting', 'reportplugins',
+                          'reportplugin', 'modules', 'module', 'executions', 'execution', 'configuration'))
+MAX_POM_PAIRS = 64  # per element: all groupId x artifactId pairs up to this, else each with its nearest
+
+
+def pom_coordinates(text):
+    """The group:artifact pairs of pom XML in text: in each element, every groupId with every
+    artifactId (or, past MAX_POM_PAIRS, each field with the nearest earlier field of the other kind,
+    so the output stays linear)."""
+    named, fields = set(), []
+
+    def pair():
+        groups = [value for kind, value in fields if kind == 'groupid']
+        artifacts = [value for kind, value in fields if kind == 'artifactid']
+        if len(groups) * len(artifacts) <= MAX_POM_PAIRS:
+            named.update(f'{g}:{a}' for g in groups for a in artifacts)
+        else:
+            last = {}
+            for kind, value in fields:
+                other = last.get('artifactid' if kind == 'groupid' else 'groupid')
+                if other is not None:
+                    named.add(f'{value}:{other}' if kind == 'groupid' else f'{other}:{value}')
+                last[kind] = value
+        fields.clear()
+
+    for match in POM_TAG.finditer(text):
+        closing, name, value = match.groups()
+        name = name.lower()
+        if name in POM_ELEMENTS:
+            pair()
+        elif name in ('groupid', 'artifactid') and not closing:
+            fields.append((name, value.strip()))
+    pair()
+    return named
+
 
 # One resolved artifact of `maven-dependency-plugin:list -DoutputFile=...`:
 # group:artifact:type[:classifier]:version:scope, then optionally " (optional)" and the JPMS module
@@ -319,11 +401,19 @@ def parse_findings(body):
 def unchecked_packages(body, advisory):
     """The group:artifact coordinates an issue body names that the advisory does not check, sorted.
     A finding that names spring-beans while the issue also names another package of the same
-    advisory must not read as the advisory's disposition."""
+    advisory must not read as the advisory's disposition.
+
+    The body is read twice, NFKC-normalized as written and as it renders (visible_text): removing a
+    character can join a coordinate to the next word, so each reading may name what the other does
+    not, and the union of both is checked."""
     checked = {p['coordinates'] for p in advisory['packages']}
-    text = unicodedata.normalize('NFKC', body)
-    named = {f'{g}:{a.rstrip(".")}' for rx in (NAMED_COORDINATE, NAMED_DOTTED) for g, a in rx.findall(text)}
-    return sorted(c for c in named - checked if all(COORDINATE.fullmatch(part) for part in c.split(':')))
+    named = set()
+    for text in {unicodedata.normalize('NFKC', body), visible_text(body)}:
+        named.update(f'{g}:{a.rstrip(".")}' for rx in (NAMED_COORDINATE, NAMED_DOTTED, NAMED_WRAPPED)
+                     for g, a in rx.findall(text))
+        named.update(pom_coordinates(text))
+    return sorted(c for c in named - checked
+                  if len(c.split(':')) == 2 and all(COORDINATE.fullmatch(part) for part in c.split(':')))
 
 
 def parse_advisory(body):
