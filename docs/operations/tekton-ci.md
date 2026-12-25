@@ -815,7 +815,13 @@ characters); the advisory must name the `module` parameter.
    project model once, so the three goals share one set of active profiles
    (separate runs could activate a profile differently, by a property or a
    file, and hide its configuration from the effective POM); list and tree
-   append to one file, which the step splits byte for byte. Every goal parameter a pom property
+   append to one file, which the step splits byte for byte. Before it, a
+   baseline run of the list goal gets none of the overrides: they are inputs
+   of profile activation too (a profile activated by `!mdep.skip` is active
+   in every plain build and inactive in the overridden run). With no
+   `outputFile` the plugin logs the listing; the step keeps exactly the
+   `[INFO]` lines between the goal line and Maven's next separator (any
+   other line there, or no separator, is exit 3). Every goal parameter a pom property
    could set is given on the command line, which wins over properties: at its
    default or empty, and the tree's `scope` as `test`, the widest filter
    (`maven-plugin-parameters.json` in the disposition fixtures lists them from
@@ -826,13 +832,13 @@ characters); the advisory must name the `module` parameter.
    - **One module per run.** A `pom.xml` that declares `<modules>` or
      `<subprojects>` (anywhere, even in a profile or a comment) is refused,
      and each goal's log must show it ran for exactly one project.
-   - **Atomic write.** The outputs go to temporary names. Only after Maven
-     exited 0 are the files renamed, and a sentinel with the three SHA-256
-     digests is written last.
+   - **Atomic write.** The outputs go to temporary names. Only after both
+     Maven runs exited 0 are the files renamed, and a sentinel with the four
+     SHA-256 digests is written last.
    - **Missing, empty or partial.** A goal that exits 0 without writing its
      file, or writes an empty one, fails the step (exit 3).
-   - **Bounds.** 1800 seconds for the Maven run (exit 124 or 137), and 4 MiB
-     of log (exit 141).
+   - **Bounds.** 900 seconds for the baseline run and 1800 for the main run
+     (exit 124 or 137), and 4 MiB of log each (exit 141).
    - **`.mvn`.** Every token of the root `.mvn/maven.config` and
      `.mvn/jvm.config` is checked against an allowlist (batch mode,
      transfer-progress, error and version output, thread counts; heap,
@@ -855,14 +861,17 @@ characters); the advisory must name the `module` parameter.
      inherited parent (`resolution-narrowed`): a plugin `<configuration>`
      wins over the command line and narrows both goals alike;
    - an effective POM that is malformed or belongs to another project
-     (`resolution-malformed`).
+     (`resolution-malformed`);
+   - a baseline listing that resolved other artifacts than the overridden
+     run (`resolution-drift`).
    Every failure is `undetermined`, never `not_affected`.
 
    The step writes these under `dependency-disposition/` in the source
    workspace, outside the checkout:
    - `disposition.json`, the record;
    - `comment.md` and `vex.json`, only for `not_affected`;
-   - `dependency-list.txt`, `dependency-tree.txt` and `effective-pom.xml`;
+   - `dependency-list.txt`, `dependency-tree.txt`, `effective-pom.xml` and
+     `dependency-baseline.txt`;
    - `summary.json`.
 
 The summary carries `outcome`, `justification`, `reason`, `mavenExitCode`,

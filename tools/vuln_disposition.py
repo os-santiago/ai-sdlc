@@ -16,7 +16,7 @@ output of `maven-dependency-plugin:list` for the module on the base revision, wh
 whole tree (transitive dependencies, BOM imports, parents, exclusions and every scope). Anything
 the check cannot prove ends as `undetermined`, never as not_affected: a failed or truncated
 resolution, a malformed listing, a configuration that narrows the listing (check_effective_pom), a
-module mismatch, a version whose order against the fixed
+run whose overrides changed what resolves (check_baseline), a module mismatch, a version whose order against the fixed
 version depends on a qualifier or a separator (decide_version), an absent package next to a
 possible relocation or sibling (related_artifacts), or a package the issue names but no finding
 states (unchecked_packages). Relocations to unrelated names and shaded copies are invisible to a
@@ -382,6 +382,7 @@ REASONS = frozenset((
     'resolution-too-large',  # the listing (or its tree) exceeds its bound
     'resolution-incomplete', # the listing may be cut off: no final newline, or no matching tree of the same run
     'resolution-narrowed',   # the effective POM configures a list or tree parameter of the dependency plugin
+    'resolution-drift',      # a baseline resolution without the run's overrides resolved other artifacts
     'module-mismatch',       # the listing was resolved for another module than the advisory names
     'version-order-unknown', # a resolved version cannot be ordered against the fixed version
     'related-package-present',  # a named package is absent but a possible relocation or sibling resolves
@@ -740,6 +741,30 @@ def check_effective_pom(text, tree):
                 raise ListingError('resolution-narrowed', 'the effective POM configures the dependency plugin')
 
 
+def check_baseline(baseline, artifacts):
+    """ListingError unless the baseline listing resolved exactly the listing's artifacts.
+
+    The baseline is the same plugin's list goal run with none of the overrides the decided run
+    passes, read from its log. An override is also an input of profile activation: a profile
+    activated by a property's absence (!mdep.skip) or by a value the run sets can add, remove or pin
+    dependencies in the decided run only. A pom property that narrows the plain goal shows the other
+    way. Either way the two runs differ, and the result is resolution-drift; the order of lines and
+    the JPMS module names do not count. None stands for a baseline that exceeded its bound, '' for a
+    missing one (a resolver failure)."""
+    if baseline is None:
+        raise ListingError('resolution-too-large', 'the baseline listing exceeds its bound')
+    if not isinstance(baseline, str) or not baseline:
+        raise ListingError('resolution-failed', 'no baseline listing')
+    keys = ('group', 'artifact', 'type', 'classifier', 'version', 'scope')
+    try:
+        resolved = parse_listing(baseline)
+    except ListingError:
+        raise ListingError('resolution-drift', 'the baseline listing is not a whole listing') from None
+    if sorted(tuple(a[k] for k in keys) for a in resolved) != sorted(tuple(a[k] for k in keys) for a in artifacts):
+        raise ListingError('resolution-drift', 'the baseline resolved other artifacts than the decided run')
+    return resolved
+
+
 # -- Version order ---------------------------------------------------------------------------------
 
 def _split(version):
@@ -833,7 +858,8 @@ def related_artifacts(coordinates, artifacts, present=False):
                         or (prefix is not None and _related_group(a['group'], group) and a['artifact'].split('-')[:need] == prefix))})
 
 
-def decide(advisory, source, listing, *, repository, revision, module, unchecked, tree, effective_pom, resolver_exit=0):
+def decide(advisory, source, listing, *, repository, revision, module, unchecked, tree, effective_pom, baseline,
+           resolver_exit=0):
     """The disposition record of advisory against the resolved listing of module at revision.
 
     resolver_exit is the resolver's exit code: anything but 0 is undetermined. The listing must
@@ -843,7 +869,9 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
     listing; '' (missing) or a tree that disagrees makes the result undetermined, and None stands for
     a tree that exceeded its bound. effective_pom is required too: the effective POM of the same run,
     which check_effective_pom binds to the tree's project and refuses when it configures a list or
-    tree parameter of the dependency plugin. unchecked is required (no default, so an embedder cannot forget it): the
+    tree parameter of the dependency plugin. baseline is required: the list goal's output of a run
+    with none of the overrides, which check_baseline compares with the listing (resolution-drift).
+    unchecked is required (no default, so an embedder cannot forget it): the
     packages the issue names that the advisory does not check (unchecked_packages); any makes the
     result undetermined. The record holds only validated tokens and
     counts."""
@@ -864,7 +892,8 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
               'resolution': {'tool': RESOLVER, 'exitCode': resolver_exit if isinstance(resolver_exit, int) else None,
                              'artifacts': None, 'sha256': None,
                              'crossCheck': {'tool': TREE_RESOLVER, 'artifacts': None, 'sha256': None},
-                             'effectivePom': {'tool': EFFECTIVE_POM_RESOLVER, 'sha256': None}}}
+                             'effectivePom': {'tool': EFFECTIVE_POM_RESOLVER, 'sha256': None},
+                             'baseline': {'tool': RESOLVER, 'overrides': False, 'artifacts': None, 'sha256': None}}}
     try:
         if module != advisory['module']:
             raise ListingError('module-mismatch', 'the listing was resolved for another module')
@@ -878,6 +907,7 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
         artifacts = parse_listing(listing)
         tree_keys = check_complete(listing, artifacts, tree)
         check_effective_pom(effective_pom, tree)
+        baseline_artifacts = check_baseline(baseline, artifacts)
         if unchecked:
             raise ListingError('unchecked-package', 'the issue names a package the advisory does not check')
     except ListingError as error:
@@ -887,6 +917,7 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
     record['resolution'].update(artifacts=len(artifacts), sha256=_digest(listing))
     record['resolution']['crossCheck'].update(artifacts=len(tree_keys), sha256=_digest(tree))
     record['resolution']['effectivePom']['sha256'] = _digest(effective_pom)
+    record['resolution']['baseline'].update(artifacts=len(baseline_artifacts), sha256=_digest(baseline))
     for package in advisory['packages']:
         group, artifact = package['coordinates'].split(':')
         found = sorted({(a['version'], a['scope'], a['type'], a['classifier']) for a in artifacts
@@ -1090,6 +1121,9 @@ def main(argv=None):
     check.add_argument('--effective-pom', required=True,
                        help='maven-help-plugin effective-pom output of the same run, refused when it configures '
                             'the dependency plugin')
+    check.add_argument('--baseline-list', required=True,
+                       help='maven-dependency-plugin list output of a run without any override, refused '
+                            '(resolution-drift) when it resolved other artifacts')
     check.add_argument('--resolver-exit', type=int, default=0, help="the resolver's exit code")
     check.add_argument('--module', required=True, help='the module the listing was resolved for')
     check.add_argument('--repository', required=True)
@@ -1106,14 +1140,15 @@ def main(argv=None):
         if found is None:
             print('the issue names no dependency advisory', file=sys.stderr)
             return 3
-        listing, tree, effective_pom = '', '', ''
+        listing, tree, effective_pom, baseline = '', '', '', ''
         if args.resolver_exit == 0:
             # Missing or empty: resolution-failed; oversized: resolution-too-large.
             listing = _resolver_output(args.dependency_list)
             tree = _resolver_output(args.dependency_tree)
             effective_pom = _resolver_output(args.effective_pom, MAX_POM_BYTES)
+            baseline = _resolver_output(args.baseline_list)
         record = decide(found, source, listing, repository=args.repository, revision=args.revision, tree=tree,
-                        effective_pom=effective_pom,
+                        effective_pom=effective_pom, baseline=baseline,
                         module=args.module, resolver_exit=args.resolver_exit, unchecked=unchecked_packages(body, found))
         vex = vex_document(record, args.timestamp)
         comment = render_comment(record)

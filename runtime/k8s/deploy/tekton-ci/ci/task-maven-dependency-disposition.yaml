@@ -11,25 +11,29 @@
 #   never an aggregator: a pom that declares modules is refused), through the
 #   repository manager into a private local repository, with the shared cache
 #   only as a read-only tail. Every goal parameter a pom property could set is
-#   given on the command line, which wins. The outputs go to temporary names;
+#   given on the command line, which wins. A baseline run of the list goal
+#   before it gets none of those overrides (they are inputs of profile
+#   activation too), and its logged listing must resolve the same artifacts
+#   (resolution-drift otherwise). The outputs go to temporary names;
 #   only after Maven exited 0 and each goal ran for exactly one project are
-#   they renamed, and a sentinel with the three SHA-256 digests is written
+#   they renamed, and a sentinel with the four SHA-256 digests is written
 #   last. Every narrowing switch the root .mvn could add is refused:
 #   maven.config and jvm.config tokens are an allowlist and extensions.xml is
 #   not accepted. The step's exit code is the resolver's (2: refused input,
 #   3: integrity, 124/137: time bound, otherwise Maven's).
 # - decide: no network and no repository code (it runs after the maven step
 #   ended, in the pinned Python image). It hands the check only a listing,
-#   tree and effective POM whose sentinel matches; the check then refuses a
+#   tree, effective POM and baseline whose sentinel matches; the check then refuses a
 #   missing, empty, partial or cut-off listing (no final newline, or a tree of
 #   the same run that resolved other artifacts), and an effective POM of
 #   another project or one that configures a list or tree parameter of the
 #   dependency plugin (a <configuration> wins over the command line and would
-#   narrow both goals alike). Every failure is undetermined, never
+#   narrow both goals alike), and a baseline that resolved other artifacts
+#   (resolution-drift). Every failure is undetermined, never
 #   not_affected. The record, the fixed-template comment and the OpenVEX
 #   document (both only for not_affected), the listing, the tree, the
-#   effective POM and the summary go under dependency-disposition/ in the
-#   source workspace, outside the checkout.
+#   effective POM, the baseline listing and the summary go under
+#   dependency-disposition/ in the source workspace, outside the checkout.
 #
 # Trust: like maven-update, Maven runs the build extensions (<extensions>,
 # and plugins with <extensions>true</extensions>) of a trusted revision, the
@@ -191,7 +195,10 @@ spec:
           value: $(workspaces.maven-settings.path)/settings.xml
         - name: LISTING
           value: /listing
-        # Time bound of the one Maven run (effective-pom, list and tree), in seconds.
+        # Time bounds of the baseline run (list) and of the decided run
+        # (effective-pom, list and tree), in seconds.
+        - name: BASELINE_TIMEOUT
+          value: "900"
         - name: RESOLVE_TIMEOUT
           value: "1800"
       volumeMounts:
@@ -209,8 +216,9 @@ spec:
         matches() { case "$1" in *"
         "*) return 1;; esac; printf '%s' "$1" | grep -Eqx -e "$2"; }
         rm -f -- "$LISTING/dependency-list.txt" "$LISTING/dependency-tree.txt" "$LISTING/effective-pom.xml" \
-          "$LISTING/complete" "$LISTING/.list.partial" "$LISTING/.tree.partial" "$LISTING/.effective-pom.partial" \
-          "$LISTING/.listing.partial" "$LISTING/.complete.partial"
+          "$LISTING/dependency-baseline.txt" "$LISTING/complete" "$LISTING/.list.partial" "$LISTING/.tree.partial" \
+          "$LISTING/.effective-pom.partial" "$LISTING/.listing.partial" "$LISTING/.baseline.partial" \
+          "$LISTING/.complete.partial"
         case "$MODULE" in
           .) ;;
           *) matches "$MODULE" '[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*' || refuse 'module must be a relative directory'
@@ -312,12 +320,41 @@ spec:
         help=org.apache.maven.plugins:maven-help-plugin:3.6.0
         # -N: this project only. A private local repository; the shared cache
         # is only a read-only tail. UTF-8 output whatever the pom says.
-        common=(-B -ntp -N -s "$MAVEN_SETTINGS_FILE" "-Dmaven.repo.local=$HOME/repository"
-                "-Dmaven.repo.local.tail=$CACHE/repository" -Dmaven.repo.local.tail.ignoreAvailability=true
-                -DoutputEncoding=UTF-8 "-Dmaven.multiModuleProjectDirectory=$SOURCE")
+        # These are the run's only properties that are not goal parameters; the
+        # baseline gets them and nothing else.
+        base=(-B -ntp -N -s "$MAVEN_SETTINGS_FILE" "-Dmaven.repo.local=$HOME/repository"
+              "-Dmaven.repo.local.tail=$CACHE/repository" -Dmaven.repo.local.tail.ignoreAvailability=true
+              "-Dmaven.multiModuleProjectDirectory=$SOURCE")
+        common=("${base[@]}" -DoutputEncoding=UTF-8)
         mkdir -p /tmp/disposition
         cd "$dir"
         echo "Resolving the dependency listing of module $MODULE through the repository manager"
+        # Baseline: the list goal with none of the overrides below, as a plain
+        # build resolves it. An override is also an input of profile
+        # activation (a profile activated by !mdep.skip is active in every
+        # plain build and inactive in the decided run), so the check compares
+        # the two runs' artifacts (resolution-drift). With no outputFile, the
+        # plugin logs the listing: the lines between its goal line and Maven's
+        # next separator, each with the [INFO] prefix, are the file it would
+        # have written. Any other line there refuses the run.
+        code=0
+        timeout -k 30 "$BASELINE_TIMEOUT" mvn "${base[@]}" "$dep:list" 2>&1 | head -c 4194304 > /tmp/disposition/baseline.log \
+          || code=$?
+        tail -n 20 /tmp/disposition/baseline.log
+        if [ "$code" -ne 0 ]; then
+          echo "the baseline run exited with $code" >&2
+          exit "$code"
+        fi
+        [ "$(grep -c -e '^\[INFO\] --- dependency:3\.8\.1:list (default-cli) @ ' /tmp/disposition/baseline.log || true)" = 1 ] \
+          || { echo 'the baseline did not run for exactly one project' >&2; exit 3; }
+        awk 'state == 0 { if ($0 ~ /^\[INFO\] --- dependency:3\.8\.1:list \(default-cli\) @ /) state = 1; next }
+          state == 1 {
+            if ($0 == "[INFO] ------------------------------------------------------------------------") { state = 2; exit }
+            if (substr($0, 1, 7) == "[INFO] ") print substr($0, 8); else if ($0 == "[INFO]") print ""; else { bad = 1; exit }
+          }
+          END { exit (state == 2 && !bad) ? 0 : 1 }' /tmp/disposition/baseline.log > "$LISTING/.baseline.partial" \
+          || { echo 'the baseline listing is not a whole block of the log' >&2; exit 3; }
+        [ -s "$LISTING/.baseline.partial" ] || { echo 'the baseline logged no listing' >&2; exit 3; }
         # One Maven run for the three goals: Maven builds the project model,
         # with its profiles, once, so the effective POM the check reads is the
         # model list and tree ran with (separate runs could activate a profile
@@ -381,9 +418,11 @@ spec:
         mv -f -- "$LISTING/.effective-pom.partial" "$LISTING/effective-pom.xml"
         mv -f -- "$LISTING/.list.partial" "$LISTING/dependency-list.txt"
         mv -f -- "$LISTING/.tree.partial" "$LISTING/dependency-tree.txt"
+        mv -f -- "$LISTING/.baseline.partial" "$LISTING/dependency-baseline.txt"
         digest() { sha256sum < "$1" | cut -d' ' -f1; }
-        printf 'ai-sdlc-dependency-listing v2\nlist %s\ntree %s\npom %s\n' "$(digest "$LISTING/dependency-list.txt")" \
-          "$(digest "$LISTING/dependency-tree.txt")" "$(digest "$LISTING/effective-pom.xml")" > "$LISTING/.complete.partial"
+        printf 'ai-sdlc-dependency-listing v3\nlist %s\ntree %s\npom %s\nbaseline %s\n' \
+          "$(digest "$LISTING/dependency-list.txt")" "$(digest "$LISTING/dependency-tree.txt")" \
+          "$(digest "$LISTING/effective-pom.xml")" "$(digest "$LISTING/dependency-baseline.txt")" > "$LISTING/.complete.partial"
         mv -f -- "$LISTING/.complete.partial" "$LISTING/complete"
         echo "Listing complete: $(grep -c '^   ' "$LISTING/dependency-list.txt" || true) artifact line(s)"
     - name: decide
@@ -442,7 +481,7 @@ spec:
         whole tree (transitive dependencies, BOM imports, parents, exclusions and every scope). Anything
         the check cannot prove ends as `undetermined`, never as not_affected: a failed or truncated
         resolution, a malformed listing, a configuration that narrows the listing (check_effective_pom), a
-        module mismatch, a version whose order against the fixed
+        run whose overrides changed what resolves (check_baseline), a module mismatch, a version whose order against the fixed
         version depends on a qualifier or a separator (decide_version), an absent package next to a
         possible relocation or sibling (related_artifacts), or a package the issue names but no finding
         states (unchecked_packages). Relocations to unrelated names and shaded copies are invisible to a
@@ -808,6 +847,7 @@ spec:
             'resolution-too-large',  # the listing (or its tree) exceeds its bound
             'resolution-incomplete', # the listing may be cut off: no final newline, or no matching tree of the same run
             'resolution-narrowed',   # the effective POM configures a list or tree parameter of the dependency plugin
+            'resolution-drift',      # a baseline resolution without the run's overrides resolved other artifacts
             'module-mismatch',       # the listing was resolved for another module than the advisory names
             'version-order-unknown', # a resolved version cannot be ordered against the fixed version
             'related-package-present',  # a named package is absent but a possible relocation or sibling resolves
@@ -1166,6 +1206,30 @@ spec:
                         raise ListingError('resolution-narrowed', 'the effective POM configures the dependency plugin')
 
 
+        def check_baseline(baseline, artifacts):
+            """ListingError unless the baseline listing resolved exactly the listing's artifacts.
+
+            The baseline is the same plugin's list goal run with none of the overrides the decided run
+            passes, read from its log. An override is also an input of profile activation: a profile
+            activated by a property's absence (!mdep.skip) or by a value the run sets can add, remove or pin
+            dependencies in the decided run only. A pom property that narrows the plain goal shows the other
+            way. Either way the two runs differ, and the result is resolution-drift; the order of lines and
+            the JPMS module names do not count. None stands for a baseline that exceeded its bound, '' for a
+            missing one (a resolver failure)."""
+            if baseline is None:
+                raise ListingError('resolution-too-large', 'the baseline listing exceeds its bound')
+            if not isinstance(baseline, str) or not baseline:
+                raise ListingError('resolution-failed', 'no baseline listing')
+            keys = ('group', 'artifact', 'type', 'classifier', 'version', 'scope')
+            try:
+                resolved = parse_listing(baseline)
+            except ListingError:
+                raise ListingError('resolution-drift', 'the baseline listing is not a whole listing') from None
+            if sorted(tuple(a[k] for k in keys) for a in resolved) != sorted(tuple(a[k] for k in keys) for a in artifacts):
+                raise ListingError('resolution-drift', 'the baseline resolved other artifacts than the decided run')
+            return resolved
+
+
         # -- Version order ---------------------------------------------------------------------------------
 
         def _split(version):
@@ -1259,7 +1323,8 @@ spec:
                                 or (prefix is not None and _related_group(a['group'], group) and a['artifact'].split('-')[:need] == prefix))})
 
 
-        def decide(advisory, source, listing, *, repository, revision, module, unchecked, tree, effective_pom, resolver_exit=0):
+        def decide(advisory, source, listing, *, repository, revision, module, unchecked, tree, effective_pom, baseline,
+                   resolver_exit=0):
             """The disposition record of advisory against the resolved listing of module at revision.
 
             resolver_exit is the resolver's exit code: anything but 0 is undetermined. The listing must
@@ -1269,7 +1334,9 @@ spec:
             listing; '' (missing) or a tree that disagrees makes the result undetermined, and None stands for
             a tree that exceeded its bound. effective_pom is required too: the effective POM of the same run,
             which check_effective_pom binds to the tree's project and refuses when it configures a list or
-            tree parameter of the dependency plugin. unchecked is required (no default, so an embedder cannot forget it): the
+            tree parameter of the dependency plugin. baseline is required: the list goal's output of a run
+            with none of the overrides, which check_baseline compares with the listing (resolution-drift).
+            unchecked is required (no default, so an embedder cannot forget it): the
             packages the issue names that the advisory does not check (unchecked_packages); any makes the
             result undetermined. The record holds only validated tokens and
             counts."""
@@ -1290,7 +1357,8 @@ spec:
                       'resolution': {'tool': RESOLVER, 'exitCode': resolver_exit if isinstance(resolver_exit, int) else None,
                                      'artifacts': None, 'sha256': None,
                                      'crossCheck': {'tool': TREE_RESOLVER, 'artifacts': None, 'sha256': None},
-                                     'effectivePom': {'tool': EFFECTIVE_POM_RESOLVER, 'sha256': None}}}
+                                     'effectivePom': {'tool': EFFECTIVE_POM_RESOLVER, 'sha256': None},
+                                     'baseline': {'tool': RESOLVER, 'overrides': False, 'artifacts': None, 'sha256': None}}}
             try:
                 if module != advisory['module']:
                     raise ListingError('module-mismatch', 'the listing was resolved for another module')
@@ -1304,6 +1372,7 @@ spec:
                 artifacts = parse_listing(listing)
                 tree_keys = check_complete(listing, artifacts, tree)
                 check_effective_pom(effective_pom, tree)
+                baseline_artifacts = check_baseline(baseline, artifacts)
                 if unchecked:
                     raise ListingError('unchecked-package', 'the issue names a package the advisory does not check')
             except ListingError as error:
@@ -1313,6 +1382,7 @@ spec:
             record['resolution'].update(artifacts=len(artifacts), sha256=_digest(listing))
             record['resolution']['crossCheck'].update(artifacts=len(tree_keys), sha256=_digest(tree))
             record['resolution']['effectivePom']['sha256'] = _digest(effective_pom)
+            record['resolution']['baseline'].update(artifacts=len(baseline_artifacts), sha256=_digest(baseline))
             for package in advisory['packages']:
                 group, artifact = package['coordinates'].split(':')
                 found = sorted({(a['version'], a['scope'], a['type'], a['classifier']) for a in artifacts
@@ -1516,6 +1586,9 @@ spec:
             check.add_argument('--effective-pom', required=True,
                                help='maven-help-plugin effective-pom output of the same run, refused when it configures '
                                     'the dependency plugin')
+            check.add_argument('--baseline-list', required=True,
+                               help='maven-dependency-plugin list output of a run without any override, refused '
+                                    '(resolution-drift) when it resolved other artifacts')
             check.add_argument('--resolver-exit', type=int, default=0, help="the resolver's exit code")
             check.add_argument('--module', required=True, help='the module the listing was resolved for')
             check.add_argument('--repository', required=True)
@@ -1532,14 +1605,15 @@ spec:
                 if found is None:
                     print('the issue names no dependency advisory', file=sys.stderr)
                     return 3
-                listing, tree, effective_pom = '', '', ''
+                listing, tree, effective_pom, baseline = '', '', '', ''
                 if args.resolver_exit == 0:
                     # Missing or empty: resolution-failed; oversized: resolution-too-large.
                     listing = _resolver_output(args.dependency_list)
                     tree = _resolver_output(args.dependency_tree)
                     effective_pom = _resolver_output(args.effective_pom, MAX_POM_BYTES)
+                    baseline = _resolver_output(args.baseline_list)
                 record = decide(found, source, listing, repository=args.repository, revision=args.revision, tree=tree,
-                                effective_pom=effective_pom,
+                                effective_pom=effective_pom, baseline=baseline,
                                 module=args.module, resolver_exit=args.resolver_exit, unchecked=unchecked_packages(body, found))
                 vex = vex_document(record, args.timestamp)
                 comment = render_comment(record)
@@ -1610,7 +1684,8 @@ spec:
             with open(path, 'wb') as handle:
                 handle.write(data)
 
-        FILES = {'list': 'dependency-list.txt', 'tree': 'dependency-tree.txt', 'pom': 'effective-pom.xml'}
+        FILES = {'list': 'dependency-list.txt', 'tree': 'dependency-tree.txt', 'pom': 'effective-pom.xml',
+                 'baseline': 'dependency-baseline.txt'}
 
         def verified():
             # The listing, tree and effective POM as the maven step renamed them,
@@ -1618,12 +1693,13 @@ spec:
             # file). An oversized file is handed over cut just past its bound,
             # which the check records as resolution-too-large.
             sentinel = read(os.path.join(listing, 'complete'), 512).decode('ascii', 'replace')
-            match = re.fullmatch('ai-sdlc-dependency-listing v2\nlist ([0-9a-f]{64})\ntree ([0-9a-f]{64})\n'
-                                 'pom ([0-9a-f]{64})\n', sentinel)
+            match = re.fullmatch('ai-sdlc-dependency-listing v3\nlist ([0-9a-f]{64})\ntree ([0-9a-f]{64})\n'
+                                 'pom ([0-9a-f]{64})\nbaseline ([0-9a-f]{64})\n', sentinel)
             if not match:
                 return None
             files = {}
-            for name, digest, bound in (('list', match[1], MAX_LIST), ('tree', match[2], MAX_LIST), ('pom', match[3], MAX_POM)):
+            for name, digest, bound in (('list', match[1], MAX_LIST), ('tree', match[2], MAX_LIST), ('pom', match[3], MAX_POM),
+                                        ('baseline', match[4], MAX_LIST)):
                 data, whole = read_hashed(os.path.join(listing, FILES[name]), bound + 1)
                 if whole != digest:
                     return None
@@ -1664,7 +1740,8 @@ spec:
                 check = subprocess.run(
                     [sys.executable, '-I', os.path.join(work, 'vuln_disposition.py'), 'decide',
                      '--issue', os.path.join(work, 'issue.md'), '--dependency-list', paths['list'],
-                     '--dependency-tree', paths['tree'], '--effective-pom', paths['pom'], '--resolver-exit', str(summary['mavenExitCode']),
+                     '--dependency-tree', paths['tree'], '--effective-pom', paths['pom'],
+                     '--baseline-list', paths['baseline'], '--resolver-exit', str(summary['mavenExitCode']),
                      '--module', env['MODULE'], '--repository', env['REPOSITORY'], '--revision', env['REVISION'],
                      '--timestamp', env['TIMESTAMP'], '--out', output],
                     capture_output=True, text=True, timeout=180)

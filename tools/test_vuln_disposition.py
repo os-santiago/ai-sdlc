@@ -78,7 +78,7 @@ def tree_of(text):
     return '\n'.join(lines) + '\n'
 
 
-def run(number_or_body, text=None, module='rest-villains', exit_code=0, tree_text=None, pom_text=None):
+def run(number_or_body, text=None, module='rest-villains', exit_code=0, tree_text=None, pom_text=None, baseline=None):
     """decide() on an issue; the tree defaults to the fixture's for the fixture listing and to a
     matching flat tree for any other listing, and the effective POM to the fixture's for the fixture
     tree and to a plain one of the tree's project otherwise, so a test changes only what it means to
@@ -92,7 +92,9 @@ def run(number_or_body, text=None, module='rest-villains', exit_code=0, tree_tex
         root = tree_text.split('\n', 1)[0] if isinstance(tree_text, str) else ''
         pom_text = (effective_pom() if tree_text == tree() else
                     pom(coordinates=root) if disposition.TREE_ROOT.fullmatch(root) else pom())
+    baseline = text if baseline is None else baseline
     return disposition.decide(advisory, source, text, repository=REPO, revision=SHA, tree=tree_text, effective_pom=pom_text,
+                              baseline=baseline,
                               module=module, resolver_exit=exit_code, unchecked=disposition.unchecked_packages(issue, advisory))
 
 
@@ -363,25 +365,29 @@ class EvidenceTests(unittest.TestCase):
         advisory, source = disposition.parse_advisory(body(124))
         for kwargs in ({'repository': 'not a repo'}, {'revision': 'cc84539e'}, {'module': '/abs'}):
             args = dict(dict(repository=REPO, revision=SHA, module='rest-villains', unchecked=[], tree=tree(),
-                             effective_pom=effective_pom()), **kwargs)
+                             effective_pom=effective_pom(), baseline=listing()), **kwargs)
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(disposition.AdvisoryError):
                     disposition.decide(advisory, source, listing(), **args)
         # unchecked has no default: an embedder must pass unchecked_packages' result.
         with self.assertRaises(TypeError):
             disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', tree=tree(),
-                               effective_pom=effective_pom())
+                               effective_pom=effective_pom(), baseline=listing())
         with self.assertRaises(disposition.AdvisoryError):
             disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=None,
-                               tree=tree(), effective_pom=effective_pom())
+                               tree=tree(), effective_pom=effective_pom(), baseline=listing())
         # Nor has the tree: no embedder can decide a listing without its cut-off check (#1732 stage 2).
         with self.assertRaises(TypeError):
             disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=[],
-                               effective_pom=effective_pom())
+                               effective_pom=effective_pom(), baseline=listing())
+        # Nor has the baseline: none can skip the drift check.
+        with self.assertRaises(TypeError):
+            disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=[],
+                               tree=tree(), effective_pom=effective_pom())
         # Nor has the effective POM: none can skip the configuration check.
         with self.assertRaises(TypeError):
             disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains', unchecked=[],
-                               tree=tree())
+                               tree=tree(), baseline=listing())
 
 
 MAVEN_ORDER = FIXTURES / 'maven-version-order.tsv'
@@ -861,7 +867,7 @@ class ListingIntegrityTests(unittest.TestCase):
         # None in run() means "pick the matching tree", so pass None to decide() directly.
         advisory, source = disposition.parse_advisory(body(124))
         record = disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains',
-                                    unchecked=[], tree=None, effective_pom=effective_pom())
+                                    unchecked=[], tree=None, effective_pom=effective_pom(), baseline=listing())
         self.assertUndetermined(record, 'resolution-too-large')
         self.assertUndetermined(run(124, tree_text=tree() * 60), 'resolution-too-large')
 
@@ -1013,7 +1019,10 @@ class CommandLineTests(unittest.TestCase):
         # Likewise the effective POM of that run; EffectivePomTests covers the argument.
         if argv and argv[0] == 'decide' and '--effective-pom' not in argv and '--no-pom' not in argv:
             argv = argv + ('--effective-pom', str(FIXTURES / 'rest-villains-cc84539e.effective-pom.xml'))
-        argv = tuple(a for a in argv if a not in ('--no-tree', '--no-pom'))
+        # And the baseline: the listing of the same project without overrides (BaselineTests).
+        if argv and argv[0] == 'decide' and '--baseline-list' not in argv and '--no-baseline' not in argv:
+            argv = argv + ('--baseline-list', str(FIXTURES / 'rest-villains-cc84539e.list'))
+        argv = tuple(a for a in argv if a not in ('--no-tree', '--no-pom', '--no-baseline'))
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = disposition.main(list(argv))
@@ -1224,7 +1233,7 @@ class EffectivePomTests(unittest.TestCase):
                 self.assertUndetermined(run(124, text, pom_text=pom_text), reason)
         advisory, source = disposition.parse_advisory(body(124))
         record = disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains',
-                                    unchecked=[], tree=tree(), effective_pom=None)
+                                    unchecked=[], tree=tree(), effective_pom=None, baseline=listing())
         self.assertUndetermined(record, 'resolution-too-large')
         # The tree's cut-off check comes first, and a narrowing configuration never hides a cut-off.
         self.assertEqual(run(124, tree_text='', pom_text='')['reason'], 'resolution-incomplete')
@@ -1248,6 +1257,79 @@ class EffectivePomTests(unittest.TestCase):
             for path, reason in ((Path(directory) / 'missing.xml', 'resolution-failed'), (Path(directory), 'resolution-failed'),
                                  (big, 'resolution-too-large'), (narrowed, 'resolution-narrowed'), (large, None)):
                 code, out, _ = CommandLineTests.cli(self, 'decide', '--effective-pom', str(path), *args)
+                self.assertEqual((code, json.loads(out)['reason']), (0, reason), path.name)
+
+
+class BaselineTests(unittest.TestCase):
+    """#1732 stage 2 delta audit: the run's overrides are inputs of profile activation too (a profile
+    activated by !mdep.skip is active in every normal build and inactive only in the decided run), so a
+    baseline list goal without any override must resolve the same artifacts."""
+
+    def assertDrift(self, record):
+        self.assertEqual((record['outcome'], record['justification'], record['reason']),
+                         ('undetermined', None, 'resolution-drift'))
+        self.assertIsNone(record['resolution']['baseline']['sha256'])
+
+    def test_the_same_artifacts_are_decided_with_the_baseline_as_evidence(self):
+        for number in (124, 125):
+            record = run(number)
+            self.assertEqual(record['outcome'], 'not_affected')
+            self.assertEqual(record['resolution']['baseline'], {
+                'tool': disposition.RESOLVER, 'overrides': False, 'artifacts': 453,
+                'sha256': disposition.hashlib.sha256(listing().encode()).hexdigest()})
+        # Order and the JPMS module names do not count, as in the cross-check.
+        lines = listing().split('\n')
+        body = [line for line in lines if line.startswith('   ')]
+        reordered = '\n'.join(lines[:lines.index(body[0])] + sorted(re.sub(' -- module .*', '', line) for line in body)
+                              + lines[lines.index(body[-1]) + 1:])
+        self.assertEqual(run(124, baseline=reordered)['outcome'], 'not_affected')
+
+    def test_a_baseline_that_resolved_other_artifacts_is_drift(self):
+        text = tiny('org.apache.commons:commons-text:jar:1.10.0:compile', 'org.yaml:snakeyaml:jar:2.6:test')
+        issue = '> rest-villains: CVE-2099-0002 high, package org.yaml:snakeyaml@2.5, fixed in 2.7.\n'
+        self.assertEqual(run(issue, text)['outcome'], 'affected')
+        cases = {
+            # An absence-activated profile declares the dependency in every normal build only.
+            'missing-from-the-run': (tiny('org.apache.commons:commons-text:jar:1.10.0:compile'), text),
+            # A pom property narrowed the plain goal.
+            'missing-from-the-baseline': (text, tiny('org.apache.commons:commons-text:jar:1.10.0:compile')),
+            # A value-activated profile pinned another version in the run only.
+            'version': (tiny('org.apache.commons:commons-text:jar:1.10.0:compile', 'org.yaml:snakeyaml:jar:2.7:test'), text),
+            'scope': (text, text.replace(':2.6:test', ':2.6:compile')),
+            'classifier': (text, text.replace('snakeyaml:jar:2.6', 'snakeyaml:jar:android:2.6')),
+            'type': (text, text.replace('snakeyaml:jar:2.6', 'snakeyaml:pom:2.6')),
+            'duplicate': (text, text + '   org.yaml:snakeyaml:jar:2.6:test\n'),
+            'not-a-listing': (text, 'not a listing\n'),
+            'header-only': (text, disposition.LIST_HEADER + '\n'),
+        }
+        for name, (decided, baseline) in cases.items():
+            with self.subTest(name):
+                self.assertDrift(run(issue, decided, baseline=baseline))
+
+    def test_a_missing_or_oversized_baseline_is_never_decided(self):
+        self.assertEqual(run(124, baseline='')['reason'], 'resolution-failed')
+        advisory, source = disposition.parse_advisory(body(124))
+        record = disposition.decide(advisory, source, listing(), repository=REPO, revision=SHA, module='rest-villains',
+                                    unchecked=[], tree=tree(), effective_pom=effective_pom(), baseline=None)
+        self.assertEqual(record['reason'], 'resolution-too-large')
+        # The listing's own checks come first: a cut-off listing is never reported as drift.
+        self.assertEqual(run(124, tree_text='', baseline='')['reason'], 'resolution-incomplete')
+
+    def test_the_cli_requires_the_baseline(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
+            args = ('--issue', str(FIXTURES / 'issue-124.md'), '--dependency-list', str(FIXTURES / 'rest-villains-cc84539e.list'),
+                    '--module', 'rest-villains', '--repository', REPO, '--revision', SHA, '--timestamp', TIME,
+                    '--out', directory + '/out')
+            with self.assertRaises(SystemExit) as caught:
+                CommandLineTests.cli(self, 'decide', '--no-baseline', *args)
+            self.assertEqual(caught.exception.code, 2)
+            big = Path(directory) / 'big.list'
+            big.write_text(listing() * 60)
+            drift = Path(directory) / 'drift.list'
+            drift.write_text(listing().replace('commons-text:jar:1.15.0', 'commons-text:jar:1.14.0', 1))
+            for path, reason in ((Path(directory) / 'missing.list', 'resolution-failed'), (big, 'resolution-too-large'),
+                                 (drift, 'resolution-drift'), (FIXTURES / 'rest-villains-cc84539e.list', None)):
+                code, out, _ = CommandLineTests.cli(self, 'decide', '--baseline-list', str(path), *args)
                 self.assertEqual((code, json.loads(out)['reason']), (0, reason), path.name)
 
 
