@@ -811,7 +811,11 @@ characters); the advisory must name the `module` parameter.
 
 1. The egress gate runs, then the `maven` step runs
    `maven-help-plugin:3.6.0:effective-pom`, `maven-dependency-plugin:3.8.1:list`
-   and `:tree` in the module, with `-N`. Every goal parameter a pom property
+   and `:tree` in the module in one Maven run, with `-N`. One run builds the
+   project model once, so the three goals share one set of active profiles
+   (separate runs could activate a profile differently, by a property or a
+   file, and hide its configuration from the effective POM); list and tree
+   append to one file, which the step splits byte for byte. Every goal parameter a pom property
    could set is given on the command line, which wins over properties: at its
    default or empty, and the tree's `scope` as `test`, the widest filter
    (`maven-plugin-parameters.json` in the disposition fixtures lists them from
@@ -822,14 +826,13 @@ characters); the advisory must name the `module` parameter.
    - **One module per run.** A `pom.xml` that declares `<modules>` or
      `<subprojects>` (anywhere, even in a profile or a comment) is refused,
      and each goal's log must show it ran for exactly one project.
-   - **Atomic write.** Each goal writes to a temporary name. Only after all
-     three exited 0 are the files renamed, and a sentinel with the three
-     SHA-256 digests is written last.
+   - **Atomic write.** The outputs go to temporary names. Only after Maven
+     exited 0 are the files renamed, and a sentinel with the three SHA-256
+     digests is written last.
    - **Missing, empty or partial.** A goal that exits 0 without writing its
      file, or writes an empty one, fails the step (exit 3).
-   - **Bounds.** 600 seconds for the effective-pom goal, 900 for the list
-     goal and 600 for the tree goal (exit 124 or 137), and 4 MiB of log per
-     goal (exit 141).
+   - **Bounds.** 1800 seconds for the Maven run (exit 124 or 137), and 4 MiB
+     of log (exit 141).
    - **`.mvn`.** Every token of the root `.mvn/maven.config` and
      `.mvn/jvm.config` is checked against an allowlist (batch mode,
      transfer-progress, error and version output, thread counts; heap,
@@ -842,7 +845,7 @@ characters); the advisory must name the `module` parameter.
    `tools/vuln_disposition.py` embedded byte for byte (a test keeps the copy
    identical). It hands the check the listing, the tree and the effective POM
    only when the maven step exited 0 and the sentinel names their exact
-   digests. The check then refuses:
+   digests, computed over each whole file even when it is over its bound. The check then refuses:
    - a missing or empty listing or effective POM (`resolution-failed`);
    - a listing without its final newline, or a tree of the same run that
      resolved other artifacts (`resolution-incomplete`). The tree is the

@@ -5,14 +5,15 @@
 # check tools/vuln_disposition.py, embedded byte for byte (a test keeps the copy
 # identical); the issue body names the advisory.
 #
-# - maven: maven-help-plugin 3.6.0 effective-pom, then maven-dependency-plugin
-#   3.8.1 list and tree, for exactly the module parameter (-N, never an
-#   aggregator: a pom that declares modules is refused), through the
+# - maven: one Maven run of maven-help-plugin 3.6.0 effective-pom, then
+#   maven-dependency-plugin 3.8.1 list and tree (one project model, so one set
+#   of active profiles for the three), for exactly the module parameter (-N,
+#   never an aggregator: a pom that declares modules is refused), through the
 #   repository manager into a private local repository, with the shared cache
 #   only as a read-only tail. Every goal parameter a pom property could set is
-#   given on the command line, which wins. Each goal writes to a temporary
-#   name; only after all three exited 0 and each ran for exactly one project
-#   are they renamed, and a sentinel with the three SHA-256 digests is written
+#   given on the command line, which wins. The outputs go to temporary names;
+#   only after Maven exited 0 and each goal ran for exactly one project are
+#   they renamed, and a sentinel with the three SHA-256 digests is written
 #   last. Every narrowing switch the root .mvn could add is refused:
 #   maven.config and jvm.config tokens are an allowlist and extensions.xml is
 #   not accepted. The step's exit code is the resolver's (2: refused input,
@@ -190,13 +191,9 @@ spec:
           value: $(workspaces.maven-settings.path)/settings.xml
         - name: LISTING
           value: /listing
-        # Time bounds of the effective-pom, list and tree goals, in seconds.
-        - name: EFFECTIVE_POM_TIMEOUT
-          value: "600"
-        - name: LIST_TIMEOUT
-          value: "900"
-        - name: TREE_TIMEOUT
-          value: "600"
+        # Time bound of the one Maven run (effective-pom, list and tree), in seconds.
+        - name: RESOLVE_TIMEOUT
+          value: "1800"
       volumeMounts:
         - name: listing
           mountPath: /listing
@@ -213,7 +210,7 @@ spec:
         "*) return 1;; esac; printf '%s' "$1" | grep -Eqx -e "$2"; }
         rm -f -- "$LISTING/dependency-list.txt" "$LISTING/dependency-tree.txt" "$LISTING/effective-pom.xml" \
           "$LISTING/complete" "$LISTING/.list.partial" "$LISTING/.tree.partial" "$LISTING/.effective-pom.partial" \
-          "$LISTING/.complete.partial"
+          "$LISTING/.listing.partial" "$LISTING/.complete.partial"
         case "$MODULE" in
           .) ;;
           *) matches "$MODULE" '[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*' || refuse 'module must be a relative directory'
@@ -317,53 +314,69 @@ spec:
         # is only a read-only tail. UTF-8 output whatever the pom says.
         common=(-B -ntp -N -s "$MAVEN_SETTINGS_FILE" "-Dmaven.repo.local=$HOME/repository"
                 "-Dmaven.repo.local.tail=$CACHE/repository" -Dmaven.repo.local.tail.ignoreAvailability=true
-                -DoutputEncoding=UTF-8 -DappendOutput=false "-Dmaven.multiModuleProjectDirectory=$SOURCE")
+                -DoutputEncoding=UTF-8 "-Dmaven.multiModuleProjectDirectory=$SOURCE")
         mkdir -p /tmp/disposition
         cd "$dir"
-        # One goal, bounded in time and in log size; its exit code, or the
-        # time bound's (124, 137), or 141 when the log exceeded 4 MiB. mojo is
-        # the goal as Maven logs it (prefix:version:goal, a regular expression).
-        goal() {
-          local name="$1" limit="$2" mojo="$3" code=0
-          shift 3
-          timeout -k 30 "$limit" mvn "${common[@]}" "$@" 2>&1 | head -c 4194304 > "/tmp/disposition/$name.log" || code=$?
-          tail -n 40 "/tmp/disposition/$name.log"
-          if [ "$code" -ne 0 ]; then
-            echo "$name exited with $code" >&2
-            exit "$code"
-          fi
-          # Exactly one project ran the goal: one module, no reactor.
-          [ "$(grep -c -e "^\[INFO\] --- $mojo (default-cli) @ " "/tmp/disposition/$name.log" || true)" = 1 ] \
-            || { echo "$name did not run for exactly one project" >&2; exit 3; }
-        }
         echo "Resolving the dependency listing of module $MODULE through the repository manager"
+        # One Maven run for the three goals: Maven builds the project model,
+        # with its profiles, once, so the effective POM the check reads is the
+        # model list and tree ran with (separate runs could activate a profile
+        # by property or file differently). help writes the effective POM; list
+        # and then tree append to one file (appendOutput), split below.
+        #
         # A pom property named like a plugin parameter sets it as -D would,
         # and the command line wins: every parameter of the three goals that a
         # property can set is given here, at its default or empty (the plugin
         # descriptors' list, tools/fixtures/vulnerability-intake/
         # dependency-disposition/maven-plugin-parameters.json, which a test
-        # compares). A plugin <configuration> wins over -D instead: the check
-        # refuses an effective POM that configures one (resolution-narrowed).
-        goal effective-pom "$EFFECTIVE_POM_TIMEOUT" 'help:3\.6\.0:effective-pom' -Dartifact= -Dverbose=false \
-          "-Doutput=$LISTING/.effective-pom.partial" "$help:effective-pom"
-        goal list "$LIST_TIMEOUT" 'dependency:3\.8\.1:list' -Dclassifier= -Dtype= -DexcludeTransitive=false \
-          -DexcludeReactor=true -DincludeParents=false -DincludeScope= -DexcludeScope= -DincludeGroupIds= \
-          -DexcludeGroupIds= -DincludeArtifactIds= -DexcludeArtifactIds= -DincludeClassifiers= -DexcludeClassifiers= \
-          -DincludeTypes= -DexcludeTypes= -Dmdep.outputScope=true -Dmdep.prependGroupId=false -Dmdep.skip=false \
-          -Dsilent=false -DoutputAbsoluteArtifactFilename=false -Dsort=false -DoverWriteIfNewer=true \
-          -DoverWriteReleases=false -DoverWriteSnapshots=false -DmarkersDirectory=/tmp/disposition/markers \
-          "-DoutputFile=$LISTING/.list.partial" "$dep:list"
-        # The tree's scope cannot be emptied (an empty scope filter keeps
-        # nothing): test is the widest scope filter, and gave a tree identical
-        # byte for byte to no filter at all on rest-villains and a small project.
-        goal tree "$TREE_TIMEOUT" 'dependency:3\.8\.1:tree' -Dincludes= -Dexcludes= -Dscope=test -DoutputType=text \
-          -Dverbose=false -Dtokens=standard -Dskip=false "-DoutputFile=$LISTING/.tree.partial" "$dep:tree"
-        for part in .effective-pom.partial .list.partial .tree.partial; do
+        # compares). The tree's scope cannot be emptied (an empty scope filter
+        # keeps nothing): test is the widest scope filter, and gave a tree
+        # identical byte for byte to no filter at all on rest-villains and a
+        # small project. A plugin <configuration> wins over -D instead: the
+        # check refuses an effective POM that configures one
+        # (resolution-narrowed).
+        code=0
+        timeout -k 30 "$RESOLVE_TIMEOUT" mvn "${common[@]}" \
+          -Dartifact= -Dverbose=false "-Doutput=$LISTING/.effective-pom.partial" \
+          -Dclassifier= -Dtype= -DexcludeTransitive=false -DexcludeReactor=true -DincludeParents=false \
+          -DincludeScope= -DexcludeScope= -DincludeGroupIds= -DexcludeGroupIds= -DincludeArtifactIds= \
+          -DexcludeArtifactIds= -DincludeClassifiers= -DexcludeClassifiers= -DincludeTypes= -DexcludeTypes= \
+          -Dmdep.outputScope=true -Dmdep.prependGroupId=false -Dmdep.skip=false -Dsilent=false \
+          -DoutputAbsoluteArtifactFilename=false -Dsort=false -DoverWriteIfNewer=true -DoverWriteReleases=false \
+          -DoverWriteSnapshots=false -DmarkersDirectory=/tmp/disposition/markers \
+          -Dincludes= -Dexcludes= -Dscope=test -DoutputType=text -Dtokens=standard -Dskip=false \
+          -DappendOutput=true "-DoutputFile=$LISTING/.listing.partial" \
+          "$help:effective-pom" "$dep:list" "$dep:tree" 2>&1 | head -c 4194304 > /tmp/disposition/maven.log || code=$?
+        # Its exit code, or the time bound's (124, 137), or 141 when the log
+        # exceeded 4 MiB.
+        tail -n 40 /tmp/disposition/maven.log
+        if [ "$code" -ne 0 ]; then
+          echo "Maven exited with $code" >&2
+          exit "$code"
+        fi
+        # Exactly one project ran each goal: one module, no reactor.
+        for mojo in 'help:3\.6\.0:effective-pom' 'dependency:3\.8\.1:list' 'dependency:3\.8\.1:tree'; do
+          [ "$(grep -c -e "^\[INFO\] --- $mojo (default-cli) @ " /tmp/disposition/maven.log || true)" = 1 ] \
+            || { echo "${mojo//\\/} did not run for exactly one project" >&2; exit 3; }
+        done
+        for part in .effective-pom.partial .listing.partial; do
           [ -f "$LISTING/$part" ] && [ ! -L "$LISTING/$part" ] && [ -s "$LISTING/$part" ] \
             || { echo "Maven exited 0 without writing $part" >&2; exit 3; }
         done
-        # Atomic hand-over: the final names exist only after every goal exited
-        # 0, and the sentinel with the three digests is written last, so a
+        # Split the appended output, byte for byte (head and tail keep a
+        # missing final newline): the listing is everything before the tree's
+        # project line, the first line after the listing's header that is
+        # neither blank nor indented.
+        combined="$LISTING/.listing.partial"
+        header="$(grep -n -m 1 -x -F 'The following files have been resolved:' "$combined" | cut -d: -f1 || true)"
+        root=
+        [ -z "$header" ] || root="$(awk -v h="$header" 'NR > h && $0 != "" && substr($0, 1, 1) != " " { print NR; exit }' "$combined")"
+        [ -n "$root" ] || { echo "the list and tree outputs cannot be told apart" >&2; exit 3; }
+        head -n "$((root - 1))" "$combined" > "$LISTING/.list.partial"
+        tail -n "+$root" "$combined" > "$LISTING/.tree.partial"
+        rm -f -- "$combined"
+        # Atomic hand-over: the final names exist only after Maven exited 0,
+        # and the sentinel with the three digests is written last, so a
         # listing without a matching sentinel is never decided.
         mv -f -- "$LISTING/.effective-pom.partial" "$LISTING/effective-pom.xml"
         mv -f -- "$LISTING/.list.partial" "$LISTING/dependency-list.txt"
@@ -1579,6 +1592,20 @@ spec:
             with os.fdopen(fd, 'rb') as handle:
                 return handle.read(limit)
 
+        def read_hashed(path, limit):
+            # The first limit bytes, and the SHA-256 of the whole file: a digest
+            # is always compared, even for a file over its bound.
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                raise OSError('not a regular file: ' + path)
+            fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            digest, kept = hashlib.sha256(), b''
+            with os.fdopen(fd, 'rb') as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b''):
+                    digest.update(chunk)
+                    if len(kept) < limit:
+                        kept += chunk[:limit - len(kept)]
+            return kept, digest.hexdigest()
+
         def write(path, data):
             with open(path, 'wb') as handle:
                 handle.write(data)
@@ -1587,9 +1614,9 @@ spec:
 
         def verified():
             # The listing, tree and effective POM as the maven step renamed them,
-            # only when its sentinel names their exact digests. An oversized file
-            # is handed over cut at its bound, which the check records as
-            # resolution-too-large.
+            # only when its sentinel names their exact digests (of the whole
+            # file). An oversized file is handed over cut just past its bound,
+            # which the check records as resolution-too-large.
             sentinel = read(os.path.join(listing, 'complete'), 512).decode('ascii', 'replace')
             match = re.fullmatch('ai-sdlc-dependency-listing v2\nlist ([0-9a-f]{64})\ntree ([0-9a-f]{64})\n'
                                  'pom ([0-9a-f]{64})\n', sentinel)
@@ -1597,8 +1624,8 @@ spec:
                 return None
             files = {}
             for name, digest, bound in (('list', match[1], MAX_LIST), ('tree', match[2], MAX_LIST), ('pom', match[3], MAX_POM)):
-                data = read(os.path.join(listing, FILES[name]), bound + 1)
-                if len(data) <= bound and hashlib.sha256(data).hexdigest() != digest:
+                data, whole = read_hashed(os.path.join(listing, FILES[name]), bound + 1)
+                if whole != digest:
                     return None
                 files[name] = data
             return files
