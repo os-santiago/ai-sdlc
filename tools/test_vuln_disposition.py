@@ -1464,6 +1464,9 @@ class ProfileTests(unittest.TestCase):
             'task dotted': '<property><name>!mdep.skip</name></property>',
             'interpolated': '<property><name>${x}</name></property>', 'no name': '<property><value>x</value></property>',
             'two properties': '<property><name>a</name></property><property><name>b</name></property>',
+            # CodeRabbit: the value is interpolated from the environment, which env -i clears in both runs.
+            'environment value': '<property><name>packaging</name><value>${env.PACKAGING}</value></property>',
+            'system value': '<property><name>!flavour</name><value>${java.version}</value></property>',
             'unknown property child': '<property><name>a</name><other/></property>',
             'packaging (Maven 4)': '<packaging>jar</packaging>', 'condition (Maven 4)': '<condition>true</condition>',
             'activeByDefault not boolean': '<activeByDefault>yes</activeByDefault>',

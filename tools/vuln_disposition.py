@@ -956,7 +956,8 @@ def check_profiles(models, reported, tree):
 
     The task and a default build share no environment: the JDK, the OS, files (user.home), the
     environment variables and the properties the task sets differ. A profile activated by jdk, os,
-    file, an env.* or dotted (system) property, or a property the task passes is therefore refused
+    file, an env.* or dotted (system) property, a property the task passes, or a property value with
+    an expression (${env.X}) is therefore refused
     (resolution-profile-conditional), active or not, in a parent fetched from the repository too
     (the child's effective POM never shows a parent's profiles). Allowed: activeByDefault, and a plain
     undotted property the build passes itself (-Dnative), which neither the task nor a default build
@@ -993,7 +994,9 @@ def check_profiles(models, reported, tree):
                                            'a profile is activated by the build environment')
                     key = _child_text(condition, 'name') or ''
                     plain = key[1:] if key.startswith('!') else key
+                    # A value is interpolated too (${env.X}, ${java.version}): only a literal one.
                     if (not PROFILE_PROPERTY.fullmatch(plain) or plain in TASK_PROPERTIES
+                            or '$' in (_child_text(condition, 'value') or '')
                             or any(_local(c.tag) not in ('name', 'value') for c in condition)):
                         raise ListingError('resolution-profile-conditional',
                                            'a profile is keyed on a property the environment or the task sets')

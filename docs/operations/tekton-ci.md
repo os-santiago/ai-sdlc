@@ -854,7 +854,9 @@ characters); the advisory must name the `module` parameter.
      and locale). Anything else is refused, as is `.mvn/extensions.xml`.
    The step's exit code is the resolver's: 2 for a refused input, 3 for an
    integrity failure, otherwise Maven's or the time bound's.
-2. The `decide` step has no network and runs no repository code. It runs
+2. The `decide` step runs no repository code and opens no connection. The
+   pod's egress label allows the repository manager to every step, so that
+   is a property of the step's code, not of the network policy. It runs
    after the maven step has ended, in the pinned Python image, with
    `tools/vuln_disposition.py` embedded byte for byte (a test keeps the copy
    identical). It hands the check the listing, the tree, the effective POM,
@@ -885,7 +887,11 @@ characters); the advisory must name the `module` parameter.
    Every failure is `undetermined`, never `not_affected`. A disposition holds
    for the default-profile build: a production build with `-P` or with a
    profile's property set is out of scope, and the record lists those
-   profiles (`resolution.profiles`).
+   profiles (`resolution.profiles`). Profiles of imported BOMs and of
+   dependency POMs are neither walked nor listed: Maven evaluates them with
+   the task image's JDK and OS, so one that changes a version by JDK or OS
+   can resolve differently in a production build on another JDK or OS, and
+   `not_affected` then holds only for the task's resolution.
 
    The step writes these under `dependency-disposition/` in the source
    workspace, outside the checkout:
