@@ -306,7 +306,7 @@ refuses on it, so they never disagree about what "busy" means:
 | `uncertainEffects` | merge and publication effects begun and neither acknowledged nor known unsent |
 | `externalReviewRounds` | external review rounds still `planned` |
 | `externalReviewReplies` | external review replies or resolutions in `intent` |
-| `feedbackIntents` | stop, admission and readiness feedback comments in `intent`, or `pending` and younger than their pending age (`store.StopFeedbackPendingAge`, `store.AdmissionFeedbackPendingAge`, `store.ReadinessFeedbackPendingAge`): an older pending comment is only ever superseded, so a sender that is turned off holds a drain at most that long |
+| `feedbackIntents` | stop comments, superseding notes, admission and readiness feedback comments in `intent` and younger than their intent age (`store.StopFeedbackIntentAge`, `store.AdmissionFeedbackIntentAge`, `store.ReadinessFeedbackIntentAge`, 10 minutes each), or `pending` and younger than their pending age (`store.StopFeedbackPendingAge`, `store.AdmissionFeedbackPendingAge`, `store.ReadinessFeedbackPendingAge`). An older pending comment is only ever superseded and an older intent is only ever recorded `uncertain`, so a sender that is turned off or gone holds a drain at most that long (see [feedback intent age](#feedback-intent-age)) |
 | `verificationHandoffs` | verification handoffs `sent` with no verification request yet, while the generation is unexpired (a request can still appear) |
 | `pendingHandoffs` | unexpired results a stage reconciler can still hand on: a captured candidate with no verification handoff, a passed verification with no review, a passed review of a running work item with no publication handoff, a publication handoff with no publication request yet |
 | `cleanups` | ended generations, verifications and reviews whose pods and configuration are still to be cleaned up (`pending`); a failed or built build that holds a slot with no build cleanup (`NextBuildRecovery`); a sent deployment browser pod with no evidence and no browser cleanup (`NextBrowserCleanup`) |
@@ -316,6 +316,35 @@ refuses on it, so they never disagree about what "busy" means:
 
 Every class but `awaitingMerge` is work in flight. The report holds counts
 only: no payload, identifier, branch or pull request number.
+
+#### Feedback intent age
+
+One rule decides how old a feedback intent may be and still count as work in
+flight (issue #1756): a stop comment or superseding note send in `intent`
+counts while it started less than `store.StopFeedbackIntentAge` ago, an
+admission feedback send less than `store.AdmissionFeedbackIntentAge` ago and a
+readiness feedback send less than `store.ReadinessFeedbackIntentAge` ago (10
+minutes each). An intent that has reached its age no longer counts. That is
+the same instant its release manager sweep records it `uncertain`, and the
+same bound the configuration upgrade fence applies.
+
+The age is applied in the quiescence definition, not by having the disconnect
+age the rows, for three reasons:
+
+- **Safety.** A send runs inside its sender's 30-second step context, and the
+  forge client times out sooner. After 10 minutes, no forge request of that
+  send can still be in flight. Whether the comment was posted is unknown for
+  good, which is what `uncertain` records. An intent is never handed to a
+  sender again (only `pending` rows begin a send), so a stale intent can
+  produce no further effect.
+- **Liveness.** The drain polls this same read-only report before any
+  disconnect runs. If only `store.DisconnectRepository` aged the rows, a drain
+  would wait forever once the release manager is gone or its feedback option
+  is off (`Sender.Step` returns before its sweep).
+- **Ownership.** The feedback journals stay written by the release manager's
+  sweep alone. The drain, the disconnect and any later unbind only read the
+  rule. A stale row stays in `intent` until a release manager for that
+  repository sweeps it.
 
 The repair readers (`store.NextRepairFeedback`, `store.NextVerificationRefusal`)
 and the rejected-stop readers (`store.NextRejectedStop`,
@@ -398,7 +427,9 @@ It refuses, and changes nothing:
   while the repository is not quiescent by the definition above, read after
   the queued generations are stopped and the stale intents recorded.
   Publications awaiting merge do not refuse a disconnect: their work items
-  are failed with the rest.
+  are failed with the rest. Feedback intents that have reached their intent
+  age do not refuse it either ([feedback intent age](#feedback-intent-age)),
+  and the disconnect leaves them in `intent`.
 
 The check and the disconnect are atomic against concurrent writers, by two
 mechanisms:

@@ -131,7 +131,10 @@ func (db *DB) RecordRepositoryConnection(ctx context.Context, c RepositoryConnec
 //     (RepositoryQuiescence.Busy) that the drain polls, read after the
 //     queued generations are stopped and the stale intents recorded.
 //     Publications awaiting merge do not refuse it: their work items are
-//     failed with the rest.
+//     failed with the rest. Neither do stop, note, admission or readiness
+//     feedback intents older than their intent age: by the feedback intent
+//     age rule (repositoryQuiescenceQuery, issue #1756) they are no work in
+//     flight, and they stay in intent for the release manager's sweep.
 //
 // Before it reads anything it locks every table the quiescence definition
 // reads in SHARE mode (repositoryQuiescenceTables). A writer at READ
