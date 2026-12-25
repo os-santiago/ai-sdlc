@@ -41,9 +41,10 @@ const AdmissionFeedbackPerIssue = 5
 // seconds, so the sweep never races a live write.
 const AdmissionFeedbackIntentAge = 10 * time.Minute
 
-// FeedbackSendWindow is the time a feedback send keeps after its write fence
-// passes: a forge comment write times out well within it (the writer's client
-// allows 15 seconds). A write fence, and a release of an intent back to
+// FeedbackSendWindow is the time a send keeps after its write fence passes:
+// one forge write times out well within it (the feedback writer's client
+// allows 15 seconds, the merge writer's 25 seconds, plus at most 5 seconds to
+// record the outcome). A write fence, and a release of an intent back to
 // pending, admit an intent only while it is younger than its intent age less
 // this window (feedbackSendable). So an intent that passed its fence is still
 // counted by repository quiescence until its forge write has ended, and an
