@@ -2,6 +2,7 @@ package flowconsole
 
 import (
 	"maps"
+	"regexp"
 	"sync"
 	"time"
 
@@ -26,6 +27,21 @@ type Status struct {
 	ObservedAt time.Time `json:"observedAt,omitempty"`
 	Truncated  bool      `json:"truncated,omitempty"`
 	Window     string    `json:"window,omitempty"`
+	// BoundRepository is the repository the installation serves (issue
+	// #1757), as the chart passes it: the authority policy's repository, or
+	// empty when the installation is unbound. The page shows an empty one
+	// in journal mode as "no bound repository". The console scopes nothing
+	// by it (#1647).
+	BoundRepository string `json:"boundRepository,omitempty"`
+}
+
+// boundRepository is the repository grammar the store admits.
+var boundRepository = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+
+// ValidBoundRepository reports whether raw is empty (no bound repository)
+// or one owner/name repository.
+func ValidBoundRepository(raw string) bool {
+	return raw == "" || boundRepository.MatchString(raw)
 }
 
 // ProblemConnecting is the status problem while the console has not yet
@@ -43,6 +59,7 @@ type Hub struct {
 	cursor      uint64
 	seen        map[string]time.Time
 	status      Status
+	bound       string // Status.BoundRepository, kept across SetStatus
 	partial     bool
 	evicted     uint64 // highest cursor dropped by the capacity bound
 	subscribers map[chan struct{}]struct{}
@@ -215,10 +232,25 @@ func (h *Hub) Forget(cutoff time.Time, current map[string]bool) {
 	}
 }
 
+// SetBoundRepository sets the repository every later status names
+// (Status.BoundRepository) and wakes subscribers when it changes. The
+// source's own status updates never change it.
+func (h *Hub) SetBoundRepository(repository string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.bound = repository
+	if h.status.BoundRepository != repository {
+		h.status.BoundRepository = repository
+		h.notify()
+	}
+}
+
 // SetStatus records the source state and wakes subscribers when it changes.
+// The bound repository is the hub's (SetBoundRepository), whatever s names.
 func (h *Hub) SetStatus(s Status) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	s.BoundRepository = h.bound
 	changed := s.Healthy != h.status.Healthy || s.Problem != h.status.Problem || s.Truncated != h.status.Truncated
 	h.status = s
 	if changed {

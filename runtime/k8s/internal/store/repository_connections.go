@@ -13,10 +13,13 @@ import (
 // audit record of an installation connecting to and disconnecting from a
 // repository, and the disconnect that ends a departing repository's work.
 
-// Repository connection states.
+// Repository connection states. RepositoryUnbound (migration 0099, issue
+// #1757) records that the installation left c.Repository without binding
+// another one: it serves no repository until the next connection record.
 const (
 	RepositoryConnected    = "connected"
 	RepositoryDisconnected = "disconnected"
+	RepositoryUnbound      = "unbound"
 )
 
 // RepositoryDisconnectedStop is the stop reason of a queued generation whose
@@ -33,8 +36,14 @@ var ErrRepositoryBusy = errors.New("repository has work in flight")
 
 // ErrRepositoryServed refuses a disconnect of the repository the
 // installation serves: the rotation rebinds to another repository first, and
-// records that connection, before it disconnects the departing one.
-var ErrRepositoryServed = errors.New("repository is the one the installation serves; rebind first")
+// records that connection, before it disconnects the departing one; a
+// disconnect-only operation unbinds it instead (UnbindRepository).
+var ErrRepositoryServed = errors.New("repository is the one the installation serves; rebind or unbind first")
+
+// ErrRepositoryNotBound refuses an unbind of a repository the installation
+// is not bound to: the newest connection record in state connected or
+// unbound must be a connected record naming it (UnbindRepository).
+var ErrRepositoryNotBound = errors.New("repository is not the one the installation is bound to")
 
 // RepositoryConnection is one connection change: the repository, the binding
 // it names (public SHA-256 digests of the signed authority policy, the
@@ -122,10 +131,13 @@ func (db *DB) RecordRepositoryConnection(ctx context.Context, c RepositoryConnec
 //     branch deletions stay as history.
 //
 // It refuses, changing nothing:
-//   - with ErrRepositoryServed unless the newest connection record names
-//     another repository: "rebind first" is enforced from the audit record,
-//     which the rotation writes once the rebind to that repository is
-//     observed. An installation with no connection record is refused too;
+//   - with ErrRepositoryServed while the installation serves c.Repository:
+//     the newest connection record in state connected or unbound is a
+//     connected record naming it. "Rebind first" (or unbind first,
+//     UnbindRepository) is enforced from the audit record, which the
+//     rotation writes once the rebind to another repository is observed. An
+//     installation with no such record is refused too. After an unbind the
+//     installation serves no repository, so any repository disconnects;
 //   - with a RepositoryBusyError (ErrRepositoryBusy) while the repository
 //     has work in flight by the one quiescence definition
 //     (RepositoryQuiescence.Busy) that the drain polls, read after the
@@ -141,11 +153,72 @@ func (db *DB) RecordRepositoryConnection(ctx context.Context, c RepositoryConnec
 // a writer that starts later waits until the disconnect commits. A writer
 // that read before the disconnect and writes after it commits is not
 // stopped by the lock: the served refusal covers it, because the
-// installation was rebound away first and every stage selector is bound to
-// the current policy. Rows of every other repository are untouched; their
-// writers only wait, for up to the lock timeout, so a disconnect belongs
-// after the intake is paused and the drain is done.
+// installation was rebound away (or unbound) first and every stage selector
+// is bound to the current policy. Rows of every other repository are
+// untouched; their writers only wait, for up to the lock timeout, so a
+// disconnect belongs after the intake is paused and the drain is done.
 func (db *DB) DisconnectRepository(ctx context.Context, c RepositoryConnection) (RepositoryDisconnect, error) {
+	return db.endRepository(ctx, c, RepositoryDisconnected, func(newest servedRecord) error {
+		if !newest.found || (newest.state == RepositoryConnected && newest.repository == c.Repository) {
+			return ErrRepositoryServed
+		}
+		return nil
+	})
+}
+
+// UnbindRepository leaves the installation bound to no repository (issue
+// #1757): it ends c.Repository's work exactly as DisconnectRepository does,
+// in one maintenance transaction under the same table locks and quiescence
+// check, and records one RepositoryUnbound row naming the repository and the
+// binding c names (the frozen policy revision the installation keeps).
+//
+// It replaces "rebind first" for this one case: it refuses with
+// ErrRepositoryNotBound, changing nothing, unless the newest connection
+// record in state connected or unbound is a connected record naming
+// c.Repository. So only the repository the installation is bound to is
+// unbound, at most once until the next connection record, and an
+// installation with no connection record is refused. It refuses with a
+// RepositoryBusyError (ErrRepositoryBusy) as DisconnectRepository does.
+//
+// The record is the second barrier. The first is the runtime itself: the
+// caller freezes the policy and scales the intake and every delivery
+// Deployment to zero (chart value runtime.unbound), and waits for their pods
+// to terminate, before it unbinds, so no writer of the repository is left
+// to race the record; a writer that read before and writes after the record
+// is stopped by the frozen policy every stage checks.
+func (db *DB) UnbindRepository(ctx context.Context, c RepositoryConnection) (RepositoryDisconnect, error) {
+	return db.endRepository(ctx, c, RepositoryUnbound, func(newest servedRecord) error {
+		if !newest.found || newest.state != RepositoryConnected || newest.repository != c.Repository {
+			return ErrRepositoryNotBound
+		}
+		return nil
+	})
+}
+
+// servedRecord is the newest connection record in state connected or
+// unbound: what the installation serves (a connected repository) or that it
+// serves none (unbound). found is false when no such record exists.
+type servedRecord struct {
+	found             bool
+	repository, state string
+}
+
+func newestServedRecord(ctx context.Context, tx *sql.Tx) (servedRecord, error) {
+	var out servedRecord
+	switch err := tx.QueryRowContext(ctx, `SELECT repository,state FROM public.repository_connections WHERE state IN ('connected','unbound') ORDER BY at DESC,id DESC LIMIT 1`).Scan(&out.repository, &out.state); {
+	case err == sql.ErrNoRows:
+		return servedRecord{}, nil
+	case err != nil:
+		return servedRecord{}, ErrRepositoryConnection
+	}
+	out.found = true
+	return out, nil
+}
+
+// endRepository is DisconnectRepository's and UnbindRepository's one
+// transaction: lock, admit (from the newest served record), stop, check
+// quiescence, drop strandings and record state.
+func (db *DB) endRepository(ctx context.Context, c RepositoryConnection, state string, admit func(servedRecord) error) (RepositoryDisconnect, error) {
 	if !c.valid() {
 		return RepositoryDisconnect{}, ErrRepositoryConnection
 	}
@@ -168,14 +241,13 @@ func (db *DB) DisconnectRepository(ctx context.Context, c RepositoryConnection) 
 		if _, err := tx.ExecContext(ctx, `LOCK TABLE `+strings.Join(repositoryQuiescenceTables, ",")+` IN SHARE MODE`); err != nil {
 			return ErrRepositoryConnection
 		}
-		var served sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT repository FROM public.repository_connections WHERE state='connected' ORDER BY at DESC,id LIMIT 1`).Scan(&served); err != nil && err != sql.ErrNoRows {
-			return ErrRepositoryConnection
+		newest, err := newestServedRecord(ctx, tx)
+		if err != nil {
+			return err
 		}
-		if !served.Valid || served.String == c.Repository {
-			return ErrRepositoryServed
+		if err := admit(newest); err != nil {
+			return err
 		}
-		var err error
 		// Stopping the queued generations first locks them: a worker's claim
 		// waits for this transaction and then finds them stopped.
 		if out.Executions, err = count(`UPDATE public.execution_requests SET state='stopped',stop_reason='` + RepositoryDisconnectedStop + `',updated_at=clock_timestamp()
@@ -200,7 +272,7 @@ func (db *DB) DisconnectRepository(ctx context.Context, c RepositoryConnection) 
 		if out.Strandings, err = count(`DELETE FROM public.merge_strandings WHERE repository=$1 AND state='stranded'`); err != nil {
 			return err
 		}
-		return insertRepositoryConnection(ctx, tx, c, RepositoryDisconnected)
+		return insertRepositoryConnection(ctx, tx, c, state)
 	})
 	var busy RepositoryBusyError
 	if errors.As(err, &busy) {
@@ -208,6 +280,9 @@ func (db *DB) DisconnectRepository(ctx context.Context, c RepositoryConnection) 
 	}
 	if errors.Is(err, ErrRepositoryServed) {
 		return RepositoryDisconnect{}, ErrRepositoryServed
+	}
+	if errors.Is(err, ErrRepositoryNotBound) {
+		return RepositoryDisconnect{}, ErrRepositoryNotBound
 	}
 	if err != nil {
 		return RepositoryDisconnect{}, ErrRepositoryConnection

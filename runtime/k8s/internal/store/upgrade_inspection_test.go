@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 95)
+	db, name, source := upgradeFenceFixture(t, 96)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0097_stop_feedback_supersede.sql" {
+	if last != "0099_repository_connection_unbound.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -293,7 +293,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regclass('public.execution_engine_metrics') IS NOT NULL
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_engine_metrics_reason_check') LIKE '%stopped-before-exit%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_failures_model_stop_check') LIKE '%gateway%'
- AND NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='public.stop_feedback'::regclass AND attname='note_state' AND NOT attisdropped)`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='public.stop_feedback'::regclass AND attname='note_state' AND NOT attisdropped)
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='repository_connections_state_check') NOT LIKE '%unbound%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

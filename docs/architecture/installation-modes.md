@@ -862,6 +862,25 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   rotation and of a restore, a canary sentinel that never reaches an output, argument or state file, and the plan's
   determinism. The migrator's two commands run against a real database in
   `runtime/k8s/components/migrator/cmd/repository_disconnect_test.go`; the live A→B→A run is #1645.
+- **Unbound primitives (#1757, stage S4):** the building blocks of a disconnect-only operation, which leaves the
+  installation bound to no repository. No installer command creates this state yet: the gate that keeps a plain
+  installer run from undoing it is S5, and `repository disconnect` itself is S6. The primitives are:
+  - `repository_connections.state` admits `unbound` (migration `0099_repository_connection_unbound.sql`, a
+    relaxation the configuration fence admits).
+  - `store.UnbindRepository` does everything `DisconnectRepository` does in the same maintenance transaction
+    (lock the quiescence tables, stop queued work, fail work items, age stale intents, check quiescence, drop
+    strandings), then records one `unbound` row that names the repository and the frozen policy revision. It is
+    refused unless the newest `connected`/`unbound` record is a `connected` record naming that repository. It
+    replaces "rebind first" for this one case. `DisconnectRepository` reads the same newest record, so once an
+    installation is unbound it serves no repository and any repository can be disconnected.
+  - The migrator command `unbind-repository` takes the same input as `disconnect-repository` and requires a frozen
+    policy. Its refusals end with `: not-frozen`, `: not-bound` or `: busy`. `inspect-repository-binding` also
+    reports the installation-wide `bound`.
+  - The chart value `runtime.unbound` (default `false`) requires the inner policy, and with build the outer policy,
+    to be frozen; otherwise rendering fails. It renders the intake, every delivery Deployment and the delivery
+    controller with 0 replicas. PostgreSQL, the flow console and the shared dependency proxy and repository
+    manager keep running. The flow console receives `AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY` (the policy's
+    repository, or empty when unbound) and shows "no bound repository" when it is empty.
 
 ---
 

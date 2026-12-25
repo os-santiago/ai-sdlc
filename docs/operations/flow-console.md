@@ -1645,6 +1645,12 @@ verification looked like a 6-second step (see
   `model-provider` or `export`) are not in the journal and are not shown.
 - Pauses that are installation settings (`runtime.paused`, an intake pause or
   a policy freeze) are not journal rows and are not shown as events.
+- The status line names an unbound installation (issue #1757). The chart
+  passes `AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY` (`-bound-repository`): the
+  authority policy's repository, or empty when `runtime.unbound` is set. In
+  journal mode an empty value is shown as "no bound repository". The status
+  carries it as `boundRepository`. The console does not filter or scope
+  anything by it; that is #1647.
 - Repair, build, provenance, promotion and deployment stages are not derived
   yet; their journals can be added to the contract as new stages.
 - Tool runs show state and run time only: the tool kind, its target module

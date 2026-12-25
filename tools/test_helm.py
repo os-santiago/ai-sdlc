@@ -2046,4 +2046,114 @@ class StorageChartTests(unittest.TestCase):
                 self.assertNotEqual(tests.render(*args).returncode, 0)
 
 
+
+class UnboundChartTests(unittest.TestCase):
+    """runtime.unbound (issue #1757, S4): the disconnect-only end state."""
+
+    @staticmethod
+    def frozen(values):
+        values = copy.deepcopy(values)
+        inner = dict(json.loads(values['authority']['policyJSON']), freeze=True)
+        values['authority']['policyJSON'] = json.dumps(inner)
+        if values.get('build', {}).get('enabled'):
+            outer = dict(json.loads(values['build']['outerPolicyJSON']), freeze=True)
+            values['build']['outerPolicyJSON'] = json.dumps(outer)
+            installed = json.loads(values['build']['configJSON'])
+            installed.update(inner=inner, outer=outer)
+            values['build']['configJSON'] = json.dumps(installed)
+        return values
+
+    def docs(self, values, unbound):
+        values = dict(copy.deepcopy(values), runtime=dict(values['runtime'], unbound=unbound))
+        rendered = ChartTests().render_build(values)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        return [d for d in yaml.safe_load_all(rendered.stdout) if d]
+
+    @staticmethod
+    def replicas(docs):
+        return {d['metadata']['name']: d['spec']['replicas'] for d in docs if d['kind'] in ('Deployment', 'StatefulSet')}
+
+    @staticmethod
+    def bound_repository(docs):
+        console = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-flow-console')
+        env = console['spec']['template']['spec']['containers'][0]['env']
+        return next(e['value'] for e in env if e['name'] == 'AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY')
+
+    def test_unbound_scales_intake_and_delivery_to_zero_and_keeps_postgres_and_console(self):
+        values = self.frozen(dict(ChartTests().build_values(), console={'enabled': True}))
+        bound, unbound = self.docs(values, False), self.docs(values, True)
+        before, after = self.replicas(bound), self.replicas(unbound)
+        kept = {'ai-sdlc-flow-console', 'ai-sdlc-postgres'}
+        self.assertTrue(kept <= set(after), sorted(after))
+        self.assertIn('ai-sdlc-intake', after)
+        self.assertIn('ai-sdlc-build-controller', after)
+        self.assertEqual(set(before), set(after))
+        self.assertTrue(all(n == 1 for n in before.values()), before)
+        self.assertEqual({name: n for name, n in after.items() if name not in kept}, {name: 0 for name in after if name not in kept})
+        self.assertEqual({name: after[name] for name in kept}, {name: 1 for name in kept})
+        # Only the replica counts and the console's bound repository differ.
+        self.assertEqual(self.bound_repository(bound), 'os-santiago/saferus')
+        self.assertEqual(self.bound_repository(unbound), '')
+        def strip(docs):
+            docs = copy.deepcopy(docs)
+            for d in docs:
+                if d['kind'] in ('Deployment', 'StatefulSet'):
+                    d['spec'].pop('replicas')
+                if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-flow-console':
+                    for e in d['spec']['template']['spec']['containers'][0]['env']:
+                        if e['name'] == 'AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY':
+                            e['value'] = None
+            return docs
+        self.assertEqual(strip(bound), strip(unbound))
+
+    def test_unbound_scales_the_delivery_controller_to_zero(self):
+        import test_delivery_registry_install as registry
+        values = self.frozen(registry.ChartTests().values({'apiServerCIDRs': ['192.0.2.1/32']}))
+        controller = 'ai-sdlc-delivery-controller'
+        self.assertEqual(self.replicas(self.docs(values, False))[controller], 1)
+        self.assertEqual(self.replicas(self.docs(values, True))[controller], 0)
+        # Without unbound, an unfrozen policy still renders the controller,
+        # as before: only unbound needs the freeze.
+        unfrozen = copy.deepcopy(values)
+        unfrozen['authority']['policyJSON'] = json.dumps(dict(json.loads(values['authority']['policyJSON']), freeze=False))
+        self.assertEqual(self.replicas(self.docs(unfrozen, False))[controller], 1)
+        unfrozen['runtime'] = dict(unfrozen['runtime'], unbound=True)
+        failed = ChartTests().render_build(unfrozen)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('unbound installation requires explicit frozen inner authority', failed.stderr)
+
+    def test_unbound_without_frozen_authority_fails(self):
+        values = self.frozen(dict(ChartTests().build_values(), console={'enabled': True}))
+        for fault in ('inner-unfrozen', 'inner-missing', 'outer-unfrozen'):
+            with self.subTest(fault=fault):
+                broken = copy.deepcopy(values)
+                if fault == 'outer-unfrozen':
+                    broken['build']['outerPolicyJSON'] = json.dumps(dict(json.loads(broken['build']['outerPolicyJSON']), freeze=False))
+                    want = 'unbound installation requires explicit frozen outer authority'
+                else:
+                    inner = json.loads(broken['authority']['policyJSON'])
+                    if fault == 'inner-unfrozen':
+                        inner['freeze'] = False
+                    else:
+                        inner.pop('freeze')
+                    broken['authority']['policyJSON'] = json.dumps(inner)
+                    want = 'unbound installation requires explicit frozen inner authority'
+                broken['runtime'] = dict(broken['runtime'], unbound=True)
+                result = ChartTests().render_build(broken)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(want, result.stderr)
+        # paused keeps its own message.
+        paused = copy.deepcopy(values)
+        paused['authority']['policyJSON'] = json.dumps(dict(json.loads(paused['authority']['policyJSON']), freeze=False))
+        paused['runtime'] = dict(paused['runtime'], paused=True, unbound=True)
+        result = ChartTests().render_build(paused)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('paused installation requires explicit frozen inner authority', result.stderr)
+
+    def test_unbound_is_a_schema_boolean(self):
+        values = self.frozen(ChartTests().build_values())
+        values['runtime'] = dict(values['runtime'], unbound='yes')
+        self.assertNotEqual(ChartTests().render_build(values).returncode, 0)
+
+
 if __name__ == '__main__': unittest.main()

@@ -466,6 +466,31 @@ served`, `repository disconnect denied: busy` and, for anything else,
 the counts of work items failed, executions stopped, strandings dropped and
 intents recorded.
 
+A disconnect-only operation (issue #1757; the installer command is still to
+come) leaves the installation bound to no repository. It freezes the policy,
+renders the chart with `runtime.unbound=true` and waits for the intake and
+delivery pods to terminate. It then records the unbind:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","policyJSON":"...","intakeConfigJSON":"...","actor":"repository-disconnect","reason":"..."}' | migrator unbind-repository
+```
+
+It takes the input `disconnect-repository` takes, and also requires the policy
+to be frozen. It runs `UnbindRepository`, which ends the repository's work
+exactly as `DisconnectRepository` does. It then records one `unbound` row
+that names the repository and the frozen policy revision. Its refusals are:
+
+- `repository unbind denied: not-frozen` when the policy is not frozen;
+- `repository unbind denied: not-bound` when the newest `connected` or
+  `unbound` row is not a `connected` row naming the repository;
+- `repository unbind denied: busy` when work is still in flight;
+- `repository unbind denied` for anything else.
+
+Its report (`ai-sdlc.repository-unbind/v1`) has the disconnect report's
+fields, with state `unbound`. Once the installation is unbound it serves no
+repository, so `disconnect-repository` no longer refuses with `: served`
+until the next connection is recorded.
+
 A restore and `repository status` read a repository's binding without
 changing anything, as the maintenance identity in a read-only transaction:
 
@@ -476,7 +501,11 @@ printf '%s' '{"databaseURL":"<private>","repository":"owner/name","intakeConfigJ
 The report (`ai-sdlc.repository-binding-inspection/v1`) has the
 repository's `stranded` merge strandings by reason, whether its intake
 cursor for that configuration digest exists (and has a watermark), and the
-newest 20 `repository_connections` rows of the installation, newest first.
+newest 20 `repository_connections` rows of the installation, newest first. It
+also reports `bound`, which is installation-wide. It is `false` only when the
+newest `connected` or `unbound` row is an `unbound` row. An installation with
+no such row serves the repository its policy names, so it reports `bound`
+true.
 
 Every connection change is one row in `repository_connections` (migration
 0092): the repository, `connected` or `disconnected`, the authority revision,
