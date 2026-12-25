@@ -90,6 +90,16 @@ func run() error {
 			return errors.New("unexpected repository binding arguments")
 		}
 		return inspectRepositoryBinding(os.Stdin, os.Stdout)
+	case "record-repository-allowlist":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository allowlist arguments")
+		}
+		return recordRepositoryAllowlist(os.Stdin, os.Stdout)
+	case "inspect-repository-allowlist":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository allowlist inspection arguments")
+		}
+		return inspectRepositoryAllowlist(os.Stdin, os.Stdout)
 	case "describe-release-specs":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected release observation arguments")

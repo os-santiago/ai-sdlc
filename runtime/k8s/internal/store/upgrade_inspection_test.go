@@ -155,7 +155,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0099_repository_connection_unbound.sql" {
+	if last != "0098_repository_allowlist.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -294,7 +294,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_engine_metrics_reason_check') LIKE '%stopped-before-exit%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_failures_model_stop_check') LIKE '%gateway%'
  AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='public.stop_feedback'::regclass AND attname='note_state' AND NOT attisdropped)
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='repository_connections_state_check') NOT LIKE '%unbound%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND to_regclass('public.repository_allowlist_revisions') IS NULL
+ AND to_regprocedure('public.repository_allowlist_revision_chain()') IS NULL`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

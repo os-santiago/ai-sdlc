@@ -28,7 +28,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 		t.Fatal(err)
 	}
 	for n := 30; n <= len(catalog); n++ {
-		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations)-len(MergeStrandingMigrations)-len(ReviewFindingMigrations)-len(ModelStopDiagnosticMigrations)-len(RepositoryConnectionMigrations)-len(EngineMetricsMigrations)-len(StopFeedbackNoteMigrations)) {
+		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations)-len(MergeStrandingMigrations)-len(ReviewFindingMigrations)-len(ModelStopDiagnosticMigrations)-len(RepositoryConnectionMigrations)-len(EngineMetricsMigrations)-len(StopFeedbackNoteMigrations)-len(RepositoryAllowlistMigrations)) {
 			t.Fatal("configuration source", n)
 		}
 	}
@@ -463,10 +463,15 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if !slices.Equal(StopFeedbackNoteMigrations, []string{catalog[len(catalog)-2].Filename}) || catalog[len(catalog)-2].Filename != "0097_stop_feedback_supersede.sql" || slices.Contains(RelaxationMigrations, "0097_stop_feedback_supersede.sql") {
 		t.Fatal("stop feedback note migration misclassified")
 	}
-	// 0099 admits the unbound repository connection state (issue #1757): a
-	// relaxation, as 0096 was.
-	if !slices.Contains(RelaxationMigrations, "0099_repository_connection_unbound.sql") || catalog[len(catalog)-1].Filename != "0099_repository_connection_unbound.sql" {
-		t.Fatal("repository connection unbound relaxation misclassified")
+	// 0098 adds the repository allowlist chain (issue #1757): admitted only
+	// by its own reviewed list, never as a relaxation, as 0092 was.
+	for _, list := range [][]string{RelaxationMigrations, RepositoryConnectionMigrations, EngineMetricsMigrations, StopFeedbackNoteMigrations} {
+		if slices.Contains(list, "0098_repository_allowlist.sql") {
+			t.Fatal("repository allowlist migration misclassified")
+		}
+	}
+	if !slices.Equal(RepositoryAllowlistMigrations, []string{catalog[len(catalog)-1].Filename}) || catalog[len(catalog)-1].Filename != "0098_repository_allowlist.sql" {
+		t.Fatal("repository allowlist migration misclassified")
 	}
 	changed := slices.Clone(catalog)
 	changed[len(changed)-1].SHA256 = strings.Repeat("0", 64)
@@ -649,6 +654,11 @@ func configurationFenceAt(t *testing.T, count int) {
 	// it (92); a recorded connection change is history, never in-flight work.
 	if slices.Contains(tables, "repository_connections") != (count >= 92) {
 		t.Fatal("repository connection record fenced by a source without it", count)
+	}
+	// The repository allowlist chain is fenced only by a source that has it
+	// (98); a recorded revision is history, never in-flight work.
+	if slices.Contains(tables, "repository_allowlist_revisions") != (count >= 98) {
+		t.Fatal("repository allowlist chain fenced by a source without it", count)
 	}
 	if count >= 52 {
 		deliveryJournalFenceAt(t, db, source, tables)

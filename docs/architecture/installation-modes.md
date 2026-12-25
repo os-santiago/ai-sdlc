@@ -882,6 +882,47 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
     manager keep running. The flow console receives `AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY` (the policy's
     repository, or empty when unbound) and shows "no bound repository" when it is empty.
 
+### 6.8 Repository allowlist store (#1757 S1)
+
+**Not yet consumed.** This stage adds only the store. `repository allowlist` and phase 0 of every repository
+operation read it from S2 (#1757) on. Until then the built-in default (the current home and the
+`ai-sdlc-eval-*` rule) is the only rule, and an empty store means exactly that default.
+
+- **Store:** migration `0098_repository_allowlist.sql` adds `repository_allowlist_revisions`, an append-only hash
+  chain. Each row is one whole allowlist document with these fields:
+  - `revision`: from 1, without gaps.
+  - `document`: canonical JSON, public, at most 32 KiB.
+  - `digest`: SHA-256 of the document bytes, checked by the database too.
+  - `previous_digest`: the head it replaced; 64 zeros for revision 1.
+  - `actor`: `gh:<login>`.
+  - `reason` and `at`.
+
+  It follows the 0092 pattern: only the maintenance identity reads or writes it, row security is forced, and
+  everything is revoked from PUBLIC. No component policy or grant exists. A trigger makes rows immutable, and a
+  second trigger admits an insert only as the next revision of the current head.
+- **Document** `ai-sdlc.repository-allowlist/v1`: `{clusterUID, entries, version}`, keys sorted, no whitespace
+  (`json.dumps(sort_keys=True, separators=(',', ':'))`).
+  - At most 64 entries, sorted by repository, no repository twice (case-insensitive).
+  - Each entry is `{delivery, manifestSHA256, repository}`. `repository` is an exact `owner/name`; wildcards are
+    refused. `delivery` is `null` or `{environment, optionsSHA256}`.
+  - A document must arrive in its canonical form byte for byte, so one document has exactly one digest.
+- **Migrator commands:** both read the database connection from private stdin.
+  - `record-repository-allowlist` takes `{databaseURL, documentJSON, previousDigest, actor, reason}`. It runs in one
+    maintenance transaction: it validates the whole chain, then compares and swaps on `previousDigest`. Fixed
+    refusals: `: stale-chain` (read the head again) and `: invalid-chain` (stop; nothing is appended).
+  - `inspect-repository-allowlist` takes `{databaseURL}` and is read-only. It reports the validated head
+    document, its digest and the newest 20 revisions. Fixed refusals: `: invalid-chain` and
+    `: maintenance-identity`.
+- **Threat model:** the store stops silent widening. An installer flag or an agent run cannot add a repository
+  without a recorded, attributed revision that changes the head digest. The chain gives tamper evidence, not
+  forgery resistance: an identity that can disable triggers (cluster-admin, the database owner) can rewrite
+  it. The actor, reason and time are attribution and are not covered by the digest. A database restore rolls
+  the allowlist back. Truncating the table returns the installation to the built-in default, so it narrows
+  the allowlist and never widens it.
+- **Tests:** real-database tests are in `runtime/k8s/internal/store/repository_allowlist_test.go` and
+  `runtime/k8s/components/migrator/cmd/repository_allowlist_test.go`. The upgrade fence admits a source
+  without 0098 (`RepositoryAllowlistMigrations`).
+
 ---
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
