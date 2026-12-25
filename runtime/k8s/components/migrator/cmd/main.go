@@ -80,11 +80,26 @@ func run() error {
 			return errors.New("unexpected repository disconnect arguments")
 		}
 		return disconnectRepository(os.Stdin, os.Stdout)
+	case "unbind-repository":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository unbind arguments")
+		}
+		return unbindRepository(os.Stdin, os.Stdout)
 	case "inspect-repository-binding":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected repository binding arguments")
 		}
 		return inspectRepositoryBinding(os.Stdin, os.Stdout)
+	case "record-repository-allowlist":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository allowlist arguments")
+		}
+		return recordRepositoryAllowlist(os.Stdin, os.Stdout)
+	case "inspect-repository-allowlist":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository allowlist inspection arguments")
+		}
+		return inspectRepositoryAllowlist(os.Stdin, os.Stdout)
 	case "describe-release-specs":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected release observation arguments")

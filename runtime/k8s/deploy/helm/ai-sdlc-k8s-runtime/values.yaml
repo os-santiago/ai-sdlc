@@ -36,6 +36,14 @@ runtime:
   # Administrative first-install exclusion; not a workflow pause/cleanup API.
   # Installer must prove no history or owned execution before stopping services.
   paused: false
+  # Disconnect-only end state (issue #1757): no repository is served. The last
+  # policy stays in place and must be frozen (inner, and outer with build);
+  # the intake and every delivery Deployment render 0 replicas, while
+  # PostgreSQL and the flow console keep running. Only the installer's
+  # repository disconnect sets it: it renders unbound=true first, waits until
+  # no intake or delivery pod runs, and only then runs the migrator's
+  # unbind-repository (store.UnbindRepository's precondition).
+  unbound: false
 candidate:
   credentialRevision: ""
   configJSON: ""

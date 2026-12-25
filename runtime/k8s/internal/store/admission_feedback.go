@@ -41,6 +41,23 @@ const AdmissionFeedbackPerIssue = 5
 // seconds, so the sweep never races a live write.
 const AdmissionFeedbackIntentAge = 10 * time.Minute
 
+// FeedbackSendWindow is the time a feedback send keeps after its write fence
+// passes: a forge comment write times out well within it (the writer's client
+// allows 15 seconds). A write fence, and a release of an intent back to
+// pending, admit an intent only while it is younger than its intent age less
+// this window (feedbackSendable). So an intent that passed its fence is still
+// counted by repository quiescence until its forge write has ended, and an
+// intent quiescence stopped counting can never be fenced live or released to
+// be sent again (issue #1756).
+const FeedbackSendWindow = time.Minute
+
+// feedbackSendable is the predicate on column (an intent's start) that every
+// feedback write fence and release applies: the intent started less than its
+// intent age less FeedbackSendWindow ago, by the database clock.
+func feedbackSendable(column string, intentAge time.Duration) string {
+	return column + ">clock_timestamp()-interval '" + seconds(intentAge-FeedbackSendWindow) + "'"
+}
+
 // AdmissionFeedbackPendingAge is how long a pending row may wait to be sent.
 // An older one (for example recorded before the feature was disabled and
 // found again when it is re-enabled) is superseded instead of posted late.
@@ -206,8 +223,8 @@ func (db *DB) BeginAdmissionFeedback(ctx context.Context, repository string) (Ad
 	return f, true, nil
 }
 
-// AdmissionFeedbackLive is the write fence: the row is still in intent and
-// still current. The sender checks it immediately before the forge call.
+// AdmissionFeedbackLive is the write fence: the row is still in intent,
+// started within its send bound (feedbackSendable) and still current. The sender checks it immediately before the forge call.
 func (db *DB) AdmissionFeedbackLive(ctx context.Context, f AdmissionFeedback) (bool, error) {
 	if !f.valid() {
 		return false, ErrAdmissionFeedback
@@ -219,7 +236,7 @@ func (db *DB) AdmissionFeedbackLive(ctx context.Context, f AdmissionFeedback) (b
 	}
 	var live bool
 	if err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM admission_feedback f
- WHERE f.repository=$1 AND f.issue_number=$2 AND f.revision=$3 AND f.state='intent' AND `+admissionFeedbackCurrent+`)`, f.Repository, f.IssueNumber, f.Revision).Scan(&live); err != nil {
+ WHERE f.repository=$1 AND f.issue_number=$2 AND f.revision=$3 AND f.state='intent' AND `+feedbackSendable("f.started_at", AdmissionFeedbackIntentAge)+` AND `+admissionFeedbackCurrent+`)`, f.Repository, f.IssueNumber, f.Revision).Scan(&live); err != nil {
 		return false, ErrAdmissionFeedback
 	}
 	return live, nil

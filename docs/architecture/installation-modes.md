@@ -862,6 +862,69 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   rotation and of a restore, a canary sentinel that never reaches an output, argument or state file, and the plan's
   determinism. The migrator's two commands run against a real database in
   `runtime/k8s/components/migrator/cmd/repository_disconnect_test.go`; the live A→B→A run is #1645.
+- **Unbound primitives (#1757, stage S4):** the building blocks of a disconnect-only operation, which leaves the
+  installation bound to no repository. No installer command creates this state yet: the gate that keeps a plain
+  installer run from undoing it is S5, and `repository disconnect` itself is S6. The primitives are:
+  - `repository_connections.state` admits `unbound` (migration `0099_repository_connection_unbound.sql`, a
+    relaxation the configuration fence admits).
+  - `store.UnbindRepository` does everything `DisconnectRepository` does in the same maintenance transaction
+    (lock the quiescence tables, stop queued work, fail work items, age stale intents, check quiescence, drop
+    strandings), then records one `unbound` row that names the repository and the frozen policy revision. It is
+    refused unless the newest `connected`/`unbound` record is a `connected` record naming that repository. It
+    replaces "rebind first" for this one case. `DisconnectRepository` reads the same newest record, so once an
+    installation is unbound it serves no repository and any repository can be disconnected.
+  - The migrator command `unbind-repository` takes the same input as `disconnect-repository` and requires a frozen
+    policy. Its refusals end with `: not-frozen`, `: not-bound` or `: busy`. `inspect-repository-binding` also
+    reports the installation-wide `bound`.
+  - The chart value `runtime.unbound` (default `false`) requires the inner policy, and with build the outer policy,
+    to be frozen; otherwise rendering fails. It renders the intake, every delivery Deployment and the delivery
+    controller with 0 replicas. PostgreSQL, the flow console and the shared dependency proxy and repository
+    manager keep running. The flow console receives `AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY` (the policy's
+    repository, or empty when unbound) and, only when unbound, `AI_SDLC_FLOW_CONSOLE_UNBOUND=true`. It shows "no
+    bound repository" only on that explicit signal; an empty repository alone (an older chart) shows nothing.
+  - Connection records keep their write order: each insert's `at` is strictly after every recorded row's, under
+    the maintenance advisory lock every writer holds, so a clock step back never hides a newer record.
+
+### 6.8 Repository allowlist store (#1757 S1)
+
+**Not yet consumed.** This stage adds only the store. `repository allowlist` and phase 0 of every repository
+operation read it from S2 (#1757) on. Until then the built-in default (the current home and the
+`ai-sdlc-eval-*` rule) is the only rule, and an empty store means exactly that default.
+
+- **Store:** migration `0098_repository_allowlist.sql` adds `repository_allowlist_revisions`, an append-only hash
+  chain. Each row is one whole allowlist document with these fields:
+  - `revision`: from 1, without gaps.
+  - `document`: canonical JSON, public, at most 32 KiB.
+  - `digest`: SHA-256 of the document bytes, checked by the database too.
+  - `previous_digest`: the head it replaced; 64 zeros for revision 1.
+  - `actor`: `gh:<login>`.
+  - `reason` and `at`.
+
+  It follows the 0092 pattern: only the maintenance identity reads or writes it, row security is forced, and
+  everything is revoked from PUBLIC. No component policy or grant exists. A trigger makes rows immutable, and a
+  second trigger admits an insert only as the next revision of the current head.
+- **Document** `ai-sdlc.repository-allowlist/v1`: `{clusterUID, entries, version}`, keys sorted, no whitespace
+  (`json.dumps(sort_keys=True, separators=(',', ':'))`).
+  - At most 64 entries, sorted by repository, no repository twice (case-insensitive).
+  - Each entry is `{delivery, manifestSHA256, repository}`. `repository` is an exact `owner/name`; wildcards are
+    refused. `delivery` is `null` or `{environment, optionsSHA256}`.
+  - A document must arrive in its canonical form byte for byte, so one document has exactly one digest.
+- **Migrator commands:** both read the database connection from private stdin.
+  - `record-repository-allowlist` takes `{databaseURL, documentJSON, previousDigest, actor, reason}`. It runs in one
+    maintenance transaction: it validates the whole chain, then compares and swaps on `previousDigest`. Fixed
+    refusals: `: stale-chain` (read the head again) and `: invalid-chain` (stop; nothing is appended).
+  - `inspect-repository-allowlist` takes `{databaseURL}` and is read-only. It reports the validated head
+    document, its digest and the newest 20 revisions. Fixed refusals: `: invalid-chain` and
+    `: maintenance-identity`.
+- **Threat model:** the store stops silent widening. An installer flag or an agent run cannot add a repository
+  without a recorded, attributed revision that changes the head digest. The chain gives tamper evidence, not
+  forgery resistance: an identity that can disable triggers (cluster-admin, the database owner) can rewrite
+  it. The actor, reason and time are attribution and are not covered by the digest. A database restore rolls
+  the allowlist back. Truncating the table returns the installation to the built-in default, so it narrows
+  the allowlist and never widens it.
+- **Tests:** real-database tests are in `runtime/k8s/internal/store/repository_allowlist_test.go` and
+  `runtime/k8s/components/migrator/cmd/repository_allowlist_test.go`. The upgrade fence admits a source
+  without 0098 (`RepositoryAllowlistMigrations`).
 
 ---
 
