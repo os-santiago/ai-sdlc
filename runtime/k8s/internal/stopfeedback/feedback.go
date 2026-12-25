@@ -341,3 +341,33 @@ func render(stop, identity, outcome string) (string, error) {
 	}
 	return b.String(), nil
 }
+
+// NoteDocsURL describes the note that supersedes a stop comment.
+const NoteDocsURL = "https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/admission-feedback.md#superseded-stop-comments"
+
+// RenderNote renders the note that supersedes the issue's current stop
+// comment once a later attempt of the issue opened a pull request (issue
+// #1744): fixed text, the superseded stop's name and flow identity, and the
+// pull request number, all journal values. It never asks for a retry, and
+// it names itself the issue's current status, so the stop comment above it
+// no longer reads as current. The output is a pure function of the note.
+func RenderNote(n store.StopFeedbackNote) (string, error) {
+	row := n.Stop
+	if _, ok := templates[row.Stop]; !ok || Stage(row.Stop) != row.Stage || n.PullRequest < 1 || n.PullRequest > 2147483647 ||
+		!workItemPattern(row.WorkItem) || row.Attempt < 1 || row.Attempt > 16 || row.StoppedAt.IsZero() {
+		return "", ErrFeedback
+	}
+	var b strings.Builder
+	b.WriteString(Marker + "\n")
+	b.WriteString("**The earlier ai-sdlc stop on this issue no longer applies.**\n\n")
+	b.WriteString("A later attempt for this issue opened pull request #" + strconv.Itoa(n.PullRequest) + ". ")
+	b.WriteString("It supersedes the `" + row.Stop + "` stop reported for work item `" + row.WorkItem + "`, attempt " + strconv.Itoa(row.Attempt) +
+		", stopped at " + row.StoppedAt.UTC().Truncate(time.Second).Format(time.RFC3339) + ": no retry is needed for that stop. Follow the pull request for the result.\n\n")
+	b.WriteString("This is the current status for this issue: it replaces any earlier ai-sdlc stop comment here. ")
+	b.WriteString("Superseded stops are described in " + NoteDocsURL + ".\n\n")
+	b.WriteString("<sub>Posted once for this stop by ai-sdlc stop feedback. It contains no generated content.</sub>\n")
+	if b.Len() > admissionfeedback.MaxBody {
+		return "", ErrFeedback
+	}
+	return b.String(), nil
+}
