@@ -400,3 +400,70 @@ func TestStopFeedbackNoteBoundsAndToleratesProofs(t *testing.T) {
 		}
 	}
 }
+
+// A pending note older than StopFeedbackPendingAge is superseded by the
+// sweep and never begun, while a younger one of another issue is kept
+// (delta audit of #1751).
+func TestStopFeedbackNotePendingAgeSupersedes(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	items := map[int]string{}
+	for issue := 1; issue <= 2; issue++ {
+		item := f.workItem(issue, "failed")
+		f.execution(item, 1, "uncertain", 0, 60)
+		f.sentStop(issue, item, 1, 60, "sent")
+		f.openedPullRequest(f.execution(item, 2, "candidate-captured", 0, 40), 30, fmt.Sprint(80+issue))
+		items[issue] = item
+	}
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 2 {
+		t.Fatal("recorded", n, err)
+	}
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET note_created_at=%s WHERE work_item_uuid='%s'`, minutesAgo(25*60), items[1]))
+	if n, err := f.sender.SweepStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("swept", n, err)
+	}
+	if state, _ := f.noteState(1, items[1]); state != "superseded" {
+		t.Fatal("aged pending note", state)
+	}
+	if state, _ := f.noteState(2, items[2]); state != "pending" {
+		t.Fatal("young pending note", state)
+	}
+	if note, ok := f.sendNote(800); !ok || note.Stop.WorkItem != items[2] {
+		t.Fatal("young note", note, ok)
+	}
+	if _, ok := f.sendNote(801); ok {
+		t.Fatal("aged note sent")
+	}
+}
+
+// Two posted stop comments of one issue that stopped at the same instant:
+// the one with the greater work item is the newest, and only it gets a
+// note (delta audit of #1751).
+func TestStopFeedbackNoteBreaksAStopTimeTieByWorkItem(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	a, b := f.workItem(1, "failed"), f.workItem(1, "failed")
+	for _, item := range []string{a, b} {
+		f.execution(item, 1, "uncertain", 0, 60)
+		f.sentStop(1, item, 1, 60, "sent")
+	}
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET stopped_at=(SELECT stopped_at FROM stop_feedback WHERE work_item_uuid='%s') WHERE work_item_uuid='%s'`, a, b))
+	var tied bool
+	if f.admin.Pool.QueryRow(`SELECT count(DISTINCT stopped_at)=1 FROM stop_feedback WHERE work_item_uuid IN ($1,$2)`, a, b).Scan(&tied) != nil || !tied {
+		t.Fatal("stop times not tied")
+	}
+	newer, older := b, a
+	if a > b {
+		newer, older = a, b
+	}
+	f.openedPullRequest(f.execution(f.workItem(1, "failed"), 1, "candidate-captured", 0, 20), 10, "91")
+	if n, err := f.sender.RecordStopFeedbackNotes(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("recorded", n, err)
+	}
+	if state, pull := f.noteState(1, newer); state != "pending" || pull != 91 {
+		t.Fatal("newer of the tie", state, pull)
+	}
+	if state, _ := f.noteState(1, older); state != "" {
+		t.Fatal("older of the tie noted", state)
+	}
+}
