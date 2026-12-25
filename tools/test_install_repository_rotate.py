@@ -3528,6 +3528,54 @@ class AllowlistCommandTests(AllowlistHarness):
         self.assertEqual(self.revisions(), [])
         self.assertEqual(len(self.sleeps), allowlist_command.RECORD_ATTEMPTS - 1)
 
+    def busy_record_racing(self, concurrent):
+        """record() with the maintenance lock busy once, while concurrent()
+        lands another revision: the record calls it sends."""
+        self.update(lambda c: c['database'].update(allowlistBusy=1))
+        original, sent = rotation.migrator, []
+
+        def racing(adapter, operation, payload):
+            if operation != 'record-repository-allowlist':
+                return original(adapter, operation, payload)
+            sent.append(payload['previousDigest'])
+            try:
+                return original(adapter, operation, payload)
+            finally:
+                if len(sent) == 1:
+                    concurrent()  # another revision lands while the lock is busy
+        return racing, sent
+
+    def test_a_busy_retry_that_finds_another_head_refuses_and_writes_nothing(self):
+        # Security audit F1 on #1762: a concurrent --remove Z must never be
+        # undone by a retry of a plan that still held Z.
+        zombie = 'os-santiago/removed-elsewhere'
+        self.record(allowlist_document(allowlist_entry(zombie, 'c' * 64)))
+        planned = self.change(show_plan=True)['plan']
+        self.assertEqual([entry['repository'] for entry in planned['document']['entries']], [zombie, OTHER])
+        removal = allowlist_document()
+        racing, sent = self.busy_record_racing(lambda: self.record(removal))
+        with patch.object(rotation, 'migrator', racing), self.assertRaises(rotation.Refused) as refused:
+            allowlist_command.record(self.adapter(), planned, {'sleep': self.sleeps.append})
+        self.assertEqual(getattr(refused.exception, 'reason', None), rotation.ALLOWLIST_CHANGED, str(refused.exception))
+        # One record only, on the planned head: the moved head is never retried
+        # (neither on the plan's head nor rebased onto the new one).
+        self.assertEqual(sent, [planned['head']['digest']])
+        self.assertEqual(self.sleeps, [])
+        revisions = self.revisions()
+        self.assertEqual(len(revisions), 2)
+        self.assertEqual(json.loads(revisions[-1]['document']), removal, 'the concurrent removal stands')
+
+    def test_a_failed_record_whose_head_cannot_be_read_reports_an_unknown_outcome(self):
+        planned = self.change(show_plan=True)['plan']
+        racing, sent = self.busy_record_racing(
+            lambda: self.update(lambda c: c['database'].update(allowlistFail='invalid-chain')))
+        with patch.object(rotation, 'migrator', racing), \
+                self.assertRaisesRegex(rotation.AllowlistRefused, r'outcome is unknown; check it with --show') as refused:
+            allowlist_command.record(self.adapter(), planned, {'sleep': self.sleeps.append})
+        self.assertEqual(refused.exception.reason, rotation.ALLOWLIST_UNREADABLE)
+        self.assertNotIn('nothing was', str(refused.exception))
+        self.assertEqual(len(sent), 1)
+
     def test_a_lost_answer_is_recovered_from_the_head(self):
         self.update(lambda c: c['database'].update(allowlistLostAnswer=True))
         result = self.confirmed_change()
@@ -3571,6 +3619,14 @@ class AllowlistCommandTests(AllowlistHarness):
         self.assertEqual(shown['builtIn'], {'home': HOME, 'evaluation': 'os-santiago/ai-sdlc-eval-*'})
         after = self.cluster()
         self.assertEqual({k: v for k, v in after.items() if k != 'log'}, {k: v for k, v in before.items() if k != 'log'})
+
+    def test_a_missing_home_record_after_a_rotation_is_refused_not_guessed(self):
+        # home_of, as repository rotate: never the served repository instead.
+        self.confirmed()
+        (self.state / rotation.HOME).unlink()
+        for attempt in (lambda: allowlist_command.show(self.adapter()), lambda: self.change(show_plan=True)):
+            with self.assertRaisesRegex(rotation.Refused, 'home repository record is missing'):
+                attempt()
 
 
 class AllowlistRotationTests(AllowlistHarness):

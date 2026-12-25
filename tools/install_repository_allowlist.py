@@ -134,7 +134,7 @@ def plan(adapter, action, target=None, manifest_path=None, grant_delivery=False,
     uid = rotation.cluster_uid(adapter)
     live = rotation.live_binding(adapter, uid)
     served = rotation.repository(live['policy']['repository'])
-    home = rotation.recorded_home(adapter.state) or served
+    home = rotation.home_of(adapter, served)
     allowlist = current(adapter, uid)
     entries = entries_of(allowlist)
     found = next((entry for entry in entries if entry['repository'].lower() == target), None)
@@ -205,10 +205,21 @@ def record(adapter, planned, context=None):
         except rotation.Refused:
             raise
         except Exception:  # the lock, the forward or the database; never its text
-            head = current(adapter, planned['clusterUID'])
+            # The record may have committed before its answer was lost: an
+            # unreadable head leaves the outcome unknown, never "unchanged".
+            try:
+                head = current(adapter, planned['clusterUID'])
+            except rotation.Refused:
+                raise rotation.AllowlistRefused(rotation.ALLOWLIST_UNREADABLE, 'The repository allowlist record failed '
+                                                'and its head could not be read again: the outcome is unknown; check '
+                                                'it with --show before planning again') from None
             if head['digest'] == planned['documentSHA256'] and head['revision'] == planned['revision']:
                 return {'revision': head['revision'], 'digest': head['digest'],
                         'previousDigest': planned['head']['digest'], 'recovered': True}
+            # Another revision landed: never record over it, neither on the
+            # planned head nor rebased onto the new one (the plan, and its
+            # review, were of the head it read; a concurrent --remove would
+            # be undone).
             if head['digest'] != planned['head']['digest'] or head['revision'] != planned['head']['revision']:
                 raise rotation.AllowlistRefused(rotation.ALLOWLIST_CHANGED, 'The repository allowlist changed since the '
                                                 'plan; review it again with --plan') from None
@@ -231,7 +242,7 @@ def show(adapter):
     uid = rotation.cluster_uid(adapter)
     live = rotation.live_binding(adapter, uid)
     served = rotation.repository(live['policy']['repository'])
-    home = rotation.recorded_home(adapter.state) or served
+    home = rotation.home_of(adapter, served)
     allowlist = current(adapter, uid)
     return {'version': SHOW_VERSION, 'cluster': adapter.cluster, 'served': served, 'builtIn': built_in_rule(home),
             'revision': allowlist['revision'], 'digest': allowlist['digest'], 'entries': entries_of(allowlist)}

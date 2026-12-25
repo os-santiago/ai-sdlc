@@ -911,7 +911,9 @@ which only `repository allowlist` changes, one recorded revision at a time.
     `record-repository-allowlist` call compared and swapped on that head. A refusal without a reason class (a busy
     maintenance lock) is retried up to 3 times after reading the head again: still the planned head, the same
     record is sent; already the planned document at the planned revision, it was recorded (a lost answer); anything
-    else is `allowlist-changed`.
+    else is `allowlist-changed`, with no second write (never recorded over, never rebased onto the new head, so a
+    concurrent `--remove` stands). A head that cannot be read again leaves the outcome unknown: check it with
+    `--show`. Home is `home_of`, as in `repository rotate`.
 - **Phase 0 consumption (S2):** when the source or the target is outside the built-in default, `plan()` reads
   `inspect-repository-allowlist` through the migrator (read-only, as the quiescence probe does), validates the head
   again (its digest is the SHA-256 of its canonical JSON) and binds its `clusterUID` to the live cluster. Named
