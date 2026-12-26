@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -82,6 +83,45 @@ func TestPolicyRevisionReportsGoRevision(t *testing.T) {
 		var out bytes.Buffer
 		if err := policyRevision(strings.NewReader(input), &out); err == nil || err.Error() != "policy revision denied" || out.Len() != 0 {
 			t.Fatal("malformed policy-revision input was not refused", err)
+		}
+	}
+}
+
+// binding-digests (#1757 S7c) reports the revision and intake digest Go
+// records in a connection row, for an intake configuration valid for the
+// policy's repository; anything else is refused with one message.
+func TestBindingDigestsReportsGoDigests(t *testing.T) {
+	frozen, unfrozen, config, parsed := connectPolicies(t, "example/ai-sdlc-eval-go")
+	digests := func(policy string) BindingDigestsReport {
+		t.Helper()
+		var out bytes.Buffer
+		if err := bindingDigests(strings.NewReader(connectionInput(map[string]any{"policyJSON": policy, "intakeConfigJSON": config})), &out); err != nil {
+			t.Fatal(err)
+		}
+		var report BindingDigestsReport
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	var decoded intake.Config
+	if err := json.Unmarshal([]byte(config), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	a, b := digests(frozen), digests(unfrozen)
+	if b.Revision != parsed.Revision() || b.Freeze || !a.Freeze || a.Revision == b.Revision || a.IntakeDigest != decoded.Digest() ||
+		b.IntakeDigest != a.IntakeDigest || a.Repository != "example/ai-sdlc-eval-go" || a.ProjectSHA256 != parsed.ProjectSHA256 ||
+		a.Version != BindingDigestsVersion {
+		t.Fatal("binding-digests did not report Go's digests", a, b)
+	}
+	_, _, other, _ := connectPolicies(t, "example/ai-sdlc-eval-other")
+	for _, input := range []string{`{}`, `null`, connectionInput(map[string]any{"policyJSON": frozen}),
+		connectionInput(map[string]any{"policyJSON": frozen, "intakeConfigJSON": other}),
+		connectionInput(map[string]any{"policyJSON": "{}", "intakeConfigJSON": config}),
+		connectionInput(map[string]any{"policyJSON": frozen, "intakeConfigJSON": config, "extra": 1}), strings.Repeat(" ", 512*1024+1)} {
+		var out bytes.Buffer
+		if err := bindingDigests(strings.NewReader(input), &out); err == nil || err.Error() != "binding digests denied" || out.Len() != 0 {
+			t.Fatal("malformed binding-digests input was not refused", err)
 		}
 	}
 }
@@ -254,6 +294,21 @@ ALTER TABLE repository_connections ENABLE TRIGGER repository_connection_no_trunc
 	}
 	if _, err := run(register, map[string]any{"databaseURL": connection, "planDigest": second, "source": parked, "target": target}); err != nil {
 		t.Fatal(err)
+	}
+	// The intake configuration must name the target (the policy's
+	// repository): the parked repository's is refused before the store,
+	// and the plan stays active.
+	wrongIntake := connectInput(second)
+	wrongIntake["intakeConfigJSON"] = parkedConfig
+	if _, err := run(connect, wrongIntake); err == nil || err.Error() != "repository connect denied" {
+		t.Fatal("an intake configuration of another repository was not refused", err)
+	}
+	out, err = run(inspect, map[string]any{"databaseURL": connection, "planDigest": second})
+	inspection = ConnectInspectionReport{}
+	if err != nil || json.Unmarshal(out.Bytes(), &inspection) != nil || inspection.Plan == nil || inspection.Plan.State != store.ConnectPlanActive ||
+		inspection.Served == nil || inspection.Served.State != store.RepositoryUnbound || inspection.Served.IntakeDigest == "" ||
+		inspection.Served.AuthorityRevision == "" || inspection.Served.ProjectSHA256 == "" {
+		t.Fatal("a refused connect changed the plan, or the inspection does not carry the unbound binding", err, inspection)
 	}
 	out, err = run(connect, connectInput(second))
 	var report ConnectRepositoryReport

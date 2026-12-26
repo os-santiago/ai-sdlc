@@ -44,3 +44,6 @@ jobs:
         run: |
           python3 tools/check_discover_split.py
           python3 -m unittest discover -s tools -p test_check_discover_split.py -v
+      - name: Test the pre-audit check and run it on this tree (issue #1774)
+        run: |
+          python3 -m unittest discover -s tools -p test_pre_audit_check.py -v

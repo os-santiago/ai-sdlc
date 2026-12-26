@@ -30,8 +30,10 @@
 -- inside maintenanceTx. Row security is forced and no policy admits a
 -- component role, and role provisioning grants none. The triggers allow
 -- exactly the transitions above for every role, the owner included: a row
--- is inserted active, only its state, connection and update time change,
--- and it is never deleted or truncated. The two connection ids carry no
+-- is inserted active, naming an unbound connection row of its source;
+-- only its state, connection and update time change, and a move to
+-- connected names a connected row carrying the plan's reason; it is never
+-- deleted or truncated. The two connection ids carry no
 -- foreign key: repository_connections is append-only and guarded against
 -- TRUNCATE (0100), and a foreign key would make its guard unreachable (a
 -- TRUNCATE would then be refused by the reference check first); the store
@@ -62,13 +64,22 @@ BEGIN
         IF NEW.state <> 'active' THEN
             RAISE EXCEPTION 'a repository connect plan is registered active';
         END IF;
+        -- It starts from an unbound record naming its source.
+        IF NOT EXISTS (SELECT 1 FROM public.repository_connections c WHERE c.id = NEW.unbound_connection_id
+                       AND c.state = 'unbound' AND lower(c.repository) = lower(NEW.source)) THEN
+            RAISE EXCEPTION 'a repository connect plan starts from an unbound record naming its source';
+        END IF;
         RETURN NEW;
     END IF;
     IF TG_OP = 'UPDATE' AND OLD.state = 'active' AND NEW.state IN ('aborted', 'connected')
         AND NEW.plan_digest = OLD.plan_digest AND NEW.source = OLD.source AND NEW.target = OLD.target
         AND NEW.restore = OLD.restore AND NEW.unbound_connection_id = OLD.unbound_connection_id
         AND NEW.actor = OLD.actor AND NEW.reason = OLD.reason AND NEW.created_at = OLD.created_at
-        AND NEW.updated_at >= OLD.updated_at THEN
+        AND NEW.updated_at >= OLD.updated_at
+        -- A plan connects naming a connected record of its own reason.
+        AND (NEW.state <> 'connected' OR EXISTS (SELECT 1 FROM public.repository_connections c
+                                                 WHERE c.id = NEW.connection_id AND c.state = 'connected'
+                                                 AND c.reason = NEW.reason)) THEN
         RETURN NEW;
     END IF;
     RAISE EXCEPTION 'a repository connect plan only moves from active to aborted or connected';

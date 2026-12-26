@@ -85,7 +85,7 @@ func run() error {
 			return errors.New("unexpected repository unbind arguments")
 		}
 		return unbindRepository(os.Stdin, os.Stdout)
-	case "register-connect-plan", "abort-connect-plan", "inspect-connect-plan", "connect-repository", "policy-revision":
+	case "register-connect-plan", "abort-connect-plan", "inspect-connect-plan", "connect-repository", "policy-revision", "binding-digests":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected repository connect arguments")
 		}
@@ -98,6 +98,8 @@ func run() error {
 			return inspectConnectPlan(os.Stdin, os.Stdout)
 		case "connect-repository":
 			return connectRepository(os.Stdin, os.Stdout)
+		case "binding-digests":
+			return bindingDigests(os.Stdin, os.Stdout)
 		}
 		return policyRevision(os.Stdin, os.Stdout)
 	case "inspect-repository-binding":

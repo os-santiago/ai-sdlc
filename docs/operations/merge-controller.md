@@ -571,6 +571,7 @@ printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>"}' | migrator ins
 printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>"}' | migrator abort-connect-plan
 printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","frozenPolicyJSON":"...","policyJSON":"...","intakeConfigJSON":"..."}' | migrator connect-repository
 printf '%s' '{"policyJSON":"..."}' | migrator policy-revision
+printf '%s' '{"policyJSON":"...","intakeConfigJSON":"..."}' | migrator binding-digests
 ```
 
 - `register-connect-plan` registers the plan `active` from the newest
@@ -585,14 +586,20 @@ printf '%s' '{"policyJSON":"..."}' | migrator policy-revision
   connection id, both policy revisions, the digests and `recovered` for a
   retry of a recorded plan). It refuses `: not-frozen-variant` unless the two
   policies are one policy frozen and unfrozen;
-- `policy-revision` returns Go's revision of a policy (no database).
+- `policy-revision` returns Go's revision of a policy (no database);
+- `binding-digests` returns Go's policy revision and intake digest
+  (`ai-sdlc.binding-digests/v1`, no database): the values a connection row
+  records, which `repository connect` compares with the parked row (S7c).
 
 Their refusals end with the store's suffix: `: not-unbound`,
 `: other-active`, `: plan-unknown`, `: plan-aborted`, `: plan-connected`,
 `: plan-mismatch`, `: unbound-changed`, `: binding` (another target, or a
-restore of another binding than the parked one) and `: not-allowed` (the
-target is neither pinned to this manifest in the allowlist head nor a
-repository the installation served before). Any other refusal has no suffix.
+restore of another binding than the parked one), `: not-allowed` (the
+target is neither pinned to this manifest in the allowlist head, nor the
+parked repository restored, nor an evaluation repository the installation
+served before) and `: revoked` (no head entry, but a revision of the
+allowlist chain once listed the target: a removal is sticky). Any other
+refusal has no suffix.
 
 A restore and `repository status` read a repository's binding without
 changing anything, as the maintenance identity in a read-only transaction:

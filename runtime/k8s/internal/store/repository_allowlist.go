@@ -163,6 +163,16 @@ type RepositoryAllowlistInspection struct {
 	HeadDigest string                              `json:"headDigest"`
 	Document   *RepositoryAllowlist                `json:"document"`
 	History    []RepositoryAllowlistRevisionRecord `json:"history"`
+	// listed holds every repository (lower case) an entry of any revision
+	// of the validated chain named: a removal is sticky for
+	// ConnectRepository's served-before fallback (#1757 S7a).
+	listed map[string]bool
+}
+
+// everListed reports whether any revision of the validated chain had an
+// entry for repository (case-insensitively).
+func (a RepositoryAllowlistInspection) everListed(repository string) bool {
+	return a.listed[strings.ToLower(repository)]
 }
 
 // RepositoryAllowlistChange is one revision to record: the whole new
@@ -179,7 +189,7 @@ type RepositoryAllowlistChange struct {
 // document canonical and valid and its digest the SHA-256 of the stored
 // bytes. Documents are validated as they stream; only the head is kept.
 func readRepositoryAllowlist(ctx context.Context, tx *sql.Tx) (RepositoryAllowlistInspection, error) {
-	out := RepositoryAllowlistInspection{HeadDigest: RepositoryAllowlistGenesis, History: []RepositoryAllowlistRevisionRecord{}}
+	out := RepositoryAllowlistInspection{HeadDigest: RepositoryAllowlistGenesis, History: []RepositoryAllowlistRevisionRecord{}, listed: map[string]bool{}}
 	rows, err := tx.QueryContext(ctx, `SELECT revision,document,digest,previous_digest,actor,reason,at FROM public.repository_allowlist_revisions ORDER BY revision`)
 	if err != nil {
 		return RepositoryAllowlistInspection{}, ErrRepositoryAllowlist
@@ -199,6 +209,9 @@ func readRepositoryAllowlist(ctx context.Context, tx *sql.Tx) (RepositoryAllowli
 		}
 		record.At = record.At.UTC()
 		out.Revisions, out.HeadDigest, out.Document = record.Revision, digest, &parsed
+		for _, entry := range parsed.Entries {
+			out.listed[strings.ToLower(entry.Repository)] = true
+		}
 		recent = append(recent, record)
 		if len(recent) > MaxRepositoryAllowlistHistory {
 			recent = recent[1:]

@@ -21,7 +21,8 @@ import (
 // error or input echoed. The refusals a caller acts on end with the fixed
 // suffix of the store's named refusal (": not-unbound", ": other-active",
 // ": plan-unknown", ": plan-aborted", ": plan-connected",
-// ": plan-mismatch", ": unbound-changed", ": binding", ": not-allowed"),
+// ": plan-mismatch", ": unbound-changed", ": binding", ": not-allowed",
+// ": revoked"),
 // and connect-repository adds ": not-frozen-variant" for a policy pair that
 // is not one policy frozen and unfrozen.
 
@@ -31,6 +32,7 @@ const (
 	ConnectInspectionVersion = "ai-sdlc.repository-connect-inspection/v1"
 	ConnectRepositoryVersion = "ai-sdlc.repository-connect/v1"
 	PolicyRevisionVersion    = "ai-sdlc.policy-revision/v1"
+	BindingDigestsVersion    = "ai-sdlc.binding-digests/v1"
 )
 
 // ConnectPlanReport is one registered or aborted plan.
@@ -81,6 +83,7 @@ var connectRefusals = map[error]string{
 	store.ErrConnectPlanUnboundChanged: "unbound-changed",
 	store.ErrConnectBinding:            "binding",
 	store.ErrConnectNotAllowed:         "not-allowed",
+	store.ErrConnectRevoked:            "revoked",
 }
 
 // connectRefusal maps a store refusal to denied plus its fixed suffix, or
@@ -297,4 +300,42 @@ func policyRevision(input io.Reader, output io.Writer) error {
 	}
 	return json.NewEncoder(output).Encode(PolicyRevisionReport{Version: PolicyRevisionVersion, Revision: policy.Revision(),
 		Repository: policy.Repository, ProjectSHA256: policy.ProjectSHA256, Freeze: policy.Freeze})
+}
+
+// BindingDigestsReport is binding-digests' answer (#1757 S7c): the
+// digests the database records for a binding, computed by Go from the
+// installed documents, so the installer compares them with a connection
+// record without re-implementing either (design v4 L3, v5 V2).
+type BindingDigestsReport struct {
+	Version       string `json:"version"`
+	Revision      string `json:"revision"`
+	Repository    string `json:"repository"`
+	ProjectSHA256 string `json:"projectSHA256"`
+	Freeze        bool   `json:"freeze"`
+	IntakeDigest  string `json:"intakeDigest"`
+}
+
+// bindingDigests reads {"policyJSON","intakeConfigJSON"} (no database) and
+// reports authority.Policy.Revision and intake.Config.Digest, the values a
+// connection record stores, for an intake configuration valid for the
+// policy's repository.
+func bindingDigests(input io.Reader, output io.Writer) error {
+	const denied = "binding digests denied"
+	var request struct {
+		PolicyJSON       string `json:"policyJSON"`
+		IntakeConfigJSON string `json:"intakeConfigJSON"`
+	}
+	if !readConnectRequest(input, 512*1024, []string{"policyJSON", "intakeConfigJSON"}, &request, nil) {
+		return errors.New(denied)
+	}
+	policy, ok := decodePolicy(request.PolicyJSON)
+	if !ok || strings.TrimSpace(policy.Repository) == "" {
+		return errors.New(denied)
+	}
+	var config intake.Config
+	if authority.DecodeStrict([]byte(request.IntakeConfigJSON), &config) != nil || config.Validate(policy.Repository) != nil {
+		return errors.New(denied)
+	}
+	return json.NewEncoder(output).Encode(BindingDigestsReport{Version: BindingDigestsVersion, Revision: policy.Revision(),
+		Repository: policy.Repository, ProjectSHA256: policy.ProjectSHA256, Freeze: policy.Freeze, IntakeDigest: config.Digest()})
 }
