@@ -1311,6 +1311,11 @@ FILE`, the same base and installer session) serves a repository again from an un
   use `--restore`); `--to` the home is refused while its home binding is recorded (`home-binding-recorded`:
   restore first, then `repository rotate --restore`). A marker on the cluster refuses (`connect-in-progress`).
   Then the allowlist, delivery grant, credentials' account, source reader and the render pin.
+- **Attempt:** the plan names an `attempt`, the first from 0 whose token the database does not hold closed
+  (aborted or connected), and its digest covers it. The plan's inputs can repeat after a closed attempt (an
+  `--abandon` at mark, a `--clear-marker`, or a later disconnect parking the same binding), and the store never
+  registers a digest again, so the same inputs then plan the next attempt. Nothing registers between `--plan`
+  and `--confirm`, so both compute the same one; a closed token is never replayed.
 - **Home binding:** only a rotation's record selects the home binding (`record_kind`); a disconnect's or a
   connect's record never does, and an unknown operation refuses. A disconnect writes its snapshot to
   `BINDINGS/disconnects/<repository>.<plan16>.json`, never over `BINDINGS/<home>.json`.
@@ -1330,7 +1335,10 @@ FILE`, the same base and installer session) serves a repository again from an un
   to the target; `--restore` verifies them), identities and upgrade (the installer under `--rotation-intent`: the
   policy stays frozen, intake paused, and the installer runs the barrier before any apply and before the Helm
   upgrade), record (`connect-repository` with the reviewed manifest digest; forward only from here), verify
-  (unfreeze and roll out, resume intake, then remove `binding-state` and the marker last, confirmed).
+  (unfreeze and roll out, resume intake, then remove `binding-state` and the marker last, confirmed). Verify
+  saves its step after each; a crash after the removal and before its save resumes (the layer check admits the
+  removed annotations at step 2 only when the token is connected with the intent's connection id and that row
+  is the newest served one) and redoes the idempotent removal.
 - **Barriers (V1):** before mark's marker, credentials, identities, upgrade and record, the token is read again
   (`inspect-connect-plan`): it must be this plan's, active (record also admits connected: a retry) with its
   unbound row still the newest, the marker this plan's and the pin unchanged. Every resume also checks each
@@ -1343,7 +1351,11 @@ FILE`, the same base and installer session) serves a repository again from an un
     removed (`binding-state` stays).
   - `--recover --confirm D` (intent lost): token D connected and its row the newest, by `repository-connect`
     with D's reason; the allowlist, delivery grant, credentials, render pin and the live policy's Go revision are
-    checked, then verify's steps run.
+    checked, then verify's steps run. The recovery archives the connect as a finished one
+    (`HISTORY/<digest>.json`, phase done, the allowlist head entry), so delivery after it reads it as after a
+    connect that finished: the grant is kept only for a non-home target whose entry grants delivery for the live
+    policy's environment while the release delivers, and the installed manifest is recorded under its digest
+    for the delivery collision history.
   - `--clear-marker --confirm D` (intent lost, token active or aborted, the database still unbound on its
     source): the marker and the ConfigMap's resourceVersion must stay unchanged for 600 s on this machine's
     monotonic clock (`connect-live` otherwise), then V2: Go's policy revision, the intake digest and the project

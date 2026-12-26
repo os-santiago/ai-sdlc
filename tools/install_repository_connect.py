@@ -709,6 +709,29 @@ EXPECTATIONS = {
 }
 
 
+def annotations_removed(adapter, intent, phase):
+    """Whether verify may find the unbound annotation and the marker already
+    removed: from step 3 on (it recorded the removal), and at step 2 when a
+    crash fell between the removal and its save. Step 2 is admitted only
+    when the database proves the connect this intent's: its token connected
+    with the connection id the intent recorded, and that row the newest
+    served one (verify_steps re-checks both and redoes the removal, which
+    is idempotent)."""
+    if phase != 'verify':
+        return False
+    step = intent.get('verifyStep', 0)
+    if step >= 3:
+        return True
+    if step != 2:
+        return False
+    recorded = (intent.get('completed') or {}).get('record') or {}
+    report = inspect_token(adapter, intent['planDigest'])
+    token, served = report['plan'], report.get('served') or {}
+    return (token is not None and token['state'] == 'connected' and bool(recorded.get('connectionID'))
+            and token['connectionID'] == recorded['connectionID'] and served.get('id') == recorded['connectionID']
+            and served.get('state') == 'connected')
+
+
 def expect_layers(adapter, intent, phase):
     """The owning command's resume check: each layer holds what the phase
     expects for this plan, else layers-disagree naming the layer."""
@@ -722,13 +745,14 @@ def expect_layers(adapter, intent, phase):
         raise ConnectRefused(LAYERS_DISAGREE, 'The local served record is parked on another repository ('
                              + record['repository'] + ')')
     resource = authority(adapter)
+    removed = annotations_removed(adapter, intent, phase)
     state = rotation.binding_state_annotation(resource) or 'bound'
-    if state != expected['cluster'] and not (phase == 'verify' and intent.get('verifyStep', 0) >= 3):
+    if state != expected['cluster'] and not removed:
         raise ConnectRefused(LAYERS_DISAGREE, 'The authority ConfigMap records the installation ' + state + ', but phase '
                              + phase + ' expects ' + expected['cluster'])
     marker = rotation.connect_marker(resource)
     seen = 'absent' if marker is None else 'plan' if marker == (intent['planDigest'], plan_['target']) else 'other'
-    if seen not in expected['marker'] and not (phase == 'verify' and intent.get('verifyStep', 0) >= 3 and seen == 'absent'):
+    if seen not in expected['marker'] and not (removed and seen == 'absent'):
         raise ConnectRefused(LAYERS_DISAGREE if seen != 'other' else MARKER_CHANGED, 'The connect marker is ' + seen
                              + ' (phase ' + phase + ' expects ' + ' or '.join(expected['marker']) + ')')
     report = inspect_token(adapter, intent['planDigest'])
@@ -1265,6 +1289,27 @@ def execute(adapter, intent, context=None):
             'connectionID': intent['completed']['record']['connectionID']}
 
 
+MAX_ATTEMPTS = 64
+
+
+def attempt_token(adapter, planned):
+    """The plan's attempt and its digest (the --confirm token). The plan's
+    inputs repeat after a closed attempt (--abandon, --rollback and
+    --clear-marker abort its token; a later disconnect can park the same
+    binding again), and the store never registers a digest again: the
+    attempt is the first, from 0, whose token the database does not hold
+    closed (aborted or connected). Between --plan and --confirm nothing
+    registers, so both compute the same attempt; a closed token is never
+    replayed (the store and the barriers still refuse it)."""
+    for attempt in range(MAX_ATTEMPTS):
+        planned['attempt'] = attempt
+        token = rotation.digest(planned)
+        record = inspect_token(adapter, token)['plan']
+        if record is None or record['state'] not in ('aborted', 'connected'):
+            return token
+    raise Refused('This connect was closed %d times with the same inputs; see %s' % (MAX_ATTEMPTS, MANUAL))
+
+
 def connect(adapter, target=None, manifest_path=None, confirm=None, show_plan=False, resume=False, restore=False,
             context=None):
     """The command: the plan, or the confirmed (or resumed) connect."""
@@ -1293,7 +1338,7 @@ def connect(adapter, target=None, manifest_path=None, confirm=None, show_plan=Fa
         if resume:
             raise Refused('No interrupted repository connect to resume')
         planned = plan(adapter, target, manifest_path, restore)
-        token = rotation.digest(planned)
+        token = attempt_token(adapter, planned)
         if show_plan:
             return {'plan': planned, 'confirm': token}
         if confirm != token:
@@ -1523,13 +1568,13 @@ def recover(adapter, confirm, context=None):
                 or newest.get('reason') != reason_of(target, confirm) or served.get('id') != record['connectionID']):
             raise ConnectRefused(LAYERS_DISAGREE, 'The database\'s newest connection record is not this connect\'s')
         home = rotation.recorded_home(adapter.state) or adapter.options.get('--repository')
+        allowlist = rotation.read_allowlist(adapter, uid)
+        entry = rotation.allowlist_entry(allowlist, target)
+        values = rotation.helm_values(adapter)
         if not record['restore']:
-            allowlist = rotation.read_allowlist(adapter, uid)
-            entry = rotation.allowlist_entry(allowlist, target)
             if entry is None and not rotation.built_in(target, home):
                 raise rotation.AllowlistRefused(rotation.ALLOWLIST_CHANGED, 'The allowlist no longer admits ' + target
                                                 + '; finish by hand or disconnect it after recovery')
-            values = rotation.helm_values(adapter)
             if (values.get('delivery') or {}).get('enabled') and target.lower() != str(home).lower() and (
                     entry is None or entry.get('delivery') is None):
                 raise rotation.AllowlistRefused(rotation.DELIVERY_NOT_GRANTED, 'The release delivers for ' + target
@@ -1545,13 +1590,58 @@ def recover(adapter, confirm, context=None):
         state = {'planDigest': confirm, 'clusterUID': uid, 'target': target, 'restore': record['restore'],
                  'policyJSON': unfrozen, 'connectionID': record['connectionID'],
                  'authorityRevision': newest['authorityRevision'], 'step': 0}
+        # Built before verify's steps: a grant whose manifest cannot be
+        # recorded refuses before any effect.
+        finished = recovered_record(adapter, uid, confirm, record, home, allowlist, entry, values, live, state)
         result = verify_steps(adapter, state, context)
+        finished['completed']['verify'], finished['finishedAt'] = result, rotation.utc_now()
+        history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
+        rotation.write_state(history / (confirm + '.json'), finished)
         rotation.write_served(adapter.state, target, confirm, uid)
         path, at = archive(adapter, 'recovered', {'planDigest': confirm, 'plan': {
             'operation': OPERATION, 'connect': True, 'source': {'repository': record['source']}, 'target': target},
             'verify': result})
     return {'version': rotation.VERSION, 'recovered': True, 'planDigest': confirm, 'target': target, 'record': path,
             'at': at}
+
+
+def recovered_record(adapter, uid, confirm, record, home, allowlist, entry, values, live, state):
+    """The finished connect's history record a recovery writes, as execute
+    archives one (HISTORY/<digest>.json, phase done): the readers of finished
+    connects (rotation.archived, granting_plan, kept_delivery_grant and the
+    delivery collision history) accept it. The grant is the allowlist head
+    entry's, kept only as the plan would have kept it: a non-home target
+    whose entry grants delivery for the live policy's environment, with the
+    release delivering. The installed manifest is copied under its digest
+    as validate's would be, so the collision history can verify it."""
+    target = record['target']
+    plan_ = {'version': rotation.VERSION, 'operation': OPERATION, 'connect': True, 'platform': adapter.platform,
+             'cluster': adapter.cluster, 'clusterUID': uid, 'home': home, 'target': target, 'restore': record['restore'],
+             'source': {'repository': record['source'], 'parked': True},
+             'allowlist': (None if allowlist is None else
+                           {'revision': allowlist['revision'], 'digest': allowlist['digest'], 'entry': entry}),
+             'phases': list(PHASES), 'recovered': True}
+    completed = {'record': {'connectionID': state['connectionID'], 'authorityRevision': state['authorityRevision'],
+                            'recovered': True}}
+    grant = entry.get('delivery') if isinstance(entry, dict) else None
+    if (isinstance(grant, dict) and (values.get('delivery') or {}).get('enabled') and target.lower() != str(home).lower()
+            and grant.get('environment') == live['policy'].get('environment')):
+        plan_['deliveryGrant'] = {'environment': grant.get('environment'), 'optionsSHA256': grant.get('optionsSHA256'),
+                                  'state': 'kept', 'reason': None}
+        installed = (values.get('project') or {}).get('manifestJSON')
+        try:
+            manifest = json.loads(installed)
+            path = Path(adapter.state) / rotation.BINDINGS / 'manifests' / (
+                rotation.binding_name(target) + '.' + rotation.manifest_digest(manifest)[:16] + '.project.json')
+            rotation.write_state(path, manifest)
+            # Read back as the collision history reads it.
+            if rotation.manifest_digest(project_install.load(path, target)) != rotation.manifest_digest(manifest):
+                raise ValueError('changed')
+        except (TypeError, ValueError, OSError):
+            raise Refused('The installed project manifest cannot be recorded for the recovered delivery grant') from None
+        completed['validate'] = {'manifestPath': str(path), 'manifestSHA256': rotation.manifest_digest(manifest)}
+    return {'version': rotation.VERSION, 'planDigest': confirm, 'plan': plan_, 'phase': rotation.DONE,
+            'completed': completed}
 
 
 def rollback_candidates(adapter):

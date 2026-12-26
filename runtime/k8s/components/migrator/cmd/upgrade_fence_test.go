@@ -62,13 +62,44 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 101 {
+	if count < 34 || count > 103 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 101 || source[100].Filename != "0101_repository_connect_plans.sql" || source[99].Filename != "0100_append_only_truncate.sql" || source[98].Filename != "0099_repository_connection_unbound.sql" || source[97].Filename != "0098_repository_allowlist.sql" || source[96].Filename != "0097_stop_feedback_supersede.sql" || source[95].Filename != "0096_model_stop_gateway.sql" || source[94].Filename != "0095_engine_metrics_stopped_before_exit.sql" || source[93].Filename != "0094_execution_engine_metrics.sql" || source[92].Filename != "0093_review_model_stop.sql" || source[91].Filename != "0092_repository_connections.sql" || source[90].Filename != "0091_model_stop_diagnostic.sql" || source[89].Filename != "0090_merge_non_required_check_stop.sql" || source[88].Filename != "0089_merge_stranding_retried.sql" || source[87].Filename != "0088_stop_feedback_terminal_verification.sql" || source[86].Filename != "0087_ci_failure_check_items.sql" || source[85].Filename != "0086_review_findings.sql" || source[84].Filename != "0085_flow_console_held_decision.sql" || source[83].Filename != "0084_merge_strandings.sql" || source[82].Filename != "0083_validate_stop_feedback_detail.sql" || source[81].Filename != "0082_stop_feedback_detail_followups.sql" || source[80].Filename != "0081_module_mismatch_decision.sql" || source[79].Filename != "0080_required_check_infra_retry.sql" || source[78].Filename != "0079_verification_stop_review.sql" || source[77].Filename != "0078_repository_readiness.sql" || source[76].Filename != "0077_review_criterion_conflict.sql" || source[75].Filename != "0076_no_change_diagnostic.sql" || source[74].Filename != "0075_stop_feedback.sql" || source[73].Filename != "0074_verification_kill_stop_decisions.sql" || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 103 || source[102].Filename != "0103_dependency_disposition_guards.sql" || source[101].Filename != "0102_dependency_dispositions.sql" || source[100].Filename != "0101_repository_connect_plans.sql" || source[99].Filename != "0100_append_only_truncate.sql" || source[98].Filename != "0099_repository_connection_unbound.sql" || source[97].Filename != "0098_repository_allowlist.sql" || source[96].Filename != "0097_stop_feedback_supersede.sql" || source[95].Filename != "0096_model_stop_gateway.sql" || source[94].Filename != "0095_engine_metrics_stopped_before_exit.sql" || source[93].Filename != "0094_execution_engine_metrics.sql" || source[92].Filename != "0093_review_model_stop.sql" || source[91].Filename != "0092_repository_connections.sql" || source[90].Filename != "0091_model_stop_diagnostic.sql" || source[89].Filename != "0090_merge_non_required_check_stop.sql" || source[88].Filename != "0089_merge_stranding_retried.sql" || source[87].Filename != "0088_stop_feedback_terminal_verification.sql" || source[86].Filename != "0087_ci_failure_check_items.sql" || source[85].Filename != "0086_review_findings.sql" || source[84].Filename != "0085_flow_console_held_decision.sql" || source[83].Filename != "0084_merge_strandings.sql" || source[82].Filename != "0083_validate_stop_feedback_detail.sql" || source[81].Filename != "0082_stop_feedback_detail_followups.sql" || source[80].Filename != "0081_module_mismatch_decision.sql" || source[79].Filename != "0080_required_check_infra_retry.sql" || source[78].Filename != "0079_verification_stop_review.sql" || source[77].Filename != "0078_repository_readiness.sql" || source[76].Filename != "0077_review_criterion_conflict.sql" || source[75].Filename != "0076_no_change_diagnostic.sql" || source[74].Filename != "0075_stop_feedback.sql" || source[73].Filename != "0074_verification_kill_stop_decisions.sql" || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 103 {
+		// Reverse 0103: the dependency disposition guards.
+		if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER disposition_feedback_no_truncate ON public.disposition_feedback;
+DROP TRIGGER disposition_feedback_no_delete ON public.disposition_feedback;
+DROP TRIGGER dependency_disposition_no_truncate ON public.dependency_dispositions;
+DROP TRIGGER dependency_disposition_no_delete ON public.dependency_dispositions;
+DROP FUNCTION public.dependency_disposition_history();
+ALTER TABLE public.dependency_dispositions DROP CONSTRAINT dependency_dispositions_summary_needs_verdict;
+DELETE FROM public.schema_migrations WHERE filename='0103_dependency_disposition_guards.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:102]
+	}
+	if count < 102 {
+		// Reverse 0102: the dependency disposition record, its feedback
+		// journal and the wider intake hold checks.
+		if _, err = db.Pool.ExecContext(ctx, `DROP TABLE public.disposition_feedback;
+DROP TABLE public.dependency_dispositions;
+DROP FUNCTION public.disposition_feedback_intent();
+DROP FUNCTION public.dependency_disposition_transition();
+ALTER TABLE public.intake_lane_holds DROP CONSTRAINT intake_lane_holds_reason_shape;
+ALTER TABLE public.intake_lane_holds DROP CONSTRAINT intake_lane_holds_reason_check;
+ALTER TABLE public.intake_lane_holds ADD CONSTRAINT intake_lane_holds_reason_check CHECK (reason IN ('repository-busy', 'repository-not-ready'));
+ALTER TABLE public.intake_lane_holds ADD CONSTRAINT intake_lane_holds_reason_shape CHECK (
+    (reason = 'repository-busy' AND blocking_issue IS NOT NULL AND cause = '' AND base_revision IS NULL)
+    OR (reason = 'repository-not-ready' AND blocking_issue IS NULL AND cause <> '' AND base_revision IS NOT NULL));
+DELETE FROM public.schema_migrations WHERE filename='0102_dependency_dispositions.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:101]
 	}
 	if count < 101 {
 		// Reverse 0101: the repository connect plans (the fencing token).
@@ -1328,8 +1359,10 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 	}
 }
 
-// The configuration protocol admits the current catalog (101), a source
-// missing only the repository connect plans (100), a source missing the
+// The configuration protocol admits the current catalog (103), a source
+// missing only the dependency disposition guards (102), a source missing
+// the dependency dispositions too (101), a source missing the
+// repository connect plans too (100), a source missing the
 // append-only TRUNCATE guards too (99), a source missing the
 // repository connection unbound relaxation too (98), a source
 // missing the repository allowlist chain too (97), a source missing the
@@ -1374,7 +1407,7 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 // console's policy relaxation (46), and a source missing the additive tool
 // journal (0042), and refuses a started tool call.
 func TestConfigurationUpgradeFenceProtocolAdmitsToolJournalSource(t *testing.T) {
-	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101} {
+	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103} {
 		// One subtest per source, so each fixture database and its pools close
 		// before the next opens: fifty open fixtures exhaust a default
 		// max_connections of 100 and the fence is then denied.

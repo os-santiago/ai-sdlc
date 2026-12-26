@@ -871,7 +871,12 @@ CI job `inventory-remediation / test`
   - the SIMULATED labels and the upstream facts
   - the intake's own fetch and parser on the served document
   - the official CSAF 2.0, provider-metadata and OSV 1.6 schemas, which CI
-    requires (`LIGHTWELL_SIM_REQUIRE_SCHEMAS=1`)
+    requires (`LIGHTWELL_SIM_REQUIRE_SCHEMAS=1`). They are vendored unmodified
+    in `examples/integrations/lightwell-sim/schemas/` (terms in its `NOTICE`),
+    pinned by SHA-256 in `schemas.lock.json` and read offline: the module
+    refuses outbound connections, and a copy that does not match its pin fails
+    instead of being fetched (#1797). The scheduled
+    `vendored-schemas-upstream` workflow compares the pins with upstream
   - a subset of the CSAF mandatory tests
   - catalog refusals
   - manifest security properties
