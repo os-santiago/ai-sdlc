@@ -163,7 +163,9 @@ class RotationHarness(unittest.TestCase):
         bin_dir = self.root / 'bin'
         bin_dir.mkdir()
         script = bin_dir / 'rotation_fake_tools.py'
-        script.write_text('#!' + sys.executable + '\n' + FAKE.read_text())
+        # -I: the fake needs only the standard library; skipping site and user
+        # site processing cuts each of the thousands of stubbed calls (#1783).
+        script.write_text('#!' + sys.executable + ' -I\n' + FAKE.read_text())
         script.chmod(0o755)
         for tool in ('kubectl', 'helm', 'podman', 'gh'):
             (bin_dir / tool).symlink_to(script)
