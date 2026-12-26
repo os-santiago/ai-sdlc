@@ -82,8 +82,11 @@ Collection is idempotent:
 - every refused line is counted by reason in the ingest record and in the
   command's JSON summary, never silently dropped.
 
-Each `collect` is one transaction: a crash or a refusal partway through
-stores nothing from that input, and running it again ingests the whole input.
+Each `collect` is one transaction. A refused line does not stop it: the
+valid lines are stored, and running the same input again counts them as
+duplicates. A crash, or a refusal of the whole input (for example
+`input-too-large` or a cluster label change), stores nothing from that
+input, and running it again ingests the whole input.
 
 ### What is refused
 

@@ -745,14 +745,20 @@ def revisable(old, new):
     """Whether new is a revision the console makes of old (same identity, a revisable event)."""
     if any(old.get(k) != new.get(k) for k in IDENTITY):
         return False
-    stage, step, kind = new['stage'], new.get('step', ''), new['kind']
+    stage, step, kinds = new['stage'], new.get('step', ''), (old['kind'], new['kind'])
     if stage == 'intake':
         return step == 'held'
     if stage == 'merge':
         return step == 'stranded'
+    if step != 'verdict':
+        return False
+    # A verdict's id carries the kind it was first read with. A failed
+    # verification is revised to stopped-safely when a complete read finds
+    # it already satisfied; otherwise a verdict keeps its kind.
     if stage == 'review':
-        return step == 'verdict' and kind == 'failed'
-    return stage == 'verification' and step == 'verdict' and kind in ('failed', 'stopped-safely')
+        return kinds == ('failed', 'failed')
+    return stage == 'verification' and kinds in (('failed', 'failed'), ('failed', 'stopped-safely'),
+                                                 ('stopped-safely', 'stopped-safely'))
 
 
 # SQLite stores 64-bit integers: an event later than 2262 cannot be indexed.
@@ -775,7 +781,7 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
     _label(repository, REPOSITORY_RE, 'repository-invalid')
     collected = now.astimezone(dt.timezone.utc)
     collected_text = collected.strftime('%Y-%m-%dT%H:%M:%SZ')
-    horizon = (calendar.timegm(collected.timetuple()) + max_future_skew) * 10 ** 9
+    horizon = (calendar.timegm(collected.timetuple()) + max_future_skew) * 10 ** 9 + collected.microsecond * 1000
     counts = {'lines': 0, 'skipped': 0, 'accepted': 0, 'revisions': 0, 'duplicates': 0, 'conflicts': 0,
               'refused': 0}
     refusals = {}
@@ -991,6 +997,10 @@ def chunks(by_lane):
     return out
 
 
+# The largest token total stored: SQLite's INTEGER is signed 64-bit.
+MAX_TOKENS = 2 ** 63 - 1
+
+
 def _flow_row(installation, flow, work_lanes, release):
     decided = flow.get('decided') or {}
     trigger = flow.get('trigger') or {}
@@ -999,8 +1009,9 @@ def _flow_row(installation, flow, work_lanes, release):
     for engine in flow.get('engine') or []:
         usage = engine.get('usage') if isinstance(engine, dict) else None
         if isinstance(usage, dict):
-            tokens_in = (tokens_in or 0) + int(usage.get('input') or 0)
-            tokens_out = (tokens_out or 0) + int(usage.get('output') or 0)
+            # Saturated like the console's sums, so SQLite can always store them.
+            tokens_in = min(MAX_TOKENS, (tokens_in or 0) + int(usage.get('input') or 0))
+            tokens_out = min(MAX_TOKENS, (tokens_out or 0) + int(usage.get('output') or 0))
     delivered = flow['outcome'] == 'delivered'
     no_change = (flow.get('noChange') or {}).get('cause')
     return (installation, flow['lane'], flow.get('repository'), flow.get('issue'), flow['outcome'], flow['category'],
@@ -1137,8 +1148,22 @@ def _stale(conn):
     return out
 
 
+def _features(f):
+    """The features compared between delivered and failed flows."""
+    # The console keeps 0 attempts when no event recorded one: that is not one attempt.
+    attempts = f['attempts'] or 0
+    out = ['attempts=%s' % ('unrecorded' if attempts == 0 else '1' if attempts == 1 else '>1'),
+           'repaired=%s' % ('yes' if f['repaired'] else 'no'),
+           'installation=%s' % f['installation'], 'release=%s' % _release(f['release']),
+           'path=%s' % (f['path'] or '-')]
+    if f['repository']:
+        out.append('repository=%s' % f['repository'])
+    return out
+
+
 def _decided_order(f):
-    return f['decided_time'], f['installation'], f['lane']
+    # By instant: as text, 12:00:00.5Z would sort before 12:00:00Z.
+    return (time_ns(f['decided_time']) if f['decided_time'] else -1), f['installation'], f['lane']
 
 
 def _example(f):
@@ -1234,22 +1259,13 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
                           for (c, s, cause), v in ranked[:top]]
 
     # What delivered flows share, compared with failed ones (association, not cause).
-    def features(f):
-        out = ['attempts=%s' % ('1' if f['attempts'] <= 1 else '>1'),
-               'repaired=%s' % ('yes' if f['repaired'] else 'no'),
-               'installation=%s' % f['installation'], 'release=%s' % _release(f['release']),
-               'path=%s' % (f['path'] or '-')]
-        if f['repository']:
-            out.append('repository=%s' % f['repository'])
-        return out
-
     delivered = [f for f in flows if f['outcome'] == 'delivered']
     tally = {}
     for f in delivered:
-        for x in features(f):
+        for x in _features(f):
             tally.setdefault(x, [0, 0])[0] += 1
     for f in failed:
-        for x in features(f):
+        for x in _features(f):
             tally.setdefault(x, [0, 0])[1] += 1
     shared = []
     for x, (d, fl) in tally.items():

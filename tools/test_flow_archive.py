@@ -355,6 +355,12 @@ class RefusalTests(Archive):
         # The clock moved forward: the same event is now accepted.
         record = self.ingest('one', [self.mutate(time=stamp(late))], now=NOW + dt.timedelta(hours=2))
         self.assertEqual(record['accepted'], 1)
+        # The horizon keeps the collection time's fraction of a second.
+        exact = dt.datetime(2026, 12, 25, 0, 0, 0, 900000, tzinfo=dt.timezone.utc)
+        record = self.ingest('two', [self.mutate(id='d' * 24, time='2026-12-25T00:00:00.8Z'),
+                                     self.mutate(id='e' * 24, time='2026-12-25T00:00:00.95Z')],
+                             now=exact, max_future_skew=0)
+        self.assertEqual((record['accepted'], record['refusals']), (1, {'future-time': 1}))
         # Old events (a backfill) are accepted.
         self.assertEqual(self.ingest('one', [self.mutate(id='c' * 24, time='2000-01-01T00:00:00Z')])['accepted'], 1)
 
@@ -401,6 +407,13 @@ class RefusalTests(Archive):
                  # A completed verdict, a review stop and another step are not revised by the console.
                  (line(verdict), line(dict(verdict, kind='completed')), False),
                  (line(review), line(dict(review, kind='stopped-safely')), False),
+                 # A verdict keeps the kind its id was first read with; only a failed
+                 # verification becomes stopped-safely.
+                 (line(dict(verdict, kind='stopped-safely')), line(dict(verdict, kind='stopped-safely',
+                                                                        attributes={'decision': 'x'})), True),
+                 (line(dict(verdict, kind='stopped-safely')), line(verdict), False),
+                 (line(dict(review, kind='completed')), line(review), False),
+                 (line(dict(verdict, kind='completed')), line(verdict), False),
                  (line(BASE), line(dict(BASE, attributes={'phase': 'other'})), False),
                  # The identity of a revisable event does not change.
                  (self.hold(), self.hold(issue=10), False),
@@ -411,6 +424,27 @@ class RefusalTests(Archive):
                 self.ingest(name, [first])
                 record = self.ingest(name, [second])
                 self.assertEqual((record['revisions'], record['conflicts']), (1, 0) if revision else (0, 1))
+
+    def test_report_keys_and_features(self):
+        # Deciding times sort by instant, not as text.
+        flows = [{'decided_time': t, 'installation': 'a', 'lane': l} for t, l in
+                 (('2026-12-25T12:00:00.5Z', 'x'), ('2026-12-25T12:00:00Z', 'y'), ('2026-12-25T12:00:00.55Z', 'z'))]
+        self.assertEqual([f['lane'] for f in sorted(flows, key=fa._decided_order)], ['y', 'x', 'z'])
+        # Unrecorded attempts are not one attempt.
+        base = {'repaired': 0, 'installation': 'a', 'release': 'r1', 'path': None, 'repository': None}
+        self.assertEqual([fa._features(dict(base, attempts=n))[0] for n in (0, None, 1, 2)],
+                         ['attempts=unrecorded', 'attempts=unrecorded', 'attempts=1', 'attempts=>1'])
+        # Token totals saturate where SQLite's INTEGER ends, as the console's sums do.
+        big = {'usage': {'input': 9007199254740991, 'output': 1}}
+        flow = {'lane': 'l', 'outcome': 'failed', 'category': 'c', 'station': 's', 'first': '2026-12-25T00:00:00Z',
+                'last': '2026-12-25T00:00:01Z', 'engine': [big] * 1025}
+        row = fa._flow_row('a', flow, {}, None)
+        self.assertIn(fa.MAX_TOKENS, row)
+        self.conn.execute('CREATE TEMP TABLE t (v INTEGER)')
+        self.conn.execute('INSERT INTO t VALUES (?)', (fa.MAX_TOKENS,))
+        # Twin: small totals are exact sums.
+        self.assertIn(2050, fa._flow_row('a', dict(flow, engine=[{'usage': {'input': 2, 'output': 2}}] * 1025), {},
+                                         None))
 
     def test_an_event_sqlite_cannot_hold_is_refused(self):
         late = dt.datetime(2300, 1, 1, tzinfo=dt.timezone.utc)
