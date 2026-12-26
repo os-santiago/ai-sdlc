@@ -119,7 +119,9 @@ GO_RECEIVE = re.compile(r'<-\s*time\s*\.\s*(?:After|Tick)\s*\(')
 GO_CASE_BEFORE = re.compile(r'\bcase\s+(?:[\w\s,]*?(?::=|=)\s*)?$')
 GO_IMPORT_NAME = re.compile(r'(?<![\w.])([A-Za-z_]\w*|\.)\s*$')
 GO_SELECT_BEFORE = re.compile(r'\bselect\s*$')
-GO_FIRST_DECL = re.compile(r'(?m)^(?:func|type|var|const)\b')
+GO_PACKAGE = re.compile(r'\s*package\s+\w+\s*;?')
+GO_IMPORT = re.compile(r'[\s;]*import\b\s*')
+GO_IMPORT_ALIAS = re.compile(r'(?:[A-Za-z_]\w*|\.)\s*')
 CLOSERS = {'(': ')', '{': '}', '[': ']'}
 
 
@@ -212,6 +214,8 @@ def _binds_only_import(path, name):
         return False  # a function may rebind the module's name
     imported = False
     top = {id(statement) for statement in tree.body}
+    # "time: object" annotates without binding; its annotation is still scanned.
+    annotated = {id(node.target) for node in ast.walk(tree) if isinstance(node, ast.AnnAssign) and node.value is None}
     for node in _module_scope_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -224,7 +228,8 @@ def _binds_only_import(path, name):
         elif isinstance(node, ast.ImportFrom):
             if any((alias.asname or alias.name) in (name, '*') for alias in node.names):
                 return False
-        elif isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load):
+        elif (isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load)
+              and id(node) not in annotated):
             return False
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
             return False
@@ -481,11 +486,28 @@ def _bubble_body(code, open_paren):
 def _go_imports(text, spans, code):
     """Return [(name, path)] for each import; name is None without an alias.
 
-    Every string literal before the first declaration is an import path.
+    The import declarations are read in order after the package clause, so
+    the string literals in them are the import paths and no literal of a
+    later declaration (however indented) is taken for one.
     """
-    first = GO_FIRST_DECL.search(code)
-    limit = first.start() if first else len(text)
-    header = _blank(text, spans, {'comment'})
+    header = _blank(text, spans, {'comment'})  # strings kept, offsets as in code
+    package = GO_PACKAGE.match(header)
+    if not package:
+        raise ValueError('no package clause')
+    ends = {start: end for start, end, kind in spans if kind == 'string'}
+    limit = k = package.end()
+    while (match := GO_IMPORT.match(header, k)):
+        k = match.end()
+        if header.startswith('(', k):
+            k = _close(code, k)  # brackets matched with the literals blanked
+        else:
+            alias = GO_IMPORT_ALIAS.match(header, k)
+            if k not in ends and alias and alias.end() in ends:
+                k = alias.end()
+            if k not in ends:
+                raise ValueError('import declaration without a path')
+            k = ends[k]
+        limit = k
     imports = []
     for start, end, kind in spans:
         if kind != 'string' or start >= limit:
@@ -502,7 +524,7 @@ def _go_shadowed(code, name):
     return bool(re.search(rf'(?<![\w.]){n}(?:\s*,\s*\w+)*\s*:=', code)
                 or re.search(rf'\b(?:var|const|type)\s+(?:\w+\s*,\s*)*{n}\b', code)
                 or re.search(rf'[(,]\s*{n}\s*(?:,|\s[\w*\[(])', code)
-                or re.search(rf'(?m)^\s*(?:\w+\s*,\s*)*{n}(?:\s*,\s*\w+)*\s*(?:=(?!=)|\s[\w*\[(])', code))
+                or re.search(rf'(?m)(?:^|[(;])\s*(?:\w+\s*,\s*)*{n}(?:\s*,\s*\w+)*\s*(?:=(?!=)|\s[\w*\[(])', code))
 
 
 def _go_bubble_name(imports, code):

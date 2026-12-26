@@ -362,9 +362,23 @@ class ShardTests(unittest.TestCase):
                        'import unittest\nclass Base(unittest.TestCase):\n    pass\nclass Case(Base):\n'
                        '    def test_one(self):\n        pass\n',
                        'import unittest\nclass Base(unittest.TestCase):\n    pass\nclass Mid(Base):\n    pass\n'
-                       'class Case(Mixin, Mid):\n    def test_one(self):\n        pass\n'):
+                       'class Case(Mixin, Mid):\n    def test_one(self):\n        pass\n',
+                       'from unittest import TestCase as Base\nclass Case(Base):\n    def test_one(self):\n        pass\n',
+                       'import unittest\nclass Checks:\n    def test_one(self):\n        pass\n'
+                       'class Case(Checks, unittest.TestCase):\n    pass\n',
+                       'import unittest\nclass Checks:\n    def test_one(self):\n        pass\nclass More(Checks):\n'
+                       '    pass\nclass Case(More, unittest.TestCase):\n    pass\n'):
             with self.subTest(source=source):
                 self.assertIsNone(self.module_problem(source))
+        # A local class counts by its lineage, not by a TestCase-like name.
+        self.assertEqual(self.module_problem('class FakeTestCase:\n    pass\nclass Case(FakeTestCase):\n'
+                                             '    def test_one(self):\n        pass\n'), self.NO_CASE)
+        # A mixin with tests and no test case subclass loads nothing.
+        self.assertEqual(self.module_problem('import unittest\nclass Checks:\n    def test_one(self):\n        pass\n'
+                                             'class Case(unittest.TestCase):\n    pass\n'), self.NO_CASE)
+        # An alias of a name that is no test case is not one.
+        self.assertEqual(self.module_problem('from unittest import mock as Base\nclass Case(Base):\n'
+                                             '    def test_one(self):\n        pass\n'), self.NO_CASE)
         # A subclass of a local class that is no test case is not one either.
         self.assertEqual(self.module_problem('class Base:\n    pass\nclass Case(Base):\n    def test_one(self):\n'
                                              '        pass\n'), self.NO_CASE)

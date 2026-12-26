@@ -48,7 +48,7 @@ class Repo:
         self.write('tools/test_check_ok.py', PASSING_SUITE)
         self.write('tools/pre_audit_check_allowlist.txt', '# empty\n')
         for helper in check.HELPERS:
-            self.write(helper, '')
+            self.write(helper, 'package p\n' if helper.endswith('.go') else '')
         git(self.root, 'init', '-q', '-b', 'main')
         self.commit('base')
         git(self.root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
@@ -341,6 +341,8 @@ class PythonWaitTest(unittest.TestCase):
                  'def g():\n    time = 1\n    import os as time\n'
                  'lambda time: time\nclass C:\n    time = 2\n[time for time in range(2)]\n')
         self.assertEqual(self.dotted({'tools/helper.py': local}), [])
+        # A bare annotation binds nothing.
+        self.assertEqual(self.dotted({'tools/helper.py': 'import time\ntime: object\n'}), [])
 
     def test_dotted_patch_target_not_resolving_to_the_standard_module_is_a_wait(self):
         cases = {
@@ -353,6 +355,7 @@ class PythonWaitTest(unittest.TestCase):
             'global rebinding': {'tools/helper.py': 'import time\ndef f():\n    global time\n'},
             'global rebinding in a method': {'tools/helper.py': 'import time\nclass C:\n    def m(self):\n'
                                                                 '        global time\n        time = 1\n'},
+            'annotated assignment': {'tools/helper.py': 'import time\ntime: object = None\n'},
             'rebound in a module-level block': {'tools/helper.py': 'import time\nif X:\n    time = None\n'},
             'walrus in a comprehension': {'tools/helper.py': 'import time\n[(time := x) for x in xs]\n'},
             'decorator rebinding': {'tools/helper.py': 'import time\n@d(time := 1)\ndef f():\n    pass\n'},
@@ -487,6 +490,26 @@ class GoWaitTest(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertEqual(len(self.go(body, imports=imports)), 1)
 
+    def test_only_import_declarations_hold_import_paths(self):
+        bubble = f'synctest.Test(t, func(t *testing.T) {{ {GO_SLEEP}(1) }})'
+        indented = (f'package p\n\nimport (\n\t{SYNCTEST}\n)\n\n'
+                    f'  func helper() string {{ return "testing/synctest" }}\n'
+                    f'func TestX(t *testing.T) {{ {bubble} }}\n')
+        self.assertEqual(check.go_waits(indented), [])
+        single = (f'package p; import "testing"; import "testing/synctest"; import "time"\n'
+                  f'func TestX(t *testing.T) {{ {bubble} }}\n')
+        self.assertEqual(check.go_waits(single), [])
+        aliased = (f'package p\nimport "testing"\nimport st "testing/synctest"\nimport "time"\n'
+                   f'func TestX(t *testing.T) {{ {bubble.replace("synctest.", "st.")} }}\n')
+        self.assertEqual(check.go_waits(aliased), [])
+        # Twin: a second real import binding the name still makes no bubble.
+        twice = indented.replace('"time"', '"time"\n\t"example.com/x/synctest"')
+        self.assertEqual(len(check.go_waits(twice)), 1)
+        with self.assertRaises(ValueError):
+            check.go_waits('func f() {}\n')
+        with self.assertRaises(ValueError):
+            check.go_waits('package p\nimport x\n')
+
     def test_shadowed_synctest_name_makes_no_bubble(self):
         call = f'synctest.Test(t, func(t *testing.T) {{ {GO_SLEEP}(1) }})'
         bodies = {
@@ -500,6 +523,8 @@ class GoWaitTest(unittest.TestCase):
             'typed var block': f'var (\n\ta = 1\n\tsynctest fake\n)\nfunc TestX(t *testing.T) {{ {call} }}',
             'var block list': f'func TestX(t *testing.T) {{\n\tvar (\n\t\t_, synctest = 0, fake{{}}\n\t)\n\t{call}\n}}',
             'typed var block list': f'var (\n\ta, synctest fake\n)\nfunc TestX(t *testing.T) {{ {call} }}',
+            'one-line var block': f'func TestX(t *testing.T) {{\n\tvar (_, synctest = 0, fake{{}})\n\t{call}\n}}',
+            'var block after a semicolon': f'func TestX(t *testing.T) {{\n\tvar (a = 1; synctest = fake{{}})\n\t{call}\n}}',
             'const': f'const synctest = 1\nfunc TestX(t *testing.T) {{ {call} }}',
             'type': f'type synctest struct{{}}\nfunc TestX(t *testing.T) {{ {call} }}',
             'parameter': f'func helper(t *testing.T, synctest fake) {{ {call} }}',
