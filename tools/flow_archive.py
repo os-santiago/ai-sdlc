@@ -1,0 +1,1238 @@
+#!/usr/bin/env python3
+"""Durable archive of ai-sdlc flow events and a deterministic cross-run report (issue #1773).
+
+Installations are short-lived (rotated clusters, a reinstalled single-node
+cluster), and each keeps only a bounded window of its flow events. This tool
+keeps every ai-sdlc.flow-event (v1, v2 and v3; spec/flow-event.schema.json)
+in an append-only SQLite file on the operator's machine, so a run's history
+survives its installation. See docs/operations/flow-archive.md.
+
+Commands (each takes --db PATH first):
+
+  collect      store the contract-valid events of a snapshot or recording,
+               from --file PATH, --file - (standard input) or --url, the
+               address of a flow console the operator already port-forwarded.
+               Idempotent: events are keyed by (installation, event id); an
+               identical event again is a counted no-op, a different event
+               under a stored id is refused as a conflict, and every refused
+               line is counted by reason in the ingest record.
+  materialize  derive one row per flow by replaying each installation's
+               archived events through the flow console's own fixture mode
+               (flow-console -fixture F -fixture-documents), which writes what
+               the console serves at /api/factory and /api/work. Outcomes,
+               categories and causes are therefore the console's canonical
+               classification (runtime/k8s/internal/flowconsole), never a
+               copy of it.
+  report       write the cross-run report (markdown or JSON): success and
+               first-pass rates, stage lead times, top failure causes,
+               what delivered flows share, per-release deltas and
+               evidence-backed improvement candidates. The same database
+               gives the same bytes. It never files issues.
+  export       write an installation's archived events as JSON lines (the
+               window materialize replays; also a portable backup).
+
+Standard library only. No model calls. Network access only for collect --url,
+bounded in size and time, http(s) only and without following redirects.
+"""
+import argparse
+import calendar
+import contextlib
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME = ROOT / 'runtime/k8s'
+
+# The event contract (spec/flow-event.schema.json and
+# runtime/k8s/internal/flowevent). tools/test_flow_archive.py pins these sets
+# to both sources and checks the validator against flowevent.Decode itself.
+V1, V2, V3 = 'ai-sdlc.flow-event/v1', 'ai-sdlc.flow-event/v2', 'ai-sdlc.flow-event/v3'
+STAGE_COMPONENT = {
+    'intake': 'intake', 'admission': 'admission-controller', 'planning': 'orchestrator',
+    'execution': 'worker', 'verification': 'verifier', 'review': 'verifier',
+    'publication': 'release-manager', 'external-review': 'release-manager', 'merge': 'release-manager',
+    'build': 'delivery-controller', 'release': 'delivery-controller', 'deploy': 'delivery-controller',
+    'production-verify': 'delivery-controller',
+}
+STAGES = {
+    V3: frozenset(STAGE_COMPONENT),
+    V2: frozenset(STAGE_COMPONENT) - {'build', 'release', 'deploy', 'production-verify'},
+    V1: frozenset(STAGE_COMPONENT) - {'build', 'release', 'deploy', 'production-verify', 'external-review'},
+}
+KINDS = frozenset(['started', 'progressed', 'completed', 'failed', 'stopped-safely', 'waiting', 'retried',
+                   'quarantined', 'degraded', 'blocked'])
+_ATTRIBUTES_V1 = ['phase', 'exitCode', 'reason', 'decision', 'risk', 'status', 'changes', 'modelCalls', 'sequence',
+                  'inputBytes', 'outputBytes', 'responseStatus', 'cleanup', 'cleanupAttempts', 'generation',
+                  'previousAttempt', 'waitedMs', 'effects', 'source', 'effect']
+_ATTRIBUTES_V2 = _ATTRIBUTES_V1 + ['round', 'childAttempt', 'reply', 'repair']
+_ATTRIBUTES_V3 = _ATTRIBUTES_V2 + ['module', 'revision', 'image', 'rollout', 'rollback', 'modules', 'moduleCount',
+                                   'trace', 'generationEnded', 'run', 'noChange', 'noChangeCounts', 'criteria',
+                                   'findings', 'engineExit', 'engineBudget', 'engineCounts', 'engineUsage',
+                                   'engineTime']
+ATTRIBUTES = {V1: frozenset(_ATTRIBUTES_V1), V2: frozenset(_ATTRIBUTES_V2), V3: frozenset(_ATTRIBUTES_V3)}
+GENERATIVE_STEPS = frozenset(['execution/model-call', 'review/model-call', 'execution/candidate'])
+FIELDS = ('version', 'id', 'time', 'component', 'repository', 'issue', 'workItem', 'attempt', 'stage', 'step',
+          'kind', 'work', 'diagnostic', 'durationMs', 'latencyMs', 'attributes')
+MAX_ATTRIBUTES = 8
+# flowevent.MaxLineBytes is the bufio.Scanner buffer: a line and its newline
+# must fit in it.
+MAX_LINE_BYTES = 4095
+MAX_MS = 7 * 24 * 3600 * 1000
+
+ID_RE = re.compile(r'[a-f0-9]{24}')
+NAME_RE = re.compile(r'[a-z0-9][a-z0-9.-]{0,79}')
+WORK_ITEM_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+REPOSITORY_RE = re.compile(r'[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}')
+VALUE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
+TIME_RE = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?'
+                     r'(?:(Z)|([+-])([0-9]{2}):([0-9]{2}))')
+
+SNAPSHOT_VERSIONS = frozenset(['ai-sdlc.flow-snapshot/v1', 'ai-sdlc.flow-snapshot/v2'])
+FACTORY_VERSION = 'ai-sdlc.flow-factory/v1'
+SCHEMA_VERSION = 1
+# One replay: flowevent.MaxFixtureSize events and flowconsole.MaxFactoryFlows
+# flows; a larger installation is replayed in lane-disjoint chunks.
+MAX_REPLAY_EVENTS = 50000
+MAX_REPLAY_LANES = 1000
+DEFAULT_MAX_BYTES = 64 << 20
+DEFAULT_MAX_FUTURE_SKEW = 3600
+SNAPSHOT_PAGE = 5000
+MILESTONES = ['issue-received', 'admitted', 'generating', 'verified', 'reviewed', 'pr-published', 'merged',
+              'built', 'released', 'deployed', 'production-verified']
+
+
+class Refusal(Exception):
+    """A named refusal: the tool stops before any further effect."""
+
+    def __init__(self, reason, detail=''):
+        super().__init__(reason if not detail else '%s: %s' % (reason, detail))
+        self.reason = reason
+
+
+# ---------------------------------------------------------------- validation
+
+class _LineRefused(Exception):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise _LineRefused('duplicate-key')
+        out[key] = value
+    return out
+
+
+def _constant(name):
+    raise _LineRefused('malformed')
+
+
+def strict_json(text):
+    """json.loads that refuses duplicate keys and NaN/Infinity, like a careful decoder."""
+    return json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant)
+
+
+def _integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def normalize_time(value):
+    """The event time as Go re-encodes it after flowevent.Decode: UTC, RFC 3339, fraction without trailing zeros.
+
+    Raises _LineRefused('time') outside the contract (RFC 3339, year 2000 to 9999 as written).
+    """
+    if not isinstance(value, str):
+        raise _LineRefused('time')
+    m = TIME_RE.fullmatch(value)
+    if not m:
+        raise _LineRefused('time')
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    fraction = m.group(7) or ''
+    try:
+        local = dt.datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        raise _LineRefused('time') from None
+    offset = 0
+    if not m.group(8):
+        oh, om = int(m.group(10)), int(m.group(11))
+        if oh > 23 or om > 59:
+            raise _LineRefused('time')
+        offset = (oh * 60 + om) * (1 if m.group(9) == '+' else -1)
+    if year < 2000 or year > 9999:
+        raise _LineRefused('time')
+    try:
+        utc = local - dt.timedelta(minutes=offset)
+    except OverflowError:
+        raise _LineRefused('time') from None
+    if utc.year > 9999:
+        raise _LineRefused('time')
+    fraction = fraction.rstrip('0')
+    return utc.strftime('%Y-%m-%dT%H:%M:%S') + ('.' + fraction if fraction else '') + 'Z'
+
+
+def time_ns(value):
+    """Nanoseconds since the epoch of an RFC 3339 time (as Go encodes it)."""
+    m = TIME_RE.fullmatch(value)
+    if not m:
+        raise ValueError('invalid time')
+    seconds = calendar.timegm(tuple(int(m.group(i)) for i in range(1, 7)))
+    if not m.group(8):
+        sign = 1 if m.group(9) == '+' else -1
+        seconds -= sign * (int(m.group(10)) * 3600 + int(m.group(11)) * 60)
+    return seconds * 10 ** 9 + int((m.group(7) or '').ljust(9, '0'))
+
+
+def validate_event(obj):
+    """Return the canonical v3 form of a decoded event, or raise _LineRefused.
+
+    The rules are the schema's and flowevent.Decode's together; where they
+    differ (a zero issue or duration, null, an empty repository) the stricter
+    one holds, so the archive never stores an event the console refuses.
+    """
+    if not isinstance(obj, dict):
+        raise _LineRefused('not-object')
+    for key in obj:
+        if key not in FIELDS:
+            raise _LineRefused('unknown-field')
+    version = obj.get('version')
+    if version not in (V1, V2, V3):
+        raise _LineRefused('version')
+    if not (isinstance(obj.get('id'), str) and ID_RE.fullmatch(obj['id'])):
+        raise _LineRefused('id')
+    when = normalize_time(obj.get('time'))
+    stage = obj.get('stage')
+    if not isinstance(stage, str) or stage not in STAGES[version]:
+        raise _LineRefused('stage')
+    if obj.get('component') != STAGE_COMPONENT[stage]:
+        raise _LineRefused('component')
+    if not isinstance(obj.get('kind'), str) or obj['kind'] not in KINDS:
+        raise _LineRefused('kind')
+    step = obj.get('step', '')
+    if 'step' in obj and not (isinstance(step, str) and NAME_RE.fullmatch(step)):
+        raise _LineRefused('step')
+    work = 'generative' if stage + '/' + step in GENERATIVE_STEPS else 'automated'
+    if version == V1:
+        if 'work' in obj:
+            raise _LineRefused('work')
+    elif obj.get('work') != work or not isinstance(obj.get('work'), str):
+        raise _LineRefused('work')
+    if 'repository' in obj and not (isinstance(obj['repository'], str) and REPOSITORY_RE.fullmatch(obj['repository'])):
+        raise _LineRefused('repository')
+    if 'issue' in obj and not (_integer(obj['issue']) and 1 <= obj['issue'] <= 1 << 30):
+        raise _LineRefused('issue')
+    if 'workItem' in obj and not (isinstance(obj['workItem'], str) and WORK_ITEM_RE.fullmatch(obj['workItem'])):
+        raise _LineRefused('work-item')
+    if 'issue' not in obj and 'workItem' not in obj:
+        raise _LineRefused('no-lane')
+    if 'attempt' in obj and not (_integer(obj['attempt']) and 1 <= obj['attempt'] <= 1000):
+        raise _LineRefused('attempt')
+    if 'diagnostic' in obj and not (isinstance(obj['diagnostic'], str) and NAME_RE.fullmatch(obj['diagnostic'])):
+        raise _LineRefused('diagnostic')
+    for key, reason in (('durationMs', 'duration'), ('latencyMs', 'latency')):
+        if key in obj and not (_integer(obj[key]) and 1 <= obj[key] <= MAX_MS):
+            raise _LineRefused(reason)
+    attributes = obj.get('attributes', {})
+    if not isinstance(attributes, dict):
+        raise _LineRefused('attributes')
+    if len(attributes) > MAX_ATTRIBUTES:
+        raise _LineRefused('attributes')
+    for key, value in attributes.items():
+        if key not in ATTRIBUTES[version]:
+            raise _LineRefused('attribute-key')
+        if not (isinstance(value, str) and VALUE_RE.fullmatch(value)):
+            raise _LineRefused('attribute-value')
+    out = {'version': V3, 'id': obj['id'], 'time': when, 'component': obj['component']}
+    for key in ('repository', 'issue', 'workItem', 'attempt'):
+        if key in obj:
+            out[key] = obj[key]
+    out['stage'] = stage
+    if step:
+        out['step'] = step
+    out['kind'] = obj['kind']
+    out['work'] = work
+    for key in ('diagnostic', 'durationMs', 'latencyMs'):
+        if key in obj:
+            out[key] = obj[key]
+    if attributes:
+        out['attributes'] = {k: attributes[k] for k in sorted(attributes)}
+    return out
+
+
+def validate_line(raw):
+    """Classify one input line: ('skip', None), ('refused', reason) or ('event', (canonical, original version))."""
+    if len(raw) > MAX_LINE_BYTES:
+        return 'refused', 'oversized-line'
+    text = raw.strip()
+    if not text or text.startswith(b'#'):
+        return 'skip', None
+    try:
+        decoded = text.decode('utf-8')
+    except UnicodeDecodeError:
+        return 'refused', 'encoding'
+    try:
+        obj = strict_json(decoded)
+    except _LineRefused as refused:
+        return 'refused', refused.reason
+    except (ValueError, RecursionError):
+        return 'refused', 'malformed'
+    try:
+        return 'event', (validate_event(obj), obj.get('version'))
+    except _LineRefused as refused:
+        return 'refused', refused.reason
+
+
+def canonical_line(event):
+    return json.dumps(event, separators=(',', ':'))
+
+
+def lane_of(event):
+    """flowevent.Event.Lane: the issue lane when known, otherwise the work item."""
+    if event.get('issue', 0) > 0:
+        if event.get('repository'):
+            return '%s#%d' % (event['repository'], event['issue'])
+        return '#%d' % event['issue']
+    return 'work-item/' + event['workItem']
+
+
+# ------------------------------------------------------------------ database
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS installations (
+  name TEXT PRIMARY KEY, cluster TEXT, repository TEXT, release TEXT,
+  first_seen TEXT NOT NULL, last_seen TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ingests (
+  id INTEGER PRIMARY KEY, installation TEXT NOT NULL REFERENCES installations(name),
+  source TEXT NOT NULL, format TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
+  release TEXT, repository TEXT, collected_at TEXT NOT NULL,
+  lines INTEGER NOT NULL, skipped INTEGER NOT NULL, accepted INTEGER NOT NULL, duplicates INTEGER NOT NULL,
+  conflicts INTEGER NOT NULL, refused INTEGER NOT NULL, refusals TEXT NOT NULL, gap INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS events (
+  installation TEXT NOT NULL REFERENCES installations(name), id TEXT NOT NULL,
+  recorded_version TEXT NOT NULL, time TEXT NOT NULL, time_ns INTEGER NOT NULL, component TEXT NOT NULL,
+  repository TEXT, issue INTEGER, work_item TEXT, attempt INTEGER, stage TEXT NOT NULL, step TEXT,
+  kind TEXT NOT NULL, work TEXT NOT NULL, diagnostic TEXT, duration_ms INTEGER, latency_ms INTEGER,
+  attributes TEXT, lane TEXT NOT NULL, canonical TEXT NOT NULL,
+  ingest INTEGER NOT NULL REFERENCES ingests(id),
+  PRIMARY KEY (installation, id));
+CREATE INDEX IF NOT EXISTS events_lane ON events (installation, lane);
+CREATE TABLE IF NOT EXISTS flows (
+  installation TEXT NOT NULL REFERENCES installations(name), lane TEXT NOT NULL,
+  repository TEXT, issue INTEGER, outcome TEXT NOT NULL, category TEXT NOT NULL, station TEXT NOT NULL,
+  cause TEXT, trigger_station TEXT, trigger_cause TEXT, state TEXT, attempts INTEGER NOT NULL,
+  repaired INTEGER NOT NULL, first_pass INTEGER NOT NULL, path TEXT NOT NULL,
+  decided_id TEXT NOT NULL, decided_time TEXT NOT NULL, decided_stage TEXT NOT NULL, decided_step TEXT,
+  decided_kind TEXT NOT NULL, decided_diagnostic TEXT,
+  first TEXT NOT NULL, last TEXT NOT NULL, lead_time_ms INTEGER, no_change TEXT,
+  model_calls INTEGER, generative_ms INTEGER, automated_ms INTEGER, tokens_input INTEGER, tokens_output INTEGER,
+  release TEXT, flow TEXT NOT NULL,
+  PRIMARY KEY (installation, lane));
+CREATE TABLE IF NOT EXISTS materializations (
+  installation TEXT PRIMARY KEY REFERENCES installations(name), events INTEGER NOT NULL,
+  newest_row INTEGER NOT NULL, replays INTEGER NOT NULL, read_at TEXT, documents_sha256 TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS events_append_only_update BEFORE UPDATE ON events
+  BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_append_only_delete BEFORE DELETE ON events
+  BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS ingests_append_only_update BEFORE UPDATE ON ingests
+  BEGIN SELECT RAISE(ABORT, 'ingests are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS ingests_append_only_delete BEFORE DELETE ON ingests
+  BEGIN SELECT RAISE(ABORT, 'ingests are append-only'); END;
+'''
+
+
+def _check_parent(parent):
+    try:
+        info = os.stat(parent)
+    except FileNotFoundError:
+        raise Refusal('database-parent-missing') from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refusal('database-parent-not-directory')
+    if info.st_mode & stat.S_IWOTH:
+        raise Refusal('database-parent-world-writable')
+
+
+def _check_file(path):
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise Refusal('database-not-regular-file')
+    if info.st_uid != os.geteuid():
+        raise Refusal('database-owner')
+    if info.st_mode & 0o077:
+        raise Refusal('database-mode', 'expected 0600, found %04o' % stat.S_IMODE(info.st_mode))
+
+
+def open_db(path, create):
+    """Open the archive. A new file is created 0600; an existing one must be ours, regular and 0600.
+
+    The parent directory must not be world-writable (a missing one is created
+    0700 when create is set).
+    """
+    path = Path(path)
+    parent = path.parent if str(path.parent) else Path('.')
+    if create and not parent.exists():
+        os.makedirs(parent, mode=0o700)
+    _check_parent(parent)
+    if not os.path.lexists(path):
+        if not create:
+            raise Refusal('database-missing')
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    _check_file(path)
+    conn = sqlite3.connect(str(path), isolation_level=None, timeout=10)
+    conn.execute('PRAGMA journal_mode=DELETE')
+    conn.execute('PRAGMA synchronous=FULL')
+    conn.execute('PRAGMA foreign_keys=ON')
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        for statement in SCHEMA.split(';\n'):
+            if statement.strip():
+                conn.execute(statement)
+        row = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+        if row is None:
+            conn.execute("INSERT INTO meta (key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+        elif row[0] != str(SCHEMA_VERSION):
+            raise Refusal('database-schema', 'archive schema %s, tool schema %d' % (row[0], SCHEMA_VERSION))
+        conn.execute('COMMIT')
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute('ROLLBACK')
+        conn.close()
+        raise
+    return conn
+
+
+# ------------------------------------------------------------------- collect
+
+def read_bounded(stream, max_bytes):
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise Refusal('input-too-large', 'over %d bytes' % max_bytes)
+    return data
+
+
+def snapshot_lines(document):
+    """The events of a flow snapshot document as JSON lines, and its gap flag.
+
+    An element that is not {cursor, event} with an event object becomes a
+    line the validator refuses, so it is counted, not dropped.
+    """
+    events = document.get('events')
+    if not isinstance(events, list):
+        raise Refusal('snapshot-malformed')
+    lines = []
+    for element in events:
+        if isinstance(element, dict) and isinstance(element.get('event'), dict):
+            lines.append(json.dumps(element['event'], separators=(',', ':')).encode())
+        else:
+            lines.append(b'"not an event"')
+    return lines, document.get('gap') is True
+
+
+def parse_input(data, fmt):
+    """Split an input into lines: (format, lines, gap)."""
+    if fmt in ('auto', 'snapshot') and data.lstrip()[:1] == b'{':
+        try:
+            document = strict_json(data.decode('utf-8'))
+        except (_LineRefused, ValueError, RecursionError):
+            document = None
+        if isinstance(document, dict) and document.get('version') in SNAPSHOT_VERSIONS:
+            lines, gap = snapshot_lines(document)
+            return 'snapshot', lines, gap
+    if fmt == 'snapshot':
+        raise Refusal('snapshot-malformed')
+    # Lines end at a newline only, as flowevent.Decode's scanner reads them.
+    lines = data.split(b'\n')
+    if lines and lines[-1] == b'':
+        lines.pop()
+    return 'jsonl', lines, False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Refusal('url-redirect', 'the flow console answered %d; redirects are not followed' % code)
+
+
+def check_url(url):
+    """The base address of a port-forwarded flow console: http(s), a host, no credentials, query or fragment."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port
+    except ValueError:
+        raise Refusal('url-invalid') from None
+    if parts.scheme not in ('http', 'https'):
+        raise Refusal('url-scheme', 'only http and https')
+    if not parts.hostname or '@' in parts.netloc:
+        raise Refusal('url-invalid', 'a host and no user information')
+    if parts.query or parts.fragment or url.endswith('?') or '#' in url:
+        raise Refusal('url-invalid', 'no query or fragment')
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip('/'), '', ''))
+
+
+def fetch_snapshot(url, max_bytes, timeout, max_pages, opener=None, clock=time.monotonic):
+    """Read every /api/snapshot page of a flow console: (lines, gap, sha256, bytes).
+
+    Bounded: the cumulative bytes, the number of pages and an overall deadline
+    of timeout seconds (each read also times out). No redirect is followed and
+    no proxy is used.
+    """
+    base = check_url(url)
+    opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    deadline = clock() + timeout
+    digest, total, lines, gap, since = hashlib.sha256(), 0, [], False, None
+    for _ in range(max_pages):
+        query = {'limit': str(SNAPSHOT_PAGE)}
+        if since is not None:
+            query['since'] = str(since)
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise Refusal('url-timeout')
+        request = urllib.request.Request(base + '/api/snapshot?' + urllib.parse.urlencode(query),
+                                         headers={'Accept': 'application/json'})
+        try:
+            with opener.open(request, timeout=max(0.1, min(remaining, timeout))) as response:
+                if response.status != 200:
+                    raise Refusal('url-status', str(response.status))
+                if response.geturl().split('?')[0] != base + '/api/snapshot':
+                    raise Refusal('url-redirect')
+                body = bytearray()
+                while True:
+                    if clock() > deadline:
+                        raise Refusal('url-timeout')
+                    chunk = response.read(min(65536, max_bytes - total - len(body) + 1))
+                    if not chunk:
+                        break
+                    body += chunk
+                    if total + len(body) > max_bytes:
+                        raise Refusal('input-too-large', 'over %d bytes' % max_bytes)
+        except Refusal:
+            raise
+        except urllib.error.HTTPError as error:
+            error.close()
+            raise Refusal('url-status', str(error.code)) from None
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise Refusal('url-unreachable', type(error).__name__) from None
+        total += len(body)
+        digest.update(bytes(body))
+        try:
+            document = strict_json(bytes(body).decode('utf-8'))
+        except (_LineRefused, ValueError, RecursionError):
+            raise Refusal('snapshot-malformed') from None
+        if not isinstance(document, dict) or document.get('version') not in SNAPSHOT_VERSIONS:
+            raise Refusal('snapshot-malformed')
+        page, page_gap = snapshot_lines(document)
+        lines += page
+        gap = gap or page_gap
+        nxt, more = document.get('next'), document.get('more')
+        if not _integer(nxt) or not isinstance(more, bool):
+            raise Refusal('snapshot-malformed')
+        if not more:
+            return lines, gap, digest.hexdigest(), total
+        if since is not None and nxt <= since:
+            raise Refusal('snapshot-no-progress')
+        since = nxt
+    raise Refusal('url-too-many-pages', 'over %d pages' % max_pages)
+
+
+def _label(value, pattern, reason):
+    if value is not None and not pattern.fullmatch(value):
+        raise Refusal(reason)
+    return value
+
+
+def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_future_skew=DEFAULT_MAX_FUTURE_SKEW,
+           cluster=None, release=None, repository=None, gap=False):
+    """Store the contract-valid events of lines in one transaction; return the ingest record.
+
+    Every line is accounted for: skipped (blank or comment), accepted (new),
+    duplicate (identical to a stored event), conflict (a different event
+    under a stored id; the stored one is kept) or refused by reason.
+    """
+    _label(installation, NAME_RE, 'installation-invalid')
+    _label(cluster, NAME_RE, 'cluster-invalid')
+    _label(release, VALUE_RE, 'release-invalid')
+    _label(repository, REPOSITORY_RE, 'repository-invalid')
+    collected = now.astimezone(dt.timezone.utc)
+    collected_text = collected.strftime('%Y-%m-%dT%H:%M:%SZ')
+    horizon = (calendar.timegm(collected.timetuple()) + max_future_skew) * 10 ** 9
+    counts = {'lines': 0, 'skipped': 0, 'accepted': 0, 'duplicates': 0, 'conflicts': 0, 'refused': 0}
+    refusals = {}
+    candidates = {}
+
+    def refuse(reason):
+        counts['refused'] += 1
+        refusals[reason] = refusals.get(reason, 0) + 1
+
+    for raw in lines:
+        counts['lines'] += 1
+        verdict, value = validate_line(raw)
+        if verdict == 'skip':
+            counts['skipped'] += 1
+            continue
+        if verdict == 'refused':
+            refuse(value)
+            continue
+        event, recorded = value
+        if time_ns(event['time']) > horizon:
+            refuse('future-time')
+            continue
+        line = canonical_line(event)
+        seen = candidates.get(event['id'])
+        if seen is not None:
+            if seen[0] == line:
+                counts['duplicates'] += 1
+            else:
+                counts['conflicts'] += 1
+            continue
+        candidates[event['id']] = (line, event, recorded)
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        row = conn.execute('SELECT cluster FROM installations WHERE name = ?', (installation,)).fetchone()
+        if row is None:
+            conn.execute('INSERT INTO installations (name, cluster, repository, release, first_seen, last_seen) '
+                         'VALUES (?, ?, ?, ?, ?, ?)', (installation, cluster, repository, release, collected_text,
+                                                       collected_text))
+        else:
+            if cluster is not None and row[0] is not None and row[0] != cluster:
+                raise Refusal('installation-identity', 'the installation was recorded with another cluster label')
+            conn.execute('UPDATE installations SET last_seen = MAX(last_seen, ?), cluster = COALESCE(cluster, ?), '
+                         'repository = COALESCE(?, repository), release = COALESCE(?, release) WHERE name = ?',
+                         (collected_text, cluster, repository, release, installation))
+        new = []
+        for event_id in sorted(candidates):
+            line, event, recorded = candidates[event_id]
+            stored = conn.execute('SELECT canonical FROM events WHERE installation = ? AND id = ?',
+                                  (installation, event_id)).fetchone()
+            if stored is None:
+                new.append((line, event, recorded))
+            elif stored[0] == line:
+                counts['duplicates'] += 1
+            else:
+                counts['conflicts'] += 1
+        counts['accepted'] = len(new)
+        if counts['conflicts']:
+            refusals['conflict'] = counts['conflicts']
+        cursor = conn.execute(
+            'INSERT INTO ingests (installation, source, format, sha256, bytes, release, repository, collected_at, '
+            'lines, skipped, accepted, duplicates, conflicts, refused, refusals, gap) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (installation, source, fmt, sha256, size, release, repository, collected_text, counts['lines'],
+             counts['skipped'], counts['accepted'], counts['duplicates'], counts['conflicts'], counts['refused'],
+             json.dumps(refusals, sort_keys=True), int(gap)))
+        ingest_id = cursor.lastrowid
+        for line, event, recorded in new:
+            attributes = event.get('attributes')
+            conn.execute(
+                'INSERT INTO events (installation, id, recorded_version, time, time_ns, component, repository, issue, '
+                'work_item, attempt, stage, step, kind, work, diagnostic, duration_ms, latency_ms, attributes, lane, '
+                'canonical, ingest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (installation, event['id'], recorded, event['time'], time_ns(event['time']), event['component'],
+                 event.get('repository'), event.get('issue'), event.get('workItem'), event.get('attempt'),
+                 event['stage'], event.get('step'), event['kind'], event['work'], event.get('diagnostic'),
+                 event.get('durationMs'), event.get('latencyMs'),
+                 json.dumps(attributes, sort_keys=True) if attributes else None, lane_of(event), line, ingest_id))
+        conn.execute('COMMIT')
+    except BaseException:
+        conn.execute('ROLLBACK')
+        raise
+    record = dict(counts, installation=installation, ingest=ingest_id, source=source, format=fmt,
+                  refusals=dict(sorted(refusals.items())), gap=gap)
+    return record
+
+
+# --------------------------------------------------------------- materialize
+
+def replay_command(flow_console):
+    if flow_console:
+        return [flow_console], None
+    return ['go', 'run', './components/flow-console/cmd'], str(RUNTIME)
+
+
+def _replay_env():
+    env = {k: v for k, v in os.environ.items() if k != 'DATABASE_URL' and not k.startswith('AI_SDLC_FLOW_CONSOLE_')}
+    return env
+
+
+def replay(lines, read_at, flow_console=None, timeout=900, max_output=256 << 20):
+    """The console's /api/factory and /api/work documents for these event lines, read at read_at."""
+    command, cwd = replay_command(flow_console)
+    with tempfile.TemporaryDirectory(prefix='flow-archive-') as directory:
+        os.chmod(directory, 0o700)
+        path = os.path.join(directory, 'window.jsonl')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            for line in lines:
+                out.write(line + '\n')
+        argv = command + ['-fixture', path, '-fixture-documents']
+        if read_at:
+            argv += ['-fixture-now', read_at]
+        try:
+            result = subprocess.run(argv, cwd=cwd, env=_replay_env(), stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=timeout, check=False)
+        except FileNotFoundError:
+            raise Refusal('replay-unavailable', 'flow console replay command not found (Go toolchain or '
+                                                '--flow-console)') from None
+        except subprocess.TimeoutExpired:
+            raise Refusal('replay-timeout') from None
+    if result.returncode != 0:
+        tail = result.stderr.decode('utf-8', 'replace').strip().splitlines()[-1:] or ['']
+        raise Refusal('replay-failed', tail[0][:200])
+    if len(result.stdout) > max_output:
+        raise Refusal('replay-output-too-large')
+    try:
+        documents = strict_json(result.stdout.decode('utf-8'))
+    except (_LineRefused, ValueError, RecursionError):
+        raise Refusal('replay-malformed') from None
+    if not isinstance(documents, dict) or set(documents) != {'factory', 'work'}:
+        raise Refusal('replay-malformed')
+    factory, work = documents['factory'], documents['work']
+    if not isinstance(factory, dict) or factory.get('version') != FACTORY_VERSION:
+        raise Refusal('replay-malformed', 'not an %s document' % FACTORY_VERSION)
+    flows = factory.get('flows')
+    if not isinstance(flows, list) or not isinstance(factory.get('yield'), dict):
+        raise Refusal('replay-malformed')
+    if factory['yield'].get('flows') != len(flows):
+        raise Refusal('replay-truncated', 'the factory document listed %d of %s flows'
+                      % (len(flows), factory['yield'].get('flows')))
+    if not isinstance(work, dict) or not isinstance(work.get('lanes', {}), dict):
+        raise Refusal('replay-malformed')
+    return documents, hashlib.sha256(result.stdout).hexdigest()
+
+
+def chunks(by_lane):
+    """Lane-disjoint replay windows of at most MAX_REPLAY_LANES lanes and MAX_REPLAY_EVENTS events."""
+    out, current, size = [], [], 0
+    for lane in sorted(by_lane):
+        n = len(by_lane[lane])
+        if n > MAX_REPLAY_EVENTS:
+            raise Refusal('lane-too-large', 'a lane holds more than %d events' % MAX_REPLAY_EVENTS)
+        if current and (len(current) >= MAX_REPLAY_LANES or size + n > MAX_REPLAY_EVENTS):
+            out.append(current)
+            current, size = [], 0
+        current.append(lane)
+        size += n
+    if current:
+        out.append(current)
+    return out
+
+
+def _flow_row(installation, flow, work_lanes, release):
+    decided = flow.get('decided') or {}
+    trigger = flow.get('trigger') or {}
+    work = work_lanes.get(flow['lane']) or {}
+    tokens_in = tokens_out = None
+    for engine in flow.get('engine') or []:
+        usage = engine.get('usage') if isinstance(engine, dict) else None
+        if isinstance(usage, dict):
+            tokens_in = (tokens_in or 0) + int(usage.get('input') or 0)
+            tokens_out = (tokens_out or 0) + int(usage.get('output') or 0)
+    delivered = flow['outcome'] == 'delivered'
+    no_change = (flow.get('noChange') or {}).get('cause')
+    return (installation, flow['lane'], flow.get('repository'), flow.get('issue'), flow['outcome'], flow['category'],
+            flow['station'], flow.get('cause'), trigger.get('station'), trigger.get('cause'), flow.get('state'),
+            int(flow.get('attempts') or 0), int(bool(flow.get('repaired'))),
+            int(delivered and not flow.get('repaired')), '>'.join(flow.get('path') or []),
+            decided.get('id', ''), decided.get('time', ''), decided.get('stage', ''), decided.get('step'),
+            decided.get('kind', ''), decided.get('diagnostic'), flow['first'], flow['last'], flow.get('leadTimeMs'),
+            no_change, work.get('modelCalls'), work.get('generativeMs'), work.get('automatedMs'), tokens_in,
+            tokens_out, release, json.dumps(flow, sort_keys=True, separators=(',', ':')))
+
+
+def materialize(conn, installation=None, flow_console=None, timeout=900):
+    """Replace each installation's flows with the console's classification of its archived events."""
+    names = [row[0] for row in conn.execute('SELECT name FROM installations ORDER BY name')]
+    if installation is not None:
+        if installation not in names:
+            raise Refusal('installation-unknown')
+        names = [installation]
+    summary = []
+    for name in names:
+        rows = conn.execute('SELECT lane, canonical, time, time_ns, rowid FROM events WHERE installation = ? '
+                            'ORDER BY id', (name,)).fetchall()
+        by_lane = {}
+        newest_ns, read_at, newest_row = -1, None, 0
+        for lane, line, when, ns, rowid in rows:
+            by_lane.setdefault(lane, []).append(line)
+            if ns > newest_ns:
+                newest_ns, read_at = ns, when
+            newest_row = max(newest_row, rowid)
+        flows, seen, digest, replays = [], set(), hashlib.sha256(), 0
+        work_lanes = {}
+        for lanes in chunks(by_lane):
+            window = [line for lane in lanes for line in by_lane[lane]]
+            documents, sha = replay(window, read_at, flow_console, timeout)
+            replays += 1
+            digest.update(sha.encode())
+            allowed = set(lanes)
+            for flow in documents['factory']['flows']:
+                lane = flow.get('lane') if isinstance(flow, dict) else None
+                if lane not in allowed or lane in seen:
+                    raise Refusal('replay-lanes', 'a replayed flow lane does not match the exported lanes')
+                for key in ('outcome', 'category', 'station', 'first', 'last'):
+                    if not isinstance(flow.get(key), str):
+                        raise Refusal('replay-malformed')
+                seen.add(lane)
+                flows.append(flow)
+            work_lanes.update(documents['work'].get('lanes') or {})
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            current = conn.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM events WHERE installation = ?',
+                                   (name,)).fetchone()
+            if current != (len(rows), newest_row):
+                raise Refusal('materialize-raced', 'events were collected during the replay; run it again')
+            conn.execute('DELETE FROM flows WHERE installation = ?', (name,))
+            for flow in sorted(flows, key=lambda f: f['lane']):
+                decided = (flow.get('decided') or {}).get('id')
+                release = conn.execute('SELECT i.release FROM events e JOIN ingests i ON i.id = e.ingest '
+                                       'WHERE e.installation = ? AND e.id = ?', (name, decided)).fetchone()
+                conn.execute('INSERT INTO flows VALUES (%s)' % ', '.join(['?'] * 32),
+                             _flow_row(name, flow, work_lanes, release[0] if release else None))
+            conn.execute('INSERT OR REPLACE INTO materializations (installation, events, newest_row, replays, read_at, '
+                         'documents_sha256) VALUES (?, ?, ?, ?, ?, ?)',
+                         (name, len(rows), newest_row, replays, read_at, digest.hexdigest()))
+            conn.execute('COMMIT')
+        except BaseException:
+            conn.execute('ROLLBACK')
+            raise
+        summary.append({'installation': name, 'events': len(rows), 'flows': len(flows), 'replays': replays})
+    return summary
+
+
+# -------------------------------------------------------------------- report
+
+def percentile(values, q):
+    """Nearest rank, as the flow console computes its percentiles: the ceil(q*n)-th smallest value."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    i = min(max(int(math.ceil(q * len(ordered))) - 1, 0), len(ordered) - 1)
+    return ordered[i]
+
+
+def _rate(n, d):
+    return None if d == 0 else round(n / d, 4)
+
+
+def _yield(flows):
+    delivered = sum(1 for f in flows if f['outcome'] == 'delivered')
+    failed = sum(1 for f in flows if f['outcome'] == 'failed')
+    first = sum(1 for f in flows if f['first_pass'])
+    terminal = delivered + failed
+    return {'flows': len(flows), 'delivered': delivered, 'failed': failed, 'inProgress': len(flows) - terminal,
+            'terminal': terminal, 'firstPass': first, 'successRate': _rate(delivered, terminal),
+            'firstPassRate': _rate(first, terminal)}
+
+
+def _stale(conn):
+    out = []
+    for name, events, newest in conn.execute(
+            'SELECT i.name, COUNT(e.id), COALESCE(MAX(e.rowid), 0) FROM installations i '
+            'LEFT JOIN events e ON e.installation = i.name GROUP BY i.name ORDER BY i.name'):
+        row = conn.execute('SELECT events, newest_row FROM materializations WHERE installation = ?',
+                           (name,)).fetchone()
+        if row is None or tuple(row) != (events, newest):
+            out.append(name)
+    return out
+
+
+def _decided_order(f):
+    return f['decided_time'], f['installation'], f['lane']
+
+
+def _example(f):
+    return {'installation': f['installation'], 'lane': f['lane'], 'decided': f['decided_id']}
+
+
+def build_report(conn, examples=3, top=10):
+    """The cross-run report as a dict, a pure function of the database's contents."""
+    stale = _stale(conn)
+    if stale:
+        raise Refusal('report-stale', 'run materialize first for: ' + ', '.join(stale))
+    conn.row_factory = sqlite3.Row
+    try:
+        flows = [dict(r) for r in conn.execute('SELECT * FROM flows ORDER BY installation, lane')]
+        ingests = conn.execute('SELECT COUNT(*) AS n, COALESCE(SUM(refused), 0) AS refused, '
+                               'COALESCE(SUM(conflicts), 0) AS conflicts, COALESCE(SUM(gap), 0) AS gaps FROM ingests'
+                               ).fetchone()
+        refusals = {}
+        for (text,) in conn.execute('SELECT refusals FROM ingests ORDER BY id'):
+            for reason, n in json.loads(text).items():
+                refusals[reason] = refusals.get(reason, 0) + n
+        installations = [dict(r) for r in conn.execute(
+            'SELECT i.name, i.release, (SELECT COUNT(*) FROM events e WHERE e.installation = i.name) AS events '
+            'FROM installations i ORDER BY i.name')]
+        release_order = [r[0] for r in conn.execute(
+            'SELECT release FROM ingests WHERE release IS NOT NULL GROUP BY release ORDER BY MIN(id), release')]
+        events = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+    finally:
+        conn.row_factory = None
+    for f in flows:
+        f['flow'] = json.loads(f['flow'])
+    report = {'version': 'ai-sdlc.flow-archive-report/v1',
+              'archive': {'installations': len(installations), 'events': events, 'ingests': ingests['n'],
+                          'refusedLines': ingests['refused'], 'conflicts': ingests['conflicts'],
+                          'ingestsWithGap': ingests['gaps'], 'refusals': dict(sorted(refusals.items()))},
+              'overall': _yield(flows)}
+    report['installations'] = [dict(_yield([f for f in flows if f['installation'] == i['name']]),
+                                    installation=i['name'], events=i['events']) for i in installations]
+    releases = release_order + (['unrecorded'] if any(f['release'] is None for f in flows) else [])
+    by_release = {r: [f for f in flows if (f['release'] or 'unrecorded') == r] for r in releases}
+    report['releases'] = [dict(_yield(by_release[r]), release=r) for r in releases]
+
+    # Stage lead times: consecutive reached milestones of each flow (the
+    # console's progress bar), and the delivery lead time of merged flows.
+    transitions = {}
+    for f in flows:
+        reached = [m for m in f['flow'].get('milestones') or [] if m.get('state') == 'reached' and m.get('at')]
+        reached.sort(key=lambda m: MILESTONES.index(m['name']) if m['name'] in MILESTONES else len(MILESTONES))
+        for a, b in zip(reached, reached[1:]):
+            ms = (time_ns(b['at']) - time_ns(a['at'])) // 10 ** 6
+            if ms >= 0:
+                transitions.setdefault((a['name'], b['name']), []).append(ms)
+
+    def order(key):
+        a, b = key
+        return (MILESTONES.index(a) if a in MILESTONES else 99, MILESTONES.index(b) if b in MILESTONES else 99, key)
+
+    report['leadTimes'] = [{'from': a, 'to': b, 'count': len(v), 'p50Ms': percentile(v, 0.5),
+                            'p90Ms': percentile(v, 0.9)} for (a, b), v in
+                           ((k, transitions[k]) for k in sorted(transitions, key=order))]
+    leads = [f['lead_time_ms'] for f in flows if f['lead_time_ms'] is not None]
+    report['deliveryLeadTime'] = {'count': len(leads), 'p50Ms': percentile(leads, 0.5), 'p90Ms': percentile(leads, 0.9)}
+
+    failed = [f for f in flows if f['outcome'] == 'failed']
+    terminal = report['overall']['terminal']
+    groups = {}
+    for f in failed:
+        groups.setdefault((f['category'], f['station'], f['cause'] or ''), []).append(f)
+    ranked = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    report['failures'] = [{'category': c, 'station': s, 'cause': cause, 'count': len(v),
+                           'share': _rate(len(v), terminal),
+                           'examples': [_example(f) for f in sorted(v, key=_decided_order)[:examples]]}
+                          for (c, s, cause), v in ranked[:top]]
+
+    # What delivered flows share, compared with failed ones (association, not cause).
+    def features(f):
+        out = ['attempts=%s' % ('1' if f['attempts'] <= 1 else '>1'),
+               'repaired=%s' % ('yes' if f['repaired'] else 'no'),
+               'installation=%s' % f['installation'], 'release=%s' % (f['release'] or 'unrecorded'),
+               'path=%s' % (f['path'] or '-')]
+        if f['repository']:
+            out.append('repository=%s' % f['repository'])
+        return out
+
+    delivered = [f for f in flows if f['outcome'] == 'delivered']
+    tally = {}
+    for f in delivered:
+        for x in features(f):
+            tally.setdefault(x, [0, 0])[0] += 1
+    for f in failed:
+        for x in features(f):
+            tally.setdefault(x, [0, 0])[1] += 1
+    shared = []
+    for x, (d, fl) in tally.items():
+        ds, fs = d / len(delivered) if delivered else 0.0, fl / len(failed) if failed else 0.0
+        if d >= 2 and ds > fs:
+            shared.append({'feature': x, 'delivered': d, 'failed': fl, 'deliveredShare': round(ds, 4),
+                           'failedShare': round(fs, 4), 'lift': round(ds - fs, 4)})
+    shared.sort(key=lambda s: (-s['lift'], -s['delivered'], s['feature']))
+    report['deliveredShare'] = shared[:top]
+
+    # Per-release deltas of each failure class (category).
+    categories = sorted({f['category'] for f in failed})
+    deltas = []
+    previous = None
+    for r in releases:
+        y = _yield(by_release[r])
+        row = {'release': r, 'terminal': y['terminal'], 'classes': {}}
+        for c in categories:
+            n = sum(1 for f in by_release[r] if f['outcome'] == 'failed' and f['category'] == c)
+            entry = {'count': n, 'rate': _rate(n, y['terminal'])}
+            if previous is not None:
+                before = previous['classes'][c]
+                if entry['rate'] is not None and before['rate'] is not None:
+                    entry['delta'] = round(entry['rate'] - before['rate'], 4)
+            row['classes'][c] = entry
+        deltas.append(row)
+        previous = row
+    report['releaseDeltas'] = deltas
+
+    candidates = []
+    for g in report['failures'][:3]:
+        if g['count'] >= 2:
+            candidates.append({'kind': 'top-failure', 'title': 'Reduce %s at %s caused by %s'
+                               % (g['category'], g['station'], g['cause'] or 'an unnamed cause'),
+                               'evidence': '%d of %d terminal flows (%s)' % (g['count'], terminal, _pct(g['share'])),
+                               'examples': g['examples']})
+    if len(deltas) >= 2:
+        last, before = deltas[-1], deltas[-2]
+        for c in categories:
+            entry = last['classes'][c]
+            if entry.get('delta') is not None and entry['delta'] > 0 and entry['count'] >= 1:
+                sample = sorted((f for f in by_release[last['release']] if f['outcome'] == 'failed'
+                                 and f['category'] == c), key=_decided_order)
+                candidates.append({'kind': 'release-regression', 'title': 'Check whether release %s regressed %s'
+                                   % (last['release'], c),
+                                   'evidence': 'rate %s in %s, %s in %s (%d flows)'
+                                   % (_pct(before['classes'][c]['rate']), before['release'], _pct(entry['rate']),
+                                      last['release'], entry['count']),
+                                   'examples': [_example(f) for f in sample[:examples]]})
+    slow = [t for t in report['leadTimes'] if t['count'] >= 3]
+    if slow:
+        t = sorted(slow, key=lambda t: (-t['p90Ms'], t['from'], t['to']))[0]
+        candidates.append({'kind': 'lead-time', 'title': 'Shorten %s to %s' % (t['from'], t['to']),
+                           'evidence': 'p90 %s, p50 %s over %d flows' % (_duration(t['p90Ms']), _duration(t['p50Ms']),
+                                                                          t['count']), 'examples': []})
+    report['candidates'] = candidates
+    return report
+
+
+def _pct(rate):
+    return 'n/a' if rate is None else '%.1f%%' % (rate * 100)
+
+
+def _duration(ms):
+    if ms is None:
+        return 'n/a'
+    seconds = ms / 1000
+    if seconds < 120:
+        return '%.1f s' % seconds
+    if seconds < 7200:
+        return '%.1f min' % (seconds / 60)
+    return '%.1f h' % (seconds / 3600)
+
+
+def _cell(value):
+    return str(value).replace('|', '\\|')
+
+
+def render_markdown(report):
+    out = ['# Flow archive report', '',
+           'Derived from the archived ai-sdlc flow events. Outcomes, categories and causes are the flow console\'s '
+           'classification (`/api/factory`), replayed per installation. Candidates are evidence for a person to '
+           'triage; nothing here files an issue.', '', '## Archive', '']
+    a = report['archive']
+    out += ['| Installations | Events | Ingests | Refused lines | Conflicts | Ingests with a gap |',
+            '|---|---|---|---|---|---|',
+            '| %d | %d | %d | %d | %d | %d |' % (a['installations'], a['events'], a['ingests'], a['refusedLines'],
+                                                a['conflicts'], a['ingestsWithGap']), '']
+    if a['refusals']:
+        out += ['Refused by reason: ' + ', '.join('`%s` %d' % kv for kv in a['refusals'].items()) + '.', '']
+
+    def yield_table(rows, key, label):
+        lines = ['| %s | Flows | Delivered | Failed | In progress | Success rate | First-pass rate |' % label,
+                 '|---|---|---|---|---|---|---|']
+        for r in rows:
+            lines.append('| %s | %d | %d | %d | %d | %s | %s |' % (_cell(r[key]), r['flows'], r['delivered'], r['failed'],
+                                                                  r['inProgress'], _pct(r['successRate']),
+                                                                  _pct(r['firstPassRate'])))
+        return lines + ['']
+
+    out += ['## Outcomes', '', 'Success rate is delivered over terminal (delivered plus failed) flows; first-pass rate is '
+            'delivered flows without a repair over terminal flows, as on the console.', '']
+    out += yield_table([dict(report['overall'], scope='all')], 'scope', 'Scope')
+    out += ['### Per installation', ''] + yield_table(report['installations'], 'installation', 'Installation')
+    out += ['### Per release', ''] + yield_table(report['releases'], 'release', 'Release')
+    out += ['## Stage lead times', '', 'Between consecutive reached milestones of each flow\'s progress bar.', '',
+            '| From | To | Flows | p50 | p90 |', '|---|---|---|---|---|']
+    for t in report['leadTimes']:
+        out.append('| %s | %s | %d | %s | %s |' % (t['from'], t['to'], t['count'], _duration(t['p50Ms']),
+                                                   _duration(t['p90Ms'])))
+    d = report['deliveryLeadTime']
+    out += ['', 'Delivery lead time (first event to merge): %d deliveries, p50 %s, p90 %s.'
+            % (d['count'], _duration(d['p50Ms']), _duration(d['p90Ms'])), '', '## Top failure causes', '']
+    if report['failures']:
+        out += ['| Category | Station | Cause | Flows | Share of terminal | Examples |', '|---|---|---|---|---|---|']
+        for g in report['failures']:
+            out.append('| %s | %s | %s | %d | %s | %s |' % (g['category'], g['station'], _cell(g['cause'] or '-'), g['count'],
+                                                           _pct(g['share']), ', '.join(
+                '`%s` %s (`%s`)' % (e['installation'], _cell(e['lane']), e['decided']) for e in g['examples'])))
+    else:
+        out.append('No failed flows.')
+    out += ['', '## What delivered flows share', '',
+            'Features more common among delivered flows than among failed ones: an association to investigate, not a '
+            'cause.', '']
+    if report['deliveredShare']:
+        out += ['| Feature | Delivered | Failed | Delivered share | Failed share |', '|---|---|---|---|---|']
+        for s in report['deliveredShare']:
+            out.append('| `%s` | %d | %d | %s | %s |' % (_cell(s['feature']), s['delivered'], s['failed'],
+                                                         _pct(s['deliveredShare']), _pct(s['failedShare'])))
+    else:
+        out.append('Not enough delivered flows to compare.')
+    out += ['', '## Per-release deltas by failure class', '']
+    classes = sorted({c for r in report['releaseDeltas'] for c in r['classes']})
+    if classes and report['releaseDeltas']:
+        out += ['| Release | Terminal | ' + ' | '.join(classes) + ' |', '|---|---|' + '---|' * len(classes)]
+        for r in report['releaseDeltas']:
+            cells = []
+            for c in classes:
+                e = r['classes'][c]
+                text = '%d (%s)' % (e['count'], _pct(e['rate']))
+                if 'delta' in e:
+                    text += ' %+.1f pp' % (e['delta'] * 100)
+                cells.append(text)
+            out.append('| %s | %d | %s |' % (_cell(r['release']), r['terminal'], ' | '.join(cells)))
+    else:
+        out.append('No failure classes.')
+    out += ['', '## Improvement candidates', '']
+    if report['candidates']:
+        for i, c in enumerate(report['candidates'], 1):
+            line = '%d. **%s** (%s): %s.' % (i, c['title'], c['kind'], c['evidence'])
+            if c['examples']:
+                line += ' Examples: ' + ', '.join('`%s` %s (`%s`)' % (e['installation'], e['lane'], e['decided'])
+                                                  for e in c['examples']) + '.'
+            out.append(line)
+    else:
+        out.append('None: no failure group, release regression or lead time reached its evidence threshold.')
+    return '\n'.join(out) + '\n'
+
+
+def write_output(text, output):
+    if output in (None, '-'):
+        sys.stdout.write(text)
+        return
+    directory = os.path.dirname(os.path.abspath(output))
+    fd, temporary = tempfile.mkstemp(prefix='.flow-archive-', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(text)
+        os.replace(temporary, output)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
+
+
+def export(conn, installation):
+    if conn.execute('SELECT 1 FROM installations WHERE name = ?', (installation,)).fetchone() is None:
+        raise Refusal('installation-unknown')
+    return ''.join(row[0] + '\n' for row in conn.execute(
+        'SELECT canonical FROM events WHERE installation = ? ORDER BY time_ns, id', (installation,)))
+
+
+# ----------------------------------------------------------------------- cli
+
+def _now(text):
+    if text is None:
+        return dt.datetime.now(dt.timezone.utc)
+    try:
+        return dt.datetime.fromtimestamp(time_ns(normalize_time(text)) / 10 ** 9, dt.timezone.utc)
+    except (_LineRefused, ValueError):
+        raise Refusal('now-invalid') from None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('--db', required=True, help='archive file (created 0600)')
+    sub = parser.add_subparsers(dest='command', required=True)
+    c = sub.add_parser('collect', help='store a snapshot or recording')
+    c.add_argument('--installation', required=True, help='installation label (lowercase name; no hostnames)')
+    c.add_argument('--cluster', help='opaque cluster label (no hostnames)')
+    c.add_argument('--release', help='release revision the installation runs')
+    c.add_argument('--repository', help='target repository (owner/name)')
+    source = c.add_mutually_exclusive_group(required=True)
+    source.add_argument('--file', help='snapshot JSON or JSON lines; - reads standard input')
+    source.add_argument('--url', help='a port-forwarded flow console, for example http://127.0.0.1:8091')
+    c.add_argument('--format', choices=['auto', 'jsonl', 'snapshot'], default='auto')
+    c.add_argument('--max-bytes', type=int, default=DEFAULT_MAX_BYTES)
+    c.add_argument('--max-future-skew', type=int, default=DEFAULT_MAX_FUTURE_SKEW,
+                   help='seconds an event may lie after the collection time')
+    c.add_argument('--timeout', type=float, default=60.0, help='overall seconds for --url')
+    c.add_argument('--max-pages', type=int, default=200, help='snapshot pages for --url')
+    c.add_argument('--now', help='collection time (RFC 3339) instead of the clock, for backfills and tests')
+    m = sub.add_parser('materialize', help='classify flows with the flow console')
+    m.add_argument('--installation')
+    m.add_argument('--flow-console', help='a built flow-console binary; default: go run from this checkout')
+    m.add_argument('--timeout', type=float, default=900.0, help='seconds per replay')
+    r = sub.add_parser('report', help='write the cross-run report')
+    r.add_argument('--format', choices=['markdown', 'json'], default='markdown')
+    r.add_argument('--output', help='file to write (default standard output)')
+    e = sub.add_parser('export', help="write an installation's archived events as JSON lines")
+    e.add_argument('--installation', required=True)
+    e.add_argument('--output')
+    args = parser.parse_args(argv)
+    try:
+        if args.command == 'collect':
+            if args.max_bytes < 1 or args.max_future_skew < 0 or args.timeout <= 0 or args.max_pages < 1:
+                raise Refusal('limits-invalid')
+            now = _now(args.now)
+            # The whole input is read and bounded before the archive is
+            # opened: a refused input leaves no file behind.
+            if args.url:
+                lines, gap, sha, size = fetch_snapshot(args.url, args.max_bytes, args.timeout, args.max_pages)
+                source_kind, fmt = 'url', 'snapshot'
+            else:
+                if args.file == '-':
+                    data, source_kind = read_bounded(sys.stdin.buffer, args.max_bytes), 'stdin'
+                else:
+                    try:
+                        with open(args.file, 'rb') as stream:
+                            data = read_bounded(stream, args.max_bytes)
+                    except OSError:
+                        raise Refusal('input-unreadable') from None
+                    source_kind = 'file'
+                fmt, lines, gap = parse_input(data, args.format)
+                sha, size = hashlib.sha256(data).hexdigest(), len(data)
+            conn = open_db(args.db, create=True)
+            try:
+                record = ingest(conn, args.installation, lines, source=source_kind, fmt=fmt, sha256=sha, size=size,
+                                now=now, max_future_skew=args.max_future_skew, cluster=args.cluster,
+                                release=args.release, repository=args.repository, gap=gap)
+            finally:
+                conn.close()
+            print(json.dumps(record, sort_keys=True))
+        elif args.command == 'materialize':
+            conn = open_db(args.db, create=False)
+            try:
+                summary = materialize(conn, args.installation, args.flow_console, args.timeout)
+            finally:
+                conn.close()
+            for row in summary:
+                print(json.dumps(row, sort_keys=True))
+        elif args.command == 'report':
+            conn = open_db(args.db, create=False)
+            try:
+                report = build_report(conn)
+            finally:
+                conn.close()
+            text = (json.dumps(report, indent=2, sort_keys=True) + '\n' if args.format == 'json'
+                    else render_markdown(report))
+            write_output(text, args.output)
+        else:
+            conn = open_db(args.db, create=False)
+            try:
+                text = export(conn, args.installation)
+            finally:
+                conn.close()
+            write_output(text, args.output)
+    except Refusal as refusal:
+        print('flow_archive: refused: %s' % refusal, file=sys.stderr)
+        return 1
+    except sqlite3.Error as error:
+        print('flow_archive: database error: %s' % type(error).__name__, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

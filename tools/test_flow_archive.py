@@ -1,0 +1,1001 @@
+"""Tests of the durable flow-event archive (tools/flow_archive.py, issue #1773).
+
+The committed flow console fixtures are the input. Outcomes are checked
+against the real flow console: a binary built from this checkout replays the
+archived window (-fixture-documents) and, separately, serves the original
+fixture over HTTP, whose /api/factory the archive's flows must match. The
+event validator is checked against flowevent.Decode itself over generated
+mutations. Every refusal has a positive twin.
+
+The Go toolchain builds the binary. Without it the tests that need it skip,
+unless AI_SDLC_REQUIRE_GO=1 (CI) makes its absence a failure.
+"""
+import contextlib
+import datetime as dt
+import hashlib
+import http.server
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import flow_archive as fa  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / 'runtime/k8s/components/flow-console/fixtures'
+NOW = dt.datetime(2026, 12, 25, tzinfo=dt.timezone.utc)
+# Stable ingest counts of every committed fixture: (lines, skipped, accepted).
+FIXTURE_COUNTS = {
+    'delivery-dora': (121, 1, 120),
+    'delivery-outer-loop': (59, 1, 58),
+    'evaluation-batteries-29-30': (1574, 1, 1573),
+    'factory-live-2026-12-01-engine': (193, 5, 188),
+    'factory-live-2026-12-01': (184, 2, 182),
+    'live-battery-35': (104, 1, 103),
+    'refused-then-withdrawn': (27, 1, 26),
+    'reopened-issue': (55, 1, 54),
+}
+BASE = {'version': fa.V3, 'id': 'a' * 24, 'time': '2026-12-01T10:00:00Z', 'component': 'worker',
+        'repository': 'example/app', 'issue': 7, 'workItem': '01234567-89ab-cdef-0123-456789abcdef',
+        'attempt': 1, 'stage': 'execution', 'step': 'claim', 'kind': 'started', 'work': 'automated',
+        'durationMs': 5, 'attributes': {'phase': 'running'}}
+
+_BINARY = {}
+
+
+def flow_console():
+    """A flow-console binary built once, outside the repository tree."""
+    if 'path' not in _BINARY:
+        if shutil.which('go') is None:
+            _BINARY['path'] = None
+        else:
+            directory = tempfile.mkdtemp(prefix='flow-archive-test-bin-')
+            path = os.path.join(directory, 'flow-console')
+            subprocess.run(['go', 'build', '-o', path, './components/flow-console/cmd'], cwd=ROOT / 'runtime/k8s',
+                           check=True, stdin=subprocess.DEVNULL)
+            _BINARY['path'] = path
+    if _BINARY['path'] is None:
+        if os.environ.get('AI_SDLC_REQUIRE_GO') == '1':
+            raise AssertionError('the Go toolchain is required (AI_SDLC_REQUIRE_GO=1)')
+        raise unittest.SkipTest('the Go toolchain is not available')
+    return _BINARY['path']
+
+
+def line(event):
+    return json.dumps(event, separators=(',', ':')).encode()
+
+
+def fixture_lines(name):
+    return (FIXTURES / (name + '.jsonl')).read_bytes().split(b'\n')[:-1]
+
+
+class Archive(unittest.TestCase):
+    """A fresh archive in a private directory for every test."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp(prefix='flow-archive-test-')
+        os.chmod(self.directory, 0o700)
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.path = os.path.join(self.directory, 'archive.db')
+        self.conn = fa.open_db(self.path, create=True)
+        self.addCleanup(self.conn.close)
+
+    def ingest(self, name, lines, **kw):
+        kw.setdefault('now', NOW)
+        return fa.ingest(self.conn, name, lines, source='file', fmt='jsonl', sha256='0' * 64, size=0, **kw)
+
+    def ingest_fixture(self, name, installation=None, **kw):
+        return self.ingest(installation or name, fixture_lines(name), **kw)
+
+    def count(self, sql, *args):
+        return self.conn.execute(sql, args).fetchone()[0]
+
+    def mutate(self, **changes):
+        """BASE with changes; KeyError as a value removes the field."""
+        event = dict(BASE)
+        for key, value in changes.items():
+            if value is KeyError:
+                event.pop(key, None)
+            else:
+                event[key] = value
+        return line(event)
+
+
+class ContractTests(unittest.TestCase):
+    """The validator's closed sets are the schema's and flowevent's."""
+
+    def test_sets_match_the_schema(self):
+        schema = json.loads((ROOT / 'spec/flow-event.schema.json').read_text())
+        props = schema['properties']
+        self.assertEqual(set(props['version']['enum']), {fa.V1, fa.V2, fa.V3})
+        self.assertEqual(set(props['stage']['enum']), fa.STAGES[fa.V3])
+        self.assertEqual(set(props['component']['enum']), set(fa.STAGE_COMPONENT.values()))
+        self.assertEqual(set(props['kind']['enum']), fa.KINDS)
+        self.assertEqual(set(props['attributes']['propertyNames']['enum']), fa.ATTRIBUTES[fa.V3])
+        self.assertEqual(set(fa.FIELDS), set(props))
+        for clause in schema['allOf']:
+            version = clause['if']['properties'].get('version', {}).get('const')
+            if version in (fa.V1, fa.V2):
+                excluded = clause['then']['properties']
+                self.assertEqual(fa.STAGES[fa.V3] - set(excluded['stage']['not']['enum']), fa.STAGES[version])
+                self.assertEqual(fa.ATTRIBUTES[fa.V3] - set(excluded['attributes']['propertyNames']['not']['enum']),
+                                 fa.ATTRIBUTES[version])
+        self.assertEqual(props['attributes']['maxProperties'], fa.MAX_ATTRIBUTES)
+
+    def test_sets_match_flowevent(self):
+        source = (ROOT / 'runtime/k8s/internal/flowevent/event.go').read_text()
+
+        def block(name):
+            body = source.split('var %s = map[string]' % name, 1)[1]
+            body = body[body.index('{') + 1:]
+            return re.sub(r'//[^\n]*', '', body[:body.index('}')])
+
+        def keys(name):
+            return set(re.findall(r'"([A-Za-z0-9./-]+)": ', block(name)))
+
+        self.assertEqual(keys('attributeKeys'), fa.ATTRIBUTES[fa.V3])
+        self.assertEqual(keys('previousAttributeKeys'), fa.ATTRIBUTES[fa.V2])
+        self.assertEqual(keys('legacyAttributeKeys'), fa.ATTRIBUTES[fa.V1])
+        self.assertEqual(keys('previousStages'), fa.STAGES[fa.V2])
+        self.assertEqual(keys('legacyStages'), fa.STAGES[fa.V1])
+        self.assertEqual(keys('generativeSteps'), fa.GENERATIVE_STEPS)
+        self.assertEqual(dict(re.findall(r'"([a-z-]+)": "([a-z-]+)"', block('stageComponent'))), fa.STAGE_COMPONENT)
+        self.assertEqual(int(re.search(r'MaxLineBytes\s*=\s*(\d+)', source).group(1)) - 1, fa.MAX_LINE_BYTES)
+        self.assertEqual(int(re.search(r'MaxFixtureSize\s*=\s*(\d+)', source).group(1)), fa.MAX_REPLAY_EVENTS)
+        self.assertEqual(int(re.search(r'MaxAttributes\s*=\s*(\d+)', source).group(1)), fa.MAX_ATTRIBUTES)
+        factory = (ROOT / 'runtime/k8s/internal/flowconsole/factory.go').read_text()
+        self.assertEqual(int(re.search(r'MaxFactoryFlows\s*=\s*(\d+)', factory).group(1)), fa.MAX_REPLAY_LANES)
+        self.assertIn('const FactoryVersion = "%s"' % fa.FACTORY_VERSION, factory)
+
+
+class FixtureIngestTests(Archive):
+    def test_fixtures_ingest_to_stable_counts_and_reingest_is_a_no_op(self):
+        for name, (lines, skipped, accepted) in FIXTURE_COUNTS.items():
+            first = self.ingest_fixture(name)
+            self.assertEqual((first['lines'], first['skipped'], first['accepted'], first['refused'], first['conflicts'],
+                              first['duplicates']), (lines, skipped, accepted, 0, 0, 0), name)
+            again = self.ingest_fixture(name)
+            self.assertEqual((again['accepted'], again['duplicates'], again['refused'], again['conflicts']),
+                             (0, accepted, 0, 0), name)
+            self.assertEqual(self.count('SELECT COUNT(*) FROM events WHERE installation = ?', name), accepted)
+        self.assertEqual(self.count('SELECT COUNT(*) FROM events'), sum(c[2] for c in FIXTURE_COUNTS.values()))
+        # Every collection leaves its provenance, the no-op ones too.
+        self.assertEqual(self.count('SELECT COUNT(*) FROM ingests'), 2 * len(FIXTURE_COUNTS))
+        self.assertEqual(self.count('SELECT COUNT(*) FROM installations'), len(FIXTURE_COUNTS))
+
+    def test_the_engine_recording_adds_only_its_engine_events_to_the_live_snapshot(self):
+        self.ingest_fixture('factory-live-2026-12-01', 'one')
+        record = self.ingest_fixture('factory-live-2026-12-01-engine', 'one')
+        self.assertEqual((record['accepted'], record['duplicates'], record['conflicts']), (6, 182, 0))
+
+    def test_recorded_versions_are_stored_in_v3_form_and_keep_their_provenance(self):
+        self.ingest_fixture('evaluation-batteries-29-30', 'v1')
+        self.assertEqual(self.count("SELECT COUNT(*) FROM events WHERE recorded_version != ?", fa.V1), 0)
+        for (text,) in self.conn.execute('SELECT canonical FROM events'):
+            event = json.loads(text)
+            self.assertEqual(event['version'], fa.V3)
+            self.assertIn(event['work'], ('generative', 'automated'))
+        self.assertGreater(self.count("SELECT COUNT(*) FROM events WHERE work = 'generative'"), 0)
+
+    def test_a_snapshot_document_stores_the_same_events_as_its_lines(self):
+        events = [json.loads(x) for x in fixture_lines('reopened-issue') if x and not x.startswith(b'#')]
+        document = {'version': 'ai-sdlc.flow-snapshot/v2', 'cursor': len(events), 'next': len(events), 'more': False,
+                    'status': {'source': 'fixture'}, 'events': [{'cursor': i + 1, 'event': e} for i, e in enumerate(events)]}
+        fmt, lines, gap = fa.parse_input(json.dumps(document).encode(), 'auto')
+        self.assertEqual((fmt, gap), ('snapshot', False))
+        self.assertEqual(self.ingest('snap', lines)['accepted'], 54)
+        self.ingest_fixture('reopened-issue', 'lines')
+        stored = lambda name: [r[0] for r in self.conn.execute(
+            'SELECT canonical FROM events WHERE installation = ? ORDER BY id', (name,))]
+        self.assertEqual(stored('snap'), stored('lines'))
+        # A gap (events evicted before collection) is recorded.
+        document['gap'] = True
+        self.assertTrue(fa.parse_input(json.dumps(document).encode(), 'auto')[2])
+        # Twin: JSON lines are not mistaken for a snapshot.
+        self.assertEqual(fa.parse_input((FIXTURES / 'reopened-issue.jsonl').read_bytes(), 'auto')[0], 'jsonl')
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.parse_input((FIXTURES / 'reopened-issue.jsonl').read_bytes(), 'snapshot')
+        self.assertEqual(refused.exception.reason, 'snapshot-malformed')
+
+    def test_an_export_reingests_to_the_same_events(self):
+        self.ingest_fixture('delivery-dora', 'a')
+        text = fa.export(self.conn, 'a')
+        record = self.ingest('b', text.encode().split(b'\n')[:-1])
+        self.assertEqual((record['accepted'], record['refused']), (120, 0))
+        stored = lambda name: [r[0] for r in self.conn.execute(
+            'SELECT canonical FROM events WHERE installation = ? ORDER BY id', (name,))]
+        self.assertEqual(stored('a'), stored('b'))
+
+
+class RefusalTests(Archive):
+    """Each refusal is counted by reason; its positive twin is stored."""
+
+    def verdict(self, raw):
+        state, value = fa.validate_line(raw)
+        return value if state == 'refused' else state
+
+    def pair(self, refused, accepted, reason):
+        self.assertEqual(self.verdict(refused), reason, refused[:200])
+        self.assertEqual(self.verdict(accepted), 'event', accepted[:200])
+
+    def test_line_refusals_and_their_twins(self):
+        outer = dict(BASE, stage='build', component='delivery-controller', step='image')
+        cases = [
+            # (refused line, accepted twin, reason)
+            (self.mutate(attributes={'phase': 'x' * 64}) + b' ' * 4000, self.mutate(), 'oversized-line'),
+            (b'{"version":"\xff"}', self.mutate(), 'encoding'),
+            (line(BASE)[:-1], line(BASE), 'malformed'),
+            (line(BASE)[:-1] + b',"issue":8}', line(BASE), 'duplicate-key'),
+            (line(BASE)[:-1] + b',"latencyMs":NaN}', line(BASE)[:-1] + b',"latencyMs":3}', 'malformed'),
+            (line(BASE) + b' {}', line(BASE) + b'   ', 'malformed'),
+            (b'[1]', line(BASE), 'not-object'),
+            (self.mutate(Issue=7), self.mutate(), 'unknown-field'),
+            (self.mutate(prompt='x'), self.mutate(), 'unknown-field'),
+            (self.mutate(version='ai-sdlc.flow-event/v4'), self.mutate(), 'version'),
+            (self.mutate(id='A' * 24), self.mutate(), 'id'),
+            (self.mutate(id='a' * 24 + '\n'), self.mutate(), 'id'),
+            (self.mutate(time='2026-13-01T10:00:00Z'), self.mutate(time='2026-12-01T10:00:00+05:30'), 'time'),
+            (self.mutate(time='1999-12-31T23:59:59Z'), self.mutate(time='2000-01-01T00:30:00+01:00'), 'time'),
+            (self.mutate(time='2026-12-01 10:00:00Z'), self.mutate(time='2026-12-01T10:00:00.123456789Z'), 'time'),
+            (self.mutate(time='2026-12-01T10:00:00+24:00'), self.mutate(time='2026-12-01T10:00:00-23:59'), 'time'),
+            (self.mutate(time=1764583200), self.mutate(), 'time'),
+            (self.mutate(stage='testing'), self.mutate(), 'stage'),
+            (line(dict(outer, version=fa.V2)), line(outer), 'stage'),
+            (self.mutate(component='verifier'), self.mutate(), 'component'),
+            (self.mutate(kind='succeeded'), self.mutate(kind='completed'), 'kind'),
+            (self.mutate(kind=['started']), self.mutate(), 'kind'),
+            (self.mutate(work='generative'), self.mutate(), 'work'),
+            (self.mutate(step='model-call', work='automated'), self.mutate(step='model-call', work='generative'), 'work'),
+            (self.mutate(version=fa.V1), self.mutate(version=fa.V1, work=KeyError), 'work'),
+            (self.mutate(work=KeyError), self.mutate(), 'work'),
+            (self.mutate(repository='Example/App'), self.mutate(repository=KeyError), 'repository'),
+            (self.mutate(repository=''), self.mutate(), 'repository'),
+            (self.mutate(issue=0), self.mutate(issue=1), 'issue'),
+            (self.mutate(issue=True), self.mutate(issue=1 << 30), 'issue'),
+            (self.mutate(issue=7.0), self.mutate(), 'issue'),
+            (self.mutate(workItem='not-a-uuid'), self.mutate(), 'work-item'),
+            (self.mutate(issue=KeyError, workItem=KeyError), self.mutate(issue=KeyError), 'no-lane'),
+            (self.mutate(attempt=0), self.mutate(attempt=1000), 'attempt'),
+            (self.mutate(attempt=1001), self.mutate(attempt=KeyError), 'attempt'),
+            (self.mutate(step=''), self.mutate(step=KeyError), 'step'),
+            (self.mutate(step='Claim'), self.mutate(), 'step'),
+            (self.mutate(diagnostic='x' * 81), self.mutate(diagnostic='x' * 80), 'diagnostic'),
+            (self.mutate(diagnostic=None), self.mutate(), 'diagnostic'),
+            (self.mutate(durationMs=0), self.mutate(durationMs=fa.MAX_MS), 'duration'),
+            (self.mutate(durationMs=fa.MAX_MS + 1), self.mutate(durationMs=1), 'duration'),
+            (self.mutate(latencyMs=-1), self.mutate(latencyMs=1), 'latency'),
+            (self.mutate(attributes={k: '1' for k in sorted(fa.ATTRIBUTES[fa.V1])[:9]}),
+             self.mutate(attributes={k: '1' for k in sorted(fa.ATTRIBUTES[fa.V1])[:8]}), 'attributes'),
+            (self.mutate(attributes=None), self.mutate(attributes={}), 'attributes'),
+            (self.mutate(version=fa.V2, attributes={'module': 'm'}), self.mutate(attributes={'module': 'm'}),
+             'attribute-key'),
+            (self.mutate(version=fa.V1, work=KeyError, attributes={'round': '1'}),
+             self.mutate(version=fa.V2, attributes={'round': '1'}), 'attribute-key'),
+            (self.mutate(attributes={'phase': 'has space'}), self.mutate(attributes={'phase': 'a.b:c-d_1'}),
+             'attribute-value'),
+            (self.mutate(attributes={'phase': 1}), self.mutate(attributes={'phase': '1'}), 'attribute-value'),
+        ]
+        reasons = set()
+        for refused, accepted, reason in cases:
+            with self.subTest(reason=reason, line=refused[:120]):
+                self.pair(refused, accepted, reason)
+                reasons.add(reason)
+        # Blank and comment lines are skipped, not refused.
+        self.assertEqual(self.verdict(b'   '), 'skip')
+        self.assertEqual(self.verdict(b'# a comment'), 'skip')
+        # Every line-level reason the validator can give has a case.
+        source = Path(fa.__file__).read_text()
+        named = set(re.findall(r"_LineRefused\('([a-z-]+)'\)", source)) | set(
+            re.findall(r"return 'refused', '([a-z-]+)'", source))
+        self.assertEqual(named - reasons, set())
+
+    def test_the_line_bound_is_flowevent_s(self):
+        padding = fa.MAX_LINE_BYTES - len(self.mutate(diagnostic='x'))
+        fits = self.mutate(diagnostic='x') + b' ' * padding
+        self.assertEqual(len(fits), fa.MAX_LINE_BYTES)
+        self.assertEqual(self.verdict(fits), 'event')
+        self.assertEqual(self.verdict(fits + b' '), 'oversized-line')
+
+    def test_refused_lines_are_counted_in_the_ingest_record(self):
+        lines = [line(BASE), b'not json', self.mutate(id='b' * 24, kind='x'), self.mutate(id='c' * 24, kind='y'), b'',
+                 b'# note']
+        record = self.ingest('one', lines)
+        self.assertEqual((record['accepted'], record['refused'], record['skipped'], record['lines']), (1, 3, 2, 6))
+        self.assertEqual(record['refusals'], {'kind': 2, 'malformed': 1})
+        stored = self.conn.execute('SELECT refused, refusals FROM ingests WHERE id = ?', (record['ingest'],)).fetchone()
+        self.assertEqual((stored[0], json.loads(stored[1])), (3, {'kind': 2, 'malformed': 1}))
+
+    def test_a_conflicting_duplicate_is_refused_and_the_stored_event_kept(self):
+        self.ingest('one', [line(BASE)])
+        changed = self.mutate(kind='completed')
+        record = self.ingest('one', [changed])
+        self.assertEqual((record['accepted'], record['conflicts'], record['refusals']), (0, 1, {'conflict': 1}))
+        self.assertEqual(json.loads(self.conn.execute('SELECT canonical FROM events').fetchone()[0])['kind'], 'started')
+        # Twin: the identical event again is a duplicate, not a conflict.
+        record = self.ingest('one', [line(BASE)])
+        self.assertEqual((record['duplicates'], record['conflicts']), (1, 0))
+        # The same instant written differently is the same event.
+        record = self.ingest('one', [self.mutate(time='2026-12-01T11:00:00.000+01:00')])
+        self.assertEqual((record['duplicates'], record['conflicts']), (1, 0))
+        # Within one input too: first content wins, a different one conflicts.
+        record = self.ingest('two', [line(BASE), changed, line(BASE)])
+        self.assertEqual((record['accepted'], record['conflicts'], record['duplicates']), (1, 1, 1))
+        # Another installation may hold the same id.
+        self.assertEqual(self.ingest('three', [changed])['accepted'], 1)
+
+    def test_a_future_event_beyond_the_skew_is_refused(self):
+        late = NOW + dt.timedelta(seconds=fa.DEFAULT_MAX_FUTURE_SKEW + 1)
+        within = NOW + dt.timedelta(seconds=fa.DEFAULT_MAX_FUTURE_SKEW)
+        stamp = lambda t: t.strftime('%Y-%m-%dT%H:%M:%SZ')
+        record = self.ingest('one', [self.mutate(time=stamp(late)), self.mutate(id='b' * 24, time=stamp(within))])
+        self.assertEqual((record['accepted'], record['refusals']), (1, {'future-time': 1}))
+        # The clock moved forward: the same event is now accepted.
+        record = self.ingest('one', [self.mutate(time=stamp(late))], now=NOW + dt.timedelta(hours=2))
+        self.assertEqual(record['accepted'], 1)
+        # Old events (a backfill) are accepted.
+        self.assertEqual(self.ingest('one', [self.mutate(id='c' * 24, time='2000-01-01T00:00:00Z')])['accepted'], 1)
+
+    def test_labels_are_checked(self):
+        for key, bad, good in (('installation', 'Has Space', 'sno-1'), ('cluster', 'a/b', 'c1'),
+                               ('release', 'v 1', 'v0.1.0-rc.1'), ('repository', 'nope', 'example/app')):
+            with self.subTest(key=key):
+                kw = {'installation': 'x'}
+                kw[key] = bad
+                name = kw.pop('installation')
+                with self.assertRaises(fa.Refusal) as refused:
+                    self.ingest(name, [line(BASE)], **kw)
+                self.assertEqual(refused.exception.reason, key + '-invalid')
+                kw[key] = good
+                name = kw.pop('installation', 'x')
+                self.assertEqual(self.ingest(name, [self.mutate(id=hashlib.sha256(key.encode()).hexdigest()[:24])],
+                                             **kw)['refused'], 0)
+
+    def test_a_cluster_label_change_is_refused_without_any_write(self):
+        self.ingest('one', [line(BASE)], cluster='c1')
+        ingests = self.count('SELECT COUNT(*) FROM ingests')
+        with self.assertRaises(fa.Refusal) as refused:
+            self.ingest('one', [self.mutate(id='b' * 24)], cluster='c2')
+        self.assertEqual(refused.exception.reason, 'installation-identity')
+        self.assertEqual((self.count('SELECT COUNT(*) FROM ingests'), self.count('SELECT COUNT(*) FROM events')),
+                         (ingests, 1))
+        self.assertEqual(self.ingest('one', [self.mutate(id='b' * 24)], cluster='c1', release='r2')['accepted'], 1)
+        self.assertEqual(self.conn.execute("SELECT release FROM installations").fetchone()[0], 'r2')
+
+
+class StorageTests(Archive):
+    def test_the_database_is_created_0600_whatever_the_umask(self):
+        old = os.umask(0)
+        try:
+            path = os.path.join(self.directory, 'new', 'archive.db')
+            fa.open_db(path, create=True).close()
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+
+    def test_a_readable_database_is_refused_and_0600_accepted(self):
+        os.chmod(self.path, 0o644)
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.open_db(self.path, create=False)
+        self.assertEqual(refused.exception.reason, 'database-mode')
+        os.chmod(self.path, 0o600)
+        fa.open_db(self.path, create=False).close()
+
+    def test_a_world_writable_parent_is_refused(self):
+        parent = os.path.join(self.directory, 'shared')
+        os.mkdir(parent)
+        os.chmod(parent, 0o777)
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.open_db(os.path.join(parent, 'a.db'), create=True)
+        self.assertEqual(refused.exception.reason, 'database-parent-world-writable')
+        self.assertFalse(os.path.exists(os.path.join(parent, 'a.db')))
+        os.chmod(parent, 0o755)
+        fa.open_db(os.path.join(parent, 'a.db'), create=True).close()
+
+    def test_a_symlinked_or_missing_database_is_refused(self):
+        link = os.path.join(self.directory, 'link.db')
+        os.symlink(self.path, link)
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.open_db(link, create=True)
+        self.assertEqual(refused.exception.reason, 'database-not-regular-file')
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.open_db(os.path.join(self.directory, 'absent.db'), create=False)
+        self.assertEqual(refused.exception.reason, 'database-missing')
+        self.assertFalse(os.path.exists(os.path.join(self.directory, 'absent.db')))
+
+    def test_events_and_ingests_are_append_only(self):
+        self.ingest('one', [line(BASE)])
+        for sql in ("UPDATE events SET kind = 'failed'", 'DELETE FROM events', "UPDATE ingests SET refused = 0",
+                    'DELETE FROM ingests'):
+            with self.subTest(sql=sql), self.assertRaises(sqlite3.DatabaseError):
+                self.conn.execute(sql)
+        self.assertEqual(self.count('SELECT COUNT(*) FROM events'), 1)
+        # Twin: inserting stays possible.
+        self.assertEqual(self.ingest('one', [self.mutate(id='b' * 24)])['accepted'], 1)
+
+    def test_an_ingest_that_fails_mid_way_writes_nothing(self):
+        class Faulty:
+            def __init__(self, conn, fail_at):
+                self.conn, self.fail_at, self.inserts = conn, fail_at, 0
+
+            def execute(self, sql, *args):
+                if sql.startswith('INSERT INTO events'):
+                    self.inserts += 1
+                    if self.inserts == self.fail_at:
+                        raise sqlite3.OperationalError('injected')
+                return self.conn.execute(sql, *args)
+
+        lines = fixture_lines('reopened-issue')
+        with self.assertRaises(sqlite3.OperationalError):
+            fa.ingest(Faulty(self.conn, 30), 'one', lines, source='file', fmt='jsonl', sha256='0' * 64, size=0, now=NOW)
+        self.assertEqual([self.count('SELECT COUNT(*) FROM %s' % t) for t in ('installations', 'ingests', 'events')],
+                         [0, 0, 0])
+        self.assertEqual(fa.ingest(Faulty(self.conn, 0), 'one', lines, source='file', fmt='jsonl', sha256='0' * 64,
+                                   size=0, now=NOW)['accepted'], 54)
+
+    def test_a_process_killed_mid_ingest_leaves_nothing_behind(self):
+        script = '''
+import os, sys
+sys.path.insert(0, %r)
+import flow_archive as fa
+import datetime as dt
+class Crash:
+    def __init__(self, conn): self.conn, self.n = conn, 0
+    def execute(self, sql, *args):
+        if sql.startswith('INSERT INTO events'):
+            self.n += 1
+            if self.n == 40:
+                os._exit(9)
+        return self.conn.execute(sql, *args)
+conn = fa.open_db(sys.argv[1], create=True)
+lines = open(sys.argv[2], 'rb').read().split(b'\\n')
+fa.ingest(Crash(conn), 'one', lines, source='file', fmt='jsonl', sha256='0' * 64, size=0,
+          now=dt.datetime(2026, 12, 25, tzinfo=dt.timezone.utc))
+''' % str(ROOT / 'tools')
+        path = os.path.join(self.directory, 'crash.db')
+        result = subprocess.run([sys.executable, '-c', script, path, str(FIXTURES / 'reopened-issue.jsonl')],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 9, result.stderr)
+        conn = fa.open_db(path, create=False)
+        try:
+            self.assertEqual([conn.execute('SELECT COUNT(*) FROM %s' % t).fetchone()[0]
+                              for t in ('installations', 'ingests', 'events')], [0, 0, 0])
+            self.assertEqual(fa.ingest(conn, 'one', fixture_lines('reopened-issue'), source='file', fmt='jsonl',
+                                       sha256='0' * 64, size=0, now=NOW)['accepted'], 54)
+        finally:
+            conn.close()
+
+
+class _Console(http.server.BaseHTTPRequestHandler):
+    """A scripted flow console: the server's pages decide every answer."""
+
+    def do_GET(self):  # noqa: N802
+        self.server.requests.append(self.path)
+        status, headers, body = self.server.answer(self.path)
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class UrlTests(Archive):
+    def serve(self, answer):
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Console)
+        server.answer, server.requests = answer, []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, 'http://127.0.0.1:%d' % server.server_address[1]
+
+    def paged(self, events, page=40, more_forever=False):
+        def answer(path):
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
+            since = int(query.get('since', 0))
+            chunk = events[since:since + page]
+            nxt = since + len(chunk)
+            doc = {'version': 'ai-sdlc.flow-snapshot/v2', 'cursor': len(events), 'next': nxt if not more_forever else 1,
+                   'more': more_forever or nxt < len(events), 'status': {},
+                   'events': [{'cursor': since + i + 1, 'event': e} for i, e in enumerate(chunk)]}
+            return 200, {'Content-Type': 'application/json'}, json.dumps(doc).encode()
+        return answer
+
+    def events(self):
+        return [json.loads(x) for x in fixture_lines('delivery-dora') if x and not x.startswith(b'#')]
+
+    def test_pages_are_read_in_order_and_ingest_like_the_file(self):
+        server, url = self.serve(self.paged(self.events()))
+        lines, gap, sha, size = fa.fetch_snapshot(url + '/', 1 << 20, 30, 10)
+        self.assertEqual(len(server.requests), 3)
+        self.assertEqual(server.requests[0], '/api/snapshot?limit=5000')
+        self.assertTrue(server.requests[1].endswith('since=40'))
+        record = fa.ingest(self.conn, 'url', lines, source='url', fmt='snapshot', sha256=sha, size=size, now=NOW)
+        self.ingest_fixture('delivery-dora', 'file')
+        self.assertEqual(record['accepted'], 120)
+        stored = lambda name: [r[0] for r in self.conn.execute(
+            'SELECT canonical FROM events WHERE installation = ? ORDER BY id', (name,))]
+        self.assertEqual(stored('url'), stored('file'))
+
+    def test_proxies_from_the_environment_are_not_used(self):
+        server, url = self.serve(self.paged(self.events()))
+        with unittest.mock.patch.dict(os.environ, {'http_proxy': 'http://127.0.0.1:9', 'HTTP_PROXY': 'http://127.0.0.1:9',
+                                                   'no_proxy': '', 'NO_PROXY': ''}):
+            lines = fa.fetch_snapshot(url, 1 << 20, 30, 10)[0]
+        self.assertEqual(len(lines), 120)
+
+    def test_a_redirect_is_refused_and_not_followed(self):
+        other, other_url = self.serve(self.paged(self.events()))
+        for target in (other_url + '/api/snapshot', '/api/snapshot?limit=5000&since=0'):
+            with self.subTest(target=target):
+                server, url = self.serve(lambda path, t=target: (302, {'Location': t}, b''))
+                with self.assertRaises(fa.Refusal) as refused:
+                    fa.fetch_snapshot(url, 1 << 20, 30, 10)
+                self.assertEqual(refused.exception.reason, 'url-redirect')
+                self.assertEqual(len(server.requests), 1)
+        self.assertEqual(other.requests, [])
+
+    def test_the_size_bound(self):
+        server, url = self.serve(self.paged(self.events(), page=200))
+        body = len(server.answer('/api/snapshot?limit=5000')[2])
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.fetch_snapshot(url, body - 1, 30, 10)
+        self.assertEqual(refused.exception.reason, 'input-too-large')
+        self.assertEqual(len(fa.fetch_snapshot(url, body, 30, 10)[0]), 120)
+
+    def test_the_overall_deadline_without_sleeping(self):
+        server, url = self.serve(self.paged(self.events(), page=10))
+        ticks = iter(range(10 ** 6))
+        clock = lambda: float(next(ticks))
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.fetch_snapshot(url, 1 << 20, 6, 100, clock=clock)
+        self.assertEqual(refused.exception.reason, 'url-timeout')
+        ticks = iter(range(10 ** 6))
+        self.assertEqual(len(fa.fetch_snapshot(url, 1 << 20, 10 ** 5, 100, clock=clock)[0]), 120)
+
+    def test_page_bounds_and_progress(self):
+        server, url = self.serve(self.paged(self.events(), page=60))
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.fetch_snapshot(url, 1 << 20, 30, 1)
+        self.assertEqual(refused.exception.reason, 'url-too-many-pages')
+        self.assertEqual(len(fa.fetch_snapshot(url, 1 << 20, 30, 2)[0]), 120)
+        server, url = self.serve(self.paged(self.events(), page=60, more_forever=True))
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.fetch_snapshot(url, 1 << 20, 30, 10)
+        self.assertEqual(refused.exception.reason, 'snapshot-no-progress')
+
+    def test_error_answers(self):
+        for answer, reason in (((503, {}, b'busy'), 'url-status'), ((200, {}, b'not json'), 'snapshot-malformed'),
+                               ((200, {}, b'{"version":"other","events":[]}'), 'snapshot-malformed')):
+            with self.subTest(reason=reason):
+                server, url = self.serve(lambda path, a=answer: a)
+                with self.assertRaises(fa.Refusal) as refused:
+                    fa.fetch_snapshot(url, 1 << 20, 30, 10)
+                self.assertEqual(refused.exception.reason, reason)
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            closed = 'http://127.0.0.1:%d' % s.getsockname()[1]
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.fetch_snapshot(closed, 1 << 20, 30, 10)
+        self.assertEqual(refused.exception.reason, 'url-unreachable')
+
+    def test_addresses(self):
+        for url, reason in (('ftp://127.0.0.1/', 'url-scheme'), ('file:///etc/passwd', 'url-scheme'),
+                            ('http://user:pw@127.0.0.1:8091', 'url-invalid'), ('http://127.0.0.1:8091/?x=1', 'url-invalid'),
+                            ('http://127.0.0.1:8091/#f', 'url-invalid'), ('http://:8091', 'url-invalid'),
+                            ('http://127.0.0.1:99999', 'url-invalid')):
+            with self.subTest(url=url), self.assertRaises(fa.Refusal) as refused:
+                fa.check_url(url)
+            self.assertEqual(refused.exception.reason, reason)
+        self.assertEqual(fa.check_url('http://127.0.0.1:8091/'), 'http://127.0.0.1:8091')
+        self.assertEqual(fa.check_url('https://localhost:8443/console'), 'https://localhost:8443/console')
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+@contextlib.contextmanager
+def running_console(binary, fixture):
+    """The real flow console serving a fixture on loopback, stopped by its own process handle."""
+    port = free_port()
+    process = subprocess.Popen([binary, '-fixture', str(fixture), '-listen', '127.0.0.1:%d' % port],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               env={k: v for k, v in os.environ.items() if k != 'DATABASE_URL'
+                                    and not k.startswith('AI_SDLC_FLOW_CONSOLE_')})
+    try:
+        url = 'http://127.0.0.1:%d' % port
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                with urllib.request.urlopen(url + '/readyz', timeout=2) as response:
+                    if response.status == 200:
+                        break
+            except OSError:
+                if time.monotonic() > deadline or process.poll() is not None:
+                    raise AssertionError('flow console did not become ready')
+                time.sleep(0.05)
+        yield url
+    finally:
+        process.terminate()
+        try:
+            process.wait(10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(10)
+
+
+# Flow fields that do not depend on the read time.
+STABLE = ('lane', 'repository', 'issue', 'outcome', 'category', 'station', 'cause', 'trigger', 'attempts', 'repaired',
+          'repairOrigins', 'interruptions', 'path', 'decided', 'first', 'last', 'leadTimeMs', 'noChange',
+          'reviewFindings')
+
+
+class CanonicalOutcomeTests(Archive):
+    def materialize(self, **kw):
+        return fa.materialize(self.conn, flow_console=flow_console(), **kw)
+
+    def flows(self, installation):
+        return {r[0]: json.loads(r[1]) for r in self.conn.execute(
+            'SELECT lane, flow FROM flows WHERE installation = ?', (installation,))}
+
+    def test_archived_outcomes_match_the_served_api_factory(self):
+        binary = flow_console()
+        for name in FIXTURE_COUNTS:
+            self.ingest_fixture(name)
+        self.materialize()
+        for name in FIXTURE_COUNTS:
+            with self.subTest(fixture=name), running_console(binary, FIXTURES / (name + '.jsonl')) as url:
+                with urllib.request.urlopen(url + '/api/factory', timeout=30) as response:
+                    served = json.load(response)
+                archived = self.flows(name)
+                self.assertEqual(sorted(archived), sorted(f['lane'] for f in served['flows']))
+                self.assertGreater(len(archived), 0)
+                for flow in served['flows']:
+                    mine = archived[flow['lane']]
+                    self.assertEqual({k: mine.get(k) for k in STABLE}, {k: flow.get(k) for k in STABLE}, flow['lane'])
+                rows = self.conn.execute('SELECT lane, outcome, category, station, cause, decided_id, attempts, repaired '
+                                         'FROM flows WHERE installation = ?', (name,)).fetchall()
+                for lane, outcome, category, station, cause, decided, attempts, repaired in rows:
+                    flow = next(f for f in served['flows'] if f['lane'] == lane)
+                    self.assertEqual((outcome, category, station, cause, decided, attempts, bool(repaired)),
+                                     (flow['outcome'], flow['category'], flow['station'], flow.get('cause'),
+                                      flow['decided']['id'], flow['attempts'], bool(flow.get('repaired'))))
+                y = served['yield']
+                report = fa._yield([dict(first_pass=r[0], outcome=r[1]) for r in self.conn.execute(
+                    'SELECT first_pass, outcome FROM flows WHERE installation = ?', (name,))])
+                self.assertEqual((report['flows'], report['delivered'], report['failed'], report['inProgress'],
+                                  report['firstPass']),
+                                 (y['flows'], y['delivered'], y['failed'], y['inProgress'], y['firstPass']))
+                self.assertEqual(report['successRate'], None if y['successRate'] is None else round(y['successRate'], 4))
+
+    def test_lane_chunks_classify_like_one_replay(self):
+        self.ingest_fixture('evaluation-batteries-29-30', 'a')
+        self.materialize()
+        whole = self.flows('a')
+        with unittest.mock.patch.object(fa, 'MAX_REPLAY_LANES', 4):
+            summary = self.materialize()
+        self.assertEqual(summary[0]['replays'], 7)
+        self.assertEqual(self.flows('a'), whole)
+        with unittest.mock.patch.object(fa, 'MAX_REPLAY_EVENTS', 100):
+            with self.assertRaises(fa.Refusal) as refused:
+                self.materialize()
+        self.assertEqual(refused.exception.reason, 'lane-too-large')
+        self.assertEqual(self.flows('a'), whole)
+
+    def test_model_calls_come_from_api_work(self):
+        self.ingest_fixture('evaluation-batteries-29-30', 'a')
+        self.materialize()
+        with tempfile.NamedTemporaryFile('w', suffix='.jsonl', dir=self.directory, delete=False) as out:
+            out.write(fa.export(self.conn, 'a'))
+        result = subprocess.run([flow_console(), '-fixture', out.name, '-fixture-documents'], capture_output=True,
+                                check=True, stdin=subprocess.DEVNULL)
+        lanes = json.loads(result.stdout)['work']['lanes']
+        rows = self.conn.execute('SELECT lane, model_calls FROM flows WHERE installation = ?', ('a',)).fetchall()
+        self.assertGreater(sum(r[1] or 0 for r in rows), 0)
+        for lane, calls in rows:
+            self.assertEqual(calls, lanes.get(lane, {}).get('modelCalls'))
+
+    def fake_console(self, documents):
+        path = os.path.join(self.directory, 'fake-console')
+        with open(path, 'w') as out:
+            out.write('#!%s\nimport sys\nsys.stdout.write(%r)\n' % (sys.executable, json.dumps(documents)))
+        os.chmod(path, 0o700)
+        return path
+
+    def test_a_collection_during_the_replay_refuses_the_materialization(self):
+        binary = flow_console()
+        self.ingest_fixture('reopened-issue', 'a')
+        # A replay command that runs the real console, but first collects one
+        # more event into the archive, as a concurrent timer would.
+        path = os.path.join(self.directory, 'racing-console')
+        with open(path, 'w') as out:
+            out.write('#!%s\nimport datetime as dt, os, sys\nsys.path.insert(0, %r)\nimport flow_archive as fa\n'
+                      'conn = fa.open_db(%r, create=False)\n'
+                      'fa.ingest(conn, "a", [%r], source="file", fmt="jsonl", sha256="0" * 64, size=0,\n'
+                      '          now=dt.datetime(2026, 12, 25, tzinfo=dt.timezone.utc))\nconn.close()\n'
+                      'os.execv(%r, [%r] + sys.argv[1:])\n'
+                      % (sys.executable, str(ROOT / 'tools'), self.path, line(BASE), binary, binary))
+        os.chmod(path, 0o700)
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.materialize(self.conn, flow_console=path)
+        self.assertEqual(refused.exception.reason, 'materialize-raced')
+        self.assertEqual(self.count('SELECT COUNT(*) FROM flows'), 0)
+        # Twin: run again without a concurrent collection, it is stored.
+        self.assertEqual(self.materialize()[0]['events'], 55)
+        self.assertEqual(self.count('SELECT COUNT(*) FROM flows'), 2)
+
+    def test_replay_output_is_checked(self):
+        flow_console()
+        self.ingest_fixture('reopened-issue', 'a')
+        self.materialize()
+        before = self.flows('a')
+        flow = next(iter(before.values()))
+        good = {'factory': {'version': fa.FACTORY_VERSION, 'yield': {'flows': 1}, 'flows': [flow]}, 'work': {'lanes': {}}}
+        cases = [
+            (dict(good, factory=dict(good['factory'], flows=[dict(flow, lane='other/app#1')])), 'replay-lanes'),
+            (dict(good, factory=dict(good['factory'], flows=[flow, flow], **{'yield': {'flows': 2}})), 'replay-lanes'),
+            (dict(good, factory=dict(good['factory'], **{'yield': {'flows': 2}})), 'replay-truncated'),
+            (dict(good, factory=dict(good['factory'], version='other')), 'replay-malformed'),
+            (dict(good, extra=1), 'replay-malformed'),
+        ]
+        for documents, reason in cases:
+            with self.subTest(reason=reason), self.assertRaises(fa.Refusal) as refused:
+                fa.materialize(self.conn, flow_console=self.fake_console(documents))
+            self.assertEqual(refused.exception.reason, reason)
+            self.assertEqual(self.flows('a'), before)
+        # Twin: a well-formed answer is stored.
+        fa.materialize(self.conn, flow_console=self.fake_console(good))
+        self.assertEqual(self.flows('a'), before)
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.materialize(self.conn, flow_console=os.path.join(self.directory, 'absent'))
+        self.assertEqual(refused.exception.reason, 'replay-unavailable')
+
+    def test_the_release_is_the_one_recorded_when_the_deciding_event_was_collected(self):
+        lines = fixture_lines('reopened-issue')
+        self.ingest('a', lines[:30], release='r1')
+        self.ingest('a', lines, release='r2')
+        self.materialize()
+        self.assertEqual(self.conn.execute('SELECT release FROM flows').fetchall(), [('r2',)])
+        decided = self.conn.execute('SELECT decided_id FROM flows').fetchone()[0]
+        self.assertEqual(self.conn.execute('SELECT i.release FROM events e JOIN ingests i ON i.id = e.ingest '
+                                           'WHERE e.id = ?', (decided,)).fetchone()[0], 'r2')
+
+
+class ReportTests(Archive):
+    def build(self, path):
+        conn = fa.open_db(path, create=True)
+        try:
+            for i, name in enumerate(sorted(FIXTURE_COUNTS)):
+                fa.ingest(conn, name, fixture_lines(name), source='file', fmt='jsonl', sha256='0' * 64, size=0,
+                          now=NOW, release='r%d' % (i % 3))
+            fa.materialize(conn, flow_console=flow_console())
+        finally:
+            conn.close()
+
+    def report(self, path, fmt):
+        out = os.path.join(self.directory, 'report.' + fmt)
+        self.assertEqual(fa.main(['--db', path, 'report', '--format', fmt, '--output', out]), 0)
+        return Path(out).read_bytes()
+
+    def test_the_same_database_gives_byte_identical_reports(self):
+        a, b = os.path.join(self.directory, 'a.db'), os.path.join(self.directory, 'b.db')
+        self.build(a)
+        self.build(b)
+        for fmt in ('markdown', 'json'):
+            first = self.report(a, fmt)
+            self.assertEqual(first, self.report(a, fmt))
+            self.assertEqual(first, self.report(b, fmt))
+        text = self.report(a, 'markdown').decode()
+        for heading in ('## Outcomes', '## Stage lead times', '## Top failure causes', '## What delivered flows share',
+                        '## Per-release deltas by failure class', '## Improvement candidates'):
+            self.assertIn(heading, text)
+        report = json.loads(self.report(a, 'json'))
+        self.assertEqual(report['overall']['flows'], 46)
+        self.assertEqual(sum(r['flows'] for r in report['releases']), 46)
+        self.assertTrue(report['candidates'])
+        self.assertEqual(report['failures'][0]['count'], 4)
+        self.assertEqual(report['failures'][0]['cause'], 'worker-exit-22')
+
+    def test_a_stale_materialization_refuses_the_report(self):
+        self.ingest_fixture('reopened-issue', 'a')
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.build_report(self.conn)
+        self.assertEqual(refused.exception.reason, 'report-stale')
+        fa.materialize(self.conn, flow_console=flow_console())
+        fa.build_report(self.conn)
+        self.ingest('a', [line(BASE)])
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.build_report(self.conn)
+        self.assertEqual(refused.exception.reason, 'report-stale')
+        # A no-op collection does not make it stale.
+        fa.materialize(self.conn, flow_console=flow_console())
+        self.ingest('a', [line(BASE)])
+        fa.build_report(self.conn)
+
+    def test_percentiles_are_nearest_rank(self):
+        self.assertIsNone(fa.percentile([], 0.5))
+        self.assertEqual(fa.percentile([5], 0.9), 5)
+        self.assertEqual(fa.percentile([4, 1, 3, 2], 0.5), 2)
+        self.assertEqual(fa.percentile(list(range(1, 11)), 0.9), 9)
+
+
+class CliTests(Archive):
+    def run_main(self, argv, stdin=b''):
+        out, err = io.StringIO(), io.StringIO()
+        fake_stdin = io.TextIOWrapper(io.BytesIO(stdin))
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                unittest.mock.patch.object(sys, 'stdin', fake_stdin):
+            code = fa.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_stdin_and_file_collect_the_same(self):
+        db = os.path.join(self.directory, 'cli.db')
+        data = (FIXTURES / 'live-battery-35.jsonl').read_bytes()
+        code, out, _ = self.run_main(['--db', db, 'collect', '--installation', 'a', '--file', '-', '--now',
+                                      '2026-12-25T00:00:00Z'], data)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['accepted'], 103)
+        self.assertEqual(json.loads(out)['source'], 'stdin')
+        code, out, _ = self.run_main(['--db', db, 'collect', '--installation', 'a', '--file',
+                                      str(FIXTURES / 'live-battery-35.jsonl'), '--now', '2026-12-25T00:00:00Z'])
+        self.assertEqual((code, json.loads(out)['accepted'], json.loads(out)['duplicates']), (0, 0, 103))
+        self.assertEqual(stat.S_IMODE(os.stat(db).st_mode), 0o600)
+
+    def test_an_input_over_the_byte_bound_is_refused_whole(self):
+        db = os.path.join(self.directory, 'cli.db')
+        data = (FIXTURES / 'live-battery-35.jsonl').read_bytes()
+        code, _, err = self.run_main(['--db', db, 'collect', '--installation', 'a', '--file', '-', '--max-bytes',
+                                      str(len(data) - 1)], data)
+        self.assertEqual(code, 1)
+        self.assertIn('input-too-large', err)
+        self.assertFalse(os.path.exists(db))
+        code, _, _ = self.run_main(['--db', db, 'collect', '--installation', 'a', '--file', '-', '--max-bytes',
+                                    str(len(data)), '--now', '2026-12-25T00:00:00Z'], data)
+        self.assertEqual(code, 0)
+
+    def test_refusals_exit_1_with_a_named_reason(self):
+        db = os.path.join(self.directory, 'cli.db')
+        for argv, reason in ((['report'], 'database-missing'),
+                             (['collect', '--installation', 'a', '--file', os.path.join(self.directory, 'none')],
+                              'input-unreadable'),
+                             (['collect', '--installation', 'a', '--url', 'ftp://127.0.0.1/'], 'url-scheme'),
+                             (['collect', '--installation', 'a', '--file', '-', '--now', 'yesterday'], 'now-invalid')):
+            with self.subTest(reason=reason):
+                code, _, err = self.run_main(['--db', db] + argv)
+                self.assertEqual(code, 1)
+                self.assertIn('refused: ' + reason, err)
+
+
+class DecodeOracleTests(unittest.TestCase):
+    """The validator never accepts a line flowevent.Decode refuses (generated mutations).
+
+    Lines it refuses but Decode accepts are the documented stricter cases
+    (the schema's own rules: zero numbers, empty strings, null, case-folded
+    keys); they are counted, never stored.
+    """
+
+    def mutants(self):
+        seeds = []
+        for name in ('reopened-issue', 'evaluation-batteries-29-30', 'factory-live-2026-12-01', 'delivery-outer-loop'):
+            seeds += [x for x in fixture_lines(name) if x and not x.startswith(b'#')][:3]
+        out = set()
+        for seed in seeds:
+            event = json.loads(seed)
+            out.add(seed)
+            out.add(b'  ' + seed + b'\t')
+            out.add(seed.replace(b'":', b'" :'))
+            out.add(seed.replace(b'"', b"'", 2))
+            out.add(seed.replace(b'"version"', b'"Version"'))
+            out.add(seed.replace(b'"version"', b'"\\u0076ersion"'))
+            out.add(seed[:-1])
+            out.add(seed + b'x')
+            out.add(seed.replace(b'Z"', b'z"', 1))
+            out.add(seed.replace(b'T', b't', 1))
+            out.add(seed.replace(b'Z"', b'+00:00"', 1))
+            out.add(seed.replace(b'Z"', b'.000000000Z"', 1))
+            out.add(seed.replace(b'Z"', b'.0000000001Z"', 1))
+            out.add(seed + b'\r')
+            out.add(seed[:10] + b'\xff' + seed[10:])
+            for key in list(event):
+                trimmed = dict(event)
+                del trimmed[key]
+                out.add(line(trimmed))
+                for value in (None, '', 0, -1, 1, True, 1.5, [], {}, 'X', 'x' * 100, 1 << 31):
+                    out.add(line(dict(event, **{key: value})))
+            for key in ('step', 'diagnostic', 'attempt', 'durationMs', 'latencyMs', 'workItem', 'issue', 'repository'):
+                for value in (0, '', 'a', 'A', 1000, 1001, 604800000, 604800001, 1 << 30, (1 << 30) + 1):
+                    out.add(line(dict(event, **{key: value})))
+            for version in (fa.V1, fa.V2, fa.V3):
+                out.add(line(dict(event, version=version)))
+                bare = dict(event, version=version)
+                bare.pop('work', None)
+                out.add(line(bare))
+            for key in ('module', 'round', 'phase', 'token', 'Phase'):
+                out.add(line(dict(event, attributes={key: 'v'})))
+            for value in ('a b', '', '-a', 'a' * 64, 'a' * 65, 'é'):
+                out.add(line(dict(event, attributes={'phase': value})))
+            for stage, component in (('build', 'delivery-controller'), ('external-review', 'release-manager'),
+                                     ('build', 'release-manager'), ('review', 'worker')):
+                out.add(line(dict(event, stage=stage, component=component)))
+            out.add(line(dict(event, stage='execution', component='worker', step='model-call', work='generative')))
+            out.add(line(dict(event, stage='execution', component='worker', step='model-call', work='automated')))
+            for when in ('2000-01-01T00:30:00+01:00', '1999-12-31T23:30:00-01:00', '9999-12-31T23:59:59Z',
+                         '2026-02-30T00:00:00Z', '2026-12-01T24:00:00Z', '2026-12-01T10:00:60Z',
+                         '2026-12-01T10:00:00+23:59', '2026-12-01T10:00:00+24:00', '2026-12-01T10:00:00.Z'):
+                out.add(line(dict(event, time=when)))
+        return sorted(out)
+
+    def test_no_false_accepts_against_flowevent_decode(self):
+        binary = flow_console()
+        try:
+            import jsonschema
+        except ImportError:
+            jsonschema = None
+        schema = json.loads((ROOT / 'spec/flow-event.schema.json').read_text())
+        mutants = self.mutants()
+        self.assertGreater(len(mutants), 1000)
+        false_accepts, stricter, agree = [], [], 0
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'one.jsonl')
+            for raw in mutants:
+                state, _ = fa.validate_line(raw)
+                with open(path, 'wb') as out:
+                    out.write(raw + b'\n')
+                go = subprocess.run([binary, '-fixture', path, '-fixture-documents'], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+                ours = state == 'event'
+                if ours and not go:
+                    false_accepts.append(raw)
+                elif go and not ours and state != 'skip':
+                    stricter.append(raw)
+                else:
+                    agree += 1
+                if ours and jsonschema is not None:
+                    self.assertTrue(jsonschema.Draft202012Validator(schema).is_valid(json.loads(raw)), raw)
+        print('\nflowevent.Decode oracle: %d mutants, %d agree, %d false accepts, %d refused only by the archive'
+              % (len(mutants), agree, len(false_accepts), len(stricter)), file=sys.stderr)
+        self.assertEqual(false_accepts, [])
+        # Every stricter refusal is one the schema refuses too, a key Go
+        # matches case-insensitively, or a time outside RFC 3339 as the
+        # console writes it (Go also reads more than nine fraction digits and
+        # a +24:00 offset).
+        if jsonschema is not None:
+            for raw in stricter:
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                folded = isinstance(obj, dict) and any(k not in fa.FIELDS and k.lower() in [f.lower() for f in fa.FIELDS]
+                                                        for k in obj)
+                odd_time = isinstance(obj, dict) and isinstance(obj.get('time'), str) and bool(
+                    re.search(r'\.[0-9]{10,}|[+-]24:', obj['time']))
+                self.assertTrue(folded or odd_time or not jsonschema.Draft202012Validator(schema).is_valid(obj), raw)
+
+
+import unittest.mock  # noqa: E402
+import urllib.parse  # noqa: E402
+
+if __name__ == '__main__':
+    unittest.main()

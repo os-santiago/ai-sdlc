@@ -123,6 +123,27 @@ jobs:
           python3 -m unittest discover -s tools -p test_fixture_cleanup.py -v
           python3 -m unittest discover -s tools -p test_provenance_registry_state.py -v
           python3 -m unittest discover -s tools -p test_real_controller.py -v
+  # The flow archive (issue #1773) replays archived events through the flow
+  # console built from this checkout, so it needs Go; AI_SDLC_REQUIRE_GO makes
+  # a missing toolchain a failure instead of a skip.
+  flow-archive-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: runtime/k8s/go.mod
+          cache-dependency-path: runtime/k8s/go.sum
+      - name: Install pinned test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/flow-archive-venv"
+          "$RUNNER_TEMP/flow-archive-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/flow-archive-venv/bin" >> "$GITHUB_PATH"
+      - name: Test the flow archive against the flow console
+        env:
+          AI_SDLC_REQUIRE_GO: "1"
+        run: python3 -m unittest discover -s tools -p test_flow_archive.py -v
   contract-tests:
     runs-on: ubuntu-latest
     # internal/execution holds most of the suite (real expiry and recovery

@@ -1,0 +1,301 @@
+# Flow archive
+
+Each installation keeps its [flow events](flow-console.md#event-contract-ai-sdlcflow-eventv3)
+only for its retained window, and installations are short-lived: rotated
+clusters and reinstalled single-node clusters take their flow history with
+them. The flow archive keeps that history on the operator's machine, so runs
+can be compared across installations and releases. It answers questions like
+these:
+
+- what goes well and what the delivered flows have in common;
+- what goes wrong, and how often;
+- whether a fix moved a failure class from one release to the next.
+
+`tools/flow_archive.py` uses only the Python standard library. It makes no
+model calls and never files issues. It works in three steps:
+
+1. **collect** stores contract-valid events in an append-only SQLite file;
+2. **materialize** classifies the archived flows with the flow console's own code;
+3. **report** writes a deterministic cross-run report.
+
+## What it stores
+
+The archive is one SQLite file with these tables:
+
+| Table | Contents |
+|---|---|
+| `installations` | Label, opaque cluster label, target repository, release, first and last collection |
+| `ingests` | One row per collection: source kind (`file`, `stdin` or `url`), format, SHA-256 and size of the input, release, time, and line counts (skipped, accepted, duplicates, conflicts, refused by reason, snapshot gap) |
+| `events` | Every contract field of each event, keyed by (installation, event id), in its v3 form, with the version it was recorded in and the ingest that first stored it |
+| `flows` | One row per flow, derived by `materialize`: outcome, category, station, cause, trigger, attempts, repaired and first pass, path, deciding event, first and last time, lead time, no-change cause, model calls, generative and automated time, self-reported tokens, release, and the console's full flow object |
+| `materializations` | What each installation's flows were derived from: event count, newest row, replays, read time, SHA-256 of the documents |
+
+`events` and `ingests` are append-only. SQLite triggers refuse `UPDATE` and
+`DELETE` on both tables. `flows` is derived data and is rebuilt per
+installation.
+
+Events carry no source code, prompts, model output, issue text or
+credentials, because the event contract forbids them. The archive adds only
+the labels you pass on the command line.
+
+**Labels must not identify people or hosts.** Use opaque names, for example
+`beta-2026-12-a`, never a hostname, an API URL or a user name.
+
+## Collect
+
+`collect` takes one input:
+
+- `--file PATH`: a snapshot or recording file;
+- `--file -`: the same, from standard input;
+- `--url`: the address of a flow console you have already port-forwarded.
+
+It accepts JSON lines (a recording or a committed fixture, including v1 and v2
+recordings) and an `ai-sdlc.flow-snapshot` document (`/api/snapshot`).
+`--format auto` (the default) tells them apart.
+
+```bash
+# Backfill from a recording or a committed fixture.
+python3 tools/flow_archive.py --db ~/flow-archive/archive.db collect \
+  --installation fixture-reopened --release v0.1.0 \
+  --file runtime/k8s/components/flow-console/fixtures/reopened-issue.jsonl
+
+# From standard input.
+python3 tools/flow_archive.py --db ~/flow-archive/archive.db collect \
+  --installation fixture-reopened --file - < recording.jsonl
+```
+
+Collection is idempotent:
+
+- an event already stored is a counted duplicate, and nothing changes;
+- a different event under a stored id is refused as a `conflict`, and the
+  stored event is kept;
+- every refused line is counted by reason in the ingest record and in the
+  command's JSON summary, never silently dropped.
+
+Each `collect` is one transaction: a crash or a refusal partway through
+stores nothing from that input, and running it again ingests the whole input.
+
+### What is refused
+
+| Reason | Line |
+|---|---|
+| `oversized-line` | Longer than 4,095 bytes (`flowevent.MaxLineBytes` with its newline) |
+| `encoding`, `malformed`, `not-object`, `duplicate-key` | Not UTF-8, not one JSON object, or a key that appears twice |
+| `unknown-field` | A field outside the contract; keys are matched exactly, including their case |
+| `version`, `id`, `time`, `stage`, `component`, `kind`, `work` | Outside the contract. This includes a stage the line's version does not have, a component that does not own the stage, and a work class other than the one `flowevent.Classify` gives |
+| `repository`, `issue`, `work-item`, `no-lane`, `attempt`, `step`, `diagnostic`, `duration`, `latency` | Outside the contract's patterns and ranges, including `null`, an empty string or zero where the schema requires a value |
+| `attributes`, `attribute-key`, `attribute-value` | More than eight attributes, a key the line's version does not have, or a value that is not a short name |
+| `future-time` | More than `--max-future-skew` seconds (default 3600) after the collection time |
+| `conflict` | A different event under an id this installation already stores |
+
+The rules combine the [schema](../../spec/flow-event.schema.json) and
+`flowevent.Decode`. Where they differ, the stricter rule applies, so the
+archive never stores an event the console would refuse. A test checks this
+against `flowevent.Decode` itself.
+
+An input larger than `--max-bytes` (default 64 MiB) is refused whole, before
+anything is written.
+
+### From a live installation, read-only
+
+Collection only reads the console's `/api/snapshot`, the same read-only
+endpoint the page uses. It needs no credentials and nothing in the cluster
+changes. Reach the console as described in
+[Reach it](flow-console.md#reach-it), then collect:
+
+```bash
+kubectl -n ai-sdlc-runtime port-forward svc/ai-sdlc-flow-console 8080:8091 &
+forward=$!
+python3 tools/flow_archive.py --db ~/flow-archive/archive.db collect \
+  --installation beta-2026-12-a --cluster c-7f3a --release "$(git rev-parse --short=12 HEAD)" \
+  --repository example/app --url http://127.0.0.1:8080
+kill "$forward"
+```
+
+The fetch has these limits:
+
+- only `http` and `https` are accepted, with no user information, query or
+  fragment;
+- no redirect is followed, to any host;
+- proxy environment variables are ignored;
+- `--timeout` (default 60 s) bounds the whole collection;
+- `--max-bytes` bounds the total size and `--max-pages` (default 200) the
+  number of pages.
+
+A snapshot whose `gap` is set means the console had already evicted older
+events. The ingest records it, and collecting more often avoids it.
+
+The release you pass is recorded on each ingest. A flow's release is the one
+recorded when its deciding event was first collected. Collect again after
+each upgrade, with the new release, so the per-release figures stay right.
+
+## Materialize
+
+```bash
+python3 tools/flow_archive.py --db ~/flow-archive/archive.db materialize
+```
+
+Outcomes, categories and causes are not re-implemented here. For each
+installation, `materialize` does the following:
+
+1. It writes the archived events to a private temporary file (the same
+   window that `export` prints).
+2. It replays them through the flow console's fixture mode,
+   `flow-console -fixture F -fixture-documents`
+   ([Development and demo mode](flow-console.md#development-and-demo-mode)).
+   That mode writes exactly what the console serves at `/api/factory` and
+   `/api/work`, read at the installation's newest event.
+3. It stores the console's flows.
+
+A test compares the stored flows with the `/api/factory` that a running
+console serves for the same fixture.
+
+By default the replay runs `go run ./components/flow-console/cmd` from this
+checkout, which needs the Go toolchain. `--flow-console PATH` uses a binary
+you have already built, for example with
+`go build -o ~/bin/flow-console ./components/flow-console/cmd`, written
+outside the repository.
+
+An installation larger than one console window (50,000 events or 1,000 flows)
+is replayed in lane-disjoint chunks, all read at the same time. The replay's
+output is checked:
+
+- a lane that was not exported, or appears twice, refuses;
+- a truncated flow list refuses;
+- a malformed document refuses.
+
+In each case the previous flows are kept.
+
+## Report
+
+```bash
+python3 tools/flow_archive.py --db ~/flow-archive/archive.db report --output flow-report.md
+python3 tools/flow_archive.py --db ~/flow-archive/archive.db report --format json --output flow-report.json
+```
+
+The report covers every installation and release:
+
+- **Outcomes:** flows, delivered, failed and in progress, with the success
+  rate and the first-pass rate. These use the console's definitions:
+  delivered over terminal flows, and delivered without a repair over
+  terminal flows. Figures are given overall, per installation and per
+  release.
+- **Stage lead times:** p50 and p90 (nearest rank, as on the console)
+  between consecutive reached milestones of each flow's progress bar, plus
+  the delivery lead time.
+- **Top failure causes:** failed flows grouped by category, station and
+  cause, with counts, shares and example flows (installation, lane and the
+  id of the deciding event).
+- **What delivered flows share:** features more common among delivered
+  flows than among failed ones (attempts, repair, path, repository,
+  installation, release). This is an association to investigate, not a cause.
+- **Per-release deltas:** for each failure class, the count and rate per
+  release (in the order releases were first collected), and the change from
+  the previous release.
+- **Improvement candidates:** the most frequent failure groups (at least two
+  flows), failure classes whose rate rose in the latest release, and the
+  slowest stage transition (at least three flows). Each candidate comes
+  with its evidence and examples. Turning a candidate into an issue is a
+  person's decision.
+
+The report is a pure function of the database: the same file gives the same
+bytes, and it contains no generation time. It refuses (`report-stale`) while
+any installation has events that the last `materialize` did not cover. The
+output file is written to a temporary file and renamed, with mode 0600.
+
+## Export
+
+```bash
+python3 tools/flow_archive.py --db ~/flow-archive/archive.db export --installation beta-2026-12-a > window.jsonl
+```
+
+This writes an installation's archived events as v3 JSON lines, which you
+can replay in the flow console (`-fixture window.jsonl`) or ingest into
+another archive.
+
+## File safety
+
+The database is created with mode 0600. A missing parent directory is
+created with mode 0700. The tool refuses to use the database in these
+cases:
+
+- the file is not a regular file (for example, a symlink);
+- the file is not owned by you;
+- the file has any group or other permission bit;
+- the parent directory is world-writable.
+
+Keep the archive in a private directory, for example `~/flow-archive`.
+
+## Back up and restore
+
+The archive is a single SQLite file. Take a consistent copy with SQLite's
+online backup, which is safe while a collection runs:
+
+```bash
+umask 077
+python3 -c 'import sqlite3, sys; src = sqlite3.connect(sys.argv[1]); dst = sqlite3.connect(sys.argv[2]); src.backup(dst); dst.close()' \
+  ~/flow-archive/archive.db ~/flow-archive/backup-$(date -u +%Y%m%d).db
+```
+
+Check a copy with
+`python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchone()[0])' FILE`,
+which prints `ok`.
+
+To restore, stop any timer, replace `archive.db` with the copy (mode 0600)
+and run `materialize`. The archive is append-only, so restoring a backup is
+also the way to undo an ingest. `export` gives a portable JSON-lines copy of
+each installation's events.
+
+## Periodic collection (example, not installed)
+
+The tool installs nothing. A user systemd timer can collect from a console
+that a port-forward already serves on a fixed local port. The example below
+is documentation only: copy and adapt it if you want it.
+
+`~/.config/systemd/user/flow-archive.service`:
+
+```ini
+[Unit]
+Description=Collect ai-sdlc flow events into the flow archive
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=%h/src/ai-sdlc
+ExecStart=/usr/bin/python3 tools/flow_archive.py --db %h/flow-archive/archive.db collect --installation beta-2026-12-a --url http://127.0.0.1:8080
+ExecStartPost=/usr/bin/python3 tools/flow_archive.py --db %h/flow-archive/archive.db materialize
+```
+
+`~/.config/systemd/user/flow-archive.timer`:
+
+```ini
+[Unit]
+Description=Collect ai-sdlc flow events every 30 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable it with `systemctl --user enable --now flow-archive.timer`. Collect
+more often than the console's retention window (`-window`, 24 hours by
+default) so no event is evicted between collections. A failed collection
+writes nothing and is retried at the next tick.
+
+## Limits
+
+- Factory-side events (pull requests, audits, rework rounds) and an
+  in-cluster exporter are not covered yet (issue #1773 follow-ups).
+- The validator is stricter than `flowevent.Decode` in a few cases that the
+  schema forbids, or that the console never writes:
+  - keys in another case;
+  - zero, empty or `null` values;
+  - times with more than nine fraction digits or a `+24:00` offset.
+
+  Such lines are refused and counted.
+- Tokens come from the engine's self-report (`/api/factory` `engine` blocks)
+  and are never a decision input.

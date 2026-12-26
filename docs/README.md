@@ -93,6 +93,9 @@ Start here:
   and why it never decides.
 - [Flow console](operations/flow-console.md): a read-only web timeline of the
   autonomous flow, derived from the journal, and its event contract.
+- [Flow archive](operations/flow-archive.md): an operator-side, append-only
+  archive of every flow event across installations, and its deterministic
+  cross-run report.
 - [Database backup and restore](operations/backup-and-restore.md): the
   opt-in scheduled backup, checking a backup, and restoring it.
 - [Storage classes](operations/storage.md): every claim the platform creates,
