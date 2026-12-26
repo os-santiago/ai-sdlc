@@ -142,8 +142,12 @@ const (
 	emptyAllowlistChain = `ALTER TABLE public.repository_allowlist_revisions DISABLE TRIGGER repository_allowlist_revision_no_truncate;
 TRUNCATE public.repository_allowlist_revisions;
 ALTER TABLE public.repository_allowlist_revisions ENABLE TRIGGER repository_allowlist_revision_no_truncate;`
+	// The connect plans (0101) reference the connection rows, so they are
+	// emptied in the same statement, with their own guard disabled too.
 	emptyRepositoryConnections = `ALTER TABLE repository_connections DISABLE TRIGGER repository_connection_no_truncate;
-TRUNCATE repository_connections;
+ALTER TABLE repository_connect_plans DISABLE TRIGGER repository_connect_plan_no_truncate;
+TRUNCATE repository_connect_plans, repository_connections;
+ALTER TABLE repository_connect_plans ENABLE TRIGGER repository_connect_plan_no_truncate;
 ALTER TABLE repository_connections ENABLE TRIGGER repository_connection_no_truncate;`
 )
 

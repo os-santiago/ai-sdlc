@@ -853,9 +853,10 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
     An absent ConfigMap (before the first install) passes; a read error (RBAC, API, an unreadable answer) refuses,
     and so does any value other than `bound` or `unbound`. The installer identity already reads that ConfigMap
     (`InstallerIdentityContractTests`).
-  - Limit until S7: the `connect: true` marker is part of an unkeyed local plan digest, so whoever can write the
+  - Limit until S7c: the `connect: true` marker is part of an unkeyed local plan digest, so whoever can write the
     state directory can forge a connect intent that passes both layers (and then meets the ordinary intent binding
-    checks). S7 binds the connect to in-cluster or database authority.
+    checks). S7 binds the connect to in-cluster and database authority: S7a's database token (§6.10) already
+    refuses a rotation's connection record while unbound, and S7c adds the cluster marker and the installer gates.
   - `repository status`, `./install.sh status` and `openshift status` report `bound` and `parkedOn` (the parked
     repository, from the record or, with the annotation alone, from the live policy).
   - `repository disconnect` (S6, below) writes the unbound state, and `repository connect` leaves it (S7). Tests:
@@ -909,26 +910,63 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   - `--rollback --confirm T` is the way out past the drain, for an intent stopped at unbind-release or unbind-record
     (work in flight again, which can last: merge requests, outbox rows and claimed requests have no age bound and
     their workers are stopped; a database no longer bound; Pods that would not stop) while the database still
-    records the installation bound to the departing repository. It applies the snapshot's release values again (the
-    departing policy as recorded, `runtime.unbound` gone, intake as before the drain; the result must equal the
-    snapshot's values digest), waits until the runtime Deployments roll out, and removes the binding-state annotation
-    last, so the in-cluster gate holds until the runtime serves again. The archived intent
-    (`<state>/repository-disconnects-rolled-back/`) is the audit record. Once the unbind is recorded (the database is
-    unbound, or the intent reached verify) only `--resume` finishes it, and a connect serves again.
+    records the installation bound to the departing repository. Every refusal of those two phases names it. It
+    applies the snapshot's release values again (the departing policy as recorded, `runtime.unbound` gone, intake as
+    before the drain; the result must equal the snapshot's values digest), waits until the runtime Deployments roll
+    out, checks that the runtime holds the snapshot's policy, reads the database binding again, and only then removes
+    the binding-state annotation and checks it is gone, so the in-cluster gate holds until the runtime serves again.
+    The archived intent (`<state>/repository-disconnects-rolled-back/`) is the audit record. Once the unbind is
+    recorded (the database is unbound, or the intent reached verify) only `--resume` finishes it, and a connect
+    serves again.
+  - An unbind attempt can outlive its command: the `unbind-repository` container keeps its database context (20 s,
+    `context.WithTimeout` in `runtime/k8s/components/migrator/cmd/repository_unbind.go`) after a killed client. Each
+    attempt therefore runs in its own container, named `ai-sdlc-unbind-<plan digest 16>-<attempt>` and labelled
+    `ai-sdlc.io/unbind=<plan digest 16>`, and records `unbindAttempts` and `unbindAttemptAt` in the intent before the
+    migrator runs. A rollback is refused with no effect while a container with that label exists (`podman ps -a
+    --filter label=...`; an unreadable list refuses too), and within 60 s of the newest attempt (the migrator's 20 s
+    plus a 40 s margin to pull and start it; a test pins it to the Go timeout; a clock that went back counts as no
+    time elapsed). If the database records the unbind anyway by the time the rollout is done (#1770 R-A), the
+    rollback keeps the annotation, sends the intent back to unbind-release, applies the frozen, scaled-down release
+    again and waits until its Pods are gone (so no bound runtime runs against an unbound database), and refuses;
+    `--resume` then finishes on that record only when it is this disconnect's own (actor and reason), never writing
+    a second one, and ends any work created since with `disconnect-repository` (which the store admits once
+    unbound, and refuses while work is in flight: resume again once it is quiescent).
+  - Any other unbound record found there (a foreign or older unbind) stops the resume. The installation is then
+    frozen, scaled down and annotated unbound, which is the safe state: keep it. Read the record's actor and reason
+    with `./install.sh repository status`. Do not remove the annotation and do not roll back by hand: the database
+    serves no repository, so only a connect (S7) serves one again. Keep the intent file until then; it blocks every
+    other writer of the installation.
+  - A resume that starts at `done` (interrupted after verify was saved) re-checks the cluster and the annotation.
+    With the annotation removed by hand it refuses, and reads the database to name the way out: when the newest
+    record is this disconnect's unbind, annotate the authority ConfigMap `ai-sdlc.io/binding-state=unbound` again,
+    then resume; otherwise (another record followed, or the database cannot be read) do not annotate, and check
+    `repository status` first. For S7: a history record whose intent file still exists is unfinished (the archive is
+    written before the served record and the intent's removal), and must not be read as finished.
   - Rolling back by hand, when `--rollback` refuses because the release values differ from the snapshot beyond what
-    the disconnect changes, or because the snapshot is missing or changed. Keep the intent. Take the departing policy
-    and the intake setting before the drain from the snapshot (`<state>/repository-bindings/<owner>__<name>.json`:
-    `authority.policyJSON` and `release.intakePaused`). Without a valid snapshot, take them from the release history
-    instead (`helm history ai-sdlc -n ai-sdlc-runtime`, then `helm get values ai-sdlc -n ai-sdlc-runtime --revision N`
-    of the last revision before the one with `runtime.unbound`): its `authority.policyJSON` must hash (sha256 of the
-    exact text) to the intent's `plan.source.policySHA256` (`<state>/repository-rotation.json`), and intake was
-    running before the drain exactly when the intent's `completed.drain.pausedByDrain` is true. If no revision gives
-    a policy with that digest, stop: do not remove the annotation. Then upgrade
-    the release with that policy as `authority.policyJSON`, `runtime.unbound` removed and `runtime.intakePaused` as
-    recorded; wait for the runtime Deployments to roll out; check the database still records the repository bound
+    the disconnect changes, or because the snapshot is missing or changed. Keep the intent. Start from the current
+    release values (`helm get values ai-sdlc -n ai-sdlc-runtime`): every value but three stays as it is now (images,
+    profiles and any change made since are not taken from an old revision). The three:
+    - `authority.policyJSON`: the departing policy. From the snapshot (`<state>/repository-bindings/<owner>__<name>
+      .json`, `authority.policyJSON`); without a valid snapshot, from the release history: in `helm history ai-sdlc
+      -n ai-sdlc-runtime`, find the first revision after the drain's whose values have `runtime.unbound: true` (the
+      disconnect's unbound release; a later one is a resume applying the same values) and take
+      `authority.policyJSON` from the revision just before it (`helm get values ai-sdlc -n ai-sdlc-runtime
+      --revision N-1`, the drain's). Either way its sha256 (of the exact text) must equal the intent's
+      `plan.source.policySHA256` (`<state>/repository-rotation.json`); if it does not, stop and keep the annotation.
+    - `runtime.unbound`: removed.
+    - `runtime.intakePaused`: as before the drain, from the snapshot's `release.intakePaused`, or without one
+      `false` exactly when the intent's `completed.drain.pausedByDrain` is true (the drain paused a running intake).
+
+    Then upgrade the release with those values; wait for the runtime Deployments to roll out; check that no
+    container labelled `ai-sdlc.io/unbind=<plan digest 16>` exists and that 60 s have passed since the intent's
+    `unbindAttemptAt`, if it has one; check that the database still records the repository bound
     (`repository status`); remove the annotation (`kubectl annotate configmap ai-sdlc-authority -n ai-sdlc-runtime
     ai-sdlc.io/binding-state-`); then move the intent file `<state>/repository-rotation.json` aside. Removing the
     annotation earlier would open the in-cluster gate on a stopped runtime.
+  - Build releases (`build.enabled`, with `build.outerPolicyJSON` and `build.configJSON`) are out of scope for a
+    disconnect (#1770 R-C): the plan refuses a build bundle and the Konflux platform, the only ones that install
+    them, so such a release never reaches unbind-release; `--rollback` refuses one too (no values candidate), and
+    the manual procedure above does not cover it.
   - `openshift down --forget-state` warns when the local served record says unbound (the cluster stays unbound and
     only that state names what it is parked on). An interrupted disconnect is named in its plan and refused, as any
     interrupted rotation is (#1643): only that state resumes or rolls it back, so it must be resumed, rolled back or
@@ -1184,6 +1222,65 @@ which only `repository allowlist` changes, one recorded revision at a time.
   - the shared digest.
 
 ---
+
+### 6.10 Repository connect: the database fencing token (#1757 S7a)
+
+S7 (design comments v1 to v5 on #1757) adds `repository connect`, the one way out of the unbound state. S7a is
+its database half; the installer command is S7c.
+
+- **Token (migration 0101, `repository_connect_plans`):** one row per connect plan: its digest, the parked
+  (source) repository, the target, `restore` (exactly when source and target are the same repository), the id
+  of the unbound connection row it starts from, its state (`active`, `aborted`, `connected`), the id of the
+  connected row it recorded, actor `repository-connect`, and a reason naming the target and the plan digest's
+  prefix. Only the maintenance identity writes it, inside `maintenanceTx`; row security is forced with no
+  component policy and no PUBLIC grant. A row trigger allows exactly: insert as `active`, naming an `unbound`
+  connection row of its source, then one move from `active` to `aborted` or `connected` that changes nothing
+  else but the connection id and update time (`connected` requires the connection id of a `connected` row that
+  carries the plan's reason). Delete and TRUNCATE are refused for every role, the owner included,
+  and at most one plan is `active` (a partial unique index). The ids carry no foreign key, so the TRUNCATE guard
+  of `repository_connections` (0100) stays reachable.
+- **Writers (store):**
+  - `RegisterConnectPlan` (the connect's mark phase, before its cluster marker): admitted only when the newest
+    connected-or-unbound row is `unbound` and names the source (case-insensitively), and no other plan is
+    active. It records that row's id. A resume of the same plan is idempotent while that row is still the newest;
+    an aborted or connected plan never registers again.
+  - `AbortConnectPlan` (rollback, abandon, clear-marker): moves the active plan to `aborted`, deciding from what
+    its own transaction reads. An aborted plan is returned unchanged; a connected one is refused (forward only).
+    An active plan whose unbound row is no longer the newest (a database restored from a backup, E14) is aborted
+    too: it can never record, so aborting only narrows, and it would otherwise hold the one active slot forever.
+  - `ConnectRepository`: the only writer of a connected row while unbound. In one transaction it requires the
+    plan `active` and its unbound row still the newest; the target to be the plan's; for a restore, the frozen
+    policy revision, project and intake digests to be the parked row's; and the target to be admitted: an entry
+    of the validated allowlist head must pin the project digest as its manifest. With no head entry: a
+    repository an entry of **any** revision of the chain once named is refused (`revoked`: a removal is sticky);
+    otherwise the parked repository restored is admitted (its binding was checked), and a `--to` target only
+    when it is a built-in evaluation repository (`OWNER/ai-sdlc-eval-*`) the installation served before. The
+    store does not know the home repository (the installer records it locally), so it does not check the
+    evaluation repository's owner, and a home target other than the parked one needs an allowlist entry. It
+    then writes the
+    connected row and moves the plan to `connected`, naming it. A retry of a connected plan with the same binding
+    returns its row (recovered).
+  - `RecordRepositoryConnection` (the rotation's record) is refused while the installation is unbound
+    (`ErrRepositoryUnbound`).
+  - `InspectConnectPlan` reads the plan, the active plan and the newest connected-or-unbound row in one read-only
+    maintenance snapshot: the connect's barrier before every effectful phase (design v5 V1). The newest row
+    carries its binding (authority revision, project and intake digests), so the connect's content check (V2)
+    compares the live installation with the same snapshot.
+- **Why it closes the split brain:** a connect that passed its barrier and stalled cannot record after a recovery
+  aborted its plan (`plan-aborted`), and a recovery cannot abort a plan that already recorded (`plan-connected`).
+  Both decisions run under the maintenance advisory lock, so whichever commits first wins. The cluster marker the
+  connect writes (S7c) is advisory only.
+- **Migrator operations:** `register-connect-plan`, `abort-connect-plan`, `inspect-connect-plan`,
+  `connect-repository`, `policy-revision` and `binding-digests` (docs/operations/merge-controller.md). `connect-repository` derives
+  every digest itself from the frozen and unfrozen policies and the intake configuration, and refuses a pair that
+  is not one policy frozen and unfrozen (generic JSON objects, every key but `freeze` equal). `policy-revision`
+  returns Go's `Policy.Revision()` (which covers `freeze`), and `binding-digests` also Go's
+  `intake.Config.Digest()` of an intake configuration, so the installer never re-implements either.
+- **Configuration upgrades** may apply 0101 to a source missing it (`store.ConnectPlanMigrations`, with its
+  reviewed argument in `upgrade_fence.go`).
+- Tests: `internal/store/repository_connect_plans_test.go` (lifecycle, every refusal with its admitted twin, the
+  abort/record race in both orders and concurrently, the table guards) and
+  `components/migrator/cmd/repository_connect_test.go`.
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
 
