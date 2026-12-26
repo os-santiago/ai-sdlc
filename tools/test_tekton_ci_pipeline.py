@@ -5378,7 +5378,8 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
     # -- decide step -----------------------------------------------------------------------------
 
     def decide(self, directory, code='0', issue=None, listing=None, tree=None, marker=None, revision=DISPOSITION_SHA,
-               output=None, prepare=None, pom=None, baseline=None, profiles=None, module_pom=None):
+               output=None, prepare=None, pom=None, baseline=None, profiles=None, module_pom=None,
+               repository='os-santiago/quarkus-super-heroes'):
         d = Path(directory)
         for sub in ('listing', 'decide', 'tekton', 'checkout', 'home', 'cache'):
             shutil.rmtree(d / sub, ignore_errors=True)
@@ -5412,7 +5413,7 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         issue = (DISPOSITION_FIXTURES / 'issue-124.md').read_text() if issue is None else issue
         script = step('maven-dependency-disposition', 'decide')['script']
         output = output or str(d / 'ws/dependency-disposition')
-        env = {'MODULE': 'rest-villains', 'OUTPUT': output, 'ISSUE': issue, 'REPOSITORY': 'os-santiago/quarkus-super-heroes',
+        env = {'MODULE': 'rest-villains', 'OUTPUT': output, 'ISSUE': issue, 'REPOSITORY': repository,
                'REVISION': revision, 'TIMESTAMP': '2026-12-25T08:00:00Z', 'MAVEN_EXIT_CODE_PATH': str(d / 'tekton/exit-code'),
                'RESULT': str(d / 'tekton/summary'), 'LISTING': str(d / 'listing'), 'WORK': str(d / 'decide'),
                'PYTHONDONTWRITEBYTECODE': '1', 'SOURCE': str(d / 'checkout'), 'HOME': str(d / 'home'),
@@ -5724,6 +5725,18 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
                 self.assertEqual(summary['uncoveredProfiles'], ['it-coverage:it-coverage', 'native:native'])
                 self.assertIsNone(summary['wrapperMavenVersion'])
                 self.assertEqual(summary['repository'], 'os-santiago/quarkus-super-heroes')
+
+    def test_the_summary_repository_uses_the_checks_grammar(self):
+        # #1805 item 3: the step reuses vuln_disposition.REPOSITORY, the dependency_dispositions column check,
+        # so a summary can never bind a repository the routing tables refuse.
+        self.assertNotIn("env['REPOSITORY'] if re.", step('maven-dependency-disposition', 'decide')['script'])
+        for repository, expected in (('os-santiago/quarkus-super-heroes', 'os-santiago/quarkus-super-heroes'),
+                                     ('os-santiago/.hidden', None), ('os-santiago/-x', None), ('o/' + 'r' * 100, 'o/' + 'r' * 100),
+                                     ('o/' + 'r' * 101, None)):
+            with self.subTest(repository=repository), tempfile.TemporaryDirectory() as directory:
+                summary, _ = self.decide(directory, repository=repository)
+                self.assertEqual(summary['repository'], expected)
+                self.assertEqual(disposition_tool.REPOSITORY.fullmatch(repository) is not None, expected is not None)
 
     def test_the_step_sets_only_the_enumerated_reasons(self):
         # #1795 audit LOW-4: every reason the decide step sets itself is in SUMMARY_REASONS, and each is used.
