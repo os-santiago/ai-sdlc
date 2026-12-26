@@ -1,0 +1,26 @@
+name: vendored-schemas-upstream
+# Issue #1797: the lightwell-sim tests validate offline against vendored,
+# SHA-256-pinned official schemas. This scheduled check (never on pull
+# requests, so an upstream outage blocks nothing) fetches each pinned
+# upstream URL and fails when its bytes are no longer the pinned ones; a
+# failure means: review the upstream change, then update the vendored copy
+# and schemas.lock.json together.
+on:
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vendored-schemas-upstream
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Vendored schemas match their pinned digests and upstream
+        run: python3 -I examples/integrations/lightwell-sim/vendored_schemas.py --check-upstream
