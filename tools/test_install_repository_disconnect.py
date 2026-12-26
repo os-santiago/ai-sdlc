@@ -748,8 +748,8 @@ class DatabaseBindingTests(DisconnectHarness):
     def test_the_unbind_report_must_name_the_live_project(self):
         real = rotation.migrator
 
-        def other_project(adapter, operation, payload):
-            report = real(adapter, operation, payload)
+        def other_project(adapter, operation, payload, **kwargs):
+            report = real(adapter, operation, payload, **kwargs)
             if operation == 'unbind-repository':
                 report = dict(report, projectSHA256='c' * 64)
             return report
