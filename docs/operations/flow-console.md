@@ -1536,6 +1536,19 @@ go run ./components/flow-console/cmd -fixture-synthetic 500 -replay 50000 -liste
 # open http://127.0.0.1:8091/?perf=1 for a timing readout under the timeline
 ```
 
+For offline classification, `-fixture-documents` replays a fixture exactly
+as fixture mode does and writes the console's `/api/factory` and `/api/work`
+answers as one JSON object (`{"factory": ..., "work": ...}`) to standard
+output, then exits without listening. The documents are read at the newest
+fixture event, or at `-fixture-now <RFC 3339 time>`, so the same fixture
+always gives the same bytes. The [flow archive](flow-archive.md) uses it to
+classify archived flows with this code instead of a copy of it:
+
+```bash
+go run ./components/flow-console/cmd \
+  -fixture components/flow-console/fixtures/reopened-issue.jsonl -fixture-documents
+```
+
 Measured on the reference laptop with headless Chrome at 1600×1000
 (software rendering): 500 work items and 23,452 events load in about 0.1 s
 after navigation, the first full render takes about 45 ms (60 ms with the

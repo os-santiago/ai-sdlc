@@ -1725,6 +1725,17 @@ class SuppliedScopeTests(unittest.TestCase):
         self.assertEqual(record['reason'], 'provided-scope-only')
 
 
+class RepositoryGrammarTests(unittest.TestCase):
+    def test_the_repository_grammar_is_the_disposition_column_check(self):
+        # #1805 item 3: one grammar for the check, the task and the dependency_dispositions column (0102).
+        migration = (Path(__file__).resolve().parent.parent / 'runtime/k8s/internal/store/migrations/'
+                     '0102_dependency_dispositions.sql').read_text()
+        found = re.findall(r"repository text NOT NULL CHECK \(repository ~ '\^(.+?)\$'\)", migration)
+        # Both tables of 0102 (dependency_dispositions and disposition_feedback) carry the check.
+        self.assertEqual(len(found), 2)
+        self.assertEqual(set(found), {disposition.REPOSITORY.pattern})
+
+
 class UncoveredProfileTests(unittest.TestCase):
     """#1732 stage 3 design review V5: a profile outside the default build (explicitOnly, or keyed on a
     property a default build does not set) that could change the resolution refuses not_affected."""
@@ -1779,14 +1790,28 @@ class UncoveredProfileTests(unittest.TestCase):
                 self.assertEqual(outcome, refused)
                 self.assertEqual(record['resolution']['profiles']['uncovered'], tokens)
 
-    def test_a_default_profile_only_default_siblings_share_may_pin(self):
+    def test_a_covered_default_profile_may_not_pin_either(self):
+        # #1805: an explicit -P !p drops a lone default profile, so a pin there is refused too
+        # (profile-dependencies), wherever it sits; a covered profile still records no uncovered token.
         default = f'<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>{self.PIN}</profile>'
         other = '<profile><id>q</id><activation><activeByDefault>true</activeByDefault></activation></profile>'
-        for name, profiles, ids in (('alone', default, ['p']), ('with another default profile', default + other, ['p', 'q'])):
+        later = ('<profile><id>q</id><activation><activeByDefault>true</activeByDefault></activation>'
+                 f'{self.PIN}</profile>')
+        empty = '<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation></profile>'
+        for name, profiles, ids in (('alone', default, ['p']), ('with another default profile', default + other, ['p', 'q']),
+                                    ('the second default profile', empty + later, ['p', 'q'])):
             with self.subTest(name):
                 outcome, record = self.decided(profiles, ids)
-                self.assertEqual(outcome, ('not_affected', None))
-                self.assertEqual(record['resolution']['profiles']['uncovered'], [])
+                self.assertEqual(outcome, ('undetermined', 'profile-dependencies'))
+        for element in ('<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>1</version>'
+                        '</dependency></dependencies>',
+                        '<repositories><repository><id>r</id><url>https://example.org</url></repository></repositories>'):
+            with self.subTest(element=element):
+                self.assertEqual(self.decided('<profile><id>p</id><activation><activeByDefault>true</activeByDefault>'
+                                              f'</activation>{element}</profile>', ['p'])[0],
+                                 ('undetermined', 'profile-dependencies'))
+        outcome, record = self.decided(other.replace('<id>q</id>', '<id>p</id>'), ['p'])
+        self.assertEqual((outcome, record['resolution']['profiles']['uncovered']), (('not_affected', None), []))
         # A default profile next to an explicit sibling is uncovered, and allowed when it holds only build
         # properties no version reads.
         build = ('<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>'
@@ -1795,6 +1820,60 @@ class UncoveredProfileTests(unittest.TestCase):
         self.assertEqual(outcome, ('not_affected', None))
         self.assertEqual(record['resolution']['profiles']['uncovered'], ['native', 'p'])
         self.assertEqual(disposition.uncovered_profiles(record), ['native', 'p'])
+
+    VERSIONED = ('<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>'
+                 '<version>${a.version}</version></dependency></dependencies></dependencyManagement>')
+    OVERRIDE = '<properties><a.version>9</a.version></properties>'
+
+    def test_coverage_is_decided_per_profile_and_per_pom(self):
+        # #1805 item 2: the twins of the declared loop, on a version property. Both refuse it since the
+        # #1805 audit P2; the reason says which: uncovered-profile-properties for an uncovered profile,
+        # profile-properties for a covered one.
+        def outcome(profiles, ids):
+            text = raw_pom(profiles=profiles).replace('<profiles>', self.VERSIONED + '<profiles>')
+            record = self.decide(models(text, 'org.example:root:1'), ids=ids)
+            return record['outcome'], record['reason']
+        default = '<activation><activeByDefault>true</activeByDefault></activation>'
+        keyed_default = '<activation><activeByDefault>true</activeByDefault><property><name>flavour</name></property></activation>'
+        refused = ('undetermined', 'uncovered-profile-properties')
+        # A default profile that is also property-keyed is uncovered, even beside another default profile.
+        self.assertEqual(outcome(f'<profile><id>p</id>{keyed_default}{self.OVERRIDE}</profile>'
+                                 f'<profile><id>q</id>{default}</profile>', ['p', 'q']), refused)
+        # Default + default + explicit: the explicit sibling uncovers both defaults.
+        self.assertEqual(outcome(f'<profile><id>p</id>{default}{self.OVERRIDE}</profile><profile><id>q</id>{default}</profile>'
+                                 '<profile><id>r</id></profile>', ['p', 'q', 'r']), refused)
+        # The twin: default + default alone stays covered, and -P !p still drops the override.
+        self.assertEqual(outcome(f'<profile><id>p</id>{default}{self.OVERRIDE}</profile><profile><id>q</id>{default}</profile>',
+                                 ['p', 'q']), ('undetermined', 'profile-properties'))
+        # activeByDefault is decided per POM: a keyed profile in the parent leaves the child's default covered.
+        parent = '<parent><groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version></parent>'
+        child = raw_pom(parent=parent, profiles=f'<profile><id>p</id>{default}{self.OVERRIDE}</profile>').replace(
+            '<profiles>', self.VERSIONED + '<profiles>')
+        parent_model = raw_pom('org.example:parent:1', profiles='<profile><id>native</id><activation><property>'
+                                                                '<name>native</name></property></activation></profile>')
+        record = self.decide([{'source': 'checkout', 'coordinates': 'org.example:root:1', 'text': child},
+                              {'source': 'repository', 'coordinates': 'org.example:parent:1', 'text': parent_model}],
+                             ids=['p', 'native'])
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'profile-properties'))
+        self.assertEqual(record['resolution']['profiles']['uncovered'], ['native:native'])
+
+    def test_a_default_profile_pin_is_refused_anywhere_in_the_chain(self):
+        # #1805 audit LOW 1: every profile of every POM is checked (not only the last POM's), a pin in
+        # the child's default profile and one in a repository-fetched parent's default profile alike.
+        default = '<activation><activeByDefault>true</activeByDefault></activation>'
+        parent = '<parent><groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version></parent>'
+        plain = f'<profile><id>q</id>{default}</profile>'
+        pinned = f'<profile><id>p</id>{default}{self.PIN}</profile>'
+        for name, child_profiles, parent_profiles, ids in (('the child', pinned, plain, ['p', 'q']),
+                                                           ('the parent', plain, pinned, ['q', 'p'])):
+            with self.subTest(name):
+                record = self.decide([
+                    {'source': 'checkout', 'coordinates': 'org.example:root:1',
+                     'text': raw_pom(parent=parent, profiles=child_profiles)},
+                    {'source': 'repository', 'coordinates': 'org.example:parent:1',
+                     'text': raw_pom('org.example:parent:1', profiles=parent_profiles)}], ids=ids)
+                self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'profile-dependencies'))
+                self.assertEqual(record['resolution']['profiles']['uncovered'], [])
 
     def test_a_refused_profile_need_not_be_the_first_uncovered_one(self):
         # #1795 audit P2: every uncovered profile is checked, not only the first.
@@ -1826,11 +1905,22 @@ class UncoveredProfileTests(unittest.TestCase):
                       '<version>${a.version}</version></dependency></dependencies></dependencyManagement>')
         self.assertEqual(self.outcome('<profile><id>p</id><properties><quarkus.native.enabled>true'
                                       '</quarkus.native.enabled></properties></profile>', dependency), ('not_affected', None))
-        # A covered default profile (no other sibling) may override a version property: the listing
-        # already holds its effect.
+        # #1805 audit P2: a lone covered default profile may not override a version property either:
+        # production's -P !p drops it and resolves the project's own value.
         self.assertEqual(self.outcome('<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>'
                                       '<properties><a.version>9</a.version></properties></profile>', dependency),
-                         ('not_affected', None))
+                         ('undetermined', 'profile-properties'))
+        # Every covered profile is checked, not only the first one.
+        two = ('<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation></profile>'
+               '<profile><id>q</id><activation><activeByDefault>true</activeByDefault></activation>'
+               '<properties><a.version>9</a.version></properties></profile>')
+        record = self.decide(models(raw_pom(profiles=two).replace('<profiles>', dependency + '<profiles>'),
+                                    'org.example:root:1'), ids=['p', 'q'])
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'profile-properties'))
+        # Its twin: the same default profile with a property no version reads.
+        self.assertEqual(self.outcome('<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>'
+                                      '<properties><quarkus.package.type>jar</quarkus.package.type></properties></profile>',
+                                      dependency), ('not_affected', None))
 
     def test_a_parent_version_property_counts(self):
         parent = '<parent><groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version></parent>'

@@ -19,6 +19,7 @@ tools/test_upgrade_fence_client.py:4:child processes hang until the fence comman
 tools/test_upgrade_migrator.py:1:child process hangs past the migrator command timeout
 tools/test_install_model_probe.py:9:fake model endpoint delays or hangs answers to exercise probe deadlines; spaces requests past a rate window
 tools/test_openshift_up_install.py:9:child processes hang until the installer reaps them; polls /proc for zombie state
+tools/test_flow_archive.py:8:real-socket fetch deadline cases (slow resolver, slow and blackholed connects) and replay child processes that hang past the replay timeout; polls console readiness and /proc for a killed grandchild
 # Python: bounded polls and real-time measurements.
 tools/test_helm_chart_backup.py:2:polls concurrent shell runs until all but one finish (bounded by a 55 s limit)
 tools/test_install_model_hosted.py:1:measures event-loop starvation by timing a 10 ms sleep on another thread
