@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import struct
 import subprocess
+import sys
 import time
 import uuid
 
@@ -20,6 +21,75 @@ FIXTURE_BODY = b'Created by the isolated SCC executor conformance fixture.\n'
 VARIANTS = ('normal', 'source-token-override', 'source-profile-override',
             'source-stream-override', 'persistent-child', 'source-tree-tamper',
             'profile-digest-tamper', 'policy-digest-tamper', 'scc-timeout')
+# Exit codes of `/model-mailbox read` (components/model-mailbox/cmd/main_linux.go).
+MAILBOX_READ_EMPTY = 3
+MAILBOX_HELPER_DEADLINE = 124
+# How long a failed read may wait for the worker's own termination to be
+# reported before the failure is final. Kubelet reports a container exit
+# within a few seconds; the external deadline still caps the wait.
+READ_FAILURE_SETTLE_SECONDS = 10
+READ_FAILURE_POLL_SECONDS = .5
+KUBECTL_ERROR_PREFIXES = (b'error:', b'Error from server', b'Unable to connect', b'unable to upgrade connection')
+
+
+def worker_state(pod):
+    return next(item['state'] for item in pod['status']['containerStatuses'] if item['name'] == 'worker')
+
+
+def mailbox_read(argv, run=subprocess.run):
+    """Run one bounded mailbox read; a hung exec is a named outcome, not an exception."""
+    try:
+        result = run(argv, capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired as expired:
+        return None, b'', expired.stderr
+    return result.returncode, result.stdout, result.stderr
+
+
+def classify_read_failure(returncode, stderr):
+    """Name a failed `/model-mailbox read` exec without hiding its evidence.
+
+    exec-timeout: the harness bounded kubectl exec and it did not return.
+    helper-deadline: the helper's own 5-second bound expired (exit 124).
+    exec-transport: kubectl itself failed to run or stream the exec.
+    helper-error: the helper ran and refused the mailbox state (exit 1).
+    unexpected-exit: any other exit status.
+    """
+    stderr = (stderr or b'').strip()
+    if returncode is None:
+        name = 'exec-timeout'
+    elif returncode == MAILBOX_HELPER_DEADLINE:
+        name = 'helper-deadline'
+    elif returncode == 1 and stderr.startswith(KUBECTL_ERROR_PREFIXES):
+        name = 'exec-transport'
+    elif returncode == 1:
+        name = 'helper-error'
+    else:
+        name = 'unexpected-exit'
+    return {'class': name, 'exitCode': returncode, 'stderr': stderr[-400:].decode(errors='replace')}
+
+
+def describe_read_failure(failure):
+    return ('Mailbox read failed: class=' + failure['class'] + '; exit=' + str(failure['exitCode'])
+            + '; stderr=' + json.dumps(failure['stderr']))
+
+
+def settle_read_failure(observe_worker, failure, deadline, clock=time.monotonic, sleep=time.sleep):
+    """Accept a failed read only once the worker is observed terminated.
+
+    The failures seen in CI (#1778) happen as the launcher kills SCC: the
+    worker container exits while the harness is reading the held request.
+    A read that failed for that reason has nothing left to read; the caller's
+    terminated-worker checks and the published-request count still decide the
+    variant. A read failure while the worker keeps running is final.
+    """
+    limit = min(deadline, clock() + READ_FAILURE_SETTLE_SECONDS)
+    while True:
+        state = observe_worker()
+        if 'terminated' in state:
+            return state
+        if clock() >= limit:
+            raise ValueError(describe_read_failure(failure) + '; worker still running')
+        sleep(READ_FAILURE_POLL_SECONDS)
 
 
 def tree_digest(bundle):
@@ -180,6 +250,7 @@ def verify(kubectl, provider, render_image, mailbox_image, worker_image, bundle,
                 helper('/executor-control', ['start', pod_uid, assignment_digest, assignment['treeSHA256']], expected=1)
             seen = set()
             wrote = False
+            read_failure = None
             execution_started = time.monotonic()
             deadline = execution_started + (profile['maxSeconds'] + 15 if timeout_case or benchmark is not None else 60)
             if transport is not None:
@@ -189,7 +260,7 @@ def verify(kubectl, provider, render_image, mailbox_image, worker_image, bundle,
                 pod = observe()
                 if time.monotonic() >= deadline:
                     raise ValueError('Launcher fixture exceeded external deadline')
-                state = next(item['state'] for item in pod['status']['containerStatuses'] if item['name'] == 'worker')
+                state = worker_state(pod)
                 if 'terminated' in state:
                     exit_code = state['terminated']['exitCode']
                     expected_exit = 124 if timeout_case else (1 if tree_reject or rejected_profile else 0)
@@ -200,11 +271,11 @@ def verify(kubectl, provider, render_image, mailbox_image, worker_image, bundle,
                 if transport is not None:
                     time.sleep(.1)
                     continue
-                result = subprocess.run([str(part) for part in kubectl] + ['-n', namespace, 'exec', pod_name,
-                                        '-c', 'mailbox', '--', '/model-mailbox', 'read', '--attempt', attempt,
-                                        '--pod-uid', pod_uid], capture_output=True, timeout=10)
-                if result.returncode == 0:
-                    request = json.loads(result.stdout)
+                returncode, read_stdout, read_stderr = mailbox_read(
+                    [str(part) for part in kubectl] + ['-n', namespace, 'exec', pod_name, '-c', 'mailbox', '--',
+                                                       '/model-mailbox', 'read', '--attempt', attempt, '--pod-uid', pod_uid])
+                if returncode == 0:
+                    request = json.loads(read_stdout)
                     if rejected_profile or tree_reject:
                         raise ValueError('Source config escaped reviewed request constraints')
                     if request['sequence'] not in seen:
@@ -243,8 +314,11 @@ def verify(kubectl, provider, render_image, mailbox_image, worker_image, bundle,
                                  'model': profile['model'], 'choices': [{'index': 0, 'finish_reason': reason, 'message': message}]}
                         helper('/model-mailbox', ['respond', '--attempt', attempt, '--pod-uid', pod_uid],
                                dict(request, kind='response', status=200, payload=base64.b64encode(wire(reply)).decode()))
-                elif result.returncode != 3:
-                    raise ValueError('Mailbox read failed')
+                elif returncode != MAILBOX_READ_EMPTY:
+                    read_failure = classify_read_failure(returncode, read_stderr)
+                    settle_read_failure(lambda: worker_state(observe()), read_failure, deadline)
+                    print(json.dumps({'mailboxReadFailureAtWorkerExit': read_failure}), file=sys.stderr, flush=True)
+                    continue
                 if time.monotonic() >= deadline:
                     raise ValueError('Launcher fixture exceeded external deadline')
                 time.sleep(.1)
@@ -296,7 +370,8 @@ def verify(kubectl, provider, render_image, mailbox_image, worker_image, bundle,
                           observedPodUID=pod_uid, observedContainerImageIDs=image_ids,
                           observedContainerImages=image_refs,
                           assignmentSHA256=assignment_digest, fixedTemplateUsed=True,
-                          wrongPodStartRejected=True, repeatedStartRejected=True)
+                          wrongPodStartRejected=True, repeatedStartRejected=True,
+                          mailboxReadFailureAtWorkerExit=read_failure)
             if transport is not None:
                 transport.verify_replacement(workload, pod_uid, command)
                 report.update(realPodTransport=True, durableModelHandoffs=0 if go_workspace else len(seen),
