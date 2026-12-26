@@ -553,9 +553,9 @@ def _watched_opener(watchdog):
     """An opener without proxies or redirects whose connections the watchdog can end.
 
     The name is resolved in a thread that is waited for only until the
-    deadline, and the connect and the TLS handshake time out at it; the
-    watchdog then ends any receive, so trickled bytes cannot outlast it
-    either.
+    deadline, the connect and then the TLS handshake time out at it, and
+    the watchdog ends any receive on the socket in use (the TLS one for
+    https), so trickled bytes cannot outlast it either.
     """
     def create_connection(address, timeout=None, source_address=None, *args, **kwargs):
         host, port = address
@@ -582,14 +582,13 @@ def _watched_opener(watchdog):
                 if source_address:
                     sock.bind(source_address)
                 sock.connect(sockaddr)
+                # The TLS handshake that follows keeps this timeout, which
+                # CPython applies to the whole handshake: what is left.
+                sock.settimeout(max(0.01, watchdog.remaining()))
             except OSError as failed:
                 error = failed
                 sock.close()
                 continue
-            # From here on the watchdog ends any receive at the deadline. The
-            # TLS handshake that follows is bounded by the socket timeout,
-            # which CPython applies to the whole handshake.
-            watchdog.track(sock)
             return sock
         raise error
 
@@ -598,6 +597,12 @@ def _watched_opener(watchdog):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
                 self._create_connection = create_connection
+
+            def connect(self):
+                super().connect()
+                # TLS wraps the connected socket and takes over its
+                # descriptor, so the socket every receive uses is tracked.
+                watchdog.track(self.sock)
         return Connection
 
     class Http(urllib.request.HTTPHandler):

@@ -22,6 +22,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
@@ -790,12 +791,40 @@ class UrlTests(Archive):
             time.sleep(3)
             return real_getaddrinfo(*args, **kwargs)
 
+        directory = tempfile.mkdtemp(prefix='flow-archive-tls-')
+        self.addCleanup(shutil.rmtree, directory, True)
+        # A throwaway certificate for localhost, generated for this test only.
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout',
+                        os.path.join(directory, 'key.pem'), '-out', os.path.join(directory, 'cert.pem'), '-days', '1',
+                        '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost'],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_tls.load_cert_chain(os.path.join(directory, 'cert.pem'), os.path.join(directory, 'key.pem'))
+        client_tls = ssl.create_default_context(cafile=os.path.join(directory, 'cert.pem'))
+
+        def tls_trickle_headers(connection, stop):
+            with server_tls.wrap_socket(connection, server_side=True) as tls:
+                trickle_headers(tls, stop)
+
+        real_connect = socket.socket.connect
+
+        def slow_connect(sock, address):
+            # Only the address that answers is slow (localhost also tries ::1).
+            if address[0] == '127.0.0.1':
+                time.sleep(0.6)
+            return real_connect(sock, address)
+
         cases = (('trickled headers', trickle_headers, 'http', None),
+                 ('trickled headers over TLS', tls_trickle_headers, 'https', None),
+                 ('a slow connect, then a TLS handshake that trickles', trickle_tls_record, 'https',
+                  ('socket.socket.connect', slow_connect)),
                  ('silence after headers', headers_then_silence, 'http', None),
                  ('a TLS handshake that trickles', trickle_tls_record, 'https', None),
-                 ('a slow name resolution', silent, 'http', slow_getaddrinfo))
-        for name, script, scheme, resolver in cases:
-            with self.subTest(name), unittest.mock.patch('socket.getaddrinfo', resolver or real_getaddrinfo):
+                 ('a slow name resolution', silent, 'http', ('socket.getaddrinfo', slow_getaddrinfo)))
+        for name, script, scheme, patch in cases:
+            target, replacement = patch or ('socket.getaddrinfo', real_getaddrinfo)
+            with self.subTest(name), unittest.mock.patch(target, replacement), \
+                    unittest.mock.patch('ssl._create_default_https_context', lambda *a, **k: client_tls):
                 url = self.slow_socket(script).replace('http://127.0.0.1', scheme + '://localhost')
                 outcome = []
 
