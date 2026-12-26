@@ -559,6 +559,41 @@ fields, with state `unbound`. Once the installation is unbound it serves no
 repository, so `disconnect-repository` no longer refuses with `: served`
 until the next connection is recorded.
 
+While the installation is unbound, `record-repository-connection` is refused
+with `repository connection denied: unbound`: only `repository connect`
+(issue #1757 S7) binds it again, under a connect plan (migration 0101,
+`repository_connect_plans`, docs/architecture/installation-modes.md §6.10).
+Its operations, each run as the maintenance identity:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","source":"owner/parked","target":"owner/name"}' | migrator register-connect-plan
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>"}' | migrator inspect-connect-plan
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>"}' | migrator abort-connect-plan
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","frozenPolicyJSON":"...","policyJSON":"...","intakeConfigJSON":"..."}' | migrator connect-repository
+printf '%s' '{"policyJSON":"..."}' | migrator policy-revision
+```
+
+- `register-connect-plan` registers the plan `active` from the newest
+  `unbound` row (report `ai-sdlc.repository-connect-plan/v1`);
+- `inspect-connect-plan` reports the plan, the active plan, the newest
+  connected-or-unbound row and whether that row is still the plan's unbound
+  row (`ai-sdlc.repository-connect-inspection/v1`), read-only;
+- `abort-connect-plan` moves the active plan to `aborted`; an aborted plan
+  never records;
+- `connect-repository` records the connected row under the active plan and
+  moves it to `connected` (`ai-sdlc.repository-connect/v1`, naming the
+  connection id, both policy revisions, the digests and `recovered` for a
+  retry of a recorded plan). It refuses `: not-frozen-variant` unless the two
+  policies are one policy frozen and unfrozen;
+- `policy-revision` returns Go's revision of a policy (no database).
+
+Their refusals end with the store's suffix: `: not-unbound`,
+`: other-active`, `: plan-unknown`, `: plan-aborted`, `: plan-connected`,
+`: plan-mismatch`, `: unbound-changed`, `: binding` (another target, or a
+restore of another binding than the parked one) and `: not-allowed` (the
+target is neither pinned to this manifest in the allowlist head nor a
+repository the installation served before). Any other refusal has no suffix.
+
 A restore and `repository status` read a repository's binding without
 changing anything, as the maintenance identity in a read-only transaction:
 
@@ -581,7 +616,9 @@ project manifest digest and intake configuration digest it names, the actor,
 the reason and the time. The table is append-only for every role, the owner
 included (a row trigger refuses any update or delete, and since migration 0100
 a statement trigger refuses TRUNCATE). Row security is forced
-and no component role has a policy or grant on it.
+and no component role has a policy or grant on it. The connect plans
+(migration 0101) have the same protections, and their trigger allows only
+the move from `active` to `aborted` or `connected`.
 
 ## Waiting for the gate
 

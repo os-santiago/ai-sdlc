@@ -853,9 +853,10 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
     An absent ConfigMap (before the first install) passes; a read error (RBAC, API, an unreadable answer) refuses,
     and so does any value other than `bound` or `unbound`. The installer identity already reads that ConfigMap
     (`InstallerIdentityContractTests`).
-  - Limit until S7: the `connect: true` marker is part of an unkeyed local plan digest, so whoever can write the
+  - Limit until S7c: the `connect: true` marker is part of an unkeyed local plan digest, so whoever can write the
     state directory can forge a connect intent that passes both layers (and then meets the ordinary intent binding
-    checks). S7 binds the connect to in-cluster or database authority.
+    checks). S7 binds the connect to in-cluster and database authority: S7a's database token (§6.10) already
+    refuses a rotation's connection record while unbound, and S7c adds the cluster marker and the installer gates.
   - `repository status`, `./install.sh status` and `openshift status` report `bound` and `parkedOn` (the parked
     repository, from the record or, with the annotation alone, from the live policy).
   - `repository disconnect` (S6, below) writes the unbound state, and `repository connect` leaves it (S7). Tests:
@@ -1184,6 +1185,54 @@ which only `repository allowlist` changes, one recorded revision at a time.
   - the shared digest.
 
 ---
+
+### 6.10 Repository connect: the database fencing token (#1757 S7a)
+
+S7 (design comments v1 to v5 on #1757) adds `repository connect`, the one way out of the unbound state. S7a is
+its database half; the installer command is S7c.
+
+- **Token (migration 0101, `repository_connect_plans`):** one row per connect plan: its digest, the parked
+  (source) repository, the target, `restore` (exactly when source and target are the same repository), the id
+  of the unbound connection row it starts from, its state (`active`, `aborted`, `connected`), the id of the
+  connected row it recorded, actor `repository-connect`, and a reason naming the target and the plan digest's
+  prefix. Only the maintenance identity writes it, inside `maintenanceTx`; row security is forced with no
+  component policy and no PUBLIC grant. A row trigger allows exactly: insert as `active`, then one move from
+  `active` to `aborted` or `connected` that changes nothing else but the connection id and update time
+  (`connected` requires the connection id). Delete and TRUNCATE are refused for every role, the owner included,
+  and at most one plan is `active` (a partial unique index). The ids carry no foreign key, so the TRUNCATE guard
+  of `repository_connections` (0100) stays reachable.
+- **Writers (store):**
+  - `RegisterConnectPlan` (the connect's mark phase, before its cluster marker): admitted only when the newest
+    connected-or-unbound row is `unbound` and names the source (case-insensitively), and no other plan is
+    active. It records that row's id. A resume of the same plan is idempotent while that row is still the newest;
+    an aborted or connected plan never registers again.
+  - `AbortConnectPlan` (rollback, abandon, clear-marker): moves the active plan to `aborted`, deciding from what
+    its own transaction reads. An aborted plan is returned unchanged; a connected one is refused (forward only).
+  - `ConnectRepository`: the only writer of a connected row while unbound. In one transaction it requires the
+    plan `active` and its unbound row still the newest; the target to be the plan's; for a restore, the frozen
+    policy revision, project and intake digests to be the parked row's; and the target to be admitted: an entry
+    of the validated allowlist head must pin the project digest as its manifest, or, with no entry, the
+    installation must have served the target before (how a built-in target is verified). It then writes the
+    connected row and moves the plan to `connected`, naming it. A retry of a connected plan with the same binding
+    returns its row (recovered).
+  - `RecordRepositoryConnection` (the rotation's record) is refused while the installation is unbound
+    (`ErrRepositoryUnbound`).
+  - `InspectConnectPlan` reads the plan, the active plan and the newest connected-or-unbound row in one read-only
+    maintenance snapshot: the connect's barrier before every effectful phase (design v5 V1).
+- **Why it closes the split brain:** a connect that passed its barrier and stalled cannot record after a recovery
+  aborted its plan (`plan-aborted`), and a recovery cannot abort a plan that already recorded (`plan-connected`).
+  Both decisions run under the maintenance advisory lock, so whichever commits first wins. The cluster marker the
+  connect writes (S7c) is advisory only.
+- **Migrator operations:** `register-connect-plan`, `abort-connect-plan`, `inspect-connect-plan`,
+  `connect-repository` and `policy-revision` (docs/operations/merge-controller.md). `connect-repository` derives
+  every digest itself from the frozen and unfrozen policies and the intake configuration, and refuses a pair that
+  is not one policy frozen and unfrozen (generic JSON objects, every key but `freeze` equal). `policy-revision`
+  returns Go's `Policy.Revision()` (which covers `freeze`), so the installer never re-implements it.
+- **Configuration upgrades** may apply 0101 to a source missing it (`store.ConnectPlanMigrations`, with its
+  reviewed argument in `upgrade_fence.go`).
+- Tests: `internal/store/repository_connect_plans_test.go` (lifecycle, every refusal with its admitted twin, the
+  abort/record race in both orders and concurrently, the table guards) and
+  `components/migrator/cmd/repository_connect_test.go`.
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
 
