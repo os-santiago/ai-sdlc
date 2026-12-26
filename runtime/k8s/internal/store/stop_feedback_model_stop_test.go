@@ -27,6 +27,14 @@ func TestStopFeedbackOutcomeNamesTheModelCallStop(t *testing.T) {
 	if outcome, err := f.sender.ReadStopFeedbackOutcome(ctx, row(limited, StopStageGeneration)); err != nil || outcome != (StopFeedbackOutcome{ModelStop: "provider-rate-limited"}) {
 		t.Fatal("rate-limited outcome", outcome, err)
 	}
+	// Issue #1747: a call the provider never saw (migration 0096).
+	unreached := f.workItem(4, "failed")
+	unreachedID := f.execution(unreached, 1, "uncertain", 0, 10)
+	f.seed(fmt.Sprintf(`INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,model_stop) VALUES('%s','%s','containerd://%s',27,'gateway')`,
+		unreachedID, NewID(), stopDigest("container", unreachedID)))
+	if outcome, err := f.sender.ReadStopFeedbackOutcome(ctx, row(unreached, StopStageGeneration)); err != nil || outcome != (StopFeedbackOutcome{ModelStop: "gateway"}) {
+		t.Fatal("gateway outcome", outcome, err)
+	}
 	// No model stop recorded (an older observation), or another exit: none.
 	older := f.workItem(2, "failed")
 	f.execution(older, 1, "uncertain", 27, 10)

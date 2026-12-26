@@ -67,10 +67,7 @@ func (r Runtime) RetiredBranches(ctx context.Context, journal RetiredBranchJourn
 	if !found {
 		return RetiredBranchIdle, nil
 	}
-	bound := r.StrandingFinishTimeout
-	if bound <= 0 {
-		bound = SupersessionFinishTimeout
-	}
+	bound := r.finishBound()
 	finish := func(outcome, state string) (string, error) {
 		record, done := context.WithTimeout(context.WithoutCancel(ctx), bound)
 		defer done()

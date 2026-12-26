@@ -209,9 +209,13 @@ func TestDisconnectRepositoryEndsOnlyThatRepositorysWork(t *testing.T) {
 	h := newStrandingHarness(t)
 	ctx := context.Background()
 	// The fixture database is shared across tests; the append-only record
-	// refuses DELETE, so the test starts from an empty record with the
-	// owner's TRUNCATE (which no row trigger sees).
-	if _, e := h.f.Admin.Pool.Exec(`TRUNCATE repository_connections`); e != nil {
+	// refuses DELETE and TRUNCATE, so the test starts from an empty record
+	// with the owner's TRUNCATE guard (migration 0100) disabled for the statement.
+	if _, e := h.f.Admin.Pool.Exec(`ALTER TABLE repository_connections DISABLE TRIGGER repository_connection_no_truncate;
+ALTER TABLE repository_connect_plans DISABLE TRIGGER repository_connect_plan_no_truncate;
+TRUNCATE repository_connect_plans, repository_connections;
+ALTER TABLE repository_connect_plans ENABLE TRIGGER repository_connect_plan_no_truncate;
+ALTER TABLE repository_connections ENABLE TRIGGER repository_connection_no_truncate;`); e != nil {
 		t.Fatal(e)
 	}
 	// The installation serves A: a disconnect of B is admitted only once a

@@ -364,7 +364,9 @@ tooltips and the *Definitions* panel).
   reads the model call stop recorded with it (migration 0091, issue #1634)
   instead of `worker-exit-27`: `model-provider-rate-limited` when the model
   provider kept answering HTTP 429 past the gateway's retry window,
-  `model-provider`, `model-provider-request-too-large` or `model-deadline`;
+  `model-provider`, `model-provider-request-too-large`, `model-gateway` (a
+  call the model gateway refused before forwarding it, or never received;
+  migration 0096, issue #1747) or `model-deadline`;
   an observation without one (an older worker, or a role provisioned before
   the column grant) keeps `worker-exit-27`. When the stop
   recorded its operator-only [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
@@ -1534,6 +1536,19 @@ go run ./components/flow-console/cmd -fixture-synthetic 500 -replay 50000 -liste
 # open http://127.0.0.1:8091/?perf=1 for a timing readout under the timeline
 ```
 
+For offline classification, `-fixture-documents` replays a fixture exactly
+as fixture mode does and writes the console's `/api/factory` and `/api/work`
+answers as one JSON object (`{"factory": ..., "work": ...}`) to standard
+output, then exits without listening. The documents are read at the newest
+fixture event, or at `-fixture-now <RFC 3339 time>`, so the same fixture
+always gives the same bytes. The [flow archive](flow-archive.md) uses it to
+classify archived flows with this code instead of a copy of it:
+
+```bash
+go run ./components/flow-console/cmd \
+  -fixture components/flow-console/fixtures/reopened-issue.jsonl -fixture-documents
+```
+
 Measured on the reference laptop with headless Chrome at 1600×1000
 (software rendering): 500 work items and 23,452 events load in about 0.1 s
 after navigation, the first full render takes about 45 ms (60 ms with the
@@ -1643,6 +1658,16 @@ verification looked like a 6-second step (see
   `model-provider` or `export`) are not in the journal and are not shown.
 - Pauses that are installation settings (`runtime.paused`, an intake pause or
   a policy freeze) are not journal rows and are not shown as events.
+- The status line names an unbound installation (issue #1757). The chart
+  passes `AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY` (`-bound-repository`): the
+  authority policy's repository (any name the policy admits, such as
+  `example/.github`), or empty when `runtime.unbound` is set, and then also
+  `AI_SDLC_FLOW_CONSOLE_UNBOUND=true` (`-unbound`). In journal mode only that
+  explicit signal is shown as "no bound repository"; an empty repository
+  without it (an older chart) is an unknown binding and shows nothing. The
+  status carries them as `boundRepository` and `unbound`; an unbound console
+  naming a repository refuses to start. The console does not filter or scope
+  anything by it; that is #1647.
 - Repair, build, provenance, promotion and deployment stages are not derived
   yet; their journals can be added to the contract as new stages.
 - Tool runs show state and run time only: the tool kind, its target module

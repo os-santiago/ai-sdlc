@@ -431,7 +431,7 @@ The stops, all derived from enumerated journal values only:
 |---|---|---|---|
 | `generation-no-change` | generation | An initial generation (attempt 1) ended with SCC's no-change exit 10 ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)) | Make the acceptance criteria concrete and observable, or close the issue if the change exists |
 | `repair-no-change` | generation | A verification repair exited 10, or a verification or review repair's net tree was unchanged ([a repair without a change](verification-repair.md#a-repair-without-a-change)); the comment says the change was sent back for repair, without naming the stage that sent it | Make the criteria demonstrable by a test that fails before and passes after the change, and unambiguous |
-| `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry, a review repair that exited 10). When the stopped attempt's [model-failure exit](executor-failure-diagnostics.md#model-failure-exit-27) recorded a model call stop the provider caused (issue #1634), the comment adds one fixed `Cause:` line naming the model provider: `model-provider-rate-limited` (the provider kept answering HTTP 429 past the gateway's retry window), `model-provider` (a provider failure or no answer in time) or `model-provider-request-too-large`. A `model-deadline` stop, an older observation or a failed read adds none | Split a large request, or retry; ask the operator if it repeats. For a provider cause, retry later; the operator checks the provider's rate limits or quota, or widens the gateway's retry window |
+| `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry, a review repair that exited 10). When the stopped attempt's [model-failure exit](executor-failure-diagnostics.md#model-failure-exit-27) recorded a model call stop the provider caused (issue #1634), the comment adds one fixed `Cause:` line naming the model provider: `model-provider-rate-limited` (the provider kept answering HTTP 429 past the gateway's retry window), `model-provider` (a provider failure or no answer in time) or `model-provider-request-too-large`. A call the provider never saw (`model-gateway`, issue #1747: the installation's model gateway refused it before forwarding it, or could not be reached) adds a `Cause:` line naming the model gateway instead. A `model-deadline` stop, an older observation or a failed read adds none | Split a large request, or retry; ask the operator if it repeats. For a provider cause, retry later; the operator checks the provider's rate limits or quota, or widens the gateway's retry window |
 | `verification-refused` | verification | Verification refused the candidate on its comparison (`comparison-failed`) and no repair can follow, for any refusal other than the next two rows' | Make each criterion observable by a test |
 | `module-mismatch` | verification | A `verification-refused` stop whose stop record names the `module-mismatch` decision: every file the candidate changed is in a module other than the one the issue declares ([module mismatch refusals](verification-repair.md#module-mismatch-refusals)) | Check that the declared module is the one that must change; name the behavior it must show, or declare the right module |
 | `already-satisfied-unconfirmed` | verification | A `verification-refused` stop whose refusal is the `no-failing-test` of an [unconfirmed already-satisfied decision](#already-satisfied-but-unconfirmed): tests the candidate wrote or changed for the criteria already passed on the current code (`evidence=new-tests`), and the independent check did not confirm it (`review=disagreed`, `uncertain` or `not-asked`) | Close the issue if the behavior already works; otherwise add a criterion that fails today (an input and the expected result that the current code gets wrong) |
@@ -678,7 +678,80 @@ outcome read at send time degrades, to a comment without the outcome line.
 The comment is posted by the same writer, with the same publication
 credential and the same single effect (create one comment), as admission
 feedback. Stop feedback never edits an earlier comment: each stopped lane
-gets its own comment, and the newest one names itself the current stop.
+gets its own comment, the newest one names itself the current stop, and a
+stop that a later pull request replaced gets one
+[superseding note](#superseded-stop-comments).
+
+### Superseded stop comments
+
+A stop comment asks the author to retry. Before issue #1744, when the retry
+then delivered (an automatic retry, the next attempt of the same work item,
+or a manual retry, a new lane after the trigger label was applied again),
+the stop comment stayed the issue's newest ai-sdlc comment, so a delivered
+issue still read as stopped. Now, when a later attempt of the issue opens a
+pull request, the release manager posts **one short note** that supersedes
+the issue's newest stop comment and names the pull request:
+
+```markdown
+<!-- ai-sdlc:stop-feedback v1 -->
+**The earlier ai-sdlc stop on this issue no longer applies.**
+
+A later attempt for this issue opened pull request #127. It supersedes the `generation-no-change` stop reported for work item `8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b`, attempt 1, stopped at 2027-01-15T08:00:00Z: no retry is needed for that stop. Follow the pull request for the result.
+
+This is the current status for this issue: it replaces any earlier ai-sdlc stop comment here. Superseded stops are described in https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/admission-feedback.md#superseded-stop-comments.
+
+<sub>Posted once for this stop by ai-sdlc stop feedback. It contains no generated content.</sub>
+```
+
+The rules, all on journal values:
+
+- **Which stop.** Only the issue's newest stop comment that was posted
+  (`sent`) or may have been (`uncertain`), stopped within the last 7 days.
+  An older stop comment of the same issue is already replaced by the newer
+  one, and a stop comment that was never posted (`pending`, `superseded`)
+  needs no note. A newer stop comment still to be sent only defers the
+  note: once it is posted it replaces the older one (whose note is then
+  `superseded`), and if it is superseded unsent, the older one gets its
+  note.
+- **Which pull request.** The newest publication, in the same repository,
+  of a later attempt of the same work item, or of another work item that
+  covers the issue, published after the
+  stop and within the stop feedback history window (24 hours, so enabling
+  the option never comments on old work). The number is the `pullRequest`
+  the publication's proof records; a proof without a JSON integer in
+  1..2^31-1 there (or that is not JSON) gets no note and never fails the
+  step.
+- **At most once.** The note is journaled on the stop row itself
+  (`stop_feedback.note_*`, migration 0097): `pending`, then `intent` before
+  the forge call, then `sent` (with the note's comment ID) or `uncertain`,
+  never retried. A pending note whose stop comment a newer posted stop
+  comment replaced (a newer lane stopped and posted its own), or that is
+  older than the pending age, is `superseded` and never sent; the write
+  fence re-checks the first immediately before the forge call.
+- **No generated content.** The note is built from fixed text and the stop
+  row's identity and the pull request number only. It never edits or
+  deletes the stop comment: the writer's only effect is still creating one
+  comment.
+
+A stop comment is sent before any note in the same step, so a step posts at
+most one comment. The release manager logs `stop feedback: note-sent`,
+`note-uncertain` or `note-superseded`; journal failures count as stop
+feedback stops, as above.
+
+Migration 0097 adds the six nullable `note_*` columns, their checks and a
+partial index to `stop_feedback`; it fills no row, so every existing stop row
+has no note. Role provisioning grants the release manager `UPDATE` on those
+columns with the option. **Roles must be re-provisioned with the
+migration**; against a schema or role without them, the note step fails,
+counted and logged, and stop comments are posted as before. A configuration
+upgrade admits a source without 0097 (`store.StopFeedbackNoteMigrations`),
+and a note send in `intent` younger than 10 minutes blocks an upgrade and a
+repository disconnect like a stop comment send.
+
+```sql
+SELECT issue_number, work_item_uuid, stop, note_state, note_pull_request, note_comment_id, note_finished_at
+FROM stop_feedback WHERE note_state IS NOT NULL ORDER BY note_created_at DESC LIMIT 20;
+```
 
 ## Readiness feedback
 

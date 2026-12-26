@@ -1965,7 +1965,13 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		if a.Category != b.Category {
 			return a.Category < b.Category
 		}
-		return a.Cause < b.Cause
+		if a.Cause != b.Cause {
+			return a.Cause < b.Cause
+		}
+		// The same category and cause can come from different stations (an
+		// unclassified stop, a quarantine): the station decides, so the
+		// document's bytes never depend on map order.
+		return a.Station < b.Station
 	})
 
 	sort.SliceStable(flows, func(i, j int) bool {

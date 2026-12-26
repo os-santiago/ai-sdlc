@@ -181,7 +181,7 @@ not match the test sources.
 - **Time budget.** Analysis runs inside the same 30-minute verification
   command window as the tests (`MaxCommandAge`). The candidate pod needs
   about `repeat × timeoutSeconds + commands × analysis timeout`, plus up to
-  480 s of overhead (300 s for image pulls, 120 s for the ready wait and a 60 s
+  600 s of overhead (300 s for image pulls, 240 s for the ready wait and a 60 s
   margin, as `repositorytests.DeadlineSeconds` adds). The manifest rules bound analysis
   to 600 s, but they do not check the sum against the window: a manifest
   near the test limits (for example `repeat: 3` with a 600 s timeout)

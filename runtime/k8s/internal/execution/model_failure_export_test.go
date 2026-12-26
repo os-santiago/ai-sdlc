@@ -205,6 +205,8 @@ func TestModelFailureKeepsTheModelCallStopWithItsObservation(t *testing.T) {
 		{"rate-limited", "model-provider-rate-limited", "provider-rate-limited", false},
 		{"provider", "model-provider", "provider", false},
 		{"deadline", "model-deadline", "deadline", false},
+		// Issue #1747: a call the provider never saw (migration 0096).
+		{"gateway", "model-gateway", "gateway", false},
 		{"grant-predates-column", "model-provider-rate-limited", "", true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {

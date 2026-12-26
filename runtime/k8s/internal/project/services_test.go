@@ -180,13 +180,13 @@ func TestQuarkusServicesExampleParses(t *testing.T) {
 }
 
 // With services, the candidate run must fit the signed command's lifetime:
-// 480 s of overhead + 180 s readiness + 2 x 600 s is 1860 s and is refused
+// 600 s of overhead + 180 s readiness + 2 x 540 s is 1860 s and is refused
 // with a named error; manifests without services are not bounded here.
 func TestServicesMustFitTheVerificationCommandLifetime(t *testing.T) {
 	s := postgresService()
 	s.ReadySeconds = MaxServiceReadySeconds
 	m := withServices(s)
-	m.Verification.TimeoutSeconds, m.Verification.Repeat = 600, 2
+	m.Verification.TimeoutSeconds, m.Verification.Repeat = 540, 2
 	if got := m.Verification.LongestRunSeconds(); got != 1860 {
 		t.Fatal("longest run", got)
 	}
@@ -197,7 +197,7 @@ func TestServicesMustFitTheVerificationCommandLifetime(t *testing.T) {
 	if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrServiceBudget) || !strings.Contains(err.Error(), "1800 s") {
 		t.Fatal("the parser must report the budget", err)
 	}
-	m.Verification.Services[0].ReadySeconds = 120 // 480 + 120 + 1200 = 1800
+	m.Verification.Services[0].ReadySeconds = 120 // 600 + 120 + 1080 = 1800
 	if err := m.Validate(); err != nil {
 		t.Fatal("a manifest exactly at the budget was refused", err)
 	}

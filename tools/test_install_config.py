@@ -120,7 +120,10 @@ class InstallationConfigurationTests(unittest.TestCase):
         self.assertIsNone(args.profile)
 
     def test_generation_budget_is_recorded_bounded_and_candidate_only(self):
-        import jsonschema
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
         schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
         candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
         candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())
@@ -180,7 +183,10 @@ class InstallationConfigurationTests(unittest.TestCase):
                         jsonschema.validate(config, schema)
 
     def test_runtime_class_is_recorded_so_reinstalls_need_no_option(self):
-        import jsonschema
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
         schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
         candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
         candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())
@@ -233,7 +239,10 @@ class InstallationConfigurationTests(unittest.TestCase):
                 jsonschema.validate(config, schema)
 
     def test_answer_token_bound_is_recorded_bounded_and_candidate_only(self):
-        import jsonschema
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
         schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
         candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
         candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())

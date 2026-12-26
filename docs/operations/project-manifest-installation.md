@@ -193,11 +193,14 @@ nodes. The pod deadline adds the longest `readySeconds`. The verifier
 namespace quota adds every service's CPU and memory to each of the three
 concurrent runs. The test timeout stays at most 600 seconds. With services,
 the candidate run's deadline must fit the signed verification command's
-1800-second lifetime. That deadline is 480 s of pulls, import wait and
+1800-second lifetime. That deadline is 600 s of pulls, import wait and
 margin, plus the longest `readySeconds`, `repeat` × `timeoutSeconds` and
 the analysis. The installer refuses a manifest that exceeds it with a
-message naming the budget. For example, 480 + 180 + 2 × 600 = 1860 is
-refused, and lowering `readySeconds` to 120 brings it to exactly 1800.
+message naming the budget. For example, 600 + 180 + 2 × 540 = 1860 is
+refused, and lowering `readySeconds` to 120 brings it to exactly 1800. The
+import wait grew from 120 to 240 seconds in #1740 (the overhead from 480 to
+600 seconds), so a manifest with services whose candidate run needed more
+than 1680 seconds of readiness, tests and analysis is now refused.
 
 The example is for illustration. The Maven image above has no project
 dependencies, and tests run offline, so use a toolchain image that already

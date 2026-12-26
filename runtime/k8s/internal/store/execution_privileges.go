@@ -52,6 +52,16 @@ var readinessWorkerPrivileges = []string{
 	`GRANT UPDATE(state,cause,effective_result,attempts,lease_token,lease_until,next_attempt_at,flaky_tests,failing_tests,pipeline_runs,started_at,finished_at) ON repository_readiness TO aisdlc_worker`,
 }
 
+// dispositionWorkerPrivileges let the worker run dependency dispositions
+// (migration 0102, issue #1732 stage 3): it reads the rows, claims a
+// pending one under a lease and a nonce, renews the lease and records the
+// verdict. It cannot insert or delete a row, nor write a release, the
+// request columns or the intake's observation.
+var dispositionWorkerPrivileges = []string{
+	`GRANT SELECT(repository,issue_number,content_revision,request,base_revision,authority_revision,state,lease_token,lease_until,nonce,requested_at,expires_at) ON dependency_dispositions TO aisdlc_worker`,
+	`GRANT UPDATE(state,lease_token,lease_until,nonce,started_at,verdict,reason,summary,pipeline_run,decided_at) ON dependency_dispositions TO aisdlc_worker`,
+}
+
 // externalRepairWorkerPrivileges are granted only to an installation that
 // enables external review repair: the worker reads the round its live child
 // names (sanitized items; row-level security limits it to that round).

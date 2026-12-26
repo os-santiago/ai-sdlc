@@ -70,8 +70,8 @@ func (r *Resources) fetch(ctx context.Context, endpoint, accept string, limit in
 		return nil, ErrTransport
 	}
 	req.Header.Set("Accept", accept)
-	if r.client.config.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+r.client.config.BearerToken)
+	if token := r.client.bearer(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := r.client.http.Do(req)
 	if err != nil {

@@ -446,10 +446,16 @@ def aggregate_tokens(events):
     `transientRetries` sums the gateway's retries after a transient upstream
     failure, `retriedStatus` counts the retried calls by their first failed
     attempt's HTTP status (for example {"429": 2}) and `retryWaitSeconds`
-    sums the seconds waited between attempts."""
+    sums the seconds waited between attempts. A `refused` event (the gateway
+    refused the request before forwarding it: unauthorized, unknown endpoint,
+    malformed, busy, benchmarking or a withheld tool; issue #1747) is not a
+    model call and is not counted; an `abandoned` call (forwarded, then its
+    caller disconnected) is a failed call without usage."""
     totals = {'calls': 0, 'prompt': 0, 'completion': 0, 'estimatedCalls': 0, 'withoutUsage': 0, 'failedCalls': 0, 'retriedCalls': 0,
               'transientRetries': 0, 'retriedStatus': {}, 'retryWaitSeconds': 0.0}
     for event in events:
+        if event.get('outcome') == 'refused':
+            continue
         totals['calls'] += 1
         if event.get('outcome') != 'ok':
             totals['failedCalls'] += 1

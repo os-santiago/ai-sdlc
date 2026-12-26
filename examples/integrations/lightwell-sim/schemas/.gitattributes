@@ -1,0 +1,2 @@
+# Vendored upstream bytes: never convert line endings (the SHA-256 pins cover them).
+*.json -text

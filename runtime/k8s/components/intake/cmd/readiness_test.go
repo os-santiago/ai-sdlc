@@ -103,3 +103,25 @@ func TestRecheckReadiness(t *testing.T) {
 		}
 	}
 }
+
+// Disposition holds, releases and settles are logged by issue number and a
+// fixed reason only, never issue content.
+func TestHoldLinesNameDispositions(t *testing.T) {
+	lines := holdLines(intake.ScanResult{
+		Holds: []intake.Hold{{Issue: 80, Reason: store.LaneHoldDispositionPending, Base: readinessBase, Fresh: true},
+			{Issue: 81, Reason: store.LaneHoldNotAffected, Base: readinessBase}},
+		Dispositions:           []intake.DispositionRelease{{Issue: 82, Reason: store.DispositionNotAffected}, {Issue: 83, Reason: store.ReleaseDispositionExpired}},
+		DispositionUnavailable: 1,
+		DispositionsSuperseded: 2,
+	})
+	want := []string{
+		"intake held issue #80: dependency-pending (base revision " + readinessBase + ")",
+		"intake ended issue #82 at intake: dependency disposition not affected; no execution request is created",
+		"intake released issue #83 to generation: dependency disposition disposition-expired",
+		"warning: intake dependency disposition gate unavailable; recorded 1 issue transitions without it",
+		"intake superseded 2 open dependency dispositions whose issue is no longer eligible",
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("%q", lines)
+	}
+}

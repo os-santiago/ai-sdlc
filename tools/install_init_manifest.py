@@ -2849,7 +2849,7 @@ def validate_manifest(manifest):
         names.add(s['name'])
         ports.add(s['port'])
     if services:
-        longest = 480 + max(s['readySeconds'] for s in services) + v['repeat'] * v['timeoutSeconds'] + (
+        longest = 600 + max(s['readySeconds'] for s in services) + v['repeat'] * v['timeoutSeconds'] + (
             len(v['analysis']['commands']) * v['analysis']['timeoutSeconds'] if 'analysis' in v else 0)
         require(longest <= 1800, 'the 1800 s verification budget with services')
     p = manifest['publication']

@@ -154,12 +154,15 @@ type ToolRecord struct {
 // PipelineRun names the cancelled run. Deadline is the bound the call
 // actually had (its reservation, or the caller's earlier deadline) and
 // Elapsed how long it ran, both from the start of the call. Unconfirmed is
-// set when the request to cancel the run failed. It is an ErrDeadline.
+// set when the request to cancel the run failed. Observations is what the
+// wait loop saw, content-free, for the controller's log (#1703). It is an
+// ErrDeadline.
 type ToolTimeoutError struct {
-	PipelineRun string
-	Deadline    time.Duration
-	Elapsed     time.Duration
-	Unconfirmed bool
+	PipelineRun  string
+	Deadline     time.Duration
+	Elapsed      time.Duration
+	Unconfirmed  bool
+	Observations WaitObservations
 }
 
 func (e *ToolTimeoutError) Error() string { return ErrDeadline.Error() }
@@ -375,7 +378,11 @@ func journaledRun(ctx context.Context, cluster Cluster, journal ToolJournal, req
 			if finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "timeout"}) != nil {
 				_ = finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "error"})
 			}
-			return journaledOutcome{}, &ToolTimeoutError{PipelineRun: name, Unconfirmed: errors.Is(err, ErrCancelUnconfirmed)}
+			timeout := &ToolTimeoutError{PipelineRun: name, Unconfirmed: errors.Is(err, ErrCancelUnconfirmed)}
+			if wait := (*WaitError)(nil); errors.As(err, &wait) {
+				timeout.Observations = wait.Observations
+			}
+			return journaledOutcome{}, timeout
 		}
 		_ = finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "error"})
 		return journaledOutcome{}, err

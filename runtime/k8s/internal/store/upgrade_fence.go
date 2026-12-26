@@ -139,7 +139,18 @@ var repairUpgradeTables = []string{"execution_repairs", "repair_model_budgets", 
 // consistency check admits a row without a record for it, pinned to no runs,
 // no counts and the unknown agreement; no existing row has the reason. A
 // source missing 0095 may also miss 0094: the migrator applies them, in order.
-var RelaxationMigrations = []string{"0038_generic_publication_scope.sql", "0039_flow_console_reader.sql", "0040_merge_retry_before_send.sql", "0041_large_workspace_bounds.sql", "0047_flow_console_work_reader.sql", "0053_model_call_cap_48.sql", "0054_merge_required_check_failed.sql", "0057_review_budget_exhausted.sql", "0058_publication_scope_refusals.sql", "0059_capture_refusal_reasons.sql", "0060_model_call_cap_64.sql", "0061_publication_lookup_retry.sql", "0062_delivery_dependency_refresh.sql", "0063_delivery_production_soak.sql", "0067_already_satisfied_decision.sql", "0069_infrastructure_stop_decision.sql", "0070_tool_call_timeout.sql", "0071_publication_base_moved.sql", "0073_delivery_policy_frozen.sql", "0074_verification_kill_stop_decisions.sql", "0077_review_criterion_conflict.sql", "0080_required_check_infra_retry.sql", "0081_module_mismatch_decision.sql", "0085_flow_console_held_decision.sql", "0087_ci_failure_check_items.sql", "0088_stop_feedback_terminal_verification.sql", "0090_merge_non_required_check_stop.sql", "0093_review_model_stop.sql", "0095_engine_metrics_stopped_before_exit.sql"}
+// 0096 admits the model call stop gateway (issue #1747): one more value in
+// execution_failures' model_stop check; no existing row has it. A source
+// missing 0096 may also miss 0095 and 0094: the migrator applies them, in
+// order.
+// 0099 admits the unbound repository connection state (issue #1757): one
+// more value in repository_connections' state check; no existing row has it
+// and every row the replaced check admitted satisfies it. Only the
+// maintenance identity writes the table (store.UnbindRepository), under the
+// maintenance lock the fence also takes, so an unbound record is never in
+// flight, and no component role reads it. A source missing 0099 may also
+// miss 0098, 0097, 0096, 0095 and 0094: the migrator applies them, in order.
+var RelaxationMigrations = []string{"0038_generic_publication_scope.sql", "0039_flow_console_reader.sql", "0040_merge_retry_before_send.sql", "0041_large_workspace_bounds.sql", "0047_flow_console_work_reader.sql", "0053_model_call_cap_48.sql", "0054_merge_required_check_failed.sql", "0057_review_budget_exhausted.sql", "0058_publication_scope_refusals.sql", "0059_capture_refusal_reasons.sql", "0060_model_call_cap_64.sql", "0061_publication_lookup_retry.sql", "0062_delivery_dependency_refresh.sql", "0063_delivery_production_soak.sql", "0067_already_satisfied_decision.sql", "0069_infrastructure_stop_decision.sql", "0070_tool_call_timeout.sql", "0071_publication_base_moved.sql", "0073_delivery_policy_frozen.sql", "0074_verification_kill_stop_decisions.sql", "0077_review_criterion_conflict.sql", "0080_required_check_infra_retry.sql", "0081_module_mismatch_decision.sql", "0085_flow_console_held_decision.sql", "0087_ci_failure_check_items.sql", "0088_stop_feedback_terminal_verification.sql", "0090_merge_non_required_check_stop.sql", "0093_review_model_stop.sql", "0095_engine_metrics_stopped_before_exit.sql", "0096_model_stop_gateway.sql", "0099_repository_connection_unbound.sql"}
 
 // ToolJournalMigrations is NOT a relaxation: 0042 adds the tool_calls table,
 // its owner policy and (through role provisioning) worker grants. It is the
@@ -698,6 +709,117 @@ var RepositoryConnectionMigrations = []string{"0092_repository_connections.sql"}
 //     execution, in-flight work the fence already refuses.
 var EngineMetricsMigrations = []string{"0094_execution_engine_metrics.sql"}
 
+// StopFeedbackNoteMigrations add the superseding note columns to the
+// stop_feedback journal (issue #1744) and (through role provisioning) the
+// release manager's UPDATE grant on them. The configuration fence admits a
+// source missing it by the same reviewed arguments as the stop feedback
+// journal (0075):
+//   - the columns are added NULL and no migration fills them: an existing
+//     stop row simply has no note, and a stop comment posted before the
+//     upgrade gets a note only when a pull request is published after its
+//     stop and within StopFeedbackHistory;
+//   - they grant and decide nothing: no stop, retry, capture, verification,
+//     review, publication, merge or budget decision reads them, and no
+//     existing policy is replaced; only the opt-in stop feedback sender
+//     writes them;
+//   - a note send in intent is in flight: the in-flight fence refuses it,
+//     by the stop comment's rule, on a source that has the columns.
+var StopFeedbackNoteMigrations = []string{"0097_stop_feedback_supersede.sql"}
+
+// RepositoryAllowlistMigrations is NOT a relaxation either: 0098 adds the
+// repository_allowlist_revisions hash chain (issue #1757), append-only
+// through its immutability trigger and extended only at its head through
+// its chain trigger, with row security forced and no component policy. The
+// configuration fence admits a source missing it by the same reviewed
+// arguments as the repository connection record (0092):
+//   - the table is created empty and no migration fills it; only the
+//     maintenance identity writes it (store.RecordRepositoryAllowlist), and
+//     an empty chain is the built-in default, so no installation gains or
+//     loses a repository through the upgrade;
+//   - no policy or grant admits a component role, so no component reads or
+//     writes it, no existing policy is replaced, and nothing consumes it yet;
+//   - a source without 0098 has no such table: the fence locks and
+//     inventories only the source tables (it is excluded below for sources
+//     older than 98), and the upgrade's own migrator Job creates it;
+//   - a revision is never in flight: it commits on its own, under the
+//     maintenance lock the fence also takes.
+var RepositoryAllowlistMigrations = []string{"0098_repository_allowlist.sql"}
+
+// AppendOnlyGuardMigrations is NOT a relaxation either: 0100 adds a
+// statement-level BEFORE TRUNCATE trigger on repository_connections (0092)
+// and repository_allowlist_revisions (0098), refusing the one statement
+// their row immutability triggers never see (issue #1757, the S1
+// carry-over). The configuration fence admits a source missing it by this
+// reviewed argument:
+//   - it adds no table, column, role, grant, policy or row, and reuses each
+//     table's immutability function: no history changes meaning;
+//   - it only refuses TRUNCATE, which no component and no maintenance
+//     operation issues on either table, so nothing that ran on the source
+//     behaves differently on the target;
+//   - a source missing 0100 but holding 0098 has both tables, unguarded
+//     against TRUNCATE only; a source missing 0098 misses 0100 too, and the
+//     migrator applies them in order (0098 creates the chain, 0100 guards
+//     it).
+var AppendOnlyGuardMigrations = []string{"0100_append_only_truncate.sql"}
+
+// ConnectPlanMigrations is NOT a relaxation either: 0101 adds the
+// repository_connect_plans table, the fencing token of `repository connect`
+// (issue #1757, stage S7a). The configuration fence admits a source missing
+// it by this reviewed argument:
+//   - it adds one table, empty, written only by the maintenance identity
+//     through store.RegisterConnectPlan, AbortConnectPlan and
+//     ConnectRepository; row security is forced with no component policy, so
+//     no component role reads or writes it and role provisioning grants none;
+//   - it changes no existing table, row or constraint, and no component
+//     reads it, so nothing that ran on the source behaves differently on the
+//     target; store.RecordRepositoryConnection's refusal while the
+//     installation is unbound is code, not schema, and applies to every
+//     source alike;
+//   - a source missing 0101 misses no plan: none can exist before the table,
+//     and an unbound source (0099) can only be connected again once 0101 is
+//     applied; the migrator applies 0098 to 0101 in order.
+var ConnectPlanMigrations = []string{"0101_repository_connect_plans.sql"}
+
+// DependencyDispositionMigrations is NOT a relaxation either: 0102 adds the
+// dependency_dispositions record and the disposition_feedback journal
+// (issue #1732 stage 3), their owner policies, and two wider checks on
+// intake_lane_holds (the reasons dependency-pending and
+// dependency-not-affected and their shape). The configuration fence admits a
+// source missing it by the same reviewed arguments as the readiness record
+// (0078):
+//   - both tables are created empty and no migration fills them; every
+//     existing hold keeps its meaning (the new checks admit every row the old
+//     ones did), and no existing policy is replaced;
+//   - a disposition row is not work: no stage acts on a held issue, which
+//     has no dispatchable intake revision and no work item, and the next
+//     scan after the upgrade decides again whether to hold or record it; a
+//     disposition that was running when its lease lapsed is released to
+//     generation (disposition-expired), never claimed again;
+//   - a source without 0102 has no such tables: the fence locks and
+//     inventories only the source tables (they are excluded below for
+//     sources older than 102), and the upgrade's own migrator Job creates
+//     them;
+//   - no component sends a disposition comment before stage 2c, so a source
+//     that has 0102 has no feedback send in flight.
+var DependencyDispositionMigrations = []string{"0102_dependency_dispositions.sql"}
+
+// DispositionGuardMigrations is NOT a relaxation either: 0103 adds a CHECK
+// that a disposition summary or run name stands only with a verdict, and
+// DELETE and TRUNCATE guards on dependency_dispositions and
+// disposition_feedback (issue #1806). The configuration fence admits a
+// source missing it by this reviewed argument:
+//   - it adds no table, column, role, grant, policy or row; the CHECK admits
+//     every row a component writes (the worker writes summary and
+//     pipeline_run only with the verdict, and no worker runs before stage
+//     2c), and the guards refuse only DELETE and TRUNCATE, which no
+//     component and no maintenance operation issues on either table;
+//   - a source missing 0103 but holding 0102 has both tables, unguarded only;
+//     a source missing 0102 misses 0103 too, and the migrator applies them in
+//     order.
+var DispositionGuardMigrations = []string{"0103_dependency_disposition_guards.sql"}
+
+var dependencyDispositionTables = []string{"dependency_dispositions", "disposition_feedback"}
+
 var repositoryReadinessTables = []string{"readiness_feedback", "repository_readiness"}
 
 var deliveryDrillTables = []string{"delivery_drill_uses", "delivery_drills"}
@@ -715,11 +837,11 @@ var externalRepairTables = []string{"external_repair_executions", "external_repa
 // reviewed tool journal and external review additions.
 func configurationSource(source []MigrationIdentity) bool {
 	catalog, err := MigrationCatalog()
-	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations)-len(MergeStrandingMigrations)-len(ReviewFindingMigrations)-len(ModelStopDiagnosticMigrations)-len(RepositoryConnectionMigrations)-len(EngineMetricsMigrations) {
+	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations)-len(MergeStrandingMigrations)-len(ReviewFindingMigrations)-len(ModelStopDiagnosticMigrations)-len(RepositoryConnectionMigrations)-len(EngineMetricsMigrations)-len(StopFeedbackNoteMigrations)-len(RepositoryAllowlistMigrations)-len(AppendOnlyGuardMigrations)-len(ConnectPlanMigrations)-len(DependencyDispositionMigrations)-len(DispositionGuardMigrations) {
 		return false
 	}
 	for _, migration := range catalog[len(source):] {
-		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) && !slices.Contains(DeliveryJournalMigrations, migration.Filename) && !slices.Contains(GenerationTraceMigrations, migration.Filename) && !slices.Contains(DeliveryQuarantineMigrations, migration.Filename) && !slices.Contains(DeliveryApprovalMigrations, migration.Filename) && !slices.Contains(DeliveryDrillMigrations, migration.Filename) && !slices.Contains(IntakeBackoffMigrations, migration.Filename) && !slices.Contains(IntakeLaneMigrations, migration.Filename) && !slices.Contains(StopFeedbackMigrations, migration.Filename) && !slices.Contains(NoChangeDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryReadinessMigrations, migration.Filename) && !slices.Contains(StopFeedbackDetailMigrations, migration.Filename) && !slices.Contains(MergeStrandingMigrations, migration.Filename) && !slices.Contains(ReviewFindingMigrations, migration.Filename) && !slices.Contains(ModelStopDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryConnectionMigrations, migration.Filename) && !slices.Contains(EngineMetricsMigrations, migration.Filename) {
+		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) && !slices.Contains(DeliveryJournalMigrations, migration.Filename) && !slices.Contains(GenerationTraceMigrations, migration.Filename) && !slices.Contains(DeliveryQuarantineMigrations, migration.Filename) && !slices.Contains(DeliveryApprovalMigrations, migration.Filename) && !slices.Contains(DeliveryDrillMigrations, migration.Filename) && !slices.Contains(IntakeBackoffMigrations, migration.Filename) && !slices.Contains(IntakeLaneMigrations, migration.Filename) && !slices.Contains(StopFeedbackMigrations, migration.Filename) && !slices.Contains(NoChangeDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryReadinessMigrations, migration.Filename) && !slices.Contains(StopFeedbackDetailMigrations, migration.Filename) && !slices.Contains(MergeStrandingMigrations, migration.Filename) && !slices.Contains(ReviewFindingMigrations, migration.Filename) && !slices.Contains(ModelStopDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryConnectionMigrations, migration.Filename) && !slices.Contains(EngineMetricsMigrations, migration.Filename) && !slices.Contains(StopFeedbackNoteMigrations, migration.Filename) && !slices.Contains(RepositoryAllowlistMigrations, migration.Filename) && !slices.Contains(AppendOnlyGuardMigrations, migration.Filename) && !slices.Contains(ConnectPlanMigrations, migration.Filename) && !slices.Contains(DependencyDispositionMigrations, migration.Filename) && !slices.Contains(DispositionGuardMigrations, migration.Filename) {
 			return false
 		}
 	}
@@ -740,12 +862,12 @@ func scopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback bool
 
 func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback, repair bool) ([]string, error) {
 	catalog, err := MigrationCatalog()
-	if err != nil || len(catalog) != 95 || catalog[94].Filename != "0095_engine_metrics_stopped_before_exit.sql" || catalog[93].Filename != "0094_execution_engine_metrics.sql" || catalog[92].Filename != "0093_review_model_stop.sql" || catalog[91].Filename != "0092_repository_connections.sql" || catalog[90].Filename != "0091_model_stop_diagnostic.sql" || catalog[89].Filename != "0090_merge_non_required_check_stop.sql" || catalog[88].Filename != "0089_merge_stranding_retried.sql" || catalog[87].Filename != "0088_stop_feedback_terminal_verification.sql" || catalog[86].Filename != "0087_ci_failure_check_items.sql" || catalog[85].Filename != "0086_review_findings.sql" || catalog[84].Filename != "0085_flow_console_held_decision.sql" || catalog[83].Filename != "0084_merge_strandings.sql" || catalog[82].Filename != "0083_validate_stop_feedback_detail.sql" || catalog[81].Filename != "0082_stop_feedback_detail_followups.sql" || catalog[80].Filename != "0081_module_mismatch_decision.sql" || catalog[79].Filename != "0080_required_check_infra_retry.sql" || catalog[78].Filename != "0079_verification_stop_review.sql" || catalog[77].Filename != "0078_repository_readiness.sql" || catalog[76].Filename != "0077_review_criterion_conflict.sql" || catalog[75].Filename != "0076_no_change_diagnostic.sql" || catalog[74].Filename != "0075_stop_feedback.sql" || catalog[73].Filename != "0074_verification_kill_stop_decisions.sql" || catalog[72].Filename != "0073_delivery_policy_frozen.sql" || catalog[71].Filename != "0072_intake_repository_lanes.sql" || catalog[70].Filename != "0071_publication_base_moved.sql" || catalog[69].Filename != "0070_tool_call_timeout.sql" || catalog[68].Filename != "0069_infrastructure_stop_decision.sql" || catalog[67].Filename != "0068_intake_backoff_resets.sql" || catalog[66].Filename != "0067_already_satisfied_decision.sql" || catalog[65].Filename != "0066_delivery_drills.sql" || catalog[64].Filename != "0065_delivery_approvals.sql" || catalog[63].Filename != "0064_delivery_quarantine_clears.sql" || catalog[62].Filename != "0063_delivery_production_soak.sql" || catalog[61].Filename != "0062_delivery_dependency_refresh.sql" || catalog[60].Filename != "0061_publication_lookup_retry.sql" || catalog[59].Filename != "0060_model_call_cap_64.sql" || catalog[58].Filename != "0059_capture_refusal_reasons.sql" || catalog[57].Filename != "0058_publication_scope_refusals.sql" || catalog[56].Filename != "0057_review_budget_exhausted.sql" || catalog[55].Filename != "0056_generation_trace.sql" || catalog[54].Filename != "0055_verification_repair_missing_tests.sql" || catalog[53].Filename != "0054_merge_required_check_failed.sql" || catalog[52].Filename != "0053_model_call_cap_48.sql" || catalog[51].Filename != "0052_delivery_journal.sql" || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
+	if err != nil || len(catalog) != 103 || catalog[102].Filename != "0103_dependency_disposition_guards.sql" || catalog[101].Filename != "0102_dependency_dispositions.sql" || catalog[100].Filename != "0101_repository_connect_plans.sql" || catalog[99].Filename != "0100_append_only_truncate.sql" || catalog[98].Filename != "0099_repository_connection_unbound.sql" || catalog[97].Filename != "0098_repository_allowlist.sql" || catalog[96].Filename != "0097_stop_feedback_supersede.sql" || catalog[95].Filename != "0096_model_stop_gateway.sql" || catalog[94].Filename != "0095_engine_metrics_stopped_before_exit.sql" || catalog[93].Filename != "0094_execution_engine_metrics.sql" || catalog[92].Filename != "0093_review_model_stop.sql" || catalog[91].Filename != "0092_repository_connections.sql" || catalog[90].Filename != "0091_model_stop_diagnostic.sql" || catalog[89].Filename != "0090_merge_non_required_check_stop.sql" || catalog[88].Filename != "0089_merge_stranding_retried.sql" || catalog[87].Filename != "0088_stop_feedback_terminal_verification.sql" || catalog[86].Filename != "0087_ci_failure_check_items.sql" || catalog[85].Filename != "0086_review_findings.sql" || catalog[84].Filename != "0085_flow_console_held_decision.sql" || catalog[83].Filename != "0084_merge_strandings.sql" || catalog[82].Filename != "0083_validate_stop_feedback_detail.sql" || catalog[81].Filename != "0082_stop_feedback_detail_followups.sql" || catalog[80].Filename != "0081_module_mismatch_decision.sql" || catalog[79].Filename != "0080_required_check_infra_retry.sql" || catalog[78].Filename != "0079_verification_stop_review.sql" || catalog[77].Filename != "0078_repository_readiness.sql" || catalog[76].Filename != "0077_review_criterion_conflict.sql" || catalog[75].Filename != "0076_no_change_diagnostic.sql" || catalog[74].Filename != "0075_stop_feedback.sql" || catalog[73].Filename != "0074_verification_kill_stop_decisions.sql" || catalog[72].Filename != "0073_delivery_policy_frozen.sql" || catalog[71].Filename != "0072_intake_repository_lanes.sql" || catalog[70].Filename != "0071_publication_base_moved.sql" || catalog[69].Filename != "0070_tool_call_timeout.sql" || catalog[68].Filename != "0069_infrastructure_stop_decision.sql" || catalog[67].Filename != "0068_intake_backoff_resets.sql" || catalog[66].Filename != "0067_already_satisfied_decision.sql" || catalog[65].Filename != "0066_delivery_drills.sql" || catalog[64].Filename != "0065_delivery_approvals.sql" || catalog[63].Filename != "0064_delivery_quarantine_clears.sql" || catalog[62].Filename != "0063_delivery_production_soak.sql" || catalog[61].Filename != "0062_delivery_dependency_refresh.sql" || catalog[60].Filename != "0061_publication_lookup_retry.sql" || catalog[59].Filename != "0060_model_call_cap_64.sql" || catalog[58].Filename != "0059_capture_refusal_reasons.sql" || catalog[57].Filename != "0058_publication_scope_refusals.sql" || catalog[56].Filename != "0057_review_budget_exhausted.sql" || catalog[55].Filename != "0056_generation_trace.sql" || catalog[54].Filename != "0055_verification_repair_missing_tests.sql" || catalog[53].Filename != "0054_merge_required_check_failed.sql" || catalog[52].Filename != "0053_model_call_cap_48.sql" || catalog[51].Filename != "0052_delivery_journal.sql" || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
 		return nil, ErrUpgradeFence
 	}
 	// The repair-scoped selection serves the 36-to-37 repair bridge and the
-	// configuration protocol (sources 37 to 95; see configurationSource).
-	if (repair && (len(source) < 36 || len(source) > 95)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
+	// configuration protocol (sources 37 to 103; see configurationSource).
+	if (repair && (len(source) < 36 || len(source) > 103)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
 		return nil, ErrUpgradeFence
 	}
 	// Historical bridges never admit the new feedback schema or its rows.
@@ -825,6 +947,19 @@ func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedbac
 	// Sources older than 0094 have no engine self-report record.
 	if len(source) < 94 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "execution_engine_metrics" })
+	}
+	// Sources older than 0098 have no repository allowlist chain.
+	if len(source) < 98 {
+		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "repository_allowlist_revisions" })
+	}
+	// Sources older than 0101 have no repository connect plans.
+	if len(source) < 101 {
+		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "repository_connect_plans" })
+	}
+	// Sources older than 0102 have no dependency disposition record or
+	// feedback journal.
+	if len(source) < 102 {
+		tables = slices.DeleteFunc(tables, func(s string) bool { return slices.Contains(dependencyDispositionTables, s) })
 	}
 	if len(source) < 36 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "review_feedback" })
@@ -1022,6 +1157,21 @@ func (f *UpgradeFence) inspectHistory(ctx context.Context) error {
 			}
 			if blocked {
 				return ErrUpgradeFenceHistory
+			}
+			// A superseding note send (issue #1744) is in flight by the
+			// same rule; only a source whose journal has the note columns
+			// (97) fences it.
+			var notes bool
+			if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.stop_feedback'::regclass AND attname='note_state' AND attnum>0 AND NOT attisdropped)`).Scan(&notes) != nil {
+				return ErrUpgradeFence
+			}
+			if notes {
+				if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.stop_feedback WHERE note_state='intent' AND note_started_at>clock_timestamp()-interval '`+strconv.Itoa(int(StopFeedbackIntentAge/time.Second))+` seconds')`).Scan(&blocked) != nil {
+					return ErrUpgradeFence
+				}
+				if blocked {
+					return ErrUpgradeFenceHistory
+				}
 			}
 		}
 		// A readiness feedback send whose outcome is not recorded is in

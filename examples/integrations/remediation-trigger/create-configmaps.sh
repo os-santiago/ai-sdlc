@@ -26,7 +26,7 @@ kubectl -n "$namespace" create configmap remediation-trigger-code \
   --from-file=tools/remediation_trigger.py --from-file=tools/ortelius_client.py \
   --from-file=tools/vulnerability_intake.py --from-file=tools/vuln_fetch.py --from-file=tools/vuln_parsers.py \
   --from-file=tools/vuln_schema.py --from-file=tools/vuln_triage.py --from-file=tools/vuln_issues.py \
-  --from-file=tools/vuln_platform.py --from-file=tools/github_client.py \
+  --from-file=tools/vuln_platform.py --from-file=tools/maven_update.py --from-file=tools/github_client.py \
   --dry-run=client -o yaml |
   kubectl apply --server-side --field-manager="$manager" ${force:+"$force"} -f -
 kubectl -n "$namespace" create configmap remediation-trigger-config \

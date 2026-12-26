@@ -3,7 +3,7 @@ on:
   pull_request:
     paths: ['examples/integrations/**', 'examples/otel-example-quarkus.project.json', 'tools/remediation_trigger.py',
             'tools/inventory_publish.py', 'tools/ortelius_client.py', 'tools/fake_ortelius.py', 'tools/test_remediation_trigger.py',
-            'tools/test_inventory_publish.py', 'tools/vuln_*.py', 'tools/vulnerability_intake.py', 'tools/github_client.py',
+            'tools/test_inventory_publish.py', 'tools/vuln_*.py', 'tools/maven_update.py', 'tools/vulnerability_intake.py', 'tools/github_client.py',
             'tools/quality-requirements.txt', 'deploy/inventory-remediation/**', 'tools/inventory_remediation*.py',
             'tools/test_inventory_remediation*.py', 'tools/openshift_admission.py', 'tools/install-tools.lock.json',
             '.github/workflows/inventory-remediation.yml']
@@ -11,7 +11,7 @@ on:
     branches: [main]
     paths: ['examples/integrations/**', 'examples/otel-example-quarkus.project.json', 'tools/remediation_trigger.py',
             'tools/inventory_publish.py', 'tools/ortelius_client.py', 'tools/fake_ortelius.py', 'tools/test_remediation_trigger.py',
-            'tools/test_inventory_publish.py', 'tools/vuln_*.py', 'tools/vulnerability_intake.py', 'tools/github_client.py',
+            'tools/test_inventory_publish.py', 'tools/vuln_*.py', 'tools/maven_update.py', 'tools/vulnerability_intake.py', 'tools/github_client.py',
             'tools/quality-requirements.txt', 'deploy/inventory-remediation/**', 'tools/inventory_remediation*.py',
             'tools/test_inventory_remediation*.py', 'tools/openshift_admission.py', 'tools/install-tools.lock.json',
             '.github/workflows/inventory-remediation.yml']

@@ -80,11 +80,43 @@ func run() error {
 			return errors.New("unexpected repository disconnect arguments")
 		}
 		return disconnectRepository(os.Stdin, os.Stdout)
+	case "unbind-repository":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository unbind arguments")
+		}
+		return unbindRepository(os.Stdin, os.Stdout)
+	case "register-connect-plan", "abort-connect-plan", "inspect-connect-plan", "connect-repository", "policy-revision", "binding-digests":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository connect arguments")
+		}
+		switch os.Args[1] {
+		case "register-connect-plan":
+			return registerConnectPlan(os.Stdin, os.Stdout)
+		case "abort-connect-plan":
+			return abortConnectPlan(os.Stdin, os.Stdout)
+		case "inspect-connect-plan":
+			return inspectConnectPlan(os.Stdin, os.Stdout)
+		case "connect-repository":
+			return connectRepository(os.Stdin, os.Stdout)
+		case "binding-digests":
+			return bindingDigests(os.Stdin, os.Stdout)
+		}
+		return policyRevision(os.Stdin, os.Stdout)
 	case "inspect-repository-binding":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected repository binding arguments")
 		}
 		return inspectRepositoryBinding(os.Stdin, os.Stdout)
+	case "record-repository-allowlist":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository allowlist arguments")
+		}
+		return recordRepositoryAllowlist(os.Stdin, os.Stdout)
+	case "inspect-repository-allowlist":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository allowlist inspection arguments")
+		}
+		return inspectRepositoryAllowlist(os.Stdin, os.Stdout)
 	case "describe-release-specs":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected release observation arguments")

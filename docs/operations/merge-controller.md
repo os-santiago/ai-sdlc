@@ -301,12 +301,12 @@ refuses on it, so they never disagree about what "busy" means:
 | `deliveryRuns` | delivery runs `queued` or `claimed` |
 | `deliveryRequests` | build, provenance, promotion and deployment requests `queued` or `claimed` |
 | `terminalRequests` | terminal requests `queued` or `claimed` |
-| `strandingIntents` | supersession intents (a supersession may be mid-send) |
-| `retiredBranchDeletions` | retired branches whose deletion is still `pending` |
+| `strandingIntents` | supersession intents younger than `store.SupersessionIntentAge` (10 minutes): a supersession may be mid-send; an older one is only ever recorded `uncertain` |
+| `retiredBranchDeletions` | retired branches whose deletion is still `pending` and was recorded less than `store.RetiredBranchAge` (1 hour) ago; an older one is abandoned and never sent |
 | `uncertainEffects` | merge and publication effects begun and neither acknowledged nor known unsent |
-| `externalReviewRounds` | external review rounds still `planned` |
-| `externalReviewReplies` | external review replies or resolutions in `intent` |
-| `feedbackIntents` | stop, admission and readiness feedback comments in `intent`, or `pending` and younger than their pending age (`store.StopFeedbackPendingAge`, `store.AdmissionFeedbackPendingAge`, `store.ReadinessFeedbackPendingAge`): an older pending comment is only ever superseded, so a sender that is turned off holds a drain at most that long |
+| `externalReviewRounds` | external review rounds still `planned` and before their deadline; no repair is derived or pushed for a round past it |
+| `externalReviewReplies` | external review replies or resolutions in `intent` and younger than `store.ExternalReviewIntentAge` (10 minutes); an older one is only ever recorded `uncertain` |
+| `feedbackIntents` | stop comments, superseding notes, admission and readiness feedback comments in `intent` and younger than their intent age (`store.StopFeedbackIntentAge`, `store.AdmissionFeedbackIntentAge`, `store.ReadinessFeedbackIntentAge`, 10 minutes each), or `pending` and younger than their pending age (`store.StopFeedbackPendingAge`, `store.AdmissionFeedbackPendingAge`, `store.ReadinessFeedbackPendingAge`). An older pending comment is only ever superseded and an older intent is only ever recorded `uncertain`, so a sender that is turned off or gone holds a drain at most that long (see [feedback intent age](#feedback-intent-age)) |
 | `verificationHandoffs` | verification handoffs `sent` with no verification request yet, while the generation is unexpired (a request can still appear) |
 | `pendingHandoffs` | unexpired results a stage reconciler can still hand on: a captured candidate with no verification handoff, a passed verification with no review, a passed review of a running work item with no publication handoff, a publication handoff with no publication request yet |
 | `cleanups` | ended generations, verifications and reviews whose pods and configuration are still to be cleaned up (`pending`); a failed or built build that holds a slot with no build cleanup (`NextBuildRecovery`); a sent deployment browser pod with no evidence and no browser cleanup (`NextBrowserCleanup`) |
@@ -316,6 +316,69 @@ refuses on it, so they never disagree about what "busy" means:
 
 Every class but `awaitingMerge` is work in flight. The report holds counts
 only: no payload, identifier, branch or pull request number.
+
+#### Feedback intent age
+
+One rule decides how old a feedback intent may be and still count as work in
+flight (issue #1756): a stop comment or superseding note send in `intent`
+counts while it started less than `store.StopFeedbackIntentAge` ago, an
+admission feedback send less than `store.AdmissionFeedbackIntentAge` ago and a
+readiness feedback send less than `store.ReadinessFeedbackIntentAge` ago (10
+minutes each). An intent that has reached its age no longer counts. That is
+the same instant its release manager sweep records it `uncertain`, and the
+same bound the configuration upgrade fence applies.
+
+The age is applied in the quiescence definition, not by having the disconnect
+age the rows, for three reasons:
+
+- **Safety.** A send runs inside its sender's 30-second step context, and the
+  forge client times out sooner. After 10 minutes, no forge request of that
+  send can still be in flight. Whether the comment was posted is unknown for
+  good, which is what `uncertain` records. A send begins only from
+  `pending`. Every write fence (`StopFeedbackLive`, `StopFeedbackNoteLive`,
+  `AdmissionFeedbackLive`, `ReadinessFeedbackLive`), and every release of an
+  intent back to `pending` when its fence could not be evaluated
+  (`ReleaseStopFeedback`, `ReleaseStopFeedbackNote`,
+  `ReleaseReadinessFeedback`), admits an intent only while it is younger than
+  its intent age less `store.FeedbackSendWindow` (1 minute, well over the
+  forge writer's 15-second timeout). A send that passed its fence is
+  therefore still counted until its forge write has ended. A stale intent is
+  never fenced live or released to be sent again, so it can produce no
+  further effect. One case is left: a process frozen between a passed fence
+  and its forge write (for example a suspended VM), which no database fence
+  can stop.
+- **Liveness.** The drain polls this same read-only report before any
+  disconnect runs. If only `store.DisconnectRepository` aged the rows, a drain
+  would wait forever once the release manager is gone or its feedback option
+  is off (`Sender.Step` returns before its sweep).
+- **Ownership.** The feedback journals stay written by the release manager's
+  sweep alone. The drain, the disconnect and any later unbind only read the
+  rule. A stale row stays in `intent` until a release manager for that
+  repository sweeps it.
+
+#### Age bounds of every class
+
+Issue #1761 applies the same rule to the release manager's other forge
+journals, and checks every other class for a row that no running component
+would ever end. Each bounded class uses the age its sweep uses. Every path
+that could still send for a row (a write fence, a selection, a release back
+to a sendable state) admits it only while it is younger than that age less
+`store.FeedbackSendWindow`.
+
+| Class | Bound | Paths that refuse an aged row |
+|---|---|---|
+| `feedbackIntents` | `*FeedbackIntentAge` (intent) and `*FeedbackPendingAge` (pending), shared with the `Sweep*Feedback` sweeps | the four feedback fences and three releases ([feedback intent age](#feedback-intent-age)) |
+| `strandingIntents` | `store.SupersessionIntentAge`, shared with `ObserveMergeStrandings` and `DisconnectRepository`, which record an older intent `uncertain` | `MergeSupersessionLive`; `FinishMergeSupersession` with `not-sent` (an aged intent is not returned to `stranded`) |
+| `externalReviewReplies` | `store.ExternalReviewIntentAge` from `created_at` (reply) or `resolve_started_at` (resolution), shared with `SweepExternalReviewIntents` | `ExternalReviewIntentLive`, checked last in the planner's write fence before every reply and resolution |
+| `retiredBranchDeletions` | `store.RetiredBranchAge` (1 hour, about six attempts at `store.RetiredBranchRetryAfter`) from the supersession (`finished_at`). There is no sweep: migration 0089's branch states have no "abandoned" value, so an older deletion stays `pending` as history and is told apart by its age. Its branch stays on the forge | `NextRetiredBranch`, `RetiredBranchLive` |
+| `externalReviewRounds` | the round's `deadline_at`, shared with `ExpireExternalReviewRounds` | the derivation and push gates already require the deadline. A push already begun is an uncertain effect (`uncertainEffects`), so republish recovery past the deadline creates no new effect |
+
+Every other class needs no age:
+
+- **Work, not an intent.** `executions`, `verifications`, `reviews`, `publications`, `merges`, `deliveryRuns`, `deliveryRequests`, `terminalRequests`, `cleanups` and `pendingRepairs` are queued or claimed work, pods to clean up, or repair decisions. The stage that owns each one ends it, and a drain keeps every stage but intake running. Aging them would drop real work, so a stage turned off with work still queued holds the drain, and the timeout names the count. The disconnect stops queued generations itself.
+- **Expiry already in the predicate.** `verificationHandoffs` and `pendingHandoffs` count only while their generation or result is unexpired. `releaseHandoffs` before the terminal step (merged, built, verified, planned or deployed with no next request) count only while the issue's intake observation is at most 300 s old, so a paused intake ends them within that time. The last one, a completed terminal request with no production handoff, has no such bound: it counts until the production handoff is recorded or its work item is no longer `running` or `blocked`. The disconnect ends it, and every other release handoff, when it fails the work item.
+- **Not work in flight.** `awaitingMerge` is a separate class that the drain parks or waits for.
+- **Needs an operator, by design.** `uncertainEffects` is an effect the forge may hold: it is resolved from a read-only observation and never aged, because aging it would drop an effect that may exist. `outbox` and `authorizedOutbox` are messages a relay must deliver or exhaust; dropping one would lose work. A drain that times out names them.
 
 The repair readers (`store.NextRepairFeedback`, `store.NextVerificationRefusal`)
 and the rejected-stop readers (`store.NextRejectedStop`,
@@ -398,7 +461,11 @@ It refuses, and changes nothing:
   while the repository is not quiescent by the definition above, read after
   the queued generations are stopped and the stale intents recorded.
   Publications awaiting merge do not refuse a disconnect: their work items
-  are failed with the rest.
+  are failed with the rest. Feedback intents that have reached their intent
+  age do not refuse it either ([feedback intent age](#feedback-intent-age)),
+  and the disconnect leaves them in `intent`. The same holds for external
+  review intents, abandoned branch deletions and planned rounds past their
+  deadline ([age bounds of every class](#age-bounds-of-every-class)).
 
 The check and the disconnect are atomic against concurrent writers, by two
 mechanisms:
@@ -428,9 +495,10 @@ repository's writers included, for up to about 2 s.
 
 Some classes do not drain by themselves and need an operator:
 `uncertainEffects` (an effect the forge may hold; the reconcilers resolve it
-from a read-only observation), `retiredBranchDeletions` (a branch deletion
-that keeps failing) and `outbox` (plain outbox rows, which no deployed relay
-publishes today). A drain that times out names them.
+from a read-only observation) and `outbox` (plain outbox rows, which no
+deployed relay publishes today). A drain that times out names them. A branch
+deletion that keeps failing no longer holds a drain: it stops counting
+`store.RetiredBranchAge` after its supersession (issue #1761).
 
 `repository rotate` (#1643) records the connection once the rebind is
 observed, as the maintenance identity, with the connection on stdin only:
@@ -466,6 +534,75 @@ served`, `repository disconnect denied: busy` and, for anything else,
 the counts of work items failed, executions stopped, strandings dropped and
 intents recorded.
 
+A disconnect-only operation (issue #1757; the installer command is still to
+come) leaves the installation bound to no repository. It freezes the policy,
+renders the chart with `runtime.unbound=true` and waits for the intake and
+delivery pods to terminate. It then records the unbind:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","policyJSON":"...","intakeConfigJSON":"...","actor":"repository-disconnect","reason":"..."}' | migrator unbind-repository
+```
+
+It takes the input `disconnect-repository` takes, and also requires the policy
+to be frozen. It runs `UnbindRepository`, which ends the repository's work
+exactly as `DisconnectRepository` does. It then records one `unbound` row
+that names the repository and the frozen policy revision. Its refusals are:
+
+- `repository unbind denied: not-frozen` when the policy is not frozen;
+- `repository unbind denied: not-bound` when the newest `connected` or
+  `unbound` row is not a `connected` row naming the repository;
+- `repository unbind denied: busy` when work is still in flight;
+- `repository unbind denied` for anything else.
+
+Its report (`ai-sdlc.repository-unbind/v1`) has the disconnect report's
+fields, with state `unbound`. Once the installation is unbound it serves no
+repository, so `disconnect-repository` no longer refuses with `: served`
+until the next connection is recorded.
+
+While the installation is unbound, `record-repository-connection` is refused
+with `repository connection denied: unbound`: only `repository connect`
+(issue #1757 S7) binds it again, under a connect plan (migration 0101,
+`repository_connect_plans`, docs/architecture/installation-modes.md §6.10).
+Its operations, each run as the maintenance identity:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","source":"owner/parked","target":"owner/name"}' | migrator register-connect-plan
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>"}' | migrator inspect-connect-plan
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>"}' | migrator abort-connect-plan
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","frozenPolicyJSON":"...","policyJSON":"...","intakeConfigJSON":"...","manifestSHA256":"<64 hex>"}' | migrator connect-repository
+printf '%s' '{"policyJSON":"..."}' | migrator policy-revision
+printf '%s' '{"policyJSON":"...","intakeConfigJSON":"..."}' | migrator binding-digests
+```
+
+- `register-connect-plan` registers the plan `active` from the newest
+  `unbound` row (report `ai-sdlc.repository-connect-plan/v1`);
+- `inspect-connect-plan` reports the plan, the active plan, the newest
+  connected-or-unbound row and whether that row is still the plan's unbound
+  row (`ai-sdlc.repository-connect-inspection/v1`), read-only;
+- `abort-connect-plan` moves the active plan to `aborted`; an aborted plan
+  never records;
+- `connect-repository` records the connected row under the active plan and
+  moves it to `connected` (`ai-sdlc.repository-connect/v1`, naming the
+  connection id, both policy revisions, the digests and `recovered` for a
+  retry of a recorded plan). It refuses `: not-frozen-variant` unless the two
+  policies are one policy frozen and unfrozen. `manifestSHA256` is the
+  reviewed project manifest's digest (what an allowlist entry pins), not the
+  compiled project digest the policy binds;
+- `policy-revision` returns Go's revision of a policy (no database);
+- `binding-digests` returns Go's policy revision and intake digest
+  (`ai-sdlc.binding-digests/v1`, no database): the values a connection row
+  records, which `repository connect` compares with the parked row (S7c).
+
+Their refusals end with the store's suffix: `: not-unbound`,
+`: other-active`, `: plan-unknown`, `: plan-aborted`, `: plan-connected`,
+`: plan-mismatch`, `: unbound-changed`, `: binding` (another target, or a
+restore of another binding than the parked one), `: not-allowed` (the
+target is neither pinned to this manifest in the allowlist head, nor the
+parked repository restored, nor an evaluation repository the installation
+served before) and `: revoked` (no head entry, but a revision of the
+allowlist chain once listed the target: a removal is sticky). Any other
+refusal has no suffix.
+
 A restore and `repository status` read a repository's binding without
 changing anything, as the maintenance identity in a read-only transaction:
 
@@ -476,14 +613,21 @@ printf '%s' '{"databaseURL":"<private>","repository":"owner/name","intakeConfigJ
 The report (`ai-sdlc.repository-binding-inspection/v1`) has the
 repository's `stranded` merge strandings by reason, whether its intake
 cursor for that configuration digest exists (and has a watermark), and the
-newest 20 `repository_connections` rows of the installation, newest first.
+newest 20 `repository_connections` rows of the installation, newest first. It
+also reports `bound`, which is installation-wide. It is `false` only when the
+newest `connected` or `unbound` row is an `unbound` row. An installation with
+no such row serves the repository its policy names, so it reports `bound`
+true.
 
 Every connection change is one row in `repository_connections` (migration
 0092): the repository, `connected` or `disconnected`, the authority revision,
 project manifest digest and intake configuration digest it names, the actor,
 the reason and the time. The table is append-only for every role, the owner
-included (a trigger refuses any update or delete). Row security is forced
-and no component role has a policy or grant on it.
+included (a row trigger refuses any update or delete, and since migration 0100
+a statement trigger refuses TRUNCATE). Row security is forced
+and no component role has a policy or grant on it. The connect plans
+(migration 0101) have the same protections, and their trigger allows only
+the move from `active` to `aborted` or `connected`.
 
 ## Waiting for the gate
 

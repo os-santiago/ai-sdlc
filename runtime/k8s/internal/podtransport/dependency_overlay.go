@@ -226,8 +226,8 @@ func (client *Client) ciRequest(ctx context.Context, method, name string, body [
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if client.config.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+client.config.BearerToken)
+	if token := client.bearer(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := client.http.Do(req)
 	if err != nil {

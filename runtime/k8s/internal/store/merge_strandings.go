@@ -51,7 +51,9 @@ const (
 const StrandingSettle = 30 * time.Minute
 
 // SupersessionIntentAge bounds one supersession send (two forge requests of
-// at most 15 s each, plus the fences); an older intent is swept uncertain.
+// at most 25 s each, mergewriter.RequestTimeout, plus the fences); an older intent is swept uncertain
+// (ObserveMergeStrandings, DisconnectRepository) and no longer counted by
+// repository quiescence (issue #1761).
 const SupersessionIntentAge = 10 * time.Minute
 
 // SupersessionRetry is how long a supersession that sent nothing waits
@@ -353,7 +355,9 @@ func replacementArg(replacement int) any {
 }
 
 // MergeSupersessionLive is the write fence of a supersession: the row is
-// still in a fresh intent and its publication is still stranded under
+// still in an intent started within its send bound (SupersessionIntentAge
+// less FeedbackSendWindow, feedbackSendable: repository quiescence counts the
+// intent until its forge request has ended) and its publication is still stranded under
 // selection, with the same pull request and branch, for the same reason the
 // intent was begun for and, for a retried publication, with the same
 // replacement (NULL-safe: a configuration stranding has none). A
@@ -373,7 +377,7 @@ func (db *DB) MergeSupersessionLive(ctx context.Context, selection MergeSelectio
 	}
 	var live bool
 	err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM merge_strandings m WHERE m.publication_id=$8 AND m.pull_request=$9 AND m.branch=$10
- AND m.repository=$7 AND m.state='intent' AND m.started_at>clock_timestamp()-interval '`+strconv.Itoa(int(SupersessionIntentAge/time.Second))+` seconds'
+ AND m.repository=$7 AND m.state='intent' AND `+feedbackSendable("m.started_at", SupersessionIntentAge)+`
  AND m.reason=$11
  AND EXISTS(SELECT 1 FROM (`+strandedPublications+`) s WHERE s.publication_id=m.publication_id AND s.pull_request=m.pull_request AND s.branch=m.branch
   AND s.reason=m.reason AND s.replacement IS NOT DISTINCT FROM $12::integer))`,
@@ -386,7 +390,8 @@ func (db *DB) MergeSupersessionLive(ctx context.Context, selection MergeSelectio
 
 // FinishMergeSupersession records the outcome of an intent:
 // SupersessionNotSent (no forge request was made: the row is stranded
-// again, tried again after SupersessionRetry), SupersessionSuperseded (commentID is the posted comment, or 0
+// again, tried again after SupersessionRetry; refused for an intent past its
+// send bound, which only ages to uncertain, issue #1761), SupersessionSuperseded (commentID is the posted comment, or 0
 // when a person had already closed the pull request), SupersessionMerged
 // or SupersessionUncertain. Only an intent is finished.
 func (db *DB) FinishMergeSupersession(ctx context.Context, s MergeStranding, outcome string, commentID int64) error {
@@ -397,7 +402,7 @@ func (db *DB) FinishMergeSupersession(ctx context.Context, s MergeStranding, out
 	switch outcome {
 	case SupersessionNotSent:
 		statement = `UPDATE merge_strandings SET state='stranded',started_at=NULL,retry_at=clock_timestamp()+interval '` + strconv.Itoa(int(SupersessionRetry/time.Second)) + ` seconds'
- WHERE publication_id=$1 AND state='intent' AND $2::bigint IS NULL`
+ WHERE publication_id=$1 AND state='intent' AND $2::bigint IS NULL AND ` + feedbackSendable("started_at", SupersessionIntentAge)
 	case SupersessionSuperseded, SupersessionMerged, SupersessionUncertain:
 		// A retried pull request the release manager closed itself (a
 		// comment was posted) leaves its publication branch to delete

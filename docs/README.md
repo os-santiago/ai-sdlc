@@ -36,6 +36,7 @@ Start here:
 - [Capability matrix](capabilities.md): what is generic, project-specific or not
   yet proven.
 - [Roadmap](roadmap.md): the path to an adoptable v1.
+- [Delivery roadmap](delivery-roadmap.md): the autonomous coverage target, where ai-sdlc stands, and the phases toward it.
 - [Release plan](releases/release-plan.md): where AI-SDLC stands and the exit
   criteria for Beta, Release Candidate and General Availability.
 - [Latest end-to-end evidence](evidence/2026-11-20-issue-only-e2e.md).
@@ -92,6 +93,9 @@ Start here:
   and why it never decides.
 - [Flow console](operations/flow-console.md): a read-only web timeline of the
   autonomous flow, derived from the journal, and its event contract.
+- [Flow archive](operations/flow-archive.md): an operator-side, append-only
+  archive of every flow event across installations, and its deterministic
+  cross-run report.
 - [Database backup and restore](operations/backup-and-restore.md): the
   opt-in scheduled backup, checking a backup, and restoring it.
 - [Storage classes](operations/storage.md): every claim the platform creates,

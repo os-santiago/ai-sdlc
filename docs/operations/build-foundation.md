@@ -129,6 +129,14 @@ upgrade until the foundation is rebuilt from this revision, as every revision
 upgrade of a closed-build installation requires. Helm and `openshift up` do
 not install this policy; OpenShift installations are unaffected.
 
+The revision that upgrades them to 0.38 (#1714) changes the policy the same
+way: it also refuses a build container or init container with
+`hostCgroupNamespace: true` (Kubernetes 1.38, feature gate
+`CgroupNamespacesSupport`), which would share the node's cgroup namespace.
+An existing closed-build installation fails closed after this upgrade until
+the foundation is rebuilt from this revision. `podNetwork` (1.38) stays
+admitted: `Isolated` only narrows a build Pod's networking.
+
 ## Validation
 
 The isolated node test uses a published migrator inside an offline disposable

@@ -55,6 +55,11 @@ const (
 	requestTimeout        = 25 * time.Second
 )
 
+// RequestTimeout is the longest one forge write of this writer takes (its
+// client timeout). store.FeedbackSendWindow must exceed it plus the outcome
+// record's bound (mergeflow.SupersessionFinishTimeout), issue #1761.
+const RequestTimeout = requestTimeout
+
 func New(credential forge.Credential) (*Writer, error) {
 	if !project.Supported(credential.Repository) {
 		return nil, ErrMerge

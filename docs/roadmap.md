@@ -9,7 +9,7 @@ milestones that apply to kind pass there (for M5: the kit and installer run on
 kind without kind-specific mechanisms), testing, adjustment and evolution move
 to an OpenShift cluster, where the remaining M5 criteria are validated. Milestones keep their original
 numbers: M3 (the outer loop) was moved after M4 when the inner loop was chosen
-as the v1 core, and M5 (platform portability) was added after it. Status of each capability: [capability matrix](capabilities.md).
+as the v1 core, and M5 (platform portability) was added after it. Status of each capability: [capability matrix](capabilities.md). The long-term coverage target beyond v1 is in the [delivery roadmap](delivery-roadmap.md).
 
 The milestones below are sequenced against the
 [strategic principles](architecture/strategic-principles.md); the

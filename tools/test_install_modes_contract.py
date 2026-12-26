@@ -1472,6 +1472,43 @@ def repository_files():
     return [name for name in listed if name and not DNS_SCAN_EXCLUDED.search(name)]
 
 
+class RepositoryAllowlistParityTests(unittest.TestCase):
+    """#1757 S2: `repository allowlist` is one shared base behind both front
+    doors: the same arguments, and the same delivery grant digest for the
+    same desired delivery options."""
+
+    def test_both_front_doors_take_the_same_allowlist_arguments(self):
+        import argparse
+        import install_repository_allowlist
+        parsers = []
+        for prog in ('install.sh repository allowlist', 'install.sh openshift repository allowlist'):
+            parser = argparse.ArgumentParser(prog=prog)
+            parser.add_argument('--config', type=Path, required=True)
+            install_repository_allowlist.add_arguments(parser)
+            parsers.append(parser)
+        argv = ['--config', 'c.json', '--add', 'os-santiago/rest-fights', '--project-manifest', 'm.json',
+                '--grant-delivery', '--reason', 'r', '--plan']
+        self.assertEqual(*[vars(parser.parse_args(argv)) for parser in parsers])
+        source = (ROOT / 'tools/openshift_up.py').read_text()
+        self.assertIn('allowlist.add_arguments(parser)', source)
+        self.assertIn('allowlist.run_from_args(adapter(bound), args)', source)
+
+    def test_the_delivery_grant_digest_is_the_same_from_both_front_doors(self):
+        import install_repository_allowlist
+        # The local front door's options, as install_repository_rotate.local_adapter derives them.
+        document = dict(LOCAL_BASE, projectManifest=str(MANIFEST), independentReview=True, publication=True, merge=True,
+                        delivery=True)
+        local_config_options(document)  # a valid LocalInstallation
+        flags = {option.local: option.flag for option in install_options.OPTIONS if option.local}
+        local = {flags[key]: value for key, value in document.items() if key in flags}
+        spec = {'repository': MANIFEST_REPOSITORY, 'profile': 'verification', 'projectManifest': str(MANIFEST),
+                'githubAuth': 'gh-cli', 'independentReview': True, 'publication': True, 'merge': True, 'tektonCI': True,
+                'delivery': True}
+        remote = openshift_up.install_section_options(openshift_config(spec))
+        self.assertEqual(install_repository_allowlist.delivery_options_digest(local),
+                         install_repository_allowlist.delivery_options_digest(remote))
+
+
 class DnsRuleSingleSourceTests(unittest.TestCase):
     """T5: a characterisation of the four (today seven) places that produce
     the OpenShift DNS egress rule. They must agree, and a new copy fails."""

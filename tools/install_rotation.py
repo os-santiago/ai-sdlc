@@ -22,6 +22,8 @@ and nothing else. It applies nothing; the audited rebind is `repository
 rotate` (#1643).
 """
 from collections import namedtuple
+import hashlib
+import json
 from pathlib import Path
 
 import candidate_install
@@ -80,24 +82,76 @@ RULES = (
 Variant = namedtuple('Variant', 'options dropped')
 
 
-# Delivery never crosses repositories (#1643, from the #1640 audit): its
-# approval, registry (the push credential included) and images are the home
-# repository's settings for the home environment. "The target supports
-# delivery" and "the home's delivery settings are safe to reuse" are separate
-# questions, so for a target other than the home repository the delivery
-# rule drops every delivery option, whatever the target manifest declares.
+# Delivery never crosses repositories by default (#1643, from the #1640
+# audit): its approval, registry (the push credential included) and images
+# are the home repository's settings for the home environment. "The target
+# supports delivery" and "the home's delivery settings are safe to reuse" are
+# separate questions, so for a target other than the home repository the
+# delivery rule drops every delivery option, whatever the target manifest
+# declares, unless the operator answered the second question for this exact
+# target: an allowlist delivery grant (#1757 S3) whose options digest is the
+# configuration's (delivery_options_digest).
 DELIVERY_FLAGS = _group('--delivery')
 
 
-def rotation_variant(options, target, manifest, home=None):
+def delivery_options_digest(options, contents=None):
+    """The SHA-256 of a configuration's delivery options (#1757): every
+    configured option of DELIVERY_FLAGS, in flag order, a path option by the
+    SHA-256 of the file it names, as canonical JSON. None when delivery is
+    off (--delivery unset). Raises ValueError for a path option whose file
+    cannot be read. contents ({flag: bytes}) are the bytes a caller already
+    read from a path option and uses, hashed instead of reading the file
+    again. The allowlist records it in a delivery grant; a rotation keeps a
+    non-home target's delivery only while it is the grant's."""
+    selected = {}
+    for flag in sorted(DELIVERY_FLAGS):
+        value = options.get(flag)
+        if value in (None, False, [], ''):
+            continue
+        if install_options.BY_FLAG[flag].kind == install_options.PATH:
+            try:
+                data = contents[flag] if contents is not None and contents.get(flag) is not None else Path(value).read_bytes()
+                value = {'sha256': hashlib.sha256(data).hexdigest()}
+            except OSError:
+                raise ValueError('The delivery option ' + flag + ' names a file that cannot be read') from None
+        elif isinstance(value, Path):
+            value = str(value)
+        elif isinstance(value, tuple):
+            value = list(value)
+        selected[flag] = value
+    if not selected.get('--delivery'):
+        return None
+    return hashlib.sha256(json.dumps(selected, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def delivery_granted(options, document, grant):
+    """Whether a non-home target keeps the configuration's delivery options
+    (#1757 S3): all three must hold, else they are dropped as before.
+    - grant: the target's allowlist delivery grant ({environment,
+      optionsSHA256}); the caller passes it only for the live environment;
+    - the target manifest has a delivery section;
+    - the configuration's delivery options digest is the grant's (a file an
+      option names is read again: an edited images file is another digest)."""
+    if not isinstance(grant, dict) or not project_install.has_delivery(document):
+        return False
+    try:
+        current = delivery_options_digest(options)
+    except ValueError:
+        return False
+    return current is not None and current == grant.get('optionsSHA256')
+
+
+def rotation_variant(options, target, manifest, home=None, delivery_grant=None):
     """The variant of a configuration's options for the target repository.
 
     options: {flag: value} for what the configuration sets, of any scope.
     target: the repository (lowercase owner/name) to serve.
     manifest: the path of the target's filled project manifest.
-    home: the installation's recorded home repository. Only a rotation back
-    to it may keep the delivery options; without it every target is treated
-    as another repository (DELIVERY_FLAGS are dropped).
+    home: the installation's recorded home repository. A rotation back to it
+    may keep the delivery options; any other target drops them
+    (DELIVERY_FLAGS) unless delivery_granted holds for delivery_grant.
+    delivery_grant: the target's allowlist delivery grant, or None (the
+    result is then exactly the pre-#1757 S3 variant).
 
     Returns a Variant: the INSTALLATION options as given, --repository and
     --project-manifest bound to the target, and each other repository-scoped
@@ -125,7 +179,10 @@ def rotation_variant(options, target, manifest, home=None):
         if rule.action == KEEP:
             variant.update((flag, options[flag]) for flag in rule.flags if flag in options)
         elif rule.flags == DELIVERY_FLAGS and target != home:
-            dropped.extend(rule.flags)
+            if delivery_granted(options, document, delivery_grant):
+                variant.update((flag, options[flag]) for flag in rule.flags if flag in options)
+            else:
+                dropped.extend(rule.flags)
         elif rule.action == DROP and home is not None and target == home:
             # Back home (repository rotate --restore): the home's own
             # settings, so the restored policy is the recorded one.

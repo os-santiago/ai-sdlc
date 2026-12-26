@@ -84,13 +84,13 @@ const (
 	MaxVerificationSeconds = 1800
 	// RunOverheadSeconds is the fixed part of a run pod's deadline:
 	// repositorytests.PullSeconds + ReadySeconds + MarginSeconds.
-	RunOverheadSeconds = 480
+	RunOverheadSeconds = 600
 )
 
 // ErrServiceBudget refuses a manifest with services whose longest run (the
 // candidate, with every repetition and the analysis) cannot fit the signed
 // verification command's lifetime.
-var ErrServiceBudget = fmt.Errorf("%w: with verification.services, the candidate run's deadline (480 s of pulls, import wait and margin + the longest readySeconds + repeat x timeoutSeconds + analysis) exceeds the 1800 s verification command lifetime; lower timeoutSeconds, repeat, readySeconds or the analysis", ErrManifest)
+var ErrServiceBudget = fmt.Errorf("%w: with verification.services, the candidate run's deadline (600 s of pulls, import wait and margin + the longest readySeconds + repeat x timeoutSeconds + analysis) exceeds the 1800 s verification command lifetime; lower timeoutSeconds, repeat, readySeconds or the analysis", ErrManifest)
 
 // LongestRunSeconds is the deadline of the longest run pod, the candidate:
 // RunOverheadSeconds, the longest service readiness, every repetition's

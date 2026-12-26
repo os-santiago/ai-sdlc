@@ -764,8 +764,11 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   phase 4; the installer has no effect-free preflight mode for them yet, and the storage-class keep refusals are
   not in the table.
   - Phase 0 (validate) changes nothing in the cluster. It checks the target name strictly and against the allowlist:
-    the recorded home repository (`<state>/repository-home.json`, written once from the served repository) or
-    `<home owner>/ai-sdlc-eval-*`. No input widens it. It refuses a source-reader Secret of another repository and
+    the built-in default (the recorded home repository, `<state>/repository-home.json`, written once from the served
+    repository, or `<home owner>/ai-sdlc-eval-*`), or an entry of the operator allowlist pinned to the target
+    manifest's digest (§6.8). No installer input widens it; only a recorded `repository allowlist` revision does. The
+    plan reads the allowlist and records `allowlist {revision, digest, entry}`; phases 0 and 3 read it again and refuse
+    `allowlist-changed` once its head digest differs. It refuses a source-reader Secret of another repository and
     re-checks the same gh account against the target: the stored token's account must have write access, and the
     ambient `gh` must be that account. It reconciles the target's ruleset into the target's own receipt
     (`<state>/merge-protection/<owner>__<name>.json`; the first repository keeps `merge-protection.json`) and fills
@@ -824,6 +827,167 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   cluster (the cluster was recreated, so its ownership record is gone or names another UID) is ignored with a
   note. Without a record there is no early refusal; `configure_identities`' scope check still refuses another
   repository than the installed policy's, later in the run.
+- **The unbound gate (#1757 S5):** the served record is `ai-sdlc.repository-served/v2`
+  (`{version, state, repository, planDigest, clusterUID}`, `state` `bound` or `unbound`); a v1 record (no `state`)
+  still reads as bound. While the record of the owned cluster says `unbound` (parked on `repository`, serving
+  none), every command that would serve a repository again is refused before any effect, with `repository connect
+  --to OWNER/NAME --project-manifest F` or `repository connect --restore` as the way out:
+  - Refused: every `COMMAND_EFFECTS` WRITES command not in `install.UNBOUND_SAFE` (`local`, `credentials`,
+    `sandbox`, `runtime-upgrade` and the other cluster writers; in `local_gate` and in the front gate), `openshift
+    up` (before and again inside its session lock), `repository rotate`, and the `eval` kit's cluster (install)
+    phase. `runtime_upgrade_pause` refuses itself when run directly.
+  - Allowed: every READS command, `uninstall`, `openshift down`, `openshift bridge-sync`, `runtime-upgrade
+    status|backup-status` (wherever the options stand: `runtime-upgrade --cluster X status` too), and the installer
+    run of a connect: a `--rotation-intent` whose plan says `connect: true` (a rotation intent without it is refused
+    while unbound). A test keeps `UNBOUND_SAFE` to named commands.
+  - In-cluster layer, which holds when the local state is lost (for example after `openshift down --forget-state`):
+    the authority ConfigMap's `ai-sdlc.io/binding-state=unbound` refuses every installer run but a connect's (a
+    rotation whose plan says `connect: true`; any other rotation is refused too). It is read:
+    - early in `install.py local` (after the ownership check, before any apply) for every WRITES command, and again
+      in `configure_identities`;
+    - by `repository rotate` in its plan and again at the start of phase 0 (validate), also on `--resume`, before
+      its first GitHub write (the ruleset reconciliation, then the credential re-scope in phase 3);
+    - by the writers that render the chart outside `install.py local`, before any effect
+      (`install_repository_rotate.refuse_unbound_live`): `runtime-upgrade` (every non-status subcommand),
+      `initial-runtime`, `prepare`, and konflux `local --configure-prepared`.
+    An absent ConfigMap (before the first install) passes; a read error (RBAC, API, an unreadable answer) refuses,
+    and so does any value other than `bound` or `unbound`. The installer identity already reads that ConfigMap
+    (`InstallerIdentityContractTests`).
+  - Limit until S7c: the `connect: true` marker is part of an unkeyed local plan digest, so whoever can write the
+    state directory can forge a connect intent that passes both layers (and then meets the ordinary intent binding
+    checks). S7 binds the connect to in-cluster and database authority: S7a's database token (§6.10) already
+    refuses a rotation's connection record while unbound, and S7c adds the cluster marker and the installer gates.
+  - `repository status`, `./install.sh status` and `openshift status` report `bound` and `parkedOn` (the parked
+    repository, from the record or, with the annotation alone, from the live policy).
+  - `repository disconnect` (S6, below) writes the unbound state, and `repository connect` leaves it (S7). Tests:
+    `tools/test_install_unbound_gate.py`.
+- **Repository disconnect (#1757 S6):** `./install.sh repository disconnect --config LOCAL.json [--end-home-work]
+  [--park-awaiting-merge] [--drain-timeout N] (--plan | --confirm T [--resume] | --abandon --confirm T |
+  --rollback --confirm T)` and
+  `./install.sh openshift repository disconnect --config FILE ...` (the same base, `tools/install_repository_disconnect.py`,
+  through the installer identity's session on OpenShift) leave the served repository and serve none, without a
+  reinstall. The plan is read-only and deterministic (no timestamp; its digest is the token). The intent shares the
+  rotation's intent file, lock and write block (`plan.operation: disconnect`), so a disconnect and a rotation never
+  overlap, every command that changes the installation is refused while one is interrupted (with the disconnect's own
+  `--resume` pointer), `repository rotate --resume` refuses a disconnect intent, and `--rotation-intent` never accepts
+  one.
+  - Refused before any effect: an installation already unbound (the local served record or the authority annotation);
+    the vulnerability intake installed for the departing repository (its CronJob is outside the chart, so
+    `runtime.unbound` does not stop it; unreadable settings refuse too); the home repository without
+    `--end-home-work`; a repository the database's connection records cannot name (`repository-name-unsupported`:
+    `store.laneRepository` needs an alphanumeric first character and at most 100 characters per part, stricter than
+    `authority.ValidRepository`, for example `owner/.github`); and the rotation plan's refusals that apply
+    (platform, build bundle, a built-in reference home, the verification profile, drain bounds, an unavailable
+    quiescence inspection, credentials that do not name the served repository and one account); a database that does
+    not record the installation bound to the departing repository (`bound`, and its newest connected-or-unbound
+    connection record a connected one naming it: `store.UnbindRepository`'s own condition), checked again at validate;
+    and a missing intake configuration (the binding inspection and the unbind need it). A disconnect makes no GitHub
+    call and re-scopes no credential. validate records the home repository when it is not recorded yet, as a
+    rotation's does, so a later connect finds it.
+  - Phases: validate (the plan's checks again), snapshot (`phase_snapshot`: the departing binding a restore needs),
+    drain (§6.6), unbind-release, unbind-record and verify. unbind-release first checks, with no effect, that the
+    repository is still quiescent (one quiescence inspection judged as the drain judges it, so with
+    `--park-awaiting-merge` a pull request merged after the drain refuses here) and that the database still records
+    it bound. It then annotates the authority ConfigMap
+    `ai-sdlc.io/binding-state=unbound` (from here on the in-cluster gate refuses a plain installer run), then upgrades
+    the release with the inner (and, with build, outer) policy frozen, `runtime.unbound=true` and intake paused, and
+    waits until every Deployment the release scales to zero reports `status.replicas` 0 at its observed generation and
+    no Pod of it is left, running or terminating (spec replicas alone are not enough). The intake and producer
+    Deployments must be among them. A Pod that outlives the wait (300 s) refuses resumably. unbind-record runs the
+    migrator's `unbind-repository` with the live installed (frozen) policy and intake configuration, so `not-frozen`
+    checks what is installed; the report must name the departing repository and the live project digest. A generic
+    denial (the maintenance try-lock held by another operation) is retried up to three times. On `not-bound` the
+    binding inspection is read: a record an interrupted attempt of this intent already committed (unbound, the
+    repository and project, actor `repository-disconnect` and this intent's exact reason, which names the plan
+    digest's first 16 characters) is recognised (`recovered`), never written twice; any other record, an older or
+    foreign unbind included, refuses. `busy` refuses. verify checks the annotation, zero Pods, the vulnerability
+    intake again, and the database's newest connection record (this intent's unbound record, at the revision
+    unbind-record reported, `bound` false), then writes the served record v2 with state `unbound`.
+  - Every `execute()` pass, a `--resume` too, re-reads the cluster identity and the live binding-state annotation:
+    before unbind-release the installation must still be bound (unbound since the plan refuses: abandon the intent);
+    from unbind-record on it must still be unbound (turned back refuses, before the unbind is recorded).
+  - `--abandon --confirm T` applies at validate, snapshot or drain (`install_repository_rotate.abandon`).
+  - `--rollback --confirm T` is the way out past the drain, for an intent stopped at unbind-release or unbind-record
+    (work in flight again, which can last: merge requests, outbox rows and claimed requests have no age bound and
+    their workers are stopped; a database no longer bound; Pods that would not stop) while the database still
+    records the installation bound to the departing repository. Every refusal of those two phases names it. It
+    applies the snapshot's release values again (the departing policy as recorded, `runtime.unbound` gone, intake as
+    before the drain; the result must equal the snapshot's values digest), waits until the runtime Deployments roll
+    out, checks that the runtime holds the snapshot's policy, reads the database binding again, and only then removes
+    the binding-state annotation and checks it is gone, so the in-cluster gate holds until the runtime serves again.
+    The archived intent (`<state>/repository-disconnects-rolled-back/`) is the audit record. Once the unbind is
+    recorded (the database is unbound, or the intent reached verify) only `--resume` finishes it, and a connect
+    serves again.
+  - An unbind attempt can outlive its command: the `unbind-repository` container keeps its database context (20 s,
+    `context.WithTimeout` in `runtime/k8s/components/migrator/cmd/repository_unbind.go`) after a killed client. Each
+    attempt therefore runs in its own container, named `ai-sdlc-unbind-<plan digest 16>-<attempt>` and labelled
+    `ai-sdlc.io/unbind=<plan digest 16>`, and records `unbindAttempts` and `unbindAttemptAt` in the intent before the
+    migrator runs. A rollback is refused with no effect while a container with that label exists (`podman ps -a
+    --filter label=...`; an unreadable list refuses too), and within 60 s of the newest attempt (the migrator's 20 s
+    plus a 40 s margin to pull and start it; a test pins it to the Go timeout; a clock that went back counts as no
+    time elapsed). If the database records the unbind anyway by the time the rollout is done (#1770 R-A), the
+    rollback keeps the annotation, sends the intent back to unbind-release, applies the frozen, scaled-down release
+    again and waits until its Pods are gone (so no bound runtime runs against an unbound database), and refuses;
+    `--resume` then finishes on that record only when it is this disconnect's own (actor and reason), never writing
+    a second one, and ends any work created since with `disconnect-repository` (which the store admits once
+    unbound, and refuses while work is in flight: resume again once it is quiescent).
+  - That refusal can last: after a recovered unbind the runtime is at zero, and claimed requests, queued merge
+    requests and outbox rows have no age bound, so nothing ends them and the work-ending disconnect stays busy.
+    Rollback is closed at that point. Only a connect (S7) or manual database work gets out (#1765).
+  - Any other unbound record found there (a foreign or older unbind) stops the resume. The installation is then
+    frozen, scaled down and annotated unbound, which is the safe state: keep it. Read the record's actor and reason
+    with `./install.sh repository status`. Do not remove the annotation and do not roll back by hand: the database
+    serves no repository, so only a connect (S7) serves one again. Keep the intent file until then; it blocks every
+    other writer of the installation.
+  - A resume that starts at `done` (interrupted after verify was saved) re-checks the cluster and the annotation.
+    With the annotation removed by hand it refuses, and reads the database to name the way out: when the newest
+    record is this disconnect's unbind, annotate the authority ConfigMap `ai-sdlc.io/binding-state=unbound` again,
+    then resume; otherwise (another record followed, or the database cannot be read) do not annotate, and check
+    `repository status` first. For S7: a history record whose intent file still exists is unfinished (the archive is
+    written before the served record and the intent's removal), and must not be read as finished.
+  - Rolling back by hand, when `--rollback` refuses because the release values differ from the snapshot beyond what
+    the disconnect changes, or because the snapshot is missing or changed. Keep the intent. Start from the current
+    release values (`helm get values ai-sdlc -n ai-sdlc-runtime`): every value but three stays as it is now (images,
+    profiles and any change made since are not taken from an old revision). The three:
+    - `authority.policyJSON`: the departing policy. From the snapshot (`<state>/repository-bindings/<owner>__<name>
+      .json`, `authority.policyJSON`); without a valid snapshot, from the release history: in `helm history ai-sdlc
+      -n ai-sdlc-runtime`, find the first revision after the drain's whose values have `runtime.unbound: true` (the
+      disconnect's unbound release; a later one is a resume applying the same values) and take
+      `authority.policyJSON` from the revision just before it (`helm get values ai-sdlc -n ai-sdlc-runtime
+      --revision N-1`, the drain's). Either way its sha256 (of the exact text) must equal the intent's
+      `plan.source.policySHA256` (`<state>/repository-rotation.json`); if it does not, stop and keep the annotation.
+    - `runtime.unbound`: removed.
+    - `runtime.intakePaused`: as before the drain, from the snapshot's `release.intakePaused`, or without one
+      `false` exactly when the intent's `completed.drain.pausedByDrain` is true (the drain paused a running intake).
+
+    Then upgrade the release with those values; wait for the runtime Deployments to roll out; check that no
+    container labelled `ai-sdlc.io/unbind=<plan digest 16>` exists and that 60 s have passed since the intent's
+    `unbindAttemptAt`, if it has one; check that the database still records the repository bound
+    (`repository status`); remove the annotation (`kubectl annotate configmap ai-sdlc-authority -n ai-sdlc-runtime
+    ai-sdlc.io/binding-state-`); then move the intent file `<state>/repository-rotation.json` aside. Removing the
+    annotation earlier would open the in-cluster gate on a stopped runtime.
+  - Build releases (`build.enabled`, with `build.outerPolicyJSON` and `build.configJSON`) are out of scope for a
+    disconnect (#1770 R-C): the plan refuses a build bundle and the Konflux platform, the only ones that install
+    them, so such a release never reaches unbind-release; `--rollback` refuses one too (no values candidate), and
+    the manual procedure above does not cover it.
+  - `openshift down --forget-state` warns when the local served record says unbound (the cluster stays unbound and
+    only that state names what it is parked on). An interrupted disconnect is named in its plan and refused, as any
+    interrupted rotation is (#1643): only that state resumes or rolls it back, so it must be resumed, rolled back or
+    abandoned first.
+  - Known limit, left to S7: the status history scan and the variant check read disconnect intents as rotation
+    intents where they read only common fields; S7's connect revisits both.
+  - Threat model: the operator who runs it is trusted; the disconnect protects the served repository from stray work
+    (an installer run, a rotation, the intake or a producer) after the operator decided to leave it. The in-cluster
+    annotation is set before the release changes, the release is frozen as a second barrier, and the database records
+    the unbind only after every Pod of the scaled Deployments is gone. Limits: the connect marker S7 adds is still an
+    unkeyed local digest (§ unbound gate); the vulnerability intake is refused, not stopped; a writer that holds the
+    state directory can edit the local records (the in-cluster annotation and the database stay authoritative).
+  - Tests: `tools/test_install_repository_disconnect.py` (happy path, every refusal, a crash before and after each
+    phase with resume, the deterministic plan, a Pod stuck terminating, status replicas, the annotation re-read on
+    resume, bounded retries and a recovered commit, a foreign unbound record refused, the database checks at plan,
+    validate and unbind-release, the gate set before the release changes, rollback from each refusal and its
+    refusals, abandon, the front-door parity, and every cluster call of a disconnect, an abandon and a rollback mapped
+    to a grant of the installer identity).
 - **Intents written before #1644:** their plan names no phases, or (the shape #1678 wrote) names the seven phases
   validate..verify for a rotation whose source is not the home repository (a current plan names the
   disconnect there). They resume with the phases their rotation needs
@@ -844,9 +1008,10 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   plan, and so a new `--confirm` token, for the same inputs: a new rotation is planned again with `--plan`.
 - **Home-only options:** the vulnerability intake and external review options are dropped for every target but
   the recorded home; back home (`--restore`) they are kept, so the restored policy is the recorded one.
-- **Delivery never crosses repositories:** `install_rotation.rotation_variant(..., home)` drops every delivery
-  option (approval, registry and its push secret, images) for any target other than the recorded home, whatever the
-  target manifest declares. Back home, delivery enabled with a manifest that has no delivery section is refused.
+- **Delivery never crosses repositories without a grant:** `install_rotation.rotation_variant(..., home)` drops
+  every delivery option (approval, registry and its push secret, images) for any target other than the recorded
+  home, whatever the target manifest declares, unless the target's allowlist delivery grant applies (§6.9, #1757
+  S3). Back home, delivery enabled with a manifest that has no delivery section is refused.
   `--production-url` is installation-scoped and travels with `production.*`, which a rotation never touches. It is
   only the console's link.
 - **Thin overlays:** the local overlay (`install_repository_rotate.local_adapter`) reads the LocalInstallation
@@ -862,8 +1027,350 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   rotation and of a restore, a canary sentinel that never reaches an output, argument or state file, and the plan's
   determinism. The migrator's two commands run against a real database in
   `runtime/k8s/components/migrator/cmd/repository_disconnect_test.go`; the live A→B→A run is #1645.
+- **Unbound primitives (#1757, stage S4):** the building blocks of a disconnect-only operation, which leaves the
+  installation bound to no repository. No installer command creates this state yet: the gate that keeps a plain
+  installer run from undoing it is S5, and `repository disconnect` itself is S6. The primitives are:
+  - `repository_connections.state` admits `unbound` (migration `0099_repository_connection_unbound.sql`, a
+    relaxation the configuration fence admits).
+  - `store.UnbindRepository` does everything `DisconnectRepository` does in the same maintenance transaction
+    (lock the quiescence tables, stop queued work, fail work items, age stale intents, check quiescence, drop
+    strandings), then records one `unbound` row that names the repository and the frozen policy revision. It is
+    refused unless the newest `connected`/`unbound` record is a `connected` record naming that repository. It
+    replaces "rebind first" for this one case. `DisconnectRepository` reads the same newest record, so once an
+    installation is unbound it serves no repository and any repository can be disconnected.
+  - The migrator command `unbind-repository` takes the same input as `disconnect-repository` and requires a frozen
+    policy. Its refusals end with `: not-frozen`, `: not-bound` or `: busy`. `inspect-repository-binding` also
+    reports the installation-wide `bound`.
+  - The chart value `runtime.unbound` (default `false`) requires the inner policy, and with build the outer policy,
+    to be frozen; otherwise rendering fails. It renders the intake, every delivery Deployment and the delivery
+    controller with 0 replicas. PostgreSQL, the flow console and the shared dependency proxy and repository
+    manager keep running. The flow console receives `AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY` (the policy's
+    repository, or empty when unbound) and, only when unbound, `AI_SDLC_FLOW_CONSOLE_UNBOUND=true`. It shows "no
+    bound repository" only on that explicit signal; an empty repository alone (an older chart) shows nothing.
+  - Connection records keep their write order: each insert's `at` is strictly after every recorded row's, under
+    the maintenance advisory lock every writer holds, so a clock step back never hides a newer record.
+
+### 6.8 Repository allowlist (#1757 S1, S2)
+
+The built-in default (the recorded home and the `ai-sdlc-eval-*` rule of its owner) always applies; an empty store
+means exactly that default. Beyond it, `repository rotate` admits only repositories of the operator allowlist,
+which only `repository allowlist` changes, one recorded revision at a time.
+
+- **Command (S2):** `./install.sh repository allowlist --config LOCAL.json` and
+  `./install.sh openshift repository allowlist --config FILE`, the shared base `tools/install_repository_allowlist.py`:
+  - `--add OWNER/NAME --project-manifest M [--grant-delivery] --reason TEXT (--plan | --confirm TOKEN)`. The name is
+    strict and lowercase, never a built-in reference (`project_install.REFERENCES`) and never already allowed by
+    the built-in default. `project_install.load(M, OWNER/NAME)` must accept the manifest; the entry pins its SHA-256
+    as loaded (before phase 0 fills the ruleset). The installed credentials' account must have write access to the
+    repository (`github_client.inspect` with the stored token) and the ambient `gh` must be that account; the
+    revision's actor is `gh:<login>`. `--grant-delivery` needs delivery configured and a `delivery` section in the
+    manifest; it records `{environment, optionsSHA256}` (the SHA-256 of the configured delivery options, path options
+    by file content). §6.9 describes how a rotation uses it. A second `--add` of a listed repository replaces its pin.
+  - `--remove OWNER/NAME --reason TEXT (--plan | --confirm TOKEN)`, never the repository the installation serves.
+  - `--show`: the recorded allowlist and the built-in default, read-only.
+  - It holds the rotation lock and is refused while a rotation is interrupted. The plan reads the head (revision
+    and digest) and the next document; its digest is the `--confirm` token. The change is one
+    `record-repository-allowlist` call compared and swapped on that head. A refusal without a reason class (a busy
+    maintenance lock) is retried up to 3 times after reading the head again: still the planned head, the same
+    record is sent; already the planned document at the planned revision, it was recorded (a lost answer); anything
+    else is `allowlist-changed`, with no second write (never recorded over, never rebased onto the new head, so a
+    concurrent `--remove` stands). A head that cannot be read again leaves the outcome unknown: check it with
+    `--show`. Home is `home_of`, as in `repository rotate`.
+- **Phase 0 consumption (S2):** when the source or the target is outside the built-in default, `plan()` reads
+  `inspect-repository-allowlist` through the migrator (read-only, as the quiescence probe does), validates the head
+  again (its digest is the SHA-256 of its canonical JSON) and binds its `clusterUID` to the live cluster. Named
+  refusals, each before any intent exists: `not-allowlisted`, `allowlist-manifest-differs`, `allowlist-unreadable`
+  (fail closed, including a migrator that predates the commands) and `allowlist-other-cluster`. Phases 0 and 3
+  refuse `allowlist-changed`; recording the planned document again restores the planned digest, and the rotation
+  resumes. A rotation between built-in repositories cannot be widened by the allowlist, so it neither reads nor
+  rechecks it (the plan records `allowlist: null`), as before #1757. `--restore` returns to the built-in home, so it
+  neither reads nor rechecks the allowlist either: a broken or changed allowlist never strands an installation away
+  from home.
+  `Rotation.allows_scope` admits the plan's entry.
+  Repositories are compared case-insensitively.
+- **Installer identity:** the command's cluster calls are the rotation's (the cluster UID, the authority ConfigMap,
+  the credential Secrets, the database Secret and Pod, and the database forward); `--confirm` runs in the installer
+  session on OpenShift, `--plan` and `--show` as the operator credential.
+
+- **Store:** migration `0098_repository_allowlist.sql` adds `repository_allowlist_revisions`, an append-only hash
+  chain. Each row is one whole allowlist document with these fields:
+  - `revision`: from 1, without gaps.
+  - `document`: canonical JSON, public, at most 32 KiB.
+  - `digest`: SHA-256 of the document bytes, checked by the database too.
+  - `previous_digest`: the head it replaced; 64 zeros for revision 1.
+  - `actor`: `gh:<login>`.
+  - `reason` and `at`.
+
+  It follows the 0092 pattern: only the maintenance identity reads or writes it, row security is forced, and
+  everything is revoked from PUBLIC. No component policy or grant exists. A trigger makes rows immutable, and a
+  second trigger admits an insert only as the next revision of the current head.
+- **Document** `ai-sdlc.repository-allowlist/v1`: `{clusterUID, entries, version}`, keys sorted, no whitespace
+  (`json.dumps(sort_keys=True, separators=(',', ':'))`).
+  - At most 64 entries, sorted by repository, no repository twice (case-insensitive).
+  - Each entry is `{delivery, manifestSHA256, repository}`. `repository` is an exact `owner/name`; wildcards are
+    refused. `delivery` is `null` or `{environment, optionsSHA256}`.
+  - A document must arrive in its canonical form byte for byte, so one document has exactly one digest.
+- **Migrator commands:** both read the database connection from private stdin.
+  - `record-repository-allowlist` takes `{databaseURL, documentJSON, previousDigest, actor, reason}`. It runs in one
+    maintenance transaction: it validates the whole chain, then compares and swaps on `previousDigest`. Fixed
+    refusals: `: stale-chain` (read the head again) and `: invalid-chain` (stop; nothing is appended).
+  - `inspect-repository-allowlist` takes `{databaseURL}` and is read-only. It reports the validated head
+    document, its digest and the newest 20 revisions. Fixed refusals: `: invalid-chain` and
+    `: maintenance-identity`.
+- **Threat model:** the store stops silent widening. An installer flag or an agent run cannot add a repository
+  without a recorded, attributed revision that changes the head digest. The chain gives tamper evidence, not
+  forgery resistance: an identity that can disable triggers (cluster-admin, the database owner) can rewrite
+  it. The actor, reason and time are attribution and are not covered by the digest. A database restore rolls
+  the allowlist back. Truncating the table would return the installation to the built-in default (a narrowing,
+  never a widening), and since migration 0100 a statement-level BEFORE TRUNCATE trigger refuses it for every
+  role, the owner included, unless the trigger is disabled first. A session with
+  `session_replication_role=replica` skips it too (the trigger fires only in origin mode). Setting that needs a
+  superuser (or an explicit grant of that setting), the same class of identity that can disable triggers, so an
+  install mode that runs the maintenance identity as a superuser stays within this threat model (#1765).
+- **Threat model of the command (S2):** an installer flag, configuration change or agent run cannot widen the
+  rotation allowlist: only a confirmed `repository allowlist` run records a revision, attributed to the gh account
+  verified to write the repository, and a rotation is bound to the head digest it was planned against. The ambient
+  gh check and the attribution are not authentication against an operator with that account or cluster-admin.
+  TRUNCATE is refused by the trigger of migration 0100 (the S1 carry-over), on this chain and on
+  `repository_connections`.
+- **Tests:** real-database tests are in `runtime/k8s/internal/store/repository_allowlist_test.go` (including the
+  TRUNCATE guards read on a freshly migrated database, before any fixture) and
+  `runtime/k8s/components/migrator/cmd/repository_allowlist_test.go`. The upgrade fence admits a source
+  without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_rotate.py` covers the command
+  (`AllowlistCommandTests`), the rotation's consumption, refusals and resume (`AllowlistRotationTests`), parity of
+  the front doors and the installer identity.
+
+### 6.9 Per-target delivery (#1757 S3)
+
+- **Rule:** a rotation to a target other than the recorded home keeps the configuration's delivery options only
+  when all three hold: the target's allowlist entry has a delivery grant whose environment is the live
+  environment, the target manifest has a `delivery` section, and `install_rotation.delivery_options_digest` of the
+  configuration (path options by file content) is the grant's `optionsSHA256`. The allowlist command records the
+  grant with the same function. Without a grant the variant, and so the plan, is exactly the pre-S3 one.
+- **Plan:** `deliveryGrant` is absent without a grant (the plan, and its `--confirm` token, are the pre-S3 ones),
+  else `{state, reason, environment, optionsSHA256}`. `state` is `kept`, or `not-applied` with the first condition
+  that failed (`environment-differs`, `no-delivery-section`, `options-differ`); delivery is then dropped as without
+  a grant. A variant that keeps delivery without a kept grant is refused ("never cross repositories without a
+  matching allowlist delivery grant").
+- **Installable scope:** a kept grant is refused with `delivery-scope-invalid` when the target's delivery section
+  cannot be installed with the kept options: the registry they select on this platform
+  (`delivery_registry.select`) and the environment namespace must be the ones the manifest names
+  (`project_install.delivery_scope`, which `install.py` would otherwise refuse in phase 4, after phase 3 re-scoped
+  the credentials). It is checked at the plan, before any intent, and at every grant check.
+- **The grant is the entry's, the entry the chain's:** the intent is local state, and anyone who can write the
+  state directory can recompute its `planDigest`. `deliveryGrant` only says the grant was applied: the grant used
+  is always `plan.allowlist.entry.delivery`, and a `deliveryGrant` that disagrees with it, names the home or
+  another repository is refused (`delivery-grant-differs`). Every allowlist recheck (and every grant check) reads
+  the database chain again and requires the planned entry, grant included, to be in the head document as recorded
+  (`allowlist-changed` otherwise), so a forged entry is refused at the next barrier.
+- **Shared namespace:** the target delivers in the environment namespace, where other repositories' production
+  runs. A kept grant is refused with `delivery-collision` when any target delivery module (every module, not the
+  first) names a module (its image repository is `registry/<name>`), a Deployment, or a NodePort that one of these
+  uses:
+  - the installed (departing) manifest;
+  - the recorded home binding's manifest;
+  - the validated manifest of every finished rotation that kept a grant (A to B granted, B to home, home to C: B's
+    production still runs), its digest verified. Phase 0 writes each validated manifest to a path named by its
+    digest, so a later rotation to the same target never overwrites an earlier one.
+
+  While a rotation from the home runs (a resume after the installer applied the target), the home binding is the
+  one that rotation's snapshot recorded. A record that cannot be verified, and an archived file that is not a
+  rotation record, is refused rather than skipped. Abandoned rotations are archived apart and
+  installed nothing, so they are not in the set. The target's own earlier deliveries are not collisions.
+- **Barriers:** the grant is verified again (options digest, entry in the chain, collisions):
+  - in phase 0 before it writes anything;
+  - on every resume before the next phase;
+  - before phase 3 re-scopes the credentials;
+  - before phase 4 runs the installer, which reads the option files then.
+
+  An option file that cannot be read is refused (`delivery-grant-differs`), never passed. The allowlist head itself
+  is rechecked as in S2 (`allowlist-changed`).
+- **Installer gate:** `install.py local --delivery` for a repository other than the recorded home is admitted only
+  under a kept grant:
+  - under `--rotation-intent`, the intent's;
+  - in a plain run, the newest finished rotation's when it left the cluster serving that repository.
+
+  Without one it is refused (`delivery-not-granted`), and so it is when the home record is missing although a
+  rotation ran, or names another home than the archived rotations. The offline half (the grant is the entry's, the
+  run's options digest is the grant's) runs in `local_gate`, the point of the writing, unbound and
+  other-repository gates: before any change to the cluster or to the installation state. Argument validation,
+  pinned tool downloads into the tool cache and the configured model probe run before it, as for those gates. The
+  cluster half (the entry is in the chain, no collision) runs once the cluster is known, before any apply. An
+  explicit `--delivery-images` pin is read once: the digest Helm applies and the bytes both halves hash against
+  the grant are the same read. `configure_identities` also refuses a delivery
+  station without a kept grant (`Rotation.allows_delivery`), before any identity write.
+- **Threat model:**
+  - *What the grant answers:* "the home's delivery settings are safe to reuse for this exact target in this
+    environment". Only a confirmed, attributed allowlist revision in the database chain records it, pinned to the
+    options digest, so an edited approval setting, registry, push Secret name or explicit images file stops
+    applying it. The digest covers the push Secret's name, not its contents: replacing the Secret's data under the
+    same name keeps the grant applying.
+  - *Prevented:* a forged or edited intent or history record granting delivery, at the next barrier or installer
+    gate. A plain installer run configuring delivery for a non-home repository without a still-recorded matching
+    grant. Delivery under changed or unreadable option files. A granted target naming a module, Deployment or
+    NodePort that any production known to be in the namespace uses.
+  - *Not prevented:* the grant is not a second production. The target shares the namespace and the registry push
+    credential the operator granted. Collisions are checked against the productions this installation's records
+    know of; a workload created in the namespace outside the installer is not seen. Someone who can write the
+    database chain (the migrator role) can record a grant, as with any allowlist entry. The implicit
+    `delivery-images.json` beside the image lock, used on both platforms when no explicit pin is configured
+    (`--delivery-images`, OpenShift `install.deliveryImages`), is installation-scoped and not in the digest; only an
+    explicit pin's contents are.
+- **Tests:** `tools/test_install_delivery_grant.py` covers:
+  - the plan, the refusals and their positive twins;
+  - the forged intent and forged history (refused on resume, at the chain and at the installer gate);
+  - the plain installer run after an ungranted and a granted rotation;
+  - the barriers' order (no credential moved, installer not run) and the installer gate's order (`local_gate`
+    before any change to the cluster or the installation state, the cluster half before any apply);
+  - the collision history (strict, immutable, readable while a rotation from the home runs), module names and
+    every module;
+  - the installable scope, and a missing or edited home record;
+  - option file contents, unreadable files, and the gate hashing the bytes the installer read;
+  - the shared digest.
 
 ---
+
+### 6.10 Repository connect: the database fencing token (#1757 S7a)
+
+S7 (design comments v1 to v5 on #1757) adds `repository connect`, the one way out of the unbound state. S7a is
+its database half; the installer command is S7c.
+
+- **Token (migration 0101, `repository_connect_plans`):** one row per connect plan: its digest, the parked
+  (source) repository, the target, `restore` (exactly when source and target are the same repository), the id
+  of the unbound connection row it starts from, its state (`active`, `aborted`, `connected`), the id of the
+  connected row it recorded, actor `repository-connect`, and a reason naming the target and the plan digest's
+  prefix. Only the maintenance identity writes it, inside `maintenanceTx`; row security is forced with no
+  component policy and no PUBLIC grant. A row trigger allows exactly: insert as `active`, naming an `unbound`
+  connection row of its source, then one move from `active` to `aborted` or `connected` that changes nothing
+  else but the connection id and update time (`connected` requires the connection id of a `connected` row that
+  carries the plan's reason). Delete and TRUNCATE are refused for every role, the owner included,
+  and at most one plan is `active` (a partial unique index). The ids carry no foreign key, so the TRUNCATE guard
+  of `repository_connections` (0100) stays reachable.
+- **Writers (store):**
+  - `RegisterConnectPlan` (the connect's mark phase, before its cluster marker): admitted only when the newest
+    connected-or-unbound row is `unbound` and names the source (case-insensitively), and no other plan is
+    active. It records that row's id. A resume of the same plan is idempotent while that row is still the newest;
+    an aborted or connected plan never registers again.
+  - `AbortConnectPlan` (rollback, abandon, clear-marker): moves the active plan to `aborted`, deciding from what
+    its own transaction reads. An aborted plan is returned unchanged; a connected one is refused (forward only).
+    An active plan whose unbound row is no longer the newest (a database restored from a backup, E14) is aborted
+    too: it can never record, so aborting only narrows, and it would otherwise hold the one active slot forever.
+  - `ConnectRepository`: the only writer of a connected row while unbound. In one transaction it requires the
+    plan `active` and its unbound row still the newest; the target to be the plan's; for a restore, the frozen
+    policy revision, project and intake digests to be the parked row's; and the target to be admitted: an entry
+    of the validated allowlist head must pin the request's reviewed manifest digest (`manifestSHA256`, the
+    installer's `manifest_digest` of the project manifest as reviewed, before its merge rule is filled; S7c: the
+    compiled project digest the policy binds is a different value and is never compared with an entry). With no head entry: a
+    repository an entry of **any** revision of the chain once named is refused (`revoked`: a removal is sticky);
+    otherwise the parked repository restored is admitted (its binding was checked), and a `--to` target only
+    when it is a built-in evaluation repository (`OWNER/ai-sdlc-eval-*`) the installation served before. The
+    store does not know the home repository (the installer records it locally), so it does not check the
+    evaluation repository's owner, and a home target other than the parked one needs an allowlist entry. It
+    then writes the
+    connected row and moves the plan to `connected`, naming it. A retry of a connected plan with the same binding
+    returns its row (recovered).
+  - `RecordRepositoryConnection` (the rotation's record) is refused while the installation is unbound
+    (`ErrRepositoryUnbound`).
+  - `InspectConnectPlan` reads the plan, the active plan and the newest connected-or-unbound row in one read-only
+    maintenance snapshot: the connect's barrier before every effectful phase (design v5 V1). The newest row
+    carries its binding (authority revision, project and intake digests), so the connect's content check (V2)
+    compares the live installation with the same snapshot.
+- **Why it closes the split brain:** a connect that passed its barrier and stalled cannot record after a recovery
+  aborted its plan (`plan-aborted`), and a recovery cannot abort a plan that already recorded (`plan-connected`).
+  Both decisions run under the maintenance advisory lock, so whichever commits first wins. The cluster marker the
+  connect writes (S7c) is advisory only.
+- **Migrator operations:** `register-connect-plan`, `abort-connect-plan`, `inspect-connect-plan`,
+  `connect-repository`, `policy-revision` and `binding-digests` (docs/operations/merge-controller.md). `connect-repository` derives
+  every digest itself from the frozen and unfrozen policies and the intake configuration, and refuses a pair that
+  is not one policy frozen and unfrozen (generic JSON objects, every key but `freeze` equal). `policy-revision`
+  returns Go's `Policy.Revision()` (which covers `freeze`), and `binding-digests` also Go's
+  `intake.Config.Digest()` of an intake configuration, so the installer never re-implements either.
+- **Configuration upgrades** may apply 0101 to a source missing it (`store.ConnectPlanMigrations`, with its
+  reviewed argument in `upgrade_fence.go`).
+- Tests: `internal/store/repository_connect_plans_test.go` (lifecycle, every refusal with its admitted twin, the
+  abort/record race in both orders and concurrently, the table guards) and
+  `components/migrator/cmd/repository_connect_test.go`.
+
+### 6.11 Repository connect: the installer command (#1757 S7c)
+
+`./install.sh repository connect --config LOCAL.json` (and `./install.sh openshift repository connect --config
+FILE`, the same base and installer session) serves a repository again from an unbound installation
+(`tools/install_repository_connect.py`).
+
+- **Forms:** `--to OWNER/NAME --project-manifest FILE` (another repository: allowlisted with this reviewed
+  manifest, or a built-in evaluation repository the database records served before) or `--restore` (the
+  parked repository, byte for byte), each with `--plan` (read-only; prints the plan and its `--confirm` token)
+  or `--confirm TOKEN [--resume]`. Recovery: `--abandon`, `--rollback`, `--recover`, `--clear-marker`, each with
+  `--confirm`; `--rollback-candidates` is read-only. Publication and merge need `-- --github-auth gh-cli`, as
+  for a rotation.
+- **Plan (read-only):** refused on konflux, with a build bundle and outside the verification profile. The
+  installation must be unbound on every layer (local served record, the authority ConfigMap's
+  `binding-state`, the database's newest connected-or-unbound row, `unbound` on the parked repository), and the
+  parked binding must equal that row by content: Go's revision of the live frozen policy, the intake digest
+  (`binding-digests`) and the project digest. `--to` the parked repository is refused (`parked-repository`:
+  use `--restore`); `--to` the home is refused while its home binding is recorded (`home-binding-recorded`:
+  restore first, then `repository rotate --restore`). A marker on the cluster refuses (`connect-in-progress`).
+  Then the allowlist, delivery grant, credentials' account, source reader and the render pin.
+- **Attempt:** the plan names an `attempt`, the first from 0 whose token the database does not hold closed
+  (aborted or connected), and its digest covers it. The plan's inputs can repeat after a closed attempt (an
+  `--abandon` at mark, a `--clear-marker`, or a later disconnect parking the same binding), and the store never
+  registers a digest again, so the same inputs then plan the next attempt. Nothing registers between `--plan`
+  and `--confirm`, so both compute the same one; a closed token is never replayed.
+- **Home binding:** only a rotation's record selects the home binding (`record_kind`); a disconnect's or a
+  connect's record never does, and an unknown operation refuses. A disconnect writes its snapshot to
+  `BINDINGS/disconnects/<repository>.<plan16>.json`, never over `BINDINGS/<home>.json`.
+- **Render pin (design v4 2.5, v5 N-a/N-b):** the live release runs the checkout's image lock; a recorded
+  `installer.chartTreeSHA` (written by every install since S7c over the chart directory and the committed value
+  files) equals the checkout's; `helm template` of the live values equals `helm get manifest` once normalized
+  (documents sorted, `# Source:` comments dropped, the migrator Job's revision-named name set to the live
+  revision: nothing else); `--to`: the chart tree equals the lock commit's and is clean in the checkout;
+  `--restore`: the revision before the trailing unbound revisions renders equal too (Helm history is kept to
+  `--history-max 50`; a pruned one is `runtime-unverifiable`). The database's applied migrations must be the
+  release migrator's whole catalog (`describe-migrations`, `inspect-upgrade-migrations`). Differences are
+  `runtime-differs` (the first 20 named), missing evidence `runtime-unverifiable`.
+- **Phases:** validate, snapshot (the unbound values and parked documents, locally under
+  `BINDINGS/connects/`), mark (`register-connect-plan`, then the create-only marker
+  `ai-sdlc.io/connect-plan`, `connect-target`, `connect-heartbeat` at the resourceVersion just read; a
+  background heartbeat refreshes it every 60 s), credentials (`--to` re-scopes them from the parked repository
+  to the target; `--restore` verifies them), identities and upgrade (the installer under `--rotation-intent`: the
+  policy stays frozen, intake paused, and the installer runs the barrier before any apply and before the Helm
+  upgrade), record (`connect-repository` with the reviewed manifest digest; forward only from here), verify
+  (unfreeze and roll out, resume intake, then remove `binding-state` and the marker last, confirmed). Verify
+  saves its step after each; a crash after the removal and before its save resumes (the layer check admits the
+  removed annotations at step 2 only when the token is connected with the intent's connection id and that row
+  is the newest served one) and redoes the idempotent removal.
+- **Barriers (V1):** before mark's marker, credentials, identities, upgrade and record, the token is read again
+  (`inspect-connect-plan`): it must be this plan's, active (record also admits connected: a retry) with its
+  unbound row still the newest, the marker this plan's and the pin unchanged. Every resume also checks each
+  layer against the phase (`EXPECTATIONS`).
+- **Recovery:**
+  - `--abandon`: an intent stopped at validate, snapshot or mark (its token aborted, its marker removed), or one
+    whose token a recovery aborted once the runtime is verified parked by content (V2).
+  - `--rollback`: an intent past mark whose token is not connected: the snapshot's values applied (the same
+    pinned chart), scaled down, the credentials re-scoped to the parked repository, the token aborted, the marker
+    removed (`binding-state` stays).
+  - `--recover --confirm D` (intent lost): token D connected and its row the newest, by `repository-connect`
+    with D's reason; the allowlist, delivery grant, credentials, render pin and the live policy's Go revision are
+    checked, then verify's steps run. The recovery archives the connect as a finished one
+    (`HISTORY/<digest>.json`, phase done, the allowlist head entry), so delivery after it reads it as after a
+    connect that finished: the grant is kept only for a non-home target whose entry grants delivery for the live
+    policy's environment while the release delivers, and the installed manifest is recorded under its digest
+    for the delivery collision history.
+  - `--clear-marker --confirm D` (intent lost, token active or aborted, the database still unbound on its
+    source): the marker and the ConfigMap's resourceVersion must stay unchanged for 600 s on this machine's
+    monotonic clock (`connect-live` otherwise), then V2: Go's policy revision, the intake digest and the project
+    digest equal the row's, the images are the checkout lock's, the migrations the catalog, and the runtime is
+    scaled down and frozen, else `runtime-not-parked` (the marker stays). Then the credentials go back to the
+    parked repository, the token is aborted and the marker removed.
+  - **The S7b residual (manual):** an intent lost after the installer upgraded the runtime, with the token still
+    active, cannot be cleared (V2 refuses: the runtime is bound). List the revisions that bind to the parked
+    row with `--rollback-candidates`, `helm rollback ai-sdlc <revision> -n ai-sdlc-runtime` to one that binds,
+    wait for the scale-down, then `--clear-marker --confirm D`.
+- **Layer agreement** (the store refusing while the layers disagree beyond what the plan checks) is deferred to
+  #1790.
+- **Allowlist interplay:** `repository allowlist --remove` refuses a repository a running or interrupted connect
+  targets.
+- Tests: `tools/test_install_repository_connect.py` (on the rotation tests' stubbed tools).
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
 

@@ -520,8 +520,8 @@ func (db *DB) BeginStopFeedback(ctx context.Context, repository string) (StopFee
 	return f, true, nil
 }
 
-// StopFeedbackLive is the write fence: the row is still in intent and still
-// current. The sender checks it immediately before the forge call.
+// StopFeedbackLive is the write fence: the row is still in intent, started
+// within its send bound (feedbackSendable) and still current. The sender checks it immediately before the forge call.
 func (db *DB) StopFeedbackLive(ctx context.Context, f StopFeedback) (bool, error) {
 	if !f.valid() {
 		return false, ErrStopFeedback
@@ -533,7 +533,7 @@ func (db *DB) StopFeedbackLive(ctx context.Context, f StopFeedback) (bool, error
 	}
 	var live bool
 	if err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stop_feedback f
- WHERE f.repository=$1 AND f.issue_number=$2 AND f.work_item_uuid=$3 AND f.state='intent' AND `+stopFeedbackCurrent+`)`, f.Repository, f.IssueNumber, f.WorkItem).Scan(&live); err != nil {
+ WHERE f.repository=$1 AND f.issue_number=$2 AND f.work_item_uuid=$3 AND f.state='intent' AND `+feedbackSendable("f.started_at", StopFeedbackIntentAge)+` AND `+stopFeedbackCurrent+`)`, f.Repository, f.IssueNumber, f.WorkItem).Scan(&live); err != nil {
 		return false, ErrStopFeedback
 	}
 	return live, nil
@@ -542,7 +542,9 @@ func (db *DB) StopFeedbackLive(ctx context.Context, f StopFeedback) (bool, error
 // ReleaseStopFeedback returns an intent to pending when its write fence could
 // not be evaluated (a journal read failed), so no forge call happened: the
 // next step retries it under the same fence, and an intent that is never
-// released still ages to uncertain, never to a second send.
+// released still ages to uncertain, never to a second send. An intent past
+// its send bound (feedbackSendable) is not released: repository quiescence
+// may already have stopped counting it, so it only ages to uncertain.
 func (db *DB) ReleaseStopFeedback(ctx context.Context, f StopFeedback) error {
 	if !f.valid() {
 		return ErrStopFeedback
@@ -553,7 +555,7 @@ func (db *DB) ReleaseStopFeedback(ctx context.Context, f StopFeedback) error {
 		return ErrStopFeedback
 	}
 	result, err := db.Pool.ExecContext(ctx, `UPDATE stop_feedback SET state='pending',started_at=NULL
- WHERE repository=$1 AND issue_number=$2 AND work_item_uuid=$3 AND state='intent'`, f.Repository, f.IssueNumber, f.WorkItem)
+ WHERE repository=$1 AND issue_number=$2 AND work_item_uuid=$3 AND state='intent' AND `+feedbackSendable("started_at", StopFeedbackIntentAge), f.Repository, f.IssueNumber, f.WorkItem)
 	if err != nil {
 		return ErrStopFeedback
 	}

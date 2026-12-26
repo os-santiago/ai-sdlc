@@ -628,12 +628,13 @@ def control_plane_address(kubectl, cluster, runner=None):
                      + cluster + '-control-plane; pass --production-url explicitly')
 
 
-def delivery_images(path, lock):
+def delivery_images(path, lock, data=None):
     """Read the reviewed delivery controller image pin written by
     install_images.py --include-delivery, from the same signed main run as
-    the installation's image lock."""
+    the installation's image lock. data, when given, are the pin's bytes
+    already read (the delivery gate hashes the same bytes)."""
     try:
-        document = json.loads(Path(path).read_text())
+        document = json.loads(data if data is not None else Path(path).read_text())
     except (OSError, ValueError):
         raise ValueError('Delivery needs delivery-images.json beside the image lock (tools/install_images.py --include-delivery) or --delivery-images') from None
     if (not isinstance(document, dict) or set(document) != {'version', 'revision', 'digest'}
@@ -826,6 +827,15 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
     if len(set(passwords.values())) != len(passwords):
         raise ValueError('Component database credentials must be distinct')
     current_policy = api.read_resource(kubectl, 'configmap', 'ai-sdlc-authority')
+    # The in-cluster unbound gate again (#1757 S5), on the read the
+    # identities are configured from: only a connect serves from unbound.
+    import install_repository_rotate
+    install_repository_rotate.refuse_unbound_cluster(current_policy, rotation)
+    # A rotation configures delivery for a non-home target only under the
+    # allowlist delivery grant its plan kept (#1757 S3).
+    if rotation is not None and not rotation.allows_delivery(delivery_namespace):
+        raise ValueError('The rotation\'s plan keeps no delivery grant for ' + repository + '; delivery never crosses '
+                         'repositories without one')
     if current_policy is not None:
         if current_policy.get('metadata', {}).get('annotations', {}).get('ai-sdlc.io/cluster-uid') != cluster_uid:
             raise ValueError('Authority policy ownership does not match this installation')
@@ -1045,6 +1055,13 @@ COMMAND_EFFECTS = {
     'sandbox': WRITES,
 }
 
+# The WRITES commands that still run while the installation is unbound
+# (#1757 S5, install_repository_rotate.refuse_unbound): they never serve a
+# repository again. Every other WRITES command is refused while unbound, and
+# every READS command runs; openshift down and bridge-sync are the openshift
+# front door's, runtime-upgrade status its read-only subcommands.
+UNBOUND_SAFE = frozenset({'uninstall', 'openshift down', 'openshift bridge-sync', 'runtime-upgrade status'})
+
 
 def _main(argv, stack):
     selected = sys.argv[1:] if argv is None else argv
@@ -1053,7 +1070,7 @@ def _main(argv, stack):
         # required --cluster; the argparse ones are gated once their
         # configuration is resolved (local_gate below).
         import install_repository_rotate
-        install_repository_rotate.front_gate(selected[1:], stack)
+        install_repository_rotate.front_gate(selected[1:], stack, selected[0])
     if selected and selected[0] == 'runtime-upgrade':
         import runtime_upgrade_pause
         return runtime_upgrade_pause.main(selected[1:])
@@ -1594,12 +1611,22 @@ def _main(argv, stack):
     # A local install needs the reviewed console pin before any effect; a plan
     # renders without it when it is not there yet.
     delivery_digest = None
+    # An explicit pin is read once: its digest reaches Helm and its bytes
+    # are what the delivery gate (#1757 S3) checks against the grant.
+    delivery_contents = None
     if delivery:
         pin = args.delivery_images or Path(args.images).with_name('delivery-images.json')
+        pin_bytes = None
+        if args.delivery_images is not None:
+            try:
+                pin_bytes = Path(args.delivery_images).read_bytes()
+            except OSError:
+                pin_bytes = None  # delivery_images refuses it
+            delivery_contents = {'--delivery-images': pin_bytes}
         # As for the console: only an absent default pin is tolerated, and
         # only by plan.
         if args.command == 'local' or args.delivery_images is not None or pin.exists():
-            delivery_digest = delivery_images(pin, image_lock(args.images))
+            delivery_digest = delivery_images(pin, image_lock(args.images), pin_bytes)
     console_digest = None
     if args.flow_console:
         pin = args.console_images or Path(args.images).with_name('console-images.json')
@@ -1811,7 +1838,7 @@ def _main(argv, stack):
     # Before any effect: a plain local run is refused while a repository
     # rotation is interrupted, and --rotation-intent binds this run to it.
     import install_repository_rotate
-    rotation = install_repository_rotate.local_gate(state, args, stack)
+    rotation = install_repository_rotate.local_gate(state, args, stack, delivery_contents)
     if args.platform != 'openshift':
         openshift_install.refuse_other_platform(state)
     provider = args.provider
@@ -1896,6 +1923,27 @@ def _main(argv, stack):
             konflux_runtime_install.verify_cluster(run, kubectl, state, args.cluster, provider, cluster_uid)
         else:
             check_ownership(marker, args.cluster, provider, cluster_uid)
+
+    # The in-cluster layer of the unbound gate (#1757 S5), before any apply:
+    # the authority ConfigMap of an unbound installation refuses every
+    # changing run but a connect's (rotation), even when the local served
+    # record (local_gate) is lost. configure_identities checks it again.
+    if COMMAND_EFFECTS.get(args.command) == WRITES:
+        install_repository_rotate.refuse_unbound_cluster(read_resource(kubectl, 'configmap', 'ai-sdlc-authority'),
+                                                         rotation)
+        reader = SimpleNamespace(
+            state=state, run=run, kubectl=kubectl, provider=provider,
+            helm=[binaries['helm'], '--kubeconfig', str(kubeconfig), '--kube-context', kube_context],
+            database=install_repository_rotate.database(kubectl))
+        if rotation is not None:
+            # A repository connect's barrier (#1757 S7c V1): its cluster
+            # marker and database token, before any apply.
+            rotation.barrier(reader, 'identities')
+        # The delivery gate's cluster half (#1757 S3), before any apply: a
+        # non-home repository's delivery rests on its allowlist entry as the
+        # database chain records it, and on no collision in the shared
+        # namespace (its offline half ran in local_gate).
+        install_repository_rotate.delivery_gate(state, args, rotation, reader, cluster_uid, delivery_contents)
 
     # The derived production link, read on every install once the cluster is
     # known to be ours: the address changes when the cluster is recreated,
@@ -2012,7 +2060,7 @@ def _main(argv, stack):
             served = json.loads(authority.get('data', {}).get('policy.json', '{}')).get('repository')
         except ValueError:
             served = None
-        print(json.dumps({'repository': install_repository_rotate.binding_summary(state, served)}, indent=2))
+        print(json.dumps({'repository': install_repository_rotate.binding_summary(state, served, authority)}, indent=2))
         if args.tekton_ci:
             observation = (tekton_ci_install.observe_openshift(run, kubectl) if openshift
                            else tekton_ci_install.observe(run, kubectl))
@@ -2150,7 +2198,7 @@ def _main(argv, stack):
         execution_values['merge']['configJSON'] = json.dumps(native_policy, sort_keys=True)
     public_values = configure_identities(kubectl, provider, image_lock(args.images),
                                          cluster_uid, args.repository, args.environment,
-                                         freeze=args.profile == 'maintenance', candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
+                                         freeze=(args.profile == 'maintenance' if rotation is None else rotation.policy_freeze(args.profile == 'maintenance')), candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
                                          project_manifest=project_manifest, flow_console=bool(args.flow_console),
                                          # CI-failure repair derives its round through the same
                                          # repair-external-review grant (docs/operations/ci-failure-repair.md).
@@ -2261,6 +2309,10 @@ def _main(argv, stack):
         # The chart renders the controller's Role and RoleBinding in the
         # delivery namespace; on a fresh cluster nothing else has created it.
         ensure_production_namespace(kubectl, delivery['namespace'])
+    # The chart and value files this run renders, by content (#1757 S7c
+    # N-a): stored, never rendered, so a later repository connect can pin
+    # the chart the release was installed with.
+    public_values['installer'] = {'chartTreeSHA': chart_tree_sha(args.platform, args.profile)}
     if rotation is not None:
         # Intake stays paused until the rotation verifies the new revision;
         # a restore admits only the recorded home binding (#1644).
@@ -2276,7 +2328,10 @@ def _main(argv, stack):
                  '--namespace', NAMESPACE, *chart_value_files(args.platform, args.profile, args.images),
                  # Poll readiness during recovery rather than failing immediately
                  # on a Deployment's stale ProgressDeadlineExceeded condition.
-                 '-f', values.name, '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
+                 '-f', values.name, '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout,
+                 # An explicit bound (#1757 S7c N-b): a revision a later
+                 # connect or rollback needs is pruned only past it.
+                 '--history-max', str(HELM_HISTORY_MAX)])
     with explained_rollout(kubectl):
         run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
                        '--timeout', args.timeout])
@@ -2642,6 +2697,29 @@ def chart_value_files(platform, profile, images):
     installed with either form re-renders identically (#1597 step 4)."""
     return ['-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (profile + '.json'),
             '-f', platform_overlay(platform), '-f', images]
+
+
+# The Helm release history the installer keeps (#1757 S7c N-b).
+HELM_HISTORY_MAX = 50
+
+
+def chart_tree_files(platform, profile):
+    """The files a runtime render reads besides the image lock and the
+    generated values: the chart directory and the committed value files
+    (chart_value_files), as paths relative to the checkout."""
+    files = sorted(path for path in CHART.rglob('*') if path.is_file())
+    files += [LOCAL / 'values.yaml', LOCAL / 'profiles' / (profile + '.json'), platform_overlay(platform)]
+    return [path.relative_to(ROOT) for path in files]
+
+
+def chart_tree_sha(platform, profile):
+    """The SHA-256 over the chart directory and the committed value files a
+    render of platform and profile reads: every relative path with the
+    SHA-256 of its content, in order (installer.chartTreeSHA, #1757 S7c)."""
+    entries = []
+    for relative in chart_tree_files(platform, profile):
+        entries.append(str(relative) + '\0' + digest((ROOT / relative).read_bytes()) + '\n')
+    return digest(''.join(entries).encode())
 
 
 def generated_values(platform, values):

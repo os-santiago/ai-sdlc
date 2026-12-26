@@ -877,8 +877,31 @@ def refuse_interrupted_rotation(plan):
                        'rotate --resume before running the evaluation' % (plan['config']['cluster']['name'], intent))
 
 
+# The installer's served repository record (tools/install_repository_rotate.py
+# SERVED, v2 since #1757 S5): state 'unbound' while the installation serves
+# no repository.
+SERVED_RECORD = 'repository-served.json'
+
+
+def refuse_unbound_installation(plan, phase):
+    """The install phase (cluster) would serve a repository again: refused
+    while this cluster's installation is unbound (#1757 S5), whose way out
+    is ./install.sh repository connect. A record of another cluster (a
+    recreated one, another ownership UID) is stale and ignored, as the
+    installer ignores it."""
+    if phase['name'] != 'cluster':
+        return
+    record = read_json(Path(plan['stateRoot']) / plan['config']['cluster']['name'] / SERVED_RECORD, None)
+    if (isinstance(record, dict) and record.get('state') == 'unbound' and record.get('clusterUID')
+            and record.get('clusterUID') == cluster_uid(plan)):
+        raise KitError('the installation of cluster %s is unbound (parked on %s); connect it first with ./install.sh '
+                       'repository connect --to OWNER/NAME --project-manifest F (or --restore) before running the '
+                       'evaluation' % (plan['config']['cluster']['name'], record.get('repository')))
+
+
 def run_phase(plan, phase, index, state, timeline, ansible, out, environ, confirm):
     refuse_interrupted_rotation(plan)
+    refuse_unbound_installation(plan, phase)
     output, key = Path(plan['output']), phase['key']
     write_json(phase['varsFile'], phase_variables(plan, phase, state, confirm))
     uid_before = cluster_uid(plan) if phase['name'] == 'cluster' else None

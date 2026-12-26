@@ -37,6 +37,13 @@ UPSTREAM_OVERHEAD_BYTES = 16 * 1024
 MAX_UPSTREAM_REQUEST_BYTES = MAX_REQUEST_BYTES + UPSTREAM_OVERHEAD_BYTES
 MAX_RESPONSE_BYTES = 256 * 1024
 READ_SECONDS = 3
+# The bounded reasons a completion request is refused before it is handed to
+# the backend (Handler.refused): an unauthenticated caller, an unknown path,
+# a malformed or oversized request (including one whose body did not arrive
+# within READ_SECONDS), an unexpected server failure, a gateway still
+# benchmarking, a busy single model slot, and a request the installation's
+# tool allowlist refuses.
+REFUSAL_REASONS = ("unauthorized", "unknown-endpoint", "invalid-request", "gateway-error", "benchmarking", "busy", "tool-allowlist")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\Z")
 
 
@@ -258,9 +265,20 @@ def complete(request):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
+    # Set once a request is handed to the completion backend; a request
+    # answered before then was refused by this server (``refused``).
+    forwarded = False
+
     def complete_request(self, request):
         # Resolved per call; alternative backends override this method.
+        self.forwarded = True
         return complete(request)
+
+    def refused(self, reason):
+        """Fixed headers for a completion request refused before it was
+        handed to the backend, by a bounded ``reason``; a subclass (the model
+        gateway) also logs the refusal. Never error text."""
+        return {}
 
     def handle_one_request(self):
         # Socket inactivity alone does not bound a slow stream of headers/body.
@@ -270,6 +288,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        self.request_started = time.monotonic()
         self.read_deadline = threading.Timer(READ_SECONDS, abort)
         self.read_deadline.daemon = True
         self.read_deadline.start()
@@ -309,14 +328,15 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200 if self.path == "/healthz" else 404, {"status": "ok"})
 
     def do_POST(self):
+        self.forwarded = False
         token = os.environ.get("CODEX_WRAPPER_TOKEN", "")
         if (len(token) < 32 or len(self.headers.get_all("Authorization", [])) != 1
                 or not hmac.compare_digest(self.headers.get("Authorization", "").encode("utf-8"),
                                            ("Bearer " + token).encode("utf-8"))):
-            self.reply(401, {"error": {"message": "authentication required"}})
+            self.reply(401, {"error": {"message": "authentication required"}}, self.refused("unauthorized"))
             return
         if self.path != "/v1/chat/completions":
-            self.reply(404, {"error": {"message": "unknown endpoint"}})
+            self.reply(404, {"error": {"message": "unknown endpoint"}}, self.refused("unknown-endpoint"))
             return
         try:
             if (self.headers.get("Transfer-Encoding") is not None
@@ -361,10 +381,19 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
         except UpstreamRequestTooLarge:
             self.reply(413, {"error": {"message": "upstream request too large"}})
-        except (ValueError, KeyError, TypeError, RecursionError):
-            self.reply(400, {"error": {"message": "invalid completion request or response"}})
+        except (ValueError, KeyError, TypeError, RecursionError) as error:
+            self.reply(400, {"error": {"message": "invalid completion request or response"}},
+                       None if self.forwarded else self.refused(self.refusal_reason(error, "invalid-request")))
         except Exception as error:
-            self.reply(502, {"error": {"message": "completion backend unavailable"}}, self.failure_headers(error))
+            self.reply(502, {"error": {"message": "completion backend unavailable"}},
+                       self.failure_headers(error) if self.forwarded else self.refused(self.refusal_reason(error, "gateway-error")))
+
+    def refusal_reason(self, error, default):
+        """The bounded reason of a request refused before the backend: the
+        refusing step's own (``error.refusal``, a fixed name), else
+        ``default``."""
+        reason = getattr(error, "refusal", None)
+        return reason if reason in REFUSAL_REASONS else default
 
     def failure_headers(self, error):
         """Fixed headers that name why a completion failed, for the caller; a

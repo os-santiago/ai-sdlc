@@ -235,22 +235,26 @@ func Render(row store.StopFeedback, outcome store.StopFeedbackOutcome) (string, 
 	return render(row.Stop, identity, line)
 }
 
-// modelStopCauses names the model provider as a generation or review stop's
-// cause, in fixed words, for each model call stop that the provider caused
-// (store.ModelStops, issues #1634 and #1650). A "deadline" stop (the call's own time
-// left no room to dispatch it) is not the provider's and is not named.
+// modelStopCauses names a generation or review stop's model call cause, in
+// fixed words (store.ModelStops, issues #1634 and #1650): the model
+// provider for each stop the provider caused, and the installation's model
+// gateway for a call the provider never saw ("gateway", issue #1747; a
+// generation stop only). A "deadline" stop (the call's own time left no room
+// to dispatch it) is not named.
 var modelStopCauses = map[string]string{
 	"provider-rate-limited": "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) for longer than the installation's retry window, while time and steps were still left (`model-provider-rate-limited`). " +
 		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider's rate limits or quota, or to widen the model gateway's retry window.",
 	"provider": "Cause: a model call to the model provider failed or did not answer in time (`model-provider`). " +
 		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider.",
+	"gateway": "Cause: a model call did not reach the model provider: the installation's model gateway refused it before forwarding it, or could not be reached (`model-gateway`). " +
+		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the worker's model gateway.",
 	"provider-request-too-large": "Cause: the model provider could not take one of this attempt's model call requests, even with earlier tool results shortened (`model-provider-request-too-large`). " +
 		"Splitting the issue into smaller issues may help; the installation's operator can check the provider's request limit.",
 }
 
 // ModelStopLine renders a generation or review stop's model call stop as one
-// fixed line naming the model provider, or "" when the stop is not the
-// provider's or is outside the closed set.
+// fixed line naming its cause, or "" for a deadline stop or a value outside
+// the closed set.
 func ModelStopLine(stop string) string { return modelStopCauses[stop] }
 
 // flowIdentity names the stopped lane from journal values only.
@@ -332,6 +336,36 @@ func render(stop, identity, outcome string) (string, error) {
 	b.WriteString("To try again, edit the issue if needed, then remove the trigger label, wait about 30 seconds and add it again (a maintainer the installation authorizes must apply it). ")
 	b.WriteString("The stops are described in " + DocsURL + ".\n\n")
 	b.WriteString("<sub>Posted once for this attempt by ai-sdlc stop feedback. It contains no generated content.</sub>\n")
+	if b.Len() > admissionfeedback.MaxBody {
+		return "", ErrFeedback
+	}
+	return b.String(), nil
+}
+
+// NoteDocsURL describes the note that supersedes a stop comment.
+const NoteDocsURL = "https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/admission-feedback.md#superseded-stop-comments"
+
+// RenderNote renders the note that supersedes the issue's current stop
+// comment once a later attempt of the issue opened a pull request (issue
+// #1744): fixed text, the superseded stop's name and flow identity, and the
+// pull request number, all journal values. It never asks for a retry, and
+// it names itself the issue's current status, so the stop comment above it
+// no longer reads as current. The output is a pure function of the note.
+func RenderNote(n store.StopFeedbackNote) (string, error) {
+	row := n.Stop
+	if _, ok := templates[row.Stop]; !ok || Stage(row.Stop) != row.Stage || n.PullRequest < 1 || n.PullRequest > 2147483647 ||
+		!workItemPattern(row.WorkItem) || row.Attempt < 1 || row.Attempt > 16 || row.StoppedAt.IsZero() {
+		return "", ErrFeedback
+	}
+	var b strings.Builder
+	b.WriteString(Marker + "\n")
+	b.WriteString("**The earlier ai-sdlc stop on this issue no longer applies.**\n\n")
+	b.WriteString("A later attempt for this issue opened pull request #" + strconv.Itoa(n.PullRequest) + ". ")
+	b.WriteString("It supersedes the `" + row.Stop + "` stop reported for work item `" + row.WorkItem + "`, attempt " + strconv.Itoa(row.Attempt) +
+		", stopped at " + row.StoppedAt.UTC().Truncate(time.Second).Format(time.RFC3339) + ": no retry is needed for that stop. Follow the pull request for the result.\n\n")
+	b.WriteString("This is the current status for this issue: it replaces any earlier ai-sdlc stop comment here. ")
+	b.WriteString("Superseded stops are described in " + NoteDocsURL + ".\n\n")
+	b.WriteString("<sub>Posted once for this stop by ai-sdlc stop feedback. It contains no generated content.</sub>\n")
 	if b.Len() > admissionfeedback.MaxBody {
 		return "", ErrFeedback
 	}

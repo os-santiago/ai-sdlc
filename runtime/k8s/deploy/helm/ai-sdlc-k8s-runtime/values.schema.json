@@ -199,6 +199,10 @@
           "type": "boolean",
           "default": false
         },
+        "unbound": {
+          "type": "boolean",
+          "default": false
+        },
         "intakePaused": {
           "type": "boolean",
           "default": false
@@ -1681,6 +1685,19 @@
           }
         }
       ]
+    },
+    "installer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chartTreeSHA"
+      ],
+      "properties": {
+        "chartTreeSHA": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
     },
     "project": {
       "type": "object",
