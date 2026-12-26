@@ -223,18 +223,32 @@ def check_shards(root, workflow, spec):
 
 
 def tests_problem(path):
-    """Why the module may load no test, or None: it must define a test* method in a class.
+    """Why the module may load no test, or None.
 
-    A load_tests hook, which could load none, is refused by check_orphaned_tests.discovered.
+    It must define, at module level, a test case class with a ``def test*``
+    of its own: a class whose base name ends in ``TestCase``
+    (``unittest.TestCase``, an imported ``InstallTestCase``), or a subclass
+    of such a class defined earlier at module level. A class in a function
+    or under ``if``, or a helper class that is no test case, loads nothing.
+    A load_tests hook, which could load none, is refused by
+    check_orphaned_tests.discovered.
     """
     try:
         tree = ast.parse(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
         return 'cannot be parsed (%s)' % error
-    if not any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith('test')
-               for node in ast.walk(tree) if isinstance(node, ast.ClassDef) for item in node.body):
-        return 'defines no test method'
-    return None
+    cases = set()
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        names = [base.attr if isinstance(base, ast.Attribute) else getattr(base, 'id', '') for base in node.bases]
+        if any(name.endswith('TestCase') or (isinstance(base, ast.Name) and name in cases)
+               for name, base in zip(names, node.bases)):
+            cases.add(node.name)
+            if any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith('test')
+                   for item in node.body):
+                return None
+    return 'defines no test method in a module-level test case class'
 
 
 def is_test_step(start, body, invocation_lines):
