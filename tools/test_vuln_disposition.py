@@ -1730,8 +1730,10 @@ class RepositoryGrammarTests(unittest.TestCase):
         # #1805 item 3: one grammar for the check, the task and the dependency_dispositions column (0102).
         migration = (Path(__file__).resolve().parent.parent / 'runtime/k8s/internal/store/migrations/'
                      '0102_dependency_dispositions.sql').read_text()
-        checks = set(re.findall(r"repository text NOT NULL CHECK \(repository ~ '\^(.+?)\$'\)", migration))
-        self.assertEqual(checks, {disposition.REPOSITORY.pattern})
+        found = re.findall(r"repository text NOT NULL CHECK \(repository ~ '\^(.+?)\$'\)", migration)
+        # Both tables of 0102 (dependency_dispositions and disposition_feedback) carry the check.
+        self.assertEqual(len(found), 2)
+        self.assertEqual(set(found), {disposition.REPOSITORY.pattern})
 
 
 class UncoveredProfileTests(unittest.TestCase):
@@ -1824,8 +1826,9 @@ class UncoveredProfileTests(unittest.TestCase):
     OVERRIDE = '<properties><a.version>9</a.version></properties>'
 
     def test_coverage_is_decided_per_profile_and_per_pom(self):
-        # #1805 item 2: the twins of the declared loop, on a version property (a covered profile may
-        # override one; an uncovered one may not).
+        # #1805 item 2: the twins of the declared loop, on a version property. Both refuse it since the
+        # #1805 audit P2; the reason says which: uncovered-profile-properties for an uncovered profile,
+        # profile-properties for a covered one.
         def outcome(profiles, ids):
             text = raw_pom(profiles=profiles).replace('<profiles>', self.VERSIONED + '<profiles>')
             record = self.decide(models(text, 'org.example:root:1'), ids=ids)
@@ -1839,9 +1842,9 @@ class UncoveredProfileTests(unittest.TestCase):
         # Default + default + explicit: the explicit sibling uncovers both defaults.
         self.assertEqual(outcome(f'<profile><id>p</id>{default}{self.OVERRIDE}</profile><profile><id>q</id>{default}</profile>'
                                  '<profile><id>r</id></profile>', ['p', 'q', 'r']), refused)
-        # The twin: default + default alone stays covered.
+        # The twin: default + default alone stays covered, and -P !p still drops the override.
         self.assertEqual(outcome(f'<profile><id>p</id>{default}{self.OVERRIDE}</profile><profile><id>q</id>{default}</profile>',
-                                 ['p', 'q']), ('not_affected', None))
+                                 ['p', 'q']), ('undetermined', 'profile-properties'))
         # activeByDefault is decided per POM: a keyed profile in the parent leaves the child's default covered.
         parent = '<parent><groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version></parent>'
         child = raw_pom(parent=parent, profiles=f'<profile><id>p</id>{default}{self.OVERRIDE}</profile>').replace(
@@ -1851,8 +1854,26 @@ class UncoveredProfileTests(unittest.TestCase):
         record = self.decide([{'source': 'checkout', 'coordinates': 'org.example:root:1', 'text': child},
                               {'source': 'repository', 'coordinates': 'org.example:parent:1', 'text': parent_model}],
                              ids=['p', 'native'])
-        self.assertEqual((record['outcome'], record['reason']), ('not_affected', None))
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'profile-properties'))
         self.assertEqual(record['resolution']['profiles']['uncovered'], ['native:native'])
+
+    def test_a_default_profile_pin_is_refused_anywhere_in_the_chain(self):
+        # #1805 audit LOW 1: every profile of every POM is checked (not only the last POM's), a pin in
+        # the child's default profile and one in a repository-fetched parent's default profile alike.
+        default = '<activation><activeByDefault>true</activeByDefault></activation>'
+        parent = '<parent><groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version></parent>'
+        plain = f'<profile><id>q</id>{default}</profile>'
+        pinned = f'<profile><id>p</id>{default}{self.PIN}</profile>'
+        for name, child_profiles, parent_profiles, ids in (('the child', pinned, plain, ['p', 'q']),
+                                                           ('the parent', plain, pinned, ['q', 'p'])):
+            with self.subTest(name):
+                record = self.decide([
+                    {'source': 'checkout', 'coordinates': 'org.example:root:1',
+                     'text': raw_pom(parent=parent, profiles=child_profiles)},
+                    {'source': 'repository', 'coordinates': 'org.example:parent:1',
+                     'text': raw_pom('org.example:parent:1', profiles=parent_profiles)}], ids=ids)
+                self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'profile-dependencies'))
+                self.assertEqual(record['resolution']['profiles']['uncovered'], [])
 
     def test_a_refused_profile_need_not_be_the_first_uncovered_one(self):
         # #1795 audit P2: every uncovered profile is checked, not only the first.
@@ -1884,11 +1905,22 @@ class UncoveredProfileTests(unittest.TestCase):
                       '<version>${a.version}</version></dependency></dependencies></dependencyManagement>')
         self.assertEqual(self.outcome('<profile><id>p</id><properties><quarkus.native.enabled>true'
                                       '</quarkus.native.enabled></properties></profile>', dependency), ('not_affected', None))
-        # A covered default profile (no other sibling) may override a version property: the listing
-        # already holds its effect.
+        # #1805 audit P2: a lone covered default profile may not override a version property either:
+        # production's -P !p drops it and resolves the project's own value.
         self.assertEqual(self.outcome('<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>'
                                       '<properties><a.version>9</a.version></properties></profile>', dependency),
-                         ('not_affected', None))
+                         ('undetermined', 'profile-properties'))
+        # Every covered profile is checked, not only the first one.
+        two = ('<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation></profile>'
+               '<profile><id>q</id><activation><activeByDefault>true</activeByDefault></activation>'
+               '<properties><a.version>9</a.version></properties></profile>')
+        record = self.decide(models(raw_pom(profiles=two).replace('<profiles>', dependency + '<profiles>'),
+                                    'org.example:root:1'), ids=['p', 'q'])
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'profile-properties'))
+        # Its twin: the same default profile with a property no version reads.
+        self.assertEqual(self.outcome('<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>'
+                                      '<properties><quarkus.package.type>jar</quarkus.package.type></properties></profile>',
+                                      dependency), ('not_affected', None))
 
     def test_a_parent_version_property_counts(self):
         parent = '<parent><groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version></parent>'

@@ -420,6 +420,7 @@ REASONS = frozenset((
     'uncovered-profile-dependencies',  # a profile outside the default build declares dependencies or repositories
     'uncovered-profile-properties',    # a profile outside the default build overrides a property a version uses
     'profile-dependencies',  # a covered (default-only) profile declares dependencies or repositories: -P !id drops them
+    'profile-properties',    # a covered (default-only) profile overrides a property a version uses: -P !id drops it
 ))
 
 # Scopes whose artifact the runtime, not the application, supplies: a fixed version there proves nothing
@@ -975,8 +976,8 @@ def check_profiles(models, reported, tree):
     (the child's effective POM never shows a parent's profiles). Allowed: activeByDefault, and a plain
     undotted property the build passes itself (-Dnative), which neither the task nor a default build
     sets. The disposition holds for the default-profile build: profiles reachable only by -P or by such
-    a property are listed in the evidence. A profile is covered (its effect is in the listing whatever
-    production passes) only when it is activeByDefault and every sibling of its POM is too: Maven turns
+    a property are listed in the evidence. A profile is covered (only an explicit -P !id turns it off, and
+    check_uncovered refuses what that would drop) only when it is activeByDefault and every sibling of its POM is too: Maven turns
     off a POM's activeByDefault profiles when any other profile of that POM is activated (-P or its
     property), and turns off a negated property profile with -Dprop. Every other profile is uncovered
     and listed (uncovered), and check_uncovered refuses those that could change the resolution.
@@ -1087,11 +1088,11 @@ def check_uncovered(models, uncovered, every=()):
       that a version (or a dependency or parent field) of the chain reads (uncovered-profile-properties):
       a production build that activates it could resolve another version (#1732 stage 3 design
       review, V5);
-    - any other profile of every (a covered, default-only one) declares them (profile-dependencies):
-      an explicit -P !id drops them from a production build (#1805).
-    A covered profile may still override a version property, and a production -Dprop= may still
-    override one: the documented assumption is that production passes no -D override of a property a
-    version reads."""
+    - any other profile of every (a covered, default-only one) declares them (profile-dependencies),
+      or overrides such a property (profile-properties): an explicit -P !id drops even a lone default
+      profile from a production build (#1805, and its audit P2).
+    A production -Dprop= may still override a version property: the documented assumption is that
+    production passes no -D override of a property a version reads."""
     for profile in uncovered:
         if any(_children(profile, name) for name in UNCOVERED_REFUSED):
             raise ListingError('uncovered-profile-dependencies',
@@ -1099,14 +1100,18 @@ def check_uncovered(models, uncovered, every=()):
     for profile in every:
         if any(_children(profile, name) for name in UNCOVERED_REFUSED):
             raise ListingError('profile-dependencies', 'a default profile declares dependencies or repositories')
-    if not uncovered:
+    if not uncovered and not every:
         return
     used = version_properties([_model(m['text']) for m in models])
+    overrides = lambda profile: any(_local(prop.tag) in used for properties in _children(profile, 'properties')
+                                    for prop in properties)
     for profile in uncovered:
-        for properties in _children(profile, 'properties'):
-            if any(_local(prop.tag) in used for prop in properties):
-                raise ListingError('uncovered-profile-properties',
-                                   'a profile outside the default build overrides a property a version reads')
+        if overrides(profile):
+            raise ListingError('uncovered-profile-properties',
+                               'a profile outside the default build overrides a property a version reads')
+    for profile in every:
+        if overrides(profile):
+            raise ListingError('profile-properties', 'a default profile overrides a property a version reads')
 
 
 # -- Version order ---------------------------------------------------------------------------------
