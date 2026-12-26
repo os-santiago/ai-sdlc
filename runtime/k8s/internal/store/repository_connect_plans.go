@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -58,11 +59,24 @@ var (
 	// with this project manifest nor a repository the installation served
 	// before.
 	ErrConnectNotAllowed = errors.New("repository connect plan refused: not-allowed")
+	// ErrConnectRevoked: the target has no entry in the allowlist head, but
+	// a revision of the validated chain had one: its removal is sticky, so
+	// it is never admitted again as served before.
+	ErrConnectRevoked = errors.New("repository connect plan refused: revoked")
 )
+
+// evaluationRepository is the built-in evaluation class's name
+// (OWNER/ai-sdlc-eval-*, install_repository_rotate.EVAL_PREFIX): the only
+// non-restore target ConnectRepository admits without an allowlist entry,
+// and only once the installation served it. The store does not know the
+// home repository (the installer records it locally), so the owner is not
+// checked here and a home target needs an allowlist entry unless it is the
+// parked repository being restored.
+var evaluationRepository = regexp.MustCompile(`(?i)^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/ai-sdlc-eval-[A-Za-z0-9._-]{0,86}$`)
 
 var connectPlanErrors = []error{ErrConnectPlanNotUnbound, ErrConnectPlanOtherActive, ErrConnectPlanUnknown, ErrConnectPlanAborted,
 	ErrConnectPlanConnected, ErrConnectPlanMismatch, ErrConnectPlanUnboundChanged, ErrConnectBinding, ErrConnectNotAllowed,
-	ErrRepositoryMaintenanceIdentity}
+	ErrConnectRevoked, ErrRepositoryMaintenanceIdentity}
 
 // connectPlanError keeps a named refusal and folds every other error into
 // ErrConnectPlan.
@@ -116,9 +130,12 @@ type ConnectPlanRecord struct {
 
 // ServedConnection is the newest connected-or-unbound connection record.
 type ServedConnection struct {
-	ID         string `json:"id"`
-	Repository string `json:"repository"`
-	State      string `json:"state"`
+	ID                string `json:"id"`
+	Repository        string `json:"repository"`
+	State             string `json:"state"`
+	AuthorityRevision string `json:"authorityRevision"`
+	ProjectSHA256     string `json:"projectSHA256"`
+	IntakeDigest      string `json:"intakeDigest"`
 }
 
 // ConnectPlanInspection is what InspectConnectPlan reads in one snapshot:
@@ -202,7 +219,7 @@ func (db *DB) RegisterConnectPlan(ctx context.Context, p ConnectPlan) (ConnectPl
 			out = existing
 			return nil
 		}
-		if !newest.found || newest.state != RepositoryUnbound || !strings.EqualFold(newest.repository, p.Source) {
+		if !newest.found || !strings.EqualFold(newest.repository, p.Source) {
 			return ErrConnectPlanNotUnbound
 		}
 		var active bool
@@ -229,11 +246,13 @@ func (db *DB) RegisterConnectPlan(ctx context.Context, p ConnectPlan) (ConnectPl
 // AbortConnectPlan moves the active plan under digest to aborted in one
 // maintenance transaction, deciding from what that transaction reads: a
 // connect that stalled before its record can then never record it. An
-// already aborted plan is returned as it is (a resumed rollback). It
-// refuses, writing nothing, with ErrConnectPlanUnknown, with
+// already aborted plan is returned as it is (a resumed rollback). An active
+// plan whose unbound record is no longer the newest (a database restored
+// from a backup, E14) is aborted too: it can never record, so aborting it
+// only narrows, and it would otherwise hold the one active slot forever. It
+// refuses, writing nothing, with ErrConnectPlanUnknown and with
 // ErrConnectPlanConnected for a plan that recorded its connection (forward
-// only), and with ErrConnectPlanUnboundChanged when the newest
-// connected-or-unbound record is no longer the plan's unbound record.
+// only).
 func (db *DB) AbortConnectPlan(ctx context.Context, digest string) (ConnectPlanRecord, error) {
 	if !modelDigest.MatchString(digest) {
 		return ConnectPlanRecord{}, ErrConnectPlan
@@ -253,13 +272,6 @@ func (db *DB) AbortConnectPlan(ctx context.Context, digest string) (ConnectPlanR
 		case plan.State == ConnectPlanAborted:
 			out = plan
 			return nil
-		}
-		newest, err := newestServedRecord(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if !newest.found || newest.id != plan.UnboundConnectionID {
-			return ErrConnectPlanUnboundChanged
 		}
 		out, err = scanConnectPlan(tx.QueryRowContext(ctx, `UPDATE public.repository_connect_plans SET state='aborted',updated_at=clock_timestamp()
  WHERE plan_digest=$1 AND state='active' RETURNING `+connectPlanColumns, digest))
@@ -308,7 +320,8 @@ func (db *DB) InspectConnectPlan(ctx context.Context, digest string) (ConnectPla
 			return err
 		}
 		if newest.found {
-			out.Served = &ServedConnection{ID: newest.id, Repository: newest.repository, State: newest.state}
+			out.Served = &ServedConnection{ID: newest.id, Repository: newest.repository, State: newest.state,
+				AuthorityRevision: newest.authorityRevision, ProjectSHA256: newest.projectSHA256, IntakeDigest: newest.intakeDigest}
 		}
 		out.UnboundCurrent = found && newest.found && newest.state == RepositoryUnbound && newest.id == plan.UnboundConnectionID
 		return nil
@@ -361,10 +374,10 @@ type ConnectResult struct {
 //     from the parked (unbound) record's;
 //   - ErrConnectNotAllowed unless the target is admitted in the same
 //     transaction: an entry of the allowlist head (the validated chain) for
-//     it must pin r.ProjectSHA256 as its manifest; with no entry, the
-//     installation must have served it before (a connected record naming
-//     it, case-insensitively), which is how a built-in target (the home or
-//     an evaluation repository) is verified.
+//     it must pin r.ProjectSHA256 as its manifest; with no entry,
+//     admitWithoutEntry decides (ErrConnectRevoked for a repository an
+//     entry of any revision once named; the parked repository restored; a
+//     built-in evaluation repository served before).
 func (db *DB) ConnectRepository(ctx context.Context, r ConnectRequest) (ConnectResult, error) {
 	if !r.valid() {
 		return ConnectResult{}, ErrConnectPlan
@@ -429,13 +442,8 @@ func (db *DB) ConnectRepository(ctx context.Context, r ConnectRequest) (ConnectR
 			}
 		}
 		if !entry {
-			var served bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.repository_connections WHERE state='connected' AND lower(repository)=lower($1))`,
-				r.Repository).Scan(&served); err != nil {
-				return ErrConnectPlan
-			}
-			if !served {
-				return ErrConnectNotAllowed
+			if err := admitWithoutEntry(ctx, tx, allowlist, plan, r.Repository); err != nil {
+				return err
 			}
 		}
 		connection := RepositoryConnection{Repository: r.Repository, AuthorityRevision: r.AuthorityRevision, ProjectSHA256: r.ProjectSHA256,
@@ -459,4 +467,33 @@ func (db *DB) ConnectRepository(ctx context.Context, r ConnectRequest) (ConnectR
 		return ConnectResult{}, connectPlanError(err)
 	}
 	return out, nil
+}
+
+// admitWithoutEntry is ConnectRepository's admission of a target the
+// allowlist head has no entry for (design decision 3, as narrowed by the
+// S7a audit): never a repository an entry of any revision once named (its
+// removal is sticky: ErrConnectRevoked); then the parked repository
+// restored (its binding was checked against the unbound record), or a
+// built-in evaluation repository the installation served before (a
+// connected record naming it, case-insensitively). Anything else is
+// ErrConnectNotAllowed.
+func admitWithoutEntry(ctx context.Context, tx *sql.Tx, allowlist RepositoryAllowlistInspection, plan ConnectPlanRecord, repository string) error {
+	if allowlist.everListed(repository) {
+		return ErrConnectRevoked
+	}
+	if plan.Restore {
+		return nil
+	}
+	if !evaluationRepository.MatchString(repository) {
+		return ErrConnectNotAllowed
+	}
+	var served bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.repository_connections WHERE state='connected' AND lower(repository)=lower($1))`,
+		repository).Scan(&served); err != nil {
+		return ErrConnectPlan
+	}
+	if !served {
+		return ErrConnectNotAllowed
+	}
+	return nil
 }

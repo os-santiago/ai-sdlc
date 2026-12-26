@@ -242,11 +242,16 @@ func (db *DB) UnbindRepository(ctx context.Context, c RepositoryConnection) (Rep
 type servedRecord struct {
 	found                 bool
 	id, repository, state string
+	// The binding the record names (#1757 S7c: the connect's content
+	// check reads it in the same snapshot as the plan).
+	authorityRevision, projectSHA256, intakeDigest string
 }
 
 func newestServedRecord(ctx context.Context, tx *sql.Tx) (servedRecord, error) {
 	var out servedRecord
-	switch err := tx.QueryRowContext(ctx, `SELECT id::text,repository,state FROM public.repository_connections WHERE state IN ('connected','unbound') ORDER BY at DESC,id DESC LIMIT 1`).Scan(&out.id, &out.repository, &out.state); {
+	switch err := tx.QueryRowContext(ctx, `SELECT id::text,repository,state,authority_revision,project_sha256,intake_digest FROM public.repository_connections
+ WHERE state IN ('connected','unbound') ORDER BY at DESC,id DESC LIMIT 1`).Scan(&out.id, &out.repository, &out.state, &out.authorityRevision,
+		&out.projectSHA256, &out.intakeDigest); {
 	case err == sql.ErrNoRows:
 		return servedRecord{}, nil
 	case err != nil:

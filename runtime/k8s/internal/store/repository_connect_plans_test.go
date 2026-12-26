@@ -139,7 +139,9 @@ func TestConnectPlanLifecycleConnectsTheTarget(t *testing.T) {
 	f.allow(target, qhex("project", target))
 	unboundID := ""
 	if inspection, err := f.admin.InspectConnectPlan(ctx, plan); err != nil || inspection.Plan != nil || inspection.Active != nil ||
-		inspection.Served == nil || inspection.Served.State != RepositoryUnbound || inspection.UnboundCurrent {
+		inspection.Served == nil || inspection.Served.State != RepositoryUnbound || inspection.UnboundCurrent ||
+		inspection.Served.Repository != f.parked || inspection.Served.AuthorityRevision != f.row.AuthorityRevision ||
+		inspection.Served.ProjectSHA256 != f.row.ProjectSHA256 || inspection.Served.IntakeDigest != f.row.IntakeDigest {
 		t.Fatal("the inspection of an unregistered plan", inspection, err)
 	} else {
 		unboundID = inspection.Served.ID
@@ -182,10 +184,16 @@ func TestConnectPlanLifecycleConnectsTheTarget(t *testing.T) {
 	}
 	// Another binding for a connected plan, a registration and an abort are
 	// refused: the plan is forward only.
-	other := toRequest(plan, target)
-	other.AuthorityRevision = qhex("another policy")
-	if _, err := f.admin.ConnectRepository(ctx, other); !errors.Is(err, ErrConnectPlanConnected) {
-		t.Fatal("a connected plan recorded another binding", err)
+	for name, change := range map[string]func(*ConnectRequest){
+		"policy":  func(r *ConnectRequest) { r.AuthorityRevision = qhex("another policy") },
+		"project": func(r *ConnectRequest) { r.ProjectSHA256 = qhex("another project") },
+		"intake":  func(r *ConnectRequest) { r.IntakeDigest = qhex("another intake") },
+	} {
+		other := toRequest(plan, target)
+		change(&other)
+		if retried, err := f.admin.ConnectRepository(ctx, other); !errors.Is(err, ErrConnectPlanConnected) || retried.Recovered {
+			t.Fatal("a connected plan recorded (or recovered) another binding:", name, err)
+		}
 	}
 	if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: f.parked, Target: target}); !errors.Is(err, ErrConnectPlanConnected) {
 		t.Fatal("a connected plan registered again", err)
@@ -448,42 +456,140 @@ func TestConnectRepositoryChecksTheBindingAndTheAllowlist(t *testing.T) {
 		}
 	})
 	t.Run("served-before", func(t *testing.T) {
-		// A target with no allowlist entry is admitted only when the
-		// installation served it before (how a built-in target is verified);
-		// an entry with another manifest refuses even then.
+		// Without an allowlist entry, a non-restore target is admitted only
+		// when it is a built-in evaluation repository the installation
+		// served before and no revision ever listed; an entry with another
+		// manifest refuses even then.
 		f := newConnectFixture(t)
+		eval := "Connect/ai-sdlc-eval-" + strings.ReplaceAll(NewID(), "-", "")[:8]
 		home := "connect/home-" + strings.ReplaceAll(NewID(), "-", "")[:8]
 		if _, err := f.admin.Pool.Exec(emptyRepositoryConnections); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.admin.RecordRepositoryConnection(ctx, quiescenceConnection(home)); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.admin.RecordRepositoryConnection(ctx, quiescenceConnection(f.parked)); err != nil {
-			t.Fatal(err)
+		for _, repository := range []string{home, eval, f.parked} {
+			if err := f.admin.RecordRepositoryConnection(ctx, quiescenceConnection(repository)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if _, err := f.admin.UnbindRepository(ctx, f.row); err != nil {
 			t.Fatal(err)
 		}
-		plan := connectDigest("served before")
-		if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: f.parked, Target: strings.ToUpper(home)}); err != nil {
+		// A served-before repository outside the evaluation class (the home
+		// the store cannot verify) needs an entry.
+		plan := connectDigest("served before home")
+		if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: f.parked, Target: home}); err != nil {
 			t.Fatal(err)
 		}
-		f.allow(home, qhex("another project"))
-		if _, err := f.admin.ConnectRepository(ctx, toRequest(plan, strings.ToUpper(home))); !errors.Is(err, ErrConnectNotAllowed) {
+		before := f.connections()
+		if _, err := f.admin.ConnectRepository(ctx, toRequest(plan, home)); !errors.Is(err, ErrConnectNotAllowed) || f.connections() != before {
+			t.Fatal("a non-evaluation repository was admitted by its history alone", err)
+		}
+		if _, err := f.admin.AbortConnectPlan(ctx, plan); err != nil {
+			t.Fatal(err)
+		}
+		plan = connectDigest("served before eval")
+		if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: f.parked, Target: strings.ToUpper(eval)}); err != nil {
+			t.Fatal(err)
+		}
+		f.allow(eval, qhex("another project"))
+		if _, err := f.admin.ConnectRepository(ctx, toRequest(plan, strings.ToUpper(eval))); !errors.Is(err, ErrConnectNotAllowed) {
 			t.Fatal("an entry with another manifest was bypassed by the history", err)
 		}
-		// The head no longer names home (only another repository).
-		inspection, err := f.admin.InspectRepositoryAllowlist(ctx)
-		if err != nil {
+		// Twin: an evaluation repository served before and never listed.
+		g := newConnectFixture(t)
+		if _, err := g.admin.Pool.Exec(emptyRepositoryConnections); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.admin.RecordRepositoryAllowlist(ctx, RepositoryAllowlistChange{Document: allowlistFixture(RepositoryAllowlistEntry{Repository: "connect/unrelated",
-			ManifestSHA256: qhex("project")}), PreviousDigest: inspection.HeadDigest, Actor: "gh:operator", Reason: "drop home"}); err != nil {
+		for _, repository := range []string{eval, g.parked} {
+			if err := g.admin.RecordRepositoryConnection(ctx, quiescenceConnection(repository)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := g.admin.UnbindRepository(ctx, g.row); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.admin.ConnectRepository(ctx, toRequest(plan, strings.ToUpper(home))); err != nil {
-			t.Fatal("a repository served before was refused", err)
+		plan = connectDigest("served before eval twin")
+		if _, err := g.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: g.parked, Target: strings.ToUpper(eval)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.admin.ConnectRepository(ctx, toRequest(plan, strings.ToUpper(eval))); err != nil {
+			t.Fatal("an evaluation repository served before was refused", err)
+		}
+	})
+	t.Run("revoked", func(t *testing.T) {
+		// The audit's probe (F1): allowlist B, connect B, unbind, record a
+		// revision without B, then a plan --to B with any manifest digest.
+		// The removal is sticky, also for an evaluation-class name and for
+		// a restore of the parked repository.
+		for _, target := range []string{"connect/revoked-" + strings.ReplaceAll(NewID(), "-", "")[:8],
+			"connect/ai-sdlc-eval-revoked" + strings.ReplaceAll(NewID(), "-", "")[:6]} {
+			f := newConnectFixture(t)
+			connectAfterUnbind(t, f.admin, f.parked, target)
+			if _, err := f.admin.UnbindRepository(ctx, frozenConnection(target)); err != nil {
+				t.Fatal(err)
+			}
+			inspection, err := f.admin.InspectRepositoryAllowlist(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.admin.RecordRepositoryAllowlist(ctx, RepositoryAllowlistChange{Document: allowlistFixture(RepositoryAllowlistEntry{Repository: "connect/unrelated",
+				ManifestSHA256: qhex("project")}), PreviousDigest: inspection.HeadDigest, Actor: "gh:operator", Reason: "remove " + target}); err != nil {
+				t.Fatal(err)
+			}
+			// --to the revoked repository from another parked one is not
+			// possible here (the parked repository is target itself), so
+			// both a restore and a fresh plan to it are checked.
+			plan := connectDigest("revoked restore", target)
+			if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: target, Target: target}); err != nil {
+				t.Fatal(err)
+			}
+			before := f.connections()
+			restore := ConnectRequest{PlanDigest: plan, Repository: target, AuthorityRevision: qhex("unfrozen", target),
+				FrozenRevision: frozenConnection(target).AuthorityRevision, ProjectSHA256: frozenConnection(target).ProjectSHA256,
+				IntakeDigest: frozenConnection(target).IntakeDigest}
+			if _, err := f.admin.ConnectRepository(ctx, restore); !errors.Is(err, ErrConnectRevoked) || f.connections() != before {
+				t.Fatal("a restore of a revoked repository was admitted", target, err)
+			}
+			if _, err := f.admin.AbortConnectPlan(ctx, plan); err != nil {
+				t.Fatal(err)
+			}
+			g := newConnectFixture(t)
+			connectAfterUnbind(t, g.admin, g.parked, target)
+			if _, err := g.admin.Pool.Exec(emptyRepositoryConnections); err != nil {
+				t.Fatal(err)
+			}
+			for _, repository := range []string{target, g.parked} {
+				if err := g.admin.RecordRepositoryConnection(ctx, quiescenceConnection(repository)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := g.admin.UnbindRepository(ctx, g.row); err != nil {
+				t.Fatal(err)
+			}
+			inspection, err = g.admin.InspectRepositoryAllowlist(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := g.admin.RecordRepositoryAllowlist(ctx, RepositoryAllowlistChange{Document: allowlistFixture(RepositoryAllowlistEntry{Repository: "connect/unrelated",
+				ManifestSHA256: qhex("project")}), PreviousDigest: inspection.HeadDigest, Actor: "gh:operator", Reason: "remove " + target}); err != nil {
+				t.Fatal(err)
+			}
+			plan = connectDigest("revoked to", target)
+			if _, err := g.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: g.parked, Target: target}); err != nil {
+				t.Fatal(err)
+			}
+			arbitrary := toRequest(plan, target)
+			arbitrary.ProjectSHA256 = qhex("arbitrary", target)
+			before = g.connections()
+			if _, err := g.admin.ConnectRepository(ctx, arbitrary); !errors.Is(err, ErrConnectRevoked) || g.connections() != before ||
+				g.state(plan) != ConnectPlanActive {
+				t.Fatal("a revoked repository was admitted through the served-before fallback", target, err)
+			}
+			// Twin: listed again with this manifest, it is admitted.
+			g.allow(target, arbitrary.ProjectSHA256)
+			if _, err := g.admin.ConnectRepository(ctx, arbitrary); err != nil {
+				t.Fatal("a repository listed again was refused", target, err)
+			}
 		}
 	})
 	t.Run("restore", func(t *testing.T) {
@@ -512,8 +618,10 @@ func TestConnectRepositoryChecksTheBindingAndTheAllowlist(t *testing.T) {
 	})
 	t.Run("unbound-changed", func(t *testing.T) {
 		// A connection row written behind the store (no store writer can
-		// while a plan is active) makes the plan's unbound row stale: the
-		// register resume, the abort and the record all refuse.
+		// while a plan is active; a database restored from a backup, E14)
+		// makes the plan's unbound row stale: the register resume and the
+		// record refuse, but the abort is admitted (it only narrows), so the
+		// active slot is freed for a new plan.
 		f := newConnectFixture(t)
 		target := "connect/target-stale"
 		plan := connectDigest("stale")
@@ -532,11 +640,22 @@ func TestConnectRepositoryChecksTheBindingAndTheAllowlist(t *testing.T) {
 		if _, err := f.admin.ConnectRepository(ctx, toRequest(plan, target)); !errors.Is(err, ErrConnectPlanUnboundChanged) {
 			t.Fatal("a record with a stale unbound row was admitted", err)
 		}
-		if _, err := f.admin.AbortConnectPlan(ctx, plan); !errors.Is(err, ErrConnectPlanUnboundChanged) || f.state(plan) != ConnectPlanActive {
-			t.Fatal("an abort with a stale unbound row was admitted", err)
-		}
 		if inspection, err := f.admin.InspectConnectPlan(ctx, plan); err != nil || inspection.UnboundCurrent {
 			t.Fatal("the inspection did not report the stale unbound row", inspection, err)
+		}
+		other := connectDigest("stale other")
+		if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: other, Source: f.parked, Target: target}); !errors.Is(err, ErrConnectPlanOtherActive) {
+			t.Fatal("a second plan registered while the stale one was active", err)
+		}
+		if aborted, err := f.admin.AbortConnectPlan(ctx, plan); err != nil || aborted.State != ConnectPlanAborted || f.state(plan) != ConnectPlanAborted {
+			t.Fatal("an abort with a stale unbound row was refused", err)
+		}
+		if _, err := f.admin.ConnectRepository(ctx, toRequest(plan, target)); !errors.Is(err, ErrConnectPlanAborted) {
+			t.Fatal("the aborted stale plan recorded", err)
+		}
+		if registered, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: other, Source: f.parked, Target: target}); err != nil ||
+			registered.State != ConnectPlanActive {
+			t.Fatal("a new plan was refused once the stale one was aborted", err)
 		}
 	})
 	t.Run("invalid", func(t *testing.T) {
@@ -567,20 +686,48 @@ func TestConnectPlanTableGuards(t *testing.T) {
 	if err := f.admin.Pool.QueryRow(`SELECT unbound_connection_id::text FROM repository_connect_plans WHERE plan_digest=$1`, plan).Scan(&unbound); err != nil {
 		t.Fatal(err)
 	}
+	// Connection rows the transitions may name: a connected row of
+	// another reason, and a connected row carrying this plan's reason
+	// (written behind the store, as no store writer can here).
+	connectedID, ownID := "", ""
+	if err := f.admin.Pool.QueryRow(`SELECT id::text FROM repository_connections WHERE state='connected' ORDER BY at DESC LIMIT 1`).Scan(&connectedID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.admin.Pool.QueryRow(`INSERT INTO repository_connections(id,repository,state,authority_revision,project_sha256,intake_digest,actor,reason)
+ VALUES(gen_random_uuid(),'connect/guard','connected',$1,$2,$3,$4,$5) RETURNING id::text`, qhex("g policy"), qhex("g project"), qhex("g intake"),
+		ConnectActor, ConnectReason("connect/guard", plan)).Scan(&ownID); err != nil {
+		t.Fatal(err)
+	}
 	insert := `INSERT INTO repository_connect_plans(plan_digest,source,target,restore,unbound_connection_id,state,actor,reason) VALUES($1,$2,$3,$4,$5::uuid,$6,'repository-connect','r')`
 	for name, statement := range map[string][]any{
-		"inserted aborted":             {insert, connectDigest("g1"), f.parked, "connect/g1", false, unbound, "aborted"},
-		"inserted connected":           {insert, connectDigest("g2"), f.parked, "connect/g2", false, unbound, "connected"},
-		"second active":                {insert, connectDigest("g3"), f.parked, "connect/g3", false, unbound, "active"},
-		"connected without connection": {`UPDATE repository_connect_plans SET state='connected' WHERE plan_digest=$1`, plan},
-		"another target":               {`UPDATE repository_connect_plans SET target='connect/other' WHERE plan_digest=$1`, plan},
-		"another unbound row":          {`UPDATE repository_connect_plans SET unbound_connection_id=gen_random_uuid(),state='aborted' WHERE plan_digest=$1`, plan},
-		"delete":                       {`DELETE FROM repository_connect_plans WHERE plan_digest=$1`, plan},
-		"truncate":                     {`TRUNCATE repository_connect_plans`},
-		"truncate cascade":             {`TRUNCATE repository_connect_plans CASCADE`},
+		"inserted aborted":              {insert, connectDigest("g1"), f.parked, "connect/g1", false, unbound, "aborted"},
+		"inserted connected":            {insert, connectDigest("g2"), f.parked, "connect/g2", false, unbound, "connected"},
+		"second active":                 {insert, connectDigest("g3"), f.parked, "connect/g3", false, unbound, "active"},
+		"connected without connection":  {`UPDATE repository_connect_plans SET state='connected' WHERE plan_digest=$1`, plan},
+		"another target":                {`UPDATE repository_connect_plans SET target='connect/other' WHERE plan_digest=$1`, plan},
+		"another unbound row":           {`UPDATE repository_connect_plans SET unbound_connection_id=gen_random_uuid(),state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted with another source":   {`UPDATE repository_connect_plans SET source='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted with another target":   {`UPDATE repository_connect_plans SET target='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted as a restore":          {`UPDATE repository_connect_plans SET restore=true,target=source,state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted by another actor":      {`UPDATE repository_connect_plans SET actor='someone',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted with another reason":   {`UPDATE repository_connect_plans SET reason='other',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted created later":         {`UPDATE repository_connect_plans SET created_at=created_at+interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted updated earlier":       {`UPDATE repository_connect_plans SET updated_at=updated_at-interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
+		"connected naming another row":  {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid WHERE plan_digest=$1`, plan, connectedID},
+		"connected naming no row":       {`UPDATE repository_connect_plans SET state='connected',connection_id=gen_random_uuid() WHERE plan_digest=$1`, plan},
+		"connected with another actor":  {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid,actor='someone' WHERE plan_digest=$1`, plan, ownID},
+		"inserted from a connected row": {insert, connectDigest("g6"), f.parked, "connect/g6", false, connectedID, "active"},
+		"inserted from another source":  {insert, connectDigest("g7"), "connect/someone-else", "connect/g7", false, unbound, "active"},
+		"inserted from no row":          {insert, connectDigest("g8"), f.parked, "connect/g8", false, NewID(), "active"},
+		"delete":                        {`DELETE FROM repository_connect_plans WHERE plan_digest=$1`, plan},
+		"truncate":                      {`TRUNCATE repository_connect_plans`},
+		"truncate cascade":              {`TRUNCATE repository_connect_plans CASCADE`},
 	} {
 		if _, err := f.admin.Pool.Exec(statement[0].(string), statement[1:]...); err == nil {
 			t.Fatal("the guard admitted:", name)
+		} else if strings.HasPrefix(name, "truncate") && !strings.Contains(err.Error(), "only moves from active to aborted or connected") {
+			// The TRUNCATE guard itself refused (not a reference check).
+			t.Fatal("TRUNCATE was refused by something other than its guard:", name, err)
 		}
 	}
 	if f.state(plan) != ConnectPlanActive {
@@ -602,6 +749,18 @@ func TestConnectPlanTableGuards(t *testing.T) {
 	}
 	if _, err := f.admin.Pool.Exec(insert, connectDigest("g5"), f.parked, "connect/g5", false, unbound, "active"); err != nil {
 		t.Fatal("a valid active plan was refused", err)
+	}
+	// Twin of the connected-row checks: a move to connected naming a
+	// connected row of this plan's reason is admitted.
+	reasonID := ""
+	if err := f.admin.Pool.QueryRow(`INSERT INTO repository_connections(id,repository,state,authority_revision,project_sha256,intake_digest,actor,reason)
+ VALUES(gen_random_uuid(),'connect/g5','connected',$1,$2,$3,$4,'r') RETURNING id::text`, qhex("g5 policy"), qhex("g5 project"), qhex("g5 intake"),
+		ConnectActor).Scan(&reasonID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid WHERE plan_digest=$1`,
+		connectDigest("g5"), reasonID); err != nil {
+		t.Fatal("a move to connected naming its own connected row was refused", err)
 	}
 	var forced, public bool
 	var policies, guards int

@@ -1196,9 +1196,10 @@ its database half; the installer command is S7c.
   of the unbound connection row it starts from, its state (`active`, `aborted`, `connected`), the id of the
   connected row it recorded, actor `repository-connect`, and a reason naming the target and the plan digest's
   prefix. Only the maintenance identity writes it, inside `maintenanceTx`; row security is forced with no
-  component policy and no PUBLIC grant. A row trigger allows exactly: insert as `active`, then one move from
-  `active` to `aborted` or `connected` that changes nothing else but the connection id and update time
-  (`connected` requires the connection id). Delete and TRUNCATE are refused for every role, the owner included,
+  component policy and no PUBLIC grant. A row trigger allows exactly: insert as `active`, naming an `unbound`
+  connection row of its source, then one move from `active` to `aborted` or `connected` that changes nothing
+  else but the connection id and update time (`connected` requires the connection id of a `connected` row that
+  carries the plan's reason). Delete and TRUNCATE are refused for every role, the owner included,
   and at most one plan is `active` (a partial unique index). The ids carry no foreign key, so the TRUNCATE guard
   of `repository_connections` (0100) stays reachable.
 - **Writers (store):**
@@ -1208,26 +1209,36 @@ its database half; the installer command is S7c.
     an aborted or connected plan never registers again.
   - `AbortConnectPlan` (rollback, abandon, clear-marker): moves the active plan to `aborted`, deciding from what
     its own transaction reads. An aborted plan is returned unchanged; a connected one is refused (forward only).
+    An active plan whose unbound row is no longer the newest (a database restored from a backup, E14) is aborted
+    too: it can never record, so aborting only narrows, and it would otherwise hold the one active slot forever.
   - `ConnectRepository`: the only writer of a connected row while unbound. In one transaction it requires the
     plan `active` and its unbound row still the newest; the target to be the plan's; for a restore, the frozen
     policy revision, project and intake digests to be the parked row's; and the target to be admitted: an entry
-    of the validated allowlist head must pin the project digest as its manifest, or, with no entry, the
-    installation must have served the target before (how a built-in target is verified). It then writes the
+    of the validated allowlist head must pin the project digest as its manifest. With no head entry: a
+    repository an entry of **any** revision of the chain once named is refused (`revoked`: a removal is sticky);
+    otherwise the parked repository restored is admitted (its binding was checked), and a `--to` target only
+    when it is a built-in evaluation repository (`OWNER/ai-sdlc-eval-*`) the installation served before. The
+    store does not know the home repository (the installer records it locally), so it does not check the
+    evaluation repository's owner, and a home target other than the parked one needs an allowlist entry. It
+    then writes the
     connected row and moves the plan to `connected`, naming it. A retry of a connected plan with the same binding
     returns its row (recovered).
   - `RecordRepositoryConnection` (the rotation's record) is refused while the installation is unbound
     (`ErrRepositoryUnbound`).
   - `InspectConnectPlan` reads the plan, the active plan and the newest connected-or-unbound row in one read-only
-    maintenance snapshot: the connect's barrier before every effectful phase (design v5 V1).
+    maintenance snapshot: the connect's barrier before every effectful phase (design v5 V1). The newest row
+    carries its binding (authority revision, project and intake digests), so the connect's content check (V2)
+    compares the live installation with the same snapshot.
 - **Why it closes the split brain:** a connect that passed its barrier and stalled cannot record after a recovery
   aborted its plan (`plan-aborted`), and a recovery cannot abort a plan that already recorded (`plan-connected`).
   Both decisions run under the maintenance advisory lock, so whichever commits first wins. The cluster marker the
   connect writes (S7c) is advisory only.
 - **Migrator operations:** `register-connect-plan`, `abort-connect-plan`, `inspect-connect-plan`,
-  `connect-repository` and `policy-revision` (docs/operations/merge-controller.md). `connect-repository` derives
+  `connect-repository`, `policy-revision` and `binding-digests` (docs/operations/merge-controller.md). `connect-repository` derives
   every digest itself from the frozen and unfrozen policies and the intake configuration, and refuses a pair that
   is not one policy frozen and unfrozen (generic JSON objects, every key but `freeze` equal). `policy-revision`
-  returns Go's `Policy.Revision()` (which covers `freeze`), so the installer never re-implements it.
+  returns Go's `Policy.Revision()` (which covers `freeze`), and `binding-digests` also Go's
+  `intake.Config.Digest()` of an intake configuration, so the installer never re-implements either.
 - **Configuration upgrades** may apply 0101 to a source missing it (`store.ConnectPlanMigrations`, with its
   reviewed argument in `upgrade_fence.go`).
 - Tests: `internal/store/repository_connect_plans_test.go` (lifecycle, every refusal with its admitted twin, the
