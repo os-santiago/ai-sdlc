@@ -967,9 +967,10 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   plan, and so a new `--confirm` token, for the same inputs: a new rotation is planned again with `--plan`.
 - **Home-only options:** the vulnerability intake and external review options are dropped for every target but
   the recorded home; back home (`--restore`) they are kept, so the restored policy is the recorded one.
-- **Delivery never crosses repositories:** `install_rotation.rotation_variant(..., home)` drops every delivery
-  option (approval, registry and its push secret, images) for any target other than the recorded home, whatever the
-  target manifest declares. Back home, delivery enabled with a manifest that has no delivery section is refused.
+- **Delivery never crosses repositories without a grant:** `install_rotation.rotation_variant(..., home)` drops
+  every delivery option (approval, registry and its push secret, images) for any target other than the recorded
+  home, whatever the target manifest declares, unless the target's allowlist delivery grant applies (§6.9, #1757
+  S3). Back home, delivery enabled with a manifest that has no delivery section is refused.
   `--production-url` is installation-scoped and travels with `production.*`, which a rotation never touches. It is
   only the console's link.
 - **Thin overlays:** the local overlay (`install_repository_rotate.local_adapter`) reads the LocalInstallation
@@ -1023,7 +1024,7 @@ which only `repository allowlist` changes, one recorded revision at a time.
     repository (`github_client.inspect` with the stored token) and the ambient `gh` must be that account; the
     revision's actor is `gh:<login>`. `--grant-delivery` needs delivery configured and a `delivery` section in the
     manifest; it records `{environment, optionsSHA256}` (the SHA-256 of the configured delivery options, path options
-    by file content). Nothing uses the grant before S3. A second `--add` of a listed repository replaces its pin.
+    by file content). §6.9 describes how a rotation uses it. A second `--add` of a listed repository replaces its pin.
   - `--remove OWNER/NAME --reason TEXT (--plan | --confirm TOKEN)`, never the repository the installation serves.
   - `--show`: the recorded allowlist and the built-in default, read-only.
   - It holds the rotation lock and is refused while a rotation is interrupted. The plan reads the head (revision
@@ -1093,6 +1094,94 @@ which only `repository allowlist` changes, one recorded revision at a time.
   without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_rotate.py` covers the command
   (`AllowlistCommandTests`), the rotation's consumption, refusals and resume (`AllowlistRotationTests`), parity of
   the front doors and the installer identity.
+
+### 6.9 Per-target delivery (#1757 S3)
+
+- **Rule:** a rotation to a target other than the recorded home keeps the configuration's delivery options only
+  when all three hold: the target's allowlist entry has a delivery grant whose environment is the live
+  environment, the target manifest has a `delivery` section, and `install_rotation.delivery_options_digest` of the
+  configuration (path options by file content) is the grant's `optionsSHA256`. The allowlist command records the
+  grant with the same function. Without a grant the variant, and so the plan, is exactly the pre-S3 one.
+- **Plan:** `deliveryGrant` is absent without a grant (the plan, and its `--confirm` token, are the pre-S3 ones),
+  else `{state, reason, environment, optionsSHA256}`. `state` is `kept`, or `not-applied` with the first condition
+  that failed (`environment-differs`, `no-delivery-section`, `options-differ`); delivery is then dropped as without
+  a grant. A variant that keeps delivery without a kept grant is refused ("never cross repositories without a
+  matching allowlist delivery grant").
+- **Installable scope:** a kept grant is refused with `delivery-scope-invalid` when the target's delivery section
+  cannot be installed with the kept options: the registry they select on this platform
+  (`delivery_registry.select`) and the environment namespace must be the ones the manifest names
+  (`project_install.delivery_scope`, which `install.py` would otherwise refuse in phase 4, after phase 3 re-scoped
+  the credentials). It is checked at the plan, before any intent, and at every grant check.
+- **The grant is the entry's, the entry the chain's:** the intent is local state, and anyone who can write the
+  state directory can recompute its `planDigest`. `deliveryGrant` only says the grant was applied: the grant used
+  is always `plan.allowlist.entry.delivery`, and a `deliveryGrant` that disagrees with it, names the home or
+  another repository is refused (`delivery-grant-differs`). Every allowlist recheck (and every grant check) reads
+  the database chain again and requires the planned entry, grant included, to be in the head document as recorded
+  (`allowlist-changed` otherwise), so a forged entry is refused at the next barrier.
+- **Shared namespace:** the target delivers in the environment namespace, where other repositories' production
+  runs. A kept grant is refused with `delivery-collision` when any target delivery module (every module, not the
+  first) names a module (its image repository is `registry/<name>`), a Deployment, or a NodePort that one of these
+  uses:
+  - the installed (departing) manifest;
+  - the recorded home binding's manifest;
+  - the validated manifest of every finished rotation that kept a grant (A to B granted, B to home, home to C: B's
+    production still runs), its digest verified. Phase 0 writes each validated manifest to a path named by its
+    digest, so a later rotation to the same target never overwrites an earlier one.
+
+  While a rotation from the home runs (a resume after the installer applied the target), the home binding is the
+  one that rotation's snapshot recorded. A record that cannot be verified, and an archived file that is not a
+  rotation record, is refused rather than skipped. Abandoned rotations are archived apart and
+  installed nothing, so they are not in the set. The target's own earlier deliveries are not collisions.
+- **Barriers:** the grant is verified again (options digest, entry in the chain, collisions):
+  - in phase 0 before it writes anything;
+  - on every resume before the next phase;
+  - before phase 3 re-scopes the credentials;
+  - before phase 4 runs the installer, which reads the option files then.
+
+  An option file that cannot be read is refused (`delivery-grant-differs`), never passed. The allowlist head itself
+  is rechecked as in S2 (`allowlist-changed`).
+- **Installer gate:** `install.py local --delivery` for a repository other than the recorded home is admitted only
+  under a kept grant:
+  - under `--rotation-intent`, the intent's;
+  - in a plain run, the newest finished rotation's when it left the cluster serving that repository.
+
+  Without one it is refused (`delivery-not-granted`), and so it is when the home record is missing although a
+  rotation ran, or names another home than the archived rotations. The offline half (the grant is the entry's, the
+  run's options digest is the grant's) runs in `local_gate`, the point of the writing, unbound and
+  other-repository gates: before any change to the cluster or to the installation state. Argument validation,
+  pinned tool downloads into the tool cache and the configured model probe run before it, as for those gates. The
+  cluster half (the entry is in the chain, no collision) runs once the cluster is known, before any apply. An
+  explicit `--delivery-images` pin is read once: the digest Helm applies and the bytes both halves hash against
+  the grant are the same read. `configure_identities` also refuses a delivery
+  station without a kept grant (`Rotation.allows_delivery`), before any identity write.
+- **Threat model:**
+  - *What the grant answers:* "the home's delivery settings are safe to reuse for this exact target in this
+    environment". Only a confirmed, attributed allowlist revision in the database chain records it, pinned to the
+    options digest, so an edited approval setting, registry, push Secret name or explicit images file stops
+    applying it. The digest covers the push Secret's name, not its contents: replacing the Secret's data under the
+    same name keeps the grant applying.
+  - *Prevented:* a forged or edited intent or history record granting delivery, at the next barrier or installer
+    gate. A plain installer run configuring delivery for a non-home repository without a still-recorded matching
+    grant. Delivery under changed or unreadable option files. A granted target naming a module, Deployment or
+    NodePort that any production known to be in the namespace uses.
+  - *Not prevented:* the grant is not a second production. The target shares the namespace and the registry push
+    credential the operator granted. Collisions are checked against the productions this installation's records
+    know of; a workload created in the namespace outside the installer is not seen. Someone who can write the
+    database chain (the migrator role) can record a grant, as with any allowlist entry. The implicit
+    `delivery-images.json` beside the image lock, used on both platforms when no explicit pin is configured
+    (`--delivery-images`, OpenShift `install.deliveryImages`), is installation-scoped and not in the digest; only an
+    explicit pin's contents are.
+- **Tests:** `tools/test_install_delivery_grant.py` covers:
+  - the plan, the refusals and their positive twins;
+  - the forged intent and forged history (refused on resume, at the chain and at the installer gate);
+  - the plain installer run after an ungranted and a granted rotation;
+  - the barriers' order (no credential moved, installer not run) and the installer gate's order (`local_gate`
+    before any change to the cluster or the installation state, the cluster half before any apply);
+  - the collision history (strict, immutable, readable while a rotation from the home runs), module names and
+    every module;
+  - the installable scope, and a missing or edited home record;
+  - option file contents, unreadable files, and the gate hashing the bytes the installer read;
+  - the shared digest.
 
 ---
 
