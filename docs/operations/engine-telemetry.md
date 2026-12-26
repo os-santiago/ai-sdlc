@@ -212,7 +212,10 @@ Attempts before the migration have no row.
   its private close-on-exec copy, and the pin moved to it in #1693. The
   executor names real paths for `--summary-file` and `--audit-log` (in the
   worker's state directory), never `/dev/fd/4`, so closing the number takes
-  nothing from them. A detached process that reopens the pipe through
+  nothing from them. Since sc-agent-cli #655 (pin `1f2367ab`) SCC refuses a
+  `--summary-file`, `--output-file` or `--audit-log` path that names the
+  telemetry descriptor, with a stderr note; the executor's real paths are
+  not affected. A detached process that reopens the pipe through
   `/proc` still makes the run `tampered`/`held-open` (the trust boundary
   above).
 - **Engine identity.** The engine's identity is its self-reported revision.
@@ -225,7 +228,9 @@ The scc pin (`ARG SCC_ENGINE_PIN` in `components/worker/Containerfile`,
 include sc-agent-cli #643.
 
 `TestValidatorMirrorsThePinnedSchema` fails when a pin bump changes the
-schema until the validator and the copied schema follow it. Each pin bump
+schema until the validator and the copied schema follow it, and
+`TestReadmeStatesThePinnedSCC` fails until the reviewed default in
+`runtime/k8s/README.md` names the new revision. Each pin bump
 re-checks the pin-coupled list of #1659/#1679 against the engine diff:
 
 - mailbox tool-call parsing and its markup regex;
