@@ -464,6 +464,26 @@ func TestCheckResponseToolsMirrorsThePinnedSCC(t *testing.T) {
 	}
 }
 
+// readmeReviewedPin is the reviewed default the "Engine source pin" section
+// of runtime/k8s/README.md states.
+var readmeReviewedPin = regexp.MustCompile("The reviewed default is\\s+`([0-9a-f]{40}|v?[0-9]+\\.[0-9]+\\.[0-9]+(?:[-.][0-9A-Za-z.-]+)?)`")
+
+// The README states the reviewed default in prose, outside sccPinValue's
+// reach, so a pin bump could leave it naming the previous revision (#1725).
+func TestReadmeStatesThePinnedSCC(t *testing.T) {
+	raw, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := readmeReviewedPin.FindAllSubmatch(raw, -1)
+	if len(m) != 1 {
+		t.Fatalf("runtime/k8s/README.md states %d reviewed SCC defaults, want 1", len(m))
+	}
+	if got := string(m[0][1]); got != mirroredSCCPin {
+		t.Errorf("runtime/k8s/README.md states the reviewed SCC default %s, the pin is %s: describe the new revision in \"Engine source pin\"", got, mirroredSCCPin)
+	}
+}
+
 type sccPinOverride struct{ file, pin string }
 
 // sccPinValue is a literal immutable SCC_ENGINE_PIN value as a Containerfile

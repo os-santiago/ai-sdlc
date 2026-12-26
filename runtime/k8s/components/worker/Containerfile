@@ -33,9 +33,10 @@ RUN apk add --no-cache git
 # final summaries after completed work without a self-heal livelock, the
 # unredacted final-message digest in the run manifest, the run telemetry
 # summary v2 on --telemetry-fd, sc-agent-cli #643, and the inherited
-# telemetry descriptor closed after privatizing, sc-agent-cli #653). A contract
-# field does not rewrite an already-published image: pass its resolved
-# source pin explicitly when building a matching worker:
+# telemetry descriptor closed after privatizing, sc-agent-cli #653, and
+# artifact paths naming the telemetry descriptor refused, sc-agent-cli #655).
+# A contract field does not rewrite an already-published image: pass its
+# resolved source pin explicitly when building a matching worker:
 #   podman build --build-arg SCC_ENGINE_PIN=<resolved engine.pin> ...
 # (`make containers SCC_ENGINE_PIN=<pin>` — see runtime/k8s/README.md).
 # init+fetch+checkout instead of `git clone --branch`: a bare SHA is a
