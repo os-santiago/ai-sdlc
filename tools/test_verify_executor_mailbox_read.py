@@ -39,14 +39,19 @@ class FakeClock:
 class Worker:
     """Reports the given states in order, then repeats the last one."""
 
-    def __init__(self, *states):
+    def __init__(self, *states, clock=None, takes=0):
         self.states = list(states)
         self.calls = 0
+        self.timeouts = []
+        self.clock, self.takes = clock, takes
 
-    def __call__(self):
+    def __call__(self, timeout):
         self.calls += 1
+        self.timeouts.append(timeout)
         if self.calls > 1000:
             raise AssertionError('settle loop never ends')
+        if self.clock is not None:
+            self.clock.now += self.takes  # the query itself consumes time
         return self.states[min(self.calls, len(self.states)) - 1]
 
 
@@ -127,7 +132,9 @@ class SettleReadFailureTest(unittest.TestCase):
         self.assertIn('worker still running', str(raised.exception))
         self.assertEqual(clock.now - start, verify_executor.READ_FAILURE_SETTLE_SECONDS)
         polls = int(verify_executor.READ_FAILURE_SETTLE_SECONDS / verify_executor.READ_FAILURE_POLL_SECONDS)
-        self.assertEqual(worker.calls, polls + 1)
+        # No query starts with a zero budget: the last one starts one poll before the bound.
+        self.assertEqual(worker.calls, polls)
+        self.assertNotIn('observation failed', str(raised.exception))
 
     def test_the_external_deadline_caps_the_wait(self):
         clock, worker = FakeClock(), Worker(RUNNING)
@@ -136,20 +143,92 @@ class SettleReadFailureTest(unittest.TestCase):
             settle_read_failure(worker, failure(), start + 2, clock, clock.sleep)
         self.assertEqual(clock.now - start, 2)
 
-    def test_a_past_deadline_still_observes_once(self):
+    def test_a_past_deadline_fails_without_an_unbounded_query(self):
         clock = FakeClock()
-        self.assertEqual(settle_read_failure(Worker(TERMINATED), failure(), clock.now - 1, clock, clock.sleep),
-                         TERMINATED)
-        with self.assertRaises(ValueError):
-            settle_read_failure(Worker(RUNNING), failure(), clock.now - 1, clock, clock.sleep)
-        self.assertEqual(clock.sleeps, [])
+        worker = Worker(TERMINATED)
+        with self.assertRaises(ValueError) as raised:
+            settle_read_failure(worker, failure(), clock.now - 1, clock, clock.sleep)
+        self.assertIn('class=exec-transport', str(raised.exception))
+        self.assertIn('no worker observation before the deadline', str(raised.exception))
+        self.assertEqual((worker.calls, clock.sleeps), (0, []))
 
     def test_termination_observed_at_the_bound_is_accepted(self):
+        # The last query starts at 9.5 s, uses its whole 0.5 s budget and returns exactly at the bound.
         clock = FakeClock()
-        polls = int(verify_executor.READ_FAILURE_SETTLE_SECONDS / verify_executor.READ_FAILURE_POLL_SECONDS)
-        worker = Worker(*([RUNNING] * polls + [TERMINATED]))
+        start = clock.now
+        worker = Worker(*([RUNNING] * 19))
+
+        def observe(timeout):
+            state = worker(timeout)
+            if worker.calls == 20:
+                clock.now += timeout
+                return TERMINATED
+            return state
+
+        self.assertEqual(settle_read_failure(observe, failure(), start + 60, clock, clock.sleep), TERMINATED)
+        self.assertEqual(clock.now - start, verify_executor.READ_FAILURE_SETTLE_SECONDS)
+        self.assertEqual(worker.timeouts[-1], .5)
+
+    def test_each_query_gets_only_the_remaining_budget(self):
+        clock = FakeClock()
+        worker = Worker(RUNNING, RUNNING, TERMINATED, clock=clock, takes=.25)
         self.assertEqual(settle_read_failure(worker, failure(), clock.now + 60, clock, clock.sleep), TERMINATED)
-        self.assertEqual(worker.calls, polls + 1)
+        bound = verify_executor.READ_FAILURE_SETTLE_SECONDS
+        self.assertEqual(worker.timeouts, [bound, bound - .75, bound - 1.5])
+
+    def test_a_termination_reported_after_the_bound_is_not_accepted(self):
+        # A query that starts at 9.5 s and returns terminated 2 s later is outside the 10 s bound.
+        clock = FakeClock()
+        start = clock.now
+        worker = Worker(*([RUNNING] * 19), clock=clock)
+
+        def observe(timeout):
+            state = worker(timeout)
+            if worker.calls == 20:
+                clock.now += 2
+                return TERMINATED
+            return state
+
+        with self.assertRaises(ValueError) as raised:
+            settle_read_failure(observe, failure(), start + 60, clock, clock.sleep)
+        self.assertIn('class=exec-transport', str(raised.exception))
+        self.assertIn('observed after the settle bound', str(raised.exception))
+        self.assertEqual(worker.timeouts[-1], .5)
+
+    def test_the_last_sleep_stops_at_the_bound(self):
+        clock = FakeClock()
+        start = clock.now
+        with self.assertRaises(ValueError) as raised:
+            settle_read_failure(Worker(RUNNING), failure(), start + .75, clock, clock.sleep)
+        self.assertIn('worker still running', str(raised.exception))
+        self.assertEqual(clock.sleeps, [.5, .25])
+        self.assertEqual(clock.now - start, .75)
+
+    def test_an_observation_error_keeps_the_read_failure_and_its_cause(self):
+        clock = FakeClock()
+        cause = ValueError('Executor Pod was replaced')
+
+        def observe(timeout):
+            raise cause
+
+        with self.assertRaises(ValueError) as raised:
+            settle_read_failure(observe, failure(), clock.now + 60, clock, clock.sleep)
+        text = str(raised.exception)
+        self.assertIn('Mailbox read failed: class=exec-transport; exit=1', text)
+        self.assertIn('container not found', text)
+        self.assertIn('worker observation failed: ValueError: Executor Pod was replaced', text)
+        self.assertIs(raised.exception.__cause__, cause)
+
+    def test_a_timed_out_query_keeps_the_read_failure(self):
+        clock = FakeClock()
+
+        def observe(timeout):
+            raise subprocess.TimeoutExpired(['kubectl', 'get'], timeout)
+
+        with self.assertRaises(ValueError) as raised:
+            settle_read_failure(observe, failure(), clock.now + 60, clock, clock.sleep)
+        self.assertIn('class=exec-transport', str(raised.exception))
+        self.assertIsInstance(raised.exception.__cause__, subprocess.TimeoutExpired)
 
 
     def test_a_waiting_worker_is_not_terminated(self):
@@ -164,9 +243,11 @@ class Pods:
     def __init__(self, *documents):
         self.documents = list(documents)
         self.calls = 0
+        self.timeouts = []
 
-    def __call__(self):
+    def __call__(self, timeout=None):
         self.calls += 1
+        self.timeouts.append(timeout)
         if self.calls > 1000:
             raise AssertionError('loop never ends')
         return self.documents[min(self.calls, len(self.documents)) - 1]
@@ -211,9 +292,10 @@ class OnFailedReadTest(unittest.TestCase):
     def test_a_terminated_worker_is_accepted_printed_and_returned(self):
         clock = FakeClock()
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            got = on_failed_read(*TRANSPORT_FAILURE[::2], Pods(pod(RUNNING), pod(TERMINATED)), clock.now + 60,
-                                 clock, clock.sleep)
+            pods = Pods(pod(RUNNING), pod(TERMINATED))
+            got = on_failed_read(*TRANSPORT_FAILURE[::2], pods, clock.now + 2, clock, clock.sleep)
         self.assertEqual(got['class'], 'exec-transport')
+        self.assertEqual(pods.timeouts, [2, 1.5])  # the pod query is bounded by the remaining budget
         self.assertEqual(json.loads(err.getvalue()), {'mailboxReadFailureAtWorkerExit': got})
 
     def test_the_worker_is_found_by_name_not_position(self):

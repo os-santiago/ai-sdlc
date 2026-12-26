@@ -81,22 +81,35 @@ def settle_read_failure(observe_worker, failure, deadline, clock=time.monotonic,
     A read that failed for that reason has nothing left to read; the caller's
     terminated-worker checks and the published-request count still decide the
     variant. A read failure while the worker keeps running is final.
+
+    observe_worker(timeout) gets the remaining budget, so one query cannot
+    outlast the bound, and a state observed after the bound is not accepted.
+    If the observation itself fails, the read-failure diagnosis is kept in the
+    raised error and the observation error stays its cause.
     """
     limit = min(deadline, clock() + READ_FAILURE_SETTLE_SECONDS)
+    last = 'no worker observation before the deadline'
     while True:
-        state = observe_worker()
+        remaining = limit - clock()
+        if remaining <= 0:
+            raise ValueError(describe_read_failure(failure) + '; ' + last)
+        try:
+            state = observe_worker(remaining)
+        except Exception as error:
+            raise ValueError(describe_read_failure(failure) + '; worker observation failed: '
+                             + type(error).__name__ + ': ' + str(error)) from error
+        if clock() > limit:
+            raise ValueError(describe_read_failure(failure) + '; worker state observed after the settle bound')
         if 'terminated' in state:
             return state
-        if clock() >= limit:
-            raise ValueError(describe_read_failure(failure) + '; worker still running')
-        sleep(READ_FAILURE_POLL_SECONDS)
-
+        last = 'worker still running'
+        sleep(min(READ_FAILURE_POLL_SECONDS, limit - clock()))
 
 
 def on_failed_read(returncode, stderr, observe, deadline, clock=time.monotonic, sleep=time.sleep):
     """Classify a failed read, accept it only once the worker is terminated, print and return it."""
     failure = classify_read_failure(returncode, stderr)
-    settle_read_failure(lambda: worker_state(observe()), failure, deadline, clock, sleep)
+    settle_read_failure(lambda timeout: worker_state(observe(timeout)), failure, deadline, clock, sleep)
     print(json.dumps({'mailboxReadFailureAtWorkerExit': failure}), file=sys.stderr, flush=True)
     return failure
 
@@ -231,8 +244,8 @@ def verify(kubectl, provider, render_image, mailbox_image, worker_image, bundle,
         return command(['-n', namespace, 'exec', '-i', pod_name, '-c', 'mailbox', '--', binary] + args,
                        value, expected)
 
-    def observe():
-        pod = json.loads(command(['-n', namespace, 'get', 'pod', pod_name, '-o', 'json'], timeout=10))
+    def observe(timeout=10):
+        pod = json.loads(command(['-n', namespace, 'get', 'pod', pod_name, '-o', 'json'], timeout=timeout))
         if pod['metadata']['uid'] != pod_uid:
             raise ValueError('Executor Pod was replaced')
         return pod
