@@ -212,7 +212,9 @@ func TestDisconnectRepositoryEndsOnlyThatRepositorysWork(t *testing.T) {
 	// refuses DELETE and TRUNCATE, so the test starts from an empty record
 	// with the owner's TRUNCATE guard (migration 0100) disabled for the statement.
 	if _, e := h.f.Admin.Pool.Exec(`ALTER TABLE repository_connections DISABLE TRIGGER repository_connection_no_truncate;
-TRUNCATE repository_connections;
+ALTER TABLE repository_connect_plans DISABLE TRIGGER repository_connect_plan_no_truncate;
+TRUNCATE repository_connect_plans, repository_connections;
+ALTER TABLE repository_connect_plans ENABLE TRIGGER repository_connect_plan_no_truncate;
 ALTER TABLE repository_connections ENABLE TRIGGER repository_connection_no_truncate;`); e != nil {
 		t.Fatal(e)
 	}

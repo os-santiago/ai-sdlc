@@ -43,7 +43,8 @@ var (
 // intake.Config.Digest), so the audit row cannot name a binding the
 // installation does not hold. `repository rotate` writes it once the
 // rebind is observed. Every refusal is the same message, with no driver
-// error or input echoed.
+// error or input echoed, but for one suffix: ": unbound" while the
+// installation is unbound (store.ErrRepositoryUnbound).
 func recordRepositoryConnection(input io.Reader, output io.Writer) error {
 	denied := errors.New("repository connection denied")
 	raw, err := io.ReadAll(io.LimitReader(input, 256*1024+1))
@@ -81,7 +82,11 @@ func recordRepositoryConnection(input io.Reader, output io.Writer) error {
 		return denied
 	}
 	defer db.Close()
-	if db.RecordRepositoryConnection(ctx, connection) != nil {
+	if err := db.RecordRepositoryConnection(ctx, connection); err != nil {
+		if errors.Is(err, store.ErrRepositoryUnbound) {
+			// Only repository connect binds an unbound installation again.
+			return errors.New("repository connection denied: unbound")
+		}
 		return denied
 	}
 	return json.NewEncoder(output).Encode(RepositoryConnectionReport{Version: RepositoryConnectionVersion, State: store.RepositoryConnected,
