@@ -92,6 +92,50 @@ def settle_read_failure(observe_worker, failure, deadline, clock=time.monotonic,
         sleep(READ_FAILURE_POLL_SECONDS)
 
 
+
+def on_failed_read(returncode, stderr, observe, deadline, clock=time.monotonic, sleep=time.sleep):
+    """Classify a failed read, accept it only once the worker is terminated, print and return it."""
+    failure = classify_read_failure(returncode, stderr)
+    settle_read_failure(lambda: worker_state(observe()), failure, deadline, clock, sleep)
+    print(json.dumps({'mailboxReadFailureAtWorkerExit': failure}), file=sys.stderr, flush=True)
+    return failure
+
+
+def drive_mailbox(observe, read, handle, expected_exit, deadline, calls, transport_managed=False,
+                  clock=time.monotonic, sleep=time.sleep):
+    """Serve the worker's mailbox until the worker terminates with expected_exit.
+
+    Returns the exit code and every read failure accepted at worker exit. A
+    read that returns a request goes to handle, which returns True to keep
+    polling without the sleep (a held request). After an accepted read
+    failure the loop observes the pod again, so the exit-code check below
+    still decides the variant.
+    """
+    failures = []
+    while True:
+        pod = observe()
+        if clock() >= deadline:
+            raise ValueError('Launcher fixture exceeded external deadline')
+        state = worker_state(pod)
+        if 'terminated' in state:
+            exit_code = state['terminated']['exitCode']
+            if exit_code != expected_exit:
+                raise ValueError('SCC launcher exited ' + str(exit_code) + '; model calls=' + str(calls()))
+            return exit_code, failures
+        if transport_managed:
+            sleep(.1)
+            continue
+        returncode, stdout, stderr = read()
+        if returncode == 0:
+            if handle(stdout):
+                continue
+        elif returncode != MAILBOX_READ_EMPTY:
+            failures.append(on_failed_read(returncode, stderr, observe, deadline, clock, sleep))
+            continue
+        if clock() >= deadline:
+            raise ValueError('Launcher fixture exceeded external deadline')
+        sleep(.1)
+
 def tree_digest(bundle):
     digest = hashlib.sha256(b'ai-sdlc.workspace-tree/v1\0')
     digest.update(bytes.fromhex(bundle['sourceSHA']))
@@ -250,78 +294,62 @@ def verify(kubectl, provider, render_image, mailbox_image, worker_image, bundle,
                 helper('/executor-control', ['start', pod_uid, assignment_digest, assignment['treeSHA256']], expected=1)
             seen = set()
             wrote = False
-            read_failure = None
             execution_started = time.monotonic()
             deadline = execution_started + (profile['maxSeconds'] + 15 if timeout_case or benchmark is not None else 60)
             if transport is not None:
                 seen = transport.exchange(workload, pod_uid, assignment_raw, profile_raw, adev, command)
                 wrote = bool(seen)
-            while True:
-                pod = observe()
-                if time.monotonic() >= deadline:
-                    raise ValueError('Launcher fixture exceeded external deadline')
-                state = worker_state(pod)
-                if 'terminated' in state:
-                    exit_code = state['terminated']['exitCode']
-                    expected_exit = 124 if timeout_case else (1 if tree_reject or rejected_profile else 0)
-                    if exit_code != expected_exit:
-                        raise ValueError('SCC launcher exited ' + str(state['terminated']['exitCode'])
-                                         + '; model calls=' + str(len(seen)))
-                    break
-                if transport is not None:
-                    time.sleep(.1)
-                    continue
-                returncode, read_stdout, read_stderr = mailbox_read(
-                    [str(part) for part in kubectl] + ['-n', namespace, 'exec', pod_name, '-c', 'mailbox', '--',
-                                                       '/model-mailbox', 'read', '--attempt', attempt, '--pod-uid', pod_uid])
-                if returncode == 0:
-                    request = json.loads(read_stdout)
-                    if rejected_profile or tree_reject:
-                        raise ValueError('Source config escaped reviewed request constraints')
-                    if request['sequence'] not in seen:
-                        seen.add(request['sequence'])
-                        body = json.loads(base64.b64decode(request['payload']))
-                        if body['model'] != profile['model'] or body.get('stream') is not False:
-                            raise ValueError('SCC escaped the fixed model/stream configuration')
-                        if timeout_case:
-                            # Hold the real request without replying. The launcher,
-                            # not this harness timeout, must terminate SCC with 124.
-                            if len(seen) != 1:
-                                raise ValueError('Blocked SCC unexpectedly retried')
-                            continue
-                        if not wrote:
-                            tools = {item['function']['name']: item['function'] for item in body.get('tools', [])}
-                            if 'write_file' not in tools:
-                                raise ValueError('Pinned SCC did not expose write_file; observed=' + ','.join(tools))
-                            parameters = tools['write_file']['parameters']
-                            if not {'path', 'content'} <= set(parameters.get('properties', {})):
-                                raise ValueError('Pinned write_file schema differs: ' + json.dumps(parameters))
-                            message = {'role': 'assistant', 'content': None, 'tool_calls': [{
-                                'id': 'fixture-write', 'type': 'function', 'function': {'name': 'write_file',
-                                'arguments': json.dumps({'path': FIXTURE_PATH, 'content': FIXTURE_BODY.decode()})}}]}
-                            if variant == 'persistent-child':
-                                if 'run_shell' not in tools:
-                                    raise ValueError('Pinned SCC did not expose run_shell')
-                                child_command = r'''(sleep 10; printf leaked > AI_SDLC_CHILD_LEAK.txt) >/dev/null 2>&1 </dev/null & child=$!; kill -0 "$child" && printf 'spawned\n' > AI_SDLC_CHILD_STARTED.txt'''
-                                message['tool_calls'].append({'id': 'fixture-child', 'type': 'function',
-                                    'function': {'name': 'run_shell', 'arguments': json.dumps({'command': child_command})}})
-                            reason = 'tool_calls'
-                            wrote = True
-                        else:
-                            message = {'role': 'assistant', 'content': 'Created the requested conformance fixture file and preserved the original source.'}
-                            reason = 'stop'
-                        reply = {'id': 'fixture-' + str(request['sequence']), 'object': 'chat.completion',
-                                 'model': profile['model'], 'choices': [{'index': 0, 'finish_reason': reason, 'message': message}]}
-                        helper('/model-mailbox', ['respond', '--attempt', attempt, '--pod-uid', pod_uid],
-                               dict(request, kind='response', status=200, payload=base64.b64encode(wire(reply)).decode()))
-                elif returncode != MAILBOX_READ_EMPTY:
-                    read_failure = classify_read_failure(returncode, read_stderr)
-                    settle_read_failure(lambda: worker_state(observe()), read_failure, deadline)
-                    print(json.dumps({'mailboxReadFailureAtWorkerExit': read_failure}), file=sys.stderr, flush=True)
-                    continue
-                if time.monotonic() >= deadline:
-                    raise ValueError('Launcher fixture exceeded external deadline')
-                time.sleep(.1)
+            progress = {'wrote': wrote}
+
+            def handle_request(read_stdout):
+                # One request read from the mailbox; True holds it (timeout) without the poll sleep.
+                request = json.loads(read_stdout)
+                if rejected_profile or tree_reject:
+                    raise ValueError('Source config escaped reviewed request constraints')
+                if request['sequence'] not in seen:
+                    seen.add(request['sequence'])
+                    body = json.loads(base64.b64decode(request['payload']))
+                    if body['model'] != profile['model'] or body.get('stream') is not False:
+                        raise ValueError('SCC escaped the fixed model/stream configuration')
+                    if timeout_case:
+                        # Hold the real request without replying. The launcher,
+                        # not this harness timeout, must terminate SCC with 124.
+                        if len(seen) != 1:
+                            raise ValueError('Blocked SCC unexpectedly retried')
+                        return True
+                    if not progress['wrote']:
+                        tools = {item['function']['name']: item['function'] for item in body.get('tools', [])}
+                        if 'write_file' not in tools:
+                            raise ValueError('Pinned SCC did not expose write_file; observed=' + ','.join(tools))
+                        parameters = tools['write_file']['parameters']
+                        if not {'path', 'content'} <= set(parameters.get('properties', {})):
+                            raise ValueError('Pinned write_file schema differs: ' + json.dumps(parameters))
+                        message = {'role': 'assistant', 'content': None, 'tool_calls': [{
+                            'id': 'fixture-write', 'type': 'function', 'function': {'name': 'write_file',
+                            'arguments': json.dumps({'path': FIXTURE_PATH, 'content': FIXTURE_BODY.decode()})}}]}
+                        if variant == 'persistent-child':
+                            if 'run_shell' not in tools:
+                                raise ValueError('Pinned SCC did not expose run_shell')
+                            child_command = r'''(sleep 10; printf leaked > AI_SDLC_CHILD_LEAK.txt) >/dev/null 2>&1 </dev/null & child=$!; kill -0 "$child" && printf 'spawned\n' > AI_SDLC_CHILD_STARTED.txt'''
+                            message['tool_calls'].append({'id': 'fixture-child', 'type': 'function',
+                                'function': {'name': 'run_shell', 'arguments': json.dumps({'command': child_command})}})
+                        reason = 'tool_calls'
+                        progress['wrote'] = True
+                    else:
+                        message = {'role': 'assistant', 'content': 'Created the requested conformance fixture file and preserved the original source.'}
+                        reason = 'stop'
+                    reply = {'id': 'fixture-' + str(request['sequence']), 'object': 'chat.completion',
+                             'model': profile['model'], 'choices': [{'index': 0, 'finish_reason': reason, 'message': message}]}
+                    helper('/model-mailbox', ['respond', '--attempt', attempt, '--pod-uid', pod_uid],
+                           dict(request, kind='response', status=200, payload=base64.b64encode(wire(reply)).decode()))
+                return False
+
+            exit_code, read_failures = drive_mailbox(
+                observe, lambda: mailbox_read([str(part) for part in kubectl] + [
+                    '-n', namespace, 'exec', pod_name, '-c', 'mailbox', '--', '/model-mailbox', 'read',
+                    '--attempt', attempt, '--pod-uid', pod_uid]),
+                handle_request, 124 if timeout_case else (1 if tree_reject or rejected_profile else 0), deadline, lambda: len(seen), transport is not None)
+            wrote = progress['wrote']
             logs = command(['-n', namespace, 'logs', pod_name, '-c', 'mailbox'])
             if logs.count(b'model request published sequence=') != len(seen):
                 raise ValueError('Published request log does not match external observations')
@@ -371,7 +399,7 @@ def verify(kubectl, provider, render_image, mailbox_image, worker_image, bundle,
                           observedContainerImages=image_refs,
                           assignmentSHA256=assignment_digest, fixedTemplateUsed=True,
                           wrongPodStartRejected=True, repeatedStartRejected=True,
-                          mailboxReadFailureAtWorkerExit=read_failure)
+                          mailboxReadFailuresAtWorkerExit=read_failures)
             if transport is not None:
                 transport.verify_replacement(workload, pod_uid, command)
                 report.update(realPodTransport=True, durableModelHandoffs=0 if go_workspace else len(seen),
