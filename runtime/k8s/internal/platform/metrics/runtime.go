@@ -112,7 +112,7 @@ var (
 		"1 while an unresolved uncertain effect quarantines a journal of the release manager, 0 when none does.",
 		OneOf("journal", QuarantineJournals...))
 	intakeHeld = Default.NewGauge("ai_sdlc_intake_held",
-		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal; repository-not-ready: the base revision is not ready or its readiness is being checked).",
+		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal; repository-not-ready: the base revision is not ready or its readiness is being checked; dependency-pending: a dependency disposition is deciding the issue; dependency-not-affected: the issue ended at intake as not affected).",
 		OneOf("reason", IntakeHoldReasons...))
 	intakeHoldReleaseFailures = Default.NewCounter("ai_sdlc_intake_hold_release_failures_total",
 		"Complete intake scans that could not release the repository lane holds they no longer renewed; ai_sdlc_intake_held keeps its previous value.")
@@ -163,8 +163,9 @@ var CIFailureRepairStates = []string{"disabled", "round-open", "budget-exhausted
 func CIFailureRepair(state string) { ciFailureRepairSteps.Inc(state) }
 
 // IntakeHoldReasons is the closed label set of intake holds
-// (store.LaneHoldReason, store.LaneHoldNotReady).
-var IntakeHoldReasons = []string{"repository-busy", "repository-not-ready"}
+// (store.LaneHoldReason, store.LaneHoldNotReady,
+// store.LaneHoldDispositionPending, store.LaneHoldNotAffected).
+var IntakeHoldReasons = []string{"repository-busy", "repository-not-ready", "dependency-pending", "dependency-not-affected"}
 
 // IntakeHeld records how many eligible issues the intake holds for reason
 // after a complete scan; reasons outside the closed set are dropped and

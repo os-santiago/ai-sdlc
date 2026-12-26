@@ -250,6 +250,7 @@ func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords
 			if component == "worker" && (mode == "candidate" || mode == "verification") {
 				statements = append(statements, executionPrivileges...)
 				statements = append(statements, readinessWorkerPrivileges...)
+				statements = append(statements, dispositionWorkerPrivileges...)
 			}
 			if mode == "verification" {
 				if component == "orchestrator" && review {
