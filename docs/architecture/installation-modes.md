@@ -910,26 +910,63 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
   - `--rollback --confirm T` is the way out past the drain, for an intent stopped at unbind-release or unbind-record
     (work in flight again, which can last: merge requests, outbox rows and claimed requests have no age bound and
     their workers are stopped; a database no longer bound; Pods that would not stop) while the database still
-    records the installation bound to the departing repository. It applies the snapshot's release values again (the
-    departing policy as recorded, `runtime.unbound` gone, intake as before the drain; the result must equal the
-    snapshot's values digest), waits until the runtime Deployments roll out, and removes the binding-state annotation
-    last, so the in-cluster gate holds until the runtime serves again. The archived intent
-    (`<state>/repository-disconnects-rolled-back/`) is the audit record. Once the unbind is recorded (the database is
-    unbound, or the intent reached verify) only `--resume` finishes it, and a connect serves again.
+    records the installation bound to the departing repository. Every refusal of those two phases names it. It
+    applies the snapshot's release values again (the departing policy as recorded, `runtime.unbound` gone, intake as
+    before the drain; the result must equal the snapshot's values digest), waits until the runtime Deployments roll
+    out, checks that the runtime holds the snapshot's policy, reads the database binding again, and only then removes
+    the binding-state annotation and checks it is gone, so the in-cluster gate holds until the runtime serves again.
+    The archived intent (`<state>/repository-disconnects-rolled-back/`) is the audit record. Once the unbind is
+    recorded (the database is unbound, or the intent reached verify) only `--resume` finishes it, and a connect
+    serves again.
+  - An unbind attempt can outlive its command: the `unbind-repository` container keeps its database context (20 s,
+    `context.WithTimeout` in `runtime/k8s/components/migrator/cmd/repository_unbind.go`) after a killed client. Each
+    attempt therefore runs in its own container, named `ai-sdlc-unbind-<plan digest 16>-<attempt>` and labelled
+    `ai-sdlc.io/unbind=<plan digest 16>`, and records `unbindAttempts` and `unbindAttemptAt` in the intent before the
+    migrator runs. A rollback is refused with no effect while a container with that label exists (`podman ps -a
+    --filter label=...`; an unreadable list refuses too), and within 60 s of the newest attempt (the migrator's 20 s
+    plus a 40 s margin to pull and start it; a test pins it to the Go timeout; a clock that went back counts as no
+    time elapsed). If the database records the unbind anyway by the time the rollout is done (#1770 R-A), the
+    rollback keeps the annotation, sends the intent back to unbind-release, applies the frozen, scaled-down release
+    again and waits until its Pods are gone (so no bound runtime runs against an unbound database), and refuses;
+    `--resume` then finishes on that record only when it is this disconnect's own (actor and reason), never writing
+    a second one, and ends any work created since with `disconnect-repository` (which the store admits once
+    unbound, and refuses while work is in flight: resume again once it is quiescent).
+  - Any other unbound record found there (a foreign or older unbind) stops the resume. The installation is then
+    frozen, scaled down and annotated unbound, which is the safe state: keep it. Read the record's actor and reason
+    with `./install.sh repository status`. Do not remove the annotation and do not roll back by hand: the database
+    serves no repository, so only a connect (S7) serves one again. Keep the intent file until then; it blocks every
+    other writer of the installation.
+  - A resume that starts at `done` (interrupted after verify was saved) re-checks the cluster and the annotation.
+    With the annotation removed by hand it refuses, and reads the database to name the way out: when the newest
+    record is this disconnect's unbind, annotate the authority ConfigMap `ai-sdlc.io/binding-state=unbound` again,
+    then resume; otherwise (another record followed, or the database cannot be read) do not annotate, and check
+    `repository status` first. For S7: a history record whose intent file still exists is unfinished (the archive is
+    written before the served record and the intent's removal), and must not be read as finished.
   - Rolling back by hand, when `--rollback` refuses because the release values differ from the snapshot beyond what
-    the disconnect changes, or because the snapshot is missing or changed. Keep the intent. Take the departing policy
-    and the intake setting before the drain from the snapshot (`<state>/repository-bindings/<owner>__<name>.json`:
-    `authority.policyJSON` and `release.intakePaused`). Without a valid snapshot, take them from the release history
-    instead (`helm history ai-sdlc -n ai-sdlc-runtime`, then `helm get values ai-sdlc -n ai-sdlc-runtime --revision N`
-    of the last revision before the one with `runtime.unbound`): its `authority.policyJSON` must hash (sha256 of the
-    exact text) to the intent's `plan.source.policySHA256` (`<state>/repository-rotation.json`), and intake was
-    running before the drain exactly when the intent's `completed.drain.pausedByDrain` is true. If no revision gives
-    a policy with that digest, stop: do not remove the annotation. Then upgrade
-    the release with that policy as `authority.policyJSON`, `runtime.unbound` removed and `runtime.intakePaused` as
-    recorded; wait for the runtime Deployments to roll out; check the database still records the repository bound
+    the disconnect changes, or because the snapshot is missing or changed. Keep the intent. Start from the current
+    release values (`helm get values ai-sdlc -n ai-sdlc-runtime`): every value but three stays as it is now (images,
+    profiles and any change made since are not taken from an old revision). The three:
+    - `authority.policyJSON`: the departing policy. From the snapshot (`<state>/repository-bindings/<owner>__<name>
+      .json`, `authority.policyJSON`); without a valid snapshot, from the release history: in `helm history ai-sdlc
+      -n ai-sdlc-runtime`, find the first revision after the drain's whose values have `runtime.unbound: true` (the
+      disconnect's unbound release; a later one is a resume applying the same values) and take
+      `authority.policyJSON` from the revision just before it (`helm get values ai-sdlc -n ai-sdlc-runtime
+      --revision N-1`, the drain's). Either way its sha256 (of the exact text) must equal the intent's
+      `plan.source.policySHA256` (`<state>/repository-rotation.json`); if it does not, stop and keep the annotation.
+    - `runtime.unbound`: removed.
+    - `runtime.intakePaused`: as before the drain, from the snapshot's `release.intakePaused`, or without one
+      `false` exactly when the intent's `completed.drain.pausedByDrain` is true (the drain paused a running intake).
+
+    Then upgrade the release with those values; wait for the runtime Deployments to roll out; check that no
+    container labelled `ai-sdlc.io/unbind=<plan digest 16>` exists and that 60 s have passed since the intent's
+    `unbindAttemptAt`, if it has one; check that the database still records the repository bound
     (`repository status`); remove the annotation (`kubectl annotate configmap ai-sdlc-authority -n ai-sdlc-runtime
     ai-sdlc.io/binding-state-`); then move the intent file `<state>/repository-rotation.json` aside. Removing the
     annotation earlier would open the in-cluster gate on a stopped runtime.
+  - Build releases (`build.enabled`, with `build.outerPolicyJSON` and `build.configJSON`) are out of scope for a
+    disconnect (#1770 R-C): the plan refuses a build bundle and the Konflux platform, the only ones that install
+    them, so such a release never reaches unbind-release; `--rollback` refuses one too (no values candidate), and
+    the manual procedure above does not cover it.
   - `openshift down --forget-state` warns when the local served record says unbound (the cluster stays unbound and
     only that state names what it is parked on). An interrupted disconnect is named in its plan and refused, as any
     interrupted rotation is (#1643): only that state resumes or rolls it back, so it must be resumed, rolled back or
