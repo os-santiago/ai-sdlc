@@ -56,7 +56,8 @@ class RealWorkflowTests(unittest.TestCase):
         for condition in ("        if: github.event_name == 'push'\n", "        if: matrix.shard == 'unit'\n"):
             with self.subTest(condition=condition):
                 messages = [message for _, message in self.findings(self.mutate(step, step + condition))]
-                self.assertEqual(messages, ['tools/test_install_repository_rotate.py runs under an if: condition '
+                self.assertEqual(messages, ['a test step of shard job installer-unit-1 runs under an if: condition',
+                                            'tools/test_install_repository_rotate.py runs under an if: condition '
                                             'of a step of job installer-unit-1; a split part must always run'])
 
     def test_a_job_under_a_condition_is_reported(self):
@@ -162,6 +163,37 @@ class ShardTests(unittest.TestCase):
                         'success success', '', 'success success success success'):
             with self.subTest(results=results):
                 self.assertNotEqual(run(results), 0)
+
+    def test_a_shard_test_step_that_can_hide_a_failure_is_reported(self):
+        step = '      - name: Run the installer unit tests, shard 1/3\n'
+        line = '          python3 -m unittest test_install_repository_rotate -v\n'
+        job = '    name: installer-unit (shard 1/3)\n'
+        for old, new, expected in (
+                (step, step + '        continue-on-error: true\n', 'must not use continue-on-error'),
+                (job, job + '    continue-on-error: true\n', 'must not use continue-on-error'),
+                (step, step + "        if: github.event_name == 'push'\n", 'runs under an if: condition'),
+                (line, line.replace(' -v\n', ' -v || true\n'), 'must be exactly one'),
+                (line, line.replace(' -v\n', ' -v; true\n'), 'must be exactly one'),
+                # The coverage scanner already cannot read these as certain runs.
+                (line, '          set +e\n' + line, 'cannot read a test run'),
+                (line, line.replace(' -v\n', ' -v &\n'), 'cannot read a test run')):
+            with self.subTest(new=new):
+                messages = [m for _, m in self.findings(self.mutate(old, new))]
+                self.assertTrue([m for m in messages if expected in m and 'installer-unit-1' in m], messages)
+
+    def test_the_aggregate_step_must_run_and_fail(self):
+        step = '      - name: Require every installer unit shard\n'
+        job = '  installer-unit:\n    runs-on: ubuntu-latest\n'
+        for old, new, expected in (
+                (step, step + '        if: false\n', 'must not have an if: condition'),
+                (step, step + "        if: ${{ needs.installer-unit-1.result == 'success' }}\n",
+                 'must not have an if: condition'),
+                (step, step + '        continue-on-error: true\n', 'must not use continue-on-error'),
+                (job, job + '    continue-on-error: true\n', 'must not use continue-on-error')):
+            with self.subTest(new=new):
+                messages = [m for _, m in self.findings(self.mutate(old, new))]
+                self.assertTrue([m for m in messages if expected in m and 'aggregate job installer-unit' in m],
+                                messages)
 
     def test_missing_shard_or_aggregate_jobs_are_reported(self):
         text = self.mutate('  installer-unit-3:\n', '  installer-unit-three:\n')

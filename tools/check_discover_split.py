@@ -72,6 +72,7 @@ AGGREGATE_SCRIPT = (
     '  count=$((count + 1))\n'
     'done\n'
     'test "$count" -eq "$SHARDS"\n')
+UNITTEST_STEP = re.compile(r'python3 -m unittest(?: [A-Za-z_][\w.]*)+ -v')
 NEEDS = re.compile(r'^    needs:\s*\[([^\]]*)\]\s*$')
 
 
@@ -111,6 +112,29 @@ def check_shards(root, workflow, spec):
                                              % (len(in_shards), ', '.join(sorted(in_shards)))))
         if outside:
             findings.append(orphaned.Finding(name, 1, 'runs outside the shard jobs, in %s' % ', '.join(outside)))
+    # A shard must fail when its tests fail: no condition, no tolerated
+    # failure, and a test step that is one plain unittest command.
+    guarded = conditions(lines)
+    invocation_lines = {invocation.line - 1 for invocation in invocations}
+    for shard in shards:
+        first, last = spans[shard]
+        nodes = ci_text.decode_yaml(lines[first:last + 1])
+        if any(node.key == 'continue-on-error' for node in nodes):
+            findings.append(orphaned.Finding(workflow, first + 1, 'shard job %s must not use continue-on-error: a '
+                                             'failed test would leave it successful' % shard))
+        for step_start, body in steps(lines, first, last):
+            span = range(step_start, step_start + len(body.splitlines()))
+            if not invocation_lines.intersection(span):
+                continue
+            if guarded.get(step_start):
+                findings.append(orphaned.Finding(workflow, step_start + 1, 'a test step of shard job %s runs under an if: '
+                                                 'condition' % shard))
+            script = [node.value for node in ci_text.decode_yaml(body.splitlines())
+                      if node.path == ('-',) and node.key == 'run']
+            command = ' '.join(script[0].replace('\\\n', ' ').split()) if len(script) == 1 else ''
+            if not UNITTEST_STEP.fullmatch(command):
+                findings.append(orphaned.Finding(workflow, step_start + 1, 'a test step of shard job %s must be exactly one '
+                                                 '"python3 -m unittest <modules> -v" command, not %r' % (shard, command)))
     for shard in shards:
         if not any(shard in jobs_ for jobs_ in where.values()):
             findings.append(orphaned.Finding(workflow, spans[shard][0] + 1, 'shard job %s runs no module of %s/%s'
@@ -128,7 +152,13 @@ def check_shards(root, workflow, spec):
     if condition != ['always()']:
         findings.append(orphaned.Finding(workflow, first + 1, 'aggregate job %s must run if: always() (a failed '
                                          'shard would otherwise skip it), not %s' % (aggregate, condition)))
+    if any(node.key == 'continue-on-error' for node in nodes):
+        findings.append(orphaned.Finding(workflow, first + 1, 'aggregate job %s must not use continue-on-error'
+                                         % aggregate))
     step = (aggregate, 'steps', '-')
+    if any(node.path == step and node.key == 'if' for node in nodes):
+        findings.append(orphaned.Finding(workflow, first + 1, 'the step of aggregate job %s must not have an if: '
+                                         'condition (a skipped step is not a failure)' % aggregate))
     runs = [node.value for node in nodes if node.path == step and node.key == 'run']
     uses = [node for node in nodes if node.path == step and node.key == 'uses']
     env = {node.key: node.value for node in nodes if node.path == step + ('env',)}
