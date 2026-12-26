@@ -2,6 +2,7 @@ package execution_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 
@@ -28,15 +29,11 @@ func resumeFixture(t *testing.T) (execution.PublishedMergeTestFixture, *plannerT
 	f, threads, forge, planner, subject := plannerFixture(t, &cfg)
 	pushedRound(t, f, &planner, subject, []externalreview.Item{{Thread: bot.ID, Path: bot.Path, Line: 3, Text: "The assertion is vacuous."}})
 	threads.threads = []externalreview.Thread{bot}
-	adminExec(t, f, `CREATE FUNCTION fail_resolve_begin() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN RAISE EXCEPTION 'injected resolve-begin failure'; END $$`)
-	adminExec(t, f, `CREATE TRIGGER fail_resolve_begin BEFORE UPDATE ON external_review_replies FOR EACH ROW
- WHEN (OLD.resolve_state = 'none' AND NEW.resolve_state = 'intent') EXECUTE FUNCTION fail_resolve_begin()`)
+	restore := failResolveBegin(t, f)
 	if _, e := planner.Step(context.Background(), subject); e == nil {
 		t.Fatal("the failed resolve-begin was not reported")
 	}
-	adminExec(t, f, `DROP TRIGGER fail_resolve_begin ON external_review_replies`)
-	adminExec(t, f, `DROP FUNCTION fail_resolve_begin()`)
+	restore()
 	if !slices.Equal(forge.replies, []string{bot.ID}) || len(forge.resolves) != 0 {
 		t.Fatal("first step", forge.replies, forge.resolves)
 	}
@@ -44,6 +41,20 @@ BEGIN RAISE EXCEPTION 'injected resolve-begin failure'; END $$`)
 		t.Fatal("the failed begin changed the row", state, resolve)
 	}
 	return f, threads, forge, planner, subject, bot
+}
+
+// failResolveBegin makes every resolution begin fail in the database (as a
+// lost connection would) until the returned function is called.
+func failResolveBegin(t *testing.T, f execution.PublishedMergeTestFixture) func() {
+	t.Helper()
+	adminExec(t, f, `CREATE FUNCTION fail_resolve_begin() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'injected resolve-begin failure'; END $$`)
+	adminExec(t, f, `CREATE TRIGGER fail_resolve_begin BEFORE UPDATE ON external_review_replies FOR EACH ROW
+ WHEN (OLD.resolve_state = 'none' AND NEW.resolve_state = 'intent') EXECUTE FUNCTION fail_resolve_begin()`)
+	return func() {
+		adminExec(t, f, `DROP TRIGGER fail_resolve_begin ON external_review_replies`)
+		adminExec(t, f, `DROP FUNCTION fail_resolve_begin()`)
+	}
 }
 
 func resolutionRow(t *testing.T, f execution.PublishedMergeTestFixture, thread string) (string, string) {
@@ -155,5 +166,53 @@ func TestExternalReviewUncertainAddressedReplyIsNotResumed(t *testing.T) {
 	}
 	if state, resolve := resolutionRow(t, f, bot.ID); state != "uncertain" || resolve != "none" {
 		t.Fatal(state, resolve)
+	}
+}
+
+// A resumed begin that fails again is reported, not swallowed: the step
+// fails and the row is unchanged, so a later step resumes once more (audit
+// R6 of #1777). Twin: the next step, without the fault, resolves.
+func TestExternalReviewResumedBeginFailureIsReported(t *testing.T) {
+	ctx := context.Background()
+	f, _, forge, planner, subject, bot := resumeFixture(t)
+	restore := failResolveBegin(t, f)
+	if _, e := planner.Step(ctx, subject); !errors.Is(e, externalreviewflow.ErrPlanner) {
+		t.Fatal("a failed resumed begin was not reported", e)
+	}
+	restore()
+	if state, resolve := resolutionRow(t, f, bot.ID); state != "sent" || resolve != "none" {
+		t.Fatal("the failed resumed begin changed the row", state, resolve)
+	}
+	if len(forge.resolves) != 0 || len(forge.replies) != 1 {
+		t.Fatal("a failed resumed begin wrote", forge.replies, forge.resolves)
+	}
+	if out, e := planner.Step(ctx, subject); e != nil || out.Resolved != 1 || !slices.Equal(forge.resolves, []string{bot.ID}) {
+		t.Fatal("the next step did not resume", out, e, forge.resolves)
+	}
+}
+
+// A person who joins after the resumed step's re-read and before its write
+// is caught by the thread re-check inside the write fence: nothing is
+// resolved and the outcome is uncertain (final). The first-attempt path's
+// window is tested in TestExternalReviewAddressedNeverAnswersAThreadAPersonJoined
+// (audit R8 of #1777).
+func TestExternalReviewResumedResolutionRechecksTheThreadInsideTheFence(t *testing.T) {
+	ctx := context.Background()
+	f, threads, forge, planner, subject, bot := resumeFixture(t)
+	reads := threads.participantReads
+	forge.beforeResolve = func() {
+		if threads.participantReads == reads {
+			t.Error("the resumed step did not re-read the thread before its begin")
+		}
+		threads.joined = map[string][]string{bot.ID: {"coderabbitai", "maintainer"}}
+	}
+	if _, e := planner.Step(ctx, subject); e != nil {
+		t.Fatal(e)
+	}
+	if len(forge.resolves) != 0 {
+		t.Fatal("a thread a person joined inside the window was resolved", forge.resolves)
+	}
+	if _, resolve := resolutionRow(t, f, bot.ID); resolve != "uncertain" {
+		t.Fatal("the fenced resolution was not recorded uncertain", resolve)
 	}
 }
