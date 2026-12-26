@@ -94,8 +94,11 @@ product-code change after the audit needs a delta re-audit.
   sleep in a test beyond the count its reviewed allowlist accepts for that
   file. Out of its scope: failure-bound timeouts (a `select` on
   `time.After`, `context.WithTimeout`, `subprocess` `timeout=`,
-  `Event.wait(timeout)`), indirections (`getattr`, `importlib`, rebinding)
-  and shell `sleep` in child processes.
+  `Event.wait(timeout)`), indirections (`getattr`, `importlib`, rebinding),
+  indirect Go waits (`c := time.After(d); <-c`, `for range time.Tick`,
+  `time.NewTimer`, a `select` whose only case is a timer) and shell `sleep`
+  in child processes. Helpers that tests run outside the `test_*.py` /
+  `*_test.go` pattern are scanned only when listed in its `HELPERS`.
 - Report mutants as a list of names, not a count.
 
 ## Validation
