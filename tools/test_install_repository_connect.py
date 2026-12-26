@@ -409,6 +409,16 @@ class HappyPathTests(ConnectHarness):
 class PlanTests(ConnectHarness):
     def test_the_plan_is_read_only_and_deterministic(self):
         self.allow_other()
+        # The fake database names each connection row (row-<n>) and creates
+        # its empty connect plan list the first time an operation reads them,
+        # as the store's rows and table always exist; do that first, so only a
+        # write by the plan would show below. The plan reads the token
+        # (inspect-connect-plan) to choose its attempt.
+        def materialize(cluster):
+            cluster['database'].setdefault('connectPlans', [])
+            for index, row in enumerate(cluster['database']['connections']):
+                row.setdefault('id', 'row-%d' % index)
+        self.update(materialize)
         before = self.cluster()
         first, second = self.planned_connect(), self.planned_connect()
         self.assertEqual(first, second)
@@ -708,6 +718,47 @@ class ResumeTests(ConnectHarness):
             self.assert_connected(self.run_connect(confirm=token, resume=True, **self.inputs()))
 
 
+    def removed_before_save(self):
+        """A crash after verify removed the unbound annotation and the marker,
+        before it saved step 3 (CodeRabbit on #1782): the intent says step 2,
+        the cluster says bound."""
+        self.allow_other()
+        token = self.planned_connect()['confirm']
+        original = connection.remove_marker
+
+        def removed_then_crash(*args, **kwargs):
+            original(*args, **kwargs)
+            raise Crash('after removal')
+        with patch.object(connection, 'remove_marker', removed_then_crash), self.assertRaises(Crash):
+            self.run_connect(confirm=token, **self.inputs())
+        self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 2)
+        self.assertNotIn(rotation.BINDING_STATE_ANNOTATION, self.annotations())
+        self.assertNotIn(rotation.CONNECT_PLAN_ANNOTATION, self.annotations())
+        return token
+
+    def test_a_crash_between_the_marker_removal_and_its_save_resumes(self):
+        token = self.removed_before_save()
+        self.assert_connected(self.run_connect(confirm=token, resume=True, **self.inputs()))
+        self.assertIsNone(rotation.read_intent(self.state))
+
+    def test_the_removed_annotations_are_admitted_only_for_this_connect(self):
+        # Twin: the same partial removal, but the database's newest served row
+        # is not the connection this intent recorded: refused, nothing changed.
+        token = self.removed_before_save()
+        self.update(lambda c: c['database']['connections'].append(dict(c['database']['connections'][-1], id='row-new')))
+        # The layer check refuses, before any verify step.
+        with self.assertRaisesRegex(rotation.Refused, 'layers-disagree: The authority ConfigMap records the installation bound'):
+            self.run_connect(confirm=token, resume=True, **self.inputs())
+        self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 2)
+        # Twin: before step 2 the removal never ran, so a bound cluster refuses.
+        self.setUp()
+        token = self.removed_before_save()
+        intent = rotation.read_intent(self.state)
+        intent['verifyStep'] = 1
+        rotation.save(self.adapter(), intent)
+        with self.assertRaisesRegex(rotation.Refused, 'layers-disagree: The authority ConfigMap records the installation bound'):
+            self.run_connect(confirm=token, resume=True, **self.inputs())
+
 class AbandonTests(ConnectHarness):
     def test_a_connect_stopped_at_mark_is_abandoned(self):
         self.allow_other()
@@ -724,6 +775,46 @@ class AbandonTests(ConnectHarness):
         self.assert_parked()
         self.assertTrue(Path(result['record']).is_file())
         self.assertIsNone(rotation.read_intent(self.state))
+
+    def abandoned_at_mark(self):
+        """A connect interrupted at mark (its token registered and the marker
+        set, no other effect), then abandoned: the token aborted."""
+        token = self.interrupted('credentials')
+        intent = rotation.read_intent(self.state)
+        intent['phase'] = 'mark'
+        intent['completed'].pop('mark')
+        rotation.save(self.adapter(), intent)
+        self.closing('abandon', token)
+        return token, intent['plan']
+
+    def test_the_same_inputs_plan_a_new_attempt_after_an_abandon(self):
+        # CodeRabbit on #1782: an abandon at mark aborts the token and changes
+        # nothing the plan reads once the target's merge rule exists (the
+        # first validate created it, so the first re-plan adopts it), so the
+        # same inputs plan the same binding again; the attempt moves the
+        # digest past the aborted token.
+        self.allow_other()
+        self.abandoned_at_mark()
+        second, plan_ = self.abandoned_at_mark()
+        self.assertEqual((plan_['attempt'], plan_['ruleset']['action']), (0, 'adopt'))
+        planned = self.planned_connect()
+        self.assertNotEqual(planned['confirm'], second)
+        self.assertEqual(planned['plan']['attempt'], 1)
+        self.assertEqual(dict(planned['plan'], attempt=0), plan_)
+        # Stable between --plan and --confirm: a second --plan is the same.
+        self.assertEqual(self.planned_connect()['confirm'], planned['confirm'])
+        # The aborted token is never replayed.
+        with self.assertRaisesRegex(rotation.Refused, 'does not match the current plan'):
+            self.run_connect(confirm=second, **self.inputs())
+        self.assert_connected(self.run_connect(confirm=planned['confirm'], **self.inputs()))
+        self.assertEqual([plan_['state'] for plan_ in self.plans()], ['aborted', 'aborted', 'connected'])
+
+    def test_an_unclosed_attempt_keeps_its_digest(self):
+        # Twin: with no closed token the attempt stays 0, plan after plan.
+        self.allow_other()
+        planned = self.planned_connect()
+        self.assertEqual(planned['plan']['attempt'], 0)
+        self.assertEqual(self.planned_connect()['confirm'], planned['confirm'])
 
     def test_past_mark_an_active_token_needs_rollback(self):
         self.allow_other()
@@ -797,6 +888,59 @@ class RecoverTests(ConnectHarness):
         self.assertEqual(rotation.served_record(self.state)['repository'], OTHER)
         self.assertIsNone(rotation.unbound_record(self.state))
         self.assertTrue(Path(result['record']).is_file())
+
+    def recovered_with_grant(self, delivering=True, environment=None):
+        """A connect to OTHER under an allowlist entry granting delivery,
+        recorded, its intent lost, then recovered with the release
+        delivering (or not)."""
+        live = json.loads(self.cluster()['configmaps'][AUTHORITY]['data']['policy.json'])
+        grant = {'environment': environment or live['environment'], 'optionsSHA256': 'a' * 64}
+        self.record(allowlist_document(allowlist_entry(OTHER, self.other_sha(), delivery=grant)))
+        token = self.interrupted('record', True)
+        self.lose_intent()
+        self.update(lambda c: c['release'].update(delivery={'enabled': delivering}))
+        self.closing('recover', token)
+        return token, grant
+
+    def test_a_recovered_connect_is_archived_as_a_finished_one(self):
+        # CodeRabbit on #1782: delivery after a recovery reads the finished
+        # connect's history record, its phase done, its kept grant and entry.
+        token, grant = self.recovered_with_grant()
+        record = rotation.archived(self.state)[-1]
+        self.assertEqual((record['planDigest'], record['phase'], rotation.record_kind(record)), (token, rotation.DONE, 'connect'))
+        plan_ = rotation.granting_plan(self.state, SimpleNamespace(repository=OTHER), None)
+        self.assertEqual(plan_, record['plan'])
+        self.assertEqual(rotation.kept_delivery_grant(plan_), grant)
+        # The delivery collision history verifies its manifest.
+        validated = record['completed']['validate']
+        self.assertEqual(rotation.manifest_digest(project_install.load(validated['manifestPath'], OTHER)),
+                         validated['manifestSHA256'])
+        self.assertIn(record, rotation.strict_history(self.state))
+
+    def test_a_recovered_connect_keeps_no_grant_the_release_does_not_use(self):
+        # Twins: the release does not deliver, or the grant is for another
+        # environment: archived finished, but no kept grant.
+        for delivering, environment in ((False, None), (True, 'ai-sdlc-other-environment')):
+            with self.subTest(delivering=delivering, environment=environment):
+                self.setUp()
+                token, _ = self.recovered_with_grant(delivering, environment) if delivering is False else self.recovered_unused(environment)
+                record = rotation.archived(self.state)[-1]
+                self.assertEqual((record['planDigest'], record['phase']), (token, rotation.DONE))
+                self.assertIsNone(rotation.kept_delivery_grant(record['plan']))
+                self.assertNotIn('validate', record['completed'])
+
+    def recovered_unused(self, environment):
+        live = json.loads(self.cluster()['configmaps'][AUTHORITY]['data']['policy.json'])
+        self.record(allowlist_document(allowlist_entry(OTHER, self.other_sha(), delivery={
+            'environment': environment, 'optionsSHA256': 'a' * 64})))
+        token = self.interrupted('record', True)
+        self.lose_intent()
+        # Delivering under a grant of another environment: the recovery still
+        # finishes (the entry grants delivery), but keeps no grant for it.
+        self.update(lambda c: c['release'].update(delivery={'enabled': True}))
+        self.closing('recover', token)
+        self.assertNotEqual(live['environment'], environment)
+        return token, None
 
     def test_a_recorded_restore_is_recovered_after_its_bound_upgrade(self):
         token = self.interrupted('record', True, restore=True)
