@@ -451,14 +451,19 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, authorizati
 		return Snapshot{}, none, scanFailure("snapshot-label-actor", err)
 	}
 	var reads *authorshipReads
+	deferred := false
 	if source, ok := p.Source.(AuthorshipSource); ok && p.authorizationRequested(first, actor, event) {
-		// A dispatched issue never enters the gate again (record returns
-		// at its dispatch key first), so its authorization is not read:
-		// no call is spent, and a failing read never counts it unavailable.
+		// A dispatched issue enters the gate again only when record
+		// delivers it again (a stranded pull request the release manager
+		// superseded, issue #1508); otherwise record returns at its
+		// dispatch key first. Its authorization is read only then: no
+		// call is spent on a dispatched issue, and a failing read never
+		// counts it unavailable. A head lookup that fails stops the scan.
 		dispatched, err := p.dispatchedHead(ctx, first, actor, event)
 		if err != nil {
 			return Snapshot{}, none, scanFailure("revision-lookup", err)
 		}
+		deferred = dispatched
 		if !dispatched {
 			read, err := readAuthorship(ctx, source, number, event, p.Config.TriggerLabel, actor.ID)
 			if err != nil {
@@ -494,14 +499,18 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, authorizati
 	if reads != nil && snapshot.Eligible {
 		auth = p.decideAuthorization(*reads, last)
 	}
+	auth.deferred = deferred && snapshot.Eligible
 	return snapshot, auth, nil
 }
 
 // dispatchedHead reports whether the issue's head is the dispatch key of the
 // eligible snapshot the first read shows (contentKey, under the current
-// configuration and authority revision): the issue was recorded for
-// dispatch with this content. The second read must equal the first, so the
-// snapshot record sees has the same key.
+// configuration and authority revision) and record would not deliver it
+// again: the issue was recorded for dispatch with this content, and no
+// stranded pull request of its generation was superseded (the check record
+// makes, strandedSuperseded). The second read must equal the first, so the
+// snapshot record sees has the same key. A supersession that commits after
+// this check is deferred by record to the next scan (authorization.deferred).
 func (p Poller) dispatchedHead(ctx context.Context, first forge.Issue, actor forge.Actor, event int64) (bool, error) {
 	policy, _, err := p.current()
 	if err != nil {
@@ -517,7 +526,18 @@ func (p Poller) dispatchedHead(ctx context.Context, first forge.Issue, actor for
 	if err != nil {
 		return false, errors.New("intake head lookup failed")
 	}
-	return head == contentKey(s, false), nil
+	if head != contentKey(s, false) {
+		return false, nil
+	}
+	superseded := false
+	if err := p.DB.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		superseded, err = p.strandedSuperseded(ctx, tx, s)
+		return err
+	}); err != nil {
+		return false, errors.New("intake stranding lookup failed")
+	}
+	return !superseded, nil
 }
 
 // recordOutcome is what record did with one snapshot: recorded a new
@@ -617,7 +637,11 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, auth authorizatio
 			if err != nil {
 				return err
 			}
-			if !superseded {
+			// A supersession snapshot did not see (it committed after
+			// dispatchedHead) left the authorization unread: the issue is
+			// delivered again on the next scan, after its reads, never
+			// past the gate without them.
+			if !superseded || auth.deferred {
 				return observe(generation, dispatchKey)
 			}
 			outcome.redelivered = true
@@ -625,8 +649,8 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, auth authorizatio
 		// The gate decides every other eligible observation: one whose
 		// authorization is unavailable is skipped (design v1.1, M1). Its
 		// hold, its row and its observation stay as they are; a dispatched
-		// issue was observed above, as before, since the gate never runs
-		// for it again.
+		// issue was observed above, as before, unless it is delivered
+		// again, which the gate decides like any other.
 		if snapshot.Eligible && auth.state == authorizationUnavailable {
 			outcome.skipped = true
 			return nil

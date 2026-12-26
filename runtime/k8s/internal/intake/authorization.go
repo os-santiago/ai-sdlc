@@ -56,6 +56,10 @@ const (
 type authorization struct {
 	state  authorizationState
 	reason string
+	// deferred: the issue's head was dispatched when the snapshot was
+	// taken, so its authorization was not read; record must not deliver
+	// it again in this scan.
+	deferred bool
 }
 
 // Reasons an issue's authorization was unavailable (the label of

@@ -235,7 +235,8 @@ func authorizationRateLimit(t *testing.T, read string) {
 	}
 }
 
-// A dispatched issue never re-enters the gate (design v1.2): after the gate
+// A dispatched issue never re-enters the gate unless it is delivered again
+// (design v1.2; TestAuthorizationGatesARedeliveredIssue): after the gate
 // passed it and it was recorded for dispatch, its authorization is not read
 // again (#1811 audit LOW-2: no call, and a failing read is never counted
 // unavailable), it is neither held nor requested a row, and it is still
@@ -296,5 +297,105 @@ func TestAuthorizationNeverRegatesADispatchedIssue(t *testing.T) {
 		if !f.observedAt(t, 388).After(before) {
 			t.Fatal("record did not observe the dispatched head under", auth)
 		}
+	}
+}
+
+// A dispatched issue delivered again enters the gate like any other
+// (#1811 audit LOW-5): an advisory dispatched while the gate was off, whose
+// pull request an upgrade stranded and the release manager superseded
+// after the gate was turned on, is read and held for its disposition, not
+// recorded to generation past the gate. Its twin, the same dispatched
+// issue before the supersession (only stranded), makes no read.
+func TestAuthorizationGatesARedeliveredIssue(t *testing.T) {
+	f := dispositionSetup(t, 389)
+	f.advisory(389)
+	f.poller.Dispositions = false
+	if first := f.scan(t); first.Recorded != 1 || f.recorded(t, 389) != f.lanes.main {
+		t.Fatalf("advisory not dispatched with the gate off %+v", first)
+	}
+	f.poller.Dispositions = true
+	_, publication := f.publishedLane(t, 389, 45)
+	f.strand(t, publication, 389, "stranded", "")
+	reads := f.lanes.reads
+	if twin := f.scan(t); f.lanes.reads != reads || twin.Recorded != 0 || len(twin.Holds) != 0 || len(twin.Redelivered) != 0 {
+		t.Fatalf("a dispatched, only stranded issue was read or gated %+v", twin)
+	}
+	if state, _, _, _ := f.disposition(t, 389); state != "" {
+		t.Fatal("a dispatched issue was requested a disposition", state)
+	}
+	f.strand(t, publication, 389, "superseded", "clock_timestamp()")
+	r := f.scan(t)
+	if f.lanes.reads != reads+1 {
+		t.Fatal("the redelivered issue's authorization was not read", f.lanes.reads-reads)
+	}
+	if r.Recorded != 0 || len(r.Holds) != 1 || r.Holds[0].Issue != 389 || r.Holds[0].Reason != store.LaneHoldDispositionPending {
+		t.Fatalf("the redelivered advisory passed the gate %+v", r)
+	}
+	// Admission accepts the held revision: the gate requests its row.
+	f.decide(t, 389, "accepted")
+	f.scan(t)
+	if state, _, _, _ := f.disposition(t, 389); state != store.DispositionPending {
+		t.Fatal("the redelivered advisory was not requested its disposition", state)
+	}
+}
+
+// A supersession the snapshot did not see (it committed after the head
+// check, so the authorization was not read) is delivered on the next scan,
+// never in this one past the gate: record observes the head and returns.
+func TestAuthorizationDefersARedeliveryItDidNotRead(t *testing.T) {
+	f := dispositionSetup(t, 390)
+	f.advisory(390)
+	f.poller.Dispositions = false
+	f.scan(t)
+	f.poller.Dispositions = true
+	_, publication := f.publishedLane(t, 390, 45)
+	_, revision, generation := f.head(t, 390)
+	ctx := context.Background()
+	f.due(t)
+	lease, err := f.poller.reserve(ctx, time.Now())
+	if err != nil || lease == nil {
+		t.Fatal("fixture lease unavailable")
+	}
+	reads := f.lanes.reads
+	snapshot, auth, err := f.poller.snapshot(ctx, 390)
+	if err != nil || !auth.deferred || f.lanes.reads != reads {
+		t.Fatal("the dispatched head was read", auth, err, f.lanes.reads-reads)
+	}
+	f.strand(t, publication, 390, "superseded", "clock_timestamp()")
+	before := f.observedAt(t, 390)
+	outcome, err := f.poller.record(ctx, snapshot, auth, lease.token, time.Now())
+	_, nowRevision, nowGeneration := f.head(t, 390)
+	if err != nil || outcome.redelivered || outcome.created || outcome.held != nil || nowRevision != revision || nowGeneration != generation {
+		t.Fatalf("an unread redelivery was recorded %+v %v", outcome, err)
+	}
+	if !f.observedAt(t, 390).After(before) {
+		t.Fatal("the deferred head was not observed")
+	}
+	f.exec(t, `UPDATE intake_cursors SET lease_token=NULL,lease_until=NULL`)
+	if r := f.scan(t); len(r.Holds) != 1 || r.Holds[0].Reason != store.LaneHoldDispositionPending || f.lanes.reads != reads+1 {
+		t.Fatalf("the deferred redelivery was not gated on the next scan %+v", r)
+	}
+}
+
+// A head lookup that fails stops the scan at revision-lookup (#1811 audit
+// N12): the issue is never taken for dispatched, nor read.
+func TestAuthorizationHeadLookupFailureStopsTheScan(t *testing.T) {
+	f := dispositionSetup(t, 391)
+	f.pendingAdvisory(t, 391)
+	ctx := context.Background()
+	lock, err := f.admin.Pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	if _, err := lock.Exec(`LOCK TABLE intake_heads IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	reads := f.lanes.reads
+	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	_, auth, err := f.poller.snapshot(short, 391)
+	if err == nil || ScanStep(err) != "revision-lookup" || auth.deferred || f.lanes.reads != reads {
+		t.Fatal("a failing head lookup did not stop the scan", ScanStep(err), err, auth, f.lanes.reads-reads)
 	}
 }
