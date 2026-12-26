@@ -177,7 +177,8 @@ class SeededCaseTests(unittest.TestCase):
                          ('not_affected', 'component_not_present', None))
         self.assertEqual(record['advisories'], ['CVE-2022-22965'])
         self.assertEqual(record['packages'], [{'advisories': ['CVE-2022-22965'], 'coordinates': SPRING, 'fixed': '5.3.18',
-                                               'status': 'not-present', 'resolved': [], 'resolvedCount': 0}])
+                                               'status': 'not-present', 'resolved': [], 'resolvedCount': 0,
+                                               'lowestResolved': None, 'scopes': []}])
         self.assertEqual(record['resolution']['artifacts'], 453)
         self.assertEqual(record['resolution']['tool'], disposition.RESOLVER)
         self.assertRegex(record['resolution']['sha256'], r'^[0-9a-f]{64}$')
@@ -1444,6 +1445,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(evidence['scope'], 'default-profile-build')
         self.assertEqual(evidence['propertyKeyed'], ['it-coverage:it-coverage', 'native:native'])
         self.assertEqual(evidence['explicitOnly'], [])
+        self.assertEqual(evidence['uncovered'], ['it-coverage:it-coverage', 'native:native'])
         self.assertEqual(evidence['models'], [{'source': 'checkout',
                                                'coordinates': 'io.quarkus.sample.super-heroes:rest-villains:1.0',
                                                'sha256': disposition._digest(module_pom())}])
@@ -1495,6 +1497,9 @@ class ProfileTests(unittest.TestCase):
         evidence = record['resolution']['profiles']
         self.assertEqual(evidence['propertyKeyed'], ['it:skip-it', 'native:native', 'rel:release'])
         self.assertEqual(evidence['explicitOnly'], ['off', 'production'])
+        # Every profile here is uncovered: the default one has activatable siblings (#1795 audit, P1).
+        self.assertEqual(evidence['uncovered'], ['it:skip-it', 'native:native', 'off', 'on', 'production', 'rel:release'])
+        self.assertEqual(disposition.uncovered_profiles(record), evidence['uncovered'])
 
     def test_every_system_property_of_the_pinned_image_is_refused(self):
         names = json.loads((FIXTURES / 'maven-system-properties.json').read_text())['names']
@@ -1686,6 +1691,315 @@ class ModelChainTests(unittest.TestCase):
         self.assertEqual(self.chain()[1], ('repository', 'org.example:local:1'))
         self.write(self.checkout + '/pom.xml', raw_pom('org.example:root:1', parent=self.parent('local')))
         self.assertEqual(self.chain('.')[1], ('repository', 'org.example:local:1'), 'the root module: ../pom.xml is outside')
+
+
+class SuppliedScopeTests(unittest.TestCase):
+    """#1732 stage 3 design review V5: the runtime supplies a provided or system artifact, so a fixed
+    version there proves nothing about the copy that runs."""
+
+    def decide(self, scope, version='1.15.0'):
+        text = tiny(f'org.apache.commons:commons-text:jar:{version}:{scope}', 'org.example:other:jar:1:compile')
+        return run(marker_body([{'coordinates': TEXT, 'fixed': '1.10.0'}]), text)
+
+    def test_a_fixed_package_in_provided_or_system_scope_is_undetermined(self):
+        for scope in ('provided', 'system'):
+            with self.subTest(scope=scope):
+                record = self.decide(scope)
+                self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'provided-scope-only'))
+                self.assertEqual(record['packages'][0]['status'], 'unknown')
+                self.assertTrue(record['packages'][0]['supplied'])
+
+    def test_the_positive_twins(self):
+        for scope in ('compile', 'runtime', 'test'):
+            with self.subTest(scope=scope):
+                record = self.decide(scope)
+                self.assertEqual((record['outcome'], record['justification']), ('not_affected', 'vulnerable_code_not_present'))
+                self.assertNotIn('supplied', record['packages'][0])
+
+    def test_a_vulnerable_provided_package_stays_affected(self):
+        self.assertEqual(self.decide('provided', '1.9')['outcome'], 'affected')
+
+    def test_any_supplied_variant_is_enough(self):
+        text = tiny('org.apache.commons:commons-text:jar:1.15.0:compile', 'org.apache.commons:commons-text:jar:tests:1.15.0:provided')
+        record = run(marker_body([{'coordinates': TEXT, 'fixed': '1.10.0'}]), text)
+        self.assertEqual(record['reason'], 'provided-scope-only')
+
+
+class UncoveredProfileTests(unittest.TestCase):
+    """#1732 stage 3 design review V5: a profile outside the default build (explicitOnly, or keyed on a
+    property a default build does not set) that could change the resolution refuses not_affected."""
+
+    decide = ProfileTests.decide
+    ROOT = ProfileTests.ROOT
+
+    def outcome(self, profiles, project_extra=''):
+        text = raw_pom(profiles=profiles).replace('<profiles>', project_extra + '<profiles>')
+        record = self.decide(models(text, 'org.example:root:1'), ids=['p'])
+        return record['outcome'], record['reason']
+
+    def test_dependencies_dependency_management_or_repositories_are_refused(self):
+        bodies = {'dependencies': '<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>'
+                                  '<version>1</version></dependency></dependencies>',
+                  'dependencyManagement': '<dependencyManagement><dependencies/></dependencyManagement>',
+                  'repositories': '<repositories><repository><id>r</id><url>https://example.org</url></repository></repositories>'}
+        activations = {'explicit': '', 'property': '<activation><property><name>native</name></property></activation>',
+                       'value': '<activation><property><name>release</name><value>true</value></property></activation>',
+                       'inactive by default': '<activation><activeByDefault>false</activeByDefault></activation>'}
+        for name, content in bodies.items():
+            for kind, activation in activations.items():
+                with self.subTest(element=name, activation=kind):
+                    self.assertEqual(self.outcome(f'<profile><id>p</id>{activation}{content}</profile>'),
+                                     ('undetermined', 'uncovered-profile-dependencies'))
+
+    PIN = ('<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>'
+           '<version>1</version></dependency></dependencies></dependencyManagement>')
+
+    def decided(self, profiles, ids):
+        record = self.decide(models(raw_pom(profiles=profiles), 'org.example:root:1'), ids=ids)
+        return (record['outcome'], record['reason']), record
+
+    def test_a_profile_a_production_build_can_turn_off_may_not_pin(self):
+        # #1795 audit P1: Maven turns off every activeByDefault profile of a POM when any sibling is
+        # activated (-P or its property), and a !prop profile with -Dprop. A production -Pnative build
+        # would drop the pin while the disposition says not_affected.
+        default = f'<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>{self.PIN}</profile>'
+        explicit = '<profile><id>native</id><properties><quarkus.native.enabled>true</quarkus.native.enabled></properties></profile>'
+        keyed = ('<profile><id>native</id><activation><property><name>native</name></property></activation>'
+                 '<properties><quarkus.native.enabled>true</quarkus.native.enabled></properties></profile>')
+        refused = ('undetermined', 'uncovered-profile-dependencies')
+        for name, profiles, ids, tokens in (
+                ('default plus an explicit sibling', default + explicit, ['p', 'native'], ['native', 'p']),
+                ('default plus a property-keyed sibling', default + keyed, ['p', 'native'], ['native:native', 'p']),
+                ('a negated property', f'<profile><id>p</id><activation><property><name>!skipPin</name></property>'
+                                       f'</activation>{self.PIN}</profile>', ['p'], ['p:skipPin']),
+                ('a negated value', f'<profile><id>p</id><activation><property><name>flavour</name><value>!lite</value>'
+                                    f'</property></activation>{self.PIN}</profile>', ['p'], ['p:flavour'])):
+            with self.subTest(name):
+                outcome, record = self.decided(profiles, ids)
+                self.assertEqual(outcome, refused)
+                self.assertEqual(record['resolution']['profiles']['uncovered'], tokens)
+
+    def test_a_default_profile_only_default_siblings_share_may_pin(self):
+        default = f'<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>{self.PIN}</profile>'
+        other = '<profile><id>q</id><activation><activeByDefault>true</activeByDefault></activation></profile>'
+        for name, profiles, ids in (('alone', default, ['p']), ('with another default profile', default + other, ['p', 'q'])):
+            with self.subTest(name):
+                outcome, record = self.decided(profiles, ids)
+                self.assertEqual(outcome, ('not_affected', None))
+                self.assertEqual(record['resolution']['profiles']['uncovered'], [])
+        # A default profile next to an explicit sibling is uncovered, and allowed when it holds only build
+        # properties no version reads.
+        build = ('<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>'
+                 '<properties><quarkus.package.type>jar</quarkus.package.type></properties></profile>')
+        outcome, record = self.decided(build + '<profile><id>native</id></profile>', ['p', 'native'])
+        self.assertEqual(outcome, ('not_affected', None))
+        self.assertEqual(record['resolution']['profiles']['uncovered'], ['native', 'p'])
+        self.assertEqual(disposition.uncovered_profiles(record), ['native', 'p'])
+
+    def test_a_refused_profile_need_not_be_the_first_uncovered_one(self):
+        # #1795 audit P2: every uncovered profile is checked, not only the first.
+        harmless = '<profile><id>a</id><properties><quarkus.native.enabled>true</quarkus.native.enabled></properties></profile>'
+        self.assertEqual(self.decided(harmless + f'<profile><id>b</id>{self.PIN}</profile>', ['a', 'b'])[0],
+                         ('undetermined', 'uncovered-profile-dependencies'))
+        dependency = ('<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>'
+                      '<version>${a.version}</version></dependency></dependencies></dependencyManagement>')
+        overrides = harmless + '<profile><id>b</id><properties><a.version>9</a.version></properties></profile>'
+        record = self.decide(models(raw_pom(profiles=overrides).replace('<profiles>', dependency + '<profiles>'),
+                                    'org.example:root:1'), ids=['a', 'b'])
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'uncovered-profile-properties'))
+
+    def test_a_property_a_version_reads_is_refused(self):
+        dependency = ('<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>'
+                      '<version>${a.version}</version></dependency></dependencies></dependencyManagement>')
+        chained = '<properties><a.version>${base}.1</a.version><base>1</base></properties>' + dependency
+        override = lambda name: f'<profile><id>p</id><properties><{name}>9</{name}></properties></profile>'
+        self.assertEqual(self.outcome(override('a.version'), dependency), ('undetermined', 'uncovered-profile-properties'))
+        self.assertEqual(self.outcome(override('base'), chained), ('undetermined', 'uncovered-profile-properties'))
+        scope = ('<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><scope>${s}</scope>'
+                 '</dependency></dependencies>')
+        self.assertEqual(self.outcome(override('s'), scope), ('undetermined', 'uncovered-profile-properties'))
+        plugin = '<build><plugins><plugin><artifactId>x</artifactId><version>${p.version}</version></plugin></plugins></build>'
+        self.assertEqual(self.outcome(override('p.version'), plugin), ('undetermined', 'uncovered-profile-properties'))
+
+    def test_a_property_no_version_reads_is_allowed(self):
+        dependency = ('<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>'
+                      '<version>${a.version}</version></dependency></dependencies></dependencyManagement>')
+        self.assertEqual(self.outcome('<profile><id>p</id><properties><quarkus.native.enabled>true'
+                                      '</quarkus.native.enabled></properties></profile>', dependency), ('not_affected', None))
+        # A covered default profile (no other sibling) may override a version property: the listing
+        # already holds its effect.
+        self.assertEqual(self.outcome('<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>'
+                                      '<properties><a.version>9</a.version></properties></profile>', dependency),
+                         ('not_affected', None))
+
+    def test_a_parent_version_property_counts(self):
+        parent = '<parent><groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version></parent>'
+        dependency = ('<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>'
+                      '<version>${a.version}</version></dependency></dependencies></dependencyManagement>')
+        child = raw_pom(parent=parent, profiles='<profile><id>p</id><properties><a.version>9</a.version></properties></profile>')
+        parent_model = raw_pom('org.example:parent:1').replace('<profiles>', dependency + '<profiles>')
+        chain_models = [{'source': 'checkout', 'coordinates': 'org.example:root:1', 'text': child},
+                        {'source': 'repository', 'coordinates': 'org.example:parent:1', 'text': parent_model}]
+        record = self.decide(chain_models, ids=['p'])
+        self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'uncovered-profile-properties'))
+
+    def test_a_value_ignores_a_negated_name(self):
+        # Maven compares the value and ignores the ! on the name: inactive by default, so uncovered.
+        content = ('<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>1</version>'
+                   '</dependency></dependencies>')
+        activation = '<activation><property><name>!x</name><value>1.0</value></property></activation>'
+        self.assertEqual(self.outcome(f'<profile><id>p</id>{activation}{content}</profile>'),
+                         ('undetermined', 'uncovered-profile-dependencies'))
+
+    def test_a_default_profile_with_any_activatable_sibling_is_uncovered(self):
+        content = ('<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>1</version>'
+                   '</dependency></dependencies>')
+        default = f'<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>{content}</profile>'
+        active = '<profile><id>q</id><activation><property><name>!name</name></property></activation></profile>'
+        inactive = '<profile><id>q</id><activation><property><name>name</name></property></activation></profile>'
+        for sibling in (active, inactive):
+            with self.subTest(sibling=sibling):
+                record = self.decide(models(raw_pom(profiles=default + sibling), 'org.example:root:1'), ids=['p', 'q'])
+                self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'uncovered-profile-dependencies'))
+
+    def test_a_vulnerable_version_stays_affected_despite_an_uncovered_profile(self):
+        text = 'The following files have been resolved:\n   org.springframework:spring-beans:jar:5.3.17:compile\n\n'
+        repositories = ('<profile><id>p</id><repositories><repository><id>r</id><url>https://example.org</url>'
+                        '</repository></repositories></profile>')
+        record = run(124, text, model=models(raw_pom(profiles=repositories), 'org.example:root:1'),
+                     profiles=reported(ProfileTests.ROOT, ['p']))
+        self.assertEqual((record['outcome'], record['reason']), ('affected', None))
+        fixed = run(124, text.replace('5.3.17', '5.3.18'), model=models(raw_pom(profiles=repositories), 'org.example:root:1'),
+                    profiles=reported(ProfileTests.ROOT, ['p']))
+        self.assertEqual((fixed['outcome'], fixed['reason']), ('undetermined', 'uncovered-profile-dependencies'))
+
+    def test_rest_villains_keeps_its_dispositions(self):
+        self.assertEqual(run(124)['justification'], 'component_not_present')
+        self.assertEqual(run(125)['justification'], 'vulnerable_code_not_present')
+
+
+def task_summary(record, **extra):
+    """A summary as the disposition task's decide step builds it from a record."""
+    summary = {'module': record['module'], 'revision': record['revision'], 'mavenExitCode': 0, 'listingVerified': True,
+               'outcome': record['outcome'], 'justification': record['justification'], 'reason': record['reason'],
+               'listingArtifacts': record['resolution']['artifacts'], 'listingSHA256': record['resolution']['sha256'],
+               'treeArtifacts': record['resolution']['crossCheck']['artifacts'], 'recordSHA256': '0' * 64,
+               'comment': True, 'vex': True, 'issueSHA256': 'a' * 64, 'repository': record['repository'], 'advisories': record['advisories'],
+               'advisorySource': record['advisorySource'], 'packages': disposition.summary_packages(record),
+               'uncoveredProfiles': disposition.uncovered_profiles(record), 'wrapperMavenVersion': '3.10.1'}
+    summary.update(extra)
+    return summary
+
+
+class SummaryTests(unittest.TestCase):
+    """#1732 stage 3 design review V7: the bounded summary routing reads."""
+
+
+    def test_aggregates_cover_variants_beyond_the_shown_ones(self):
+        lines = [f'   org.springframework:spring-beans:jar:c{n}:10.0:compile' for n in range(8)]
+        lines.append('   org.springframework:spring-beans:jar:z9:2.0:provided')
+        text = 'The following files have been resolved:\n' + '\n'.join(lines) + '\n\n'
+        record = run(124, text)
+        row = disposition.summary_packages(record)[0]
+        self.assertEqual(len(record['packages'][0]['resolved']), disposition.MAX_RESOLVED_SHOWN)
+        self.assertEqual((row['lowestResolved'], row['resolvedCount'], row['scopes']), ('2.0', 9, ['compile', 'provided']))
+    def test_the_seeded_cases_summarize_their_packages(self):
+        self.assertEqual(disposition.summary_packages(run(124)),
+                         [{'coordinates': SPRING, 'fixed': '5.3.18', 'status': 'not-present', 'lowestResolved': None,
+                           'resolvedCount': 0, 'scopes': []}])
+        self.assertEqual(disposition.summary_packages(run(125)),
+                         [{'coordinates': TEXT, 'fixed': '1.10.0', 'status': 'fixed', 'lowestResolved': '1.15.0',
+                           'resolvedCount': 1, 'scopes': ['compile']}])
+        self.assertEqual(disposition.uncovered_profiles(run(124)), ['it-coverage:it-coverage', 'native:native'])
+
+    def test_the_lowest_version_is_claimed_only_when_ordered(self):
+        self.assertEqual(disposition.lowest_version(['1.15.0', '1.10.0', '1.12']), '1.10.0')
+        self.assertEqual(disposition.lowest_version(['2.0', '10.0']), '2.0', 'numeric, not lexical')
+        self.assertEqual(disposition.lowest_version(['1.0']), '1.0')
+        self.assertIsNone(disposition.lowest_version(['1.0.redhat-00001', '1.0']))
+
+    def test_a_realistic_summary_fits_and_the_grammar_maximum_does_not(self):
+        record = run(125)
+        realistic = task_summary(record, module='services/' + 'm' * 40,
+                                 advisories=[f'CVE-2026-{n:05d}' for n in range(8)],
+                                 packages=[{'coordinates': f'org.example.platform.component{n}:artifact-name-{n}-core',
+                                            'fixed': '12.4.17.Final', 'status': 'fixed', 'lowestResolved': '12.5.0.Final',
+                                            'resolvedCount': 3, 'scopes': ['compile', 'runtime', 'test']} for n in range(4)],
+                                 uncoveredProfiles=[f'profile-{n}:property-{n}' for n in range(6)])
+        text = disposition.encode_summary(realistic)
+        self.assertEqual(json.loads(text), realistic)
+        self.assertLessEqual(disposition.marshalled_size(text), disposition.SUMMARY_BUDGET)
+        long = 'g' * 100 + ':' + 'a' * 100
+        maximal = task_summary(record, advisories=[f'CVE-2026-{n:07d}' for n in range(32)],
+                               packages=[{'coordinates': long, 'fixed': '1' * 64, 'status': 'not-present',
+                                          'lowestResolved': None, 'resolvedCount': 0, 'scopes': []}] * 16,
+                               outcome='not_affected', justification='component_not_present')
+        refused = json.loads(disposition.encode_summary(maximal))
+        self.assertEqual((refused['outcome'], refused['justification'], refused['reason']),
+                         ('undetermined', None, 'summary-too-large'))
+        self.assertEqual((refused['packages'], refused['advisories'], refused['uncoveredProfiles'], refused['comment'],
+                          refused['vex']), ([], [], [], False, False))
+        self.assertEqual(sorted(refused), sorted(disposition.SUMMARY_FIELDS), 'every field, so a strict reader parses it')
+        self.assertEqual(refused['issueSHA256'], 'a' * 64, 'the binding survives')
+
+    def test_profile_tokens_count_against_the_budget(self):
+        record = run(125)
+        many = task_summary(record, uncoveredProfiles=[f'profile-{n:03d}:property-{n:03d}' for n in range(120)])
+        self.assertEqual(json.loads(disposition.encode_summary(many))['reason'], 'summary-too-large')
+
+    def test_the_budget_counts_go_escapes(self):
+        self.assertEqual(disposition.marshalled_size('a"b'), len('"a\\"b"'))
+        self.assertEqual(disposition.marshalled_size('<&>'), 2 + 18)
+        record = run(125)
+        base = task_summary(record)
+        size = disposition.marshalled_size(json.dumps(base, separators=(',', ':'), sort_keys=True))
+        filler = disposition.SUMMARY_BUDGET - size
+        # A module that fits by raw length but not once its quotes are escaped is over budget.
+        self.assertGreater(len(json.dumps(base, separators=(',', ':'))) + filler, 0)
+        fits = task_summary(record, wrapperMavenVersion='9' * (len('3.10.1') + filler))
+        self.assertEqual(json.loads(disposition.encode_summary(fits))['outcome'], 'not_affected')
+        over = task_summary(record, wrapperMavenVersion='9' * (len('3.10.1') + filler + 1))
+        self.assertEqual(json.loads(disposition.encode_summary(over))['reason'], 'summary-too-large')
+
+    def test_the_budget_is_2300_bytes_and_fits_the_step_message(self):
+        # #1795 audit LOW-1: the value is pinned. A summary of exactly 2300 marshalled bytes is kept, and
+        # the step's whole termination message then stays within 12288 / 5 = 2457 bytes; one byte more
+        # is summary-too-large.
+        record = run(125)
+        base = task_summary(record)
+        size = disposition.marshalled_size(json.dumps(base, separators=(',', ':'), sort_keys=True))
+        exact = task_summary(record, wrapperMavenVersion='9' * (len('3.10.1') + 2300 - size))
+        text = disposition.encode_summary(exact)
+        self.assertEqual((disposition.marshalled_size(text), json.loads(text)), (2300, exact))
+        message = ('[{"key":"summary","value":' + json.dumps(text) + ',"type":1},'
+                   '{"key":"StartedAt","value":"2026-11-27T21:18:36.996Z","type":3}]').encode()
+        self.assertLessEqual(len(message), 12288 // 5)
+        over = task_summary(record, wrapperMavenVersion='9' * (len('3.10.1') + 2301 - size))
+        self.assertEqual(json.loads(disposition.encode_summary(over))['reason'], 'summary-too-large')
+
+    def test_the_minimal_summary_fits_at_the_grammar_maximum_of_its_kept_fields(self):
+        # #1795 audit LOW-7: what the minimal form keeps (the binding and the evidence fields) fits.
+        record = run(125)
+        maximal = task_summary(record, module='m' * 200, repository='o' * 100 + '/' + 'r' * 100,
+                               revision='f' * 40, issueSHA256='e' * 64, recordSHA256='d' * 64, listingSHA256='c' * 64,
+                               listingArtifacts=10 ** 9, treeArtifacts=10 ** 9, mavenExitCode=255,
+                               wrapperMavenVersion='9' * 64, advisorySource='marker',
+                               advisories=[f'CVE-2026-{n:07d}' for n in range(32)],
+                               packages=[{'coordinates': 'g' * 100 + ':' + 'a' * 100, 'fixed': '1' * 64, 'status': 'fixed',
+                                          'lowestResolved': '2' * 64, 'resolvedCount': 10 ** 6,
+                                          'scopes': ['compile', 'provided', 'runtime', 'system', 'test']}] * 16)
+        text = disposition.encode_summary(maximal)
+        self.assertEqual(json.loads(text)['reason'], 'summary-too-large')
+        self.assertLessEqual(disposition.marshalled_size(text), disposition.SUMMARY_BUDGET)
+
+    def test_a_summary_has_exactly_the_summary_fields(self):
+        summary = task_summary(run(125))
+        with self.assertRaises(ValueError):
+            disposition.encode_summary(dict(summary, extra=1))
+        missing = dict(summary)
+        del missing['issueSHA256']
+        with self.assertRaises(ValueError):
+            disposition.encode_summary(missing)
 
 
 if __name__ == '__main__':
