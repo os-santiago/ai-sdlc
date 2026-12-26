@@ -273,7 +273,10 @@ def _bubble_body(code, open_paren):
     brace = code.find('{', k, end)
     if brace < 0:
         return None
-    return brace, _close(code, brace)
+    close = _close(code, brace)
+    if code[close:end].strip(' \t\n,'):
+        return None  # func(){...}() is called before synctest: its body is on the real clock.
+    return brace, close
 
 
 def go_waits(text):

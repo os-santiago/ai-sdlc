@@ -269,6 +269,9 @@ class GoWaitTest(unittest.TestCase):
         self.assertEqual(len(self.go(named)), 1)
         trailing = f'func TestX(t *testing.T) {{ synctest.Run(func() {{ {GO_SLEEP}(1) }},\n) }}'
         self.assertEqual(self.go(trailing), [])
+        invoked = (f'func TestX(t *testing.T) {{ synctest.Test(t, func() func(*testing.T) {{\n'
+                   f'\t{GO_SLEEP}(time.Second)\n\treturn func(*testing.T) {{}}\n}}()) }}')
+        self.assertEqual(len(self.go(invoked)), 1)
 
     def test_aliased_time_import_with_comments_is_unreadable(self):
         for imports in ('clock /* real */ "time"', 'clock "time" /* real */', 'clock // why\n\t"time"'):
