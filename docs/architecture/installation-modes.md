@@ -1343,12 +1343,30 @@ FILE`, the same base and installer session) serves a repository again from an un
     digest equal the row's, the images are the checkout lock's, the migrations the catalog, and the runtime is
     scaled down and frozen, else `runtime-not-parked` (the marker stays). Then the credentials go back to the
     parked repository, the token is aborted and the marker removed.
+  - **The clear-marker window:** `--clear-marker` checks the content (V2), re-scopes the credentials, then aborts
+    the token. A connect still alive in that gap is bounded three ways:
+    - the 600 s heartbeat watch before V2 (a heartbeat refuses `connect-live`);
+    - the frozen runtime with intake paused, so no intake or delivery effect;
+    - `plan-aborted`, at its next barrier and at `connect-repository`, once the token is aborted.
+
+    A live connect can therefore lose its credentials to the parked repository mid-run, but it cannot record
+    a connection.
   - **The S7b residual (manual):** an intent lost after the installer upgraded the runtime, with the token still
     active, cannot be cleared (V2 refuses: the runtime is bound). List the revisions that bind to the parked
     row with `--rollback-candidates`, `helm rollback ai-sdlc <revision> -n ai-sdlc-runtime` to one that binds,
     wait for the scale-down, then `--clear-marker --confirm D`.
-- **Layer agreement** (the store refusing while the layers disagree beyond what the plan checks) is deferred to
-  #1790.
+- **Layer agreement:** inside `repository connect` it is implemented. Every pass checks each layer (local served
+  record, the authority ConfigMap's annotations, the database) against the phase's expectation (`EXPECTATIONS`)
+  and refuses `layers-disagree`. The same check for the other commands (plain install, `openshift up`,
+  `repository rotate`, `repository disconnect`) is deferred to #1790.
+- **Entry points to "bound" from unbound** (the PR's adversarial checklist, #1782 and #1801):
+  - `--recover` is one. It binds only a connect the database already recorded (token D connected, its row the
+    newest, by `repository-connect` with D's reason). Before verify's steps run, it re-checks the allowlist,
+    the delivery grant, the credentials, the render pin and the live policy's Go revision, so it never makes
+    a binding the store did not commit.
+  - E9 (`openshift down`, then `up`) adds no path. `down` is allowed while unbound, and `up` meets the same
+    unbound gate as any installer run. After a full uninstall, the binding goes with the cluster: a fresh
+    install is a new installation, not a connect.
 - **Allowlist interplay:** `repository allowlist --remove` refuses a repository a running or interrupted connect
   targets.
 - Tests: `tools/test_install_repository_connect.py` (on the rotation tests' stubbed tools).

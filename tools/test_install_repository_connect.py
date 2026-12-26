@@ -13,6 +13,7 @@ import copy
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -746,6 +747,58 @@ class AbandonTests(ConnectHarness):
         with self.assertRaisesRegex(rotation.Refused, 'runtime-not-parked'):
             self.closing('abandon', token)
         self.assertIsNotNone(rotation.read_intent(self.state))
+
+
+    def closed_records(self):
+        directory = self.state / connection.CLOSED
+        return sorted(path.name for path in directory.iterdir()) if directory.is_dir() else []
+
+    def test_an_aborted_token_with_credentials_still_moved_refuses(self):
+        # #1801 L1 (mutant Y2): aborted after its credentials phase, the
+        # runtime is still parked but the credentials name the target: V2
+        # alone would pass, the credentials check refuses.
+        self.allow_other()
+        token = self.interrupted('identities')
+        self.assertEqual(self.credentials(), {name: OTHER for name in rotation.CREDENTIALS})
+        parked = rotation.read_intent(self.state)['plan']['source']['repository']
+        self.assertNotEqual(parked, OTHER)
+        BarrierTests.abort_token(self, token)
+        with self.assertRaisesRegex(rotation.Refused, 'runtime-not-parked.*credentials not scoped to ' + re.escape(parked)):
+            self.closing('abandon', token)
+        self.assertIsNotNone(rotation.read_intent(self.state))
+        self.assertEqual(self.closed_records(), [])
+        self.assertEqual(self.annotations()[rotation.CONNECT_PLAN_ANNOTATION], token)
+        # Twin: once rolled back (credentials scoped to the parked
+        # repository again), the same aborted connect closes.
+        self.closing('rollback', token)
+        self.assert_parked()
+
+    def test_a_marker_removal_never_confirmed_archives_nothing(self):
+        # #1801 L2 (mutant Y15): three conflicting annotates, then the final
+        # re-read still finds the marker: refused, nothing archived (I3).
+        self.allow_other()
+        token = self.interrupted('credentials')
+        intent = rotation.read_intent(self.state)
+        intent['phase'] = 'mark'
+        intent['completed'].pop('mark')
+        rotation.save(self.adapter(), intent)
+        calls = []
+
+        def conflict(adapter, resource, *pairs, overwrite=False):
+            calls.append(pairs)
+            return False
+        with patch.object(connection, 'annotate', conflict), \
+                self.assertRaisesRegex(rotation.Refused, 'marker removal was not confirmed; nothing was archived'):
+            self.closing('abandon', token)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.closed_records(), [])
+        self.assertIsNotNone(rotation.read_intent(self.state))
+        self.assertEqual(self.annotations()[rotation.CONNECT_PLAN_ANNOTATION], token)
+        # Twin: without the conflict the same command removes and archives.
+        result = self.closing('abandon', token)
+        self.assertTrue(result['abandoned'])
+        self.assertEqual(len(self.closed_records()), 1)
+        self.assertNotIn(rotation.CONNECT_PLAN_ANNOTATION, self.annotations())
 
 
 class RollbackTests(ConnectHarness):
