@@ -129,9 +129,10 @@ The fetch has these limits:
   fragment;
 - no redirect is followed, to any host;
 - proxy environment variables are ignored;
-- `--timeout` (default 60 s) bounds the whole collection: at the deadline
-  the connection is shut down, so slow headers or a stalled read cannot
-  outlast it;
+- `--timeout` (default 60 s) bounds the whole collection, including name
+  resolution, the connection and the TLS handshake. At the deadline the
+  connection is shut down, so slow headers or a stalled read cannot outlast
+  it;
 - `--max-bytes` bounds the total size and `--max-pages` (default 200) the
   number of pages.
 

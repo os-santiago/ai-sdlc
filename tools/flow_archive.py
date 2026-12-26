@@ -520,10 +520,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class _Watchdog:
     """Shuts down every socket it tracks once fired, which ends any receive in progress."""
 
-    def __init__(self):
+    def __init__(self, timeout):
+        self.deadline = time.monotonic() + timeout
         self.fired = False
         self._sockets = []
         self._lock = threading.Lock()
+
+    def remaining(self):
+        return max(0.0, self.deadline - time.monotonic())
 
     def track(self, sock):
         with self._lock:
@@ -546,12 +550,54 @@ class _Watchdog:
 
 
 def _watched_opener(watchdog):
-    """An opener without proxies or redirects whose connections the watchdog can end."""
+    """An opener without proxies or redirects whose connections the watchdog can end.
+
+    The name is resolved in a thread that is waited for only until the
+    deadline, and the connect and the TLS handshake time out at it; the
+    watchdog then ends any receive, so trickled bytes cannot outlast it
+    either.
+    """
+    def create_connection(address, timeout=None, source_address=None, *args, **kwargs):
+        host, port = address
+        resolved = []
+
+        def resolve():
+            try:
+                resolved.append(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+            except OSError as error:
+                resolved.append(error)
+
+        resolver = threading.Thread(target=resolve, daemon=True)
+        resolver.start()
+        resolver.join(watchdog.remaining())
+        if not resolved:
+            raise TimeoutError('name resolution outlasted the deadline')
+        if isinstance(resolved[0], OSError):
+            raise resolved[0]
+        error = OSError('no address for the flow console')
+        for family, kind, proto, _, sockaddr in resolved[0]:
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(max(0.01, watchdog.remaining()))
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+            except OSError as failed:
+                error = failed
+                sock.close()
+                continue
+            # From here on the watchdog ends any receive at the deadline. The
+            # TLS handshake that follows is bounded by the socket timeout,
+            # which CPython applies to the whole handshake.
+            watchdog.track(sock)
+            return sock
+        raise error
+
     def watched(base):
         class Connection(base):
-            def connect(self):
-                super().connect()
-                watchdog.track(self.sock)
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._create_connection = create_connection
         return Connection
 
     class Http(urllib.request.HTTPHandler):
@@ -593,7 +639,7 @@ def fetch_snapshot(url, max_bytes, timeout, max_pages, opener=None, clock=time.m
     base = check_url(url)
     watchdog = None
     if opener is None:
-        watchdog = _Watchdog()
+        watchdog = _Watchdog(timeout)
         opener = _watched_opener(watchdog)
         timer = threading.Timer(timeout, watchdog.fire)
         timer.daemon = True
@@ -607,7 +653,7 @@ def fetch_snapshot(url, max_bytes, timeout, max_pages, opener=None, clock=time.m
 
 def _fetch_pages(base, opener, max_bytes, timeout, max_pages, clock, watchdog):
     def timed_out():
-        return clock() > deadline or (watchdog is not None and watchdog.fired)
+        return clock() > deadline or (watchdog is not None and (watchdog.fired or watchdog.remaining() <= 0))
 
     deadline = clock() + timeout
     digest, total, lines, gap, since = hashlib.sha256(), 0, [], False, None

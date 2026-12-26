@@ -773,9 +773,30 @@ class UrlTests(Archive):
             connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{')
             stop.wait(30)
 
-        for name, script in (('trickled headers', trickle_headers), ('silence after headers', headers_then_silence)):
-            with self.subTest(name):
-                url = self.slow_socket(script)
+        def silent(connection, stop):
+            stop.wait(30)
+
+        def trickle_tls_record(connection, stop):
+            connection.recv(65536)
+            # A handshake record announced at full length, sent a byte at a
+            # time: no single receive waits long enough to time out.
+            connection.sendall(b'\x16\x03\x03\x40\x00')
+            while not stop.wait(0.05):
+                connection.sendall(b'\x00')
+
+        real_getaddrinfo = socket.getaddrinfo
+
+        def slow_getaddrinfo(*args, **kwargs):
+            time.sleep(3)
+            return real_getaddrinfo(*args, **kwargs)
+
+        cases = (('trickled headers', trickle_headers, 'http', None),
+                 ('silence after headers', headers_then_silence, 'http', None),
+                 ('a TLS handshake that trickles', trickle_tls_record, 'https', None),
+                 ('a slow name resolution', silent, 'http', slow_getaddrinfo))
+        for name, script, scheme, resolver in cases:
+            with self.subTest(name), unittest.mock.patch('socket.getaddrinfo', resolver or real_getaddrinfo):
+                url = self.slow_socket(script).replace('http://127.0.0.1', scheme + '://localhost')
                 outcome = []
 
                 def fetch():
