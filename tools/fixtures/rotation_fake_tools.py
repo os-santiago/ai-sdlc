@@ -151,7 +151,15 @@ def unbind(state):
 
 
 def podman(state, args):
+    if args[:2] == ['ps', '-a']:
+        # podman ps -a --filter label=K=V --format {{.Names}} (#1770): the
+        # containers a test left behind (state['containers']: name, labels).
+        wanted = args[args.index('--filter') + 1].split('=', 1)[1]
+        key, value = wanted.split('=', 1)
+        return '\n'.join(c['name'] for c in state.get('containers', []) if c.get('labels', {}).get(key) == value)
     operation = args[-1]
+    if '--name' in args:
+        state.setdefault('containerNames', []).append(args[args.index('--name') + 1])
     request = json.loads(sys.stdin.read())
     if not request['databaseURL'].startswith('postgresql://ai_sdlc:') or '@127.0.0.1:15432/' not in request['databaseURL']:
         raise SystemExit('the migrator was not given the forwarded maintenance database')
@@ -200,8 +208,11 @@ def podman(state, args):
             sys.stderr.write('Error: repository disconnect denied\n')
             raise SystemExit(1)
         repository = policy['repository']
-        connected = [row for row in database.get('connections', []) if row.get('state', 'connected') == 'connected']
-        if not connected or connected[-1]['repository'] == repository:
+        # store.DisconnectRepository: the newest connected-or-unbound record
+        # must not be a connected one naming it (after an unbind, any
+        # repository disconnects).
+        served = [row for row in database.get('connections', []) if row.get('state', 'connected') in ('connected', 'unbound')]
+        if not served or (served[-1].get('state', 'connected') == 'connected' and served[-1]['repository'] == repository):
             sys.stderr.write('Error: repository disconnect denied: served\n')
             raise SystemExit(1)
         busy = database.get('busy', {}).get(repository, {})
