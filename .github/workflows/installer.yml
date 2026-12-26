@@ -154,7 +154,7 @@ jobs:
   installer-unit-4:
     name: installer-unit (shard 4/4)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 33
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
@@ -176,7 +176,9 @@ jobs:
           PY
       - name: Run the installer unit tests, shard 4/4
         # repository connect (#1757 S7c): about 13 min locally, its own shard.
-        timeout-minutes: 20
+        # On hosted runners it took about 18 of 20 min on main (run
+        # 51999941980) and timed out under load (#1804), so 28 min.
+        timeout-minutes: 28
         working-directory: tools
         run: |
           python3 -m unittest test_install_repository_connect -v

@@ -877,9 +877,9 @@ class AbandonTests(ConnectHarness):
         self.assertNotEqual(again['confirm'], first['confirm'])
         # The same inputs: only the attempt differs.
         self.assertEqual(dict(again['plan'], attempt=0), first['plan'])
-        self.assert_connected(self.run_connect(confirm=again['confirm'], **self.inputs(restore=True)),
-                              target=TARGET, restore=True)
-        self.assertEqual([plan_['state'] for plan_ in self.plans()], ['connected', 'connected'])
+        # Stable between --plan and --confirm (the second connect itself is
+        # the path test_the_same_inputs_plan_a_new_attempt_after_an_abandon runs).
+        self.assertEqual(self.planned_connect(restore=True)['confirm'], again['confirm'])
 
     def test_past_mark_an_active_token_needs_rollback(self):
         self.allow_other()
@@ -1079,9 +1079,6 @@ class RecoverTests(ConnectHarness):
         self.assertNotIn('validate', record['completed'])
         # Twin: the same recovery for a non-home target keeps the grant
         # (test_a_recovered_connect_is_archived_as_a_finished_one).
-        self.setUp()
-        self.recovered_with_grant()
-        self.assertIsNotNone(rotation.kept_delivery_grant(rotation.archived(self.state)[-1]['plan']))
 
     def test_an_unrecordable_manifest_with_a_kept_grant_refuses_before_any_effect(self):
         # #1801 C5 (and C2, the read-back): the grant is kept, but the
