@@ -5739,6 +5739,14 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(self.decide(directory, prepare=both)[0]['wrapperMavenVersion'], '3.9.9', 'the module wins')
 
+        def duplicated(d):
+            # Properties.load keeps the last entry: several distributionUrl entries name no version.
+            target = d / 'checkout' / '.mvn/wrapper/maven-wrapper.properties'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('wrapperVersion=3.3.4\n' + url.format('3.9.9') + url.format('3.9.12'))
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsNone(self.decide(directory, prepare=duplicated)[0]['wrapperMavenVersion'], 'ambiguous wrapper')
+
     def test_an_oversized_summary_is_minimal_undetermined_and_drops_the_evidence(self):
         group = 'org.' + 'g' * 90
         lines = [f'> rest-villains: CVE-2099-{n:04d} high, package {group}:artifact-{n:02d}-{"a" * 80}, fixed in 1.0.'

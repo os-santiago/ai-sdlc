@@ -981,6 +981,9 @@ def check_profiles(models, reported, tree):
     reported_ids = parse_reported_profiles(reported, tree)
     walked, explicit, keyed, count, uncovered = set(), set(), set(), 0, []
     for model in models:
+        # Maven activates a POM's activeByDefault profiles only when no other profile of the same POM is
+        # active; a negated property profile is active in a default build (the property is absent).
+        declared = []
         for profiles in _children(_model(model['text']), 'profiles'):
             for profile in _children(profiles, 'profile'):
                 count += 1
@@ -1012,18 +1015,30 @@ def check_profiles(models, reported, tree):
                                            'a profile is keyed on a property the environment or the task sets')
                     prop = plain
                     # Active when the property is absent (!name) or differs from a value (!value): a default
-                    # build, and the task, run it, so the listing already holds what it changes.
-                    negated = key.startswith('!') or (_child_text(condition, 'value') or '').startswith('!')
+                    # build, and the task, run it, so the listing already holds what it changes. With a
+                    # value, Maven compares the value and ignores a ! on the name (PropertyProfileActivator).
+                    value = _child_text(condition, 'value') or ''
+                    negated = value.startswith('!') if value else key.startswith('!')
                 if prop is not None:
                     keyed.add(f'{profile_id}:{prop}')
                 elif not by_default:
                     explicit.add(profile_id)
-                if not by_default and not (prop is not None and negated):
-                    uncovered.append(profile)
+                declared.append((profile, by_default, prop is not None and negated))
+        for index, (profile, by_default, active) in enumerate(declared):
+            # A default profile is covered only while no sibling is active in the default build.
+            displaced = by_default and any(other for i, (_, _, other) in enumerate(declared) if i != index)
+            if not active and (not by_default or displaced):
+                uncovered.append(profile)
     if walked != reported_ids:
         raise ListingError('resolution-malformed', 'the walked parent chain has other profiles than Maven reported')
-    check_uncovered(models, uncovered)
-    return {'models': [{'source': m['source'], 'coordinates': m['coordinates'], 'sha256': _digest(m['text'])}
+    try:
+        check_uncovered(models, uncovered)
+        veto = None
+    except ListingError as error:
+        # Applied by decide only to a result that would be not_affected: a vulnerable version the
+        # verified listing holds stays affected (#1732 stage 3 review).
+        veto = error
+    return {'uncoveredVeto': veto, 'models': [{'source': m['source'], 'coordinates': m['coordinates'], 'sha256': _digest(m['text'])}
                        for m in models],
             'explicitOnly': sorted(explicit), 'propertyKeyed': sorted(keyed)}
 
@@ -1235,6 +1250,7 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
     record['resolution']['crossCheck'].update(artifacts=len(tree_keys), sha256=_digest(tree))
     record['resolution']['effectivePom']['sha256'] = _digest(effective_pom)
     record['resolution']['baseline'].update(artifacts=len(baseline_artifacts), sha256=_digest(baseline))
+    veto = profile_evidence.pop('uncoveredVeto')
     record['resolution']['profiles'].update(profile_evidence, sha256=_digest(profiles))
     for package in advisory['packages']:
         group, artifact = package['coordinates'].split(':')
@@ -1254,7 +1270,10 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
         else:
             status = UNKNOWN
         resolved = [{'version': v, 'scope': s, 'type': t, **({'classifier': c} if c else {})} for v, s, t, c in found]
-        entry = dict(package, status=status, resolved=resolved[:MAX_RESOLVED_SHOWN], resolvedCount=len(resolved))
+        # The aggregates cover every variant, not only the ones shown.
+        entry = dict(package, status=status, resolved=resolved[:MAX_RESOLVED_SHOWN], resolvedCount=len(resolved),
+                     lowestResolved=lowest_version([v for v, _, _, _ in found]) if found else None,
+                     scopes=sorted({s for _, s, _, _ in found}))
         if related:
             entry['related'] = related[:MAX_RESOLVED_SHOWN]
         if supplied:
@@ -1263,6 +1282,8 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
     statuses = {p['status'] for p in record['packages']}
     if VULNERABLE in statuses:
         record['outcome'] = AFFECTED
+    elif veto is not None:
+        record['reason'] = veto.code
     elif UNKNOWN in statuses:
         record['reason'] = ('related-package-present' if any('related' in p for p in record['packages'])
                             else 'provided-scope-only' if any(p.get('supplied') for p in record['packages'])
@@ -1451,9 +1472,10 @@ def summary_packages(record):
     for p in record['packages']:
         resolved = p.get('resolved') or []
         rows.append({'coordinates': p['coordinates'], 'fixed': p['fixed'], 'status': p['status'],
-                     'lowestResolved': lowest_version([r['version'] for r in resolved]) if resolved else None,
+                     'lowestResolved': p['lowestResolved'] if 'lowestResolved' in p else
+                     (lowest_version([r['version'] for r in resolved]) if resolved else None),
                      'resolvedCount': p.get('resolvedCount', len(resolved)),
-                     'scopes': sorted({r['scope'] for r in resolved})})
+                     'scopes': p['scopes'] if 'scopes' in p else sorted({r['scope'] for r in resolved})})
     return rows
 
 

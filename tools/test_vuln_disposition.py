@@ -177,7 +177,8 @@ class SeededCaseTests(unittest.TestCase):
                          ('not_affected', 'component_not_present', None))
         self.assertEqual(record['advisories'], ['CVE-2022-22965'])
         self.assertEqual(record['packages'], [{'advisories': ['CVE-2022-22965'], 'coordinates': SPRING, 'fixed': '5.3.18',
-                                               'status': 'not-present', 'resolved': [], 'resolvedCount': 0}])
+                                               'status': 'not-present', 'resolved': [], 'resolvedCount': 0,
+                                               'lowestResolved': None, 'scopes': []}])
         self.assertEqual(record['resolution']['artifacts'], 453)
         self.assertEqual(record['resolution']['tool'], disposition.RESOLVER)
         self.assertRegex(record['resolution']['sha256'], r'^[0-9a-f]{64}$')
@@ -1789,6 +1790,36 @@ class UncoveredProfileTests(unittest.TestCase):
         record = self.decide(chain_models, ids=['p'])
         self.assertEqual((record['outcome'], record['reason']), ('undetermined', 'uncovered-profile-properties'))
 
+    def test_a_value_ignores_a_negated_name(self):
+        # Maven compares the value and ignores the ! on the name: inactive by default, so uncovered.
+        content = ('<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>1</version>'
+                   '</dependency></dependencies>')
+        activation = '<activation><property><name>!x</name><value>1.0</value></property></activation>'
+        self.assertEqual(self.outcome(f'<profile><id>p</id>{activation}{content}</profile>'),
+                         ('undetermined', 'uncovered-profile-dependencies'))
+
+    def test_a_default_profile_displaced_by_an_active_sibling_is_uncovered(self):
+        content = ('<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>1</version>'
+                   '</dependency></dependencies>')
+        default = f'<profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>{content}</profile>'
+        active = '<profile><id>q</id><activation><property><name>!name</name></property></activation></profile>'
+        inactive = '<profile><id>q</id><activation><property><name>name</name></property></activation></profile>'
+        for sibling, expected in ((active, ('undetermined', 'uncovered-profile-dependencies')), (inactive, ('not_affected', None))):
+            with self.subTest(sibling=sibling):
+                record = self.decide(models(raw_pom(profiles=default + sibling), 'org.example:root:1'), ids=['p', 'q'])
+                self.assertEqual((record['outcome'], record['reason']), expected)
+
+    def test_a_vulnerable_version_stays_affected_despite_an_uncovered_profile(self):
+        text = 'The following files have been resolved:\n   org.springframework:spring-beans:jar:5.3.17:compile\n\n'
+        repositories = ('<profile><id>p</id><repositories><repository><id>r</id><url>https://example.org</url>'
+                        '</repository></repositories></profile>')
+        record = run(124, text, model=models(raw_pom(profiles=repositories), 'org.example:root:1'),
+                     profiles=reported(ProfileTests.ROOT, ['p']))
+        self.assertEqual((record['outcome'], record['reason']), ('affected', None))
+        fixed = run(124, text.replace('5.3.17', '5.3.18'), model=models(raw_pom(profiles=repositories), 'org.example:root:1'),
+                    profiles=reported(ProfileTests.ROOT, ['p']))
+        self.assertEqual((fixed['outcome'], fixed['reason']), ('undetermined', 'uncovered-profile-dependencies'))
+
     def test_rest_villains_keeps_its_dispositions(self):
         self.assertEqual(run(124)['justification'], 'component_not_present')
         self.assertEqual(run(125)['justification'], 'vulnerable_code_not_present')
@@ -1810,6 +1841,15 @@ def task_summary(record, **extra):
 class SummaryTests(unittest.TestCase):
     """#1732 stage 3 design review V7: the bounded summary routing reads."""
 
+
+    def test_aggregates_cover_variants_beyond_the_shown_ones(self):
+        lines = [f'   org.springframework:spring-beans:jar:c{n}:10.0:compile' for n in range(8)]
+        lines.append('   org.springframework:spring-beans:jar:z9:2.0:provided')
+        text = 'The following files have been resolved:\n' + '\n'.join(lines) + '\n\n'
+        record = run(124, text)
+        row = disposition.summary_packages(record)[0]
+        self.assertEqual(len(record['packages'][0]['resolved']), disposition.MAX_RESOLVED_SHOWN)
+        self.assertEqual((row['lowestResolved'], row['resolvedCount'], row['scopes']), ('2.0', 9, ['compile', 'provided']))
     def test_the_seeded_cases_summarize_their_packages(self):
         self.assertEqual(disposition.summary_packages(run(124)),
                          [{'coordinates': SPRING, 'fixed': '5.3.18', 'status': 'not-present', 'lowestResolved': None,
