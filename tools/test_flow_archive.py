@@ -10,6 +10,7 @@ mutations. Every refusal has a positive twin.
 The Go toolchain builds the binary. Without it the tests that need it skip,
 unless AI_SDLC_REQUIRE_GO=1 (CI) makes its absence a failure.
 """
+import atexit
 import contextlib
 import datetime as dt
 import hashlib
@@ -57,13 +58,30 @@ BASE = {'version': fa.V3, 'id': 'a' * 24, 'time': '2026-12-01T10:00:00Z', 'compo
 _BINARY = {}
 
 
+def remove_binary():
+    """Remove the built flow-console (about 21 MB of temporary space)."""
+    directory = _BINARY.pop('directory', None)
+    _BINARY.pop('path', None)
+    if directory:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+# Removed when the module's tests end and, should that not run, at exit.
+atexit.register(remove_binary)
+
+
+def tearDownModule():
+    remove_binary()
+
+
 def flow_console():
-    """A flow-console binary built once, outside the repository tree."""
+    """A flow-console binary built once, outside the repository tree, and removed afterwards."""
     if 'path' not in _BINARY:
         if shutil.which('go') is None:
             _BINARY['path'] = None
         else:
             directory = tempfile.mkdtemp(prefix='flow-archive-test-bin-')
+            _BINARY['directory'] = directory
             path = os.path.join(directory, 'flow-console')
             subprocess.run(['go', 'build', '-o', path, './components/flow-console/cmd'], cwd=ROOT / 'runtime/k8s',
                            check=True, stdin=subprocess.DEVNULL)
@@ -93,6 +111,13 @@ class Archive(unittest.TestCase):
         self.path = os.path.join(self.directory, 'archive.db')
         self.conn = fa.open_db(self.path, create=True)
         self.addCleanup(self.conn.close)
+
+    def script(self, name, body):
+        path = os.path.join(self.directory, name)
+        with open(path, 'w') as out:
+            out.write('#!%s\nimport sys, time\n%s\n' % (sys.executable, body))
+        os.chmod(path, 0o700)
+        return path
 
     def ingest(self, name, lines, **kw):
         kw.setdefault('now', NOW)
@@ -401,6 +426,16 @@ class RefusalTests(Archive):
         stranded = dict(BASE, id='e' * 24, component='release-manager', stage='merge', step='stranded', kind='blocked')
         cases = [(self.hold(), self.hold(attributes={'waitedMs': '2'}), True),
                  (line(stranded), line(dict(stranded, attributes={'reason': 'other'})), True),
+                 # A hold is released (completed), renewed, and held again after a release
+                 # (the row is upserted under the same id).
+                 (self.hold(), self.hold(kind='completed'), True),
+                 (self.hold(kind='completed'), self.hold(kind='completed', attributes={'waitedMs': '3'}), True),
+                 (self.hold(kind='completed'), self.hold(), True),
+                 # Kinds the console never gives these families are conflicts.
+                 (self.hold(), self.hold(kind='failed'), False),
+                 (self.hold(kind='completed'), self.hold(kind='stopped-safely'), False),
+                 (line(stranded), line(dict(stranded, kind='failed')), False),
+                 (line(stranded), line(dict(stranded, kind='completed')), False),
                  (line(verdict), line(dict(verdict, attributes={'decision': 'x'})), True),
                  (line(verdict), line(dict(verdict, kind='stopped-safely')), True),
                  (line(review), line(dict(review, attributes={'findings': 'missing-test.major'})), True),
@@ -424,6 +459,9 @@ class RefusalTests(Archive):
                 self.ingest(name, [first])
                 record = self.ingest(name, [second])
                 self.assertEqual((record['revisions'], record['conflicts']), (1, 0) if revision else (0, 1))
+                # A conflict stores nothing: the current content stays the first.
+                stored = self.count('SELECT COUNT(*) FROM revisions WHERE installation = ?', name)
+                self.assertEqual(stored, 1 if revision else 0)
 
     def test_report_keys_and_features(self):
         # Deciding times sort by instant, not as text.
@@ -446,6 +484,40 @@ class RefusalTests(Archive):
         self.assertIn(2050, fa._flow_row('a', dict(flow, engine=[{'usage': {'input': 2, 'output': 2}}] * 1025), {},
                                          None))
 
+    def test_the_replay_environment_pins_go(self):
+        hostile = {'GOFLAGS': '-mod=mod', 'GOWORK': '/elsewhere/go.work', 'GOTOOLCHAIN': 'go1.99.0+auto',
+                   'DATABASE_URL': 'postgres://example.invalid/db', 'AI_SDLC_FLOW_CONSOLE_STALE_WAIT': '1s',
+                   'LANG': 'C.UTF-8'}
+        with unittest.mock.patch.dict(os.environ, hostile):
+            env = fa._replay_env()
+        self.assertEqual({k: env[k] for k in fa.REPLAY_GO_ENV}, {'GOFLAGS': '-mod=readonly', 'GOWORK': 'off',
+                                                                   'GOTOOLCHAIN': 'local'})
+        self.assertNotIn('DATABASE_URL', env)
+        self.assertNotIn('AI_SDLC_FLOW_CONSOLE_STALE_WAIT', env)
+        # Twin: the rest of the environment passes through.
+        self.assertEqual(env['LANG'], 'C.UTF-8')
+        # The child really receives it.
+        dump = os.path.join(tempfile.mkdtemp(dir=self.directory), 'env.json')
+        probe = self.script('probe', 'import json, os\njson.dump(dict(os.environ), open(%r, "w"))\nsys.exit(3)' % dump)
+        with unittest.mock.patch.dict(os.environ, hostile), self.assertRaises(fa.Refusal):
+            fa.replay([line(BASE).decode()], None, flow_console=probe)
+        with open(dump) as f:
+            seen = json.load(f)
+        self.assertEqual((seen['GOFLAGS'], seen['GOWORK'], seen['GOTOOLCHAIN']), ('-mod=readonly', 'off', 'local'))
+
+    def test_the_built_console_is_removed_when_the_tests_end(self):
+        if shutil.which('go') is None:
+            self.skipTest('the Go toolchain is not available')
+        script = ('import sys; sys.path.insert(0, %r); import test_flow_archive as t; '
+                  'print(t.flow_console(), flush=True)' % str(Path(__file__).resolve().parent))
+        out = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=600, check=True)
+        built = Path(out.stdout.strip())
+        self.assertEqual(built.name, 'flow-console')
+        self.assertFalse(built.parent.exists(), 'the built console outlived its process')
+        # Twin: within the process the binary is there, and removing it is explicit.
+        binary = Path(flow_console())
+        self.assertTrue(binary.exists())
+
     def test_an_event_sqlite_cannot_hold_is_refused(self):
         late = dt.datetime(2300, 1, 1, tzinfo=dt.timezone.utc)
         record = self.ingest('one', [self.mutate(time='2290-01-01T00:00:00Z'),
@@ -466,6 +538,20 @@ class RefusalTests(Archive):
                 name = kw.pop('installation', 'x')
                 self.assertEqual(self.ingest(name, [self.mutate(id=hashlib.sha256(key.encode()).hexdigest()[:24])],
                                              **kw)['refused'], 0)
+
+    def test_labels_that_read_as_hosts_are_refused(self):
+        for label in ('beta.example.com', 'console.cluster.local', 'api.sno.lab', 'host.lan', '10.0.0.1'):
+            for key in ('installation', 'cluster'):
+                with self.subTest(label=label, key=key), self.assertRaises(fa.Refusal) as refused:
+                    self.ingest(label if key == 'installation' else 'x', [line(BASE)],
+                                **({'cluster': label} if key == 'cluster' else {}))
+                self.assertEqual(refused.exception.reason, key + '-invalid')
+        self.assertEqual(self.count('SELECT COUNT(*) FROM installations'), 0)
+        # Twins: opaque labels, dotted or not, are admitted.
+        for i, label in enumerate(('beta-2026-12-a', 'sno-1.2', 'v0.1', 'c7f3a', 'lab-3.10.1')):
+            with self.subTest(admitted=label):
+                record = self.ingest(label, [self.mutate(id='%024x' % (i + 1))], cluster=label)
+                self.assertEqual(record['accepted'], 1)
 
     def test_a_cluster_label_change_is_refused_without_any_write(self):
         self.ingest('one', [line(BASE)], cluster='c1')
@@ -1088,6 +1174,54 @@ class CanonicalOutcomeTests(Archive):
             self.assertTrue(call.endswith('-fixture-documents -fixture-now ' + newest), call)
         self.assertEqual(self.conn.execute('SELECT read_at, replays FROM materializations').fetchone(), (newest, 7))
 
+    def test_recorded_console_options_classify_the_replay(self):
+        binary = flow_console()
+        fixture = FIXTURES / 'delivery-outer-loop.jsonl'
+
+        def direct(*flags):
+            out = subprocess.run([binary, '-fixture', str(fixture), '-fixture-documents'] + list(flags),
+                                 capture_output=True, check=True, stdin=subprocess.DEVNULL)
+            return {f['lane']: f for f in json.loads(out.stdout)['factory']['flows']}
+
+        def archived(name):
+            return {lane: json.loads(flow) for lane, flow in self.conn.execute(
+                'SELECT lane, flow FROM flows WHERE installation = ?', (name,))}
+
+        self.ingest_fixture('delivery-outer-loop', 'plain')
+        self.ingest_fixture('delivery-outer-loop', 'outer', stale_wait='2m', outer_loop=True)
+        self.materialize()
+        with_options = direct('-outer-loop=true', '-stale-wait', '2m')
+        # The options matter for this fixture, and each installation got its own.
+        self.assertNotEqual(direct(), with_options)
+        self.assertEqual(archived('outer'), with_options)
+        self.assertEqual(archived('plain'), direct())
+        report = fa.build_report(self.conn)
+        options = {i['installation']: i['consoleOptions'] for i in report['installations']}
+        self.assertEqual(options, {'outer': {'staleWait': '2m', 'outerLoop': True},
+                                   'plain': {'staleWait': None, 'outerLoop': None}})
+        self.assertIn('| outer |', fa.render_markdown(report))
+        self.assertIn('default (not recorded)', fa.render_markdown(report))
+        # Recording options later makes the installation stale until it is materialized again.
+        self.ingest('plain', [], outer_loop=True)
+        self.assertEqual(fa._stale(self.conn), ['plain'])
+        self.materialize()
+        self.assertEqual(archived('plain'), direct('-outer-loop=true'))
+        # Once recorded, options do not change, and the refusal writes nothing.
+        ingests = self.count('SELECT COUNT(*) FROM ingests')
+        for kw in ({'outer_loop': False}, {'stale_wait': '5m'}):
+            with self.subTest(**kw), self.assertRaises(fa.Refusal) as refused:
+                self.ingest('outer', fixture_lines('delivery-outer-loop'), **kw)
+            self.assertEqual(refused.exception.reason, 'installation-options')
+        self.assertEqual(self.count('SELECT COUNT(*) FROM ingests'), ingests)
+        # Twin: the same options again are accepted.
+        self.assertEqual(self.ingest('outer', [], stale_wait='2m', outer_loop=True)['refused'], 0)
+        for bad in ('10', '1d', 'm', '-1m', '10m ', '1.5h'):
+            with self.subTest(stale_wait=bad), self.assertRaises(fa.Refusal) as refused:
+                self.ingest('other', [], stale_wait=bad)
+            self.assertEqual(refused.exception.reason, 'stale-wait-invalid')
+        for good in ('90s', '1h30m', '10m'):
+            self.assertEqual(self.ingest('ok-' + good.replace('h', '-h'), [], stale_wait=good)['refused'], 0)
+
     def test_model_calls_come_from_api_work(self):
         self.ingest_fixture('evaluation-batteries-29-30', 'a')
         self.materialize()
@@ -1129,13 +1263,6 @@ class CanonicalOutcomeTests(Archive):
         # Twin: run again without a concurrent collection, it is stored.
         self.assertEqual(self.materialize()[0]['events'], 55)
         self.assertEqual(self.count('SELECT COUNT(*) FROM flows'), 2)
-
-    def script(self, name, body):
-        path = os.path.join(self.directory, name)
-        with open(path, 'w') as out:
-            out.write('#!%s\nimport sys, time\n%s\n' % (sys.executable, body))
-        os.chmod(path, 0o700)
-        return path
 
     def test_replay_output_and_time_are_bounded_while_it_runs(self):
         # Each writer passes the bound and then stays alive: only a watch
@@ -1348,6 +1475,21 @@ class CliTests(Archive):
                                       str(FIXTURES / 'live-battery-35.jsonl'), '--now', '2026-12-25T00:00:00Z'])
         self.assertEqual((code, json.loads(out)['accepted'], json.loads(out)['duplicates']), (0, 0, 103))
         self.assertEqual(stat.S_IMODE(os.stat(db).st_mode), 0o600)
+
+    def test_collect_records_the_console_options(self):
+        db = os.path.join(self.directory, 'cli.db')
+        code, _, _ = self.run_main(['--db', db, 'collect', '--installation', 'a', '--file',
+                                    str(FIXTURES / 'live-battery-35.jsonl'), '--now', '2026-12-25T00:00:00Z',
+                                    '--stale-wait', '2m', '--outer-loop', 'true'])
+        self.assertEqual(code, 0)
+        check = sqlite3.connect(db)
+        self.addCleanup(check.close)
+        self.assertEqual(check.execute('SELECT stale_wait, outer_loop FROM installations').fetchone(), ('2m', 1))
+        code, _, err = self.run_main(['--db', db, 'collect', '--installation', 'a', '--file',
+                                      str(FIXTURES / 'live-battery-35.jsonl'), '--now', '2026-12-25T00:00:00Z',
+                                      '--outer-loop', 'false'])
+        self.assertEqual(code, 1)
+        self.assertIn('installation-options', err)
 
     def test_an_input_over_the_byte_bound_is_refused_whole(self):
         db = os.path.join(self.directory, 'cli.db')

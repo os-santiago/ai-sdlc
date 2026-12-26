@@ -40,7 +40,10 @@ credentials, because the event contract forbids them. The archive adds only
 the labels you pass on the command line.
 
 **Labels must not identify people or hosts.** Use opaque names, for example
-`beta-2026-12-a`, never a hostname, an API URL or a user name.
+`beta-2026-12-a`, never a hostname, an API URL or a user name. An
+installation or cluster label that reads as a host is refused: a dotted
+name ending in a top-level-domain-like part (`beta.example.com`,
+`console.cluster.local`) or an IPv4 address.
 
 ## Collect
 
@@ -70,13 +73,19 @@ Collection is idempotent:
 - an event already stored is a counted duplicate, and nothing changes;
 - a new content of an event that the console itself revises under the same
   id is a counted revision, appended without changing the stored content.
-  The console revises an intake hold it refreshes (`intake/held`), a
-  stranded publication whose reason changed (`merge/stranded`), and a
-  verification or review stop verdict that a complete read revises after a
-  partial one (verification `verdict` failed or stopped-safely, review
-  `verdict` failed). The identity fields (component, repository, issue, work
-  item, attempt, stage, step) must not change. `materialize` and `export`
-  use the newest content;
+  Only the console's own changes count, with the exact kind changes its
+  derivation makes:
+
+  | Event | Kind changes |
+  |---|---|
+  | Intake hold (`intake/held`), refreshed while held | waiting or completed to waiting or completed (a release completes it; the hold row is reused, so a later hold makes it waiting again) |
+  | Stranded publication (`merge/stranded`), refreshed when its reason changes | blocked to blocked |
+  | Verification `verdict`, revised by the first complete read | failed to failed, failed to stopped-safely, stopped-safely to stopped-safely |
+  | Review `verdict`, revised by the first complete read | failed to failed |
+
+  The identity fields (component, repository, issue, work item, attempt,
+  stage, step) must not change. `materialize` and `export` use the newest
+  content;
 - any other different event under a stored id is refused as a `conflict`,
   and the stored event is kept;
 - every refused line is counted by reason in the ingest record and in the
@@ -142,6 +151,25 @@ The fetch has these limits:
 A snapshot whose `gap` is set means the console had already evicted older
 events. The ingest records it, and collecting more often avoids it.
 
+### Console options
+
+Two console settings change how flows are classified: `-stale-wait` (which
+open waits are stale) and `-outer-loop` (whether the progress bars count the
+delivery milestones after merged). The snapshot does not carry them, so pass
+the values the installation's console runs with:
+
+```bash
+python3 tools/flow_archive.py --db ~/flow-archive/archive.db collect \
+  --installation beta-2026-12-a --stale-wait 10m --outer-loop true --url http://127.0.0.1:8080
+```
+
+They are recorded once per installation, and a later collection with other
+values is refused (`installation-options`). `materialize` replays with them.
+An option never recorded uses the console default (stale wait 10m, no outer
+loop), and the report says so for each installation. Recording an option
+after a `materialize` makes that installation stale until it is
+materialized again.
+
 The release you pass is recorded on each ingest. A flow's release is the one
 recorded when its deciding event was first collected. Collect again after
 each upgrade, with the new release, so the per-release figures stay right.
@@ -164,11 +192,20 @@ installation, `materialize` does the following:
    `/api/work`, read at the installation's newest event.
 3. It stores the console's flows.
 
+The replay reads each installation at its newest archived event, not at the
+wall clock, so a flow still open at that time is in progress in the archive
+even if it later timed out. The report lists each installation's read time
+and console options.
+
 A test compares the stored flows with the `/api/factory` that a running
 console serves for the same fixture.
 
 By default the replay runs `go run ./components/flow-console/cmd` from this
-checkout, which needs the Go toolchain. `--flow-console PATH` uses a binary
+checkout, which needs a local Go toolchain at least as new as
+`runtime/k8s/go.mod` requires. The replay sets `GOFLAGS=-mod=readonly`,
+`GOWORK=off` and `GOTOOLCHAIN=local` whatever your environment says, so it
+never rewrites `go.mod` or `go.sum`, never builds through a parent
+`go.work`, and never downloads a toolchain. `--flow-console PATH` uses a binary
 you have already built, for example with
 `(cd runtime/k8s && go build -o ~/bin/flow-console ./components/flow-console/cmd)`,
 written outside the repository. Both outputs of the replay are read from

@@ -323,7 +323,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS installations (
   name TEXT PRIMARY KEY, cluster TEXT, repository TEXT, release TEXT,
-  first_seen TEXT NOT NULL, last_seen TEXT NOT NULL);
+  first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, stale_wait TEXT, outer_loop INTEGER);
 CREATE TABLE IF NOT EXISTS ingests (
   id INTEGER PRIMARY KEY, installation TEXT NOT NULL REFERENCES installations(name),
   source TEXT NOT NULL, format TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
@@ -358,7 +358,8 @@ CREATE TABLE IF NOT EXISTS flows (
   PRIMARY KEY (installation, lane));
 CREATE TABLE IF NOT EXISTS materializations (
   installation TEXT PRIMARY KEY REFERENCES installations(name), events INTEGER NOT NULL,
-  newest_row INTEGER NOT NULL, revisions INTEGER NOT NULL, newest_revision INTEGER NOT NULL, replays INTEGER NOT NULL, read_at TEXT, documents_sha256 TEXT NOT NULL);
+  newest_row INTEGER NOT NULL, revisions INTEGER NOT NULL, newest_revision INTEGER NOT NULL, options TEXT NOT NULL,
+  replays INTEGER NOT NULL, read_at TEXT, documents_sha256 TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_append_only_update BEFORE UPDATE ON events
   BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_append_only_delete BEFORE DELETE ON events
@@ -726,8 +727,19 @@ def _fetch_pages(base, opener, max_bytes, timeout, max_pages, clock, watchdog):
     raise Refusal('url-too-many-pages', 'over %d pages' % max_pages)
 
 
-def _label(value, pattern, reason):
-    if value is not None and not pattern.fullmatch(value):
+# A label that reads as a host: dotted with a top-level-domain-like last
+# part (example.com, cluster.local) or an IPv4 address. Installation and
+# cluster labels must be opaque, so a hostname is never stored.
+HOST_LIKE_RE = re.compile(r'(?:[a-z0-9-]+\.)+[a-z][a-z-]*[a-z]|(?:[0-9]{1,3}\.){3}[0-9]{1,3}')
+
+
+# A Go duration as the console's -stale-wait takes it, in whole hours,
+# minutes and seconds (10m, 90s, 1h30m).
+DURATION_RE = re.compile(r'(?=[0-9])(?:[0-9]{1,4}h)?(?:[0-9]{1,4}m)?(?:[0-9]{1,6}s)?')
+
+
+def _label(value, pattern, reason, opaque=False):
+    if value is not None and (not pattern.fullmatch(value) or (opaque and HOST_LIKE_RE.fullmatch(value))):
         raise Refusal(reason)
     return value
 
@@ -746,10 +758,16 @@ def revisable(old, new):
     if any(old.get(k) != new.get(k) for k in IDENTITY):
         return False
     stage, step, kinds = new['stage'], new.get('step', ''), (old['kind'], new['kind'])
-    if stage == 'intake':
-        return step == 'held'
-    if stage == 'merge':
-        return step == 'stranded'
+    # Exactly the kind changes the console's own derivation makes under one
+    # id (runtime/k8s/internal/flowconsole/derive.go and source.go: Refresh
+    # for intake holds and strandings, Revise for stop verdicts).
+    if stage == 'intake' and step == 'held':
+        # intakeHolds: waiting while held, completed once released; the hold
+        # row is upserted, so a released hold held again is waiting again.
+        return set(kinds) <= {'waiting', 'completed'}
+    if stage == 'merge' and step == 'stranded':
+        # strandings: the blocked event only changes its reason.
+        return kinds == ('blocked', 'blocked')
     if step != 'verdict':
         return False
     # A verdict's id carries the kind it was first read with. A failed
@@ -766,7 +784,7 @@ MAX_TIME_NS = 2 ** 63 - 1
 
 
 def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_future_skew=DEFAULT_MAX_FUTURE_SKEW,
-           cluster=None, release=None, repository=None, gap=False):
+           cluster=None, release=None, repository=None, gap=False, stale_wait=None, outer_loop=None):
     """Store the contract-valid events of lines in one transaction; return the ingest record.
 
     Every line is accounted for: skipped (blank or comment), accepted (a new
@@ -775,10 +793,14 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
     (identical to the current content), conflict (any other different content
     under a stored id; nothing is stored) or refused by reason.
     """
-    _label(installation, NAME_RE, 'installation-invalid')
-    _label(cluster, NAME_RE, 'cluster-invalid')
+    _label(installation, NAME_RE, 'installation-invalid', opaque=True)
+    _label(cluster, NAME_RE, 'cluster-invalid', opaque=True)
     _label(release, VALUE_RE, 'release-invalid')
     _label(repository, REPOSITORY_RE, 'repository-invalid')
+    _label(stale_wait, DURATION_RE, 'stale-wait-invalid')
+    if outer_loop is not None and not isinstance(outer_loop, bool):
+        raise Refusal('outer-loop-invalid')
+    outer = None if outer_loop is None else int(outer_loop)
     collected = now.astimezone(dt.timezone.utc)
     collected_text = collected.strftime('%Y-%m-%dT%H:%M:%SZ')
     horizon = (calendar.timegm(collected.timetuple()) + max_future_skew) * 10 ** 9 + collected.microsecond * 1000
@@ -826,17 +848,25 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
         candidates.setdefault(event['id'], (recorded, []))[1].append((canonical_line(event), event))
     conn.execute('BEGIN IMMEDIATE')
     try:
-        row = conn.execute('SELECT cluster FROM installations WHERE name = ?', (installation,)).fetchone()
+        row = conn.execute('SELECT cluster, stale_wait, outer_loop FROM installations WHERE name = ?',
+                           (installation,)).fetchone()
         if row is None:
-            conn.execute('INSERT INTO installations (name, cluster, repository, release, first_seen, last_seen) '
-                         'VALUES (?, ?, ?, ?, ?, ?)', (installation, cluster, repository, release, collected_text,
-                                                       collected_text))
+            conn.execute('INSERT INTO installations (name, cluster, repository, release, first_seen, last_seen, '
+                         'stale_wait, outer_loop) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                         (installation, cluster, repository, release, collected_text, collected_text, stale_wait,
+                          outer))
         else:
             if cluster is not None and row[0] is not None and row[0] != cluster:
                 raise Refusal('installation-identity', 'the installation was recorded with another cluster label')
+            # The console options classify every archived event of the
+            # installation, so once recorded they do not change.
+            if (stale_wait is not None and row[1] is not None and row[1] != stale_wait) or \
+                    (outer is not None and row[2] is not None and row[2] != outer):
+                raise Refusal('installation-options', 'the installation was recorded with other console options')
             conn.execute('UPDATE installations SET last_seen = MAX(last_seen, ?), cluster = COALESCE(cluster, ?), '
-                         'repository = COALESCE(?, repository), release = COALESCE(?, release) WHERE name = ?',
-                         (collected_text, cluster, repository, release, installation))
+                         'repository = COALESCE(?, repository), release = COALESCE(?, release), '
+                         'stale_wait = COALESCE(stale_wait, ?), outer_loop = COALESCE(outer_loop, ?) WHERE name = ?',
+                         (collected_text, cluster, repository, release, stale_wait, outer, installation))
         new, revised = [], []
         for event_id in sorted(candidates):
             recorded, contents = candidates[event_id]
@@ -894,13 +924,24 @@ def replay_command(flow_console):
     return ['go', 'run', './components/flow-console/cmd'], str(RUNTIME)
 
 
+# The replay builds and runs this checkout's console exactly: it never
+# rewrites go.mod or go.sum, ignores a parent go.work, and never downloads
+# another toolchain, whatever the operator's environment says.
+REPLAY_GO_ENV = {'GOFLAGS': '-mod=readonly', 'GOWORK': 'off', 'GOTOOLCHAIN': 'local'}
+
+
 def _replay_env():
     env = {k: v for k, v in os.environ.items() if k != 'DATABASE_URL' and not k.startswith('AI_SDLC_FLOW_CONSOLE_')}
+    env.update(REPLAY_GO_ENV)
     return env
 
 
-def replay(lines, read_at, flow_console=None, timeout=900, max_output=256 << 20):
-    """The console's /api/factory and /api/work documents for these event lines, read at read_at."""
+def replay(lines, read_at, flow_console=None, timeout=900, max_output=256 << 20, options=None):
+    """The console's /api/factory and /api/work documents for these event lines, read at read_at.
+
+    options are the installation's recorded console options; an unrecorded
+    one is left to the console's default.
+    """
     command, cwd = replay_command(flow_console)
     with tempfile.TemporaryDirectory(prefix='flow-archive-') as directory:
         os.chmod(directory, 0o700)
@@ -912,6 +953,11 @@ def replay(lines, read_at, flow_console=None, timeout=900, max_output=256 << 20)
         argv = command + ['-fixture', path, '-fixture-documents']
         if read_at:
             argv += ['-fixture-now', read_at]
+        options = options or {}
+        if options.get('staleWait') is not None:
+            argv += ['-stale-wait', options['staleWait']]
+        if options.get('outerLoop') is not None:
+            argv += ['-outer-loop=%s' % ('true' if options['outerLoop'] else 'false')]
         try:
             process = subprocess.Popen(argv, cwd=cwd, env=_replay_env(), stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -1032,13 +1078,22 @@ _CURRENT = ('SELECT e.lane, COALESCE(r.canonical, e.canonical), COALESCE(r.time,
             'WHERE e.installation = ? ORDER BY e.id')
 
 
+def console_options(conn, installation):
+    """The recorded console options of an installation: {'staleWait': str|None, 'outerLoop': bool|None}."""
+    row = conn.execute('SELECT stale_wait, outer_loop FROM installations WHERE name = ?', (installation,)).fetchone()
+    stale, outer = (row[0], row[1]) if row else (None, None)
+    return {'staleWait': stale, 'outerLoop': None if outer is None else bool(outer)}
+
+
 def _state(conn, installation):
-    """What an installation's flows derive from: events, newest event row, revisions, newest revision row."""
+    """What an installation's flows derive from: events, newest event row, revisions, newest revision row and
+    the recorded console options."""
     events = conn.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM events WHERE installation = ?',
                           (installation,)).fetchone()
     revisions = conn.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM revisions WHERE installation = ?',
                              (installation,)).fetchone()
-    return tuple(events) + tuple(revisions)
+    options = json.dumps(console_options(conn, installation), sort_keys=True, separators=(',', ':'))
+    return tuple(events) + tuple(revisions) + (options,)
 
 
 def materialize(conn, installation=None, flow_console=None, timeout=900, keep_going=False):
@@ -1074,9 +1129,10 @@ def _materialize_one(conn, name, flow_console, timeout):
             newest_ns, read_at = ns, when
     flows, seen, digest, replays = [], set(), hashlib.sha256(), 0
     work_lanes = {}
+    options = console_options(conn, name)
     for lanes in chunks(by_lane):
         window = [line for lane in lanes for line in by_lane[lane]]
-        documents, sha = replay(window, read_at, flow_console, timeout)
+        documents, sha = replay(window, read_at, flow_console, timeout, options=options)
         replays += 1
         digest.update(sha.encode())
         allowed = set(lanes)
@@ -1102,7 +1158,7 @@ def _materialize_one(conn, name, flow_console, timeout):
             conn.execute('INSERT INTO flows VALUES (%s)' % ', '.join(['?'] * 32),
                          _flow_row(name, flow, work_lanes, release[0] if release else None))
         conn.execute('INSERT OR REPLACE INTO materializations (installation, events, newest_row, revisions, '
-                     'newest_revision, replays, read_at, documents_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                     'newest_revision, options, replays, read_at, documents_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                      (name,) + state + (replays, read_at, digest.hexdigest()))
         conn.execute('COMMIT')
     except BaseException:
@@ -1141,7 +1197,7 @@ def _stale(conn):
     """Installations whose events or revisions changed since their last materialization."""
     out = []
     for (name,) in conn.execute('SELECT name FROM installations ORDER BY name').fetchall():
-        row = conn.execute('SELECT events, newest_row, revisions, newest_revision FROM materializations '
+        row = conn.execute('SELECT events, newest_row, revisions, newest_revision, options FROM materializations '
                            'WHERE installation = ?', (name,)).fetchone()
         if row is None or tuple(row) != _state(conn, name):
             out.append(name)
@@ -1202,8 +1258,9 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
             for reason, n in json.loads(text).items():
                 refusals[reason] = refusals.get(reason, 0) + n
         installations = [dict(r) for r in conn.execute(
-            'SELECT i.name, i.release, (SELECT COUNT(*) FROM events e WHERE e.installation = i.name) AS events '
-            'FROM installations i ORDER BY i.name')]
+            'SELECT i.name, i.release, i.stale_wait, i.outer_loop, m.read_at, '
+            '(SELECT COUNT(*) FROM events e WHERE e.installation = i.name) AS events '
+            'FROM installations i LEFT JOIN materializations m ON m.installation = i.name ORDER BY i.name')]
         release_order = [r[0] for r in conn.execute(
             'SELECT release FROM ingests WHERE release IS NOT NULL GROUP BY release ORDER BY MIN(id), release')]
         events = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
@@ -1220,8 +1277,11 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
                           'ingestsWithGap': ingests['gaps'], 'refusals': dict(sorted(refusals.items()))},
               'overall': _yield(flows)}
     report['installations'] = [dict(_yield([f for f in flows if f['installation'] == i['name']]),
-                                    installation=i['name'], events=i['events']) for i in installations
-                               if i['name'] not in stale]
+                                    installation=i['name'], events=i['events'], readAt=i['read_at'],
+                                    consoleOptions={'staleWait': i['stale_wait'],
+                                                    'outerLoop': None if i['outer_loop'] is None
+                                                    else bool(i['outer_loop'])})
+                               for i in installations if i['name'] not in stale]
     releases = release_order + ([None] if any(f['release'] is None for f in flows) else [])
     by_release = {r: [f for f in flows if f['release'] == r] for r in releases}
     report['releases'] = [dict(_yield(by_release[r]), release=_release(r)) for r in releases]
@@ -1373,6 +1433,19 @@ def render_markdown(report):
             'delivered flows without a repair over terminal flows, as on the console.', '']
     out += yield_table([dict(report['overall'], scope='all')], 'scope', 'Scope')
     out += ['### Per installation', ''] + yield_table(report['installations'], 'installation', 'Installation')
+    out += ['### How each installation was classified', '',
+            'Each installation is replayed through the console read at its newest archived event, not at the wall '
+            'clock, so a flow still open then is in progress here. Console options not recorded at collection '
+            '(`--stale-wait`, `--outer-loop`) use the console defaults (stale wait 10m, no outer loop), which can '
+            'differ from what the live console showed.', '',
+            '| Installation | Read at | Stale wait | Outer loop |', '|---|---|---|---|']
+    for r in report['installations']:
+        o = r['consoleOptions']
+        out.append('| %s | %s | %s | %s |' % (
+            _cell(r['installation']), r['readAt'] or '-',
+            o['staleWait'] if o['staleWait'] is not None else 'default (not recorded)',
+            ('yes' if o['outerLoop'] else 'no') if o['outerLoop'] is not None else 'default (not recorded)'))
+    out += ['']
     out += ['### Per release', ''] + yield_table(report['releases'], 'release', 'Release')
     out += ['## Stage lead times', '', 'Between consecutive reached milestones of each flow\'s progress bar.', '',
             '| From | To | Flows | p50 | p90 |', '|---|---|---|---|---|']
@@ -1471,6 +1544,10 @@ def main(argv=None):
     c.add_argument('--cluster', help='opaque cluster label (no hostnames)')
     c.add_argument('--release', help='release revision the installation runs')
     c.add_argument('--repository', help='target repository (owner/name)')
+    c.add_argument('--stale-wait', help="the console's -stale-wait (for example 10m), recorded once per installation "
+                                        'and used to classify its flows')
+    c.add_argument('--outer-loop', choices=('true', 'false'),
+                   help="the console's -outer-loop, recorded once per installation and used to classify its flows")
     source = c.add_mutually_exclusive_group(required=True)
     source.add_argument('--file', help='snapshot JSON or JSON lines; - reads standard input')
     source.add_argument('--url', help='a port-forwarded flow console, for example http://127.0.0.1:8091')
@@ -1520,7 +1597,9 @@ def main(argv=None):
             try:
                 record = ingest(conn, args.installation, lines, source=source_kind, fmt=fmt, sha256=sha, size=size,
                                 now=now, max_future_skew=args.max_future_skew, cluster=args.cluster,
-                                release=args.release, repository=args.repository, gap=gap)
+                                release=args.release, repository=args.repository, gap=gap,
+                                stale_wait=args.stale_wait,
+                                outer_loop=None if args.outer_loop is None else args.outer_loop == 'true')
             finally:
                 conn.close()
             print(json.dumps(record, sort_keys=True))
