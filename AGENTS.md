@@ -56,6 +56,40 @@ These rules come from repeated review findings in this repository. They apply to
 - **Interface changes:** check all callers and test doubles, update the affected ones, and run the relevant suite. For runtime changes follow the validation in [CONTRIBUTING.md](CONTRIBUTING.md), including the database-backed fixtures and their skips.
 - **Historical migration fixtures** pin their source migration count. Only tests about the latest migration may use offsets from the end of the catalog.
 
+## Security- and state-boundary changes
+
+This applies to changes that touch the installer, rotation, disconnect, gates,
+migrations, credentials, delivery or dependency disposition. Before you write
+code, put these two things in the pull request body. The
+[pull request template](.github/pull_request_template.md) has both sections.
+
+- **Adversarial checklist:**
+  - every entry point of the input;
+  - every writer of the state;
+  - every path to the same end state;
+  - which inputs are forgeable, and by whom.
+- **Per-phase invariant table:** for each phase, the effect of a crash at that
+  point. After each irreversible step, give the way out: resume, rollback or
+  abandon.
+
+The independent audit checks the table first.
+
+**Review order.** Request the independent audit only when all three hold: CI
+has finished, the CodeRabbit review covers the head commit, and there are 0
+unresolved review threads. `python3 tools/pre_audit_check.py` checks the
+mechanical part. Any product-code change after the audit needs a delta
+re-audit.
+
+**Tests for these changes:**
+
+- Every refusal gets a positive twin: the same input with the refusing
+  condition removed must pass.
+- Every ordering barrier gets an assertion on the order of the calls.
+- Waits use the harness's fake clock (`testing/synctest` in Go, a patched
+  clock in Python), never the real one. `tools/pre_audit_check.py` refuses a
+  new real-clock wait in a test.
+- Report mutants as a list of names, not a count.
+
 ## Validation
 
 ```bash
