@@ -407,6 +407,30 @@ def _schema_row(uri):
         probe.close()
 
 
+# SQLite's extended result code for a read-only connection that found a hot
+# journal it cannot roll back (sqlite3.h: SQLITE_READONLY | 3 << 8).
+SQLITE_READONLY_ROLLBACK = 776
+
+
+def _hot_journal_refused(error, path):
+    """Whether a read-only probe failed only because a hot journal needs a rollback.
+
+    Python 3.11+ carries SQLite's extended code on the error. Older versions
+    carry none: there, an operational error with a non-empty journal beside
+    the file is taken as one (the rollback then runs and the schema is
+    checked again, so a foreign database is still refused).
+    """
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is not None:
+        return code == SQLITE_READONLY_ROLLBACK
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    try:
+        return os.path.getsize(str(path) + '-journal') > 0
+    except OSError:
+        return False
+
+
 def _roll_back_hot_journal(path):
     """Let SQLite roll back a hot journal: its recovery runs on the first read."""
     conn = sqlite3.connect(str(path), isolation_level=None, timeout=10)
@@ -452,7 +476,7 @@ def open_db(path, create, readonly=False):
             row = _schema_row(uri)
         except sqlite3.DatabaseError as error:
             row = None
-            if getattr(error, 'sqlite_errorname', None) == 'SQLITE_READONLY_ROLLBACK':
+            if _hot_journal_refused(error, path):
                 # A crash left a hot journal: a read-only connection cannot
                 # roll it back. SQLite's own recovery runs on the first read of
                 # a read-write connection and restores the last committed
@@ -1349,10 +1373,22 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
             'SELECT i.name, i.release, i.stale_wait, i.outer_loop, m.read_at, '
             '(SELECT COUNT(*) FROM events e WHERE e.installation = i.name) AS events '
             'FROM installations i LEFT JOIN materializations m ON m.installation = i.name ORDER BY i.name')]
-        # Releases of excluded (stale) installations are left out with their flows.
-        release_order = [r[0] for r in conn.execute(
-            'SELECT release FROM ingests WHERE release IS NOT NULL AND installation NOT IN (%s) '
-            'GROUP BY release ORDER BY MIN(id), release' % ', '.join('?' * len(stale)), stale)]
+        # Releases in the order their first decisive event was collected: the
+        # ingest of each reported flow's decided event (the one materialize
+        # takes the flow's release from). A collection that brought nothing
+        # decisive (only archived events, or none) does not place its release,
+        # so a release redeployed after a rollback sorts by the flows it
+        # decided. Excluded (stale) installations' flows are already left out.
+        first_decisive = {}
+        for f in flows:
+            if f['release'] is None:
+                continue
+            decided = (json.loads(f['flow']).get('decided') or {}).get('id')
+            row = conn.execute('SELECT ingest FROM events WHERE installation = ? AND id = ?',
+                               (f['installation'], decided)).fetchone()
+            if row is not None:
+                first_decisive[f['release']] = min(first_decisive.get(f['release'], row[0]), row[0])
+        release_order = sorted(first_decisive, key=lambda r: (first_decisive[r], r))
         events = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
         revisions = conn.execute('SELECT COUNT(*) FROM revisions').fetchone()[0]
     finally:
@@ -1375,7 +1411,10 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
     # Only releases that decided a reported flow: a collection that brought a
     # new --release but only already-archived events names no flow.
     decisive = {f['release'] for f in flows}
-    releases = [r for r in release_order if r in decisive] + ([None] if None in decisive else [])
+    # A recorded release whose decided event cannot be found (not expected)
+    # is still listed, after the ordered ones.
+    releases = (release_order + sorted(r for r in decisive if r is not None and r not in first_decisive)
+                + ([None] if None in decisive else []))
     by_release = {r: [f for f in flows if f['release'] == r] for r in releases}
     report['releases'] = [dict(_yield(by_release[r]), release=_release(r)) for r in releases]
 
@@ -1431,7 +1470,9 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
 
     # Per-release deltas of each failure class (category).
     categories = sorted({f['category'] for f in failed})
-    deltas = []
+    # The unreleased group is listed with its counts but is no release in the
+    # sequence: it has no delta, and no recorded release is compared with it.
+    deltas, recorded = [], []
     previous = None
     for r in releases:
         y = _yield(by_release[r])
@@ -1439,13 +1480,15 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
         for c in categories:
             n = sum(1 for f in by_release[r] if f['outcome'] == 'failed' and f['category'] == c)
             entry = {'count': n, 'rate': _rate(n, y['terminal'])}
-            if previous is not None:
+            if previous is not None and r is not None:
                 before = previous['classes'][c]
                 if entry['rate'] is not None and before['rate'] is not None:
                     entry['delta'] = round(entry['rate'] - before['rate'], 4)
             row['classes'][c] = entry
         deltas.append(row)
-        previous = row
+        if r is not None:
+            previous = row
+            recorded.append((r, row))
     report['releaseDeltas'] = deltas
 
     candidates = []
@@ -1455,12 +1498,13 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
                                % (g['category'], g['station'], g['cause'] or 'an unnamed cause'),
                                'evidence': '%d of %d terminal flows (%s)' % (g['count'], terminal, _pct(g['share'])),
                                'examples': g['examples']})
-    if len(deltas) >= 2:
-        last, before = deltas[-1], deltas[-2]
+    if len(recorded) >= 2:
+        # The latest recorded release against the one before it.
+        (latest, last), (_, before) = recorded[-1], recorded[-2]
         for c in categories:
             entry = last['classes'][c]
             if entry.get('delta') is not None and entry['delta'] > 0 and entry['count'] >= 1:
-                sample = sorted((f for f in by_release[releases[-1]] if f['outcome'] == 'failed'
+                sample = sorted((f for f in by_release[latest] if f['outcome'] == 'failed'
                                  and f['category'] == c), key=_decided_order)
                 candidates.append({'kind': 'release-regression', 'title': 'Check whether release %s regressed %s'
                                    % (last['release'], c),

@@ -881,6 +881,90 @@ fa.ingest(Crash(conn), 'two', lines, source='file', fmt='jsonl', sha256='0' * 64
         finally:
             conn.close()
 
+    def test_a_hot_journal_is_recovered_without_the_error_code_attribute(self):
+        # Python before 3.11 puts no sqlite_errorcode on the error: the
+        # non-empty journal beside the file decides.
+        path = self.crash_with_hot_journal()
+        real = fa._schema_row
+        calls = []
+
+        def schema_row(uri):
+            calls.append(uri)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError('attempt to write a readonly database')
+            return real(uri)
+        with unittest.mock.patch.object(fa, '_schema_row', side_effect=schema_row):
+            fa.open_db(path, create=False, readonly=True).close()
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(os.path.exists(path + '-journal'))
+        # Twin: the same bare error with no journal is a refusal, and nothing
+        # is rolled back.
+        calls.clear()
+        with unittest.mock.patch.object(fa, '_schema_row', side_effect=schema_row), \
+                unittest.mock.patch.object(fa, '_roll_back_hot_journal') as rollback, \
+                self.assertRaises(fa.Refusal) as refused:
+            fa.open_db(path, create=False, readonly=True)
+        self.assertEqual(refused.exception.reason, 'database-schema')
+        rollback.assert_not_called()
+
+    def test_the_hot_journal_error_code_is_sqlites(self):
+        path = self.crash_with_hot_journal()
+        uri = 'file:%s?mode=ro' % urllib.parse.quote(os.path.abspath(path))
+        with self.assertRaises(sqlite3.OperationalError) as raised:
+            fa._schema_row(uri)
+        if hasattr(raised.exception, 'sqlite_errorcode'):
+            self.assertEqual(raised.exception.sqlite_errorcode, fa.SQLITE_READONLY_ROLLBACK)
+        self.assertTrue(fa._hot_journal_refused(raised.exception, path))
+        # Twin: another code is not taken for a hot journal.
+        other = sqlite3.OperationalError('busy')
+        other.sqlite_errorcode = 5
+        self.assertFalse(fa._hot_journal_refused(other, path))
+
+    def test_a_restore_moves_the_old_journal_aside_with_its_database(self):
+        # The copy to restore: another archive.
+        copy = os.path.join(self.directory, 'backup.db')
+        conn = fa.open_db(copy, create=True)
+        fa.ingest(conn, 'restored', fixture_lines('live-battery-35'), source='file', fmt='jsonl', sha256='0' * 64,
+                  size=0, now=NOW)
+        conn.close()
+        expected = [1, 1, 103]
+
+        def counts(path):
+            conn = fa.open_db(path, create=False, readonly=True)
+            try:
+                return [conn.execute('SELECT COUNT(*) FROM %s' % t).fetchone()[0]
+                        for t in ('installations', 'ingests', 'events')]
+            finally:
+                conn.close()
+        # The documented procedure moves every companion the tool knows.
+        doc = (ROOT / 'docs/operations/flow-archive.md').read_text()
+        loop = re.search(r'^for f in (archive\.db[^;]*); do$', doc, re.M)
+        self.assertIsNotNone(loop, 'the restore procedure lost its move-aside loop')
+        self.assertEqual(loop.group(1).split(), ['archive.db' + s for s in fa.ARCHIVE_SUFFIXES])
+        # Following it: the old database and its hot journal move together.
+        path = self.crash_with_hot_journal()
+        aside = os.path.join(self.directory, 'replaced')
+        os.mkdir(aside, 0o700)
+        for suffix in fa.ARCHIVE_SUFFIXES:
+            if os.path.exists(path + suffix):
+                os.replace(path + suffix, os.path.join(aside, 'hot.db' + suffix))
+        shutil.copyfile(copy, path)
+        os.chmod(path, 0o600)
+        self.assertEqual(counts(path), expected)
+        # The old pair still recovers to its own committed state.
+        self.assertEqual(counts(os.path.join(aside, 'hot.db')), [1, 1, 54])
+        # Twin: replacing only the database leaves the old journal to be
+        # rolled back into the copy, which then no longer is the copy.
+        os.remove(path)
+        path = self.crash_with_hot_journal()
+        shutil.copyfile(copy, path)
+        os.chmod(path, 0o600)
+        try:
+            outcome = counts(path)
+        except (fa.Refusal, sqlite3.DatabaseError) as error:
+            outcome = error
+        self.assertNotEqual(outcome, expected)
+
     def test_a_wrong_schema_behind_a_hot_journal_is_still_refused(self):
         # Twin: recovery restores the committed state, and that state's schema
         # is checked as before.
@@ -1577,6 +1661,54 @@ class CanonicalOutcomeTests(Archive):
         self.ingest('b', [self.mutate(id='f' * 24, issue=987, workItem='11234567-89ab-cdef-0123-456789abcdef')], release='r3')
         self.materialize()
         self.assertEqual([r['release'] for r in fa.build_report(self.conn)['releases']], ['r1', 'r2', 'r3'])
+
+    def regressions(self, report):
+        return [c['title'] for c in report['candidates'] if c['kind'] == 'release-regression']
+
+    def test_the_unreleased_group_is_never_the_release_compared(self):
+        # The thread's case: delivered without a release, delivered under r1,
+        # failed under r2, collected in that order.
+        self.ingest_fixture('delivery-dora', 'u')
+        self.ingest_fixture('live-battery-35', 'p', release='r1')
+        self.ingest_fixture('refused-then-withdrawn', 'q', release='r2')
+        self.materialize()
+        report = fa.build_report(self.conn)
+        # (unrecorded) stays in the totals, listed last, with no change.
+        self.assertEqual([r['release'] for r in report['releases']], ['r1', 'r2', fa.UNRECORDED])
+        unrecorded = report['releaseDeltas'][-1]
+        self.assertEqual(unrecorded['release'], fa.UNRECORDED)
+        self.assertTrue(all('delta' not in e for e in unrecorded['classes'].values()))
+        self.assertEqual(report['releaseDeltas'][1]['classes']['verification-refused']['delta'], 1.0)
+        # r2 is compared with r1, not (unrecorded) with r2.
+        self.assertEqual(self.regressions(report), ['Check whether release r2 regressed verification-refused'])
+        # Twin: without the unreleased flows the same regression is found.
+        twin = fa.open_db(os.path.join(self.directory, 'twin.db'), create=True)
+        self.addCleanup(twin.close)
+        for installation, name, release in (('p', 'live-battery-35', 'r1'), ('q', 'refused-then-withdrawn', 'r2')):
+            fa.ingest(twin, installation, fixture_lines(name), source='file', fmt='jsonl', sha256='0' * 64, size=0,
+                      now=NOW, release=release)
+        fa.materialize(twin, flow_console=flow_console())
+        self.assertEqual(self.regressions(fa.build_report(twin)), self.regressions(report))
+
+    def test_releases_are_ordered_by_their_first_decisive_collection(self):
+        # Deployed R0, then R2 whose first collection brings nothing decisive,
+        # rolled back to R1, then R2 redeployed: R2 is the latest.
+        self.ingest_fixture('reopened-issue', 'a', release='R0')
+        self.assertEqual(self.ingest_fixture('reopened-issue', 'a', release='R2')['accepted'], 0)
+        self.ingest_fixture('live-battery-35', 'b', release='R1')
+        self.ingest_fixture('refused-then-withdrawn', 'c', release='R2')
+        self.materialize()
+        report = fa.build_report(self.conn)
+        self.assertEqual([r['release'] for r in report['releases']], ['R0', 'R1', 'R2'])
+        self.assertEqual(self.regressions(report), ['Check whether release R2 regressed verification-refused'])
+
+    def test_a_release_is_placed_by_its_earliest_decisive_collection(self):
+        # r1 decides flows before and after r2: its first one places it.
+        self.ingest_fixture('live-battery-35', 'b', release='r1')
+        self.ingest_fixture('refused-then-withdrawn', 'c', release='r2')
+        self.ingest_fixture('delivery-dora', 'd', release='r1')
+        self.materialize()
+        self.assertEqual([r['release'] for r in fa.build_report(self.conn)['releases']], ['r1', 'r2'])
 
     def test_replay_output_and_time_are_bounded_while_it_runs(self):
         # Each writer passes the bound and then stays alive: only a watch

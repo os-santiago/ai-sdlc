@@ -288,10 +288,15 @@ The report covers every installation and release:
   flows than among failed ones (attempts, repair, path, repository,
   installation, release). This is an association to investigate, not a cause.
 - **Per-release deltas:** for each failure class, the count and rate per
-  release (in the order releases were first collected), and the change from
-  the previous release.
+  release, and the change from the previous release. Releases are ordered by
+  the first collection that brought an event deciding one of their flows: a
+  collection that brought nothing decisive does not place its release, so a
+  release redeployed after a rollback sorts where its flows were decided.
+  `(unrecorded)` is listed last with its counts, but has no change and is
+  never compared with a release.
 - **Improvement candidates:** the most frequent failure groups (at least two
-  flows), failure classes whose rate rose in the latest release, and the
+  flows), failure classes whose rate rose in the latest recorded release
+  (compared with the recorded release before it), and the
   slowest stage transition (at least three flows). Each candidate comes
   with its evidence and examples. Turning a candidate into an issue is a
   person's decision.
@@ -370,7 +375,25 @@ systemctl --user is-active flow-archive.service   # prints: inactive
 pgrep -u "$USER" -a -f '[f]low_archive.py'        # prints nothing
 ```
 
-Then replace `archive.db` with the copy (mode 0600) and run `materialize`. The archive is append-only, so restoring a backup is
+Then move the old database aside together with its companion files, and
+only then put the copy in place. A crash can leave a hot `archive.db-journal`
+behind. SQLite would roll it back into whatever file is named `archive.db`
+next, the restored copy included, and a journal records nothing that ties it
+to its own database, so neither SQLite nor the tool can tell. Keep each
+journal with its database:
+
+```bash
+cd ~/flow-archive
+aside="replaced-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -m 700 "$aside"
+for f in archive.db archive.db-journal archive.db-wal archive.db-shm; do
+  if [ -e "$f" ]; then mv "$f" "$aside/"; fi
+done
+install -m 0600 backup-YYYYMMDD.db archive.db
+python3 /path/to/ai-sdlc/tools/flow_archive.py --db ~/flow-archive/archive.db materialize
+```
+
+The archive is append-only, so restoring a backup is
 also the way to undo an ingest. `export` gives a portable JSON-lines copy of
 each installation's events.
 
