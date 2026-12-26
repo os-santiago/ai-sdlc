@@ -105,15 +105,23 @@ def tearDownModule():
 
 def flow_console():
     """A flow-console binary built once, outside the repository tree, and removed afterwards."""
+    if 'error' in _BINARY:
+        # A failed build is not retried by every test (each would leave a directory).
+        raise AssertionError(_BINARY['error'])
     if 'path' not in _BINARY:
         if shutil.which('go') is None:
             _BINARY['path'] = None
         else:
             directory = tempfile.mkdtemp(prefix=BINARY_PREFIX)
-            _BINARY['directory'] = directory
             path = os.path.join(directory, 'flow-console')
-            subprocess.run(['go', 'build', '-o', path, './components/flow-console/cmd'], cwd=ROOT / 'runtime/k8s',
-                           check=True, stdin=subprocess.DEVNULL)
+            try:
+                subprocess.run(['go', 'build', '-o', path, './components/flow-console/cmd'],
+                               cwd=ROOT / 'runtime/k8s', check=True, stdin=subprocess.DEVNULL)
+            except BaseException as error:
+                shutil.rmtree(directory, ignore_errors=True)
+                _BINARY['error'] = 'building the flow console failed: %s' % error
+                raise
+            _BINARY['directory'] = directory
             _BINARY['path'] = path
     if _BINARY['path'] is None:
         if os.environ.get('AI_SDLC_REQUIRE_GO') == '1':
@@ -1461,14 +1469,30 @@ class CanonicalOutcomeTests(Archive):
     def test_an_excluded_installation_contributes_no_release(self):
         self.ingest_fixture('reopened-issue', 'a', release='r1')
         self.ingest_fixture('live-battery-35', 'b', release='r2')
+        # c has no release: its flows would make the unreleased bucket.
+        self.ingest_fixture('delivery-dora', 'c')
         self.materialize()
         self.ingest('b', [self.mutate(id='f' * 24)], release='r2')
+        self.ingest('c', [self.mutate(id='e' * 24)])
         report = fa.build_report(self.conn, exclude_stale=True)
-        self.assertEqual(report['archive']['excluded'], ['b'])
+        self.assertEqual(report['archive']['excluded'], ['b', 'c'])
         self.assertEqual([r['release'] for r in report['releases']], ['r1'])
-        # Twin: once b is materialized again, its release is back.
+        # Their flows are left out everywhere: the same figures as an archive of a alone.
+        alone = fa.open_db(os.path.join(self.directory, 'alone.db'), create=True)
+        self.addCleanup(alone.close)
+        fa.ingest(alone, 'a', fixture_lines('reopened-issue'), source='file', fmt='jsonl', sha256='0' * 64, size=0,
+                  now=NOW, release='r1')
+        fa.materialize(alone, flow_console=flow_console())
+        expected = fa.build_report(alone)
+        self.assertEqual(report['overall'], expected['overall'])
+        self.assertEqual(report['leadTimes'], expected['leadTimes'])
+        self.assertEqual(report['deliveryLeadTime'], expected['deliveryLeadTime'])
+        self.assertEqual(report['releases'], expected['releases'])
+        # Twin: once b and c are materialized again, their releases are back.
         fa.materialize(self.conn, flow_console=flow_console())
-        self.assertEqual([r['release'] for r in fa.build_report(self.conn)['releases']], ['r1', 'r2'])
+        again = fa.build_report(self.conn)
+        self.assertEqual([r['release'] for r in again['releases']], ['r1', 'r2', fa.UNRECORDED])
+        self.assertGreater(again['overall']['flows'], expected['overall']['flows'])
 
     def test_replay_output_and_time_are_bounded_while_it_runs(self):
         # Each writer passes the bound and then stays alive: only a watch
@@ -1729,7 +1753,7 @@ class CliTests(Archive):
         os.symlink(self.directory, linked_dir)
         companion = os.path.join(linked_dir, 'cli.db-journal')
         for command in (['report', '--exclude-stale'], ['export', '--installation', 'a']):
-            for output in (db, link, hard, dotted, db + '-journal', companion):
+            for output in (db, link, hard, dotted, db + '-journal', db + '-wal', db + '-shm', companion):
                 with self.subTest(command=command[0], output=output):
                     code, out, err = self.run_main(['--db', db] + command + ['--output', output])
                     self.assertEqual(code, 1)
@@ -1744,6 +1768,30 @@ class CliTests(Archive):
             self.assertEqual(self.run_main(['--db', db] + command + ['--output', other])[0], 0)
             self.assertGreater(os.path.getsize(other), 0)
         self.assertEqual(Path(db).read_bytes(), before)
+
+    def test_a_hard_link_to_any_existing_companion_is_refused(self):
+        # Only one companion exists at a time: the missing ones before it must
+        # not stop the search.
+        db = os.path.join(self.directory, 'x.db')
+        Path(db).write_bytes(b'')
+        for suffix in fa.ARCHIVE_SUFFIXES[1:]:
+            with self.subTest(suffix=suffix):
+                companion = db + suffix
+                Path(companion).write_bytes(b'')
+                output = os.path.join(self.directory, 'out' + suffix)
+                os.link(companion, output)
+                try:
+                    with self.assertRaises(fa.Refusal) as refused:
+                        fa.refuse_archive_output(output, db)
+                    self.assertEqual(refused.exception.reason, 'output-is-archive')
+                    # Twin: an unrelated file beside it is accepted.
+                    other = os.path.join(self.directory, 'other' + suffix)
+                    Path(other).write_bytes(b'')
+                    fa.refuse_archive_output(other, db)
+                finally:
+                    for path in (companion, output, os.path.join(self.directory, 'other' + suffix)):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(path)
 
     def test_an_input_over_the_byte_bound_is_refused_whole(self):
         db = os.path.join(self.directory, 'cli.db')

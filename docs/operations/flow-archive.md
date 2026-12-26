@@ -152,8 +152,13 @@ The fetch has these limits:
 - `--max-bytes` bounds the total size and `--max-pages` (default 200) the
   number of pages.
 
-A snapshot whose `gap` is set means the console had already evicted older
-events. The ingest records it, and collecting more often avoids it.
+A snapshot whose `gap` is set means the console evicted events while this
+collection was paging through them: the console sets `gap` only when a request
+carries a cursor, and each collection starts without one and keeps no cursor
+from earlier collections. Events evicted between two collections are not
+detected, so `gap` = 0 does not prove the archive is complete. Collect often
+enough that the events produced between two runs fit within the console's
+`-capacity` and `-window` (see [Periodic collection](#periodic-collection-example-not-installed)).
 
 ### Console options
 
@@ -380,9 +385,11 @@ console keeps events within its window (`-window`, 24 hours by default) and
 up to its capacity (`-capacity`, 50000 events by default), whichever evicts
 first: a burst larger than the capacity evicts events even inside the window.
 So collect more often than the window, and often enough that the events
-produced between two collections, bursts included, fit in the capacity. A
-snapshot taken after an eviction is marked with `gap`. A failed collection
-writes nothing and is retried at the next tick.
+produced between two collections, bursts included, fit in the capacity.
+`gap` marks only an eviction during one collection's own paging; an eviction
+between two collections is not detected, so a missed or late tick can lose
+events silently. A failed collection writes nothing and is retried at the next
+tick.
 
 ## Limits
 

@@ -1467,7 +1467,9 @@ def render_markdown(report):
     out += ['| Installations | Events | Revisions | Ingests | Refused lines | Conflicts | Ingests with a gap |',
             '|---|---|---|---|---|---|---|',
             '| %d | %d | %d | %d | %d | %d | %d |' % (a['installations'], a['events'], a['revisions'], a['ingests'],
-                                                     a['refusedLines'], a['conflicts'], a['ingestsWithGap']), '']
+                                                     a['refusedLines'], a['conflicts'], a['ingestsWithGap']), '',
+            'A gap is detected only within one collection\'s paging: 0 does not prove completeness, since events '
+            'the console evicted between two collections are not detected.', '']
     if a['excluded']:
         out += ['Left out, not materialized since their last collection: ' +
                 ', '.join('`%s`' % name for name in a['excluded']) + '.', '']
