@@ -325,6 +325,68 @@ class ShardTests(unittest.TestCase):
                                  and m.startswith(problem) and 'pass with no test run' in m], found)
         self.assertIsNone(guard.tests_problem(ROOT / 'tools/test_install_config.py'))
 
+    def module_problem(self, source):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'test_x.py'
+            path.write_text(source)
+            return guard.tests_problem(path)
+
+    NO_CASE = 'defines no test method in a module-level test case class'
+
+    def test_n10_n13_a_helper_class_with_test_methods_loads_no_test(self):
+        for source in ('class Helper:\n    def test_one(self):\n        pass\n',
+                       'class Helper(object):\n    def test_one(self):\n        pass\n',
+                       'class Helper(Mixin):\n    def test_one(self):\n        pass\n'):
+            with self.subTest(source=source):
+                self.assertEqual(self.module_problem('import unittest\n' + source), self.NO_CASE)
+
+    def test_n14_a_test_case_under_a_condition_loads_no_test(self):
+        source = 'import unittest\nif False:\n    class Case(unittest.TestCase):\n        def test_one(self):\n            pass\n'
+        self.assertEqual(self.module_problem(source), self.NO_CASE)
+
+    def test_n15_a_test_case_in_a_function_loads_no_test(self):
+        source = ('import unittest\ndef make():\n    class Case(unittest.TestCase):\n        def test_one(self):\n'
+                  '            pass\n    return Case\n')
+        self.assertEqual(self.module_problem(source), self.NO_CASE)
+
+    def test_test_method_nested_in_a_test_case_method_does_not_count(self):
+        source = ('import unittest\nclass Case(unittest.TestCase):\n    def helper(self):\n'
+                  '        def test_inner():\n            pass\n')
+        self.assertEqual(self.module_problem(source), self.NO_CASE)
+
+    def test_module_level_test_cases_load_tests(self):
+        for source in (CASE,
+                       'from unittest import TestCase\nclass Case(TestCase):\n    async def test_one(self):\n        pass\n',
+                       'from support import InstallTestCase\nclass Case(InstallTestCase):\n    def test_one(self):\n'
+                       '        pass\n',
+                       'import unittest\nclass Base(unittest.TestCase):\n    pass\nclass Case(Base):\n'
+                       '    def test_one(self):\n        pass\n',
+                       'import unittest\nclass Base(unittest.TestCase):\n    pass\nclass Mid(Base):\n    pass\n'
+                       'class Case(Mixin, Mid):\n    def test_one(self):\n        pass\n',
+                       'from unittest import TestCase as Base\nclass Case(Base):\n    def test_one(self):\n        pass\n',
+                       'import unittest\nclass Checks:\n    def test_one(self):\n        pass\n'
+                       'class Case(Checks, unittest.TestCase):\n    pass\n',
+                       'import unittest\nclass Checks:\n    def test_one(self):\n        pass\nclass More(Checks):\n'
+                       '    pass\nclass Case(More, unittest.TestCase):\n    pass\n'):
+            with self.subTest(source=source):
+                self.assertIsNone(self.module_problem(source))
+        # A local class counts by its lineage, not by a TestCase-like name.
+        self.assertEqual(self.module_problem('class FakeTestCase:\n    pass\nclass Case(FakeTestCase):\n'
+                                             '    def test_one(self):\n        pass\n'), self.NO_CASE)
+        # A mixin with tests and no test case subclass loads nothing.
+        self.assertEqual(self.module_problem('import unittest\nclass Checks:\n    def test_one(self):\n        pass\n'
+                                             'class Case(unittest.TestCase):\n    pass\n'), self.NO_CASE)
+        # An alias of a name that is no test case is not one.
+        self.assertEqual(self.module_problem('from unittest import mock as Base\nclass Case(Base):\n'
+                                             '    def test_one(self):\n        pass\n'), self.NO_CASE)
+        # A subclass of a local class that is no test case is not one either.
+        self.assertEqual(self.module_problem('class Base:\n    pass\nclass Case(Base):\n    def test_one(self):\n'
+                                             '        pass\n'), self.NO_CASE)
+        # An attribute named like a local case (x.Base) is not that class.
+        self.assertEqual(self.module_problem('import unittest\nclass Base(unittest.TestCase):\n    pass\n'
+                                             'class Case(other.Base):\n    def test_one(self):\n        pass\n'),
+                         self.NO_CASE)
+
     def test_missing_shard_or_aggregate_jobs_are_reported(self):
         text = self.mutate('  installer-unit-3:\n', '  installer-unit-three:\n')
         self.assertIn((WORKFLOW, 'shard or aggregate job installer-unit-3 does not exist'), self.findings(text))
