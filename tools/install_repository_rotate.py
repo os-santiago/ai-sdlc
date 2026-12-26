@@ -1063,10 +1063,17 @@ def phase_snapshot(adapter, intent, context):
             'credentialVersions': {name: found['resourceVersion'] for name, found in sorted(credentials.items())}}
 
 
-def migrator(adapter, operation, payload):
+UNBIND_CONTAINER = re.compile(r'ai-sdlc-unbind-[a-f0-9]{16}-[1-9][0-9]{0,3}')
+UNBIND_LABEL = 'ai-sdlc.io/unbind'
+
+
+def migrator(adapter, operation, payload, container=None):
     """One call of the pinned migrator with the database connection on
     private stdin. Its output is parsed, its stderr never shown: only the
-    permanent identity refusal is told apart."""
+    permanent identity refusal is told apart. container (unbind-repository
+    only, #1770): the run's name, ai-sdlc-unbind-<plan digest 16>-<attempt>,
+    labelled UNBIND_LABEL=<plan digest 16>, so a container that outlives its
+    killed client can be found by identity."""
     if operation not in ('inspect-repository-quiescence', 'record-repository-connection', 'disconnect-repository',
                          'inspect-repository-binding', 'inspect-repository-allowlist', 'record-repository-allowlist',
                          'unbind-repository'):
@@ -1078,8 +1085,14 @@ def migrator(adapter, operation, payload):
     parsed = urllib.parse.urlsplit(payload.get('databaseURL', ''))
     if parsed.scheme != 'postgresql' or parsed.hostname != '127.0.0.1':
         raise Refused('The migrator reaches only the forwarded database')
+    identity = []
+    if container is not None:
+        if operation != 'unbind-repository' or not isinstance(container, str) or not UNBIND_CONTAINER.fullmatch(container):
+            raise Refused('Invalid migrator container name')
+        identity = ['--name', container, '--label', UNBIND_LABEL + '=' + container.split('-')[3]]
     argv = [adapter.provider, 'run', '--rm', '-i', '--network', 'host', '--read-only', '--cap-drop=ALL',
-            '--security-opt=no-new-privileges', '--memory=256m', '--cpus=1', '--log-driver=none', image, operation]
+            '--security-opt=no-new-privileges', '--memory=256m', '--cpus=1', '--log-driver=none'] + identity + [
+                image, operation]
     quiescence = operation == 'inspect-repository-quiescence'
     try:
         result = subprocess.run(argv, input=json.dumps(payload), capture_output=True, text=True, timeout=60, check=False)

@@ -106,8 +106,14 @@ class DisconnectHarness(RotationHarness):
         for name, resource in cluster['deployments'].items():
             self.assertEqual(resource['spec']['replicas'], 1 if name == KEPT else 0, name)
         self.assertEqual(sorted(cluster['pods']), sorted(['ai-sdlc-postgres-0', KEPT + '-0']))
-        newest = cluster['database']['connections'][-1]
+        connections = cluster['database']['connections']
+        served = [i for i, row in enumerate(connections) if row['state'] in ('connected', 'unbound')]
+        newest = connections[served[-1]]
         self.assertEqual((newest['state'], newest['repository']), ('unbound', repository_))
+        # After it, only the disconnect that ends work after a recovered
+        # unbind (#1770 L1), by this command.
+        self.assertTrue(all((row['state'], row['actor']) == ('disconnected', disconnection.ACTOR)
+                            for row in connections[served[-1] + 1:]))
         self.assertEqual(len(self.unbound_rows()), 1, 'the unbind is recorded once')
         self.assertEqual(newest['authorityRevision'], result['revision'])
         served = rotation.served_record(self.state)
@@ -1091,11 +1097,11 @@ class FollowUpTests(DisconnectHarness):
         seen = []
         real = rotation.migrator
 
-        def observed(adapter, operation, payload):
+        def observed(adapter, operation, payload, **kwargs):
             if operation == 'unbind-repository':
                 seen.append((rotation.read_intent(self.state).get('unbindAttemptAt'), self.now[0]))
                 self.advance(7)
-            return real(adapter, operation, payload)
+            return real(adapter, operation, payload, **kwargs)
         self.update(lambda c: c['database'].update(lockCollisions=1))
         self.advance(1000)
         with patch.object(rotation, 'migrator', observed):
@@ -1148,18 +1154,23 @@ class FollowUpTests(DisconnectHarness):
     def unbound_during_rollout(self, row_of):
         real = rotation.apply_values
 
+        calls = []
+
         def committed_meanwhile(adapter, values):
             real(adapter, values)
-            row = row_of()
-            self.update(lambda c: c['database']['connections'].append(row))
+            calls.append(1)
+            if len(calls) == 1:  # during the bound rollout only, once
+                row = row_of()
+                self.update(lambda c: c['database']['connections'].append(row))
         return patch.object(rotation, 'apply_values', committed_meanwhile)
 
     def test_an_own_unbind_committed_during_the_rollout_keeps_the_gate_and_resumes(self):
         token = busy_at_unbind_record(self)
         row = self.own_unbound_row(token)
         with self.unbound_during_rollout(lambda: row), self.assertRaisesRegex(
-                rotation.Refused, 'does not record the installation bound to ' + TARGET + '.* after the rollout .*stays '
-                'annotated unbound: finish the disconnect \\(--resume --confirm ' + token):
+                rotation.Refused, 'does not record the installation bound to ' + TARGET + '.* after the rollout .*the '
+                'runtime is frozen and scaled down again and stays annotated unbound; finish the disconnect '
+                '\\(--resume --confirm ' + token):
             self.rollback(token)
         self.assertEqual(self.annotation(), 'unbound', 'the gate stays closed')
         intent = rotation.read_intent(self.state)
@@ -1227,13 +1238,209 @@ class FollowUpTests(DisconnectHarness):
             self.run_disconnect(confirm=token)
         self.update(lambda c: c['configmaps']['ai-sdlc-authority']['metadata']['annotations'].pop(
             rotation.BINDING_STATE_ANNOTATION))
-        with self.assertRaisesRegex(rotation.Refused, 'The database already records the unbind: annotate it again '
+        with self.assertRaisesRegex(rotation.Refused, 'The database records this disconnect\'s unbind: annotate it again '
                                     '\\(kubectl annotate --overwrite configmap ai-sdlc-authority -n ai-sdlc-runtime '
                                     'ai-sdlc.io/binding-state=unbound\\), then resume \\(--resume --confirm ' + token):
             self.run_disconnect(confirm=token, resume=True)
         self.update(lambda c: c['configmaps']['ai-sdlc-authority']['metadata']['annotations'].update(
             {rotation.BINDING_STATE_ANNOTATION: 'unbound'}))
         self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
+
+
+class AuditLowTests(DisconnectHarness):
+    """#1772 audit LOWs: L1 (the runtime after the second read), L2 (the
+    unbind container's identity, the pinned settle time), L3 (the done-phase
+    way out read from the database)."""
+
+    rollback = FollowUpTests.rollback
+    own_unbound_row = FollowUpTests.own_unbound_row
+    annotation = FollowUpTests.annotation
+    unbound_during_rollout = FollowUpTests.unbound_during_rollout
+
+    def assert_frozen_and_scaled_down(self):
+        cluster = self.cluster()
+        self.assertIs(cluster['release']['runtime'].get('unbound'), True)
+        self.assertIs(json.loads(cluster['configmaps']['ai-sdlc-authority']['data']['policy.json'])['freeze'], True)
+        for name in rotation.DEPLOYMENTS:
+            self.assertEqual(cluster['deployments']['ai-sdlc-' + name]['spec']['replicas'], 0, name)
+        self.assertEqual(self.annotation(), 'unbound')
+
+    def test_after_the_second_read_refuses_the_runtime_is_frozen_and_scaled_down_again(self):
+        for name, row_of in (('own', lambda: self.own_unbound_row(None)), ('foreign', lambda: foreign_unbound_row(TARGET))):
+            with self.subTest(row=name):
+                self.setUp()
+                token = busy_at_unbind_record(self)
+                row = row_of()
+                start = len(self.cluster()['log'])
+                with self.unbound_during_rollout(lambda: row), self.assertRaisesRegex(
+                        rotation.Refused, 'the runtime is frozen and scaled down again'):
+                    self.rollback(token)
+                self.assert_frozen_and_scaled_down()
+                log = self.cluster()['log'][start:]
+                upgrades = [i for i, entry in enumerate(log) if entry[0] == 'helm' and 'upgrade' in entry]
+                inspections = [i for i, entry in enumerate(log)
+                               if entry[0] == 'podman' and entry[-1] == 'inspect-repository-binding']
+                # The bound release, then the second read, then the frozen,
+                # scaled-down release again; the annotation is never removed.
+                self.assertEqual(len(upgrades), 2)
+                self.assertTrue(upgrades[0] < inspections[-1] < upgrades[1])
+                self.assertFalse([entry for entry in log if entry[0] == 'kubectl' and 'annotate' in entry])
+                self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-release')
+
+    def test_a_pod_that_will_not_stop_after_the_second_read_refuses_with_the_resume(self):
+        token = busy_at_unbind_record(self)
+        row = self.own_unbound_row(token)
+
+        def row_and_pod():
+            # The bound runtime started a worker Pod, which will not stop.
+            self.update(lambda c: (c['pods'].update({'ai-sdlc-worker-0': {'metadata': {
+                'name': 'ai-sdlc-worker-0', 'labels': {'app': 'ai-sdlc-worker'}}}}), c.update(stuckPods=['ai-sdlc-worker-0'])))
+            return row
+        with self.unbound_during_rollout(row_and_pod), self.assertRaisesRegex(
+                rotation.Refused, 'pod ai-sdlc-worker-0 of ai-sdlc-worker is terminating.*finish the disconnect '
+                '\\(--resume --confirm ' + token):
+            self.rollback(token)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-release')
+        self.assertEqual(self.annotation(), 'unbound')
+
+    def test_a_frozen_release_that_renders_an_unfrozen_policy_refuses(self):
+        token = busy_at_unbind_record(self)
+        row = self.own_unbound_row(token)
+        real = rotation.apply_values
+        calls = []
+
+        def apply(adapter, values):
+            real(adapter, values)
+            calls.append(1)
+            if len(calls) == 1:
+                self.update(lambda c: c['database']['connections'].append(row))
+            else:
+                def unfreeze(cluster):
+                    document = json.loads(cluster['configmaps']['ai-sdlc-authority']['data']['policy.json'])
+                    cluster['configmaps']['ai-sdlc-authority']['data']['policy.json'] = json.dumps(
+                        dict(document, freeze=False))
+                self.update(unfreeze)
+        with patch.object(rotation, 'apply_values', apply), \
+                self.assertRaisesRegex(rotation.Refused, 'does not hold the frozen policy again; finish the disconnect'):
+            self.rollback(token)
+        self.assertEqual(self.annotation(), 'unbound')
+
+    def test_an_invalid_report_of_the_work_ending_refuses(self):
+        token = busy_at_unbind_record(self)
+        row = self.own_unbound_row(token)
+        with self.unbound_during_rollout(lambda: row), self.assertRaises(rotation.Refused):
+            self.rollback(token)
+        self.update(lambda c: c['database']['busy'].pop(TARGET))
+        real = rotation.migrator
+
+        def other(adapter, operation, payload, **kwargs):
+            report = real(adapter, operation, payload, **kwargs)
+            if operation == 'disconnect-repository':
+                report = dict(report, repository=HOME)
+            return report
+        with patch.object(rotation, 'migrator', other), \
+                self.assertRaisesRegex(rotation.Refused, 'work since the recovered unbind was not ended'):
+            self.run_disconnect(confirm=token, resume=True)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-record')
+
+    def test_work_created_after_a_recovered_unbind_is_ended(self):
+        token = busy_at_unbind_record(self)
+        row = self.own_unbound_row(token)
+
+        def row_and_work():
+            self.update(lambda c: c['database'].setdefault('work', {}).update({TARGET: {
+                'workItems': 2, 'executions': 1, 'strandings': 0, 'staleIntents': 0}}))
+            return row
+        with self.unbound_during_rollout(row_and_work), self.assertRaises(rotation.Refused):
+            self.rollback(token)
+        self.update(lambda c: c['database']['busy'].pop(TARGET))
+        result = self.run_disconnect(confirm=token, resume=True)
+        self.assertEqual(result['ended'], {'workItems': 2, 'executions': 1, 'strandings': 0, 'staleIntents': 0})
+        connections = self.cluster()['database']['connections']
+        self.assertEqual((connections[-1]['state'], connections[-1]['actor']), ('disconnected', disconnection.ACTOR))
+        self.assertNotIn(TARGET, self.cluster()['database'].get('work', {}))
+        self.assert_unbound(result)
+
+    def test_work_in_flight_after_a_recovered_unbind_refuses_resumably(self):
+        token = busy_at_unbind_record(self)
+        row = self.own_unbound_row(token)
+        with self.unbound_during_rollout(lambda: row), self.assertRaises(rotation.Refused):
+            self.rollback(token)
+        # busy stays: the disconnect that ends the work refuses.
+        with self.assertRaisesRegex(rotation.Refused, 'work in flight again'):
+            self.run_disconnect(confirm=token, resume=True)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-record')
+        self.update(lambda c: c['database']['busy'].pop(TARGET))
+        self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
+
+    def test_each_attempt_runs_in_its_own_named_labelled_container(self):
+        self.update(lambda c: c['database'].update(lockCollisions=1))
+        token = self.planned()['confirm']
+        self.assert_unbound(self.run_disconnect(confirm=token))
+        self.assertEqual(self.cluster().get('containerNames'),
+                         ['ai-sdlc-unbind-%s-%d' % (token[:16], n) for n in (1, 2)])
+        runs = [entry for entry in self.cluster()['log'] if entry[0] == 'podman' and entry[-1] == 'unbind-repository']
+        for entry in runs:
+            self.assertEqual(entry[entry.index('--label') + 1], rotation.UNBIND_LABEL + '=' + token[:16])
+
+    def test_a_rollback_refuses_while_an_attempt_container_exists(self):
+        token = busy_at_unbind_record(self)
+        name = 'ai-sdlc-unbind-%s-1' % token[:16]
+        self.update(lambda c: c.update(containers=[{'name': name, 'labels': {rotation.UNBIND_LABEL: token[:16]}}]))
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, 'An unbind attempt container still exists \\(' + name + '\\)'):
+            self.rollback(token)
+        after = self.cluster()
+        for document in (before, after):
+            document['log'] = []
+        self.assertEqual(after, before, 'nothing was changed')
+        # Another plan's container does not block; the twin rolls back.
+        self.update(lambda c: c.update(containers=[{'name': 'ai-sdlc-unbind-%s-1' % ('0' * 16),
+                                                    'labels': {rotation.UNBIND_LABEL: '0' * 16}}]))
+        self.assertTrue(self.rollback(token)['rolledBack'])
+
+    def test_an_unreadable_container_list_refuses(self):
+        token = busy_at_unbind_record(self)
+        self.update(lambda c: c.update(fail={'podman': 'ps -a'}))
+        with self.assertRaisesRegex(rotation.Refused, 'cannot be listed'):
+            self.rollback(token)
+        self.assertEqual(self.annotation(), 'unbound')
+
+    def test_the_settle_time_covers_the_migrator_timeout_and_a_start_margin(self):
+        import re
+        source = (Path(__file__).resolve().parents[1] / 'runtime/k8s/components/migrator/cmd/repository_unbind.go').read_text()
+        timeout, = re.findall(r'context\.WithTimeout\(context\.Background\(\), (\d+)\*time\.Second\)', source)
+        self.assertEqual(int(timeout), disconnection.UNBIND_MIGRATOR_TIMEOUT_SECONDS)
+        self.assertGreaterEqual(disconnection.UNBIND_START_MARGIN_SECONDS, 30)
+        self.assertEqual(disconnection.UNBIND_SETTLE_SECONDS,
+                         int(timeout) + disconnection.UNBIND_START_MARGIN_SECONDS)
+
+    def test_the_migrator_names_only_unbind_containers(self):
+        adapter = self.adapter()
+        for operation, name in (('unbind-repository', 'other-name'), ('unbind-repository', 'ai-sdlc-unbind-xyz-1'),
+                                ('disconnect-repository', 'ai-sdlc-unbind-%s-1' % ('a' * 16))):
+            with self.subTest(operation=operation, name=name), \
+                    self.assertRaisesRegex(rotation.Refused, 'Invalid migrator container name'):
+                rotation.migrator(adapter, operation, {'databaseURL': 'postgresql://x@127.0.0.1:1/d'}, container=name)
+
+    def crashed_at_done_unannotated(self):
+        token = self.planned()['confirm']
+        with patch.object(rotation, 'write_served', side_effect=Crash('done')), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token)
+        self.update(lambda c: c['configmaps']['ai-sdlc-authority']['metadata']['annotations'].pop(
+            rotation.BINDING_STATE_ANNOTATION))
+        return token
+
+    def test_the_done_refusal_reads_the_database_before_naming_the_way_out(self):
+        token = self.crashed_at_done_unannotated()
+        self.update(lambda c: c['database']['connections'].append(connected_row(HOME)))
+        with self.assertRaisesRegex(rotation.Refused, 'does not record this disconnect\'s unbind as its newest record '
+                                    '.*do not annotate it'):
+            self.run_disconnect(confirm=token, resume=True)
+        with patch.object(rotation, 'inspect_binding', side_effect=rotation.Refused('unreadable')), \
+                self.assertRaisesRegex(rotation.Refused, 'could not be read to tell the way out; do not annotate'):
+            self.run_disconnect(confirm=token, resume=True)
+        self.assertIsNone(rotation.unbound_record(self.state))
 
 
 if __name__ == '__main__':

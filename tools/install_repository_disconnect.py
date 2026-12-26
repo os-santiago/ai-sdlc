@@ -89,10 +89,16 @@ ROLLBACK_PHASES = ('unbind-release', 'unbind-record')
 ROLLBACK_VERSION = 'ai-sdlc.repository-disconnect-rollback/v1'
 ROLLED_BACK = 'repository-disconnects-rolled-back'
 ROLLBACK_HINT = ('; or return to the bound installation: ./install.sh repository disconnect --rollback --confirm ')
-# An unbind-repository container can outlive its killed client (its
-# database context is 20 s): a rollback waits this long after the newest
-# unbind attempt started (#1770 R-A).
-UNBIND_SETTLE_SECONDS = 60
+# An unbind-repository container can outlive its killed client. The
+# first guard is its identity: each attempt's container is named and
+# labelled (install_repository_rotate.migrator container), and a rollback
+# is refused while one exists. The second is time: the migrator's own
+# database context (runtime/k8s/components/migrator/cmd/repository_unbind.go,
+# context.WithTimeout 20 s) plus a margin for pulling and starting the
+# container (#1770 R-A, L2).
+UNBIND_MIGRATOR_TIMEOUT_SECONDS = 20
+UNBIND_START_MARGIN_SECONDS = 40
+UNBIND_SETTLE_SECONDS = UNBIND_MIGRATOR_TIMEOUT_SECONDS + UNBIND_START_MARGIN_SECONDS
 
 
 def disconnecting(intent):
@@ -448,14 +454,39 @@ def unbound_row(adapter, source, intake_json, project, reason):
     reason. Else None: an older or foreign unbound record is never taken
     for this disconnect's."""
     report = rotation.inspect_binding(adapter, source, intake_json)
-    connections = report['connections']
-    newest = connections[0] if connections else None
+    # The newest connected-or-unbound record: a disconnect that ended work
+    # after a recovered unbind (end_after_recovery) adds a disconnected one.
+    newest = served_row(report)
     if (report.get('bound') is False and isinstance(newest, dict) and newest.get('state') == 'unbound'
             and newest.get('repository') == source and newest.get('projectSHA256') == project
             and newest.get('actor') == ACTOR and newest.get('reason') == reason
             and rotation.DIGEST.fullmatch(str(newest.get('authorityRevision')))):
         return newest
     return None
+
+
+def unbind_container(intent):
+    """The current attempt's migrator container name."""
+    return 'ai-sdlc-unbind-%s-%d' % (intent['planDigest'][:16], intent['unbindAttempts'])
+
+
+def end_after_recovery(adapter, intent, policy_json, intake):
+    """After a recovered unbind (this intent's record, committed by an
+    earlier attempt), end whatever work was created since: the bound
+    runtime may have run between that commit and now (a rollback that found
+    it after the rollout, #1770 L1). store.DisconnectRepository admits it
+    once the installation is unbound and refuses while work is in flight."""
+    source = intent['plan']['source']['repository']
+    counts = ('workItems', 'executions', 'strandings', 'staleIntents')
+    with adapter.database() as url:
+        report = rotation.migrator(adapter, 'disconnect-repository', {
+            'databaseURL': url, 'policyJSON': policy_json, 'intakeConfigJSON': intake, 'actor': ACTOR,
+            'reason': unbind_reason(intent) + ' ends work after the recovered unbind'})
+    if (not isinstance(report, dict) or report.get('version') != rotation.DISCONNECT_VERSION
+            or report.get('state') != 'disconnected' or report.get('repository') != source
+            or not all(type(report.get(key)) is int and report[key] >= 0 for key in counts)):
+        raise Refused('The work since the recovered unbind was not ended')
+    return {key: report[key] for key in counts}
 
 
 def phase_unbind_record(adapter, intent, context):
@@ -480,12 +511,13 @@ def phase_unbind_record(adapter, intent, context):
         # Recorded before the migrator runs: its container can still commit
         # after this command dies, so a rollback waits (UNBIND_SETTLE_SECONDS).
         intent['unbindAttemptAt'] = now()
+        intent['unbindAttempts'] = int(intent.get('unbindAttempts', 0)) + 1
         rotation.save(adapter, intent)
         try:
             with adapter.database() as url:
                 report = rotation.migrator(adapter, 'unbind-repository', {
                     'databaseURL': url, 'policyJSON': live['policyJSON'], 'intakeConfigJSON': intake, 'actor': ACTOR,
-                    'reason': reason})
+                    'reason': reason}, container=unbind_container(intent))
         except rotation.MigratorRefusal as refusal:
             if refusal.suffix == 'busy':
                 raise Refused('The departing repository has work in flight again; nothing was unbound; resume once it is '
@@ -497,8 +529,9 @@ def phase_unbind_record(adapter, intent, context):
                 # already wrote is the result, never written twice.
                 recorded = unbound_row(adapter, source, intake, project, reason)
                 if recorded is not None:
+                    ended = end_after_recovery(adapter, intent, live['policyJSON'], intake)
                     return {'repository': source, 'authorityRevision': recorded['authorityRevision'], 'recovered': True,
-                            'policySHA256': released['policySHA256'], 'attempts': attempt}
+                            'policySHA256': released['policySHA256'], 'attempts': attempt, **ended}
                 raise Refused('The database does not record the installation bound to ' + source + ' (its newest '
                               'connection record names another state, repository or writer); nothing was unbound'
                               + ROLLBACK_HINT + intent['planDigest']) from None
@@ -542,6 +575,25 @@ PHASE_FUNCTIONS = {'validate': phase_validate, 'snapshot': rotation.phase_snapsh
                    'unbind-release': phase_unbind_release, 'unbind-record': phase_unbind_record, 'verify': phase_verify}
 
 
+def done_way_out(adapter, intent):
+    """The way out of a refusal at done, by what the database records now
+    (read again, never assumed)."""
+    plan_ = intent['plan']
+    source = plan_['source']['repository']
+    try:
+        own = unbound_row(adapter, source, intake_config(adapter), plan_['source']['projectSHA256'],
+                          unbind_reason(intent))
+    except (Refused, ValueError):
+        return ('The database could not be read to tell the way out; do not annotate anything: check it with '
+                './install.sh repository status, then resume')
+    if own is not None:
+        return ('The database records this disconnect\'s unbind: annotate it again (kubectl annotate --overwrite '
+                'configmap ' + rotation.AUTHORITY + ' -n ' + rotation.NAMESPACE + ' ' + rotation.BINDING_STATE_ANNOTATION
+                + '=unbound), then resume (--resume --confirm ' + intent['planDigest'] + ')')
+    return ('The database does not record this disconnect\'s unbind as its newest record (another connection or '
+            'unbind followed): do not annotate it; check ./install.sh repository status (section 6.7)')
+
+
 def execute(adapter, intent, context=None):
     """Run the intent's remaining phases, saving it after each. Every pass
     (a --resume too) first re-reads the cluster's identity and its live
@@ -571,10 +623,8 @@ def execute(adapter, intent, context=None):
         raise Refused('Cluster identity changed since the plan')
     if binding_state(adapter) != 'unbound':
         raise Refused('The authority ConfigMap no longer records the installation unbound ('
-                      + rotation.BINDING_STATE_ANNOTATION + '); refusing to record the disconnect as finished. The '
-                      'database already records the unbind: annotate it again (kubectl annotate --overwrite configmap '
-                      + rotation.AUTHORITY + ' -n ' + rotation.NAMESPACE + ' ' + rotation.BINDING_STATE_ANNOTATION
-                      + '=unbound), then resume (--resume --confirm ' + intent['planDigest'] + ')')
+                      + rotation.BINDING_STATE_ANNOTATION + '); refusing to record the disconnect as finished. '
+                      + done_way_out(adapter, intent))
     intent['finishedAt'] = rotation.utc_now()
     history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
     rotation.write_state(history / (intent['planDigest'] + '.json'), intent)
@@ -646,6 +696,32 @@ def rolled_back(adapter, intake_paused):
     return blocking
 
 
+def refuse_running_unbind(adapter, intent):
+    """Refused while a container of this intent's unbind attempts exists
+    (by its label: running, or exited and not yet removed). An unreadable
+    container list refuses too."""
+    import subprocess
+    if not intent.get('unbindAttempts'):
+        return
+    label = rotation.UNBIND_LABEL + '=' + intent['planDigest'][:16]
+    provider = adapter.provider
+    if provider not in ('podman', 'docker'):
+        raise Refused('The unbind attempt containers cannot be listed without podman or docker')
+    try:
+        listed = subprocess.run([provider, 'ps', '-a', '--filter', 'label=' + label, '--format', '{{.Names}}'],
+                                capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        listed = None
+    if listed is None or listed.returncode:
+        raise Refused('The unbind attempt containers (' + label + ') cannot be listed, so an attempt may still '
+                      'commit; nothing was changed; roll back again once ' + provider + ' ps works')
+    names = sorted(set(listed.stdout.split()))
+    if names:
+        raise Refused('An unbind attempt container still exists (' + ', '.join(names[:5]) + '): it may still commit, '
+                      'so nothing was changed; roll back again once it is gone (' + provider + ' rm it once it has '
+                      'exited)')
+
+
 def rollback(adapter, confirm, context=None):
     """repository disconnect --rollback --confirm <intent digest>: an intent
     interrupted at unbind-release or unbind-record (a refusal there: work in
@@ -675,6 +751,7 @@ def rollback(adapter, confirm, context=None):
                           'rolled back: resume it (--resume --confirm ' + intent['planDigest'] + ')')
         plan_ = intent['plan']
         source = plan_['source']['repository']
+        refuse_running_unbind(adapter, intent)
         attempted = intent.get('unbindAttemptAt')
         if attempted is not None:
             if type(attempted) not in (int, float):
@@ -728,9 +805,19 @@ def rollback(adapter, confirm, context=None):
             intent['completed'].pop('unbind-release', None)
             intent['completed'].pop('unbind-record', None)
             rotation.save(adapter, intent)
-            raise Refused(str(refusal) + ' after the rollout (an unbind committed meanwhile); the installation stays '
-                          'annotated unbound: finish the disconnect (--resume --confirm ' + intent['planDigest']
-                          + '), which accepts only this disconnect\'s own unbind record') from None
+            # The bound runtime must not keep running against an unbound
+            # database (#1770 L1): the frozen, scaled-down release again.
+            resume = '; finish the disconnect (--resume --confirm ' + intent['planDigest'] + ')'
+            current = rotation.helm_values(adapter)
+            frozen = unbound_values(current)
+            if rotation.digest(frozen) != rotation.digest(current):
+                rotation.apply_values(adapter, frozen)
+            wait_scaled_down(adapter, context, resume)
+            if rotation.live_binding(adapter, plan_['clusterUID'])['policy'].get('freeze') is not True:
+                raise Refused('The runtime does not hold the frozen policy again' + resume)
+            raise Refused(str(refusal) + ' after the rollout (an unbind committed meanwhile); the runtime is frozen '
+                          'and scaled down again and stays annotated unbound' + resume + ', which accepts only this '
+                          'disconnect\'s own unbind record') from None
         # Last: the in-cluster gate opens only on a rolled-out bound runtime.
         if rotation.BINDING_STATE_ANNOTATION in live['annotations']:
             rotation._kubectl(adapter, 'annotate', 'configmap', rotation.AUTHORITY, '-n', rotation.NAMESPACE,
