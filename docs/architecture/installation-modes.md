@@ -931,6 +931,9 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
     `--resume` then finishes on that record only when it is this disconnect's own (actor and reason), never writing
     a second one, and ends any work created since with `disconnect-repository` (which the store admits once
     unbound, and refuses while work is in flight: resume again once it is quiescent).
+  - That refusal can last: after a recovered unbind the runtime is at zero, and claimed requests, queued merge
+    requests and outbox rows have no age bound, so nothing ends them and the work-ending disconnect stays busy.
+    Rollback is closed at that point. Only a connect (S7) or manual database work gets out (#1765).
   - Any other unbound record found there (a foreign or older unbind) stops the resume. The installation is then
     frozen, scaled down and annotated unbound, which is the safe state: keep it. Read the record's actor and reason
     with `./install.sh repository status`. Do not remove the annotation and do not roll back by hand: the database
@@ -1120,14 +1123,18 @@ which only `repository allowlist` changes, one recorded revision at a time.
   it. The actor, reason and time are attribution and are not covered by the digest. A database restore rolls
   the allowlist back. Truncating the table would return the installation to the built-in default (a narrowing,
   never a widening), and since migration 0100 a statement-level BEFORE TRUNCATE trigger refuses it for every
-  role, the owner included, unless the trigger is disabled first.
+  role, the owner included, unless the trigger is disabled first. A session with
+  `session_replication_role=replica` skips it too (the trigger fires only in origin mode). Setting that needs a
+  superuser (or an explicit grant of that setting), the same class of identity that can disable triggers, so an
+  install mode that runs the maintenance identity as a superuser stays within this threat model (#1765).
 - **Threat model of the command (S2):** an installer flag, configuration change or agent run cannot widen the
   rotation allowlist: only a confirmed `repository allowlist` run records a revision, attributed to the gh account
   verified to write the repository, and a rotation is bound to the head digest it was planned against. The ambient
   gh check and the attribution are not authentication against an operator with that account or cluster-admin.
   TRUNCATE is refused by the trigger of migration 0100 (the S1 carry-over), on this chain and on
   `repository_connections`.
-- **Tests:** real-database tests are in `runtime/k8s/internal/store/repository_allowlist_test.go` and
+- **Tests:** real-database tests are in `runtime/k8s/internal/store/repository_allowlist_test.go` (including the
+  TRUNCATE guards read on a freshly migrated database, before any fixture) and
   `runtime/k8s/components/migrator/cmd/repository_allowlist_test.go`. The upgrade fence admits a source
   without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_rotate.py` covers the command
   (`AllowlistCommandTests`), the rotation's consumption, refusals and resume (`AllowlistRotationTests`), parity of
