@@ -85,7 +85,7 @@ Each not-applicable code is answered, resolvable, or neither, for a stated reaso
 | `unreadable` | Yes | No | Nobody read the comment; resolving it could hide a valid finding |
 | `not-reproduced`, `outside-request` | Yes | No | The reply asks a person to decide |
 
-Turning `resolveNotApplicable` on later resolves the `outdated` threads already answered. A resolution whose intent failed to record is retried by the next step. One whose forge outcome is unknown is `uncertain` and never retried.
+Turning `resolveNotApplicable` on later resolves the `outdated` threads already answered. A resolution whose intent failed to record is retried by the next step, for an addressed thread as for a not-applicable one (#1766): the thread is not replied to again, and the retry goes through the same journal intent, write fence and send bound as a first attempt. One whose forge outcome is unknown is `uncertain` and never retried.
 
 ## Planning and derivation
 
