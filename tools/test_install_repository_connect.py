@@ -569,6 +569,60 @@ class BarrierTests(ConnectHarness):
         with self.assertRaisesRegex(rotation.Refused, 'unbound-changed'):
             self.run_connect(confirm=token, resume=True, **self.inputs())
 
+    def in_the_barrier_window(self, change):
+        """change() once, after the pass's expect_layers and before the
+        barrier's own token read (inside its marker check), so only the
+        barrier's V1 read can see it."""
+        armed = []
+        original_layers, original_marker = connection.expect_layers, connection.require_marker
+
+        def expect_layers(adapter, intent, phase):
+            result = original_layers(adapter, intent, phase)
+            armed.append(phase)
+            return result
+
+        def require_marker(adapter, intent):
+            result = original_marker(adapter, intent)
+            if armed and armed[-1] != 'fired':
+                armed.append('fired')
+                change()
+            return result
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(connection, 'expect_layers', expect_layers))
+        stack.enter_context(patch.object(connection, 'require_marker', require_marker))
+        return stack
+
+    def test_the_barrier_reads_the_token_after_the_layers(self):
+        for phase in ('credentials', 'identities'):
+            for kind in ('aborted', 'stale'):
+                with self.subTest(phase=phase, kind=kind):
+                    self.setUp()
+                    self.allow_other()
+                    token = self.interrupted(phase)
+                    before = self.cluster()
+                    change = ((lambda: self.abort_token(token)) if kind == 'aborted' else (lambda: self.update(
+                        lambda c: c['database']['connections'].append(
+                            dict(c['database']['connections'][-1], id='row-new')))))
+                    with self.in_the_barrier_window(change), \
+                            self.assertRaisesRegex(rotation.Refused, 'plan-aborted' if kind == 'aborted'
+                                                   else 'unbound-changed'):
+                        self.run_connect(confirm=token, resume=True, **self.inputs())
+                    after = self.cluster()
+                    for document in (before, after):
+                        document['log'] = []
+                        document.pop('offlineCalls', None)
+                        document['database'].pop('connectPlans', None)
+                        document['database']['connections'] = [row for row in document['database']['connections']
+                                                               if row.get('id') != 'row-new']
+                    self.assertEqual(after, before, 'the barrier let ' + phase + ' change something')
+        # Twin: the same window with no change lets the phase run.
+        self.setUp()
+        self.allow_other()
+        token = self.interrupted('credentials')
+        with self.in_the_barrier_window(lambda: None):
+            self.run_connect(confirm=token, resume=True, **self.inputs())
+        self.assertNotIn(rotation.CONNECT_PLAN_ANNOTATION, self.annotations())
+
     def test_the_render_pin_is_rechecked_before_an_effect(self):
         self.allow_other()
         token = self.interrupted('identities')
