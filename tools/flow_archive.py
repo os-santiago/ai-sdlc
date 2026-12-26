@@ -403,6 +403,18 @@ def open_db(path, create):
     conn.execute('PRAGMA journal_mode=DELETE')
     conn.execute('PRAGMA synchronous=FULL')
     conn.execute('PRAGMA foreign_keys=ON')
+    if not create:
+        # Reading commands (materialize, report, export) never create or
+        # change the schema: a file that is not an archive of this schema is
+        # refused, and a report on a backup copy leaves it untouched.
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+        except sqlite3.DatabaseError:
+            row = None
+        if row is None or row[0] != str(SCHEMA_VERSION):
+            conn.close()
+            raise Refusal('database-schema', 'not a flow archive of schema %d' % SCHEMA_VERSION)
+        return conn
     try:
         conn.execute('BEGIN IMMEDIATE')
         for statement in SCHEMA.split(';\n'):

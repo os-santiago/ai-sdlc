@@ -419,6 +419,24 @@ class StorageTests(Archive):
         self.assertEqual(refused.exception.reason, 'database-missing')
         self.assertFalse(os.path.exists(os.path.join(self.directory, 'absent.db')))
 
+    def test_reading_commands_never_create_or_change_the_schema(self):
+        empty = os.path.join(self.directory, 'empty.db')
+        fd = os.open(empty, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.open_db(empty, create=False)
+        self.assertEqual(refused.exception.reason, 'database-schema')
+        self.assertEqual(os.path.getsize(empty), 0)
+        # Twin: an archive opens for reading, and a report leaves its bytes unchanged.
+        self.ingest('one', [line(BASE)])
+        fa.materialize(self.conn, flow_console=flow_console())
+        self.conn.close()
+        before = Path(self.path).read_bytes()
+        out = os.path.join(self.directory, 'report.md')
+        self.assertEqual(fa.main(['--db', self.path, 'report', '--output', out]), 0)
+        self.assertEqual(Path(self.path).read_bytes(), before)
+        self.conn = fa.open_db(self.path, create=False)
+
     def test_events_and_ingests_are_append_only(self):
         self.ingest('one', [line(BASE)])
         for sql in ("UPDATE events SET kind = 'failed'", 'DELETE FROM events', "UPDATE ingests SET refused = 0",

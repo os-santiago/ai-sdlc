@@ -224,6 +224,11 @@ cases:
 - the file has any group or other permission bit;
 - the parent directory is world-writable.
 
+`materialize`, `report` and `export` never create or change the schema: a
+file that is not a flow archive is refused (`database-schema`), and `report`
+and `export` leave the file's bytes unchanged, so they can run on a backup
+copy.
+
 Keep the archive in a private directory, for example `~/flow-archive`.
 
 ## Back up and restore
