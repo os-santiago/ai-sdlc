@@ -56,7 +56,7 @@ func TestSnapshotNamesAChangedIssue(t *testing.T) {
 	s := fakeSource()
 	s.changed = true
 	p := Poller{Config: config(), Source: s}
-	if _, err := p.snapshot(context.Background(), 3); ScanStep(err) != "snapshot-changed" {
+	if _, _, err := p.snapshot(context.Background(), 3); ScanStep(err) != "snapshot-changed" {
 		t.Fatalf("changed issue named %q", ScanStep(err))
 	}
 }

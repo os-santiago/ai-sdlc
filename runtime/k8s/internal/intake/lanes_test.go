@@ -26,10 +26,19 @@ type laneSource struct {
 	issues map[int]forge.Issue
 	main   string
 	events map[int]int64
+	// The authorship reads (AuthorshipSource): by default the issue's REST
+	// author wrote the body, never edited, and the label event is now.
+	// authorship edits the facts of an issue; authFail and labelFail fail
+	// its reads; reads counts the GraphQL reads.
+	authorship map[int]func(*forge.Authorship)
+	authFail   map[int]error
+	labelFail  map[int]error
+	reads      int
 }
 
 func newLaneSource(numbers ...int) *laneSource {
-	s := &laneSource{issues: map[int]forge.Issue{}, main: strings.Repeat("a", 40), events: map[int]int64{}}
+	s := &laneSource{issues: map[int]forge.Issue{}, main: strings.Repeat("a", 40), events: map[int]int64{},
+		authorship: map[int]func(*forge.Authorship){}, authFail: map[int]error{}, labelFail: map[int]error{}}
 	for _, n := range numbers {
 		s.issues[n] = forge.Issue{ID: int64(1000 + n), Number: n, Title: fmt.Sprintf("feat: lane fixture %d", n), Body: "Fixture body", State: "open",
 			User: forge.Actor{ID: 42, Login: "fixture"}, Labels: []forge.Label{{Name: "ready"}}, UpdatedAt: time.Now().UTC()}
@@ -56,6 +65,24 @@ func (s *laneSource) LabelActor(ctx context.Context, n int, label string) (forge
 	return forge.Actor{ID: 42, Login: "fixture"}, 9, nil
 }
 func (s *laneSource) BaseSHA(context.Context, string) (string, error) { return s.main, nil }
+func (s *laneSource) LabelEvent(ctx context.Context, n int, id int64, label string, actor int64) (forge.LabelEvent, error) {
+	if err := s.labelFail[n]; err != nil {
+		return forge.LabelEvent{}, err
+	}
+	return forge.LabelEvent{ID: id, Event: "labeled", Actor: forge.Actor{ID: actor, Login: "fixture"}, Label: forge.Label{Name: label}, CreatedAt: time.Now().UTC()}, nil
+}
+func (s *laneSource) Authorship(ctx context.Context, n int) (forge.Authorship, error) {
+	s.reads++
+	if err := s.authFail[n]; err != nil {
+		return forge.Authorship{}, err
+	}
+	issue := s.issues[n]
+	a := forge.Authorship{Number: n, DatabaseID: issue.ID, Body: issue.Body, UpdatedAt: issue.UpdatedAt, Author: &forge.Account{Type: "User", DatabaseID: issue.User.ID}}
+	if edit := s.authorship[n]; edit != nil {
+		edit(&a)
+	}
+	return a, nil
+}
 
 type laneFixture struct {
 	fixture

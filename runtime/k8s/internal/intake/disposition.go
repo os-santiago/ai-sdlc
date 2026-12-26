@@ -75,9 +75,13 @@ const (
 // admission accepted the held revision, the current policy revision and
 // the database clock.
 type dispositionInput struct {
-	Found     bool
-	Row       store.Disposition
+	Found bool
+	Row   store.Disposition
+	// Applies: the gate is on and the issue is an authorized advisory.
+	// Refused: the gate is on and the authorization was definitely
+	// refused (an open row is released as unauthorized, not disabled).
 	Applies   bool
+	Refused   bool
 	Accepted  bool
 	Authority string
 	Now       time.Time
@@ -116,6 +120,8 @@ func decideDisposition(in dispositionInput) (dispositionAction, string) {
 		return dispositionPass, ""
 	}
 	switch {
+	case !in.Applies && in.Refused:
+		return dispositionRelease, store.ReleaseUnauthorized
 	case !in.Applies:
 		return dispositionRelease, store.ReleaseDisabled
 	case in.Row.AuthorityRevision != in.Authority:
@@ -153,12 +159,11 @@ type dispositionOutcome struct {
 	unavailable bool
 }
 
-// dispositionApplies reports whether the gate decides snapshot: the
+// dispositionApplies reports whether the gate decides an issue: the
 // installation enables dispositions (Poller.Dispositions) and the issue is
-// an authorized dependency advisory (Poller.DispositionRequested, the
-// intake's authorization reads).
-func (p Poller) dispositionApplies(snapshot Snapshot) bool {
-	return p.Dispositions && p.DispositionRequested != nil && p.DispositionRequested(snapshot)
+// an authorized dependency advisory (authorization.go).
+func (p Poller) dispositionApplies(auth authorization) bool {
+	return p.Dispositions && auth.state == authorizationGranted
 }
 
 // bodySHA256 is the digest of the issue body the disposition decides.
@@ -171,7 +176,7 @@ func bodySHA256(body string) string {
 // transaction, under a savepoint. generation is the issue's head
 // generation and queuedHead reports whether that head is this content's
 // admission-only revision (only then can admission have accepted it).
-func (p Poller) dispositionGate(ctx context.Context, tx *sql.Tx, snapshot Snapshot, generation int64, queuedHead bool) (dispositionOutcome, error) {
+func (p Poller) dispositionGate(ctx context.Context, tx *sql.Tx, snapshot Snapshot, auth authorization, generation int64, queuedHead bool) (dispositionOutcome, error) {
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT intake_disposition_gate`); err != nil {
 		return dispositionOutcome{}, err
 	}
@@ -192,7 +197,7 @@ func (p Poller) dispositionGate(ctx context.Context, tx *sql.Tx, snapshot Snapsh
 	if err != nil {
 		return unavailable()
 	}
-	in := dispositionInput{Found: found, Row: row, Applies: p.dispositionApplies(snapshot), Authority: snapshot.AuthorityRevision, Now: now}
+	in := dispositionInput{Found: found, Row: row, Applies: p.dispositionApplies(auth), Refused: p.Dispositions && auth.state == authorizationRefused, Authority: snapshot.AuthorityRevision, Now: now}
 	if !found && in.Applies && queuedHead {
 		if in.Accepted, err = store.AdmissionAccepted(ctx, tx, repository, issue, snapshot.Revision, generation); err != nil {
 			return unavailable()

@@ -320,8 +320,8 @@ func TestDispositionTwoClaimersTakeOneRow(t *testing.T) {
 	}
 }
 
-// Both guards of migration 0102 are ordinary enabled triggers, and their
-// functions are not executable by PUBLIC.
+// The guards of migrations 0102 and 0103 are ordinary enabled triggers, and
+// their functions are not executable by PUBLIC.
 func TestDispositionTriggersAreInstalled(t *testing.T) {
 	f := newReadinessFixture(t)
 	var transition, intent int
@@ -338,15 +338,16 @@ func TestDispositionTriggersAreInstalled(t *testing.T) {
 	// Each guard function runs as its caller with a pinned search_path: a
 	// SECURITY DEFINER function would run as its owner (a non-superuser
 	// maintenance owner then breaks every intent insert), and an unpinned
-	// path resolves names through the caller's (#1806 LOW-a).
+	// path resolves names through the caller's (#1806 LOW-a). None is
+	// executable by PUBLIC, 0103's history guard included (#1807 LOW).
 	for _, function := range []string{"dependency_disposition_transition", "disposition_feedback_intent", "dependency_disposition_history"} {
-		var definer bool
+		var definer, public bool
 		var config string
-		if err := f.admin.Pool.QueryRow(`SELECT prosecdef, coalesce(array_to_string(proconfig, '|'), '') FROM pg_proc WHERE oid=('public.'||$1||'()')::regprocedure`, function).Scan(&definer, &config); err != nil {
+		if err := f.admin.Pool.QueryRow(`SELECT prosecdef, coalesce(array_to_string(proconfig, '|'), ''), has_function_privilege('public', oid, 'EXECUTE') FROM pg_proc WHERE oid=('public.'||$1||'()')::regprocedure`, function).Scan(&definer, &config, &public); err != nil {
 			t.Fatal(function, err)
 		}
-		if definer || config != "search_path=pg_catalog, public, pg_temp" {
-			t.Fatal("a guard function runs as its owner or resolves names freely", function, definer, config)
+		if definer || config != "search_path=pg_catalog, public, pg_temp" || public {
+			t.Fatal("a guard function runs as its owner, resolves names freely or is PUBLIC", function, definer, config, public)
 		}
 	}
 	var history int
@@ -567,5 +568,31 @@ func TestDispositionObserveRefusesADecidedRowWithoutWriting(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Migration 0104: an open row is released to generation as unauthorized
+// (the intake's definite refusal), and the reason is admitted only for a
+// to-generation row, never a superseded one.
+func TestDispositionUnauthorizedRelease(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	d, err := f.requestDisposition(1, dispositionRevision('a'), dispositionRevision('f'), dispositionRevision('e'))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.intake.WithTx(ctx, func(tx *sql.Tx) error {
+		return ReleaseDisposition(ctx, tx, d.DispositionKey, DispositionPending, ReleaseUnauthorized)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state, release := f.dispositionState(1); state != DispositionToGeneration || release != ReleaseUnauthorized {
+		t.Fatal("unauthorized release not recorded", state, release)
+	}
+	if _, err := f.requestDisposition(2, dispositionRevision('b'), dispositionRevision('f'), dispositionRevision('e')); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE dependency_dispositions SET state='superseded',release_reason='unauthorized',finished_at=clock_timestamp() WHERE repository=$1 AND issue_number=2`, f.repository); err == nil {
+		t.Fatal("a superseded row took the unauthorized reason")
 	}
 }

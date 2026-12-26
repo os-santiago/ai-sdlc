@@ -63,6 +63,8 @@ credentials or error text.
 | `ai_sdlc_intake_readiness_inherited_total` | counter | none | Eligible revisions the intake recorded on an earlier base revision's recent ready result while their own base revision was checked for the first time (`readiness-inherited`, see [repository readiness](repository-readiness.md#the-gate)) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | counter | none | Eligible revisions the intake recorded without the repository lane check because it could not run (see below) |
 | `ai_sdlc_intake_hold_release_failures_total` | counter | none | Complete intake scans that could not release the holds they no longer renewed (see below) |
+| `ai_sdlc_intake_authorization_unavailable_total` | counter | `reason` | Eligible dependency advisory issues a scan skipped because their authorization could not be read completely (see [intake authorization](#intake-authorization)) |
+| `ai_sdlc_intake_authorization_unavailable_issues` | gauge | none | Issues whose authorization was unavailable in at least 5 scans in a row (see [intake authorization](#intake-authorization)) |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
 | `ai_sdlc_ci_failure_repair_steps_total` | counter | `state` | Each CI-failure repair decision for a failed required check (release manager; see below) |
 
@@ -410,6 +412,65 @@ lost its update grant on `intake_lane_holds`). `ai_sdlc_intake_held` keeps
 its previous value after such a scan, because the real count is unknown; the
 next complete scan retries the release.
 
+### Intake authorization
+
+With the dependency disposition gate on, the intake reads the authorization
+of every eligible issue whose body reports a dependency finding: the
+authorizing label event and one GraphQL read of the body's author, last
+editor and last edit time
+([vulnerability intake](../architecture/vulnerability-intake.md#authorization)).
+A rate limit stops the scan and backs it off, as for any GitHub read. Any
+other failure skips that one issue: nothing is recorded for it, and its hold
+and its open dependency disposition stay as they were, while the rest of the
+scan and its end-of-scan releases go on without it.
+
+`ai_sdlc_intake_authorization_unavailable_total{reason}` counts the skipped
+issues per scan. `reason` is `label-event` (the authorizing label event
+could not be read, or was another event), `authorship` (the GraphQL read
+failed, was incomplete or named another issue), `body-mismatch` (the GraphQL
+body differs from the REST body, byte for byte) or `updated-mismatch` (the
+GraphQL read saw another version of the issue). Each skip also logs one
+warning line with the issue number and the reason. An occasional skip
+clears at the next scan; a steady rate does not:
+
+```promql
+sum(increase(ai_sdlc_intake_authorization_unavailable_total[1h])) > 10
+```
+
+This rate rule is the backup of the gauge below, which is kept in memory
+and starts again from 0 when the intake restarts.
+
+`ai_sdlc_intake_authorization_unavailable_issues` counts the issues whose
+authorization was unavailable in at least 5 scans in a row. The intake logs
+the issue and the reason once, when the issue reaches 5. The chart ships no
+alert rule; the recommended one is:
+
+```promql
+min_over_time(ai_sdlc_intake_authorization_unavailable_issues[30m]) > 0
+```
+
+While it fires, the issue keeps whatever it held when its reads began to
+fail. That includes a terminal `dependency-not-affected` hold: an issue held
+at alert time may carry a `not_affected` verdict that a revoked
+authorization or an unauthorized edit since would have released, because the
+intake cannot read the facts that would release it. An open disposition is
+released (`disposition-expired`) by the first scan that reads the issue past
+its expiry. To act:
+
+1. Fix the cause named in the log line: GitHub's GraphQL API or the
+   intake's credential (`authorship`, `label-event`), or an issue whose REST
+   and GraphQL answers disagree (`body-mismatch`, `updated-mismatch`, usually
+   an edit in flight that the next scan reads consistently).
+   Once the reads succeed, the next scan decides the issue on its current
+   facts: a refused authorization releases the hold.
+2. Re-apply the trigger label (remove it and add it again) when the issue
+   should be decided again as a new request: it gets a new label event and
+   a new content revision. This does not help while the reads still fail.
+3. Or turn the gate off for the installation, which serves one repository
+   (`AI_SDLC_INTAKE_DEPENDENCY_DISPOSITIONS` not `true`): the intake then
+   reads no authorization, every issue goes through without a disposition,
+   and terminal rows stay as history.
+
 ### Receiver rejections
 
 `ai_sdlc_receiver_rejections_total{component,operation,reason}` counts each
@@ -473,6 +534,8 @@ Expected series per component:
 | `ai_sdlc_intake_readiness_inherited_total` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_hold_release_failures_total` | 1 | 1 (intake only) |
+| `ai_sdlc_intake_authorization_unavailable_total` | 4 | 0 under a healthy installation (intake only) |
+| `ai_sdlc_intake_authorization_unavailable_issues` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
 | `ai_sdlc_ci_failure_repair_steps_total` | 6 | 1 (`disabled`) unless the feature is enabled (release manager only) |
 

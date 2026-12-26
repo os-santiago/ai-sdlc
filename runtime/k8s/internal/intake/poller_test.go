@@ -69,7 +69,7 @@ func (s *source) BaseSHA(context.Context, string) (string, error) {
 func TestSnapshotRevisionAndScope(t *testing.T) {
 	s := fakeSource()
 	p := Poller{Config: config(), Source: s}
-	snapshot, err := p.snapshot(context.Background(), 3)
+	snapshot, _, err := p.snapshot(context.Background(), 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestSnapshotRevisionAndScope(t *testing.T) {
 		t.Fatal("wrong repository accepted")
 	}
 	s.changed = true
-	if _, err := p.snapshot(context.Background(), 3); err == nil {
+	if _, _, err := p.snapshot(context.Background(), 3); err == nil {
 		t.Fatal("concurrent issue change accepted")
 	}
 }
@@ -289,7 +289,7 @@ func TestRateLimitAndPartialScanRetainCursor(t *testing.T) {
 func TestOutboxFailureRollsBackRevision(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	snapshot, err := f.poller.snapshot(ctx, 3)
+	snapshot, _, err := f.poller.snapshot(ctx, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestOutboxFailureRollsBackRevision(t *testing.T) {
 	if err != nil || reserved == nil {
 		t.Fatal("fixture lease unavailable")
 	}
-	if _, err := f.poller.record(ctx, snapshot, reserved.token, time.Now()); err == nil {
+	if _, err := f.poller.record(ctx, snapshot, authorization{}, reserved.token, time.Now()); err == nil {
 		t.Fatal("outbox failure hidden")
 	}
 	if records, events := f.counts(t); records != 0 || events != 0 {
