@@ -616,14 +616,15 @@ class RefusalTests(Archive):
 
     def test_releases_that_read_as_hosts_or_addresses_are_refused(self):
         for release in ('192.168.4.24', '10.0.0.1:8080', 'api.x.example.com:6443', 'beta.example.com',
-                        'console.cluster.local.', 'host.xn--p1ai', 'API.Example.COM'):
+                        'console.cluster.local.', 'host.xn--p1ai', 'API.Example.COM', '2001:db8::1', 'fe80::1',
+                        '2001:0db8:0000:0000:0000:ff00:0042:8329', '1::'):
             with self.subTest(release=release), self.assertRaises(fa.Refusal) as refused:
                 self.ingest('x', [line(BASE)], release=release)
             self.assertEqual(refused.exception.reason, 'release-invalid')
         self.assertEqual(self.count('SELECT COUNT(*) FROM installations'), 0)
         # Twins: versions and revisions, dotted or not, are admitted.
         for i, release in enumerate(('v0.1.0-alpha.3', '1.0.0-alpha.beta', 'v0.1.0-rc.final', '0.1.0', '2cca735',
-                                     'main', '1.2.3.4-rc1', 'V2.0')):
+                                     'main', '1.2.3.4-rc1', 'V2.0', '1.2.3', 'dead:beef', 'v1:2', 'build:2001')):
             with self.subTest(admitted=release):
                 record = self.ingest('x', [self.mutate(id='%024x' % (i + 1))], release=release)
                 self.assertEqual(record['accepted'], 1)
@@ -822,6 +823,73 @@ fa.ingest(Crash(conn), 'one', lines, source='file', fmt='jsonl', sha256='0' * 64
                                        sha256='0' * 64, size=0, now=NOW)['accepted'], 54)
         finally:
             conn.close()
+
+
+    HOT_JOURNAL_CRASH = '''
+import os, sys
+sys.path.insert(0, %r)
+import flow_archive as fa
+import datetime as dt
+class Crash:
+    def __init__(self, conn): self.conn, self.n = conn, 0
+    def execute(self, sql, *args):
+        if sql.startswith('INSERT INTO events'):
+            self.n += 1
+            if self.n == 600:
+                os._exit(9)
+        return self.conn.execute(sql, *args)
+conn = fa.open_db(sys.argv[1], create=False)
+if len(sys.argv) > 3:
+    # Committed before the crash: the state the rollback returns to.
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema'", (sys.argv[3],))
+# A one-page cache spills changed pages into the file before the commit, so
+# the crash leaves a hot journal that only a rollback can undo.
+conn.execute('PRAGMA cache_size=1')
+lines = open(sys.argv[2], 'rb').read().split(b'\\n')
+fa.ingest(Crash(conn), 'two', lines, source='file', fmt='jsonl', sha256='0' * 64, size=0,
+          now=dt.datetime(2026, 12, 25, tzinfo=dt.timezone.utc))
+''' % str(ROOT / 'tools')
+
+    def crash_with_hot_journal(self, schema=None):
+        path = os.path.join(self.directory, 'hot.db')
+        conn = fa.open_db(path, create=True)
+        fa.ingest(conn, 'one', fixture_lines('reopened-issue'), source='file', fmt='jsonl', sha256='0' * 64, size=0,
+                  now=NOW)
+        conn.close()
+        result = subprocess.run([sys.executable, '-c', self.HOT_JOURNAL_CRASH, path,
+                                 str(FIXTURES / 'evaluation-batteries-29-30.jsonl')] + ([schema] if schema else []),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 9, result.stderr)
+        self.assertGreater(os.path.getsize(path + '-journal'), 0, 'the crash left no hot journal')
+        return path
+
+    def test_a_crash_that_leaves_a_hot_journal_is_rolled_back_on_the_next_open(self):
+        path = self.crash_with_hot_journal()
+        # Even a read-only command (report, export) recovers the archive.
+        conn = fa.open_db(path, create=False, readonly=True)
+        try:
+            self.assertEqual(conn.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+            self.assertEqual([conn.execute('SELECT COUNT(*) FROM %s' % t).fetchone()[0]
+                              for t in ('installations', 'ingests', 'events')], [1, 1, 54])
+        finally:
+            conn.close()
+        self.assertFalse(os.path.exists(path + '-journal'))
+        conn = fa.open_db(path, create=False)
+        try:
+            self.assertEqual(fa.ingest(conn, 'two', fixture_lines('reopened-issue'), source='file', fmt='jsonl',
+                                       sha256='0' * 64, size=0, now=NOW)['accepted'], 54)
+        finally:
+            conn.close()
+
+    def test_a_wrong_schema_behind_a_hot_journal_is_still_refused(self):
+        # Twin: recovery restores the committed state, and that state's schema
+        # is checked as before.
+        path = self.crash_with_hot_journal(schema='1')
+        for readonly in (True, False):
+            with self.subTest(readonly=readonly), self.assertRaises(fa.Refusal) as refused:
+                fa.open_db(path, create=False, readonly=readonly)
+            self.assertEqual(refused.exception.reason, 'database-schema')
+        self.assertFalse(os.path.exists(path + '-journal'))
 
 
 class _Console(http.server.BaseHTTPRequestHandler):
@@ -1493,6 +1561,22 @@ class CanonicalOutcomeTests(Archive):
         again = fa.build_report(self.conn)
         self.assertEqual([r['release'] for r in again['releases']], ['r1', 'r2', fa.UNRECORDED])
         self.assertGreater(again['overall']['flows'], expected['overall']['flows'])
+
+    def test_a_release_that_decided_no_flow_is_not_listed(self):
+        self.ingest_fixture('reopened-issue', 'a', release='r1')
+        self.ingest_fixture('live-battery-35', 'b', release='r2')
+        self.materialize()
+        # Only already-archived events under a new release: nothing changes,
+        # the installation stays materialized, and r3 decided no flow.
+        record = self.ingest_fixture('live-battery-35', 'b', release='r3')
+        self.assertEqual(record['accepted'], 0)
+        report = fa.build_report(self.conn)
+        self.assertEqual([r['release'] for r in report['releases']], ['r1', 'r2'])
+        self.assertEqual([d['release'] for d in report['releaseDeltas']], ['r1', 'r2'])
+        # Twin: a new event collected under r3 is listed once materialized.
+        self.ingest('b', [self.mutate(id='f' * 24, issue=987, workItem='11234567-89ab-cdef-0123-456789abcdef')], release='r3')
+        self.materialize()
+        self.assertEqual([r['release'] for r in fa.build_report(self.conn)['releases']], ['r1', 'r2', 'r3'])
 
     def test_replay_output_and_time_are_bounded_while_it_runs(self):
         # Each writer passes the bound and then stays alive: only a watch

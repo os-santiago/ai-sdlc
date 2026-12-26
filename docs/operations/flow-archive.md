@@ -46,8 +46,9 @@ name ending in a top-level-domain-like part (`beta.example.com`,
 `console.cluster.local`, an IDN `xn--` one), with or without a trailing dot
 (`example.com.`), or an IPv4 address. A release is a version or revision: one
 that reads as a host or address, with or without a port (`192.168.4.24`,
-`api.x.example.com:6443`), is refused. A dotted release that starts with a
-digit, or with `v` and a digit (`1.0.0-alpha.beta`), is a version.
+`api.x.example.com:6443`), or an IPv6 address (`2001:db8::1`), is refused. A
+dotted release that starts with a digit, or with `v` and a digit
+(`1.0.0-alpha.beta`), is a version.
 
 ## Collect
 
@@ -131,13 +132,25 @@ changes. Reach the console as described in
 [Reach it](flow-console.md#reach-it), then collect:
 
 ```bash
-kubectl -n ai-sdlc-runtime port-forward svc/ai-sdlc-flow-console 8080:8091 &
-forward=$!
-python3 tools/flow_archive.py --db ~/flow-archive/archive.db collect \
-  --installation beta-2026-12-a --cluster c-7f3a --release "$(git rev-parse --short=12 HEAD)" \
-  --repository example/app --url http://127.0.0.1:8080
-kill "$forward"
+(
+  kubectl -n ai-sdlc-runtime port-forward svc/ai-sdlc-flow-console 8080:8091 >/dev/null &
+  forward=$!
+  trap 'kill "$forward" 2>/dev/null' EXIT
+  # Wait until the forward answers, and stop if it exits first.
+  for _ in $(seq 1 30); do
+    kill -0 "$forward" 2>/dev/null || { echo 'port-forward exited' >&2; exit 1; }
+    curl -fsS -o /dev/null http://127.0.0.1:8080/readyz && break
+    sleep 1
+  done
+  kill -0 "$forward" 2>/dev/null || { echo 'port-forward exited' >&2; exit 1; }
+  python3 tools/flow_archive.py --db ~/flow-archive/archive.db collect \
+    --installation beta-2026-12-a --cluster c-7f3a --release "$(git rev-parse --short=12 HEAD)" \
+    --repository example/app --url http://127.0.0.1:8080
+)
 ```
+
+If the forward never answers, `collect` still fails cleanly with
+`url-unreachable` and writes nothing.
 
 The fetch has these limits:
 
@@ -323,6 +336,12 @@ such as the journal mode is made, whatever the command.
 `report` and `export` open the archive read-only, so they can run on a
 backup copy.
 
+One write can come before that check: if a crash left a hot journal (an
+interrupted collection whose changes had reached the file), SQLite rolls it
+back first, restoring the last committed state. Any command does this, the
+read-only ones too, as any SQLite client would; the restored state's schema
+is then checked as above.
+
 Keep the archive in a private directory, for example `~/flow-archive`.
 
 ## Back up and restore
@@ -340,8 +359,18 @@ Check a copy with
 `python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchone()[0])' FILE`,
 which prints `ok`.
 
-To restore, stop any timer, replace `archive.db` with the copy (mode 0600)
-and run `materialize`. The archive is append-only, so restoring a backup is
+To restore, first make sure nothing writes to the archive: stopping a timer
+does not stop a collection already running, which could otherwise write into
+the restored copy. Stop both units, then check that no archive command is
+left:
+
+```bash
+systemctl --user stop flow-archive.timer flow-archive.service
+systemctl --user is-active flow-archive.service   # prints: inactive
+pgrep -u "$USER" -a -f '[f]low_archive.py'        # prints nothing
+```
+
+Then replace `archive.db` with the copy (mode 0600) and run `materialize`. The archive is append-only, so restoring a backup is
 also the way to undo an ingest. `export` gives a portable JSON-lines copy of
 each installation's events.
 

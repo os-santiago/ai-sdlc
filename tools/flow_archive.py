@@ -40,6 +40,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -398,6 +399,25 @@ def _check_file(path):
         raise Refusal('database-mode', 'expected 0600, found %04o' % stat.S_IMODE(info.st_mode))
 
 
+def _schema_row(uri):
+    probe = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=10)
+    try:
+        return probe.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+    finally:
+        probe.close()
+
+
+def _roll_back_hot_journal(path):
+    """Let SQLite roll back a hot journal: its recovery runs on the first read."""
+    conn = sqlite3.connect(str(path), isolation_level=None, timeout=10)
+    try:
+        conn.execute('SELECT COUNT(*) FROM sqlite_master').fetchone()
+    except sqlite3.DatabaseError:
+        pass
+    finally:
+        conn.close()
+
+
 def open_db(path, create, readonly=False):
     """Open the archive. A new file is created 0600; an existing one must be ours, regular and 0600.
 
@@ -428,13 +448,20 @@ def open_db(path, create, readonly=False):
         # so a foreign or older database is refused untouched; report and
         # export then keep to a read-only connection.
         uri = 'file:%s?mode=ro' % urllib.parse.quote(os.path.abspath(path))
-        probe = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=10)
         try:
-            row = probe.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
-        except sqlite3.DatabaseError:
+            row = _schema_row(uri)
+        except sqlite3.DatabaseError as error:
             row = None
-        finally:
-            probe.close()
+            if getattr(error, 'sqlite_errorname', None) == 'SQLITE_READONLY_ROLLBACK':
+                # A crash left a hot journal: a read-only connection cannot
+                # roll it back. SQLite's own recovery runs on the first read of
+                # a read-write connection and restores the last committed
+                # state; the schema is then checked as usual.
+                _roll_back_hot_journal(path)
+                try:
+                    row = _schema_row(uri)
+                except sqlite3.DatabaseError:
+                    row = None
         if row is None or row[0] != str(SCHEMA_VERSION):
             raise Refusal('database-schema', 'not a flow archive of schema %d' % SCHEMA_VERSION)
         if readonly:
@@ -760,6 +787,15 @@ def duration_seconds(value):
     return hours * 3600 + minutes * 60 + seconds
 
 
+def _is_address(value):
+    """Whether value is an IP address (IPv6 has no dots, so RELEASE_HOST_RE misses it)."""
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _label(value, pattern, reason, opaque=False):
     if value is not None and (not pattern.fullmatch(value) or (opaque and HOST_LIKE_RE.fullmatch(value))):
         raise Refusal(reason)
@@ -825,7 +861,7 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
     _label(installation, NAME_RE, 'installation-invalid', opaque=True)
     _label(cluster, NAME_RE, 'cluster-invalid', opaque=True)
     _label(release, VALUE_RE, 'release-invalid')
-    if release is not None and RELEASE_HOST_RE.fullmatch(release):
+    if release is not None and (RELEASE_HOST_RE.fullmatch(release) or _is_address(release)):
         raise Refusal('release-invalid', 'a release is a version or revision, not a host or address')
     _label(repository, REPOSITORY_RE, 'repository-invalid')
     _label(stale_wait, DURATION_RE, 'stale-wait-invalid')
@@ -1336,7 +1372,10 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
                                                     'outerLoop': None if i['outer_loop'] is None
                                                     else bool(i['outer_loop'])})
                                for i in installations if i['name'] not in stale]
-    releases = release_order + ([None] if any(f['release'] is None for f in flows) else [])
+    # Only releases that decided a reported flow: a collection that brought a
+    # new --release but only already-archived events names no flow.
+    decisive = {f['release'] for f in flows}
+    releases = [r for r in release_order if r in decisive] + ([None] if None in decisive else [])
     by_release = {r: [f for f in flows if f['release'] == r] for r in releases}
     report['releases'] = [dict(_yield(by_release[r]), release=_release(r)) for r in releases]
 
