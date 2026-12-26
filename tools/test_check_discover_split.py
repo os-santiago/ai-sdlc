@@ -195,6 +195,136 @@ class ShardTests(unittest.TestCase):
                 self.assertTrue([m for m in messages if expected in m and 'aggregate job installer-unit' in m],
                                 messages)
 
+    def execution_findings(self, old, new, count=1):
+        return [m for _, m in self.findings(self.mutate(old, new, count))]
+
+    SHARD_STEP = '      - name: Run the installer unit tests, shard 1/3\n'
+    SHARD_JOB = '    name: installer-unit (shard 1/3)\n'
+    AGGREGATE_STEP = '      - name: Require every installer unit shard\n'
+    AGGREGATE_JOB = '  installer-unit:\n    runs-on: ubuntu-latest\n'
+    PERMISSIONS = 'permissions:\n  contents: read\n'
+    BASH_ENV = '      BASH_ENV: "$(echo exit 0 > /tmp/e; echo /tmp/e)"\n'
+
+    def test_m06_shell_override_on_a_shard_test_step_is_reported(self):
+        messages = self.execution_findings(self.SHARD_STEP, self.SHARD_STEP + "        shell: true {0}\n")
+        self.assertIn("a step of shard job installer-unit-1 must not set 'shell' (allowed: env, name, run, "
+                      "timeout-minutes, working-directory)", messages)
+
+    def test_m20_bash_exit_shell_on_a_shard_test_step_is_reported(self):
+        messages = self.execution_findings(self.SHARD_STEP, self.SHARD_STEP +
+                                           "        shell: bash --noprofile --norc -c 'exit 0' {0}\n")
+        self.assertTrue([m for m in messages if "installer-unit-1 must not set 'shell'" in m], messages)
+
+    def test_shell_on_a_shard_setup_step_is_reported(self):
+        step = '      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)\n'
+        messages = self.execution_findings(step, step + '        shell: bash -n {0}\n', count=self.text.count(step))
+        self.assertEqual(len([m for m in messages if "must not set 'shell'" in m]), 3, messages)
+
+    def test_m07_job_defaults_on_a_shard_is_reported(self):
+        messages = self.execution_findings(self.SHARD_JOB, self.SHARD_JOB +
+                                           '    defaults:\n      run:\n        shell: true {0}\n')
+        self.assertIn("shard job installer-unit-1 must not set 'defaults' (allowed: name, runs-on, steps, "
+                      "timeout-minutes)", messages)
+
+    def test_m21_workflow_defaults_are_reported(self):
+        messages = self.execution_findings(self.PERMISSIONS, self.PERMISSIONS +
+                                           'defaults:\n  run:\n    shell: true {0}\n')
+        self.assertTrue([m for m in messages if m.startswith("workflow key 'defaults' is not allowed")], messages)
+
+    def test_m09_shell_on_the_aggregate_step_is_reported(self):
+        for shell in ('true {0}', 'bash -n {0}'):
+            with self.subTest(shell=shell):
+                messages = self.execution_findings(self.AGGREGATE_STEP, self.AGGREGATE_STEP +
+                                                   '        shell: %s\n' % shell)
+                self.assertIn("a step of aggregate job installer-unit must not set 'shell' (allowed: env, name, run)",
+                              messages)
+
+    def test_m10_job_defaults_on_the_aggregate_are_reported(self):
+        messages = self.execution_findings(self.AGGREGATE_JOB, self.AGGREGATE_JOB +
+                                           '    defaults:\n      run:\n        shell: true {0}\n')
+        self.assertTrue([m for m in messages if m.startswith("aggregate job installer-unit must not set 'defaults'")],
+                        messages)
+
+    def test_m22_bash_env_in_a_job_env_is_reported(self):
+        for old in (self.SHARD_JOB, self.AGGREGATE_JOB):
+            with self.subTest(job=old):
+                messages = self.execution_findings(old, old + '    env:\n' + self.BASH_ENV)
+                self.assertTrue([m for m in messages if "must not set 'env'" in m], messages)
+                self.assertTrue([m for m in messages if 'must not name BASH_ENV' in m], messages)
+
+    def test_m23_bash_env_in_the_workflow_env_is_reported(self):
+        messages = self.execution_findings(self.PERMISSIONS, self.PERMISSIONS + 'env:\n' + self.BASH_ENV[4:])
+        self.assertTrue([m for m in messages if m.startswith("workflow key 'env' is not allowed")], messages)
+        self.assertIn('the workflow names BASH_ENV outside its jobs; it changes how the shard commands run', messages)
+
+    def test_execution_variables_in_step_env_or_exported_by_a_setup_step_are_reported(self):
+        render = "          AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'\n"
+        for name in ('ENV', 'BASH_ENV', 'SHELLOPTS', 'BASHOPTS', 'PS4', 'PYTHONPATH', 'PYTHONSTARTUP', 'LD_PRELOAD'):
+            with self.subTest(name=name):
+                messages = self.execution_findings(render, render + '          %s: /tmp/e\n' % name,
+                                                   count=self.text.count(render))
+                self.assertTrue([m for m in messages if 'must not name %s' % name in m], messages)
+                self.assertTrue([m for m in messages if 'must not set env %s' % name in m], messages)
+        export = '          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"\n'
+        messages = self.execution_findings(export, export + '          echo BASH_ENV=/tmp/e >> "$GITHUB_ENV"\n',
+                                           count=self.text.count(export))
+        self.assertEqual(len([m for m in messages if 'must not name BASH_ENV' in m]), 3, messages)
+        # Twin: GITHUB_ENV itself is not one of the names.
+        self.assertEqual(self.findings(self.text), [])
+
+    def test_other_test_step_env_is_reported(self):
+        render = "          AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'\n"
+        messages = self.execution_findings(render, render + "          PYTHONWARNINGS: ignore\n",
+                                           count=self.text.count(render))
+        self.assertTrue([m for m in messages if 'must not set env PYTHONWARNINGS' in m], messages)
+
+    def test_a_matrix_on_a_shard_is_reported(self):
+        messages = self.execution_findings(self.SHARD_JOB, self.SHARD_JOB +
+                                           '    strategy:\n      matrix:\n        copy: [1, 2]\n')
+        self.assertTrue([m for m in messages if "shard job installer-unit-1 must not set 'strategy'" in m], messages)
+
+    def test_other_job_keys_are_reported(self):
+        for key in ('container: python:3.12\n', 'services:\n      db:\n        image: postgres\n'):
+            with self.subTest(key=key):
+                messages = self.execution_findings(self.SHARD_JOB, self.SHARD_JOB + '    ' + key)
+                self.assertTrue([m for m in messages if "shard job installer-unit-1 must not set '%s'"
+                                 % key.split(':')[0] in m], messages)
+
+    def test_a_flow_style_step_is_reported(self):
+        messages = self.execution_findings(self.AGGREGATE_STEP, '      - {run: "true", shell: bash}\n'
+                                           + self.AGGREGATE_STEP)
+        self.assertTrue([m for m in messages if 'a step of aggregate job installer-unit cannot be read' in m], messages)
+
+    def test_test_filters_are_named(self):
+        line = '          python3 -m unittest test_install_repository_rotate -v\n'
+        for options, expected in ((' -k test_one', '-k test_one'), (' -k test_one -k test_two', '-k test_one -k test_two'),
+                                  (' -f', '-f'), (' --locals', '--locals')):
+            with self.subTest(options=options):
+                messages = self.execution_findings(line, line.replace(' -v\n', options + ' -v\n'))
+                self.assertIn('a test step of shard job installer-unit-1 must not pass %s: a filter runs part of a '
+                              'module, and only -v (last) is allowed' % expected, messages)
+        messages = self.execution_findings(line, line.replace('unittest test_install', 'unittest -k x test_install'))
+        self.assertTrue([m for m in messages if 'must not pass -k' in m], messages)
+
+    def test_a_module_that_loads_no_test_is_reported(self):
+        for source, problem in (('import unittest\n', 'defines no test method'),
+                                ('import unittest\n\n\nclass Case(unittest.TestCase):\n    def helper(self):\n'
+                                 '        pass\n', 'defines no test method'),
+                                ('def broken(:\n', 'cannot be parsed')):
+            with self.subTest(problem=problem, source=source):
+                with tempfile.TemporaryDirectory() as root:
+                    (Path(root) / 'tools').mkdir()
+                    for real in (ROOT / 'tools').iterdir():
+                        (Path(root) / 'tools' / real.name).symlink_to(real, target_is_directory=real.is_dir())
+                    (Path(root) / 'tools/test_install_config.py').unlink()
+                    (Path(root) / 'tools/test_install_config.py').write_text(source)
+                    (Path(root) / '.github/workflows').mkdir(parents=True)
+                    (Path(root) / WORKFLOW).write_text(self.text)
+                    found = [(f.path, f.message) for f in guard.check(root)]
+                self.assertTrue([m for path, m in found if path == 'tools/test_install_config.py'
+                                 and m.startswith(problem) and 'pass with no test run' in m], found)
+        self.assertIsNone(guard.tests_problem(ROOT / 'tools/test_install_config.py'))
+
     def test_missing_shard_or_aggregate_jobs_are_reported(self):
         text = self.mutate('  installer-unit-3:\n', '  installer-unit-three:\n')
         self.assertIn((WORKFLOW, 'shard or aggregate job installer-unit-3 does not exist'), self.findings(text))

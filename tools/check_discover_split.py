@@ -23,6 +23,21 @@ name needs exactly the shard jobs, runs ``if: always()`` (a failed shard
 would otherwise skip it, and a skipped job is not a failure) and runs the
 pinned script that requires ``success`` from every shard.
 
+Nothing may change how those commands run (#1785 audit F1): the workflow,
+the shard jobs, the aggregate and their steps may use only the keys in the
+allowlists below (no ``shell``, ``defaults``, job or workflow ``env``,
+``strategy``, ``container``), a shard test step only the env names in
+SHARD_TEST_ENV, and none of the shell or Python start-up variables in
+EXECUTION_ENV (``BASH_ENV``, ``ENV``, ``SHELLOPTS``, ``PYTHONPATH``...) may
+appear in those jobs or in the workflow outside its jobs, so a setup step
+cannot export one through ``$GITHUB_ENV`` either. A test step passes no
+option but a final ``-v`` (a ``-k`` filter is named). Every sharded module
+must define a ``test*`` method in a class (F2: in a shard of several
+modules, one that loads no test would pass silently). Limits: a setup step
+is a reviewed script, so it could still change the shards' tools through
+indirect writes (``$GITHUB_PATH``, an obfuscated variable name), and a test
+method that is skipped at run time still counts.
+
 Invocations are read with tools/check_orphaned_tests.py, so the same forms
 count (``unittest discover``, ``unittest MODULE``, ``python3 test_x.py``) and
 a command it cannot read with certainty is a finding here too.
@@ -30,6 +45,7 @@ a command it cannot read with certainty is a finding here too.
 Standard library only; no network access. Exit status 1 lists every finding.
 """
 import argparse
+import ast
 from pathlib import Path
 import re
 import sys
@@ -73,6 +89,26 @@ AGGREGATE_SCRIPT = (
     'done\n'
     'test "$count" -eq "$SHARDS"\n')
 UNITTEST_STEP = re.compile(r'python3 -m unittest(?: [A-Za-z_][\w.]*)+ -v')
+# Keys allowed where a shard or the aggregate is defined (#1785 audit F1).
+# Anything else can change how the pinned commands run without changing
+# them: shell (bash -n, true {0}), defaults.run.shell, env (BASH_ENV, ENV),
+# strategy.matrix (runs a shard several times), container, services. The
+# lists are what the jobs need today; widening one is a reviewed change here.
+WORKFLOW_KEYS = {'name', 'run-name', 'on', 'permissions', 'concurrency', 'jobs'}
+SHARD_JOB_KEYS = {'name', 'runs-on', 'timeout-minutes', 'steps'}
+AGGREGATE_JOB_KEYS = {'name', 'runs-on', 'timeout-minutes', 'needs', 'if', 'steps'}
+SHARD_STEP_KEYS = {'name', 'uses', 'with', 'timeout-minutes', 'env', 'working-directory', 'run'}
+SHARD_TEST_STEP_KEYS = {'name', 'timeout-minutes', 'env', 'working-directory', 'run'}
+SHARD_TEST_ENV = {'AI_SDLC_INSTALL_MODES_REQUIRE_RENDER'}
+AGGREGATE_STEP_KEYS = {'name', 'env', 'run'}
+# Keys with a finding of their own (an if: condition, continue-on-error).
+REPORTED = {'if', 'continue-on-error'}
+# Variables that make the shell or Python run other code first or change
+# how it runs. A setup step could export one through $GITHUB_ENV, so the
+# names are refused anywhere in the shard and aggregate jobs, and in the
+# workflow outside its jobs.
+EXECUTION_ENV = re.compile(r'(?<![\w])(?:BASH_ENV|ENV|SHELLOPTS|BASHOPTS|PS4|PYTHONPATH|PYTHONHOME|'
+                           r'PYTHONSTARTUP|PYTHONINSPECT|LD_PRELOAD|LD_LIBRARY_PATH)(?![\w])')
 NEEDS = re.compile(r'^    needs:\s*\[([^\]]*)\]\s*$')
 
 
@@ -91,6 +127,8 @@ def check_shards(root, workflow, spec):
     start, pattern = spec['suite']
     suite = orphaned.discovered(root, start, pattern)
     _, invocations, _ = orphaned.scan_workflow(path, root)
+    findings += check_execution(workflow, lines, spans, shards, aggregate,
+                                {invocation.line - 1 for invocation in invocations})
 
     def job_of(line):
         return next((name for name, (first, last) in spans.items() if first <= line - 1 <= last), None)
@@ -123,8 +161,7 @@ def check_shards(root, workflow, spec):
             findings.append(orphaned.Finding(workflow, first + 1, 'shard job %s must not use continue-on-error: a '
                                              'failed test would leave it successful' % shard))
         for step_start, body in steps(lines, first, last):
-            span = range(step_start, step_start + len(body.splitlines()))
-            if not invocation_lines.intersection(span):
+            if not is_test_step(step_start, body, invocation_lines):
                 continue
             if guarded.get(step_start):
                 findings.append(orphaned.Finding(workflow, step_start + 1, 'a test step of shard job %s runs under an if: '
@@ -132,9 +169,25 @@ def check_shards(root, workflow, spec):
             script = [node.value for node in ci_text.decode_yaml(body.splitlines())
                       if node.path == ('-',) and node.key == 'run']
             command = ' '.join(script[0].replace('\\\n', ' ').split()) if len(script) == 1 else ''
-            if not UNITTEST_STEP.fullmatch(command):
+            words = command.split()
+            options = []
+            if words[-1:] == ['-v']:
+                for index, word in enumerate(words[3:-1], 3):
+                    if word.startswith('-'):
+                        takes_value = word in ('-k', '-p', '-s', '-t') and index + 1 < len(words) - 1
+                        options.append(word + (' ' + words[index + 1] if takes_value else ''))
+            if words[:3] == ['python3', '-m', 'unittest'] and options:
+                findings.append(orphaned.Finding(workflow, step_start + 1, 'a test step of shard job %s must not pass %s: '
+                                                 'a filter runs part of a module, and only -v (last) is allowed'
+                                                 % (shard, ' '.join(options))))
+            elif not UNITTEST_STEP.fullmatch(command):
                 findings.append(orphaned.Finding(workflow, step_start + 1, 'a test step of shard job %s must be exactly one '
                                                  '"python3 -m unittest <modules> -v" command, not %r' % (shard, command)))
+    for name in suite:
+        problem = tests_problem(Path(root) / name)
+        if problem:
+            findings.append(orphaned.Finding(name, 1, '%s: in a shard of several modules it would pass with no test '
+                                             'run (#1785 audit F2)' % problem))
     for shard in shards:
         if not any(shard in jobs_ for jobs_ in where.values()):
             findings.append(orphaned.Finding(workflow, spans[shard][0] + 1, 'shard job %s runs no module of %s/%s'
@@ -166,6 +219,81 @@ def check_shards(root, workflow, spec):
     if len(runs) != 1 or uses or runs[0].strip() != AGGREGATE_SCRIPT.strip() or env != expected:
         findings.append(orphaned.Finding(workflow, first + 1, 'aggregate job %s must have one step with env %s and '
                                          'the pinned script AGGREGATE_SCRIPT' % (aggregate, expected)))
+    return findings
+
+
+def tests_problem(path):
+    """Why the module may load no test, or None: it must define a test* method in a class.
+
+    A load_tests hook, which could load none, is refused by check_orphaned_tests.discovered.
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
+        return 'cannot be parsed (%s)' % error
+    if not any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith('test')
+               for node in ast.walk(tree) if isinstance(node, ast.ClassDef) for item in node.body):
+        return 'defines no test method'
+    return None
+
+
+def is_test_step(start, body, invocation_lines):
+    """True when the step runs tests: the scanner read a run in it, or its script names unittest."""
+    if invocation_lines.intersection(range(start, start + len(body.splitlines()))):
+        return True
+    return any(node.path == ('-',) and node.key == 'run' and 'unittest' in (node.value or '')
+               for node in ci_text.decode_yaml(body.splitlines()))
+
+
+def check_execution(workflow, lines, spans, shards, aggregate, invocation_lines):
+    """Findings for keys and variables that change how the shard and aggregate commands run."""
+    findings = []
+    outside = [line for index, line in enumerate(lines)
+               if not any(first <= index <= last for first, last in spans.values())]
+    for node in ci_text.decode_yaml(lines):
+        if node.path == () and node.key not in WORKFLOW_KEYS:
+            findings.append(orphaned.Finding(workflow, node.line + 1,
+                                             'workflow key %r is not allowed in a workflow with shard jobs (allowed: '
+                                             '%s); it can change how the shard commands run'
+                                             % (node.key, ', '.join(sorted(WORKFLOW_KEYS)))))
+    for line in outside:
+        match = EXECUTION_ENV.search(line)
+        if match:
+            findings.append(orphaned.Finding(workflow, 1, 'the workflow names %s outside its jobs; it changes how '
+                                             'the shard commands run' % match.group(0)))
+    for job in shards + (aggregate,):
+        first, last = spans[job]
+        body = lines[first:last + 1]
+        is_shard = job in shards
+        kind = 'shard job' if is_shard else 'aggregate job'
+        allowed = SHARD_JOB_KEYS if is_shard else AGGREGATE_JOB_KEYS
+        for index, line in enumerate(body):
+            match = EXECUTION_ENV.search(line)
+            if match:
+                findings.append(orphaned.Finding(workflow, first + index + 1, '%s %s must not name %s: it changes how '
+                                                 'the pinned commands run' % (kind, job, match.group(0))))
+        for node in ci_text.decode_yaml(body):
+            if node.path == (job,) and node.key not in allowed | REPORTED:
+                findings.append(orphaned.Finding(workflow, first + 1, '%s %s must not set %r (allowed: %s)'
+                                                 % (kind, job, node.key, ', '.join(sorted(allowed)))))
+        for step_start, step in steps(lines, first, last):
+            nodes = ci_text.decode_yaml(step.splitlines())
+            if is_shard:
+                test = is_test_step(step_start, step, invocation_lines)
+                keys = SHARD_TEST_STEP_KEYS if test else SHARD_STEP_KEYS
+            else:
+                test, keys = False, AGGREGATE_STEP_KEYS
+            for node in nodes:
+                if node.key is None or (node.value is None and node.path == ('-',)):
+                    findings.append(orphaned.Finding(workflow, step_start + 1, 'a step of %s %s cannot be read with '
+                                                     'certainty' % (kind, job)))
+                elif node.path == ('-',) and node.key not in keys | REPORTED:
+                    findings.append(orphaned.Finding(workflow, step_start + 1, 'a step of %s %s must not set %r '
+                                                     '(allowed: %s)' % (kind, job, node.key, ', '.join(sorted(keys)))))
+                elif test and node.path == ('-', 'env') and node.key not in SHARD_TEST_ENV:
+                    findings.append(orphaned.Finding(workflow, step_start + 1, 'a test step of shard job %s must not '
+                                                     'set env %s (allowed: %s)'
+                                                     % (job, node.key, ', '.join(sorted(SHARD_TEST_ENV)))))
     return findings
 
 
