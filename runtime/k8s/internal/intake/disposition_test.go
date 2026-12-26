@@ -72,6 +72,14 @@ func TestDispositionDecisionTable(t *testing.T) {
 // The worker's verdict is written as the bootstrap owner, exactly as
 // store.DecideDisposition leaves it.
 
+// emptyDispositions empties the disposition record between tests through
+// its TRUNCATE guards (migration 0103), which refuse a plain TRUNCATE.
+const emptyDispositions = `ALTER TABLE disposition_feedback DISABLE TRIGGER disposition_feedback_no_truncate;
+ALTER TABLE dependency_dispositions DISABLE TRIGGER dependency_disposition_no_truncate;
+TRUNCATE disposition_feedback, dependency_dispositions;
+ALTER TABLE dependency_dispositions ENABLE TRIGGER dependency_disposition_no_truncate;
+ALTER TABLE disposition_feedback ENABLE TRIGGER disposition_feedback_no_truncate;`
+
 const advisoryBody = "Dependency advisory fixture"
 
 // dispositionSetup turns the gate on for issues whose body is the advisory
@@ -80,7 +88,7 @@ func dispositionSetup(t *testing.T, numbers ...int) laneFixture {
 	t.Helper()
 	f := laneSetup(t, numbers...)
 	truncate := func() error {
-		_, err := f.admin.Pool.Exec(`TRUNCATE disposition_feedback, dependency_dispositions`)
+		_, err := f.admin.Pool.Exec(emptyDispositions)
 		return err
 	}
 	if err := truncate(); err != nil {
@@ -565,10 +573,10 @@ func TestDispositionRefusalAndUnobservedIssueSupersede(t *testing.T) {
 // readiness record; once released to generation, readiness applies.
 func TestDispositionGateRunsBeforeReadiness(t *testing.T) {
 	f := readinessSetup(t, 370)
-	if _, err := f.admin.Pool.Exec(`TRUNCATE disposition_feedback, dependency_dispositions`); err != nil {
+	if _, err := f.admin.Pool.Exec(emptyDispositions); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = f.admin.Pool.Exec(`TRUNCATE disposition_feedback, dependency_dispositions`) })
+	t.Cleanup(func() { _, _ = f.admin.Pool.Exec(emptyDispositions) })
 	f.poller.Dispositions = true
 	f.poller.DispositionRequested = func(s Snapshot) bool { return s.Issue.Body == advisoryBody }
 	f.advisory(370)
