@@ -19,7 +19,9 @@ analysis. This check prints one named reason per line and exits 1 when:
   the reviewed allowlist (tools/pre_audit_check_allowlist.txt) accepts for
   it. The test files are every ``test_*.py`` and ``*_test.go`` in the
   repository, outside .git, node_modules, vendor, __pycache__ and
-  .devin-worktrees. A wait is:
+  .devin-worktrees, and the helpers that tests run, listed by path in
+  ``HELPERS`` (a listed helper that is missing is ``unreadable-test``). A
+  wait is:
 
   - in Python, a call to ``time.sleep`` or ``asyncio.sleep`` (also through
     ``import time as x`` or ``from time import sleep as y``) whose argument is
@@ -27,20 +29,31 @@ analysis. This check prints one named reason per line and exits 1 when:
     (``side_effect=time.sleep``); or ``time.sleep(`` / ``asyncio.sleep(`` with
     a non-zero argument inside a string literal, which is a script the test
     runs in a child process. A call or reference that runs directly in the
-    body of a ``with`` or of a function decorated by ``patch('...M.sleep')``
-    / ``patch.object(M, 'sleep')`` is the fake when it is looked up as
+    body of a ``with`` or of a function decorated by ``patch('M.sleep')`` /
+    ``patch.object(M, 'sleep')`` is the fake when it is looked up as
     ``M.sleep`` (a name imported with ``from time import sleep`` keeps the
     real function) and the patch has no ``new``, ``wraps``, ``side_effect``
     or ``new_callable`` (``wraps`` keeps the real clock; the others run code
-    the scan cannot verify), except inside a function or lambda defined
-    there: a closure can run after the patch ends;
+    the scan cannot verify). ``patch('pkg.mod.M.sleep')`` counts only when
+    pkg.mod resolves, from the test's directory up to the repository root, to
+    exactly one module file that binds ``M`` only by a top-level
+    ``import M`` and has no ``M`` submodule: then pkg.mod.M is the standard
+    module. Nothing in a lazy scope defined there is the fake, since it can
+    run after the patch ends: a function, method or lambda body (also given
+    as a thread target) and a generator expression past its first iterable
+    (a class body and list, set or dict comprehensions run at once);
   - in Go, in code (not in a comment or string): ``time.Sleep`` called with
     an argument other than ``0`` or used as a value (``p := time.Sleep``); and
     a receive ``<-time.After(...)`` / ``<-time.Tick(...)`` that is not a
-    ``select`` case. A wait inside the body of the function literal passed
-    last to ``synctest.Test`` or ``synctest.Run``, in a file importing
-    ``"testing/synctest"``, runs on the bubble's fake clock and is exempt;
-    the other arguments are evaluated outside the bubble.
+    ``select`` case (a receive in a ``switch`` case waits). A wait inside the
+    body of the function literal passed last to ``Test`` or ``Run`` of the
+    package imported from ``"testing/synctest"``, under the name that import
+    binds (``synctest`` or its alias), runs on the bubble's fake clock and is
+    exempt; the other arguments are evaluated outside the bubble. No call
+    makes a bubble when that import is blank (``_``) or a dot import, when
+    another import binds the same name, or when the file declares that name
+    anywhere (a variable, constant, type, parameter or field): such a name
+    may not be the package.
 
 The allowlist is fail-closed. Each line is ``path:count:reason`` (``#``
 starts a comment line), where count is the exact number of waits found in
@@ -63,8 +76,11 @@ Out of scope (documented limits):
 * indirections: ``getattr(time, 'sleep')``, ``importlib`` /
   ``__import__``, and rebinding (``pause = time.sleep`` is reported once, as
   the reference, not at each ``pause(1)``);
-* shell ``sleep`` in child processes, and other real-time waits not listed
-  above (``for range time.Tick``, ``time.NewTimer``).
+* indirect Go waits, where the timer and the receive are apart:
+  ``c := time.After(d); <-c``, ``for range time.Tick(d)``, ``time.NewTimer``
+  / ``time.AfterFunc``, and a ``select`` whose only case is a timer;
+* shell ``sleep`` in child processes, and helpers that tests run other than
+  those in ``HELPERS``.
 
 The check is advisory. It never modifies files. It does not fetch. It runs
 the suites with PYTHONDONTWRITEBYTECODE=1. Running the suites executes the
@@ -83,6 +99,15 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWLIST = 'tools/pre_audit_check_allowlist.txt'
 SUITE_COMMAND = ('-m', 'unittest', 'discover', '-s', 'tools', '-p', 'test_check_*.py')
+# Files outside the test_*.py / *_test.go pattern that tests run and that
+# wait today (issue #1784). They are scanned like tests; a listed helper that
+# is missing is a finding, so a rename cannot drop it from the scan.
+HELPERS = (
+    'deploy/ansible/local-evaluation/tests/stub_tool.py',
+    'runtime/k8s/internal/repositorytests/runner.go',
+    'tools/browser_fixture_client.py',
+    'tools/fixtures/rotation_fake_tools.py',
+)
 SKIP_DIRS = {'.git', '.devin-worktrees', 'node_modules', 'vendor', '__pycache__'}
 PY_TEST = re.compile(r'test_[^/]*\.py$')
 ZERO = re.compile(r'\s*0+(?:\.0*)?\s*\)')
@@ -90,11 +115,10 @@ PY_STRING_SLEEP = re.compile(r'\b(?:time|asyncio)\.sleep\(')
 # Go allows space (and comments, which are blanked first) around the selector.
 GO_SLEEP = re.compile(r'(?<![\w.])time\s*\.\s*Sleep\b')
 GO_RECEIVE = re.compile(r'<-\s*time\s*\.\s*(?:After|Tick)\s*\(')
-GO_SYNCTEST_IMPORT = re.compile(r'"testing/synctest"|`testing/synctest`')
 # A receive that is a select case: case [v[, ok] :=|=] <-..., across lines.
 GO_CASE_BEFORE = re.compile(r'\bcase\s+(?:[\w\s,]*?(?::=|=)\s*)?$')
-GO_BUBBLE = re.compile(r'(?<![\w.])synctest\s*\.\s*(?:Test|Run)\s*\(')
-GO_TIME_ALIAS = re.compile(r'(?<![\w.])([A-Za-z_]\w*|\.)\s+(?:"time"|`time`)')
+GO_IMPORT_NAME = re.compile(r'(?<![\w.])([A-Za-z_]\w*|\.)\s*$')
+GO_SELECT_BEFORE = re.compile(r'\bselect\s*$')
 GO_FIRST_DECL = re.compile(r'(?m)^(?:func|type|var|const)\b')
 CLOSERS = {'(': ')', '{': '}', '[': ']'}
 
@@ -156,10 +180,12 @@ SLEEP_MODULES = ('time', 'asyncio')
 
 
 def _direct_nodes(statements):
-    """Yield the nodes that run when statements run: not nested function or lambda bodies.
+    """Yield the nodes that run when statements run, not those in lazy scopes.
 
-    A closure defined in a patched block can be called after the patch ends,
-    so its body never counts as patched.
+    The lazy scopes are function, method and lambda bodies, and generator
+    expressions: they can run after a patch ends (later, or on a thread
+    given them as its target), so they never count as patched. A class body
+    and a list, set or dict comprehension run at once and are direct.
     """
     stack = list(statements)
     while stack:
@@ -169,12 +195,87 @@ def _direct_nodes(statements):
             # Decorators and defaults run at definition time; the body does not.
             stack.extend(getattr(node, 'decorator_list', []))
             stack.extend(d for d in node.args.defaults + node.args.kw_defaults if d is not None)
+        elif isinstance(node, ast.GeneratorExp):
+            # Only the first iterable is evaluated when the expression is.
+            stack.append(node.generators[0].iter)
         else:
             stack.extend(ast.iter_child_nodes(node))
 
 
-def python_waits(text):
-    """Return (line, description) for each real-clock wait in Python source."""
+def _binds_only_import(path, name):
+    """True when the module at path binds name only by top-level ``import name``."""
+    try:
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return False
+    imported = False
+    top = {id(statement) for statement in tree.body}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split('.')[0]
+                if bound != name:
+                    continue
+                if alias.name != name or id(node) not in top:
+                    return False
+                imported = True
+        elif isinstance(node, ast.ImportFrom):
+            if any((alias.asname or alias.name) in (name, '*') for alias in node.names):
+                return False
+        elif isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load):
+            return False
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
+            return False
+        elif isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        elif isinstance(node, ast.ExceptHandler) and node.name == name:
+            return False
+        elif isinstance(node, ast.arg) and node.arg == name:
+            return False
+        elif isinstance(node, ast.MatchAs) and node.name == name:
+            return False
+        elif isinstance(node, ast.MatchStar) and node.name == name:
+            return False
+    return imported
+
+
+def _patch_target_is_module(target, module, path, root):
+    """True when patch target 'pkg.mod.<module>.sleep' patches the standard <module>.
+
+    pkg.mod is looked up as a .py file or package from the test's directory
+    up to the repository root. It must be found exactly once, have no
+    <module> submodule, and bind <module> only by a top-level import, so
+    pkg.mod.<module> is the standard module itself.
+    """
+    owner = target[:-len(f'.{module}.sleep')].split('.')
+    if path is None or root is None or not all(part.isidentifier() for part in owner):
+        return False
+    found = set()
+    directory = path.parent
+    while True:
+        base = directory.joinpath(*owner)
+        for candidate in (base.with_name(base.name + '.py'), base / '__init__.py'):
+            if candidate.is_file():
+                found.add(candidate.resolve())
+        if directory == root or root not in directory.parents:
+            break
+        directory = directory.parent
+    if len(found) != 1:
+        return False
+    source = found.pop()
+    if source.name == '__init__.py' and ((source.parent / f'{module}.py').exists()
+                                         or (source.parent / module).exists()):
+        return False
+    return _binds_only_import(source, module)
+
+
+def python_waits(text, path=None, root=None):
+    """Return (line, description) for each real-clock wait in Python source.
+
+    path and root (the file and the repository root) let a dotted patch
+    target be resolved; without them only patch('time.sleep') and
+    patch('asyncio.sleep') are the fake.
+    """
     tree = ast.parse(text)
     modules, functions = {}, {}  # local name -> 'time' | 'asyncio'
     for node in ast.walk(tree):
@@ -209,7 +310,9 @@ def python_waits(text):
         if name == 'patch':
             if len(args) == 1 and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
                 for module in SLEEP_MODULES:
-                    if args[0].value == f'{module}.sleep' or args[0].value.endswith(f'.{module}.sleep'):
+                    if args[0].value == f'{module}.sleep' or (
+                            args[0].value.endswith(f'.{module}.sleep')
+                            and _patch_target_is_module(args[0].value, module, path, root)):
                         return module
             return None
         owner = func.value if isinstance(func, ast.Attribute) else None
@@ -348,18 +451,75 @@ def _bubble_body(code, open_paren):
     return brace, close
 
 
+def _go_imports(text, spans, code):
+    """Return [(name, path)] for each import; name is None without an alias.
+
+    Every string literal before the first declaration is an import path.
+    """
+    first = GO_FIRST_DECL.search(code)
+    limit = first.start() if first else len(text)
+    header = _blank(text, spans, {'comment'})
+    imports = []
+    for start, end, kind in spans:
+        if kind != 'string' or start >= limit:
+            continue
+        name = GO_IMPORT_NAME.search(header, 0, start)
+        alias = name.group(1) if name and name.group(1) != 'import' else None
+        imports.append((alias, text[start + 1:end - 1]))
+    return imports
+
+
+def _go_shadowed(code, name):
+    """True when code declares name anywhere: a variable, constant, type, parameter or field."""
+    n = re.escape(name)
+    return bool(re.search(rf'(?<![\w.]){n}(?:\s*,\s*\w+)*\s*:=', code)
+                or re.search(rf'\b(?:var|const|type)\s+(?:\w+\s*,\s*)*{n}\b', code)
+                or re.search(rf'[(,]\s*{n}\s*(?:,|\s[\w*\[(])', code)
+                or re.search(rf'(?m)^\s*{n}(?:\s*,\s*\w+)*\s*(?:=(?!=)|\s[\w*\[(])', code))
+
+
+def _go_bubble_name(imports, code):
+    """The name "testing/synctest" is bound to, or None when no call can be proven to be it.
+
+    A blank or dot import binds no selector; another import or a declaration
+    of the same name could stand in for the package.
+    """
+    bound = [alias or 'synctest' for alias, path in imports if path == 'testing/synctest']
+    if len(bound) != 1 or bound[0] in ('_', '.'):
+        return None
+    name = bound[0]
+    others = [alias or path.rsplit('/', 1)[-1] for alias, path in imports if path != 'testing/synctest']
+    if name in others or _go_shadowed(code, name):
+        return None
+    return name
+
+
+def _in_select(code, position):
+    """True when the innermost block around position is a select statement's."""
+    depth = 0
+    for k in range(position - 1, -1, -1):
+        if code[k] == '}':
+            depth += 1
+        elif code[k] == '{':
+            if not depth:
+                return bool(GO_SELECT_BEFORE.search(code, 0, k))
+            depth -= 1
+    return False
+
+
 def go_waits(text):
     """Return (line, description) for each real-clock wait in Go source."""
     spans = _go_spans(text)
     code = _blank(text, spans, {'comment', 'string'})
-    first = GO_FIRST_DECL.search(code)
-    header = _blank(text, spans, {'comment'})[:first.start() if first else len(text)]
-    for alias in GO_TIME_ALIAS.finditer(header):
-        if alias.group(1) != 'import':
-            raise ValueError(f'"time" imported as {alias.group(1)}')
-    # Only the real testing/synctest package makes a bubble.
-    bubbles = [body for match in GO_BUBBLE.finditer(code)
-               if (body := _bubble_body(code, match.end() - 1))] if GO_SYNCTEST_IMPORT.search(header) else []
+    imports = _go_imports(text, spans, code)
+    for alias, path in imports:
+        if path == 'time' and alias is not None:
+            raise ValueError(f'"time" imported as {alias}')
+    # Only the real testing/synctest package, under the name it is bound to, makes a bubble.
+    bubble = _go_bubble_name(imports, code)
+    selector = re.compile(rf'(?<![\w.]){re.escape(bubble)}\s*\.\s*(?:Test|Run)\s*\(') if bubble else None
+    bubbles = [body for match in selector.finditer(code)
+               if (body := _bubble_body(code, match.end() - 1))] if selector else []
     waits = []
 
     def add(match):
@@ -375,19 +535,27 @@ def go_waits(text):
             continue
         add(match)  # a call with a non-zero argument, or time.Sleep used as a value
     for match in GO_RECEIVE.finditer(code):
-        if GO_CASE_BEFORE.search(code, 0, match.start()) or ZERO.match(code, match.end()):
-            continue  # a select case is a failure bound, not a wait
+        case = GO_CASE_BEFORE.search(code, 0, match.start())
+        if (case and _in_select(code, case.start())) or ZERO.match(code, match.end()):
+            continue  # a select case is a failure bound, not a wait; a switch case waits
         add(match)
     return sorted(waits)
 
 
-def test_files(root):
-    """Return (files, findings): every test_*.py and *_test.go under root.
+def test_files(root, helpers=HELPERS):
+    """Return (files, findings): every test_*.py and *_test.go under root, and the helpers.
 
     Broken links are kept so that reading them fails loudly, and a directory
-    that cannot be listed is a finding, never a tree without waits.
+    that cannot be listed or a listed helper that is missing is a finding,
+    never a tree without waits.
     """
     files, findings = [], []
+    for name in helpers:
+        path = root / name
+        if path.is_file() or path.is_symlink():
+            files.append(path)
+        else:
+            findings.append(f'unreadable-test: {name}: listed helper is missing')
 
     def unreadable(error):
         where = Path(error.filename).relative_to(root).as_posix() if error.filename else '.'
@@ -397,7 +565,8 @@ def test_files(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for name in sorted(names):
             path = Path(directory) / name
-            if (PY_TEST.match(name) or name.endswith('_test.go')) and not path.is_dir():
+            if ((PY_TEST.match(name) or name.endswith('_test.go')) and not path.is_dir()
+                    and path not in files):
                 files.append(path)
     return files, findings
 
@@ -429,16 +598,16 @@ def read_allowlist(path):
     return entries, findings
 
 
-def check_clock(root, allowlist_path):
+def check_clock(root, allowlist_path, helpers=HELPERS):
     entries, findings = read_allowlist(allowlist_path)
-    files, listing = test_files(root)
+    files, listing = test_files(root, helpers)
     findings += listing
     found = {}
     for path in files:
         name = path.relative_to(root).as_posix()
         try:
             text = path.read_text(encoding='utf-8')
-            waits = python_waits(text) if name.endswith('.py') else go_waits(text)
+            waits = python_waits(text, path, root) if name.endswith('.py') else go_waits(text)
         except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
             findings.append(f'unreadable-test: {name}: {error}')
             continue

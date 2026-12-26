@@ -47,6 +47,8 @@ class Repo:
         (self.root / 'runtime').mkdir()
         self.write('tools/test_check_ok.py', PASSING_SUITE)
         self.write('tools/pre_audit_check_allowlist.txt', '# empty\n')
+        for helper in check.HELPERS:
+            self.write(helper, '')
         git(self.root, 'init', '-q', '-b', 'main')
         self.commit('base')
         git(self.root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
@@ -241,7 +243,7 @@ class PythonWaitTest(unittest.TestCase):
         source = (f'import time\nfrom unittest import mock\n'
                   f'with mock.patch("time.sleep") as fake:\n    {SLEEP}(5)\n    run(time.sleep)\n'
                   f'with mock.patch.object(time, "sleep"):\n    {SLEEP}(5)\n'
-                  f'@mock.patch("tools.helper.time.sleep")\ndef test(fake):\n    {SLEEP}(5)\n')
+                  f'@mock.patch("time.sleep")\ndef test(fake):\n    {SLEEP}(5)\n')
         self.assertEqual(self.waits(source), [])
 
     def test_sleep_outside_the_patched_body_is_a_wait(self):
@@ -283,6 +285,92 @@ class PythonWaitTest(unittest.TestCase):
                   f'@mock.patch("time.sleep")\ndef test(fake):\n'
                   f'    def inner():\n        {SLEEP}(4)\n    {SLEEP}(5)\n    return inner\n')
         self.assertEqual([line for line, _ in self.waits(source)], [4, 6, 11])
+
+    def test_every_lazy_scope_in_a_patched_body_is_a_wait(self):
+        scopes = {
+            'lambda': f'    later = lambda: {SLEEP}(1)\n',
+            'nested def': f'    def poll():\n        {SLEEP}(1)\n',
+            'nested async def': f'    async def poll():\n        {SLEEP}(1)\n',
+            'method in a class body': f'    class C:\n        def m(self):\n            {SLEEP}(1)\n',
+            'generator expression': f'    pending = ({SLEEP}(1) for _ in range(3))\n',
+            'generator condition': f'    pending = (x for x in xs if {SLEEP}(1))\n',
+            'later generator iterable': f'    pending = (y for x in xs for y in [{SLEEP}(1)])\n',
+            'async generator expression': f'    pending = ({SLEEP}(1) async for _ in source())\n',
+            'thread target lambda': f'    threading.Thread(target=lambda: {SLEEP}(1)).start()\n',
+            'thread target def': f'    def work():\n        {SLEEP}(1)\n    threading.Thread(target=work).start()\n',
+        }
+        for scope, body in scopes.items():
+            for patch in ('with mock.patch("time.sleep"):\n', '@mock.patch("time.sleep")\ndef test(fake):\n'):
+                with self.subTest(scope=scope, patch=patch):
+                    source = f'import threading, time\nfrom unittest import mock\n{patch}{body}'
+                    self.assertEqual(len(self.waits(source)), 1)
+
+    def test_eager_scopes_in_a_patched_body_are_the_fake(self):
+        scopes = {
+            'class body': f'    class C:\n        X = {SLEEP}(1)\n',
+            'list comprehension': f'    [{SLEEP}(1) for _ in range(3)]\n',
+            'set comprehension': f'    {{{SLEEP}(1) for _ in range(3)}}\n',
+            'dict comprehension': f'    {{k: {SLEEP}(1) for k in range(3)}}\n',
+            'first generator iterable': f'    pending = (x for x in [{SLEEP}(1)])\n',
+            'thread target looked up in the body': '    threading.Thread(target=time.sleep, args=(1,)).start()\n',
+            'lambda default': f'    later = lambda d={SLEEP}(1): d\n',
+        }
+        for scope, body in scopes.items():
+            with self.subTest(scope=scope):
+                source = f'import threading, time\nfrom unittest import mock\nwith mock.patch("time.sleep"):\n{body}'
+                self.assertEqual(self.waits(source), [])
+
+    def dotted(self, files, target='helper.time.sleep', test='tools/test_x.py'):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        source = f'import time\nfrom unittest import mock\nwith mock.patch("{target}"):\n    {SLEEP}(5)\n'
+        (root / test).parent.mkdir(parents=True, exist_ok=True)
+        return check.python_waits(source, root / test, root)
+
+    def test_dotted_patch_target_resolving_to_the_standard_module_is_the_fake(self):
+        self.assertEqual(self.dotted({'tools/helper.py': 'import os\nimport time\n'}), [])
+        self.assertEqual(self.dotted({'tools/helper.py': 'import time\n'}, target='tools.helper.time.sleep'), [])
+        self.assertEqual(self.dotted({'pkg/mod/__init__.py': 'import time\n'}, target='pkg.mod.time.sleep'), [])
+        self.assertEqual(self.dotted({'tools/helper.py': 'import time as time\n'}), [])
+
+    def test_dotted_patch_target_not_resolving_to_the_standard_module_is_a_wait(self):
+        cases = {
+            'from import': {'tools/helper.py': 'from fakes import time\n'},
+            'aliased other module': {'tools/helper.py': 'import fakes as time\n'},
+            'rebound': {'tools/helper.py': 'import time\ntime = Fake()\n'},
+            'deleted': {'tools/helper.py': 'import time\ndel time\n'},
+            'conditional import': {'tools/helper.py': 'if FAST:\n    import time\n'},
+            'function named time': {'tools/helper.py': 'import time\ndef time():\n    pass\n'},
+            'global rebinding': {'tools/helper.py': 'import time\ndef f():\n    global time\n'},
+            'star import': {'tools/helper.py': 'import time\nfrom fakes import *\n'},
+            'submodule import': {'tools/helper.py': 'import time.fake\n'},
+            'no import': {'tools/helper.py': 'x = 1\n'},
+            'syntax error': {'tools/helper.py': 'import time\ndef broken(:\n'},
+            'module missing': {},
+            'package with a time submodule': {'tools/helper/__init__.py': 'import time\n',
+                                              'tools/helper/time.py': 'def sleep(s):\n    pass\n'},
+            'two candidate modules': {'tools/helper.py': 'import time\n', 'helper.py': 'import time\n'},
+        }
+        for case, files in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(len(self.dotted(files)), 1)
+        # Not an identifier path, and no file to resolve from.
+        self.assertEqual(len(self.dotted({'tools/helper.py': 'import time\n'}, target='tools/helper.time.sleep')), 1)
+        source = f'import time\nfrom unittest import mock\nwith mock.patch("helper.time.sleep"):\n    {SLEEP}(5)\n'
+        self.assertEqual(len(check.python_waits(source)), 1)
+
+    def test_dotted_patch_target_is_looked_up_only_up_to_the_root(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        outside = Path(directory.name)
+        (outside / 'helper.py').write_text('import time\n')
+        (outside / 'repo/tools').mkdir(parents=True)
+        source = f'import time\nfrom unittest import mock\nwith mock.patch("helper.time.sleep"):\n    {SLEEP}(5)\n'
+        self.assertEqual(len(check.python_waits(source, outside / 'repo/tools/test_x.py', outside / 'repo')), 1)
 
     def test_asyncio_sleep_is_a_wait(self):
         self.assertEqual(len(self.waits(f'import asyncio\n{ASLEEP}(1)\n')), 1)
@@ -366,6 +454,62 @@ class GoWaitTest(unittest.TestCase):
                 '\t<-time.After(time.Second)\n}')
         self.assertEqual([line for line, _ in self.go(body)], [15, 19])
 
+    def test_synctest_alias_is_resolved_from_its_import(self):
+        def bubble(name):
+            return f'func TestX(t *testing.T) {{ {name}.Test(t, func(t *testing.T) {{ {GO_SLEEP}(1) }}) }}'
+        self.assertEqual(self.go(bubble('st'), imports='"testing"\n\tst "testing/synctest"\n\t"time"'), [])
+        self.assertEqual(self.go(bubble('synctest'), imports='"testing"\n\tsynctest "testing/synctest"\n\t"time"'), [])
+        refused = {
+            'name not bound to the package': (bubble('synctest'), '"testing"\n\tst "testing/synctest"\n\t"time"'),
+            'blank import and a fake package': (bubble('synctest'),
+                                                '"testing"\n\t_ "testing/synctest"\n\tsynctest "example.com/fake"\n\t"time"'),
+            'blank import only': (bubble('synctest'), '"testing"\n\t_ "testing/synctest"\n\t"time"'),
+            'dot import': (bubble('synctest'), '"testing"\n\t. "testing/synctest"\n\t"time"'),
+            'dot import unqualified': (f'func TestX(t *testing.T) {{ Test(t, func(t *testing.T) {{ {GO_SLEEP}(1) }}) }}',
+                                       '"testing"\n\t. "testing/synctest"\n\t"time"'),
+            'another import by the same name': (bubble('synctest'),
+                                                SYNCTEST + '\n\t"example.com/x/synctest"'),
+            'another import aliased to the name': (bubble('st'),
+                                                   '"testing"\n\tst "testing/synctest"\n\tst "example.com/fake"\n\t"time"'),
+        }
+        for case, (body, imports) in refused.items():
+            with self.subTest(case=case):
+                self.assertEqual(len(self.go(body, imports=imports)), 1)
+
+    def test_shadowed_synctest_name_makes_no_bubble(self):
+        call = f'synctest.Test(t, func(t *testing.T) {{ {GO_SLEEP}(1) }})'
+        bodies = {
+            'short declaration': f'func TestX(t *testing.T) {{\n\tsynctest := fake{{}}\n\t{call}\n}}',
+            'short declaration in a list': f'func TestX(t *testing.T) {{\n\tok, synctest := 1, fake{{}}\n\t{call}\n}}',
+            'short declaration first in a list': f'func TestX(t *testing.T) {{\n\tif synctest, ok := x.(fake); ok {{ {call} }}\n}}',
+            'range variable': f'func TestX(t *testing.T) {{\n\tfor _, synctest := range fakes {{ {call} }}\n}}',
+            'var': f'var synctest fake\nfunc TestX(t *testing.T) {{ {call} }}',
+            'var list': f'var a, synctest = 1, fake{{}}\nfunc TestX(t *testing.T) {{ {call} }}',
+            'var block': f'var (\n\tsynctest = fake{{}}\n)\nfunc TestX(t *testing.T) {{ {call} }}',
+            'typed var block': f'var (\n\ta = 1\n\tsynctest fake\n)\nfunc TestX(t *testing.T) {{ {call} }}',
+            'const': f'const synctest = 1\nfunc TestX(t *testing.T) {{ {call} }}',
+            'type': f'type synctest struct{{}}\nfunc TestX(t *testing.T) {{ {call} }}',
+            'parameter': f'func helper(t *testing.T, synctest fake) {{ {call} }}',
+            'first parameter': f'func helper(synctest fake, t *testing.T) {{ {call} }}',
+            'grouped parameter': f'func helper(synctest, other fake) {{ {call} }}',
+        }
+        for case, body in bodies.items():
+            with self.subTest(case=case):
+                self.assertEqual(len(self.go(body, imports=SYNCTEST)), 1)
+        # Twin: uses of the name that declare nothing keep the bubble.
+        uses = f'func TestX(t *testing.T) {{\n\tx := synctest.Wait\n\t_ = x\n\t{call}\n\tif a == b {{}}\n}}'
+        self.assertEqual(self.go(uses, imports=SYNCTEST), [])
+
+    def test_receive_in_a_switch_case_is_a_wait(self):
+        body = ('func f(x int) {\n'
+                '\tswitch {\n\tcase <-time.After(time.Second) == zero:\n\t}\n'
+                '\tselect {\n\tcase <-time.After(time.Second):\n\t}\n'
+                '\tswitch x {\n\tcase 1:\n\t\tselect {\n\t\tcase <-time.After(time.Second):\n\t\t}\n\t}\n'
+                '\tselect {\n\tcase v := <-ch:\n\t\tswitch {\n\t\tcase <-time.Tick(time.Second) == v:\n\t\t}\n\t}\n'
+                '\tselect {\n\tcase <-ch:\n\t\tif x > 0 {\n\t\t\t_ = 1\n\t\t}\n'
+                '\tcase <-time.After(time.Second):\n\t}\n}')
+        self.assertEqual([line for line, _ in self.go(body)], [10, 24])
+
     def test_backtick_import_paths_are_read(self):
         with self.assertRaises(ValueError):
             self.go('', imports='clock `time`')
@@ -426,6 +570,41 @@ class ClockAndAllowlistTest(unittest.TestCase):
         repo.write('examples/y/z_test.go', f'package z\n\nimport "time"\n\nfunc f() {{ {GO_SLEEP}(1) }}\n')
         self.assertEqual(sorted(f.split(':')[1].strip() for f in repo.clock()),
                          ['deploy/x/tests/test_retry.py', 'examples/y/z_test.go', 'runtime/k8s/tools/test_gateway.py'])
+
+    def test_listed_helpers_are_scanned(self):
+        repo = Repo(self)
+        helper = check.HELPERS[0]
+        repo.write(helper, f'import time\n{SLEEP}(1)\n')
+        self.assertEqual(repo.clock(), [f'real-clock-wait: {helper}:2: {SLEEP}(1)'])
+        repo.write('tools/pre_audit_check_allowlist.txt', f'{helper}:1:stub stays up\n')
+        self.assertEqual(repo.clock(), [])
+        go = check.HELPERS[1]
+        repo.write(go, f'package p\n\nimport "time"\n\nfunc f() {{ {GO_SLEEP}(1) }}\n')
+        self.assertEqual(names(repo.clock()), ['real-clock-wait'])
+        # Twin: the same file outside HELPERS and the test pattern is not scanned.
+        self.assertEqual(check.check_clock(repo.root, repo.root / check.ALLOWLIST, helpers=(helper,)), [])
+
+    def test_missing_helper_is_refused_not_skipped(self):
+        repo = Repo(self)
+        (repo.root / check.HELPERS[0]).unlink()
+        self.assertEqual(repo.clock(), [f'unreadable-test: {check.HELPERS[0]}: listed helper is missing'])
+        (repo.root / check.HELPERS[0]).mkdir()
+        self.assertEqual(repo.clock(), [f'unreadable-test: {check.HELPERS[0]}: listed helper is missing'])
+
+    def test_helper_matching_the_test_pattern_is_scanned_once(self):
+        repo = Repo(self)
+        repo.write('tools/test_slow.py', f'import time\n{SLEEP}(1)\n')
+        self.assertEqual(check.check_clock(repo.root, repo.root / check.ALLOWLIST, helpers=('tools/test_slow.py',)),
+                         [f'real-clock-wait: tools/test_slow.py:2: {SLEEP}(1)'])
+
+    def test_helpers_that_sleep_today_are_listed(self):
+        # Issue #1784: these helpers wait on the real clock and are run by tests.
+        self.assertEqual(set(check.HELPERS), {
+            'runtime/k8s/internal/repositorytests/runner.go',
+            'tools/fixtures/rotation_fake_tools.py',
+            'deploy/ansible/local-evaluation/tests/stub_tool.py',
+            'tools/browser_fixture_client.py',
+        })
 
     def test_more_waits_than_the_count_are_refused(self):
         repo = Repo(self)
