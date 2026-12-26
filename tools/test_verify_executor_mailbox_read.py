@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Mailbox read failures in the executor conformance harness (#1778)."""
 
+import base64
 import contextlib
-import inspect
 import io
 import json
 import subprocess
 import unittest
+from unittest import mock
 
 import verify_executor
 from verify_executor import (classify_read_failure, drive_mailbox, mailbox_read, on_failed_read,
@@ -34,6 +35,24 @@ class FakeClock:
     def sleep(self, seconds):
         self.sleeps.append(seconds)
         self.now += seconds
+
+
+class TickingClock(FakeClock):
+    """Advances by step on every read, as a real clock does between two reads."""
+
+    def __init__(self, now=100.0, step=.25):
+        super().__init__(now)
+        self.step = step
+
+    def __call__(self):
+        now = self.now
+        self.now += self.step
+        return now
+
+    def sleep(self, seconds):
+        if seconds < 0:
+            raise ValueError('sleep length must be non-negative')  # as time.sleep does
+        super().sleep(seconds)
 
 
 class Worker:
@@ -204,6 +223,25 @@ class SettleReadFailureTest(unittest.TestCase):
         self.assertEqual(clock.sleeps, [.5, .25])
         self.assertEqual(clock.now - start, .75)
 
+    def test_a_clock_crossing_the_bound_before_the_sleep_keeps_the_class(self):
+        # The clock advances on every read. A second read for the sleep would
+        # land past the bound and give time.sleep a negative length.
+        clock = TickingClock(step=.25)
+        start = clock.now
+        with self.assertRaises(ValueError) as raised:
+            settle_read_failure(Worker(RUNNING), failure(), start + .5, clock, clock.sleep)
+        self.assertIn('Mailbox read failed: class=exec-transport', str(raised.exception))
+        self.assertIn('worker still running', str(raised.exception))
+        self.assertEqual(clock.sleeps, [0])
+
+    def test_the_sleep_uses_the_clock_read_of_the_bound_check(self):
+        clock = TickingClock(step=.125)
+        start = clock.now
+        with self.assertRaises(ValueError):
+            settle_read_failure(Worker(RUNNING), failure(), start + .5, clock, clock.sleep)
+        # limit=100.5; the pass reads 100.125 for the budget, then 100.25 for the bound check and the sleep.
+        self.assertEqual(clock.sleeps, [.25])
+
     def test_an_observation_error_keeps_the_read_failure_and_its_cause(self):
         clock = FakeClock()
         cause = ValueError('Executor Pod was replaced')
@@ -356,14 +394,93 @@ class DriveMailboxTest(unittest.TestCase):
             drive(observe, Reads(*([(0, b'{}', b'')] * 100)), handle=lambda _: True, clock=clock)
         self.assertIn('exceeded external deadline', str(raised.exception))
 
-    def test_verify_wires_the_loop_and_reports_every_accepted_failure(self):
-        # verify() needs a cluster; pin that it drives the mailbox through
-        # drive_mailbox and puts its failures into the report.
-        source = inspect.getsource(verify_executor.verify)
-        self.assertIn('exit_code, read_failures = drive_mailbox(', source)
-        self.assertIn('mailboxReadFailuresAtWorkerExit=read_failures', source)
-        self.assertNotIn("['name'] == 'worker')", source)
 
+
+class FakeCluster:
+    """Stands in for the provider and kubectl processes of verify(); no cluster is used.
+
+    The worker runs until the mailbox read fails, then reports exit 1 (the
+    source-tree-tamper variant's expected exit). If no read ever happens the
+    worker exits after a few observations, so a mis-wired loop fails fast.
+    """
+
+    def __init__(self):
+        self.get_timeouts = []
+        self.reads = 0
+        self.observations = 0
+        self.starts = 0
+        self.imported = None
+
+    def pod(self):
+        self.observations += 1
+        worker = RUNNING
+        if self.reads or self.observations > 20:
+            worker = {'terminated': {'exitCode': 1}}
+        statuses = [{'name': 'mailbox', 'state': RUNNING, 'image': 'mailbox', 'imageID': 'mailbox@sha256:1'},
+                    {'name': 'worker', 'state': worker, 'image': 'worker', 'imageID': 'worker@sha256:2'}]
+        return {'metadata': {'uid': 'pod-uid'}, 'status': {'containerStatuses': statuses}}
+
+    def __call__(self, argv, input=None, capture_output=False, timeout=None):
+        def done(code=0, stdout=b'', stderr=b''):
+            return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+        if argv[0] == 'fake-provider':
+            return done(stdout=json.dumps({'configMap': {'kind': 'ConfigMap', 'data': {}},
+                                           'pod': {'kind': 'Pod', 'metadata': {'name': 'executor'}}}).encode())
+        if argv[0] != 'fake-kubectl':
+            raise AssertionError('unexpected process: ' + repr(argv))
+        args = argv[1:]
+        if args[0] == 'create':
+            kind = json.loads(input)['kind']
+            return done(stdout=json.dumps({'metadata': {'uid': kind.lower() + '-uid'}}).encode())
+        if 'get' in args:
+            self.get_timeouts.append(timeout)
+            return done(stdout=json.dumps(self.pod()).encode())
+        if 'wait' in args or 'logs' in args:
+            return done()
+        tail = args[args.index('--') + 1:]
+        if tail[0] == 'node':
+            return done(stdout=json.dumps(dict.fromkeys(verify_executor.offline_probe.LOCAL_KEYS, True)).encode())
+        if tail[:2] == ['/model-mailbox', 'read']:
+            if '-i' in args:  # the pre-start helper check expects an empty mailbox
+                return done(3)
+            self.reads += 1
+            return done(*TRANSPORT_FAILURE)
+        if tail[:2] == ['/executor-control', 'start']:
+            if tail[2] != 'pod-uid':
+                return done(1)
+            self.starts += 1
+            return done(0 if self.starts == 1 else 1)
+        if tail[:2] == ['/workspace-transfer', 'import']:
+            self.imported = input
+            return done()
+        if tail[:2] == ['/workspace-transfer', 'export']:
+            return done(stdout=self.imported)
+        raise AssertionError('unexpected kubectl call: ' + repr(args))
+
+
+class VerifyWiringTest(unittest.TestCase):
+    def test_verify_drives_the_mailbox_with_a_bounded_observation_and_reports_the_failure(self):
+        fake = FakeCluster()
+        bundle = {'sourceSHA': 'a' * 40, 'files': [
+            {'path': 'README.md', 'mode': 420, 'data': base64.b64encode(b'fixture\n').decode()}]}
+        with mock.patch.object(verify_executor.subprocess, 'run', fake), \
+                mock.patch.object(verify_executor.network_probe, 'cleanup_namespace', return_value=True), \
+                mock.patch.object(verify_executor, 'READ_FAILURE_SETTLE_SECONDS', 3), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            report = verify_executor.verify(['fake-kubectl'], 'fake-provider', 'render', 'mailbox', 'worker',
+                                            bundle, variant='source-tree-tamper')
+        expected = classify_read_failure(*TRANSPORT_FAILURE[::2])
+        self.assertEqual(fake.reads, 1)
+        self.assertEqual(report['mailboxReadFailuresAtWorkerExit'], [expected])
+        self.assertEqual(report['workerExitCode'], 1)
+        self.assertEqual(json.loads(err.getvalue()), {'mailboxReadFailureAtWorkerExit': expected})
+        # Ordinary observations keep the fixed bound; the one made while
+        # settling the read failure gets only the remaining settle budget.
+        settle = [value for value in fake.get_timeouts if value != 10]
+        self.assertEqual(len(settle), 1, fake.get_timeouts)
+        self.assertGreater(settle[0], 0)
+        self.assertLessEqual(settle[0], 3)
 
 if __name__ == '__main__':
     unittest.main()

@@ -36,8 +36,9 @@ def worker_state(pod):
     return next(item['state'] for item in pod['status']['containerStatuses'] if item['name'] == 'worker')
 
 
-def mailbox_read(argv, run=subprocess.run):
+def mailbox_read(argv, run=None):
     """Run one bounded mailbox read; a hung exec is a named outcome, not an exception."""
+    run = run or subprocess.run  # resolved per call so a test can fake the process layer
     try:
         result = run(argv, capture_output=True, timeout=10)
     except subprocess.TimeoutExpired as expired:
@@ -98,12 +99,15 @@ def settle_read_failure(observe_worker, failure, deadline, clock=time.monotonic,
         except Exception as error:
             raise ValueError(describe_read_failure(failure) + '; worker observation failed: '
                              + type(error).__name__ + ': ' + str(error)) from error
-        if clock() > limit:
+        # One clock read per pass decides both the bound check and the sleep, and
+        # the sleep is never negative (time.sleep raises on a negative length).
+        now = clock()
+        if now > limit:
             raise ValueError(describe_read_failure(failure) + '; worker state observed after the settle bound')
         if 'terminated' in state:
             return state
         last = 'worker still running'
-        sleep(min(READ_FAILURE_POLL_SECONDS, limit - clock()))
+        sleep(max(0, min(READ_FAILURE_POLL_SECONDS, limit - now)))
 
 
 def on_failed_read(returncode, stderr, observe, deadline, clock=time.monotonic, sleep=time.sleep):
