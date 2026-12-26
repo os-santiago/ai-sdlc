@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
 )
@@ -337,6 +339,53 @@ func TestAppendOnlyRepositoryRecordsRefuseTruncate(t *testing.T) {
 	}
 	if _, err := db.Pool.ExecContext(ctx, `TRUNCATE public.repository_allowlist_revisions`); err == nil {
 		t.Fatal("the fixture left the TRUNCATE guard disabled")
+	}
+}
+
+// Issue #1765 (#1768 audit): the TRUNCATE guards ship enabled. The test
+// above runs after the allowlist fixture, which re-enables the guards, so it
+// cannot see a migration that leaves them disabled; this reads them on a
+// database the real migration path just created, before any fixture runs.
+func TestAppendOnlyGuardsShipEnabledOnAFreshDatabase(t *testing.T) {
+	base := testDB(t)
+	ctx := context.Background()
+	name := "guards_" + strings.ReplaceAll(NewID(), "-", "")
+	if _, err := base.Pool.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = base.Pool.ExecContext(context.Background(), "DROP DATABASE "+name+" WITH (FORCE)") })
+	u, err := url.Parse(os.Getenv("AI_SDLC_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	q := u.Query()
+	q.Del("dbname")
+	q.Del("database")
+	q.Del("search_path")
+	u.RawQuery = q.Encode()
+	fresh, err := Open(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fresh.Close() })
+	if err := fresh.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var database string
+	var enabled, present int
+	if err := fresh.Pool.QueryRowContext(ctx, `SELECT current_database(),
+ count(*) FILTER (WHERE tgenabled='O' AND tgtype=(32|2)), count(*) FROM pg_trigger
+ WHERE (tgname='repository_connection_no_truncate' AND tgrelid='public.repository_connections'::regclass)
+  OR (tgname='repository_allowlist_revision_no_truncate' AND tgrelid='public.repository_allowlist_revisions'::regclass)`).Scan(&database, &enabled, &present); err != nil {
+		t.Fatal(err)
+	}
+	if database != name || present != 2 || enabled != 2 {
+		t.Fatal("the TRUNCATE guards do not ship as enabled statement-level BEFORE TRUNCATE triggers", database, present, enabled)
+	}
+	// Twin: the guard refuses on the fresh database too, with no fixture.
+	if _, err := fresh.Pool.ExecContext(ctx, `TRUNCATE public.repository_connections`); err == nil || !strings.Contains(err.Error(), "is immutable") {
+		t.Fatal("TRUNCATE was not refused on a freshly migrated database", err)
 	}
 }
 
