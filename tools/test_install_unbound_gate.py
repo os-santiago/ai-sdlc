@@ -42,6 +42,13 @@ def authority(state=None, uid=UID):
             'data': {'policy.json': json.dumps({'repository': PARKED, 'environment': 'ai-sdlc-production'})}}
 
 
+def marked(resource, plan_digest, target):
+    """resource with a repository connect's marker (#1757 S7c)."""
+    resource['metadata']['annotations'].update({rotation.CONNECT_PLAN_ANNOTATION: plan_digest,
+                                                rotation.CONNECT_TARGET_ANNOTATION: target})
+    return resource
+
+
 # The way out every refusal names.
 WAY_OUT = r'repository connect --to OWNER/NAME .*repository connect --restore'
 
@@ -141,10 +148,15 @@ class LocalLayerTests(unittest.TestCase):
                                     stack)
         # status reads only.
         self.assertIsNone(rotation.local_gate(self.state, SimpleNamespace(command='status', rotation_intent=None)))
-        for connect in (None, False, True):
+        # 'bare': connect: true without the connect operation (#1757 S7c).
+        for connect in (None, False, 'bare', True):
             with self.subTest(connect=connect):
                 plan = {'target': HOME}
-                if connect is not None:
+                if connect == 'bare':
+                    plan['connect'] = True
+                elif connect is True:
+                    plan.update(operation='connect', connect=True)
+                elif connect is not None:
                     plan['connect'] = connect
                 token = rotation.digest(plan)
                 rotation.write_state(self.state / rotation.INTENT, {'version': rotation.VERSION, 'planDigest': token,
@@ -236,8 +248,21 @@ class ClusterLayerTests(unittest.TestCase):
                        {'plan': None}, SimpleNamespace(intent={'plan': {'target': HOME}})):
             with self.subTest(intent=intent), self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
                 rotation.refuse_unbound_cluster(authority('unbound'), rotation=intent)
-        rotation.refuse_unbound_cluster(authority('unbound'), rotation={'plan': {'connect': True}})
-        rotation.refuse_unbound_cluster(authority('unbound'), rotation=SimpleNamespace(intent={'plan': {'connect': True}}))
+        # connect: true without the connect operation is not a connect's (#1757 S7c).
+        with self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
+            rotation.refuse_unbound_cluster(authority('unbound'), rotation={'plan': {'connect': True}})
+        # A connect's rotation also needs its own cluster marker (#1757 S7c).
+        connect = {'planDigest': 'd' * 64, 'plan': {'operation': 'connect', 'connect': True, 'target': HOME}}
+        with self.assertRaisesRegex(rotation.Refused, 'needs its cluster marker'):
+            rotation.refuse_unbound_cluster(authority('unbound'), rotation=connect)
+        for plan_digest, target in (('e' * 64, HOME), ('d' * 64, PARKED)):
+            with self.subTest(marker=(plan_digest, target)), self.assertRaisesRegex(rotation.Refused, 'marker-changed'):
+                rotation.refuse_unbound_cluster(marked(authority('unbound'), plan_digest, target), rotation=connect)
+        rotation.refuse_unbound_cluster(marked(authority('unbound'), 'd' * 64, HOME), rotation=connect)
+        rotation.refuse_unbound_cluster(marked(authority('unbound'), 'd' * 64, HOME), rotation=SimpleNamespace(intent=connect))
+        # A marker refuses every run but its connect's, also while bound.
+        with self.assertRaisesRegex(rotation.Refused, 'holds the authority ConfigMap'):
+            rotation.refuse_unbound_cluster(marked(authority('bound'), 'd' * 64, HOME))
         with self.assertRaisesRegex(rotation.Refused, 'Invalid ai-sdlc.io/binding-state annotation'):
             rotation.refuse_unbound_cluster(authority('Unbound'))
 
@@ -258,7 +283,10 @@ class ClusterLayerTests(unittest.TestCase):
                                      '--ignore-not-found', '-o', 'json'])
         with self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
             rotation.refuse_unbound_live(answer(json.dumps(authority('unbound'))), ['kubectl'])
-        rotation.refuse_unbound_live(answer(json.dumps(authority('unbound'))), ['kubectl'], {'plan': {'connect': True}})
+        connect = {'planDigest': 'd' * 64, 'plan': {'operation': 'connect', 'connect': True, 'target': HOME}}
+        with self.assertRaisesRegex(rotation.Refused, 'needs its cluster marker'):
+            rotation.refuse_unbound_live(answer(json.dumps(authority('unbound'))), ['kubectl'], connect)
+        rotation.refuse_unbound_live(answer(json.dumps(marked(authority('unbound'), 'd' * 64, HOME))), ['kubectl'], connect)
         # RBAC or API failure, or an unreadable answer: refused, not passed.
         with self.assertRaises(subprocess.CalledProcessError):
             rotation.refuse_unbound_live(answer(error=subprocess.CalledProcessError(1, ['kubectl'], stderr='Forbidden')),
@@ -446,12 +474,14 @@ class LostLocalStateRotationTests(unittest.TestCase):
                     patch.object(rotation.project_install, 'load', side_effect=AssertionError('validated past the gate')):
                 with self.assertRaisesRegex(rotation.Refused, 'binding-state=unbound'):
                     rotation.phase_validate(adapter, intent, None)
-        # A connect's intent passes this gate (and goes on validating).
+        # A connect's intent with its marker passes this gate (and goes on validating).
         with patch.object(rotation, 'cluster_uid', return_value=UID), \
-                patch.object(rotation, 'read_resource', return_value=authority('unbound')), \
+                patch.object(rotation, 'read_resource', return_value=marked(authority('unbound'), 'd' * 64, HOME)), \
                 patch.object(rotation.project_install, 'load', side_effect=AssertionError('validated past the gate')):
             with self.assertRaisesRegex(AssertionError, 'validated past the gate'):
-                rotation.phase_validate(adapter, {'plan': {'target': HOME, 'home': HOME, 'clusterUID': UID, 'connect': True,
+                rotation.phase_validate(adapter, {'planDigest': 'd' * 64,
+                                                  'plan': {'target': HOME, 'home': HOME, 'clusterUID': UID,
+                                                           'operation': 'connect', 'connect': True,
                                                            'manifest': {'path': '/x'}}}, None)
 
 
