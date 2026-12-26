@@ -1686,6 +1686,19 @@
         }
       ]
     },
+    "installer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chartTreeSHA"
+      ],
+      "properties": {
+        "chartTreeSHA": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    },
     "project": {
       "type": "object",
       "additionalProperties": false,

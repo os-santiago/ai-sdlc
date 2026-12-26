@@ -1258,7 +1258,9 @@ its database half; the installer command is S7c.
   - `ConnectRepository`: the only writer of a connected row while unbound. In one transaction it requires the
     plan `active` and its unbound row still the newest; the target to be the plan's; for a restore, the frozen
     policy revision, project and intake digests to be the parked row's; and the target to be admitted: an entry
-    of the validated allowlist head must pin the project digest as its manifest. With no head entry: a
+    of the validated allowlist head must pin the request's reviewed manifest digest (`manifestSHA256`, the
+    installer's `manifest_digest` of the project manifest as reviewed, before its merge rule is filled; S7c: the
+    compiled project digest the policy binds is a different value and is never compared with an entry). With no head entry: a
     repository an entry of **any** revision of the chain once named is refused (`revoked`: a removal is sticky);
     otherwise the parked repository restored is admitted (its binding was checked), and a `--to` target only
     when it is a built-in evaluation repository (`OWNER/ai-sdlc-eval-*`) the installation served before. The
@@ -1288,6 +1290,87 @@ its database half; the installer command is S7c.
 - Tests: `internal/store/repository_connect_plans_test.go` (lifecycle, every refusal with its admitted twin, the
   abort/record race in both orders and concurrently, the table guards) and
   `components/migrator/cmd/repository_connect_test.go`.
+
+### 6.11 Repository connect: the installer command (#1757 S7c)
+
+`./install.sh repository connect --config LOCAL.json` (and `./install.sh openshift repository connect --config
+FILE`, the same base and installer session) serves a repository again from an unbound installation
+(`tools/install_repository_connect.py`).
+
+- **Forms:** `--to OWNER/NAME --project-manifest FILE` (another repository: allowlisted with this reviewed
+  manifest, or a built-in evaluation repository the database records served before) or `--restore` (the
+  parked repository, byte for byte), each with `--plan` (read-only; prints the plan and its `--confirm` token)
+  or `--confirm TOKEN [--resume]`. Recovery: `--abandon`, `--rollback`, `--recover`, `--clear-marker`, each with
+  `--confirm`; `--rollback-candidates` is read-only. Publication and merge need `-- --github-auth gh-cli`, as
+  for a rotation.
+- **Plan (read-only):** refused on konflux, with a build bundle and outside the verification profile. The
+  installation must be unbound on every layer (local served record, the authority ConfigMap's
+  `binding-state`, the database's newest connected-or-unbound row, `unbound` on the parked repository), and the
+  parked binding must equal that row by content: Go's revision of the live frozen policy, the intake digest
+  (`binding-digests`) and the project digest. `--to` the parked repository is refused (`parked-repository`:
+  use `--restore`); `--to` the home is refused while its home binding is recorded (`home-binding-recorded`:
+  restore first, then `repository rotate --restore`). A marker on the cluster refuses (`connect-in-progress`).
+  Then the allowlist, delivery grant, credentials' account, source reader and the render pin.
+- **Attempt:** the plan names an `attempt`, the first from 0 whose token the database does not hold closed
+  (aborted or connected), and its digest covers it. The plan's inputs can repeat after a closed attempt (an
+  `--abandon` at mark, a `--clear-marker`, or a later disconnect parking the same binding), and the store never
+  registers a digest again, so the same inputs then plan the next attempt. Nothing registers between `--plan`
+  and `--confirm`, so both compute the same one; a closed token is never replayed.
+- **Home binding:** only a rotation's record selects the home binding (`record_kind`); a disconnect's or a
+  connect's record never does, and an unknown operation refuses. A disconnect writes its snapshot to
+  `BINDINGS/disconnects/<repository>.<plan16>.json`, never over `BINDINGS/<home>.json`.
+- **Render pin (design v4 2.5, v5 N-a/N-b):** the live release runs the checkout's image lock; a recorded
+  `installer.chartTreeSHA` (written by every install since S7c over the chart directory and the committed value
+  files) equals the checkout's; `helm template` of the live values equals `helm get manifest` once normalized
+  (documents sorted, `# Source:` comments dropped, the migrator Job's revision-named name set to the live
+  revision: nothing else); `--to`: the chart tree equals the lock commit's and is clean in the checkout;
+  `--restore`: the revision before the trailing unbound revisions renders equal too (Helm history is kept to
+  `--history-max 50`; a pruned one is `runtime-unverifiable`). The database's applied migrations must be the
+  release migrator's whole catalog (`describe-migrations`, `inspect-upgrade-migrations`). Differences are
+  `runtime-differs` (the first 20 named), missing evidence `runtime-unverifiable`.
+- **Phases:** validate, snapshot (the unbound values and parked documents, locally under
+  `BINDINGS/connects/`), mark (`register-connect-plan`, then the create-only marker
+  `ai-sdlc.io/connect-plan`, `connect-target`, `connect-heartbeat` at the resourceVersion just read; a
+  background heartbeat refreshes it every 60 s), credentials (`--to` re-scopes them from the parked repository
+  to the target; `--restore` verifies them), identities and upgrade (the installer under `--rotation-intent`: the
+  policy stays frozen, intake paused, and the installer runs the barrier before any apply and before the Helm
+  upgrade), record (`connect-repository` with the reviewed manifest digest; forward only from here), verify
+  (unfreeze and roll out, resume intake, then remove `binding-state` and the marker last, confirmed). Verify
+  saves its step after each; a crash after the removal and before its save resumes (the layer check admits the
+  removed annotations at step 2 only when the token is connected with the intent's connection id and that row
+  is the newest served one) and redoes the idempotent removal.
+- **Barriers (V1):** before mark's marker, credentials, identities, upgrade and record, the token is read again
+  (`inspect-connect-plan`): it must be this plan's, active (record also admits connected: a retry) with its
+  unbound row still the newest, the marker this plan's and the pin unchanged. Every resume also checks each
+  layer against the phase (`EXPECTATIONS`).
+- **Recovery:**
+  - `--abandon`: an intent stopped at validate, snapshot or mark (its token aborted, its marker removed), or one
+    whose token a recovery aborted once the runtime is verified parked by content (V2).
+  - `--rollback`: an intent past mark whose token is not connected: the snapshot's values applied (the same
+    pinned chart), scaled down, the credentials re-scoped to the parked repository, the token aborted, the marker
+    removed (`binding-state` stays).
+  - `--recover --confirm D` (intent lost): token D connected and its row the newest, by `repository-connect`
+    with D's reason; the allowlist, delivery grant, credentials, render pin and the live policy's Go revision are
+    checked, then verify's steps run. The recovery archives the connect as a finished one
+    (`HISTORY/<digest>.json`, phase done, the allowlist head entry), so delivery after it reads it as after a
+    connect that finished: the grant is kept only for a non-home target whose entry grants delivery for the live
+    policy's environment while the release delivers, and the installed manifest is recorded under its digest
+    for the delivery collision history.
+  - `--clear-marker --confirm D` (intent lost, token active or aborted, the database still unbound on its
+    source): the marker and the ConfigMap's resourceVersion must stay unchanged for 600 s on this machine's
+    monotonic clock (`connect-live` otherwise), then V2: Go's policy revision, the intake digest and the project
+    digest equal the row's, the images are the checkout lock's, the migrations the catalog, and the runtime is
+    scaled down and frozen, else `runtime-not-parked` (the marker stays). Then the credentials go back to the
+    parked repository, the token is aborted and the marker removed.
+  - **The S7b residual (manual):** an intent lost after the installer upgraded the runtime, with the token still
+    active, cannot be cleared (V2 refuses: the runtime is bound). List the revisions that bind to the parked
+    row with `--rollback-candidates`, `helm rollback ai-sdlc <revision> -n ai-sdlc-runtime` to one that binds,
+    wait for the scale-down, then `--clear-marker --confirm D`.
+- **Layer agreement** (the store refusing while the layers disagree beyond what the plan checks) is deferred to
+  #1790.
+- **Allowlist interplay:** `repository allowlist --remove` refuses a repository a running or interrupted connect
+  targets.
+- Tests: `tools/test_install_repository_connect.py` (on the rotation tests' stubbed tools).
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
 
