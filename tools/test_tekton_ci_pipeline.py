@@ -5586,6 +5586,187 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in out.iterdir()), ['disposition.json', 'summary.json'], 'no stale comment or VEX')
 
 
+    # -- #1732 stage 3: the #1755 audit carry-overs and the routing summary ----------------------
+
+    WRAPPER_FIXTURE = DISPOSITION_FIXTURES / 'maven-wrapper-sha256.json'
+
+    def test_the_wrapper_digest_list_is_the_fixtures(self):
+        script = step('maven-dependency-disposition', 'maven')['script']
+        listed = script.split("wrapper_sha256='\n", 1)[1].split("\n'\n", 1)[0].split('\n')
+        fixture = json.loads(self.WRAPPER_FIXTURE.read_text())['files']
+        self.assertEqual(sorted(listed), sorted({e['sha256'] for entries in fixture.values() for e in entries}))
+        self.assertEqual(sorted(fixture), ['maven-wrapper.jar', 'mvnw', 'mvnw.cmd', 'mvnwDebug', 'mvnwDebug.cmd'])
+
+    def test_only_published_wrapper_files_pass(self):
+        fixture = json.loads(self.WRAPPER_FIXTURE.read_text())['files']
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ('mvnw', 'app/mvnw.cmd', 'tools/x/MVNW', '.mvn/wrapper/maven-wrapper.jar', 'app/mvnwDebug'):
+                with self.subTest(name=name):
+                    target = Path(directory, 'source', name)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text('#!/bin/sh\nexec mvn -Pproduction "$@"\n')
+                    result, args, _ = self.maven(directory)
+                    target.unlink()
+                    self.assertEqual((result.returncode, args), (2, None), result.stderr)
+                    self.assertIn('is not a published Maven Wrapper file', result.stderr)
+            # The positive twin: a file whose digest the list holds passes. The published scripts are not in
+            # the repository; a stand-in listed through a patched digest list proves the comparison.
+            stand_in = b'#!/bin/sh\n# stand-in wrapper\n'
+            digest = hashlib.sha256(stand_in).hexdigest()
+            Path(directory, 'source/mvnw').write_bytes(stand_in)
+            original = step('maven-dependency-disposition', 'maven')['script']
+            some = fixture['mvnw'][0]['sha256']
+            self.assertIn(some, original)
+            with patch(__name__ + '.step', lambda task, name, _s=step: dict(
+                    _s(task, name), script=_s(task, name)['script'].replace(some, digest))):
+                result, args, _ = self.maven(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # A symbolic link, even to a published file, is refused.
+            Path(directory, 'source/mvnw').unlink()
+            Path(directory, 'real-mvnw').write_bytes(stand_in)
+            Path(directory, 'source/mvnw').symlink_to(Path(directory, 'real-mvnw'))
+            with patch(__name__ + '.step', lambda task, name, _s=step: dict(
+                    _s(task, name), script=_s(task, name)['script'].replace(some, digest))):
+                result, args, _ = self.maven(directory)
+            self.assertEqual((result.returncode, args), (2, None), result.stderr)
+
+    def test_a_symbolic_link_to_a_directory_outside_the_checkout_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outside = Path(directory, 'outside/.mvn')
+            outside.mkdir(parents=True)
+            outside.joinpath('maven.config').write_text('-Pextra\n')
+            Path(directory, 'source').mkdir()
+            Path(directory, 'source/build-link').symlink_to(Path(directory, 'outside'))
+            result, args, _ = self.maven(directory)
+            self.assertEqual((result.returncode, args), (2, None), result.stderr)
+            self.assertIn('build-link is a symbolic link to a directory outside the checkout', result.stderr)
+            # Twins: a link to a directory inside the checkout, and a link to a file outside it, pass.
+            Path(directory, 'source/build-link').unlink()
+            Path(directory, 'source/inside').mkdir()
+            Path(directory, 'source/build-link').symlink_to(Path(directory, 'source/inside'))
+            Path(directory, 'notes.txt').write_text('x')
+            Path(directory, 'source/notes-link').symlink_to(Path(directory, 'notes.txt'))
+            self.assertEqual(self.maven(directory)[0].returncode, 0)
+            # A relative link that climbs out counts the same.
+            Path(directory, 'source/build-link').unlink()
+            Path(directory, 'source/build-link').symlink_to('../outside')
+            self.assertEqual(self.maven(directory)[0].returncode, 2)
+
+    def test_control_characters_in_searched_paths_are_refused(self):
+        # #1755 audit carry-over: a test with a newline in the path.
+        with tempfile.TemporaryDirectory() as directory:
+            for path in ('odd\nname/.mvn/maven.config', 'tab\tdir/.mvn/jvm.config'):
+                with self.subTest(path=path):
+                    target = Path(directory, 'source', path)
+                    target.parent.mkdir(parents=True)
+                    target.write_text('-B\n')
+                    result, args, _ = self.maven(directory)
+                    shutil.rmtree(Path(directory, 'source', path.split('/')[0]))
+                    self.assertEqual((result.returncode, args), (2, None), result.stderr)
+                    self.assertIn('a .mvn path has a control character', result.stderr)
+            Path(directory, 'source/new\nline').mkdir()
+            Path(directory, 'source/new\nline/link').symlink_to(Path(directory, 'source/app'))
+            result, args, _ = self.maven(directory)
+            self.assertEqual((result.returncode, args), (2, None), result.stderr)
+            self.assertIn('a symbolic link path has a control character', result.stderr)
+            shutil.rmtree(Path(directory, 'source/new\nline'))
+            Path(directory, 'source/new\nline').mkdir()
+            Path(directory, 'source/new\nline/mvnw').write_text('x')
+            result, args, _ = self.maven(directory)
+            self.assertIn('a wrapper path has a control character', result.stderr)
+
+    def test_a_failed_search_refuses(self):
+        # #1755 audit carry-over: the find under process substitution had an unchecked status.
+        with tempfile.TemporaryDirectory() as directory:
+            for failing in ('-iname .mvn', '-type l', '-iname mvnw', '-maxdepth 1'):
+                with self.subTest(search=failing):
+                    shim = Path(directory, 'bin/find')
+                    shim.parent.mkdir(parents=True, exist_ok=True)
+                    shim.write_text('#!/bin/bash\ncase " $* " in *" %s "*) /usr/bin/find "$@"; exit 1;; esac\n'
+                                    'exec /usr/bin/find "$@"\n' % failing)
+                    shim.chmod(0o755)
+                    Path(directory, 'source/app/.mvn').mkdir(parents=True, exist_ok=True)
+                    result, args, _ = self.maven(directory)
+                    shim.unlink()
+                    self.assertEqual((result.returncode, args), (2, None), result.stderr)
+                    self.assertIn('failed', result.stderr)
+            self.assertEqual(self.maven(directory)[0].returncode, 0, 'the twin: find succeeds')
+
+    def test_the_summary_binds_the_issue_advisory_and_packages(self):
+        for number, rows in ((124, [{'coordinates': 'org.springframework:spring-beans', 'fixed': '5.3.18', 'status': 'not-present',
+                                     'lowestResolved': None, 'resolvedCount': 0, 'scopes': []}]),
+                             (125, [{'coordinates': 'org.apache.commons:commons-text', 'fixed': '1.10.0', 'status': 'fixed',
+                                     'lowestResolved': '1.15.0', 'resolvedCount': 1, 'scopes': ['compile']}])):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as directory:
+                issue = (DISPOSITION_FIXTURES / ('issue-%d.md' % number)).read_text()
+                summary, _ = self.decide(directory, issue=issue)
+                self.assertEqual(sorted(summary), sorted(disposition_tool.SUMMARY_FIELDS))
+                self.assertEqual(summary['issueSHA256'], hashlib.sha256(issue.encode()).hexdigest())
+                self.assertEqual(Path(directory, 'decide/issue.md').read_bytes(), issue.encode())
+                self.assertEqual(summary['advisorySource'], 'issue')
+                self.assertEqual(summary['advisories'], ['CVE-2022-22965'] if number == 124 else ['CVE-2022-42889'])
+                self.assertEqual(summary['packages'], rows)
+                self.assertEqual(summary['uncoveredProfiles'], ['it-coverage:it-coverage', 'native:native'])
+                self.assertIsNone(summary['wrapperMavenVersion'])
+
+    def test_the_summary_names_a_marker_source(self):
+        # Routing refuses the marker source in 3a, so the summary must say which source the check read.
+        marker = disposition_tool.render_marker({'ecosystem': 'maven', 'module': 'rest-villains', 'packages': [
+            {'advisories': ['CVE-2022-42889'], 'coordinates': 'org.apache.commons:commons-text', 'fixed': '1.10.0'}]})
+        with tempfile.TemporaryDirectory() as directory:
+            summary, _ = self.decide(directory, issue='An issue.\n\n' + marker + '\n')
+            self.assertEqual((summary['advisorySource'], summary['advisories']), ('marker', ['CVE-2022-42889']))
+
+    def test_the_wrapper_maven_version_is_recorded_from_the_nearest_wrapper(self):
+        url = 'distributionUrl=https\\://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/{0}/apache-maven-{0}-bin.zip\n'
+
+        def wrapper(where, version):
+            def prepare(d):
+                target = d / 'checkout' / where / '.mvn/wrapper/maven-wrapper.properties'
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('wrapperVersion=3.3.4\n' + (url.format(version) if version else 'distributionUrl=https://example.org/m.zip\n'))
+            return prepare
+        cases = (('', '3.10.1', '3.10.1'), ('rest-villains', '3.9.9', '3.9.9'), ('', None, None))
+        for where, version, expected in cases:
+            with self.subTest(where=where, version=version), tempfile.TemporaryDirectory() as directory:
+                summary, _ = self.decide(directory, prepare=wrapper(where, version))
+                self.assertEqual(summary['wrapperMavenVersion'], expected)
+                self.assertEqual(summary['outcome'], 'not_affected', 'evidence only')
+
+        def both(d):
+            wrapper('', '3.10.1')(d)
+            wrapper('rest-villains', '3.9.9')(d)
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.decide(directory, prepare=both)[0]['wrapperMavenVersion'], '3.9.9', 'the module wins')
+
+    def test_an_oversized_summary_is_minimal_undetermined_and_drops_the_evidence(self):
+        group = 'org.' + 'g' * 90
+        lines = [f'> rest-villains: CVE-2099-{n:04d} high, package {group}:artifact-{n:02d}-{"a" * 80}, fixed in 1.0.'
+                 for n in range(16)]
+        issue = 'Advisories.\n\n' + '\n'.join(lines) + '\n'
+        with tempfile.TemporaryDirectory() as directory:
+            summary, out = self.decide(directory, issue=issue)
+            self.assertEqual((summary['outcome'], summary['justification'], summary['reason']),
+                             ('undetermined', None, 'summary-too-large'))
+            self.assertEqual((summary['packages'], summary['advisories'], summary['comment'], summary['vex']), ([], [], False, False))
+            self.assertFalse(out.joinpath('comment.md').exists())
+            self.assertFalse(out.joinpath('vex.json').exists())
+            self.assertEqual(summary['issueSHA256'], hashlib.sha256(issue.encode()).hexdigest())
+            self.assertEqual(record_of(out)['outcome'], 'not_affected', 'the check itself decided; only the summary was too large')
+
+    def test_the_result_is_never_written_through_an_earlier_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory, 'elsewhere')
+            target.write_text('untouched')
+
+            def plant(d):
+                (d / 'tekton/summary').symlink_to(target)
+            summary, _ = self.decide(directory, prepare=plant)
+            self.assertEqual(summary['outcome'], 'not_affected')
+            self.assertEqual(target.read_text(), 'untouched')
+            self.assertFalse(Path(directory, 'tekton/summary').is_symlink())
+
+
 def textwrap_dedent(text):
     import textwrap
     return textwrap.dedent(text)
