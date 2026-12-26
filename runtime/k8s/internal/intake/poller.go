@@ -36,6 +36,17 @@ type Poller struct {
 	// docs/operations/repository-readiness.md): an eligible issue is held
 	// while the base revision is not ready.
 	Readiness bool
+	// Dispositions turns on the dependency disposition gate
+	// (disposition.go, issue #1732 stage 3): an authorized dependency
+	// advisory issue is held while the reviewed catalog decides it, ends
+	// held when it is not affected and is released to generation
+	// otherwise. The installation sets it only with generator tools on.
+	// Off, open dispositions are released (disabled) and terminal ones stay.
+	Dispositions bool
+	// DispositionRequested reports whether a snapshot is an authorized
+	// dependency advisory (the intake's authorization reads, stage 2b).
+	// Nil requests none.
+	DispositionRequested func(Snapshot) bool
 }
 
 // Hold is one issue the scan held: because another issue's lane of the
@@ -89,6 +100,17 @@ type ScanResult struct {
 	// a new generation because the release manager superseded their
 	// stranded pull request (issue #1508).
 	Redelivered []int
+	// Dispositions lists the dependency dispositions this scan released to
+	// generation (with the reason) or settled as not affected, and
+	// DispositionUnavailable counts eligible revisions recorded without the
+	// disposition gate because it could not run. DispositionsSuperseded
+	// counts open rows a complete scan superseded because it no longer saw
+	// their issue eligible; DispositionSweepFailed is true when that sweep
+	// could not run (the next complete scan retries it).
+	Dispositions           []DispositionRelease
+	DispositionUnavailable int
+	DispositionsSuperseded int
+	DispositionSweepFailed bool
 }
 type lease struct {
 	token    string
@@ -288,8 +310,23 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 			if outcome.readiness.inherited != "" {
 				result.ReadinessInherited = append(result.ReadinessInherited, ReadinessInherited{Issue: snapshot.Issue.Number, Base: snapshot.BaseSHA, Inherited: outcome.readiness.inherited})
 			}
+			if outcome.disposition.released != "" {
+				result.Dispositions = append(result.Dispositions, DispositionRelease{Issue: snapshot.Issue.Number, Reason: outcome.disposition.released})
+			}
+			if outcome.disposition.unavailable {
+				result.DispositionUnavailable++
+			}
 		}
 		if len(issues) < 100 {
+			// Only a complete scan proves that an open disposition it did
+			// not observe is no longer wanted (its issue was closed or lost
+			// its label or authorization): it is superseded, so no open row
+			// outlives the scan that stopped seeing its issue.
+			if superseded, err := store.SupersedeUnobservedDispositions(ctx, p.DB, p.Config.Repository, started); err == nil {
+				result.DispositionsSuperseded = superseded
+			} else {
+				result.DispositionSweepFailed = true
+			}
 			// Only a complete scan proves that a hold it did not renew is
 			// no longer wanted (the issue was closed, unlabeled or edited
 			// back to its recorded content). A hold record that cannot be
@@ -427,6 +464,7 @@ type recordOutcome struct {
 	// as a new generation (issue #1508).
 	redelivered bool
 	readiness   readinessOutcome
+	disposition dispositionOutcome
 }
 
 // contentKey identifies what the intake recorded for an issue: the content
@@ -525,6 +563,9 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 					return err
 				}
 				outcome.refused = released
+				if err := supersedeRefused(ctx, tx, snapshot.Repository, snapshot.Issue.Number); err != nil {
+					return err
+				}
 				return observe(generation, queuedKey)
 			}
 		}
@@ -568,6 +609,18 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 			}
 			outcome.queued = true
 			return observe(snapshot.Generation, queuedKey)
+		}
+		if snapshot.Eligible {
+			// The disposition gate runs first (disposition.go): a
+			// not_affected issue waits for no lane and no readiness.
+			gate, err := p.dispositionGate(ctx, tx, snapshot, generation, queuedHead)
+			if err != nil {
+				return err
+			}
+			outcome.disposition = gate
+			if gate.hold != nil {
+				return hold(gate.hold)
+			}
 		}
 		if snapshot.Eligible && !p.ConcurrentLanes {
 			blocker, available, err := p.laneBlocker(ctx, tx, snapshot)
