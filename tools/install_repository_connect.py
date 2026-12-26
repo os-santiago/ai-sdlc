@@ -709,20 +709,25 @@ EXPECTATIONS = {
 }
 
 
-def annotations_removed(adapter, intent, phase):
+def annotations_removed(adapter, intent, phase, resource):
     """Whether verify may find the unbound annotation and the marker already
     removed: from step 3 on (it recorded the removal), and at step 2 when a
-    crash fell between the removal and its save. Step 2 is admitted only
-    when the database proves the connect this intent's: its token connected
-    with the connection id the intent recorded, and that row the newest
-    served one (verify_steps re-checks both and redoes the removal, which
-    is idempotent)."""
+    crash fell between the removal and its save. Step 2 is admitted only on
+    that crash's exact signature, the binding-state annotation and the
+    marker both absent (remove_marker drops them in one annotate), so a
+    concurrent disconnect's unbound is never removed by this resume (#1801);
+    and only when the database proves the connect this intent's: its token
+    connected with the connection id the intent recorded, and that row the
+    newest served one (verify_steps re-checks both and redoes the removal,
+    which is idempotent)."""
     if phase != 'verify':
         return False
     step = intent.get('verifyStep', 0)
     if step >= 3:
         return True
     if step != 2:
+        return False
+    if rotation.binding_state_annotation(resource) is not None or rotation.connect_marker(resource) is not None:
         return False
     recorded = (intent.get('completed') or {}).get('record') or {}
     report = inspect_token(adapter, intent['planDigest'])
@@ -745,7 +750,7 @@ def expect_layers(adapter, intent, phase):
         raise ConnectRefused(LAYERS_DISAGREE, 'The local served record is parked on another repository ('
                              + record['repository'] + ')')
     resource = authority(adapter)
-    removed = annotations_removed(adapter, intent, phase)
+    removed = annotations_removed(adapter, intent, phase, resource)
     state = rotation.binding_state_annotation(resource) or 'bound'
     if state != expected['cluster'] and not removed:
         raise ConnectRefused(LAYERS_DISAGREE, 'The authority ConfigMap records the installation ' + state + ', but phase '
