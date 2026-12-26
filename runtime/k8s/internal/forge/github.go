@@ -188,7 +188,7 @@ func (c *Client) getOnce(ctx context.Context, suffix string, query url.Values, o
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return &APIError{Status: response.StatusCode, RetryAfter: rateLimitDelay(response.Header, c.clock()), RateLimited: rateLimitedStatus(response.StatusCode, response.Header)}
+		return refusal(response, c.clock())
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024+1))
 	// A body read cut short is a transport failure, not an exceeded bound.
@@ -245,6 +245,10 @@ type LabelEvent struct {
 	Actor     Actor     `json:"actor"`
 	Label     Label     `json:"label"`
 	CreatedAt time.Time `json:"created_at"`
+	// ActorType is the labeler's account type (User, Bot, Organization or
+	// Mannequin). Only LabelEvent reads it; Actor itself stays the
+	// persisted shape.
+	ActorType string `json:"-"`
 }
 
 func (c *Client) Issues(ctx context.Context, since time.Time, page int) ([]Issue, error) {

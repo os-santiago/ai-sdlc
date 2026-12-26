@@ -112,7 +112,8 @@ func TestRateLimitsAreClassifiedWithTheirReset(t *testing.T) {
 		{"secondary", 403, map[string]string{"Retry-After": "120"}, "", true, 2 * time.Minute},
 		{"graphql RATE_LIMITED", 200, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset}, `{"errors":[{"type":"RATE_LIMITED"}],"data":null}`, true, 17 * time.Minute},
 		{"no headers", 429, nil, "", true, time.Minute},
-		{"permission 403", 403, nil, "", false, time.Minute},
+		{"permission 403", 403, nil, `{"message":"Resource not accessible by integration"}`, false, time.Minute},
+		{"secondary 403 without headers", 403, nil, `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`, true, time.Minute},
 		{"5xx", 502, nil, "", false, time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -171,7 +172,7 @@ func TestRESTAndGraphQLBodiesDecodeEqual(t *testing.T) {
 }
 
 func TestLabelEventMustBeTheAuthorizingEvent(t *testing.T) {
-	event := `{"id":9,"event":"labeled","actor":{"id":42,"login":"fixture"},"label":{"name":"ready"},"created_at":"2026-01-01T00:00:05Z","issue":{"number":3}}`
+	event := `{"id":9,"event":"labeled","actor":{"id":42,"login":"fixture","type":"User"},"label":{"name":"ready"},"created_at":"2026-01-01T00:00:05Z","issue":{"number":3}}`
 	c := serverClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/repos/example/project/issues/events/9" {
 			t.Error("label event read is not the fixed route", r.URL.Path)
@@ -179,21 +180,28 @@ func TestLabelEventMustBeTheAuthorizingEvent(t *testing.T) {
 		fmt.Fprint(w, event)
 	})
 	got, err := c.LabelEvent(context.Background(), 3, 9, "ready", 42)
-	if err != nil || got.ID != 9 || !got.CreatedAt.Equal(time.Date(2026, 1, 1, 0, 0, 5, 0, time.UTC)) {
+	if err != nil || got.ID != 9 || got.ActorType != "User" || !got.CreatedAt.Equal(time.Date(2026, 1, 1, 0, 0, 5, 0, time.UTC)) {
 		t.Fatalf("label event not read: %+v %v", got, err)
 	}
+	original := event
 	for name, mutated := range map[string]string{
-		"other id":     strings.Replace(event, `"id":9`, `"id":8`, 1),
-		"unlabeled":    strings.Replace(event, `"labeled"`, `"unlabeled"`, 1),
-		"other label":  strings.Replace(event, `"name":"ready"`, `"name":"other"`, 1),
-		"other actor":  strings.Replace(event, `"id":42`, `"id":43`, 1),
-		"other issue":  strings.Replace(event, `"number":3`, `"number":4`, 1),
-		"no issue":     strings.Replace(event, `,"issue":{"number":3}`, ``, 1),
-		"no timestamp": strings.Replace(event, `"created_at":"2026-01-01T00:00:05Z",`, ``, 1),
+		"other id":      strings.Replace(event, `"id":9`, `"id":8`, 1),
+		"unlabeled":     strings.Replace(event, `"labeled"`, `"unlabeled"`, 1),
+		"other label":   strings.Replace(event, `"name":"ready"`, `"name":"other"`, 1),
+		"other actor":   strings.Replace(event, `"id":42`, `"id":43`, 1),
+		"other issue":   strings.Replace(event, `"number":3`, `"number":4`, 1),
+		"no issue":      strings.Replace(event, `,"issue":{"number":3}`, ``, 1),
+		"no timestamp":  strings.Replace(event, `"created_at":"2026-01-01T00:00:05Z",`, ``, 1),
+		"no actor type": strings.Replace(event, `,"type":"User"`, ``, 1),
+		"unknown type":  strings.Replace(event, `"type":"User"`, `"type":"Robot"`, 1),
 	} {
 		event = mutated
 		if _, err := c.LabelEvent(context.Background(), 3, 9, "ready", 42); !errors.Is(err, ErrInvalidResponse) {
 			t.Fatal(name, "accepted", err)
 		}
+	}
+	event = strings.Replace(original, `"type":"User"`, `"type":"Bot"`, 1)
+	if got, err := c.LabelEvent(context.Background(), 3, 9, "ready", 42); err != nil || got.ActorType != "Bot" {
+		t.Fatal("a Bot labeler's event not read with its type", got, err)
 	}
 }

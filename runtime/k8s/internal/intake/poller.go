@@ -296,10 +296,8 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 			if err != nil {
 				return result, scanFailure("record", err)
 			}
-			if auth.state == authorizationUnavailable {
-				result.AuthorizationUnavailable = append(result.AuthorizationUnavailable, AuthorizationUnavailable{Issue: snapshot.Issue.Number, Reason: auth.reason})
-			}
 			if outcome.skipped {
+				result.AuthorizationUnavailable = append(result.AuthorizationUnavailable, AuthorizationUnavailable{Issue: snapshot.Issue.Number, Reason: auth.reason})
 				skipped = append(skipped, snapshot.Issue.Number)
 				continue
 			}
@@ -454,11 +452,20 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, authorizati
 	}
 	var reads *authorshipReads
 	if source, ok := p.Source.(AuthorshipSource); ok && p.authorizationRequested(first, actor, event) {
-		read, err := readAuthorship(ctx, source, number, event, p.Config.TriggerLabel, actor.ID)
+		// A dispatched issue never enters the gate again (record returns
+		// at its dispatch key first), so its authorization is not read:
+		// no call is spent, and a failing read never counts it unavailable.
+		dispatched, err := p.dispatchedHead(ctx, first, actor, event)
 		if err != nil {
-			return Snapshot{}, none, scanFailure("snapshot-authorship", err)
+			return Snapshot{}, none, scanFailure("revision-lookup", err)
 		}
-		reads = &read
+		if !dispatched {
+			read, err := readAuthorship(ctx, source, number, event, p.Config.TriggerLabel, actor.ID)
+			if err != nil {
+				return Snapshot{}, none, scanFailure("snapshot-authorship", err)
+			}
+			reads = &read
+		}
 	}
 	last, err := p.Source.Issue(ctx, number)
 	if err != nil {
@@ -488,6 +495,29 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, authorizati
 		auth = p.decideAuthorization(*reads, last)
 	}
 	return snapshot, auth, nil
+}
+
+// dispatchedHead reports whether the issue's head is the dispatch key of the
+// eligible snapshot the first read shows (contentKey, under the current
+// configuration and authority revision): the issue was recorded for
+// dispatch with this content. The second read must equal the first, so the
+// snapshot record sees has the same key.
+func (p Poller) dispatchedHead(ctx context.Context, first forge.Issue, actor forge.Actor, event int64) (bool, error) {
+	policy, _, err := p.current()
+	if err != nil {
+		return false, err
+	}
+	s := Snapshot{Version: 1, Repository: p.Config.Repository, Issue: first, ConfigDigest: p.Config.Digest(), AuthorizedActor: actor, LabelEventID: event, Eligible: true, AuthorityRevision: policy.Revision()}
+	s.Revision = s.ContentRevision()
+	var head string
+	err = p.DB.Pool.QueryRowContext(ctx, `SELECT content_key FROM intake_heads WHERE repository=$1 AND issue_number=$2`, p.Config.Repository, first.Number).Scan(&head)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.New("intake head lookup failed")
+	}
+	return head == contentKey(s, false), nil
 }
 
 // recordOutcome is what record did with one snapshot: recorded a new

@@ -83,19 +83,36 @@ func TestAuthorizationDecidesWhichAdvisoryIsHeld(t *testing.T) {
 			}
 		})
 	}
+	// An allowlisted Bot applied the label (#1811 audit LOW-1): eligible,
+	// but it endorses nothing, so the advisory goes to generation.
+	bot := dispositionSetup(t, 379)
+	bot.advisory(379)
+	bot.lanes.labelType[379] = "Bot"
+	if result := bot.scan(t); result.Recorded != 1 || len(result.Holds) != 0 || len(result.AuthorizationUnavailable) != 0 {
+		t.Fatalf("a Bot labeler endorsed an advisory %+v", result)
+	}
 	f := dispositionSetup(t, 381)
 	if result := f.scan(t); result.Recorded != 1 || f.lanes.reads != 0 {
 		t.Fatalf("a body without a finding was read for authorship %+v reads=%d", result, f.lanes.reads)
 	}
 }
 
-// Revocation with the content unchanged (design v1.1, M2): the allowlist
-// loses the author, so the next scan releases an open row as unauthorized
-// and records the issue, and a terminal row's hold ends while the row stays
-// not-affected history. The configuration digest changed too: the head is
-// re-gated on the new configuration.
+// Revocation with the content unchanged (design v1.1, M2): the operator
+// removes the author's id from Config.AuthorizedActorIDs while the
+// labeler's id stays, so the issues stay eligible but are no longer
+// authorized. The configuration digest changes with the allowlist, so the
+// held heads are re-gated under it: the next scan releases the open row as
+// unauthorized and records the issue, and ends the terminal row's hold
+// while the row stays not-affected history (#1811 audit LOW-4).
 func TestAuthorizationRevocationReleasesTheIssue(t *testing.T) {
+	const author, labeler = 44, 42 // the lane source labels as 42
 	f := dispositionSetup(t, 382, 383)
+	f.poller.Config.AuthorizedActorIDs = []int64{labeler, author}
+	for _, n := range []int{382, 383} {
+		issue := f.lanes.issues[n]
+		issue.User = forge.Actor{ID: author, Login: "author"}
+		f.lanes.issues[n] = issue
+	}
 	// Both are released in one scan: neither waits for the other's lane.
 	f.poller.ConcurrentLanes = true
 	f.pendingAdvisory(t, 382)
@@ -105,8 +122,11 @@ func TestAuthorizationRevocationReleasesTheIssue(t *testing.T) {
 	if reason, _, _ := f.readinessHold(t, 383); reason != store.LaneHoldNotAffected {
 		t.Fatal("383 not terminally held", reason)
 	}
-	revoked := func(a *forge.Authorship) { a.Author = &forge.Account{Type: "User", DatabaseID: 44} }
-	f.lanes.authorship[382], f.lanes.authorship[383] = revoked, revoked
+	digest := f.poller.Config.Digest()
+	f.poller.Config.AuthorizedActorIDs = []int64{labeler}
+	if f.poller.Config.Digest() == digest {
+		t.Fatal("revoking the author left the configuration digest unchanged")
+	}
 	result := f.scan(t)
 	if state, _, release, _ := f.disposition(t, 382); state != store.DispositionToGeneration || release != store.ReleaseUnauthorized {
 		t.Fatal("open row not released as unauthorized", state, release)
@@ -216,8 +236,9 @@ func authorizationRateLimit(t *testing.T, read string) {
 }
 
 // A dispatched issue never re-enters the gate (design v1.2): after the gate
-// passed it and it was recorded for dispatch, a refused or unavailable
-// authorization neither holds it nor requests a row, and it is still
+// passed it and it was recorded for dispatch, its authorization is not read
+// again (#1811 audit LOW-2: no call, and a failing read is never counted
+// unavailable), it is neither held nor requested a row, and it is still
 // observed every scan.
 func TestAuthorizationNeverRegatesADispatchedIssue(t *testing.T) {
 	f := dispositionSetup(t, 388)
@@ -227,13 +248,20 @@ func TestAuthorizationNeverRegatesADispatchedIssue(t *testing.T) {
 		t.Fatalf("affected advisory not dispatched %+v", released)
 	}
 	_, revision, generation := f.head(t, 388)
+	var streaks AuthorizationStreaks
 	for name, change := range map[string]func(){
 		"refused":     func() { f.lanes.authorship[388] = func(a *forge.Authorship) { a.Author = &forge.Account{Type: "Bot"} } },
 		"unavailable": func() { f.lanes.authFail[388] = forge.ErrInvalidResponse },
 	} {
 		change()
-		before := f.observedAt(t, 388)
+		before, reads := f.observedAt(t, 388), f.lanes.reads
 		result := f.scan(t)
+		if f.lanes.reads != reads || len(result.AuthorizationUnavailable) != 0 {
+			t.Fatalf("%s: a dispatched issue's authorization was read or counted %+v", name, result)
+		}
+		if _, alerting := streaks.Observe(result, true); alerting != 0 || len(streaks.counts) != 0 {
+			t.Fatal(name, "a dispatched issue advanced the streak")
+		}
 		_, nowRevision, nowGeneration := f.head(t, 388)
 		if result.Recorded != 0 || len(result.Holds) != 0 || len(result.Dispositions) != 0 || nowRevision != revision || nowGeneration != generation {
 			t.Fatalf("%s: dispatched issue re-gated %+v", name, result)
@@ -243,6 +271,30 @@ func TestAuthorizationNeverRegatesADispatchedIssue(t *testing.T) {
 		}
 		if !f.observedAt(t, 388).After(before) {
 			t.Fatal(name, "dispatched issue not observed")
+		}
+	}
+	// record keeps the order itself, whatever authorization it is handed:
+	// a dispatched head returns at its dispatch key, observed, before any
+	// refused or unavailable authorization can hold, release or skip it.
+	ctx := context.Background()
+	f.due(t)
+	lease, err := f.poller.reserve(ctx, time.Now())
+	if err != nil || lease == nil {
+		t.Fatal("fixture lease unavailable")
+	}
+	snapshot, _, err := f.poller.snapshot(ctx, 388)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, auth := range []authorization{{state: authorizationRefused}, {state: authorizationUnavailable, reason: UnavailableAuthorship}} {
+		before := f.observedAt(t, 388)
+		outcome, err := f.poller.record(ctx, snapshot, auth, lease.token, time.Now())
+		_, nowRevision, nowGeneration := f.head(t, 388)
+		if err != nil || outcome.skipped || outcome.created || outcome.held != nil || outcome.disposition.released != "" || nowRevision != revision || nowGeneration != generation {
+			t.Fatalf("record re-gated a dispatched head under %+v: %+v %v", auth, outcome, err)
+		}
+		if !f.observedAt(t, 388).After(before) {
+			t.Fatal("record did not observe the dispatched head under", auth)
 		}
 	}
 }

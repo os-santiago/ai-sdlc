@@ -103,8 +103,9 @@ func allowedPerson(c Config, a *forge.Account) bool {
 //
 //   - the author is an allowlisted User, the same account as the REST
 //     author (user.id);
-//   - the authorizing label was applied by a non-ghost account (eligibility
-//     already requires it allowlisted);
+//   - the authorizing label was applied by a User account that is not the
+//     ghost (eligibility already requires it allowlisted): an allowlisted
+//     bot that labels automatically endorses nothing;
 //   - when the body was ever edited (lastEditedAt set), the label is
 //     strictly newer than the last edit, and the last editor is an
 //     allowlisted User. GitHub timestamps have one-second resolution, so a
@@ -118,7 +119,7 @@ func authorize(c Config, f authorizationFacts) authorizationState {
 	switch {
 	case !allowedPerson(c, a.Author) || a.Author.DatabaseID != f.Issue.User.ID:
 		return authorizationRefused
-	case f.Label.Actor.ID == ghostDatabaseID:
+	case f.Label.ActorType != "User" || f.Label.Actor.ID == ghostDatabaseID:
 		return authorizationRefused
 	case a.LastEditedAt != nil && (!f.Label.CreatedAt.After(*a.LastEditedAt) || !allowedPerson(c, a.Editor)):
 		return authorizationRefused

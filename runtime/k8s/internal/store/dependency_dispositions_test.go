@@ -595,4 +595,15 @@ func TestDispositionUnauthorizedRelease(t *testing.T) {
 	if _, err := f.admin.Pool.Exec(`UPDATE dependency_dispositions SET state='superseded',release_reason='unauthorized',finished_at=clock_timestamp() WHERE repository=$1 AND issue_number=2`, f.repository); err == nil {
 		t.Fatal("a superseded row took the unauthorized reason")
 	}
+	// The re-added to-generation check refuses, by value, every reason
+	// outside its list (#1811 audit LOW-4, S3): the superseded reasons.
+	for _, reason := range []string{SupersededRevision, SupersededAdmission, SupersededNotRenewed} {
+		_, err := f.admin.Pool.Exec(`UPDATE dependency_dispositions SET state='to-generation',release_reason=$2,finished_at=clock_timestamp() WHERE repository=$1 AND issue_number=2`, f.repository, reason)
+		if err == nil || !strings.Contains(err.Error(), "dependency_dispositions_to_generation_reason") {
+			t.Fatal("the to-generation check admitted", reason, err)
+		}
+	}
+	if state, release := f.dispositionState(2); state != DispositionPending || release != "" {
+		t.Fatal("a refused release changed the row", state, release)
+	}
 }

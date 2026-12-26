@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -82,6 +83,24 @@ func rateLimitedStatus(status int, header http.Header) bool {
 	return status == http.StatusTooManyRequests || (status == http.StatusForbidden && (header.Get("X-RateLimit-Remaining") == "0" || header.Get("Retry-After") != ""))
 }
 
+// secondaryLimitMessage is the documented message of GitHub's secondary
+// rate limit ("You have exceeded a secondary rate limit"), which a 403 may
+// carry without Retry-After.
+const secondaryLimitMessage = "secondary rate limit"
+
+// refusal is the APIError of a non-200 answer. A 403 without rate-limit
+// headers is a rate limit only when its body (at most 4 KiB read, never
+// kept) names the secondary rate limit; it then waits at least the
+// one-minute floor.
+func refusal(response *http.Response, now time.Time) *APIError {
+	limited := rateLimitedStatus(response.StatusCode, response.Header)
+	if !limited && response.StatusCode == http.StatusForbidden {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		limited = strings.Contains(strings.ToLower(string(body)), secondaryLimitMessage)
+	}
+	return &APIError{Status: response.StatusCode, RetryAfter: rateLimitDelay(response.Header, now), RateLimited: limited}
+}
+
 // clock is the client's time source for rate-limit resets (tests fix it).
 func (c *Client) clock() time.Time {
 	if c.now != nil {
@@ -90,13 +109,22 @@ func (c *Client) clock() time.Time {
 	return time.Now()
 }
 
+// accountTypes are the REST account types GitHub reports for an actor; any
+// other value (or none) is an invalid response.
+var accountTypes = []string{"User", "Bot", "Organization", "Mannequin"}
+
 // LabelEvent reads one issue event by id, the authorizing labeled event the
-// snapshot's LabelActor returned, for its created_at. It must be that event:
-// the same id, a labeled event of label on issue number by actor; anything
-// else is an invalid response.
+// snapshot's LabelActor returned, for its created_at and its labeler's
+// account type. It must be that event: the same id, a labeled event of label
+// on issue number by actor, with a known actor type; anything else is an
+// invalid response.
 func (c *Client) LabelEvent(ctx context.Context, number int, id int64, label string, actor int64) (LabelEvent, error) {
 	if number < 1 || id < 1 || label == "" || len(label) > 100 || actor < 1 {
 		return LabelEvent{}, errors.New("invalid label event lookup")
+	}
+	var raw json.RawMessage
+	if err := c.get(ctx, "/issues/events/"+strconv.FormatInt(id, 10), nil, &raw); err != nil {
+		return LabelEvent{}, err
 	}
 	var event struct {
 		LabelEvent
@@ -104,12 +132,19 @@ func (c *Client) LabelEvent(ctx context.Context, number int, id int64, label str
 			Number int `json:"number"`
 		} `json:"issue"`
 	}
-	if err := c.get(ctx, "/issues/events/"+strconv.FormatInt(id, 10), nil, &event); err != nil {
-		return LabelEvent{}, err
+	var typed struct {
+		Actor *struct {
+			Type string `json:"type"`
+		} `json:"actor"`
 	}
-	if event.ID != id || event.Event != "labeled" || event.Label.Name != label || event.Actor.ID != actor || event.Issue == nil || event.Issue.Number != number || event.CreatedAt.IsZero() {
+	if json.Unmarshal(raw, &event) != nil || json.Unmarshal(raw, &typed) != nil {
+		return LabelEvent{}, ErrInvalidResponse
+	}
+	if event.ID != id || event.Event != "labeled" || event.Label.Name != label || event.Actor.ID != actor || event.Issue == nil || event.Issue.Number != number || event.CreatedAt.IsZero() ||
+		typed.Actor == nil || !slices.Contains(accountTypes, typed.Actor.Type) {
 		return LabelEvent{}, classify("label event identity mismatch", ErrInvalidResponse)
 	}
+	event.ActorType = typed.Actor.Type
 	return event.LabelEvent, nil
 }
 
@@ -198,7 +233,7 @@ func (c *Client) post(ctx context.Context, path string, body []byte, limit int64
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, &APIError{Status: response.StatusCode, RetryAfter: rateLimitDelay(response.Header, c.clock()), RateLimited: rateLimitedStatus(response.StatusCode, response.Header)}
+		return nil, refusal(response, c.clock())
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {

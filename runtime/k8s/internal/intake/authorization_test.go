@@ -18,7 +18,7 @@ func TestAuthorizationRule(t *testing.T) {
 	facts := func(edit func(*authorizationFacts)) authorizationFacts {
 		f := authorizationFacts{
 			Issue:      forge.Issue{ID: 7, Number: 3, User: forge.Actor{ID: 42, Login: "author"}},
-			Label:      forge.LabelEvent{ID: 9, Event: "labeled", Actor: forge.Actor{ID: 43}, CreatedAt: edited.Add(time.Second)},
+			Label:      forge.LabelEvent{ID: 9, Event: "labeled", Actor: forge.Actor{ID: 43}, ActorType: "User", CreatedAt: edited.Add(time.Second)},
 			Authorship: forge.Authorship{Number: 3, DatabaseID: 7, Author: user(42)},
 		}
 		if edit != nil {
@@ -48,6 +48,8 @@ func TestAuthorizationRule(t *testing.T) {
 		}, authorizationRefused},
 		{"GraphQL author differs from REST", func(f *authorizationFacts) { f.Authorship.Author = user(43) }, authorizationRefused},
 		{"ghost labeler, configured", func(f *authorizationFacts) { f.Label.Actor.ID = ghostDatabaseID }, authorizationRefused},
+		{"allowlisted Bot labeler", func(f *authorizationFacts) { f.Label.ActorType = "Bot" }, authorizationRefused},
+		{"allowlisted Organization labeler", func(f *authorizationFacts) { f.Label.ActorType = "Organization" }, authorizationRefused},
 		{"edited by an allowlisted user before the label", func(f *authorizationFacts) { f.Authorship.LastEditedAt = at(edited); f.Authorship.Editor = user(43) }, authorizationGranted},
 		{"edited in the same second as the label", func(f *authorizationFacts) {
 			f.Authorship.LastEditedAt = at(edited)
@@ -84,7 +86,7 @@ func TestAuthorizationIsBoundToTheSnapshot(t *testing.T) {
 	updated := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	issue := forge.Issue{ID: 7, Number: 3, Body: "body\r\n", UpdatedAt: updated, User: forge.Actor{ID: 42, Login: "author"}}
 	good := authorshipReads{
-		label:      forge.LabelEvent{ID: 9, Actor: forge.Actor{ID: 42}, CreatedAt: updated},
+		label:      forge.LabelEvent{ID: 9, Actor: forge.Actor{ID: 42}, ActorType: "User", CreatedAt: updated},
 		authorship: forge.Authorship{Number: 3, DatabaseID: 7, Body: "body\r\n", UpdatedAt: updated, Author: &forge.Account{Type: "User", DatabaseID: 42}},
 	}
 	if got := p.decideAuthorization(good, issue); got != (authorization{state: authorizationGranted}) {
@@ -139,5 +141,22 @@ func TestAuthorizationStreaks(t *testing.T) {
 		if alerts, _ := s.Observe(unavailable, true); len(alerts) != 0 {
 			t.Fatal("the streak did not start again from 0")
 		}
+	}
+}
+
+// The allowlist is part of the configuration digest (design v1.1, M2 ii;
+// #1811 audit LOW-4, D1): removing one id alone changes it, so every
+// held issue is re-gated under the new allowlist.
+func TestConfigDigestBindsTheAllowlist(t *testing.T) {
+	a, b := config(), config()
+	a.AuthorizedActorIDs = []int64{42, 44}
+	b.AuthorizedActorIDs = []int64{42}
+	if a.Digest() == b.Digest() {
+		t.Fatal("the allowlist is not in the configuration digest")
+	}
+	c := config()
+	c.AuthorizedActorIDs = []int64{42, 44}
+	if a.Digest() != c.Digest() {
+		t.Fatal("equal configurations digest differently")
 	}
 }
