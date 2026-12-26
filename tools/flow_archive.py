@@ -39,16 +39,21 @@ import calendar
 import contextlib
 import datetime as dt
 import hashlib
+import http.client
 import json
 import math
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
+import socket
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -395,8 +400,9 @@ def open_db(path, create, readonly=False):
 
     The parent directory must not be world-writable (a missing one is created
     0700 when create is set). Without create, the file must already be an
-    archive of this schema, checked before anything else is set; readonly
-    opens it read-only (report, export).
+    archive of this schema, and so must any non-empty file with create,
+    checked read-only before anything else is set; readonly opens it
+    read-only (report, export).
     """
     path = Path(path)
     parent = path.parent if str(path.parent) else Path('.')
@@ -412,11 +418,12 @@ def open_db(path, create, readonly=False):
         finally:
             os.close(fd)
     _check_file(path)
-    if not create:
-        # Commands that do not collect (materialize, report, export) never
-        # create or change the schema or the journal mode: a file that is not
-        # an archive of this schema is refused before any setting is made,
-        # and report and export leave the file untouched.
+    if not create or os.path.getsize(path) > 0:
+        # Only collect creates the schema, and only in an empty file. Any
+        # other file must already be an archive of this schema, checked
+        # read-only before any setting (such as the journal mode) is made,
+        # so a foreign or older database is refused untouched; report and
+        # export then keep to a read-only connection.
         uri = 'file:%s?mode=ro' % urllib.parse.quote(os.path.abspath(path))
         probe = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=10)
         try:
@@ -510,6 +517,54 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise Refusal('url-redirect', 'the flow console answered %d; redirects are not followed' % code)
 
 
+class _Watchdog:
+    """Shuts down every socket it tracks once fired, which ends any receive in progress."""
+
+    def __init__(self):
+        self.fired = False
+        self._sockets = []
+        self._lock = threading.Lock()
+
+    def track(self, sock):
+        with self._lock:
+            self._sockets.append(sock)
+            fired = self.fired
+        if fired:
+            self._shutdown(sock)
+
+    def fire(self):
+        with self._lock:
+            self.fired = True
+            sockets = list(self._sockets)
+        for sock in sockets:
+            self._shutdown(sock)
+
+    @staticmethod
+    def _shutdown(sock):
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+
+def _watched_opener(watchdog):
+    """An opener without proxies or redirects whose connections the watchdog can end."""
+    def watched(base):
+        class Connection(base):
+            def connect(self):
+                super().connect()
+                watchdog.track(self.sock)
+        return Connection
+
+    class Http(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(watched(http.client.HTTPConnection), req)
+
+    class Https(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(watched(http.client.HTTPSConnection), req, context=self._context)
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), Http(), Https())
+
+
 def check_url(url):
     """The base address of a port-forwarded flow console: http(s), a host, no credentials, query or fragment."""
     try:
@@ -530,11 +585,30 @@ def fetch_snapshot(url, max_bytes, timeout, max_pages, opener=None, clock=time.m
     """Read every /api/snapshot page of a flow console: (lines, gap, sha256, bytes).
 
     Bounded: the cumulative bytes, the number of pages and an overall deadline
-    of timeout seconds (each read also times out). No redirect is followed and
-    no proxy is used.
+    of timeout seconds. With the default opener a watchdog shuts the
+    connection down at the deadline, so neither trickled headers nor a
+    receive started just before it can outlast it. No redirect is followed
+    and no proxy is used.
     """
     base = check_url(url)
-    opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    watchdog = None
+    if opener is None:
+        watchdog = _Watchdog()
+        opener = _watched_opener(watchdog)
+        timer = threading.Timer(timeout, watchdog.fire)
+        timer.daemon = True
+        timer.start()
+    try:
+        return _fetch_pages(base, opener, max_bytes, timeout, max_pages, clock, watchdog)
+    finally:
+        if watchdog is not None:
+            timer.cancel()
+
+
+def _fetch_pages(base, opener, max_bytes, timeout, max_pages, clock, watchdog):
+    def timed_out():
+        return clock() > deadline or (watchdog is not None and watchdog.fired)
+
     deadline = clock() + timeout
     digest, total, lines, gap, since = hashlib.sha256(), 0, [], False, None
     for _ in range(max_pages):
@@ -554,7 +628,7 @@ def fetch_snapshot(url, max_bytes, timeout, max_pages, opener=None, clock=time.m
                     raise Refusal('url-redirect')
                 body = bytearray()
                 while True:
-                    if clock() > deadline:
+                    if timed_out():
                         raise Refusal('url-timeout')
                     # read1 returns what one receive brings, so the deadline is
                     # checked between receives even when bytes trickle in.
@@ -564,12 +638,18 @@ def fetch_snapshot(url, max_bytes, timeout, max_pages, opener=None, clock=time.m
                     body += chunk
                     if total + len(body) > max_bytes:
                         raise Refusal('input-too-large', 'over %d bytes' % max_bytes)
+                if timed_out():
+                    raise Refusal('url-timeout')
         except Refusal:
             raise
         except urllib.error.HTTPError as error:
             error.close()
+            if timed_out():
+                raise Refusal('url-timeout') from None
             raise Refusal('url-status', str(error.code)) from None
-        except (urllib.error.URLError, OSError, ValueError) as error:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
+            if timed_out():
+                raise Refusal('url-timeout') from None
             raise Refusal('url-unreachable', type(error).__name__) from None
         total += len(body)
         digest.update(bytes(body))
@@ -773,38 +853,51 @@ def replay(lines, read_at, flow_console=None, timeout=900, max_output=256 << 20)
         argv = command + ['-fixture', path, '-fixture-documents']
         if read_at:
             argv += ['-fixture-now', read_at]
-        stdout_path, stderr_path = os.path.join(directory, 'stdout'), os.path.join(directory, 'stderr')
-        with open(stdout_path, 'xb') as out, open(stderr_path, 'xb') as err:
-            try:
-                process = subprocess.Popen(argv, cwd=cwd, env=_replay_env(), stdin=subprocess.DEVNULL, stdout=out,
-                                           stderr=err)
-            except FileNotFoundError:
-                raise Refusal('replay-unavailable', 'flow console replay command not found (Go toolchain or '
-                                                    '--flow-console)') from None
-            # Both outputs go to private files whose size is watched while the
-            # replay runs, so neither can grow past the bound.
-            deadline = time.monotonic() + timeout
-            try:
-                while True:
-                    try:
-                        process.wait(0.05)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
-                    if os.path.getsize(stdout_path) > max_output or os.path.getsize(stderr_path) > max_output:
-                        raise Refusal('replay-output-too-large')
-                    if time.monotonic() > deadline:
+        try:
+            process = subprocess.Popen(argv, cwd=cwd, env=_replay_env(), stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        except FileNotFoundError:
+            raise Refusal('replay-unavailable', 'flow console replay command not found (Go toolchain or '
+                                                '--flow-console)') from None
+        # Both outputs are read from pipes while the replay runs. A full pipe
+        # stops the writer, so neither output can grow past the bound, and
+        # the process is killed as soon as one does or the deadline passes.
+        deadline = time.monotonic() + timeout
+        out_fd, err_fd = process.stdout.fileno(), process.stderr.fileno()
+        outputs = {out_fd: bytearray(), err_fd: bytearray()}
+        finished = False
+        try:
+            with selectors.DefaultSelector() as selector:
+                for fd in outputs:
+                    selector.register(fd, selectors.EVENT_READ)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         raise Refusal('replay-timeout')
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
-        if os.path.getsize(stdout_path) > max_output or os.path.getsize(stderr_path) > max_output:
-            raise Refusal('replay-output-too-large')
-        with open(stdout_path, 'rb') as out:
-            stdout = out.read()
-        with open(stderr_path, 'rb') as err:
-            stderr = err.read()
+                    for key, _ in selector.select(remaining):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            selector.unregister(key.fd)
+                            continue
+                        outputs[key.fd] += chunk
+                        if len(outputs[key.fd]) > max_output:
+                            raise Refusal('replay-output-too-large')
+            try:
+                process.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise Refusal('replay-timeout') from None
+            finished = True
+        finally:
+            if not finished:
+                # The replay runs in its own session: `go run` starts the
+                # console as a child, so the whole group is stopped, not only
+                # go. The group is the one this call started.
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            process.stdout.close()
+            process.stderr.close()
+        stdout, stderr = bytes(outputs[out_fd]), bytes(outputs[err_fd])
     if process.returncode != 0:
         tail = stderr.decode('utf-8', 'replace').strip().splitlines()[-1:] or ['']
         raise Refusal('replay-failed', tail[0][:200])

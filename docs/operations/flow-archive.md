@@ -129,7 +129,9 @@ The fetch has these limits:
   fragment;
 - no redirect is followed, to any host;
 - proxy environment variables are ignored;
-- `--timeout` (default 60 s) bounds the whole collection;
+- `--timeout` (default 60 s) bounds the whole collection: at the deadline
+  the connection is shut down, so slow headers or a stalled read cannot
+  outlast it;
 - `--max-bytes` bounds the total size and `--max-pages` (default 200) the
   number of pages.
 
@@ -165,9 +167,11 @@ By default the replay runs `go run ./components/flow-console/cmd` from this
 checkout, which needs the Go toolchain. `--flow-console PATH` uses a binary
 you have already built, for example with
 `(cd runtime/k8s && go build -o ~/bin/flow-console ./components/flow-console/cmd)`,
-written outside the repository. Both outputs of the replay are written to
-private files whose size is bounded while it runs (256 MiB), and
-`--timeout` (default 900 s) bounds each replay.
+written outside the repository. Both outputs of the replay are read from
+pipes while it runs, so neither can grow past its bound (256 MiB), and
+`--timeout` (default 900 s) bounds each replay. A replay that passes either
+bound is stopped with its whole process group, including the console that
+`go run` starts.
 
 An installation larger than one console window (50,000 events or 1,000 flows)
 is replayed in lane-disjoint chunks, all read at the same time. The replay's
@@ -244,9 +248,10 @@ cases:
 - the file has any group or other permission bit;
 - the parent directory is world-writable.
 
-`materialize`, `report` and `export` never create or change the schema or
-the journal mode. A file that is not a flow archive is refused
-(`database-schema`) through a read-only check, before any setting is made.
+Only `collect` creates the schema, and only in a new or empty file. Any
+other file must already be a flow archive of this schema: otherwise it is
+refused (`database-schema`) through a read-only check, before any setting
+such as the journal mode is made, whatever the command.
 `report` and `export` open the archive read-only, so they can run on a
 backup copy.
 

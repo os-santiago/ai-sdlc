@@ -521,9 +521,9 @@ class StorageTests(Archive):
         other.close()
         os.chmod(foreign, 0o600)
         before = Path(foreign).read_bytes()
-        for readonly in (False, True):
-            with self.subTest(readonly=readonly), self.assertRaises(fa.Refusal) as refused:
-                fa.open_db(foreign, create=False, readonly=readonly)
+        for create, readonly in ((False, False), (False, True), (True, False)):
+            with self.subTest(create=create, readonly=readonly), self.assertRaises(fa.Refusal) as refused:
+                fa.open_db(foreign, create=create, readonly=readonly)
             self.assertEqual(refused.exception.reason, 'database-schema')
         self.assertEqual(Path(foreign).read_bytes(), before)
         check = sqlite3.connect(foreign)
@@ -537,6 +537,13 @@ class StorageTests(Archive):
         reader.close()
         self.conn = fa.open_db(self.path, create=False)
         self.addCleanup(self.conn.close)
+        # Twin: collect opens an existing archive, and creates the schema in
+        # an empty file.
+        fa.open_db(self.path, create=True).close()
+        empty = os.path.join(self.directory, 'empty.db')
+        os.close(os.open(empty, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        fa.open_db(empty, create=True).close()
+        fa.open_db(empty, create=False).close()
 
     def test_events_and_ingests_are_append_only(self):
         self.ingest('one', [line(BASE)])
@@ -724,6 +731,78 @@ class UrlTests(Archive):
         with self.assertRaises(fa.Refusal) as refused:
             fa.fetch_snapshot(url, 1 << 20, 30, 10)
         self.assertEqual(refused.exception.reason, 'snapshot-malformed')
+
+    def slow_socket(self, script):
+        """A raw TCP console that plays script(connection) on each connection, in a thread."""
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(4)
+        listener.settimeout(0.1)
+        stop = threading.Event()
+
+        def run():
+            while not stop.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                connection.settimeout(None)
+                with connection:
+                    with contextlib.suppress(OSError):
+                        script(connection, stop)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(listener.close)
+        self.addCleanup(stop.set)
+        return 'http://127.0.0.1:%d' % listener.getsockname()[1]
+
+    def test_the_deadline_holds_on_a_real_socket(self):
+        def trickle_headers(connection, stop):
+            connection.recv(65536)
+            connection.sendall(b'HTTP/1.1 200 OK\r\nX-Slow: ')
+            while not stop.wait(0.05):
+                connection.sendall(b'a')
+
+        def headers_then_silence(connection, stop):
+            connection.recv(65536)
+            stop.wait(0.9)
+            connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{')
+            stop.wait(30)
+
+        for name, script in (('trickled headers', trickle_headers), ('silence after headers', headers_then_silence)):
+            with self.subTest(name):
+                url = self.slow_socket(script)
+                outcome = []
+
+                def fetch():
+                    try:
+                        fa.fetch_snapshot(url, 1 << 20, 1.0, 10)
+                    except fa.Refusal as refused:
+                        outcome.append(refused.reason)
+
+                started = time.monotonic()
+                worker = threading.Thread(target=fetch, daemon=True)
+                worker.start()
+                worker.join(5)
+                # Each receive alone would wait up to the timeout again, and
+                # trickled headers would never end.
+                self.assertFalse(worker.is_alive(), 'the fetch outlasted its deadline')
+                self.assertEqual(outcome, ['url-timeout'])
+                self.assertLess(time.monotonic() - started, 1.5)
+        # Twin: a prompt answer on a real socket is read whole.
+        doc = json.dumps({'version': 'ai-sdlc.flow-snapshot/v2', 'cursor': 0, 'next': 0, 'more': False,
+                          'status': {}, 'events': []}).encode()
+
+        def prompt(connection, stop):
+            connection.recv(65536)
+            connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s'
+                               % (len(doc), doc))
+
+        self.assertEqual(fa.fetch_snapshot(self.slow_socket(prompt), 1 << 20, 1.0, 10)[0], [])
 
     def test_the_deadline_holds_while_bytes_trickle_in(self):
         body = json.dumps({'version': 'ai-sdlc.flow-snapshot/v2', 'cursor': 0, 'next': 0, 'more': False,
@@ -973,6 +1052,22 @@ class CanonicalOutcomeTests(Archive):
                 fa.replay([line(BASE).decode()], None, flow_console=writer, timeout=20, max_output=1 << 20)
             self.assertEqual(refused.exception.reason, 'replay-output-too-large', stream)
             self.assertLess(time.monotonic() - started, 15)
+        # A writer that floods and exits at once is refused from the pipe too.
+        flood = self.script('flood', 'sys.stdout.write("x" * (8 << 20))')
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.replay([line(BASE).decode()], None, flow_console=flood, timeout=20, max_output=1 << 20)
+        self.assertEqual(refused.exception.reason, 'replay-output-too-large')
+        # A child left behind holding the outputs (as `go run` leaves the
+        # console) is stopped with its group at the deadline.
+        pidfile = os.path.join(self.directory, 'child.pid')
+        orphan = self.script('orphan', 'import subprocess\np = subprocess.Popen([sys.executable, "-c", '
+                                       '"import time; time.sleep(60)"])\nopen(%r, "w").write(str(p.pid))' % pidfile)
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.replay([line(BASE).decode()], None, flow_console=orphan, timeout=1)
+        self.assertEqual(refused.exception.reason, 'replay-timeout')
+        with open(pidfile) as f:
+            child = int(f.read())
+        self.assertTrue(gone(child), 'the replay left its child running')
         stuck = self.script('stuck', 'time.sleep(60)')
         with self.assertRaises(fa.Refusal) as refused:
             fa.replay([line(BASE).decode()], None, flow_console=stuck, timeout=0.5)
@@ -1299,6 +1394,26 @@ class DecodeOracleTests(unittest.TestCase):
 
 
 import unittest.mock  # noqa: E402
+
+
+def gone(pid, wait=5.0):
+    """Whether pid ended (or is a zombie awaiting its reaper) within wait seconds."""
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        if os.path.isdir('/proc'):
+            try:
+                with open('/proc/%d/stat' % pid) as f:
+                    if f.read().rsplit(')', 1)[1].split()[0] in ('Z', 'X'):
+                        return True
+            except FileNotFoundError:
+                return True
+        else:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+        time.sleep(0.05)
+    return False
 import urllib.parse  # noqa: E402
 
 if __name__ == '__main__':
