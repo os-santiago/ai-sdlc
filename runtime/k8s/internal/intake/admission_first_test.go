@@ -188,7 +188,7 @@ func TestUndecidedAdmissionOnlyRevisionIsRecordedForDispatchWhenTheLaneFrees(t *
 // key differs from the dispatchable one only by the mark, so the
 // dispatchable key is unchanged by the upgrade.
 func TestAdmissionOnlySnapshotIsEligibleAndKeyedApart(t *testing.T) {
-	snapshot, err := Poller{Config: config(), Source: fakeSource()}.snapshot(context.Background(), 3)
+	snapshot, _, err := Poller{Config: config(), Source: fakeSource()}.snapshot(context.Background(), 3)
 	if err != nil {
 		t.Fatal(err)
 	}

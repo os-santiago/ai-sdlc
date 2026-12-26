@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -376,9 +377,11 @@ func AdmissionRefused(ctx context.Context, tx *sql.Tx, repository string, issue 
 
 // ReleaseStaleHolds ends the holds of the repository that a complete scan
 // started at since did not renew: the issue was closed, lost its label or
-// its authorization while held. It returns how many holds remain.
-func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since time.Time) (int, error) {
-	if db == nil || !laneRepository.MatchString(repository) || since.IsZero() {
+// its authorization while held. The holds of the issues in except (the scan
+// skipped them: their authorization was unavailable) stay. It returns how
+// many holds remain.
+func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since time.Time, except []int) (int, error) {
+	if db == nil || !laneRepository.MatchString(repository) || since.IsZero() || !validIssues(except) {
 		return 0, ErrLaneCheck
 	}
 	var held int
@@ -386,7 +389,7 @@ func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since tim
 		if err := AssertComponent(ctx, tx, "intake"); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL AND observed_at<$2`, repository, since); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL AND observed_at<$2 AND issue_number <> ALL($3::integer[])`, repository, since, issueArray(except)); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(ctx, `SELECT count(*) FROM intake_lane_holds WHERE repository=$1 AND released_at IS NULL`, repository).Scan(&held)
@@ -400,20 +403,46 @@ func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since tim
 // ReleaseRepositoryHolds ends every active lane hold (repository-busy) of
 // the repository. The intake calls it after a complete scan with concurrent
 // lanes on, so holds recorded before the option was set do not stay active.
-// Readiness holds (migration 0078) are not lane holds and stay.
-func ReleaseRepositoryHolds(ctx context.Context, db *DB, repository string) error {
-	if db == nil || !laneRepository.MatchString(repository) {
+// Readiness holds (migration 0078) are not lane holds and stay, and so do
+// the holds of the issues in except (the scan skipped them).
+func ReleaseRepositoryHolds(ctx context.Context, db *DB, repository string, except []int) error {
+	if db == nil || !laneRepository.MatchString(repository) || !validIssues(except) {
 		return ErrLaneCheck
 	}
 	err := db.WithTx(ctx, func(tx *sql.Tx) error {
 		if err := AssertComponent(ctx, tx, "intake"); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL AND reason='`+LaneHoldReason+`'`, repository)
+		_, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL AND reason='`+LaneHoldReason+`' AND issue_number <> ALL($2::integer[])`, repository, issueArray(except))
 		return err
 	})
 	if err != nil {
 		return ErrLaneCheck
 	}
 	return nil
+}
+
+// validIssues reports whether every issue number of a sweep's except list
+// is positive, and the list is bounded (one scan reads at most 100 pages of
+// 100 issues).
+func validIssues(issues []int) bool {
+	if len(issues) > 10000 {
+		return false
+	}
+	for _, n := range issues {
+		if n < 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// issueArray is a sweep's except list as a PostgreSQL integer array
+// literal ("{}" when empty, so the sweep behaves as without one).
+func issueArray(issues []int) string {
+	parts := make([]string, len(issues))
+	for i, n := range issues {
+		parts[i] = strconv.Itoa(n)
+	}
+	return "{" + strings.Join(parts, ",") + "}"
 }
