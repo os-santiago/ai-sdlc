@@ -488,7 +488,7 @@ def pre_disconnect_revision(history, values_of):
     return revisions[index]
 
 
-def render_pin(adapter, plan_):
+def render_pin(adapter, plan_, upto=None):
     """The runtime is pinned to the live release (v4 2.5, v5 N-a/N-b), or
     runtime-differs / runtime-unverifiable naming what differs: the live
     images are the lock's; installer.chartTreeSHA, when the release records
@@ -519,7 +519,13 @@ def render_pin(adapter, plan_):
             if number not in cache:
                 cache[number] = revision_values(adapter, number)
             return cache[number]
-        before = pre_disconnect_revision(history, values_of)
+        # A resumed (or recovered) connect's own upgrades come after the
+        # planned revision (upto), or after the last unbound one: the
+        # disconnect is looked up before them.
+        if upto is None:
+            unbound = [number for number, _ in history if (values_of(number).get('runtime') or {}).get('unbound') is True]
+            upto = unbound[-1] if unbound else 0
+        before = pre_disconnect_revision([item for item in history if item[0] <= upto], values_of)
         if before is None:
             raise ConnectRefused(RUNTIME_UNVERIFIABLE, 'The revision before the disconnect is not in the release history '
                                  '(pruned past --history-max?); see ' + MANUAL)
@@ -807,7 +813,11 @@ def plan(adapter, target=None, manifest_path=None, restore=False):
         if target.lower() == home.lower() and home_recorded(adapter, home, uid):
             raise ConnectRefused(HOME_RECORDED, 'The home binding of ' + home + ' is recorded: return to it with '
                                  './install.sh repository connect --restore, then ./install.sh repository rotate --restore')
-    allowlist, entry = rotation.planned_allowlist(adapter, uid, target, home)
+    allowlist, granting = rotation.planned_allowlist(adapter, uid, target, home)
+    # The store reads the head entry of every target, built-in ones too
+    # (ConnectRepository): the plan admits and pins by the same entry. A
+    # delivery grant stays the rotation's (none for a built-in target).
+    entry = rotation.allowlist_entry(allowlist, target)
     if entry is None and not restore:
         if not rotation.built_in(target, home) or target.lower() == home.lower():
             raise rotation.AllowlistRefused(rotation.NOT_ALLOWLISTED, 'Target ' + target + ' is outside the allowlist; add '
@@ -832,7 +842,8 @@ def plan(adapter, target=None, manifest_path=None, restore=False):
             except ValueError as error:
                 raise Refused(str(error)) from None
             variant_from = Path(manifest_path).resolve()
-        if not rotation.allowed(target, home, allowlist, rotation.manifest_digest(manifest)) and entry is not None:
+        pin_ = restore_pin(manifest, entry) if restore else rotation.manifest_digest(manifest)
+        if entry is not None and entry['manifestSHA256'] != pin_:
             raise rotation.AllowlistRefused(rotation.ALLOWLIST_MANIFEST_DIFFERS, 'The project manifest of ' + target
                                             + ' is not the one its allowlist entry pins')
         if len(json.dumps(manifest, sort_keys=True, indent=2).encode()) + 65 > project_install.MAX_BYTES:
@@ -841,14 +852,14 @@ def plan(adapter, target=None, manifest_path=None, restore=False):
         if reader is not None and reader != target:
             raise Refused('The source read credential Secret ' + rotation.SOURCE_READER + ' belongs to another repository')
         grant = None
-        if target != home and entry is not None and entry.get('delivery') is not None:
-            if entry['delivery'].get('environment') == parked['policy'].get('environment'):
-                grant = entry['delivery']
+        if target != home and granting is not None and granting.get('delivery') is not None:
+            if granting['delivery'].get('environment') == parked['policy'].get('environment'):
+                grant = granting['delivery']
         account = rotation.check_account(adapter, uid, target, source)
         document, variant = adapter.variant(target, variant_from, home,
                                             **({'delivery_grant': grant} if grant is not None else {}))
     delivered = any(variant.options.get(flag) not in (None, False) for flag in rotation.install_rotation.DELIVERY_FLAGS)
-    delivery_grant = rotation.planned_delivery_grant(entry if target != home else None, grant, delivered, manifest)
+    delivery_grant = rotation.planned_delivery_grant(granting if target != home else None, grant, delivered, manifest)
     if target != home and delivered and (delivery_grant is None or delivery_grant['state'] != 'kept'):
         raise Refused('Delivery settings never cross repositories without a matching allowlist delivery grant')
     if delivery_grant is not None and delivery_grant['state'] == 'kept':
@@ -865,7 +876,7 @@ def plan(adapter, target=None, manifest_path=None, restore=False):
                         'projectSHA256': parked['policy'].get('projectSHA256', '')},
              'unboundRow': {key: row.get(key) for key in ('authorityRevision', 'projectSHA256', 'intakeDigest', 'actor',
                                                            'reason')},
-             'manifest': {'path': manifest_file, 'sha256': rotation.manifest_digest(manifest)},
+             'manifest': {'path': manifest_file, 'sha256': rotation.manifest_digest(manifest), 'pin': pin_},
              'ruleset': ({'action': 'adopt', 'id': ruleset} if ruleset else {'action': 'create'})
              if rotation._merge(variant.options) else {'action': 'none'},
              'account': account,
@@ -884,6 +895,25 @@ def plan(adapter, target=None, manifest_path=None, restore=False):
     return plan_
 
 
+def restore_pin(manifest, entry):
+    """The reviewed-manifest digest a restore presents to the allowlist
+    (store ConnectRequest.ManifestSHA256): an entry pins the manifest as
+    reviewed, before phase 0 filled its merge rule, so the parked (filled)
+    manifest is also tried with the placeholder rule (1). Without an entry,
+    the parked manifest's own digest."""
+    candidates = [rotation.manifest_digest(manifest)]
+    merge = manifest.get('merge') if isinstance(manifest, dict) else None
+    if isinstance(merge, dict) and merge.get('rulesetID') not in (None, 1):
+        candidates.append(rotation.manifest_digest(dict(manifest, merge=dict(merge, rulesetID=1))))
+    if entry is None:
+        return candidates[0]
+    for candidate in candidates:
+        if candidate == entry['manifestSHA256']:
+            return candidate
+    raise rotation.AllowlistRefused(rotation.ALLOWLIST_MANIFEST_DIFFERS, 'The parked project manifest of '
+                                    + manifest.get('repository', '?') + ' is not the one its allowlist entry pins')
+
+
 def restore_manifest_path(state, repository_):
     return Path(state) / rotation.BINDINGS / 'manifests' / (rotation.binding_name(repository_) + '.connect.project.json')
 
@@ -891,8 +921,8 @@ def restore_manifest_path(state, repository_):
 # --- phases ------------------------------------------------------------------------
 
 def recheck_pin(adapter, intent):
-    pin = render_pin(adapter, intent['plan'])
     planned = intent['plan']['runtime']
+    pin = render_pin(adapter, intent['plan'], planned['helmRevision'])
     if (pin['images'], pin['chartTreeSHA']) != (planned['images'], planned['chartTreeSHA']):
         raise ConnectRefused(RUNTIME_DIFFERS, 'The runtime pin changed since the plan (images or chart)')
     snapshot = intent['completed'].get('snapshot')
@@ -1088,7 +1118,8 @@ def phase_record(adapter, intent, context):
     intake = disconnection.intake_config(adapter)
     report = migrate(adapter, 'connect-repository', {'planDigest': intent['planDigest'],
                                                      'frozenPolicyJSON': upgraded['frozenPolicyJSON'],
-                                                     'policyJSON': upgraded['policyJSON'], 'intakeConfigJSON': intake})
+                                                     'policyJSON': upgraded['policyJSON'], 'intakeConfigJSON': intake,
+                                                     'manifestSHA256': plan_['manifest']['pin']})
     if (not isinstance(report, dict) or report.get('version') != CONNECT_VERSION or report.get('state') != 'connected'
             or str(report.get('repository', '')).lower() != plan_['target'].lower()
             or not rotation.DIGEST.fullmatch(str(report.get('authorityRevision')))
@@ -1207,7 +1238,7 @@ def execute(adapter, intent, context=None):
                 intent['completed']['upgrade'] = PHASE_FUNCTIONS[phase](adapter, intent, context)
                 following = 'record'
             elif phase == 'verify':
-                intent['completed']['verify'] = phase_verify(adapter, intent, context, heartbeat)
+                intent['completed']['verify'] = PHASE_FUNCTIONS['verify'](adapter, intent, context, heartbeat)
                 following = rotation.DONE
             else:
                 intent['completed'][phase] = PHASE_FUNCTIONS[phase](adapter, intent, context)
@@ -1613,5 +1644,12 @@ def main(argv):
     parser.add_argument('--config', type=Path, required=True, help='The installation\'s reviewed LocalInstallation JSON')
     add_arguments(parser)
     args = parser.parse_args(selected)
-    adapter = rotation.local_adapter(args.config, rotation.extra_arguments(extra))
+    extra = rotation.extra_arguments(extra)
+    adapter = rotation.local_adapter(args.config, extra)
+    runs_installer = (args.to is not None or args.restore) and not args.plan
+    if runs_installer and (adapter.options.get('--merge') or adapter.options.get('--publication')) and \
+            ('--github-auth' not in extra or extra[extra.index('--github-auth') + 1] != 'gh-cli'):
+        # As repository rotate: the installer run (phase 4) would refuse it
+        # after the marker and token.
+        raise Refused('Publication and merge need the GitHub CLI credential path: add -- --github-auth gh-cli')
     return rotation.report(run_from_args(adapter, args))

@@ -37,14 +37,17 @@ jobs:
               output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
               output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
           PY
-      - name: Run the installer unit tests (test_install_*.py)
+      - name: Run the installer unit tests (test_install_*.py but the repository commands)
         timeout-minutes: 20
         env:
           # The installation-mode contract tests (test_install_modes_contract.py,
           # epic #1597) fail instead of skipping without helm.
           AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'
         run: |
-          python3 -m unittest discover -s tools -p 'test_install_*.py' -v
+          # test_install_repository_*.py runs in the installer-repository jobs.
+          python3 -m unittest discover -s tools -p 'test_install_[!r]*.py' -v
+          python3 -m unittest discover -s tools -p test_install_read_retry.py -v
+          python3 -m unittest discover -s tools -p test_install_rotation.py -v
       - name: Run the model probe tests before the hosted ones in one process (issue #1708)
         # The discovery above runs hosted first; this order once failed 6 of 6
         # because a probe stub thread outlived its test. Class names run part
@@ -53,6 +56,90 @@ jobs:
         working-directory: tools
         run: |
           python3 -m unittest test_install_model_probe.ProbeTests test_install_model_hosted.ProbeRetryTests -v
+  # The repository command tests (rotate, disconnect, connect, drain) took
+  # most of installer-unit, which reached its 20 min step limit once
+  # repository connect (#1757 S7c) added its suite: three more jobs in parallel.
+  installer-repository-rotate:
+    runs-on: ubuntu-latest
+    # About 8 min of tests observed.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the repository rotate tests
+        timeout-minutes: 20
+        run: |
+          python3 -m unittest discover -s tools -p test_install_repository_rotate.py -v
+  installer-repository:
+    runs-on: ubuntu-latest
+    # About 6 min (disconnect) and 1 min (drain) observed.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the repository disconnect and drain tests
+        timeout-minutes: 20
+        run: |
+          python3 -m unittest discover -s tools -p 'test_install_repository_d*.py' -v
+  installer-repository-connect:
+    runs-on: ubuntu-latest
+    # About 12 min of tests observed.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the repository connect tests
+        timeout-minutes: 25
+        run: |
+          python3 -m unittest discover -s tools -p test_install_repository_connect.py -v
   installer-static:
     runs-on: ubuntu-latest
     # About 6 min of tests observed.

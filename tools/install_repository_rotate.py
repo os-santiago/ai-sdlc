@@ -2874,15 +2874,23 @@ def local_adapter(config_path, extra=()):
 USAGE = ('Usage: ./install.sh repository rotate --config LOCAL.json (--to OWNER/NAME --project-manifest FILE | --restore) '
          '[--plan | --confirm TOKEN [--resume]] [-- INSTALLER-ARGS], ./install.sh repository rotate --config LOCAL.json '
          '--abandon --confirm TOKEN, ./install.sh repository disconnect --config LOCAL.json [--end-home-work] '
-         '[--plan | --confirm TOKEN [--resume] | --abandon --confirm TOKEN | --rollback --confirm TOKEN], ./install.sh repository status --config '
+         '[--plan | --confirm TOKEN [--resume] | --abandon --confirm TOKEN | --rollback --confirm TOKEN], ./install.sh repository '
+         'connect --config LOCAL.json (--to OWNER/NAME --project-manifest FILE | --restore) [--plan | --confirm TOKEN '
+         '[--resume]] [-- INSTALLER-ARGS], ./install.sh repository connect --config LOCAL.json (--abandon | --rollback | '
+         '--recover | --clear-marker) --confirm TOKEN, ./install.sh repository connect --config LOCAL.json '
+         '--rollback-candidates, ./install.sh repository status --config '
          'LOCAL.json, or ./install.sh repository allowlist --config LOCAL.json (--add OWNER/NAME --project-manifest FILE '
          '[--grant-delivery] | --remove OWNER/NAME) --reason TEXT (--plan | --confirm TOKEN) | --show')
 
 
 def main(argv=None):
     selected = list(sys.argv[1:] if argv is None else argv)
-    if not selected or selected[0] not in ('rotate', 'status', 'allowlist', 'disconnect'):
+    if not selected or selected[0] not in ('rotate', 'status', 'allowlist', 'disconnect', 'connect'):
         raise ValueError(USAGE)
+    if selected[0] == 'connect':
+        # repository connect (#1757 S7c): install_repository_connect.
+        import install_repository_connect
+        return install_repository_connect.main(selected[1:])
     if selected[0] == 'allowlist':
         # The operator allowlist (#1757): install_repository_allowlist.
         import install_repository_allowlist
