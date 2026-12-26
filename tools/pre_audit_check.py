@@ -8,6 +8,9 @@ analysis. This check prints one named reason per line and exits 1 when:
   ``--base`` names another), by ``git merge-base --is-ancestor``. The check
   never fetches: run ``git fetch origin main`` first. A base ref that does not
   resolve is ``base-missing``.
+* ``dirty-tree``: the working tree has uncommitted or untracked changes, so
+  the result would describe the tree rather than HEAD, the commit under
+  review. ``--allow-dirty`` skips this and says so.
 * ``suites-failed``: ``python -m unittest discover -s tools -p
   'test_check_*.py'`` exits nonzero (``suites-timeout`` when it outlasts
   ``--suite-timeout``). ``--skip-suites`` skips this check and says so.
@@ -17,21 +20,27 @@ analysis. This check prints one named reason per line and exits 1 when:
 
   - in Python, a call to ``time.sleep`` (also through ``import time as x`` or
     ``from time import sleep as y``) whose argument is not the literal ``0``;
-    a reference to it that is not a call (``side_effect=time.sleep``); or
+    a reference to it that is not a call (``side_effect=time.sleep``),
+    except inside the body of a ``with`` or a function decorated by
+    ``patch('...time.sleep')`` / ``patch.object(time, 'sleep')``, where it is
+    the fake; or
     ``time.sleep(`` with a non-zero argument inside a string literal, which
     is a script the test runs in a child process;
   - in Go, ``time.Sleep(`` with an argument other than ``0`` in code (not in
-    a comment or string), outside the function passed to ``synctest.Test`` or
-    ``synctest.Run``: inside that bubble the clock is fake.
+    a comment or string), outside the body of the function literal passed
+    last to ``synctest.Test`` or ``synctest.Run``: inside that bubble the clock
+    is fake (the other arguments are evaluated outside it).
 
 The allowlist is fail-closed. Each line is ``path:reason`` (``#`` starts a
 comment line). These are all findings: a line that is malformed, has an
 empty reason or repeats a path (``allowlist-malformed``); and an entry whose
 file no longer has a real-clock wait or does not exist (``allowlist-stale``).
-So the list cannot rot. A test file that cannot be read or parsed with
+So the list cannot rot. Entries are per file, as reviewed: a further wait in
+a listed file is not refused (review the diff of a listed file for that). A test file that cannot be read or parsed with
 certainty is ``unreadable-test``: it is reported, never skipped. Examples are
-a syntax error, ``from time import *``, or Go imports of ``"time"`` under
-another name.
+a syntax error, ``from time import *``, Go imports of ``"time"`` under
+another name, a broken link, or a directory under runtime/ that cannot be
+listed.
 
 Not modelled (documented limits): a sleep reached through an assignment
 (``pause = time.sleep``, then ``pause(1)``) is seen only as the reference on
@@ -39,7 +48,9 @@ the assignment line. Other waits on the real clock (``Event.wait(5)``,
 ``select`` timeouts, ``time.After``) are not scanned.
 
 The check is advisory. It never modifies files. It does not fetch. It runs
-the suites with PYTHONDONTWRITEBYTECODE=1. Standard library only; no network
+the suites with PYTHONDONTWRITEBYTECODE=1. Running the suites executes the
+checked-out tree's test code with your permissions: run it only on a
+checkout you would run the tests of anyway. Standard library only; no network
 access. Exit status: 0 pass, 1 findings, 2 usage error.
 """
 import argparse
@@ -56,9 +67,12 @@ SUITE_COMMAND = ('-m', 'unittest', 'discover', '-s', 'tools', '-p', 'test_check_
 SKIP_DIRS = {'.git', 'node_modules', 'vendor', '__pycache__'}
 ZERO = re.compile(r'\s*0+(?:\.0*)?\s*\)')
 PY_STRING_SLEEP = re.compile(r'\btime\.sleep\(')
-GO_SLEEP = re.compile(r'\btime\.Sleep\(')
-GO_BUBBLE = re.compile(r'\bsynctest\.(?:Test|Run)\(')
-GO_TIME_ALIAS = re.compile(r'(?m)^[ \t]*(?:import[ \t]+)?(?!import\b)([A-Za-z_.]\w*)[ \t]+"time"[ \t]*(?://.*)?$')
+# Go allows space (and comments, which are blanked first) around the selector.
+GO_SLEEP = re.compile(r'(?<![\w.])time\s*\.\s*Sleep\s*\(')
+GO_BUBBLE = re.compile(r'(?<![\w.])synctest\s*\.\s*(?:Test|Run)\s*\(')
+GO_TIME_ALIAS = re.compile(r'(?<![\w.])([A-Za-z_]\w*|\.)\s+"time"')
+GO_FIRST_DECL = re.compile(r'(?m)^(?:func|type|var|const)\b')
+CLOSERS = {'(': ')', '{': '}', '[': ']'}
 
 
 def git(root, *args):
@@ -76,6 +90,18 @@ def check_base(root, base):
     if ancestor.returncode != 0:
         detail = ancestor.stderr.strip().splitlines()
         return [f"stale-base: cannot compare HEAD with {base}: {detail[-1] if detail else 'git failed'}"]
+    return []
+
+
+def check_clean(root):
+    """Refuse when the working tree differs from HEAD: the result must describe HEAD."""
+    status = git(root, '--no-optional-locks', 'status', '--porcelain')
+    if status.returncode != 0:
+        return ['dirty-tree: git status failed; cannot tell whether the result describes HEAD']
+    changed = status.stdout.splitlines()
+    if changed:
+        return [f'dirty-tree: {len(changed)} uncommitted or untracked path(s); the result would not '
+                'describe HEAD; commit or stash them (or pass --allow-dirty)']
     return []
 
 
@@ -117,15 +143,42 @@ def python_waits(text):
                  and isinstance(node.value, ast.Name) and node.value.id in modules)
                 or (isinstance(node, ast.Name) and node.id in functions))
 
+    def patches_sleep(node):
+        """patch('...time.sleep') or patch.object(<time module>, 'sleep')."""
+        if not isinstance(node, ast.Call):
+            return False
+        func, args = node.func, node.args
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, 'id', '')
+        if name == 'patch':
+            return (bool(args) and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str)
+                    and (args[0].value == 'time.sleep' or args[0].value.endswith('.time.sleep')))
+        owner = func.value if isinstance(func, ast.Attribute) else None
+        owner_name = owner.attr if isinstance(owner, ast.Attribute) else getattr(owner, 'id', '')
+        return (name == 'object' and owner_name == 'patch' and len(args) >= 2
+                and isinstance(args[0], ast.Name) and args[0].id in modules
+                and isinstance(args[1], ast.Constant) and args[1].value == 'sleep')
+
+    # Lines where time.sleep is the patched fake: a with body or a decorated function.
+    fake = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.With, ast.AsyncWith)) and any(patches_sleep(i.context_expr) for i in node.items):
+            fake.append((node.body[0].lineno, node.body[-1].end_lineno))
+        elif (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+              and any(patches_sleep(d) for d in node.decorator_list)):
+            fake.append((node.body[0].lineno, node.body[-1].end_lineno))
+
+    def patched(node):
+        return any(a <= node.lineno <= b for a, b in fake)
+
     waits, called = [], set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and is_sleep(node.func):
             called.add(id(node.func))
             args = list(node.args) + [k.value for k in node.keywords if k.arg == 'secs']
-            if not (len(args) == 1 and _is_zero(args[0])):
+            if not (len(args) == 1 and _is_zero(args[0])) and not patched(node):
                 waits.append((node.lineno, ast.get_source_segment(text, node) or 'sleep call'))
     for node in ast.walk(tree):
-        if is_sleep(node) and id(node) not in called and isinstance(node.ctx, ast.Load):
+        if is_sleep(node) and id(node) not in called and isinstance(node.ctx, ast.Load) and not patched(node):
             waits.append((node.lineno, f'reference to {ast.get_source_segment(text, node)}'))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             for match in PY_STRING_SLEEP.finditer(node.value):
@@ -136,8 +189,8 @@ def python_waits(text):
 
 
 def _go_spans(text):
-    """Return (code mask, line starts): mask[i] is True for code characters."""
-    mask = [True] * len(text)
+    """Return [(start, end, kind)] for each comment and string or rune literal."""
+    spans = []
     i, n = 0, len(text)
     while i < n:
         c = text[i]
@@ -166,28 +219,74 @@ def _go_spans(text):
         else:
             i += 1
             continue
-        for k in range(i, end):
-            mask[k] = False
+        spans.append((i, end, 'comment' if c == '/' else 'string'))
         i = end
-    return mask
+    return spans
+
+
+def _blank(text, spans, kinds):
+    """Replace the spans of the given kinds by spaces, keeping newlines and offsets."""
+    out = list(text)
+    for start, end, kind in spans:
+        if kind in kinds:
+            for k in range(start, end):
+                if out[k] != '\n':
+                    out[k] = ' '
+    return ''.join(out)
+
+
+def _close(code, k):
+    """Return the index after the bracket matching code[k]; code has no literals."""
+    stack = [CLOSERS[code[k]]]
+    k += 1
+    while k < len(code) and stack:
+        if code[k] in CLOSERS:
+            stack.append(CLOSERS[code[k]])
+        elif code[k] in ')}]':
+            if code[k] != stack.pop():
+                raise ValueError('unbalanced brackets')
+        k += 1
+    if stack:
+        raise ValueError('unbalanced brackets')
+    return k
+
+
+def _bubble_body(code, open_paren):
+    """Return the span of the func literal body passed last to synctest.Test/Run, or None.
+
+    Only that body runs inside the bubble; the other arguments are evaluated
+    before it, on the real clock.
+    """
+    end = _close(code, open_paren) - 1
+    last, k = open_paren + 1, open_paren + 1
+    while k < end:
+        if code[k] in CLOSERS:
+            k = _close(code, k)
+            continue
+        if code[k] == ',' and code[k + 1:end].strip():
+            last = k + 1
+        k += 1
+    literal = re.match(r'\s*func\s*\(', code[last:end])
+    if not literal:
+        return None
+    k = _close(code, last + literal.end() - 1)
+    brace = code.find('{', k, end)
+    if brace < 0:
+        return None
+    return brace, _close(code, brace)
 
 
 def go_waits(text):
     """Return (line, description) for each real-clock time.Sleep in Go source."""
-    mask = _go_spans(text)
-    code = ''.join(ch if keep else (ch if ch == '\n' else ' ') for ch, keep in zip(text, mask))
-    for alias in GO_TIME_ALIAS.finditer(text):
-        if alias.group(1) != 'time':
+    spans = _go_spans(text)
+    code = _blank(text, spans, {'comment', 'string'})
+    first = GO_FIRST_DECL.search(code)
+    header = _blank(text, spans, {'comment'})[:first.start() if first else len(text)]
+    for alias in GO_TIME_ALIAS.finditer(header):
+        if alias.group(1) != 'import':
             raise ValueError(f'"time" imported as {alias.group(1)}')
-    bubbles = []
-    for match in GO_BUBBLE.finditer(code):
-        depth, k = 1, match.end()
-        while k < len(code) and depth:
-            depth += {'(': 1, ')': -1}.get(code[k], 0)
-            k += 1
-        if depth:
-            raise ValueError('unbalanced synctest call')
-        bubbles.append((match.end(), k))
+    bubbles = [body for match in GO_BUBBLE.finditer(code)
+               if (body := _bubble_body(code, match.end() - 1))]
     waits = []
     for match in GO_SLEEP.finditer(code):
         if ZERO.match(code, match.end()) or any(a <= match.start() < b for a, b in bubbles):
@@ -199,13 +298,20 @@ def go_waits(text):
 
 
 def test_files(root):
-    files = sorted(p for p in (root / 'tools').glob('test_*.py') if p.is_file())
+    """Return (files, findings). Broken links are kept so reading them fails loudly."""
+    files = sorted(p for p in (root / 'tools').glob('test_*.py') if not p.is_dir())
+    findings = []
     runtime = root / 'runtime'
+
+    def unreadable(error):
+        where = Path(error.filename).relative_to(root).as_posix() if error.filename else 'runtime'
+        findings.append(f'unreadable-test: {where}: cannot list: {error.strerror or error}')
+
     if runtime.is_dir():
-        for directory, dirs, names in os.walk(runtime):
+        for directory, dirs, names in os.walk(runtime, onerror=unreadable):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
             files += sorted(Path(directory) / n for n in names if n.endswith('_test.go'))
-    return files
+    return files, findings
 
 
 def read_allowlist(path):
@@ -235,8 +341,10 @@ def read_allowlist(path):
 
 def check_clock(root, allowlist_path):
     entries, findings = read_allowlist(allowlist_path)
+    files, listing = test_files(root)
+    findings += listing
     waiting = set()
-    for path in test_files(root):
+    for path in files:
         name = path.relative_to(root).as_posix()
         try:
             text = path.read_text(encoding='utf-8')
@@ -254,9 +362,12 @@ def check_clock(root, allowlist_path):
     return findings
 
 
-def run(root, base='origin/main', skip_suites=False, allowlist=None, suite_timeout=600.0):
+def run(root, base='origin/main', skip_suites=False, allowlist=None, suite_timeout=600.0,
+        allow_dirty=False):
     root = Path(root)
     findings = check_base(root, base)
+    if not allow_dirty:
+        findings += check_clean(root)
     if not skip_suites:
         findings += check_suites(root, suite_timeout)
     findings += check_clock(root, Path(allowlist) if allowlist else root / ALLOWLIST)
@@ -268,22 +379,32 @@ def main(argv=None):
         description='Pre-audit check (issue #1774): base containment, checker suites and '
                     'real-clock waits in tests. Advisory and read-only.',
         epilog='The check never fetches: run "git fetch origin main" first so origin/main is '
-               'current. Exit status 0 pass, 1 findings (one named reason per line).')
+               'current. It runs the tree\'s tools/test_check_*.py suites, so use it only on a '
+               'checkout you trust. Exit status 0 pass, 1 findings (one named reason per line).')
     parser.add_argument('--base', default='origin/main',
                         help='ref HEAD must contain (default: origin/main, as last fetched)')
     parser.add_argument('--skip-suites', action='store_true',
                         help='skip the tools/test_check_*.py suites (about 30 s); the output says so')
+    parser.add_argument('--allow-dirty', action='store_true',
+                        help='do not refuse uncommitted or untracked changes (the result then '
+                             'describes the working tree, not HEAD); the output says so')
     parser.add_argument('--suite-timeout', type=float, default=600.0,
                         help='seconds the suites may run (default: 600)')
     parser.add_argument('--allowlist', help=f'allowlist file (default: {ALLOWLIST})')
     parser.add_argument('--root', default=str(ROOT), help='repository root (default: this checkout)')
     args = parser.parse_args(argv)
-    findings = run(args.root, args.base, args.skip_suites, args.allowlist, args.suite_timeout)
+    findings = run(args.root, args.base, args.skip_suites, args.allowlist, args.suite_timeout,
+                   args.allow_dirty)
+    notes = [note for flag, note in ((args.skip_suites, 'suites skipped: --skip-suites'),
+                                     (args.allow_dirty, 'working tree not checked: --allow-dirty'))
+             if flag]
     for finding in findings:
         print(finding)
+    for note in notes:
+        print(f'note: {note}')
     if findings:
         return 1
-    print('pre-audit check passed' + (' (suites skipped: --skip-suites)' if args.skip_suites else ''))
+    print('pre-audit check passed')
     return 0
 
 

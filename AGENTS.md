@@ -87,7 +87,7 @@ re-audit.
 - Every ordering barrier gets an assertion on the order of the calls.
 - Waits use the harness's fake clock (`testing/synctest` in Go, a patched
   clock in Python), never the real one. `tools/pre_audit_check.py` refuses a
-  new real-clock wait in a test.
+  real-clock wait in a test file that its reviewed allowlist does not list.
 - Report mutants as a list of names, not a count.
 
 ## Validation

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pre_audit_check as check  # noqa: E402
@@ -103,6 +104,44 @@ class BaseTest(unittest.TestCase):
             self.assertEqual(names(check.check_base(Path(directory), 'origin/main')), ['base-missing'])
 
 
+class CleanTreeTest(unittest.TestCase):
+    def test_clean_tree_passes(self):
+        self.assertEqual(check.check_clean(Repo(self).root), [])
+
+    def test_modified_tracked_file_is_refused(self):
+        repo = Repo(self)
+        repo.write('tools/test_check_ok.py', PASSING_SUITE + '# edited\n')
+        self.assertEqual(names(check.check_clean(repo.root)), ['dirty-tree'])
+
+    def test_untracked_file_is_refused(self):
+        repo = Repo(self)
+        repo.write('tools/test_new.py', PASSING_SUITE)
+        self.assertEqual(names(check.check_clean(repo.root)), ['dirty-tree'])
+        # Twin: once committed, the same file passes.
+        repo.commit('add')
+        self.assertEqual(check.check_clean(repo.root), [])
+
+    def test_status_failure_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(names(check.check_clean(Path(directory))), ['dirty-tree'])
+
+    def test_status_does_not_refresh_the_index(self):
+        # A stat-only change makes a plain `git status` rewrite .git/index.
+        repo = Repo(self)
+        target = repo.root / 'tools/test_check_ok.py'
+        stat = target.stat()
+        os.utime(target, (stat.st_atime + 100, stat.st_mtime + 100))
+        index = (repo.root / '.git/index').read_bytes()
+        self.assertEqual(check.check_clean(repo.root), [])
+        self.assertEqual((repo.root / '.git/index').read_bytes(), index)
+
+    def test_allow_dirty_skips_only_the_clean_check(self):
+        repo = Repo(self)
+        repo.write('tools/test_new.py', PASSING_SUITE)
+        self.assertEqual(names(repo.run(skip_suites=True)), ['dirty-tree'])
+        self.assertEqual(repo.run(skip_suites=True, allow_dirty=True), [])
+
+
 class SuitesTest(unittest.TestCase):
     def test_passing_suites_pass(self):
         self.assertEqual(check.check_suites(Repo(self).root, 120), [])
@@ -160,6 +199,26 @@ class PythonWaitTest(unittest.TestCase):
         self.assertIn('child script', waits[0][1])
         self.assertEqual(self.waits(f"run(['python', '-c', 'import time;{SLEEP}(0)'])\n"), [])
 
+    def test_patched_sleep_is_the_fake_clock(self):
+        source = (f'import time\nfrom unittest import mock\n'
+                  f'with mock.patch("time.sleep") as fake:\n    {SLEEP}(5)\n    run(time.sleep)\n'
+                  f'with mock.patch.object(time, "sleep"):\n    {SLEEP}(5)\n'
+                  f'@mock.patch("tools.helper.time.sleep")\ndef test(fake):\n    {SLEEP}(5)\n')
+        self.assertEqual(self.waits(source), [])
+
+    def test_sleep_outside_the_patched_body_is_a_wait(self):
+        source = (f'import time\nfrom unittest import mock\n'
+                  f'with mock.patch("time.sleep"):\n    pass\n{SLEEP}(5)\n'
+                  f'with mock.patch("os.getpid"):\n    {SLEEP}(5)\n'
+                  f'with mock.patch.object(os, "sleep"):\n    {SLEEP}(5)\n'
+                  f'@mock.patch("time.sleep")\ndef test(fake):\n    pass\n{SLEEP}(5)\n')
+        self.assertEqual([line for line, _ in self.waits(source)], [5, 7, 9, 13])
+
+    def test_child_script_in_a_patched_body_is_still_a_wait(self):
+        source = (f'from unittest import mock\nwith mock.patch("time.sleep"):\n'
+                  f'    run(["python", "-c", "import time;{SLEEP}(9)"])\n')
+        self.assertEqual([line for line, _ in self.waits(source)], [3])
+
     def test_child_script_line_is_reported(self):
         source = 'X = """\nimport time\n' + SLEEP + '(5)\n"""\n'
         self.assertEqual([line for line, _ in check.python_waits(source)], [3])
@@ -191,6 +250,34 @@ class GoWaitTest(unittest.TestCase):
                 f'\t{GO_SLEEP}(time.Second)\n}}')
         waits = self.go(body, imports='"testing"\n\t"testing/synctest"\n\t"time"')
         self.assertEqual([line for line, _ in waits], [13])
+
+    def test_space_and_comments_around_the_selector(self):
+        for call in ('time . Sleep (1)', 'time.Sleep /* why */ (1)', 'time.\n\tSleep(1)'):
+            with self.subTest(call=call):
+                self.assertEqual(len(self.go(f'func f() {{ {call} }}')), 1)
+        body = (f'func TestX(t *testing.T) {{\n\tsynctest.Test /* why */ (t, func(t *testing.T) {{\n'
+                f'\t\t{GO_SLEEP}(time.Minute)\n\t}})\n}}')
+        self.assertEqual(self.go(body), [])
+        self.assertEqual(self.go('func f() { notime.Sleep(1); x.time.Sleep(1) }'), [])
+
+    def test_only_the_bubble_callback_body_is_exempt(self):
+        early = (f'func TestX(t *testing.T) {{\n\tsynctest.Test(\n\t\tfunc() *testing.T {{\n'
+                 f'\t\t\t{GO_SLEEP}(time.Second)\n\t\t\treturn t\n\t\t}}(),\n'
+                 f'\t\tfunc(t *testing.T) {{ {GO_SLEEP}(time.Minute) }},\n\t)\n}}')
+        self.assertEqual([line for line, _ in self.go(early)], [11])
+        named = f'func run(t *testing.T) {{ {GO_SLEEP}(1) }}\nfunc TestX(t *testing.T) {{ synctest.Test(t, run) }}'
+        self.assertEqual(len(self.go(named)), 1)
+        trailing = f'func TestX(t *testing.T) {{ synctest.Run(func() {{ {GO_SLEEP}(1) }},\n) }}'
+        self.assertEqual(self.go(trailing), [])
+
+    def test_aliased_time_import_with_comments_is_unreadable(self):
+        for imports in ('clock /* real */ "time"', 'clock "time" /* real */', 'clock // why\n\t"time"'):
+            with self.subTest(imports=imports), self.assertRaises(ValueError):
+                self.go('', imports=imports)
+        with self.assertRaises(ValueError):
+            check.go_waits('package p\n\nimport (clock "time")\n')
+        self.assertEqual(self.go('', imports='/* clock */ "time"'), [])
+        self.assertEqual(self.go('var s = fmt.Sprint(x, "time")\nfunc f() string { return "time" }'), [])
 
     def test_aliased_time_import_is_unreadable(self):
         with self.assertRaises(ValueError):
@@ -262,6 +349,28 @@ class ClockAndAllowlistTest(unittest.TestCase):
         (repo.root / check.ALLOWLIST).unlink()
         self.assertEqual(names(repo.clock()), ['allowlist-malformed'])
 
+    def test_broken_link_is_refused_not_skipped(self):
+        repo = Repo(self)
+        (repo.root / 'tools/test_link.py').symlink_to('missing_target.py')
+        self.assertEqual(names(repo.clock()), ['unreadable-test'])
+        # Twin: a link to a readable file is scanned like the file.
+        repo.write('tools/missing_target.py', f'import time\n{SLEEP}(0)\n')
+        self.assertEqual(repo.clock(), [])
+
+    def test_unlistable_runtime_directory_is_refused(self):
+        repo = Repo(self)
+        repo.write('runtime/k8s/x/a_test.go', 'package x\n')
+        real_walk = os.walk
+
+        def walk(top, onerror=None):
+            for entry in real_walk(top, onerror=onerror):
+                yield entry
+            onerror(PermissionError(13, 'Permission denied', str(repo.root / 'runtime/k8s/locked')))
+
+        self.assertEqual(repo.clock(), [])
+        with mock.patch.object(check.os, 'walk', walk):
+            self.assertEqual(repo.clock(), ['unreadable-test: runtime/k8s/locked: cannot list: Permission denied'])
+
     def test_unreadable_test_is_refused_not_skipped(self):
         repo = Repo(self)
         repo.write('tools/test_broken.py', 'def broken(:\n')
@@ -284,9 +393,9 @@ class RunTest(unittest.TestCase):
     def test_skip_suites_skips_only_the_suites(self):
         repo = Repo(self)
         repo.write('tools/test_check_broken.py', FAILING_SUITE)
-        self.assertEqual(repo.run(skip_suites=True), [])
+        self.assertEqual(repo.run(skip_suites=True, allow_dirty=True), [])
         repo.write('tools/test_slow.py', f'import time\n{SLEEP}(1)\n')
-        self.assertEqual(names(repo.run(skip_suites=True)), ['real-clock-wait'])
+        self.assertEqual(names(repo.run(skip_suites=True, allow_dirty=True)), ['real-clock-wait'])
 
     def test_check_never_modifies_the_tree(self):
         repo = Repo(self)
@@ -301,7 +410,7 @@ class RunTest(unittest.TestCase):
 
         before = snapshot()
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(names(repo.run()), ['real-clock-wait'])
+            self.assertEqual(names(repo.run()), ['dirty-tree', 'real-clock-wait'])
         self.assertEqual(snapshot(), before)
 
     def test_cli_exit_status_and_output(self):
@@ -309,7 +418,7 @@ class RunTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(check.main(['--root', str(repo.root), '--skip-suites']), 0)
-        self.assertEqual(out.getvalue(), 'pre-audit check passed (suites skipped: --skip-suites)\n')
+        self.assertEqual(out.getvalue(), 'note: suites skipped: --skip-suites\npre-audit check passed\n')
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(check.main(['--root', str(repo.root)]), 0)
@@ -317,10 +426,13 @@ class RunTest(unittest.TestCase):
         repo.write('tools/test_slow.py', f'import time\n{SLEEP}(1)\n{SLEEP}(2)\n')
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(check.main(['--root', str(repo.root), '--skip-suites']), 1)
+            self.assertEqual(check.main(['--root', str(repo.root), '--skip-suites', '--allow-dirty']), 1)
+        # The skips are named on failure too, after the reasons.
         self.assertEqual(out.getvalue().splitlines(), [
             f'real-clock-wait: tools/test_slow.py:2: {SLEEP}(1)',
             f'real-clock-wait: tools/test_slow.py:3: {SLEEP}(2)',
+            'note: suites skipped: --skip-suites',
+            'note: working tree not checked: --allow-dirty',
         ])
 
     def test_help_says_fetching_is_the_callers_job(self):
@@ -329,6 +441,7 @@ class RunTest(unittest.TestCase):
             check.main(['--help'])
         self.assertIn('git fetch origin main', out.getvalue())
         self.assertIn('--skip-suites', out.getvalue())
+        self.assertIn('checkout you trust', out.getvalue())
 
 
 class RealRepositoryOracleTest(unittest.TestCase):
@@ -337,10 +450,13 @@ class RealRepositoryOracleTest(unittest.TestCase):
     def test_real_tree_passes(self):
         # --base HEAD: CI checkouts are shallow and have no origin/main; the
         # containment check itself is covered by BaseTest on real git repos.
+        # --allow-dirty: this test also runs before a change is committed; the
+        # clean-tree check is covered by CleanTreeTest.
         result = subprocess.run(
-            (sys.executable, str(ROOT / 'tools/pre_audit_check.py'), '--base', 'HEAD'),
+            (sys.executable, str(ROOT / 'tools/pre_audit_check.py'), '--base', 'HEAD', '--allow-dirty'),
             cwd=ROOT, capture_output=True, text=True, timeout=900, check=False)
-        self.assertEqual((result.returncode, result.stdout), (0, 'pre-audit check passed\n'),
+        self.assertEqual((result.returncode, result.stdout),
+                         (0, 'note: working tree not checked: --allow-dirty\npre-audit check passed\n'),
                          result.stderr[-4000:])
 
     def test_real_allowlist_has_no_stale_entry_and_covers_every_wait(self):
