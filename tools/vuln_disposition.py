@@ -972,17 +972,21 @@ def check_profiles(models, reported, tree):
     (the child's effective POM never shows a parent's profiles). Allowed: activeByDefault, and a plain
     undotted property the build passes itself (-Dnative), which neither the task nor a default build
     sets. The disposition holds for the default-profile build: profiles reachable only by -P or by such
-    a property are listed in the evidence. models is read_models' list, or the ListingError it
-    raised."""
+    a property are listed in the evidence. A profile is covered (its effect is in the listing whatever
+    production passes) only when it is activeByDefault and every sibling of its POM is too: Maven turns
+    off a POM's activeByDefault profiles when any other profile of that POM is activated (-P or its
+    property), and turns off a negated property profile with -Dprop. Every other profile is uncovered
+    and listed (uncovered), and check_uncovered refuses those that could change the resolution.
+    models is read_models' list, or the ListingError it raised."""
     if isinstance(models, ListingError):
         raise models
     if not models:
         raise ListingError('resolution-failed', 'no POM of the model')
     reported_ids = parse_reported_profiles(reported, tree)
-    walked, explicit, keyed, count, uncovered = set(), set(), set(), 0, []
+    walked, explicit, keyed, count, uncovered, tokens = set(), set(), set(), 0, [], set()
     for model in models:
         # Maven activates a POM's activeByDefault profiles only when no other profile of the same POM is
-        # active; a negated property profile is active in a default build (the property is absent).
+        # active, and a production build can activate any explicit or property-keyed sibling.
         declared = []
         for profiles in _children(_model(model['text']), 'profiles'):
             for profile in _children(profiles, 'profile'):
@@ -996,7 +1000,7 @@ def check_profiles(models, reported, tree):
                 activations = _children(profile, 'activation')
                 if len(activations) > 1:
                     raise ListingError('resolution-malformed', 'a profile repeats its activation')
-                by_default, prop, negated = False, None, False
+                by_default, prop = False, None
                 for condition in (activations[0] if activations else ()):
                     name = _local(condition.tag)
                     if name == 'activeByDefault' and (condition.text or '').strip() in ('true', 'false'):
@@ -1013,22 +1017,23 @@ def check_profiles(models, reported, tree):
                             or any(_local(c.tag) not in ('name', 'value') for c in condition)):
                         raise ListingError('resolution-profile-conditional',
                                            'a profile is keyed on a property the environment or the task sets')
+                    # Positive or negated (!name, !value): either way a production build decides it with
+                    # -Dprop, so it is uncovered. A negated one runs in the listing, a positive one does not.
                     prop = plain
-                    # Active when the property is absent (!name) or differs from a value (!value): a default
-                    # build, and the task, run it, so the listing already holds what it changes. With a
-                    # value, Maven compares the value and ignores a ! on the name (PropertyProfileActivator).
-                    value = _child_text(condition, 'value') or ''
-                    negated = value.startswith('!') if value else key.startswith('!')
                 if prop is not None:
                     keyed.add(f'{profile_id}:{prop}')
-                elif not by_default:
-                    explicit.add(profile_id)
-                declared.append((profile, by_default, prop is not None and negated))
-        for index, (profile, by_default, active) in enumerate(declared):
-            # A default profile is covered only while no sibling is active in the default build.
-            displaced = by_default and any(other for i, (_, _, other) in enumerate(declared) if i != index)
-            if not active and (not by_default or displaced):
+                    token = f'{profile_id}:{prop}'
+                else:
+                    if not by_default:
+                        explicit.add(profile_id)
+                    token = profile_id
+                declared.append((profile, by_default and prop is None, token))
+        for index, (profile, default_only, token) in enumerate(declared):
+            # A default profile is covered only while every sibling is default-only too: activating any
+            # other sibling turns it off.
+            if not default_only or any(not other for i, (_, other, _) in enumerate(declared) if i != index):
                 uncovered.append(profile)
+                tokens.add(token)
     if walked != reported_ids:
         raise ListingError('resolution-malformed', 'the walked parent chain has other profiles than Maven reported')
     try:
@@ -1040,7 +1045,7 @@ def check_profiles(models, reported, tree):
         veto = error
     return {'uncoveredVeto': veto, 'models': [{'source': m['source'], 'coordinates': m['coordinates'], 'sha256': _digest(m['text'])}
                        for m in models],
-            'explicitOnly': sorted(explicit), 'propertyKeyed': sorted(keyed)}
+            'explicitOnly': sorted(explicit), 'propertyKeyed': sorted(keyed), 'uncovered': sorted(tokens)}
 
 
 def _references(text):
@@ -1224,7 +1229,7 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
                              'effectivePom': {'tool': EFFECTIVE_POM_RESOLVER, 'sha256': None},
                              'baseline': {'tool': RESOLVER, 'overrides': False, 'artifacts': None, 'sha256': None},
                              'profiles': {'tool': PROFILES_RESOLVER, 'scope': 'default-profile-build', 'models': None,
-                                          'explicitOnly': None, 'propertyKeyed': None, 'sha256': None}}}
+                                          'explicitOnly': None, 'propertyKeyed': None, 'uncovered': None, 'sha256': None}}}
     try:
         if module != advisory['module']:
             raise ListingError('module-mismatch', 'the listing was resolved for another module')
@@ -1454,7 +1459,10 @@ def _resolver_output(path, bound=MAX_LIST_BYTES):
 SUMMARY_BUDGET = 2300
 SUMMARY_FIELDS = ('advisories', 'advisorySource', 'comment', 'issueSHA256', 'justification', 'listingArtifacts',
                   'listingSHA256', 'listingVerified', 'mavenExitCode', 'module', 'outcome', 'packages', 'reason',
-                  'recordSHA256', 'revision', 'treeArtifacts', 'uncoveredProfiles', 'vex', 'wrapperMavenVersion')
+                  'recordSHA256', 'repository', 'revision', 'treeArtifacts', 'uncoveredProfiles', 'vex',
+                  'wrapperMavenVersion')
+# The reasons the decide step sets itself (every other reason is the check's record reason).
+SUMMARY_REASONS = ('check-error', 'check-refused', 'issue-too-large', 'no-advisory', 'summary-too-large')
 
 
 def lowest_version(versions):
@@ -1480,9 +1488,9 @@ def summary_packages(record):
 
 
 def uncovered_profiles(record):
-    """The profile tokens outside the default build (explicitOnly ids and propertyKeyed id:property)."""
-    profiles = record['resolution']['profiles']
-    return sorted((profiles.get('explicitOnly') or []) + (profiles.get('propertyKeyed') or []))
+    """The tokens of the profiles the check found uncovered (an id, or id:property for a keyed one): the
+    same list check_uncovered refused on, never a re-derivation."""
+    return list(record['resolution']['profiles'].get('uncovered') or [])
 
 
 def marshalled_size(text):

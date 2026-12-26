@@ -4,6 +4,7 @@ import base64
 import contextlib
 import copy
 import hashlib
+import inspect
 import io
 import ipaddress
 import json
@@ -5651,6 +5652,20 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
             Path(directory, 'source/build-link').unlink()
             Path(directory, 'source/build-link').symlink_to('../outside')
             self.assertEqual(self.maven(directory)[0].returncode, 2)
+            # #1795 audit LOW-2. B4: a link below the outside directory (its parent's .mvn applies).
+            Path(directory, 'outside/sub').mkdir()
+            Path(directory, 'source/build-link').unlink()
+            Path(directory, 'source/build-link').symlink_to('../outside/sub')
+            result = self.maven(directory)[0]
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('build-link is a symbolic link to a directory outside the checkout', result.stderr)
+            # B5: a sibling directory sharing the checkout's name as a prefix is outside it.
+            Path(directory, 'source-evil').mkdir()
+            Path(directory, 'source/build-link').unlink()
+            Path(directory, 'source/build-link').symlink_to(Path(directory, 'source-evil'))
+            result = self.maven(directory)[0]
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('build-link is a symbolic link to a directory outside the checkout', result.stderr)
 
     def test_control_characters_in_searched_paths_are_refused(self):
         # #1755 audit carry-over: a test with a newline in the path.
@@ -5708,6 +5723,17 @@ class MavenDependencyDispositionTaskTests(unittest.TestCase):
                 self.assertEqual(summary['packages'], rows)
                 self.assertEqual(summary['uncoveredProfiles'], ['it-coverage:it-coverage', 'native:native'])
                 self.assertIsNone(summary['wrapperMavenVersion'])
+                self.assertEqual(summary['repository'], 'os-santiago/quarkus-super-heroes')
+
+    def test_the_step_sets_only_the_enumerated_reasons(self):
+        # #1795 audit LOW-4: every reason the decide step sets itself is in SUMMARY_REASONS, and each is used.
+        script = step('maven-dependency-disposition', 'decide')['script']
+        decide = script[script.index("python3 -I - <<'DECIDE'"):]
+        setter = r"reason(?:'\])?\s*=\s*'([a-z-]+)'"
+        used = set(re.findall(setter, decide)) | set(re.findall(setter, inspect.getsource(disposition_tool.encode_summary)))
+        self.assertEqual(used, set(disposition_tool.SUMMARY_REASONS))
+        self.assertFalse(set(disposition_tool.SUMMARY_REASONS) & set(re.findall(r"ListingError\('([a-z-]+)'",
+                                                                                     Path(disposition_tool.__file__).read_text())))
 
     def test_the_summary_names_a_marker_source(self):
         # Routing refuses the marker source in 3a, so the summary must say which source the check read.
