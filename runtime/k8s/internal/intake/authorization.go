@@ -56,10 +56,6 @@ const (
 type authorization struct {
 	state  authorizationState
 	reason string
-	// deferred: the issue's head was dispatched when the snapshot was
-	// taken, so its authorization was not read; record must not deliver
-	// it again in this scan.
-	deferred bool
 }
 
 // Reasons an issue's authorization was unavailable (the label of
@@ -129,6 +125,14 @@ func authorize(c Config, f authorizationFacts) authorizationState {
 		return authorizationRefused
 	}
 	return authorizationGranted
+}
+
+// authorizationDue reports whether the gate decides the issue from its
+// authorization: the authorship reads are requested and the source can
+// make them (a Source without them never requests a disposition).
+func (p Poller) authorizationDue(issue forge.Issue, actor forge.Actor, event int64) bool {
+	_, ok := p.Source.(AuthorshipSource)
+	return ok && p.authorizationRequested(issue, actor, event)
 }
 
 // authorizationRequested reports whether an issue read first needs its

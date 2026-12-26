@@ -112,6 +112,12 @@ type ScanResult struct {
 	// nothing was recorded for them and their hold and disposition row
 	// stay as they were. The end-of-scan sweeps leave them out.
 	AuthorizationUnavailable []AuthorizationUnavailable
+	// AuthorizationDeferred lists the issues this scan deferred: the gate
+	// would have decided them, but their authorization was not read (their
+	// head changed between the snapshot and the recording). Like skipped
+	// issues, nothing was recorded for them and the sweeps leave them out;
+	// they are not counted unavailable.
+	AuthorizationDeferred []int
 }
 
 // AuthorizationUnavailable is one issue a scan skipped, with the reason
@@ -301,6 +307,11 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 				skipped = append(skipped, snapshot.Issue.Number)
 				continue
 			}
+			if outcome.deferred {
+				result.AuthorizationDeferred = append(result.AuthorizationDeferred, snapshot.Issue.Number)
+				skipped = append(skipped, snapshot.Issue.Number)
+				continue
+			}
 			if outcome.created {
 				result.Recorded++
 			}
@@ -451,7 +462,6 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, authorizati
 		return Snapshot{}, none, scanFailure("snapshot-label-actor", err)
 	}
 	var reads *authorshipReads
-	deferred := false
 	if source, ok := p.Source.(AuthorshipSource); ok && p.authorizationRequested(first, actor, event) {
 		// A dispatched issue enters the gate again only when record
 		// delivers it again (a stranded pull request the release manager
@@ -459,11 +469,12 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, authorizati
 		// dispatch key first. Its authorization is read only then: no
 		// call is spent on a dispatched issue, and a failing read never
 		// counts it unavailable. A head lookup that fails stops the scan.
+		// Whatever the head shows by the time record runs, record never
+		// lets an unread issue reach the gate (authorizationDue).
 		dispatched, err := p.dispatchedHead(ctx, first, actor, event)
 		if err != nil {
 			return Snapshot{}, none, scanFailure("revision-lookup", err)
 		}
-		deferred = dispatched
 		if !dispatched {
 			read, err := readAuthorship(ctx, source, number, event, p.Config.TriggerLabel, actor.ID)
 			if err != nil {
@@ -499,7 +510,6 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, authorizati
 	if reads != nil && snapshot.Eligible {
 		auth = p.decideAuthorization(*reads, last)
 	}
-	auth.deferred = deferred && snapshot.Eligible
 	return snapshot, auth, nil
 }
 
@@ -509,8 +519,9 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, authorizati
 // again: the issue was recorded for dispatch with this content, and no
 // stranded pull request of its generation was superseded (the check record
 // makes, strandedSuperseded). The second read must equal the first, so the
-// snapshot record sees has the same key. A supersession that commits after
-// this check is deferred by record to the next scan (authorization.deferred).
+// snapshot record sees has the same key. When the head record sees is not
+// what this check saw (a supersession committed, or the policy revision
+// changed, in between), record defers the unread issue to the next scan.
 func (p Poller) dispatchedHead(ctx context.Context, first forge.Issue, actor forge.Actor, event int64) (bool, error) {
 	policy, _, err := p.current()
 	if err != nil {
@@ -561,6 +572,10 @@ type recordOutcome struct {
 	// skipped: the issue's authorization was unavailable and the gate
 	// would have decided it; nothing was recorded or released.
 	skipped bool
+	// deferred: the gate would have decided the issue but its
+	// authorization was not read this scan; nothing was recorded or
+	// released.
+	deferred bool
 }
 
 // contentKey identifies what the intake recorded for an issue: the content
@@ -637,11 +652,7 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, auth authorizatio
 			if err != nil {
 				return err
 			}
-			// A supersession snapshot did not see (it committed after
-			// dispatchedHead) left the authorization unread: the issue is
-			// delivered again on the next scan, after its reads, never
-			// past the gate without them.
-			if !superseded || auth.deferred {
+			if !superseded {
 				return observe(generation, dispatchKey)
 			}
 			outcome.redelivered = true
@@ -653,6 +664,17 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, auth authorizatio
 		// again, which the gate decides like any other.
 		if snapshot.Eligible && auth.state == authorizationUnavailable {
 			outcome.skipped = true
+			return nil
+		}
+		// No eligible observation reaches the gate with unread facts
+		// (#1811 audit LOW-5, LOW-6): the reads were skipped because the
+		// head was dispatched when the snapshot was taken, and the head
+		// record sees differs (a supersession committed, or the policy
+		// revision changed, in between). The issue is deferred like a
+		// skipped one, without counting it unavailable; the next scan
+		// reads it.
+		if snapshot.Eligible && auth.state == authorizationNotRequested && p.authorizationDue(snapshot.Issue, snapshot.AuthorizedActor, snapshot.LabelEventID) {
+			outcome = recordOutcome{deferred: true}
 			return nil
 		}
 		// The head is this content's admission-only revision (issue #1355):

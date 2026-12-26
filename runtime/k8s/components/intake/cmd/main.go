@@ -100,14 +100,18 @@ func holdLines(result intake.ScanResult) []string {
 // authorizationLines counts a scan's unavailable authorization reads
 // (ai_sdlc_intake_authorization_unavailable_total), advances the per-issue
 // streaks and sets ai_sdlc_intake_authorization_unavailable_issues, and
-// returns the bounded log lines: one warning per skipped issue, and one
-// more when an issue reaches intake.AuthorizationAlertScans. They name the
+// returns the bounded log lines: one warning per skipped issue, one line per
+// deferred issue, and one more when an issue reaches
+// intake.AuthorizationAlertScans. They name the
 // issue number and the fixed reason only.
 func authorizationLines(result intake.ScanResult, streaks *intake.AuthorizationStreaks, complete bool) []string {
 	var lines []string
 	for _, u := range result.AuthorizationUnavailable {
 		metrics.IntakeAuthorizationUnavailable(u.Reason, 1)
 		lines = append(lines, fmt.Sprintf("warning: intake skipped issue #%d: authorization unavailable (%s); its hold and disposition stay until a scan reads it", u.Issue, u.Reason))
+	}
+	for _, issue := range result.AuthorizationDeferred {
+		lines = append(lines, fmt.Sprintf("intake deferred issue #%d: its head changed after the snapshot skipped its authorization reads; the next scan reads them", issue))
 	}
 	alerts, alerting := streaks.Observe(result, complete)
 	for _, u := range alerts {

@@ -3,9 +3,12 @@ package intake
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -340,8 +343,9 @@ func TestAuthorizationGatesARedeliveredIssue(t *testing.T) {
 }
 
 // A supersession the snapshot did not see (it committed after the head
-// check, so the authorization was not read) is delivered on the next scan,
-// never in this one past the gate: record observes the head and returns.
+// check, so the authorization was not read) is deferred to the next scan,
+// never delivered in this one past the gate: record leaves the head, its
+// observation, hold and row as they are, and the next scan reads and holds.
 func TestAuthorizationDefersARedeliveryItDidNotRead(t *testing.T) {
 	f := dispositionSetup(t, 390)
 	f.advisory(390)
@@ -358,22 +362,82 @@ func TestAuthorizationDefersARedeliveryItDidNotRead(t *testing.T) {
 	}
 	reads := f.lanes.reads
 	snapshot, auth, err := f.poller.snapshot(ctx, 390)
-	if err != nil || !auth.deferred || f.lanes.reads != reads {
+	if err != nil || auth.state != authorizationNotRequested || f.lanes.reads != reads {
 		t.Fatal("the dispatched head was read", auth, err, f.lanes.reads-reads)
 	}
 	f.strand(t, publication, 390, "superseded", "clock_timestamp()")
 	before := f.observedAt(t, 390)
 	outcome, err := f.poller.record(ctx, snapshot, auth, lease.token, time.Now())
 	_, nowRevision, nowGeneration := f.head(t, 390)
-	if err != nil || outcome.redelivered || outcome.created || outcome.held != nil || nowRevision != revision || nowGeneration != generation {
-		t.Fatalf("an unread redelivery was recorded %+v %v", outcome, err)
+	if err != nil || !outcome.deferred || outcome.redelivered || outcome.created || outcome.held != nil || nowRevision != revision || nowGeneration != generation {
+		t.Fatalf("an unread redelivery was not deferred %+v %v", outcome, err)
 	}
-	if !f.observedAt(t, 390).After(before) {
-		t.Fatal("the deferred head was not observed")
+	if !f.observedAt(t, 390).Equal(before) {
+		t.Fatal("the deferred issue's observation moved")
 	}
 	f.exec(t, `UPDATE intake_cursors SET lease_token=NULL,lease_until=NULL`)
 	if r := f.scan(t); len(r.Holds) != 1 || r.Holds[0].Reason != store.LaneHoldDispositionPending || f.lanes.reads != reads+1 {
 		t.Fatalf("the deferred redelivery was not gated on the next scan %+v", r)
+	}
+}
+
+// policyFlip changes the signed-policy revision intake reads right after
+// the second REST read of one issue: between the snapshot's head check and
+// record (#1811 audit LOW-6).
+type policyFlip struct {
+	*laneSource
+	issue, calls int
+	flip         func()
+}
+
+func (s *policyFlip) Issue(ctx context.Context, n int) (forge.Issue, error) {
+	issue, err := s.laneSource.Issue(ctx, n)
+	if n == s.issue {
+		if s.calls++; s.calls == 2 && s.flip != nil {
+			s.flip()
+		}
+	}
+	return issue, err
+}
+
+// A policy revision that changes between the head check and record leaves
+// a dispatched advisory unread under a new dispatch key: the scan defers it
+// (no record, hold or row, not counted unavailable), and the next scan
+// reads it and holds it for its disposition (#1811 audit LOW-6).
+func TestAuthorizationDefersAnIssueWhosePolicyChangedMidSnapshot(t *testing.T) {
+	f := dispositionSetup(t, 392)
+	f.advisory(392)
+	f.poller.Dispositions = false
+	if first := f.scan(t); first.Recorded != 1 {
+		t.Fatalf("advisory not dispatched with the gate off %+v", first)
+	}
+	f.poller.Dispositions = true
+	policy, identity, err := f.poller.Authority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := policy
+	f.poller.Authority = func() (authority.Policy, authority.Identity, error) { return current, identity, nil }
+	changed := policy
+	changed.ProjectSHA256 = strings.Repeat("c", 64)
+	source := &policyFlip{laneSource: f.lanes, issue: 392, flip: func() { current = changed }}
+	f.poller.Source = source
+	_, revision, generation := f.head(t, 392)
+	reads := f.lanes.reads
+	r := f.scan(t)
+	if source.calls != 2 || current.Revision() != changed.Revision() {
+		t.Fatal("the policy did not change between the reads", source.calls)
+	}
+	_, nowRevision, nowGeneration := f.head(t, 392)
+	if !slices.Equal(r.AuthorizationDeferred, []int{392}) || len(r.AuthorizationUnavailable) != 0 || r.Recorded != 0 || len(r.Holds) != 0 || f.lanes.reads != reads || nowRevision != revision || nowGeneration != generation {
+		t.Fatalf("an unread advisory under a changed policy was not deferred %+v", r)
+	}
+	if state, _, _, _ := f.disposition(t, 392); state != "" {
+		t.Fatal("a deferred advisory was requested a disposition", state)
+	}
+	next := f.scan(t)
+	if f.lanes.reads != reads+1 || len(next.AuthorizationDeferred) != 0 || len(next.Holds) != 1 || next.Holds[0].Reason != store.LaneHoldDispositionPending {
+		t.Fatalf("the deferred advisory was not gated on the next scan %+v", next)
 	}
 }
 
@@ -395,7 +459,26 @@ func TestAuthorizationHeadLookupFailureStopsTheScan(t *testing.T) {
 	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	_, auth, err := f.poller.snapshot(short, 391)
-	if err == nil || ScanStep(err) != "revision-lookup" || auth.deferred || f.lanes.reads != reads {
+	if err == nil || ScanStep(err) != "revision-lookup" || auth.state != authorizationNotRequested || f.lanes.reads != reads {
 		t.Fatal("a failing head lookup did not stop the scan", ScanStep(err), err, auth, f.lanes.reads-reads)
+	}
+}
+
+// plainSource is a Source without the authorship reads.
+type plainSource struct{ Source }
+
+// A Source without the authorship reads never requests a disposition, so
+// its advisory is never deferred as unread: it is recorded as with the gate
+// off, every scan (#1811 audit LOW-6 guard).
+func TestAuthorizationSourceWithoutAuthorshipIsNeverDeferred(t *testing.T) {
+	f := dispositionSetup(t, 393)
+	f.advisory(393)
+	f.poller.Source = plainSource{f.lanes}
+	r := f.scan(t)
+	if len(r.AuthorizationDeferred) != 0 || r.Recorded != 1 || len(r.Holds) != 0 || f.recorded(t, 393) != f.lanes.main {
+		t.Fatalf("an advisory from a Source without authorship reads was deferred or held %+v", r)
+	}
+	if again := f.scan(t); len(again.AuthorizationDeferred) != 0 {
+		t.Fatalf("a recorded advisory was deferred %+v", again)
 	}
 }
