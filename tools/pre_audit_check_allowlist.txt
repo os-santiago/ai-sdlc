@@ -1,0 +1,109 @@
+# Reviewed real-clock waits in tests, for tools/pre_audit_check.py (issue #1774).
+# One entry per file: path:reason. An entry whose file no longer waits on the
+# real clock is an error, so remove it when the file moves to a fake clock.
+# Seeded from main at 374986ed as found, without changing the tests. New
+# waits belong on the harness's fake clock (synctest in Go, a patched clock in
+# Python), not here.
+#
+# Python: child-process stand-ins and fake servers that hang or delay so a timeout under test fires.
+tools/test_browser_fixture_budget.py:child process sleeps 20 ms to model a contained fixture run
+tools/test_installer_process.py:child processes hang until the process-group timeout kills them; polls for the child pid file
+tools/test_install_images.py:fake executable hangs so the image tool timeout fires
+tools/test_local_sno.py:child process hangs past the stream timeout
+tools/test_managed_registry_install.py:fake registry trickles bytes slowly to exercise the transfer bound
+tools/test_release_target_stream.py:child processes hang past the bounded-output timeout; polls for the grandchild pid
+tools/test_supply_chain_install.py:fake server trickles bytes; fake install.py hangs past the timeout
+tools/test_upgrade_fence_client.py:child processes hang until the fence command timeout kills them; polls for the pid file
+tools/test_upgrade_migrator.py:child process hangs past the migrator command timeout
+tools/test_install_model_probe.py:fake model endpoint delays or hangs answers to exercise probe deadlines; spaces requests past a rate window
+tools/test_openshift_up_install.py:child processes hang until the installer reaps them; polls /proc for zombie state
+# Python: bounded polls and real-time measurements.
+tools/test_helm_chart_backup.py:polls concurrent shell runs until all but one finish (bounded by a 55 s limit)
+tools/test_install_model_hosted.py:measures event-loop starvation by timing a 10 ms sleep on another thread
+tools/test_review_repair_upgrade_targets.py:one second so the approval timestamp follows the CA rotation timestamp
+tools/test_tekton_ci_pipeline.py:waits past git's racy-index window so stat data decides
+# Go: waits past an expiry stamped by PostgreSQL (clock_timestamp) or by the code under test with the wall clock.
+runtime/k8s/internal/execution/browser_journal_test.go:waits past the request expiry; polls the journal
+runtime/k8s/internal/execution/build_journal_test.go:waits past the build command expiry; polls the journal
+runtime/k8s/internal/execution/candidate_test.go:waits past the durable claim expiry; polls for the holder
+runtime/k8s/internal/execution/capture_refusal_test.go:waits past the durable claim expiry
+runtime/k8s/internal/execution/delivery_journal_test.go:waits 1.2 s past a database-stamped delivery claim
+runtime/k8s/internal/execution/delivery_quarantine_test.go:waits 1.2 s past a database-stamped delivery claim
+runtime/k8s/internal/execution/deployment_journal_test.go:waits around the deployment authority expiry; polls the journal
+runtime/k8s/internal/execution/external_repair_test.go:waits past the child request expiry
+runtime/k8s/internal/execution/external_review_mutants_test.go:waits past the external review round deadline
+runtime/k8s/internal/execution/external_review_publish_test.go:waits past a database-stamped external review round deadline
+runtime/k8s/internal/execution/external_review_recovery_test.go:waits past a database-stamped external review round deadline
+runtime/k8s/internal/execution/lifecycle_test.go:waits past the durable claim expiry; polls for the holder
+runtime/k8s/internal/execution/merge_flow_test.go:waits past the merge authority expiry
+runtime/k8s/internal/execution/model_test.go:waits past the durable claim expiry
+runtime/k8s/internal/execution/promotion_journal_test.go:waits past the promotion claim expiry; polls the journal
+runtime/k8s/internal/execution/provenance_journal_test.go:waits past the provenance claim expiry; polls the journal
+runtime/k8s/internal/execution/repair_connected_test.go:waits after setting a database expiry to clock_timestamp(); fake model answers with delays
+runtime/k8s/internal/execution/repair_repository_rotation_test.go:waits after setting a database expiry to clock_timestamp()
+runtime/k8s/internal/execution/retained_build_context_test.go:waits past the build command expiry; polls the journal
+runtime/k8s/internal/execution/review_feedback_test.go:waits past the review feedback expiry; polls the journal
+runtime/k8s/internal/execution/verification_claim_test.go:waits past the verification claim expiry
+runtime/k8s/internal/podtransport/browser_kind_test.go:waits past the browser request expiry
+runtime/k8s/internal/provenance/verify_test.go:waits past the provenance authority expiry
+# Go: lets a goroutine block on a PostgreSQL lock before the holder commits.
+runtime/k8s/internal/execution/inbox_test.go:lets the claim block on a row lock before commit; polls for the waiter
+runtime/k8s/internal/execution/publication_journal_test.go:lets the acknowledgement block on a lock before commit; polls the journal
+runtime/k8s/internal/execution/review_journal_test.go:lets the completion block on a lock before commit
+runtime/k8s/internal/execution/review_dispatch_test.go:releases a held lock after 400 ms in a goroutine
+runtime/k8s/internal/intake/observations_test.go:holds the head lock past the observation bound; polls for the waiter
+runtime/k8s/internal/store/model_reservations_test.go:lets the claim block on a row lock before commit
+runtime/k8s/internal/store/stop_feedback_note_test.go:polls for the share-lock waiter, then holds the lock past its bound
+# Go: fake servers and transports that delay answers to exercise client bounds.
+runtime/k8s/internal/mergewriter/writer_test.go:fake GitHub merge endpoint answers after 6 s to exercise the client timeout
+runtime/k8s/internal/podtransport/exchange_retry_test.go:fake exchange outlasts the read-attempt bound
+runtime/k8s/internal/podtransport/exchange_spdy_test.go:fake SPDY and websocket servers hold answers to exercise exchange bounds
+runtime/k8s/internal/podtransport/exchange_test.go:fake exchange delays its answer
+runtime/k8s/internal/podtransport/repository_tests_test.go:fake runner answers slowly or past the 5 s request bound
+runtime/k8s/internal/podtransport/repository_tests_import_test.go:fake runner delays its answer
+runtime/k8s/internal/podtransport/repository_tests_services_test.go:fake services delay readiness
+runtime/k8s/internal/podtransport/browser_run_test.go:fake browser run delays its answer
+runtime/k8s/internal/podtransport/workspace_test.go:fake workspace transfer delays its answer
+runtime/k8s/internal/repositorytests/services_test.go:fake services delay readiness past and within the bound
+runtime/k8s/internal/tektontasks/tool_test.go:slow fake journal delays Begin before failing
+runtime/k8s/internal/stopfeedback/feedback_test.go:fake sender delays by the case's configured duration
+runtime/k8s/internal/modelbroker/provider_metrics_test.go:cancels the context after 50 ms in a goroutine
+runtime/k8s/internal/execution/tools_timeout_test.go:the fake cancellation outlasts the tool timeout window
+# Go: bounded polls for a goroutine, process, lock holder or cluster object.
+runtime/k8s/components/migrator/cmd/upgrade_fence_test.go:polls for the fence holder
+runtime/k8s/components/model-mailbox/cmd/main_linux_test.go:polls for the mailbox socket
+runtime/k8s/internal/execution/build_queue_test.go:polls the build queue
+runtime/k8s/internal/execution/completion_handoff_test.go:polls for the handoff
+runtime/k8s/internal/execution/deployment_runtime_test.go:polls the deployment runtime
+runtime/k8s/internal/execution/install_tools_linux_test.go:polls for the tool process
+runtime/k8s/internal/execution/merge_journal_test.go:polls the merge journal
+runtime/k8s/internal/execution/merge_stranding_test.go:paces sends by a fixed interval
+runtime/k8s/internal/execution/model_kind_test.go:polls the kind cluster
+runtime/k8s/internal/execution/production_completion_test.go:polls for completion
+runtime/k8s/internal/execution/promotion_handoff_test.go:polls for the handoff
+runtime/k8s/internal/execution/provenance_handoff_test.go:polls for the handoff
+runtime/k8s/internal/execution/published_records_test.go:polls for the published record
+runtime/k8s/internal/execution/readiness_test.go:polls readiness
+runtime/k8s/internal/execution/repair_concurrency_test.go:polls for the concurrent repair
+runtime/k8s/internal/execution/terminal_journal_test.go:polls the terminal journal
+runtime/k8s/internal/execution/verification_repair_connected_test.go:lets the verification repair start before the next step
+runtime/k8s/internal/executor/call_budget_linux_test.go:lets the call-budget watcher run, then polls it
+runtime/k8s/internal/executor/process_linux_test.go:polls for the process
+runtime/k8s/internal/executor/start_linux_test.go:lets the stop watcher run, then polls it
+runtime/k8s/internal/flowconsole/server_test.go:polls the server
+runtime/k8s/internal/modelbroker/authority_test.go:polls the broker authority
+runtime/k8s/internal/modelbroker/dispatch_test.go:polls the dispatch
+runtime/k8s/internal/modelmailbox/server_linux_test.go:polls the mailbox; waits several keepalive intervals
+runtime/k8s/internal/modelmailbox/tools_linux_test.go:polls the mailbox tools
+runtime/k8s/internal/podtransport/generative_kind_test.go:polls the kind cluster
+runtime/k8s/internal/podtransport/kind_test.go:polls the kind cluster
+runtime/k8s/internal/podtransport/resources_test.go:polls the resources
+runtime/k8s/internal/podtransport/review_kind_test.go:polls the kind cluster
+runtime/k8s/internal/podtransport/workspace_kind_test.go:polls the kind cluster
+runtime/k8s/internal/repositorytests/ready_linux_test.go:lets WaitReady start before PublishReady
+runtime/k8s/internal/repositorytests/runner_test.go:waits for the killed process to leave /proc
+runtime/k8s/internal/store/repair_lock_test.go:polls for the lock holder
+runtime/k8s/internal/store/repair_model_lifecycle_test.go:polls, then waits out the remaining lifetime
+runtime/k8s/internal/store/upgrade_fence_test.go:polls for the fence holder
+runtime/k8s/internal/store/upgrade_inspection_test.go:polls the inspection
+runtime/k8s/internal/verification/recipe_kind_test.go:polls the kind cluster
