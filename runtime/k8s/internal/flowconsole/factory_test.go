@@ -1166,3 +1166,26 @@ func TestFactoryReplacedWorkItemsLateMergeIsADelivery(t *testing.T) {
 		t.Fatalf("late merge of the replaced item %+v %+v", f, doc.Lots)
 	}
 }
+
+// Failure groups that tie on count, category and cause (unclassified stops at
+// two stations) are ordered by station, so every read gives the same bytes.
+func TestFactoryFailuresTieOnStation(t *testing.T) {
+	var events []flowevent.Event
+	for i, stage := range []string{"verification", "execution", "publication", "review"} {
+		b := newFB(t, 700+i)
+		b.admitted().stage(1, "execution", flowevent.KindCompleted, "").add(time.Minute, 1, stage, "probe", flowevent.KindFailed, "")
+		events = append(events, b.events...)
+	}
+	want := []string{"generation", "publication", "review", "verification"}
+	for run := 0; run < 50; run++ {
+		doc := Factory(events, Status{Source: "fixture"}, time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
+		if len(doc.Failures) != len(want) {
+			t.Fatalf("failures %+v", doc.Failures)
+		}
+		for i, f := range doc.Failures {
+			if f.Category != CategoryUnclassified || f.Cause != CauseUnknown || f.Count != 1 || f.Station != want[i] {
+				t.Fatalf("run %d: failures %+v", run, doc.Failures)
+			}
+		}
+	}
+}

@@ -242,7 +242,9 @@ def _stored(installer, kubectl, cluster_uid, name):
 def rescope(installer, kubectl, cluster_uid, name, source, target, intent, account, version):
     """Re-scope an installed GitHub credential from source to target: the
     explicit rescope path of an audited repository rotation (`repository
-    rotate`, #1643), the only caller (a test keeps it so). Every other path
+    rotate`, #1643, and `repository connect`, #1757 S7c, whose recovery
+    scopes it back to the parked repository), the only callers (a test keeps
+    it so). Every other path
     refuses a credential of another repository (_configure).
 
     intent is the rotation's live intent document in its credentials phase,

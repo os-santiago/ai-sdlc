@@ -1931,14 +1931,19 @@ def _main(argv, stack):
     if COMMAND_EFFECTS.get(args.command) == WRITES:
         install_repository_rotate.refuse_unbound_cluster(read_resource(kubectl, 'configmap', 'ai-sdlc-authority'),
                                                          rotation)
+        reader = SimpleNamespace(
+            state=state, run=run, kubectl=kubectl, provider=provider,
+            helm=[binaries['helm'], '--kubeconfig', str(kubeconfig), '--kube-context', kube_context],
+            database=install_repository_rotate.database(kubectl))
+        if rotation is not None:
+            # A repository connect's barrier (#1757 S7c V1): its cluster
+            # marker and database token, before any apply.
+            rotation.barrier(reader, 'identities')
         # The delivery gate's cluster half (#1757 S3), before any apply: a
         # non-home repository's delivery rests on its allowlist entry as the
         # database chain records it, and on no collision in the shared
         # namespace (its offline half ran in local_gate).
-        install_repository_rotate.delivery_gate(state, args, rotation, SimpleNamespace(
-            state=state, run=run, kubectl=kubectl, provider=provider,
-            helm=[binaries['helm'], '--kubeconfig', str(kubeconfig), '--kube-context', kube_context],
-            database=install_repository_rotate.database(kubectl)), cluster_uid, delivery_contents)
+        install_repository_rotate.delivery_gate(state, args, rotation, reader, cluster_uid, delivery_contents)
 
     # The derived production link, read on every install once the cluster is
     # known to be ours: the address changes when the cluster is recreated,
@@ -2193,7 +2198,7 @@ def _main(argv, stack):
         execution_values['merge']['configJSON'] = json.dumps(native_policy, sort_keys=True)
     public_values = configure_identities(kubectl, provider, image_lock(args.images),
                                          cluster_uid, args.repository, args.environment,
-                                         freeze=args.profile == 'maintenance', candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
+                                         freeze=(args.profile == 'maintenance' if rotation is None else rotation.policy_freeze(args.profile == 'maintenance')), candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
                                          project_manifest=project_manifest, flow_console=bool(args.flow_console),
                                          # CI-failure repair derives its round through the same
                                          # repair-external-review grant (docs/operations/ci-failure-repair.md).
@@ -2304,6 +2309,10 @@ def _main(argv, stack):
         # The chart renders the controller's Role and RoleBinding in the
         # delivery namespace; on a fresh cluster nothing else has created it.
         ensure_production_namespace(kubectl, delivery['namespace'])
+    # The chart and value files this run renders, by content (#1757 S7c
+    # N-a): stored, never rendered, so a later repository connect can pin
+    # the chart the release was installed with.
+    public_values['installer'] = {'chartTreeSHA': chart_tree_sha(args.platform, args.profile)}
     if rotation is not None:
         # Intake stays paused until the rotation verifies the new revision;
         # a restore admits only the recorded home binding (#1644).
@@ -2319,7 +2328,10 @@ def _main(argv, stack):
                  '--namespace', NAMESPACE, *chart_value_files(args.platform, args.profile, args.images),
                  # Poll readiness during recovery rather than failing immediately
                  # on a Deployment's stale ProgressDeadlineExceeded condition.
-                 '-f', values.name, '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
+                 '-f', values.name, '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout,
+                 # An explicit bound (#1757 S7c N-b): a revision a later
+                 # connect or rollback needs is pruned only past it.
+                 '--history-max', str(HELM_HISTORY_MAX)])
     with explained_rollout(kubectl):
         run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
                        '--timeout', args.timeout])
@@ -2685,6 +2697,29 @@ def chart_value_files(platform, profile, images):
     installed with either form re-renders identically (#1597 step 4)."""
     return ['-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (profile + '.json'),
             '-f', platform_overlay(platform), '-f', images]
+
+
+# The Helm release history the installer keeps (#1757 S7c N-b).
+HELM_HISTORY_MAX = 50
+
+
+def chart_tree_files(platform, profile):
+    """The files a runtime render reads besides the image lock and the
+    generated values: the chart directory and the committed value files
+    (chart_value_files), as paths relative to the checkout."""
+    files = sorted(path for path in CHART.rglob('*') if path.is_file())
+    files += [LOCAL / 'values.yaml', LOCAL / 'profiles' / (profile + '.json'), platform_overlay(platform)]
+    return [path.relative_to(ROOT) for path in files]
+
+
+def chart_tree_sha(platform, profile):
+    """The SHA-256 over the chart directory and the committed value files a
+    render of platform and profile reads: every relative path with the
+    SHA-256 of its content, in order (installer.chartTreeSHA, #1757 S7c)."""
+    entries = []
+    for relative in chart_tree_files(platform, profile):
+        entries.append(str(relative) + '\0' + digest((ROOT / relative).read_bytes()) + '\n')
+    return digest(''.join(entries).encode())
 
 
 def generated_values(platform, values):
