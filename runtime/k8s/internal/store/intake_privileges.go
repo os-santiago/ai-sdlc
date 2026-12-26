@@ -10,7 +10,21 @@ package store
 var intakePrivileges = append([]string{
 	`GRANT SELECT ON intake_backoff_resets TO aisdlc_intake`,
 	`GRANT INSERT(id,repository,config_digest,actor,note,failures_before,next_poll_before) ON intake_backoff_resets TO aisdlc_intake`,
-}, append(intakeLanePrivileges, intakeReadinessPrivileges...)...)
+}, append(append(intakeLanePrivileges, intakeReadinessPrivileges...), intakeDispositionPrivileges...)...)
+
+// intakeDispositionPrivileges serve the dependency disposition gate
+// (migration 0102, issue #1732 stage 3): the intake reads disposition rows
+// (never the summary, the lease token, the nonce or the PipelineRun),
+// requests one (pending), renews, releases or supersedes one and settles a
+// not_affected verdict, and records the comment intent. It cannot write a
+// verdict, a reason, a summary, a nonce or a claim: only the worker's update
+// policy and grants admit those (dispositionWorkerPrivileges).
+var intakeDispositionPrivileges = []string{
+	`GRANT SELECT(repository,issue_number,content_revision,request,body_sha256,base_revision,authority_revision,state,verdict,reason,release_reason,lease_until,requested_at,expires_at,observed_at,finished_at) ON dependency_dispositions TO aisdlc_intake`,
+	`GRANT INSERT(repository,issue_number,content_revision,request,body_sha256,base_revision,authority_revision,expires_at) ON dependency_dispositions TO aisdlc_intake`,
+	`GRANT UPDATE(state,release_reason,lease_token,lease_until,base_revision,observed_at,finished_at) ON dependency_dispositions TO aisdlc_intake`,
+	`GRANT INSERT(repository,issue_number,body_sha256,base_revision,template,content_revision,request) ON disposition_feedback TO aisdlc_intake`,
+}
 
 // intakeReadinessPrivileges serve the repository readiness gate (migration
 // 0078, docs/operations/repository-readiness.md): the intake reads readiness
