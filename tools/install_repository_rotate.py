@@ -82,6 +82,8 @@ FROM_HOME_PHASES = tuple(phase for phase in PHASES if phase != 'disconnect')
 # repository disconnect's phases (#1757 S6, install_repository_disconnect):
 # its intent shares this module's intent file, lock and write block.
 DISCONNECT_PHASES = ('validate', 'snapshot', 'drain', 'unbind-release', 'unbind-record', 'verify')
+# A repository connect's phases (#1757 S7, install_repository_connect).
+CONNECT_PHASES = ('validate', 'snapshot', 'mark', 'credentials', 'identities', 'upgrade', 'record', 'verify')
 DONE = 'done'
 NAMESPACE = 'ai-sdlc-runtime'
 RELEASE = 'ai-sdlc'
@@ -106,6 +108,12 @@ SERVED_STATES = ('bound', 'unbound')
 # in-cluster layer of the unbound gate, which holds when the local state is
 # lost. Written by repository disconnect (S6), removed by repository connect.
 BINDING_STATE_ANNOTATION = 'ai-sdlc.io/binding-state'
+# The cluster marker of a running repository connect (#1757 S7): its plan
+# digest and target, and the advisory heartbeat (install_repository_connect).
+CONNECT_PLAN_ANNOTATION = 'ai-sdlc.io/connect-plan'
+CONNECT_TARGET_ANNOTATION = 'ai-sdlc.io/connect-target'
+CONNECT_HEARTBEAT_ANNOTATION = 'ai-sdlc.io/connect-heartbeat'
+CONNECT_ANNOTATIONS = (CONNECT_PLAN_ANNOTATION, CONNECT_TARGET_ANNOTATION, CONNECT_HEARTBEAT_ANNOTATION)
 STATUS_VERSION = 'ai-sdlc.repository-status/v1'
 # The operator allowlist (#1757): its migrator inspection and document.
 ALLOWLIST_INSPECTION_VERSION = 'ai-sdlc.repository-allowlist-inspection/v1'
@@ -204,12 +212,14 @@ class AllowlistInvalid(ValueError):
 
 
 class MigratorRefusal(ValueError):
-    """unbind-repository's refusal (#1757 S6): suffix is its fixed reason
-    (not-frozen, not-bound or busy), or '' for the generic denial (a malformed
-    request, or the maintenance lock held by another operation)."""
+    """A migrator refusal with its fixed reason: unbind-repository's (#1757
+    S6: not-frozen, not-bound or busy) and the connect operations' (S7a:
+    CONNECT_SUFFIXES, or 'unsupported' for a migrator that predates them),
+    or '' for the generic denial (a malformed request, or the maintenance
+    lock held by another operation)."""
 
     def __init__(self, suffix):
-        super().__init__('The migrator refused unbind-repository' + (': ' + suffix if suffix else ''))
+        super().__init__('The migrator refused the operation' + (': ' + suffix if suffix else ''))
         self.suffix = suffix
 
 
@@ -345,8 +355,9 @@ def read_intent(state):
     if intent is not None:
         # The phase belongs to the intent's own operation (#1757 S6): a
         # disconnect phase in a rotation intent, or the reverse, is refused.
-        operation = 'disconnect' if disconnecting(intent) else 'rotation'
-        if intent.get('phase') not in (DISCONNECT_PHASES if disconnecting(intent) else PHASES) + (DONE,):
+        operation = 'disconnect' if disconnecting(intent) else 'connect' if connecting(intent) else 'rotation'
+        phases = DISCONNECT_PHASES if disconnecting(intent) else CONNECT_PHASES if connecting(intent) else PHASES
+        if intent.get('phase') not in phases + (DONE,):
             raise Refused('Invalid repository ' + operation + ' intent: phase ' + str(intent.get('phase'))[:40]
                           + ' is not one of its phases: ' + str(Path(state) / INTENT))
     return intent
@@ -1065,7 +1076,8 @@ def apply_values(adapter, values):
         json.dump(values, handle)
         handle.flush()
         adapter.run(adapter.helm + ['upgrade', RELEASE, str(install.CHART), '-n', NAMESPACE, '-f', handle.name,
-                                    '--wait=legacy', '--timeout', '10m'], capture_output=True)
+                                    '--wait=legacy', '--timeout', '10m', '--history-max', str(install.HELM_HISTORY_MAX)],
+                    capture_output=True)
 
 
 def phase_snapshot(adapter, intent, context):
@@ -1110,16 +1122,23 @@ def migrator(adapter, operation, payload):
     permanent identity refusal is told apart."""
     if operation not in ('inspect-repository-quiescence', 'record-repository-connection', 'disconnect-repository',
                          'inspect-repository-binding', 'inspect-repository-allowlist', 'record-repository-allowlist',
-                         'unbind-repository'):
+                         'unbind-repository') + CONNECT_OPERATIONS + OFFLINE_OPERATIONS:
         raise Refused('Unsupported migrator operation')
     values = helm_values(adapter)
     image = str((values.get('image') or {}).get('repository', '')) + '@' + str((values.get('migrator') or {}).get('digest', ''))
     if not re.fullmatch(r'quay\.io/os-santiago/ai-sdlc@sha256:[a-f0-9]{64}', image) or adapter.provider not in ('podman', 'docker'):
         raise Refused('The release\'s pinned reviewed migrator image is required')
-    parsed = urllib.parse.urlsplit(payload.get('databaseURL', ''))
-    if parsed.scheme != 'postgresql' or parsed.hostname != '127.0.0.1':
-        raise Refused('The migrator reaches only the forwarded database')
-    argv = [adapter.provider, 'run', '--rm', '-i', '--network', 'host', '--read-only', '--cap-drop=ALL',
+    if operation in OFFLINE_OPERATIONS:
+        # No database: no network at all (#1757 S7c).
+        if 'databaseURL' in payload:
+            raise Refused('The migrator\'s offline operations take no database')
+        network = 'none'
+    else:
+        parsed = urllib.parse.urlsplit(payload.get('databaseURL', ''))
+        if parsed.scheme != 'postgresql' or parsed.hostname != '127.0.0.1':
+            raise Refused('The migrator reaches only the forwarded database')
+        network = 'host'
+    argv = [adapter.provider, 'run', '--rm', '-i', '--network', network, '--read-only', '--cap-drop=ALL',
             '--security-opt=no-new-privileges', '--memory=256m', '--cpus=1', '--log-driver=none', image, operation]
     quiescence = operation == 'inspect-repository-quiescence'
     try:
@@ -1144,6 +1163,13 @@ def migrator(adapter, operation, payload):
             # Only the fixed suffix is read, never the rest of stderr.
             raise MigratorRefusal(next((suffix for suffix in ('not-frozen', 'not-bound', 'busy')
                                         if result.stderr.rstrip().endswith(': ' + suffix)), ''))
+        if operation in CONNECT_OPERATIONS + OFFLINE_OPERATIONS:
+            # The store's fixed refusal suffixes (#1757 S7a); only the class
+            # is read from stderr, never shown.
+            ending = result.stderr.rstrip()
+            if ending.endswith('unknown migrator operation'):
+                raise MigratorRefusal('unsupported')
+            raise MigratorRefusal(next((suffix for suffix in CONNECT_SUFFIXES if ending.endswith(': ' + suffix)), ''))
         # The allowlist commands' fixed refusal suffixes (#1757); only the
         # class is read from stderr, never shown.
         if operation in ('inspect-repository-allowlist', 'record-repository-allowlist'):
@@ -1165,6 +1191,14 @@ def migrator(adapter, operation, payload):
         if quiescence:
             raise repository_drain.InspectionUnavailable('invalid-output') from None
         raise ValueError('The migrator output is invalid') from None
+
+
+# The connect's migrator operations (#1757 S7a, S7c) and their fixed refusal
+# suffixes; the offline ones run without a database (and without network).
+CONNECT_OPERATIONS = ('register-connect-plan', 'abort-connect-plan', 'inspect-connect-plan', 'connect-repository')
+OFFLINE_OPERATIONS = ('policy-revision', 'binding-digests')
+CONNECT_SUFFIXES = ('not-unbound', 'other-active', 'plan-unknown', 'plan-aborted', 'plan-connected', 'plan-mismatch',
+                    'unbound-changed', 'binding', 'not-allowed', 'not-frozen-variant', 'maintenance-identity')
 
 
 def inspect_quiescence(adapter, repository_):
@@ -2078,7 +2112,11 @@ class Rotation:
         self.source, self.target, self.home = plan_['source']['repository'], plan_['target'], plan_['home']
         self.source_project = plan_['source']['projectSHA256']
         self.manifest_sha256 = intent['completed']['validate']['manifestSHA256']
-        self.restore = plan_.get('restore')
+        # A connect (#1757 S7) serves from unbound; its restore is a flag
+        # (the parked binding, read live), not a rotation's recorded home.
+        self.connect = connecting(intent)
+        self.restore = None if self.connect else plan_.get('restore')
+        self.reader = None
         # The allowlist entry the plan admitted the target by (#1757), with
         # the unfilled manifest digest it pins.
         self.allowlist = plan_.get('allowlist')
@@ -2109,13 +2147,46 @@ class Rotation:
         return (policy.get('projectSHA256', '') == self.source_project and isinstance(manifest, dict)
                 and manifest.get('repository') == self.target and manifest_digest(manifest) == self.manifest_sha256)
 
+    def policy_freeze(self, requested):
+        """The policy freeze the installer configures (L-a, #1757 S7): a
+        connect keeps the policy frozen through identities, upgrade and
+        record whatever the profile asks; verify unfreezes it once the
+        database records the connection. Otherwise requested."""
+        if self.connect and self.intent['phase'] in ('identities', 'upgrade', 'record'):
+            return True
+        return requested
+
+    def barrier(self, reader, phase):
+        """A connect's barrier inside its installer run (V1, #1757 S7c):
+        before any apply (identities) and again before the Helm upgrade
+        (upgrade, from release), the cluster marker must still be this
+        plan's and the database token still active. reader is install.py's
+        migrator reader (state, run, kubectl, helm, provider, database). A
+        rotation's run has no barrier."""
+        if not self.connect:
+            return
+        if reader is None:
+            raise Refused('The repository connect\'s installer run has no database reader for its barrier')
+        self.reader = reader
+        import install_repository_connect
+        install_repository_connect.installer_barrier(reader, self.intent, phase)
+
     def identities(self, policy_json):
         """Phase 4 is done: record the rotated policy's digest. A restore
         accepts only the recorded home policy, byte for byte, before Helm
-        changes anything."""
+        changes anything. A connect's policy must be frozen (policy_freeze),
+        and a connect --restore's must be the parked policy as a JSON
+        document (the store compares Go's revision at record)."""
         policy = json.loads(policy_json)
         if policy.get('repository') != self.target:
             raise Refused('The configured identities do not serve the rotation target')
+        if self.connect:
+            if policy.get('freeze') is not True:
+                raise Refused('The repository connect\'s configured policy is not frozen; nothing was upgraded')
+            if self.intent['plan'].get('restore') is True:
+                import install_repository_connect
+                if policy != json.loads(install_repository_connect.parked_document(self.intent)['policyJSON']):
+                    raise Refused('The restored authority policy is not the parked policy; nothing was upgraded')
         if self.restore and policy_json != recorded_binding(self.restore)['authority']['policyJSON']:
             raise Refused('The restored authority policy is not byte-identical to the recorded home binding; nothing '
                           'was upgraded')
@@ -2129,6 +2200,20 @@ class Rotation:
         configuration and project manifest, byte for byte, so the project
         ConfigMap keeps its name and the intake its cursor."""
         values.setdefault('runtime', {})['intakePaused'] = True
+        if self.connect:
+            if values['runtime'].get('unbound'):
+                raise Refused('The repository connect\'s release values keep the runtime unbound; nothing was upgraded')
+            # The last barrier before the Helm upgrade (V1).
+            self.barrier(self.reader, 'upgrade')
+            if self.intent['plan'].get('restore') is True:
+                import install_repository_connect
+                parked = install_repository_connect.parked_document(self.intent)
+                intake = (values.get('intake') or {}).get('configJSON')
+                project = (values.get('project') or {}).get('manifestJSON')
+                if intake != parked['intakeJSON'] or project != parked['projectJSON']:
+                    raise Refused('The restored intake configuration or project manifest is not the parked one, byte for '
+                                  'byte; nothing was upgraded')
+            return
         if not self.restore:
             return
         intake = (values.get('intake') or {}).get('configJSON')
@@ -2185,12 +2270,35 @@ def disconnecting(intent):
     return isinstance(intent.get('plan'), dict) and intent['plan'].get('operation') == 'disconnect'
 
 
+def connecting(intent):
+    """Whether intent is a repository connect's (#1757 S7): its plan names
+    the connect operation and says connect: true."""
+    return (isinstance(intent, dict) and isinstance(intent.get('plan'), dict)
+            and intent['plan'].get('operation') == 'connect' and intent['plan'].get('connect') is True)
+
+
+def operation_name(intent):
+    return 'disconnect' if disconnecting(intent) else 'connect' if connecting(intent) else 'rotation'
+
+
 def resume_command(intent):
-    return './install.sh repository ' + ('disconnect' if disconnecting(intent) else 'rotate')
+    return './install.sh repository ' + ('disconnect' if disconnecting(intent) else 'connect' if connecting(intent)
+                                         else 'rotate')
+
+
+# A connect's intent abandon accepts by its phases (install_repository_connect
+# .abandon): the mark phase's effects (the token and the marker) are undone
+# by the abandon itself.
+CONNECT_ABANDONABLE = ('validate', 'snapshot', 'mark')
 
 
 def abandon_hint(intent):
     """For an intent abandon would accept (by its phases): the pointer."""
+    if connecting(intent):
+        if intent['phase'] in CONNECT_ABANDONABLE and set(intent.get('completed', {})) <= set(EFFECT_FREE):
+            return ('; or, since it changed no runtime or credential yet, abandon it: --abandon --confirm '
+                    + intent['planDigest'])
+        return ''
     if intent['phase'] in ABANDONABLE and set(intent.get('completed', {})) <= set(EFFECT_FREE):
         return ('; or, since it changed nothing durable yet, abandon it: --abandon --confirm ' + intent['planDigest'])
     return ''
@@ -2202,7 +2310,7 @@ def refuse_interrupted(state):
     back, a policy or intake restored) under the rotation's stored "done"."""
     intent = read_intent(state)
     if intent is not None:
-        raise Refused('A repository ' + ('disconnect' if disconnecting(intent) else 'rotation') + ' is interrupted '
+        raise Refused('A repository ' + operation_name(intent) + ' is interrupted '
                       '(plan ' + intent['planDigest'] + ', phase ' + intent['phase'] + '); resume it: '
                       + resume_command(intent) + ' --resume --confirm ' + intent['planDigest'] + abandon_hint(intent))
 
@@ -2308,21 +2416,55 @@ def binding_state_annotation(resource):
 
 def connect_rotation(rotation):
     """Whether rotation (a Rotation, an intent, or None) is a repository
-    connect's: its plan says connect: true. The marker is an unkeyed local
-    plan digest (#1757 S7 binds it to in-cluster authority)."""
-    intent = getattr(rotation, 'intent', rotation)
-    return isinstance(intent, dict) and isinstance(intent.get('plan'), dict) and intent['plan'].get('connect') is True
+    connect's (connecting). Local state only: refuse_unbound_cluster also
+    requires the cluster marker of that plan (#1757 S7)."""
+    return connecting(getattr(rotation, 'intent', rotation))
+
+
+def connect_marker(resource):
+    """The connect marker an authority ConfigMap (kubectl JSON, or None)
+    carries: (plan digest, target), or None without one. A partial or
+    malformed marker refuses (it is never taken for no marker)."""
+    annotations = ((resource or {}).get('metadata') or {}).get('annotations') or {}
+    plan_digest, target = annotations.get(CONNECT_PLAN_ANNOTATION), annotations.get(CONNECT_TARGET_ANNOTATION)
+    if plan_digest is None and target is None:
+        return None
+    if not isinstance(plan_digest, str) or not DIGEST.fullmatch(plan_digest) or not isinstance(target, str) \
+            or not ALLOWLIST_REPOSITORY.fullmatch(target):
+        raise Refused('Invalid repository connect marker (' + CONNECT_PLAN_ANNOTATION + ', ' + CONNECT_TARGET_ANNOTATION
+                      + ') on the authority ConfigMap')
+    return plan_digest, target
 
 
 def refuse_unbound_cluster(resource, rotation=None):
     """The in-cluster layer of the unbound gate: the authority ConfigMap
     (kubectl JSON, or None before the first install) of an unbound
-    installation refuses every installer run but a connect's (a rotation
-    whose plan says connect: true), even when the local state that
-    refuse_unbound reads is lost."""
-    if binding_state_annotation(resource) == 'unbound' and not connect_rotation(rotation):
+    installation refuses every installer run but a connect's, even when the
+    local state that refuse_unbound reads is lost. A connect's run is
+    admitted only when the ConfigMap carries that plan's marker (#1757 S7):
+    connect-plan equal to the intent's digest and connect-target to its
+    target, so a local intent alone (copied, hand-written, stale) admits
+    nothing. A marker also refuses every run but its own connect's while the
+    installation is bound (a connect between its last two steps)."""
+    marker = connect_marker(resource)
+    connect = connect_rotation(rotation)
+    if binding_state_annotation(resource) == 'unbound' and not connect:
         raise Refused('The cluster\'s authority ConfigMap records the installation unbound (' + BINDING_STATE_ANNOTATION
                       + '=unbound): an installer run would serve a repository again; ' + UNBOUND_WAY_OUT)
+    if not connect and marker is None:
+        return
+    intent = getattr(rotation, 'intent', rotation)
+    if marker is None:
+        raise Refused('The repository connect\'s installer run needs its cluster marker (' + CONNECT_PLAN_ANNOTATION + '='
+                      + intent['planDigest'][:16] + '...), which only ./install.sh repository connect writes; nothing was '
+                      'changed')
+    if not connect:
+        raise Refused('A repository connect (plan ' + marker[0] + ', to ' + marker[1] + ') holds the authority ConfigMap: '
+                      'an installer run outside it is refused; finish it with ./install.sh repository connect --resume or '
+                      '--recover, or clear it with --clear-marker')
+    if marker != (intent['planDigest'], intent['plan']['target']):
+        raise Refused('The cluster\'s repository connect marker names another plan or target (plan ' + marker[0] + ', to '
+                      + marker[1] + '): this installer run is not that connect\'s (marker-changed); nothing was changed')
 
 
 def refuse_unbound_live(run, kubectl, rotation=None):
@@ -2428,7 +2570,7 @@ def local_gate(state, args, stack=None, contents=None):
     if (args.command != 'local' or intent is None or intent['planDigest'] != token
             or intent['phase'] not in ('identities', 'upgrade') or 'validate' not in intent['completed']):
         raise Refused('--rotation-intent is only for the installer run of an interrupted or running repository rotation')
-    if unbound_record(state) is not None and intent['plan'].get('connect') is not True:
+    if unbound_record(state) is not None and not connecting(intent):
         # Only a connect (#1757 S7) serves a repository again from unbound.
         raise Refused('The installation is unbound: only a repository connect\'s installer run serves a repository again; '
                       + UNBOUND_WAY_OUT)
