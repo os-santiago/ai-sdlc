@@ -628,12 +628,13 @@ def control_plane_address(kubectl, cluster, runner=None):
                      + cluster + '-control-plane; pass --production-url explicitly')
 
 
-def delivery_images(path, lock):
+def delivery_images(path, lock, data=None):
     """Read the reviewed delivery controller image pin written by
     install_images.py --include-delivery, from the same signed main run as
-    the installation's image lock."""
+    the installation's image lock. data, when given, are the pin's bytes
+    already read (the delivery gate hashes the same bytes)."""
     try:
-        document = json.loads(Path(path).read_text())
+        document = json.loads(data if data is not None else Path(path).read_text())
     except (OSError, ValueError):
         raise ValueError('Delivery needs delivery-images.json beside the image lock (tools/install_images.py --include-delivery) or --delivery-images') from None
     if (not isinstance(document, dict) or set(document) != {'version', 'revision', 'digest'}
@@ -1610,12 +1611,22 @@ def _main(argv, stack):
     # A local install needs the reviewed console pin before any effect; a plan
     # renders without it when it is not there yet.
     delivery_digest = None
+    # An explicit pin is read once: its digest reaches Helm and its bytes
+    # are what the delivery gate (#1757 S3) checks against the grant.
+    delivery_contents = None
     if delivery:
         pin = args.delivery_images or Path(args.images).with_name('delivery-images.json')
+        pin_bytes = None
+        if args.delivery_images is not None:
+            try:
+                pin_bytes = Path(args.delivery_images).read_bytes()
+            except OSError:
+                pin_bytes = None  # delivery_images refuses it
+            delivery_contents = {'--delivery-images': pin_bytes}
         # As for the console: only an absent default pin is tolerated, and
         # only by plan.
         if args.command == 'local' or args.delivery_images is not None or pin.exists():
-            delivery_digest = delivery_images(pin, image_lock(args.images))
+            delivery_digest = delivery_images(pin, image_lock(args.images), pin_bytes)
     console_digest = None
     if args.flow_console:
         pin = args.console_images or Path(args.images).with_name('console-images.json')
@@ -1827,7 +1838,7 @@ def _main(argv, stack):
     # Before any effect: a plain local run is refused while a repository
     # rotation is interrupted, and --rotation-intent binds this run to it.
     import install_repository_rotate
-    rotation = install_repository_rotate.local_gate(state, args, stack)
+    rotation = install_repository_rotate.local_gate(state, args, stack, delivery_contents)
     if args.platform != 'openshift':
         openshift_install.refuse_other_platform(state)
     provider = args.provider
@@ -1927,7 +1938,7 @@ def _main(argv, stack):
         install_repository_rotate.delivery_gate(state, args, rotation, SimpleNamespace(
             state=state, run=run, kubectl=kubectl, provider=provider,
             helm=[binaries['helm'], '--kubeconfig', str(kubeconfig), '--kube-context', kube_context],
-            database=install_repository_rotate.database(kubectl)), cluster_uid)
+            database=install_repository_rotate.database(kubectl)), cluster_uid, delivery_contents)
 
     # The derived production link, read on every install once the cluster is
     # known to be ours: the address changes when the cluster is recreated,

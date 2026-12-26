@@ -126,6 +126,7 @@ ALLOWLIST_CHANGED = 'allowlist-changed'
 DELIVERY_COLLISION = 'delivery-collision'
 DELIVERY_GRANT_DIFFERS = 'delivery-grant-differs'
 DELIVERY_NOT_GRANTED = 'delivery-not-granted'
+DELIVERY_SCOPE_INVALID = 'delivery-scope-invalid'
 # Why a recorded grant does not keep delivery (the plan says so; delivery is
 # then dropped exactly as without a grant).
 GRANT_ENVIRONMENT_DIFFERS = 'environment-differs'
@@ -587,18 +588,23 @@ def archived(state):
     return sorted(records, key=lambda record: str(record.get('finishedAt', '')))
 
 
-def home_binding(adapter, home, uid):
+def home_binding(adapter, home, uid, running=False):
     """The recorded binding of the home repository (phase 1 of the rotation
     that left it) and that rotation's archived intent, or Refused. The file
     must be the one that rotation recorded (its digest), complete, and of
-    this cluster."""
+    this cluster. running also admits the running rotation's intent as that
+    rotation (it is archived only once done), for checks made while it runs."""
     path = binding_path(adapter.state, home)
     binding = read_state(path)
     if (not isinstance(binding, dict) or binding.get('version') != BINDING_VERSION or binding.get('repository') != home
             or binding.get('clusterUID') != uid):
         raise Refused('No recorded binding of the home repository ' + home + ' to restore')
     sha = digest(binding)
-    left = [record for record in archived(adapter.state)
+    records = archived(adapter.state)
+    current = read_intent(adapter.state) if running else None
+    if isinstance(current, dict) and isinstance(current.get('plan'), dict):
+        records.append(current)
+    left = [record for record in records
             if record['plan'].get('source', {}).get('repository') == home
             and record.get('completed', {}).get('snapshot', {}).get('path') == str(path)
             and record['completed']['snapshot'].get('sha256') == sha]
@@ -826,6 +832,7 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     if target != home and delivered and (delivery_grant is None or delivery_grant['state'] != 'kept'):
         raise Refused('Delivery settings never cross repositories without a matching allowlist delivery grant')
     if delivery_grant is not None and delivery_grant['state'] == 'kept':
+        refuse_delivery_scope(adapter.platform, variant.options, manifest, grant['environment'])
         refuse_delivery_collisions(adapter, uid, manifest, target, home)
     # Before any effect (#1689): what phase 4's installer run would refuse
     # after phase 3 re-scoped the credentials.
@@ -834,7 +841,7 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     # Last of the read-only checks, at --plan and again at --confirm before
     # the intent exists: the drain's inspection must work (#1686).
     probe_quiescence(adapter, source)
-    return {'version': VERSION, 'platform': adapter.platform, 'cluster': adapter.cluster, 'clusterUID': uid,
+    plan_ = {'version': VERSION, 'platform': adapter.platform, 'cluster': adapter.cluster, 'clusterUID': uid,
             'configurationSHA256': adapter.configuration, 'home': home, 'target': target,
             'source': {'repository': source, 'policySHA256': text_digest(live['policyJSON']),
                        'projectSHA256': live['policy'].get('projectSHA256', '')},
@@ -856,10 +863,13 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
             # refuse once its head changes.
             'allowlist': (None if allowlist is None else
                           {'revision': allowlist['revision'], 'digest': allowlist['digest'], 'entry': entry}),
-            # The target's delivery grant (#1757 S3): None without one (the
-            # pre-S3 plan, delivery dropped); kept, or not applied and why.
-            'deliveryGrant': delivery_grant,
             'phases': list(FROM_HOME_PHASES if source == home else PHASES)}
+    if delivery_grant is not None:
+        # The target's delivery grant (#1757 S3): kept, or not applied and
+        # why. Absent without one, so that plan (and its --confirm token) is
+        # byte for byte the pre-S3 plan.
+        plan_['deliveryGrant'] = delivery_grant
+    return plan_
 
 
 # --- phases -----------------------------------------------------------------------
@@ -1017,7 +1027,11 @@ def phase_validate(adapter, intent, context):
         if plan_['ruleset']['action'] == 'adopt' and ruleset != plan_['ruleset']['id']:
             raise Refused('The target\'s merge rule changed since the plan')
         manifest = filled_manifest(manifest, ruleset)
-    path = Path(adapter.state) / BINDINGS / 'manifests' / (binding_name(target) + '.project.json')
+    # Named by its digest: a later rotation to the same target writes its
+    # own copy, so an archived rotation's validated manifest (the delivery
+    # collision history reads it) is never overwritten.
+    path = Path(adapter.state) / BINDINGS / 'manifests' / (binding_name(target) + '.' + manifest_digest(manifest)[:16]
+                                                           + '.project.json')
     write_state(path, manifest)
     document, variant = adapter.variant(target, path, home, **grant_arguments(plan_))
     if not same_variant(variant, intent):
@@ -1404,10 +1418,10 @@ def delivered_manifests(adapter, uid, home):
     installed_repository = str((document or {}).get('repository', '')).lower()
     found.append((installed_repository, document))
     if installed_repository != home.lower():
-        _, binding, _ = home_binding(adapter, home, uid)
+        _, binding, _ = home_binding(adapter, home, uid, running=True)
         found.append((home.lower(), json.loads(binding['project']['manifestJSON'])))
-    for record in archived(adapter.state):
-        plan_ = record.get('plan') or {}
+    for record in strict_history(adapter.state):
+        plan_ = record['plan']
         if not isinstance(plan_.get('deliveryGrant'), dict) or plan_['deliveryGrant'].get('state') != 'kept':
             continue
         validated = (record.get('completed') or {}).get('validate') or {}
@@ -1421,6 +1435,43 @@ def delivered_manifests(adapter, uid, home):
                                    'collisions') from None
         found.append((str(plan_['target']).lower(), manifest))
     return found
+
+
+def strict_history(state):
+    """Every archived rotation record, refused (never skipped, as archived()
+    does) when one is not a record: the collision history is never silently
+    smaller."""
+    directory = Path(state) / HISTORY
+    records = []
+    if directory.is_dir():
+        for path in sorted(directory.glob('*.json')):
+            try:
+                record = read_state(path)
+            except Refused:
+                record = None
+            if not isinstance(record, dict) or not isinstance(record.get('plan'), dict):
+                raise AllowlistRefused(DELIVERY_COLLISION, 'The archived rotation record ' + path.name + ' cannot be read '
+                                       'to check delivery collisions')
+            records.append(record)
+    return records
+
+
+def refuse_delivery_scope(platform, options, manifest, environment):
+    """The target's delivery section installs with the kept delivery options:
+    the registry they select on this platform, and the environment namespace,
+    are the ones the manifest names (what install.py refuses in phase 4, after
+    phase 3 re-scoped the credentials, is refused before any effect)."""
+    import delivery_registry
+    try:
+        selection = delivery_registry.select(
+            options.get('--delivery-registry'), platform, environment, host=options.get('--delivery-registry-host'),
+            push_secret=options.get('--delivery-registry-push-secret'),
+            insecure=bool(options.get('--delivery-registry-insecure')),
+            egress_cidrs=options.get('--delivery-registry-egress-cidr'))
+        project_install.delivery_scope(manifest, environment, selection['registry'])
+    except ValueError as error:
+        raise AllowlistRefused(DELIVERY_SCOPE_INVALID, 'The target\'s delivery cannot be installed with the delivery '
+                               'options its grant keeps: ' + str(error)) from None
 
 
 def refuse_delivery_collisions(adapter, uid, manifest, target, home):
@@ -1443,11 +1494,12 @@ def refuse_delivery_collisions(adapter, uid, manifest, target, home):
                                        'namespace; choose another in the target manifest')
 
 
-def delivery_options_of(options, grant, phase, target):
+def delivery_options_of(options, grant, phase, target, contents=None):
     """The configuration's delivery options digest is the grant's, with every
-    file an option names read again (an unreadable file is refused)."""
+    file an option names read again (an unreadable file is refused), or
+    hashed from contents, the bytes the caller read and uses."""
     try:
-        current = install_rotation.delivery_options_digest(options)
+        current = install_rotation.delivery_options_digest(options, contents)
     except ValueError:
         raise AllowlistRefused(DELIVERY_GRANT_DIFFERS, 'A delivery option file cannot be read (phase ' + phase
                                + '); the allowlist grant of ' + target + ' cannot be checked') from None
@@ -1457,7 +1509,7 @@ def delivery_options_of(options, grant, phase, target):
                                + ' records; restore them, or abandon the rotation')
 
 
-def verify_delivery_grant(adapter, uid, plan_, options, manifest, phase):
+def verify_delivery_grant(adapter, uid, plan_, options, manifest, phase, contents=None):
     """Everything a kept grant rests on, again (#1757 S3): the plan's grant
     is its entry's, the options digest is the grant's, the entry is in the
     recorded allowlist chain (read now), and the target's modules collide
@@ -1466,7 +1518,8 @@ def verify_delivery_grant(adapter, uid, plan_, options, manifest, phase):
     grant = kept_delivery_grant(plan_)
     if grant is None:
         return
-    delivery_options_of(options, grant, phase, plan_['target'])
+    delivery_options_of(options, grant, phase, plan_['target'], contents)
+    refuse_delivery_scope(plan_.get('platform', 'kind'), options, manifest, grant['environment'])
     try:
         current = read_allowlist(adapter, uid)
     except AllowlistUnsupported:
@@ -1494,7 +1547,7 @@ def granting_plan(state, args, rotation_):
     return None
 
 
-def delivery_gate(state, args, rotation_=None, reader=None, uid=None):
+def delivery_gate(state, args, rotation_=None, reader=None, uid=None, contents=None):
     """install.py local's delivery gate (#1757 S3): delivery for a repository
     other than the recorded home only under a kept allowlist grant, in a
     rotation's installer run or in a plain run after it. Offline (reader
@@ -1506,7 +1559,17 @@ def delivery_gate(state, args, rotation_=None, reader=None, uid=None):
     if getattr(args, 'command', None) != 'local' or not getattr(args, 'delivery', False):
         return
     home = recorded_home(state)
-    if home is None or not getattr(args, 'repository', None) or repository(args.repository) == home:
+    if home is None:
+        # Before the first rotation the served repository is the home; once
+        # one ran, a missing home record is refused, never read as "home".
+        if read_state(Path(state) / INTENT) is not None or (Path(state) / HISTORY).exists():
+            raise AllowlistRefused(DELIVERY_NOT_GRANTED, 'The home repository record is missing although a rotation ran; '
+                                   'delivery cannot be admitted until it is restored')
+        return
+    if any(str(record['plan'].get('home', home)).lower() != home.lower() for record in archived(state)):
+        raise AllowlistRefused(DELIVERY_NOT_GRANTED, 'The home repository record is not the home the archived rotations '
+                               'name; delivery cannot be admitted')
+    if not getattr(args, 'repository', None) or repository(args.repository) == home:
         return
     target = repository(args.repository)
     plan_ = granting_plan(state, args, rotation_)
@@ -1517,10 +1580,10 @@ def delivery_gate(state, args, rotation_=None, reader=None, uid=None):
                                'admits this run')
     options = delivery_arguments(args)
     if reader is None:
-        delivery_options_of(options, grant, 'installer', target)
+        delivery_options_of(options, grant, 'installer', target, contents)
         return
     manifest = project_install.load(args.project_manifest, target)
-    verify_delivery_grant(reader, uid, plan_, options, manifest, 'installer')
+    verify_delivery_grant(reader, uid, plan_, options, manifest, 'installer', contents)
 
 
 def recheck_delivery_grant(adapter, plan_, phase):
@@ -2338,7 +2401,7 @@ def front_gate(argv, stack, command=None):
             refuse_unbound(state, command)
 
 
-def local_gate(state, args, stack=None):
+def local_gate(state, args, stack=None, contents=None):
     """install.py's argparse commands: the Rotation under --rotation-intent,
     or None. A command that changes the installation (install.COMMAND_EFFECTS
     WRITES: local, credentials, sandbox) holds the rotation lock for its whole
@@ -2354,7 +2417,7 @@ def local_gate(state, args, stack=None):
             writing_gate(state, stack)
             refuse_unbound(state, args.command)
             refuse_other_repository(state, getattr(args, 'repository', None))
-            delivery_gate(state, args)
+            delivery_gate(state, args, contents=contents)
         return None
     intent = read_intent(state)
     if not lock_held(state):
@@ -2375,7 +2438,7 @@ def local_gate(state, args, stack=None):
             or getattr(args, 'refresh_github_credential', False)):
         raise Refused('The installer run does not match the repository rotation intent')
     gate = Rotation(state, intent)
-    delivery_gate(state, args, gate)
+    delivery_gate(state, args, gate, contents=contents)
     return gate
 
 

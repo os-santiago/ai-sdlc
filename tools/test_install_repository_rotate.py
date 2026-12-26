@@ -361,7 +361,12 @@ class HappyPathTests(RotationHarness):
         self.assertEqual((receipt['repository'], receipt['id'], receipt['state']), (TARGET, 501, 'ready'))
         self.assertEqual(github_merge_install.read_receipt(self.state / 'merge-protection.json')['repository'], HOME)
         # The manifest was filled with the target's rule before the upgrade.
-        filled = json.loads((self.state / 'repository-bindings/manifests' / (TARGET.replace('/', '__') + '.project.json')).read_text())
+        # Phase 0's copy is named by its digest (#1769 review), never reused.
+        validated = rotation.archived(self.state)[-1]['completed']['validate']
+        manifest_path = Path(validated['manifestPath'])
+        self.assertEqual(manifest_path.parent, self.state / 'repository-bindings/manifests')
+        self.assertEqual(manifest_path.name, TARGET.replace('/', '__') + '.' + validated['manifestSHA256'][:16] + '.project.json')
+        filled = json.loads(manifest_path.read_text())
         self.assertEqual(filled['merge']['rulesetID'], 501)
         # The home binding was snapshot with references and digests only.
         binding = json.loads((self.state / 'repository-bindings' / (HOME.replace('/', '__') + '.json')).read_text())
@@ -1682,10 +1687,13 @@ class IdentityRotationTests(unittest.TestCase):
              patch.object(install, 'read_resource', return_value=self.resource), \
              patch.object(install, 'run', side_effect=run), \
              patch.object(install, 'create_owned_secret') as create:
-            result = install.configure_identities(['kubectl'], 'podman', lock, 'owned-uid', self.ROTATED, environment,
-                                                  project_manifest=manifest or self.manifest, rotation=rotation_,
-                                                  delivery_namespace=delivery_namespace)
-            create.assert_not_called()
+            try:
+                result = install.configure_identities(['kubectl'], 'podman', lock, 'owned-uid', self.ROTATED, environment,
+                                                      project_manifest=manifest or self.manifest, rotation=rotation_,
+                                                      delivery_namespace=delivery_namespace)
+            finally:
+                # Also when it refused: a refusal comes before any write.
+                create.assert_not_called()
         return json.loads(result['authority']['policyJSON']), compiled
 
     def test_the_intended_rebind_keeps_keys_and_environment(self):

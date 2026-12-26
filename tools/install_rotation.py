@@ -94,13 +94,15 @@ Variant = namedtuple('Variant', 'options dropped')
 DELIVERY_FLAGS = _group('--delivery')
 
 
-def delivery_options_digest(options):
+def delivery_options_digest(options, contents=None):
     """The SHA-256 of a configuration's delivery options (#1757): every
     configured option of DELIVERY_FLAGS, in flag order, a path option by the
     SHA-256 of the file it names, as canonical JSON. None when delivery is
     off (--delivery unset). Raises ValueError for a path option whose file
-    cannot be read. The allowlist records it in a delivery grant; a rotation
-    keeps a non-home target's delivery only while it is the grant's."""
+    cannot be read. contents ({flag: bytes}) are the bytes a caller already
+    read from a path option and uses, hashed instead of reading the file
+    again. The allowlist records it in a delivery grant; a rotation keeps a
+    non-home target's delivery only while it is the grant's."""
     selected = {}
     for flag in sorted(DELIVERY_FLAGS):
         value = options.get(flag)
@@ -108,7 +110,8 @@ def delivery_options_digest(options):
             continue
         if install_options.BY_FLAG[flag].kind == install_options.PATH:
             try:
-                value = {'sha256': hashlib.sha256(Path(value).read_bytes()).hexdigest()}
+                data = contents[flag] if contents is not None and contents.get(flag) is not None else Path(value).read_bytes()
+                value = {'sha256': hashlib.sha256(data).hexdigest()}
             except OSError:
                 raise ValueError('The delivery option ' + flag + ' names a file that cannot be read') from None
         elif isinstance(value, Path):
