@@ -208,7 +208,11 @@ func TestRepositoryConnectAgainstRealDatabase(t *testing.T) {
 	empty := `ALTER TABLE repository_connections DISABLE TRIGGER repository_connection_no_truncate;
 ALTER TABLE repository_connect_plans DISABLE TRIGGER repository_connect_plan_no_truncate;
 ALTER TABLE repository_allowlist_revisions DISABLE TRIGGER repository_allowlist_revision_no_truncate;
-TRUNCATE repository_connect_plans, repository_connections, repository_allowlist_revisions;
+ALTER TABLE repository_home_plans DISABLE TRIGGER repository_home_plan_no_truncate;
+ALTER TABLE repository_home_revisions DISABLE TRIGGER repository_home_revision_no_truncate;
+TRUNCATE repository_home_plans, repository_home_revisions, repository_connect_plans, repository_connections, repository_allowlist_revisions;
+ALTER TABLE repository_home_revisions ENABLE TRIGGER repository_home_revision_no_truncate;
+ALTER TABLE repository_home_plans ENABLE TRIGGER repository_home_plan_no_truncate;
 ALTER TABLE repository_allowlist_revisions ENABLE TRIGGER repository_allowlist_revision_no_truncate;
 ALTER TABLE repository_connect_plans ENABLE TRIGGER repository_connect_plan_no_truncate;
 ALTER TABLE repository_connections ENABLE TRIGGER repository_connection_no_truncate;`

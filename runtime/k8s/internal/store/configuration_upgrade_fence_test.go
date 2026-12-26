@@ -17,7 +17,7 @@ func TestConfigurationUpgradeFenceAdmitsCompletedHistoryAndRejectsInFlightWork(t
 	// The current catalog, and the current catalog without its relaxation
 	// migrations and the additive tool journal and external review journal
 	// (which the configuration upgrade's migrator job applies).
-	for _, count := range []int{101, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84, 83, 82, 81, 80, 79, 78, 77, 76, 75, 74, 70, 69, 68, 67, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
+	for _, count := range []int{102, 101, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84, 83, 82, 81, 80, 79, 78, 77, 76, 75, 74, 70, 69, 68, 67, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) { configurationFenceAt(t, count) })
 	}
 }
@@ -28,7 +28,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 		t.Fatal(err)
 	}
 	for n := 30; n <= len(catalog); n++ {
-		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations)-len(MergeStrandingMigrations)-len(ReviewFindingMigrations)-len(ModelStopDiagnosticMigrations)-len(RepositoryConnectionMigrations)-len(EngineMetricsMigrations)-len(StopFeedbackNoteMigrations)-len(RepositoryAllowlistMigrations)-len(AppendOnlyGuardMigrations)-len(ConnectPlanMigrations)) {
+		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations)-len(MergeStrandingMigrations)-len(ReviewFindingMigrations)-len(ModelStopDiagnosticMigrations)-len(RepositoryConnectionMigrations)-len(EngineMetricsMigrations)-len(StopFeedbackNoteMigrations)-len(RepositoryAllowlistMigrations)-len(AppendOnlyGuardMigrations)-len(ConnectPlanMigrations)-len(HomeMigrations)) {
 			t.Fatal("configuration source", n)
 		}
 	}
@@ -485,7 +485,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("append-only guard migration misclassified")
 		}
 	}
-	if !slices.Equal(AppendOnlyGuardMigrations, []string{catalog[len(catalog)-2].Filename}) || catalog[len(catalog)-2].Filename != "0100_append_only_truncate.sql" {
+	if !slices.Equal(AppendOnlyGuardMigrations, []string{catalog[len(catalog)-3].Filename}) || catalog[len(catalog)-3].Filename != "0100_append_only_truncate.sql" {
 		t.Fatal("append-only guard migration misclassified")
 	}
 	// 0101 adds the repository connect plans, the fencing token of
@@ -496,8 +496,18 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("repository connect plan migration misclassified")
 		}
 	}
-	if !slices.Equal(ConnectPlanMigrations, []string{catalog[len(catalog)-1].Filename}) || catalog[len(catalog)-1].Filename != "0101_repository_connect_plans.sql" {
+	if !slices.Equal(ConnectPlanMigrations, []string{catalog[len(catalog)-2].Filename}) || catalog[len(catalog)-2].Filename != "0101_repository_connect_plans.sql" {
 		t.Fatal("repository connect plan migration misclassified")
+	}
+	// 0102 adds the home chain and the set-home plans (issue #1757, S8a):
+	// admitted only by its own reviewed list, never as a relaxation.
+	for _, list := range [][]string{RelaxationMigrations, RepositoryConnectionMigrations, RepositoryAllowlistMigrations, AppendOnlyGuardMigrations, ConnectPlanMigrations} {
+		if slices.Contains(list, "0102_repository_home.sql") {
+			t.Fatal("repository home migration misclassified")
+		}
+	}
+	if !slices.Equal(HomeMigrations, []string{catalog[len(catalog)-1].Filename}) || catalog[len(catalog)-1].Filename != "0102_repository_home.sql" {
+		t.Fatal("repository home migration misclassified")
 	}
 	changed := slices.Clone(catalog)
 	changed[len(changed)-1].SHA256 = strings.Repeat("0", 64)
@@ -690,6 +700,11 @@ func configurationFenceAt(t *testing.T, count int) {
 	// (101); a registered plan is history, never in-flight work.
 	if slices.Contains(tables, "repository_connect_plans") != (count >= 101) {
 		t.Fatal("repository connect plans fenced by a source without them", count)
+	}
+	// The home chain and set-home plans are fenced only by a source that has
+	// them (102); a revision or plan is history, never in-flight work.
+	if slices.Contains(tables, "repository_home_revisions") != (count >= 102) || slices.Contains(tables, "repository_home_plans") != (count >= 102) {
+		t.Fatal("repository home records fenced by a source without them", count)
 	}
 	if count >= 52 {
 		deliveryJournalFenceAt(t, db, source, tables)

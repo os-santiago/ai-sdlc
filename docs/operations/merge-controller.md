@@ -592,14 +592,59 @@ printf '%s' '{"policyJSON":"...","intakeConfigJSON":"..."}' | migrator binding-d
   records, which `repository connect` compares with the parked row (S7c).
 
 Their refusals end with the store's suffix: `: not-unbound`,
-`: other-active`, `: plan-unknown`, `: plan-aborted`, `: plan-connected`,
+`: other-active`, `: home-plan-active` (a `repository set-home` plan is
+active), `: plan-unknown`, `: plan-aborted`, `: plan-connected`,
 `: plan-mismatch`, `: unbound-changed`, `: binding` (another target, or a
 restore of another binding than the parked one), `: not-allowed` (the
 target is neither pinned to this manifest in the allowlist head, nor the
 parked repository restored, nor an evaluation repository the installation
-served before) and `: revoked` (no head entry, but a revision of the
+served before; once a home chain exists, only an evaluation repository of
+the home's owner) and `: revoked` (no head entry, but a revision of the
 allowlist chain once listed the target: a removal is sticky). Any other
 refusal has no suffix.
+
+The installation's home repository is a database record too (issue #1757
+S8, migration 0102, docs/architecture/installation-modes.md §6.12): an
+append-only hash chain whose epoch 1 is the genesis and each later epoch one
+`repository set-home`, fenced by a set-home plan as a connect is by its
+connect plan. Its operations, each run as the maintenance identity:
+
+```bash
+printf '%s' '{"databaseURL":"<private>","planDigest":""}' | migrator inspect-repository-home
+printf '%s' '{"databaseURL":"<private>","repository":"owner/home","optionsDigest":"<64 hex>","connectionID":"","actor":"gh:login","reason":"..."}' | migrator record-home-genesis
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","target":"owner/name","actor":"gh:login"}' | migrator register-home-plan
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>"}' | migrator abort-home-plan
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","manifestSHA256":"<64 hex>","optionsDigest":"<64 hex>"}' | migrator set-repository-home
+```
+
+- `inspect-repository-home` reports `chain` (`none` or `present`), the
+  verified head, the plan (when `planDigest` is not empty), the active
+  set-home plan, whether a connect plan is active and the newest
+  connected-or-unbound row (`ai-sdlc.repository-home-inspection/v1`),
+  read-only. Only a migrator that knows migration 0102 answers `none`; an
+  older one refuses the operation as unknown;
+- `record-home-genesis` records epoch 1 (`ai-sdlc.repository-home-revision/v1`):
+  with an empty `connectionID` only while `repository_connections` has no
+  row, otherwise naming the newest connected-or-unbound row, which must be
+  `connected` to that repository. A repeat with the same request returns the
+  same revision;
+- `register-home-plan` registers the set-home plan `active` from the chain
+  head and the target's newest connected row
+  (`ai-sdlc.repository-home-plan/v1`); `abort-home-plan` moves it to
+  `aborted`, even when the head has moved since;
+- `set-repository-home` appends the next epoch and moves the plan to `done`
+  in one transaction, when the head is still the plan's, the target still
+  the newest connected row the plan named, the allowlist head pins the
+  manifest, and the departing home has no work in flight. A retry of a done
+  plan returns its revision.
+
+Their refusals end with the store's suffix: `: chain-exists`,
+`: home-unverified` (the genesis evidence does not hold), `: no-chain`,
+`: already-home`, `: evaluation-home` (a built-in evaluation repository is
+never the home), `: not-served`, `: connect-plan-active`, `: other-active`,
+`: plan-unknown`, `: plan-aborted`, `: plan-done`, `: plan-mismatch`,
+`: home-changed`, `: not-allowed`, `: revoked` and `: home-work`. Any other
+refusal, a broken chain included, has no suffix.
 
 A restore and `repository status` read a repository's binding without
 changing anything, as the maintenance identity in a read-only transaction:
@@ -625,7 +670,10 @@ included (a row trigger refuses any update or delete, and since migration 0100
 a statement trigger refuses TRUNCATE). Row security is forced
 and no component role has a policy or grant on it. The connect plans
 (migration 0101) have the same protections, and their trigger allows only
-the move from `active` to `aborted` or `connected`.
+the move from `active` to `aborted` or `connected`. The home revisions
+(migration 0102) are immutable and only extend the chain head; the set-home
+plans move only from `active` to `aborted` or `done`; neither table can be
+truncated.
 
 ## Waiting for the gate
 
