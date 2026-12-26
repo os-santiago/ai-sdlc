@@ -46,8 +46,10 @@ intent interrupted at validate, snapshot or drain (install_repository_rotate
 .abandon). --rollback --confirm TOKEN returns an intent interrupted at
 unbind-release or unbind-record, while the database still records the
 installation bound, to the bound installation of its snapshot: the release
-values are applied again, the runtime rolls out, and the binding-state
-annotation is removed last (rollback).
+values are applied again, the runtime rolls out, the database binding is
+read again, and the binding-state annotation is removed last (rollback). A
+rollback waits UNBIND_SETTLE_SECONDS after the newest unbind attempt, whose
+migrator container can outlive this command (#1770).
 """
 import argparse
 import os
@@ -87,6 +89,10 @@ ROLLBACK_PHASES = ('unbind-release', 'unbind-record')
 ROLLBACK_VERSION = 'ai-sdlc.repository-disconnect-rollback/v1'
 ROLLED_BACK = 'repository-disconnects-rolled-back'
 ROLLBACK_HINT = ('; or return to the bound installation: ./install.sh repository disconnect --rollback --confirm ')
+# An unbind-repository container can outlive its killed client (its
+# database context is 20 s): a rollback waits this long after the newest
+# unbind attempt started (#1770 R-A).
+UNBIND_SETTLE_SECONDS = 60
 
 
 def disconnecting(intent):
@@ -357,7 +363,9 @@ def scaled_down(adapter):
     return zero, blocking
 
 
-def wait_scaled_down(adapter, context):
+def wait_scaled_down(adapter, context, hint=''):
+    """Wait until scaled_down reports nothing blocking; on timeout refuse
+    resumably, with hint (the rollback pointer) appended."""
     sleep = context.get('sleep', time.sleep)
     clock = context.get('clock', time.monotonic)
     deadline = clock() + context.get('podSeconds', POD_WAIT_SECONDS)
@@ -367,7 +375,7 @@ def wait_scaled_down(adapter, context):
             return zero
         if clock() >= deadline:
             raise Refused('The unbound release has not stopped every intake and delivery Pod yet (' + '; '.join(blocking[:10])
-                          + '); resume to check again once they are gone')
+                          + '); resume to check again once they are gone' + hint)
         sleep(POD_POLL_SECONDS)
 
 
@@ -403,9 +411,17 @@ def phase_unbind_release(adapter, intent, context):
     # Before any effect: the repository is still quiescent and the database
     # still records it bound, so the unbind that follows is not refused
     # (busy, not-bound) after the runtime is already stopped.
-    refuse_busy(adapter, intent)
-    refuse_unless_bound(adapter, source, intake_config(adapter),
-                        'nothing was changed' + ROLLBACK_HINT + intent['planDigest'])
+    intake = intake_config(adapter)
+    try:
+        refuse_unless_bound(adapter, source, intake, 'nothing was changed' + ROLLBACK_HINT + intent['planDigest'])
+    except Refused:
+        # This intent's own unbind already committed (an attempt whose
+        # migrator outlived it, found by a rollback after the rollout,
+        # which sent the intent back here): finish it, never unbind twice.
+        if unbound_row(adapter, source, intake, plan_['source']['projectSHA256'], unbind_reason(intent)) is None:
+            raise
+    else:
+        refuse_busy(adapter, intent)
     # The in-cluster gate first: from here on a plain installer run is
     # refused (install_repository_rotate.refuse_unbound_cluster), whatever
     # the local state.
@@ -416,7 +432,7 @@ def phase_unbind_release(adapter, intent, context):
     target = unbound_values(values)
     if rotation.digest(target) != rotation.digest(values):
         rotation.apply_values(adapter, target)
-    zero = wait_scaled_down(adapter, context)
+    zero = wait_scaled_down(adapter, context, ROLLBACK_HINT + intent['planDigest'])
     live = rotation.live_binding(adapter, uid)
     if (live['policy'].get('freeze') is not True or live['policy'].get('repository') != source
             or not same_but_freeze(live['policy'], original)
@@ -453,13 +469,18 @@ def phase_unbind_record(adapter, intent, context):
     # Again on every pass (a resume too): nothing of the scaled Deployments
     # runs when the database records the unbind (store.UnbindRepository's
     # contract); verify checks again after it.
-    wait_scaled_down(adapter, context)
+    wait_scaled_down(adapter, context, ROLLBACK_HINT + intent['planDigest'])
     project = live['policy'].get('projectSHA256', '')
     intake = intake_config(adapter)
     reason = unbind_reason(intent)
     sleep = context.get('sleep', time.sleep)
     counts = ('workItems', 'executions', 'strandings', 'staleIntents')
+    now = context.get('now', time.time)
     for attempt in range(1, UNBIND_ATTEMPTS + 1):
+        # Recorded before the migrator runs: its container can still commit
+        # after this command dies, so a rollback waits (UNBIND_SETTLE_SECONDS).
+        intent['unbindAttemptAt'] = now()
+        rotation.save(adapter, intent)
         try:
             with adapter.database() as url:
                 report = rotation.migrator(adapter, 'unbind-repository', {
@@ -550,7 +571,10 @@ def execute(adapter, intent, context=None):
         raise Refused('Cluster identity changed since the plan')
     if binding_state(adapter) != 'unbound':
         raise Refused('The authority ConfigMap no longer records the installation unbound ('
-                      + rotation.BINDING_STATE_ANNOTATION + '); refusing to record the disconnect as finished')
+                      + rotation.BINDING_STATE_ANNOTATION + '); refusing to record the disconnect as finished. The '
+                      'database already records the unbind: annotate it again (kubectl annotate --overwrite configmap '
+                      + rotation.AUTHORITY + ' -n ' + rotation.NAMESPACE + ' ' + rotation.BINDING_STATE_ANNOTATION
+                      + '=unbound), then resume (--resume --confirm ' + intent['planDigest'] + ')')
     intent['finishedAt'] = rotation.utc_now()
     history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
     rotation.write_state(history / (intent['planDigest'] + '.json'), intent)
@@ -651,6 +675,16 @@ def rollback(adapter, confirm, context=None):
                           'rolled back: resume it (--resume --confirm ' + intent['planDigest'] + ')')
         plan_ = intent['plan']
         source = plan_['source']['repository']
+        attempted = intent.get('unbindAttemptAt')
+        if attempted is not None:
+            if type(attempted) not in (int, float):
+                raise Refused('Invalid unbind attempt time in the interrupted disconnect')
+            elapsed = context.get('now', time.time)() - attempted
+            # A clock that went back counts as no time elapsed (fail closed).
+            if not elapsed >= UNBIND_SETTLE_SECONDS:
+                raise Refused('An unbind attempt started %ds ago: its migrator may still commit, so nothing was changed; '
+                              'roll back again once %ds have passed since it started'
+                              % (max(0, int(elapsed)), UNBIND_SETTLE_SECONDS))
         if rotation.cluster_uid(adapter) != plan_['clusterUID']:
             raise Refused('Cluster identity changed since the plan')
         binding = snapshot_binding(intent)
@@ -682,6 +716,21 @@ def rollback(adapter, confirm, context=None):
         if rotation.text_digest(live['policyJSON']) != binding['authority']['policySHA256']:
             raise Refused('The runtime does not hold the departing policy of the snapshot; the installation stays '
                           'annotated unbound')
+        # The database again, right before the gate opens (#1770 R-A): an
+        # unbind that committed during the rollout keeps the gate closed and
+        # sends the intent back to unbind-release, whose resume finishes the
+        # disconnect on this intent's own record.
+        try:
+            refuse_unless_bound(adapter, source, intake_config(adapter),
+                                'the gate stays closed')
+        except Refused as refusal:
+            intent['phase'] = 'unbind-release'
+            intent['completed'].pop('unbind-release', None)
+            intent['completed'].pop('unbind-record', None)
+            rotation.save(adapter, intent)
+            raise Refused(str(refusal) + ' after the rollout (an unbind committed meanwhile); the installation stays '
+                          'annotated unbound: finish the disconnect (--resume --confirm ' + intent['planDigest']
+                          + '), which accepts only this disconnect\'s own unbind record') from None
         # Last: the in-cluster gate opens only on a rolled-out bound runtime.
         if rotation.BINDING_STATE_ANNOTATION in live['annotations']:
             rotation._kubectl(adapter, 'annotate', 'configmap', rotation.AUTHORITY, '-n', rotation.NAMESPACE,

@@ -56,7 +56,10 @@ class DisconnectHarness(RotationHarness):
             cluster['database']['connections'] = [connected_row(self.served)]
         self.update(prepare)
         self.now = [0.0]
-        self.context = {'sleep': self.advance, 'clock': lambda: self.now[0], 'podSeconds': 30}
+        # One fake clock for the waits (monotonic) and the unbind attempt
+        # time (wall clock): advance() moves both.
+        self.context = {'sleep': self.advance, 'clock': lambda: self.now[0], 'now': lambda: self.now[0],
+                        'podSeconds': 30}
 
     def advance(self, seconds):
         self.now[0] += seconds
@@ -623,9 +626,11 @@ class InstallerIdentityContractTests(DisconnectHarness):
                                                                                           confirm=token))['abandoned'])
         self.update(lambda c: c['database']['busy'].pop(TARGET))
         token = busy_at_unbind_record(self)
+        self.advance(disconnection.UNBIND_SETTLE_SECONDS)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertTrue(disconnection.run_from_args(self.adapter(), AbandonTests.args(self, rollback=True,
-                                                                                          confirm=token))['rolledBack'])
+                                                                                          confirm=token),
+                                                        context=self.context)['rolledBack'])
         self.update(lambda c: c['database']['busy'].pop(TARGET))
         self.confirmed()
         seen = set()
@@ -844,7 +849,10 @@ class UnbindReleaseGuardTests(DisconnectHarness):
 
 
 class RollbackTests(DisconnectHarness):
-    def rollback(self, token):
+    def rollback(self, token, settled=True):
+        if settled:
+            # Past the settle time of the newest unbind attempt (#1770 R-A).
+            self.advance(disconnection.UNBIND_SETTLE_SECONDS)
         with contextlib.redirect_stderr(io.StringIO()):
             # The harness clock: a rollout that never finishes ends the wait
             # at once, not after POD_WAIT_SECONDS of real time.
@@ -1041,6 +1049,190 @@ class ReviewThreadTests(DisconnectHarness):
         token = self.planned()['confirm']
         with patch.object(rotation, 'write_served', side_effect=Crash('done')), self.assertRaises(Crash):
             self.run_disconnect(confirm=token)
+        self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
+
+
+class FollowUpTests(DisconnectHarness):
+    """#1770: the S6 audits' LOW follow-ups."""
+
+    def rollback(self, token, settled=True):
+        return RollbackTests.rollback(self, token, settled)
+
+    def own_unbound_row(self, token):
+        intent = rotation.read_intent(self.state)
+        return foreign_unbound_row(TARGET, actor=disconnection.ACTOR, reason=disconnection.unbind_reason(intent),
+                                   authorityRevision='f' * 64, projectSHA256=intent['plan']['source']['projectSHA256'])
+
+    def annotation(self):
+        return self.cluster()['configmaps']['ai-sdlc-authority']['metadata'].get('annotations', {}).get(
+            rotation.BINDING_STATE_ANNOTATION)
+
+    def test_a_pod_that_will_not_stop_names_the_rollback(self):
+        self.update(lambda c: c.update(stuckPods=['ai-sdlc-worker-0']))
+        token = self.planned()['confirm']
+        with self.assertRaisesRegex(rotation.Refused, 'is terminating.*resume to check again once they are gone; or '
+                                    'return to the bound installation: ./install.sh repository disconnect --rollback '
+                                    '--confirm ' + token):
+            self.run_disconnect(confirm=token)
+        # At unbind-record too (a Pod back on a resume).
+        self.update(lambda c: c['pods'].pop('ai-sdlc-worker-0'))
+        with ResumeTests.crash(self, 'unbind-record', False), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token, resume=True)
+        self.update(lambda c: c['pods'].update({'ai-sdlc-relay-0': {'metadata': {
+            'name': 'ai-sdlc-relay-0', 'labels': {'app': 'ai-sdlc-relay'}}}}))
+        with self.assertRaisesRegex(rotation.Refused, 'pod ai-sdlc-relay-0 of ai-sdlc-relay is running.*--rollback '
+                                    '--confirm ' + token):
+            self.run_disconnect(confirm=token, resume=True)
+        # The positive twin: once the Pod is gone, the resume finishes.
+        self.update(lambda c: c['pods'].pop('ai-sdlc-relay-0'))
+        self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
+
+    def test_the_unbind_attempt_time_is_saved_before_the_migrator_runs(self):
+        seen = []
+        real = rotation.migrator
+
+        def observed(adapter, operation, payload):
+            if operation == 'unbind-repository':
+                seen.append((rotation.read_intent(self.state).get('unbindAttemptAt'), self.now[0]))
+                self.advance(7)
+            return real(adapter, operation, payload)
+        self.update(lambda c: c['database'].update(lockCollisions=1))
+        self.advance(1000)
+        with patch.object(rotation, 'migrator', observed):
+            self.assert_unbound(self.confirmed())
+        # Each attempt's own time, on disk before its migrator call.
+        self.assertEqual(seen, [(1000, 1000), (1000 + 7 + disconnection.UNBIND_RETRY_SECONDS,
+                                               1000 + 7 + disconnection.UNBIND_RETRY_SECONDS)])
+
+    def test_a_rollback_waits_until_the_newest_unbind_attempt_settles(self):
+        token = busy_at_unbind_record(self)
+        attempted = rotation.read_intent(self.state)['unbindAttemptAt']
+        before = self.cluster()
+        for elapsed in (0, disconnection.UNBIND_SETTLE_SECONDS - 1):
+            self.now[0] = attempted + elapsed
+            with self.subTest(elapsed=elapsed), self.assertRaisesRegex(
+                    rotation.Refused, 'An unbind attempt started %ds ago: its migrator may still commit, so nothing was '
+                    'changed' % elapsed):
+                self.rollback(token, settled=False)
+        # A clock that went back counts as no time elapsed.
+        self.now[0] = attempted - 3600
+        with self.assertRaisesRegex(rotation.Refused, 'started 0s ago'):
+            self.rollback(token, settled=False)
+        after = self.cluster()
+        for document in (before, after):
+            document['log'] = []
+        self.assertEqual(after, before, 'a refused rollback changed the cluster')
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-record')
+        # The positive twin: at the settle time it rolls back.
+        self.now[0] = attempted + disconnection.UNBIND_SETTLE_SECONDS
+        self.assertTrue(self.rollback(token, settled=False)['rolledBack'])
+
+    def test_an_invalid_unbind_attempt_time_refuses(self):
+        token = busy_at_unbind_record(self)
+        intent = rotation.read_intent(self.state)
+        rotation.save(self.adapter(), dict(intent, unbindAttemptAt='soon'))
+        with self.assertRaisesRegex(rotation.Refused, 'Invalid unbind attempt time'):
+            self.rollback(token)
+
+    def test_the_database_is_read_again_between_the_rollout_and_the_gate(self):
+        token = busy_at_unbind_record(self)
+        self.assertTrue(self.rollback(token)['rolledBack'])
+        log = self.cluster()['log']
+        upgrades = [i for i, entry in enumerate(log) if entry[0] == 'helm' and 'upgrade' in entry]
+        removal = [i for i, entry in enumerate(log) if entry[0] == 'kubectl' and 'annotate' in entry
+                   and rotation.BINDING_STATE_ANNOTATION + '-' in entry]
+        inspections = [i for i, entry in enumerate(log) if entry[0] == 'podman' and entry[-1] == 'inspect-repository-binding']
+        self.assertTrue([i for i in inspections if upgrades[-1] < i < removal[0]],
+                        'no binding inspection between the bound release and the gate')
+
+    def unbound_during_rollout(self, row_of):
+        real = rotation.apply_values
+
+        def committed_meanwhile(adapter, values):
+            real(adapter, values)
+            row = row_of()
+            self.update(lambda c: c['database']['connections'].append(row))
+        return patch.object(rotation, 'apply_values', committed_meanwhile)
+
+    def test_an_own_unbind_committed_during_the_rollout_keeps_the_gate_and_resumes(self):
+        token = busy_at_unbind_record(self)
+        row = self.own_unbound_row(token)
+        with self.unbound_during_rollout(lambda: row), self.assertRaisesRegex(
+                rotation.Refused, 'does not record the installation bound to ' + TARGET + '.* after the rollout .*stays '
+                'annotated unbound: finish the disconnect \\(--resume --confirm ' + token):
+            self.rollback(token)
+        self.assertEqual(self.annotation(), 'unbound', 'the gate stays closed')
+        intent = rotation.read_intent(self.state)
+        self.assertEqual(intent['phase'], 'unbind-release')
+        self.assertNotIn('unbind-release', intent['completed'])
+        # The resume finishes on this disconnect's own record, never a second.
+        self.update(lambda c: c['database']['busy'].pop(TARGET))
+        result = self.run_disconnect(confirm=token, resume=True)
+        self.assertEqual(len(self.unbound_rows()), 1)
+        self.assertEqual(result['revision'], 'f' * 64)
+        history = rotation.read_state(self.state / rotation.HISTORY / (token + '.json'))
+        self.assertIs(history['completed']['unbind-record']['recovered'], True)
+        self.assertEqual(self.annotation(), 'unbound')
+
+    def test_a_foreign_unbind_committed_during_the_rollout_is_not_finished(self):
+        token = busy_at_unbind_record(self)
+        with self.unbound_during_rollout(lambda: foreign_unbound_row(TARGET)), \
+                self.assertRaisesRegex(rotation.Refused, 'after the rollout'):
+            self.rollback(token)
+        self.assertEqual(self.annotation(), 'unbound')
+        self.update(lambda c: c['database']['busy'].pop(TARGET))
+        with self.assertRaisesRegex(rotation.Refused, 'does not record the installation bound to ' + TARGET):
+            self.run_disconnect(confirm=token, resume=True)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-release')
+        self.assertEqual(self.annotation(), 'unbound')
+
+    def test_a_chart_that_renders_another_policy_keeps_the_gate(self):
+        token = busy_at_unbind_record(self)
+        real = rotation.apply_values
+
+        def rendered_otherwise(adapter, values):
+            real(adapter, values)
+
+            def regrant(cluster):
+                document = json.loads(cluster['configmaps']['ai-sdlc-authority']['data']['policy.json'])
+                cluster['configmaps']['ai-sdlc-authority']['data']['policy.json'] = json.dumps(dict(document,
+                                                                                                    autonomy='L0'))
+            self.update(regrant)
+        with patch.object(rotation, 'apply_values', rendered_otherwise), \
+                self.assertRaisesRegex(rotation.Refused, 'does not hold the departing policy of the snapshot; the '
+                                       'installation stays annotated unbound'):
+            self.rollback(token)
+        self.assertEqual(self.annotation(), 'unbound')
+        self.assertEqual(rotation.read_intent(self.state)['phase'], 'unbind-record')
+
+    def test_an_annotate_that_does_nothing_is_caught(self):
+        token = busy_at_unbind_record(self)
+        real = rotation._kubectl
+
+        def silent(adapter, *args, **kwargs):
+            if 'annotate' in args and rotation.BINDING_STATE_ANNOTATION + '-' in args:
+                return ''
+            return real(adapter, *args, **kwargs)
+        with patch.object(rotation, '_kubectl', silent), \
+                self.assertRaisesRegex(rotation.Refused, 'still records the installation unbound; roll back again'):
+            self.rollback(token)
+        self.assertIsNotNone(rotation.read_intent(self.state), 'the intent is kept')
+        # The positive twin: the same rollback, again, with a working annotate.
+        self.assertTrue(self.rollback(token)['rolledBack'])
+        self.assertIsNone(self.annotation())
+
+    def test_a_resume_at_done_names_the_way_out_and_it_works(self):
+        token = self.planned()['confirm']
+        with patch.object(rotation, 'write_served', side_effect=Crash('done')), self.assertRaises(Crash):
+            self.run_disconnect(confirm=token)
+        self.update(lambda c: c['configmaps']['ai-sdlc-authority']['metadata']['annotations'].pop(
+            rotation.BINDING_STATE_ANNOTATION))
+        with self.assertRaisesRegex(rotation.Refused, 'The database already records the unbind: annotate it again '
+                                    '\\(kubectl annotate --overwrite configmap ai-sdlc-authority -n ai-sdlc-runtime '
+                                    'ai-sdlc.io/binding-state=unbound\\), then resume \\(--resume --confirm ' + token):
+            self.run_disconnect(confirm=token, resume=True)
+        self.update(lambda c: c['configmaps']['ai-sdlc-authority']['metadata']['annotations'].update(
+            {rotation.BINDING_STATE_ANNOTATION: 'unbound'}))
         self.assert_unbound(self.run_disconnect(confirm=token, resume=True))
 
 
