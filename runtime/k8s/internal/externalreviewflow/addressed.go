@@ -183,7 +183,11 @@ func (p Planner) roundApproved(ctx context.Context, r store.ExternalReviewRoundR
 // again), the outcome is recorded once, and an uncertain reply is never sent
 // again or resolved. Right before the reply and before the resolution, the
 // thread is re-read (ownThread): one a person joined meanwhile gets neither,
-// and the re-check repeats inside the write fence.
+// and the re-check repeats inside the write fence. A thread already answered
+// is not replied to again, but the resolution its sent reply allows is
+// resumed when an earlier step's resolution intent was never recorded (issue
+// #1766): the store's begin admits only a sent, resolvable reply with no
+// resolution row, so a resolution is still begun at most once.
 func (p Planner) replyOnce(ctx context.Context, cfg externalreview.Config, s Subject, fence externalreview.WriteFence, reply store.ExternalReviewReply, body string, out *Outcome) error {
 	fence = p.threadFence(fence, cfg, s, reply.ThreadID)
 	if !p.ownThread(ctx, cfg, s, reply.ThreadID) {
@@ -195,7 +199,8 @@ func (p Planner) replyOnce(ctx context.Context, cfg externalreview.Config, s Sub
 		return ErrPlanner
 	}
 	if !created {
-		return nil
+		// The thread was re-read just above, right before this resolution.
+		return p.resolveOnce(ctx, cfg, s, fence, reply, out, true)
 	}
 	state, comment := sentReply(p.Forge.Reply(ctx, p.intentFence(fence, reply.PublicationID, reply.ThreadID, false), reply.ThreadID, body))
 	cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
@@ -209,21 +214,37 @@ func (p Planner) replyOnce(ctx context.Context, cfg externalreview.Config, s Sub
 		return nil
 	}
 	out.Replied++
+	return p.resolveOnce(ctx, cfg, s, fence, reply, out, false)
+}
+
+// resolveOnce resolves the thread of a sent reply the policy allows to
+// resolve, through the journal and the intent fence (issue #1761): the
+// resolution intent is begun (its age bound starts there), the thread is
+// resolved only while that intent is live, and the outcome is recorded once.
+// resumed is a later step's attempt for a reply sent earlier: the store's
+// begin then decides quietly (false when the reply was not sent, is not
+// resolvable, or already has a resolution row), and the thread was re-read by
+// the caller right before it.
+func (p Planner) resolveOnce(ctx context.Context, cfg externalreview.Config, s Subject, fence externalreview.WriteFence, reply store.ExternalReviewReply, out *Outcome, resumed bool) error {
 	if !reply.Resolve {
 		return nil
 	}
-	if !p.ownThread(ctx, cfg, s, reply.ThreadID) {
+	if !resumed && !p.ownThread(ctx, cfg, s, reply.ThreadID) {
 		out.PersonJoined++
 		return nil
 	}
-	if ok, e := p.DB.BeginExternalReviewResolve(ctx, reply.PublicationID, reply.ThreadID); e != nil || !ok {
+	ok, e := p.DB.BeginExternalReviewResolve(ctx, reply.PublicationID, reply.ThreadID)
+	if e != nil || (!ok && !resumed) {
 		return ErrPlanner
+	}
+	if !ok {
+		return nil
 	}
 	resolved := "resolved"
 	if p.Forge.Resolve(ctx, p.intentFence(fence, reply.PublicationID, reply.ThreadID, true), reply.ThreadID) != nil {
 		resolved = "uncertain"
 	}
-	cleanup, stop = context.WithTimeout(context.Background(), 3*time.Second)
+	cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
 	e = p.DB.FinishExternalReviewResolve(cleanup, reply.PublicationID, reply.ThreadID, resolved)
 	stop()
 	if e != nil {
