@@ -1427,6 +1427,49 @@ class CanonicalOutcomeTests(Archive):
         self.assertEqual(self.materialize()[0]['events'], 55)
         self.assertEqual(self.count('SELECT COUNT(*) FROM flows'), 2)
 
+    def test_the_replay_uses_the_options_its_state_certifies(self):
+        # Options replaced to outer-loop=true right after the state is read,
+        # and back to false once the replay started: the final state check
+        # passes, so the replay must have used the state's own options.
+        binary = flow_console()
+        self.ingest_fixture('delivery-outer-loop', 'a', outer_loop=False)
+        real_state, real_replay = fa._state, fa.replay
+        calls, seen = [], []
+
+        def state(conn, name):
+            value = real_state(conn, name)
+            calls.append(value)
+            if len(calls) == 1:
+                self.ingest('a', [], outer_loop=True, replace_options=True)
+            return value
+
+        def replay(window, read_at, flow_console, timeout, options=None):
+            seen.append(options)
+            if len(seen) == 1:
+                self.ingest('a', [], outer_loop=False, replace_options=True)
+            return real_replay(window, read_at, flow_console, timeout, options=options)
+        with unittest.mock.patch.object(fa, '_state', side_effect=state), \
+                unittest.mock.patch.object(fa, 'replay', side_effect=replay):
+            fa.materialize(self.conn, flow_console=binary)
+        self.assertEqual(seen, [{'staleWait': None, 'outerLoop': False}])
+        self.assertEqual(calls[0], calls[-1])
+        self.assertEqual(fa._stale(self.conn), [])
+        out = subprocess.run([binary, '-fixture', str(FIXTURES / 'delivery-outer-loop.jsonl'), '-fixture-documents',
+                              '-outer-loop=false'], capture_output=True, check=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(self.flows('a'), {f['lane']: f for f in json.loads(out.stdout)['factory']['flows']})
+
+    def test_an_excluded_installation_contributes_no_release(self):
+        self.ingest_fixture('reopened-issue', 'a', release='r1')
+        self.ingest_fixture('live-battery-35', 'b', release='r2')
+        self.materialize()
+        self.ingest('b', [self.mutate(id='f' * 24)], release='r2')
+        report = fa.build_report(self.conn, exclude_stale=True)
+        self.assertEqual(report['archive']['excluded'], ['b'])
+        self.assertEqual([r['release'] for r in report['releases']], ['r1'])
+        # Twin: once b is materialized again, its release is back.
+        fa.materialize(self.conn, flow_console=flow_console())
+        self.assertEqual([r['release'] for r in fa.build_report(self.conn)['releases']], ['r1', 'r2'])
+
     def test_replay_output_and_time_are_bounded_while_it_runs(self):
         # Each writer passes the bound and then stays alive: only a watch
         # while it runs refuses it before the deadline.
@@ -1666,6 +1709,41 @@ class CliTests(Archive):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['optionsReplaced'], {'outerLoop': True})
         self.assertEqual(check.execute('SELECT stale_wait, outer_loop FROM installations').fetchone(), ('2m', 0))
+
+    def test_an_output_that_is_the_archive_is_refused_without_a_write(self):
+        db = os.path.join(self.directory, 'cli.db')
+        code, _, _ = self.run_main(['--db', db, 'collect', '--installation', 'a', '--file',
+                                    str(FIXTURES / 'live-battery-35.jsonl'), '--now', '2026-12-25T00:00:00Z'])
+        self.assertEqual(code, 0)
+        before = Path(db).read_bytes()
+        link = os.path.join(self.directory, 'link.db')
+        os.symlink(db, link)
+        hard = os.path.join(self.directory, 'hard.db')
+        os.link(db, hard)
+        sub = os.path.join(self.directory, 'sub')
+        os.mkdir(sub)
+        dotted = os.path.join(sub, '..', 'cli.db')
+        # A companion file that does not exist yet, reached through a
+        # symlinked directory: only the resolved path can tell.
+        linked_dir = os.path.join(self.directory, 'linked-dir')
+        os.symlink(self.directory, linked_dir)
+        companion = os.path.join(linked_dir, 'cli.db-journal')
+        for command in (['report', '--exclude-stale'], ['export', '--installation', 'a']):
+            for output in (db, link, hard, dotted, db + '-journal', companion):
+                with self.subTest(command=command[0], output=output):
+                    code, out, err = self.run_main(['--db', db] + command + ['--output', output])
+                    self.assertEqual(code, 1)
+                    self.assertIn('output-is-archive', err)
+                    self.assertEqual(Path(db).read_bytes(), before)
+                    self.assertFalse(os.path.exists(db + '-journal'))
+            # Through a symlinked --db too.
+            code, _, err = self.run_main(['--db', link] + command + ['--output', db])
+            self.assertIn('output-is-archive', err)
+            # Twin: another path is written.
+            other = os.path.join(self.directory, command[0] + '.out')
+            self.assertEqual(self.run_main(['--db', db] + command + ['--output', other])[0], 0)
+            self.assertGreater(os.path.getsize(other), 0)
+        self.assertEqual(Path(db).read_bytes(), before)
 
     def test_an_input_over_the_byte_bound_is_refused_whole(self):
         db = os.path.join(self.directory, 'cli.db')

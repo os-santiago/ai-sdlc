@@ -375,9 +375,13 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-Enable it with `systemctl --user enable --now flow-archive.timer`. Collect
-more often than the console's retention window (`-window`, 24 hours by
-default) so no event is evicted between collections. A failed collection
+Enable it with `systemctl --user enable --now flow-archive.timer`. The
+console keeps events within its window (`-window`, 24 hours by default) and
+up to its capacity (`-capacity`, 50000 events by default), whichever evicts
+first: a burst larger than the capacity evicts events even inside the window.
+So collect more often than the window, and often enough that the events
+produced between two collections, bursts included, fit in the capacity. A
+snapshot taken after an eviction is marked with `gap`. A failed collection
 writes nothing and is retried at the next tick.
 
 ## Limits

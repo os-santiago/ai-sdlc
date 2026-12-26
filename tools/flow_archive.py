@@ -1178,7 +1178,10 @@ def _materialize_one(conn, name, flow_console, timeout):
             newest_ns, read_at = ns, when
     flows, seen, digest, replays = [], set(), hashlib.sha256(), 0
     work_lanes = {}
-    options = console_options(conn, name)
+    # The replay uses the options state certifies (its last member), never a
+    # second read: options changed and changed back during the replay would
+    # otherwise pass the final state check with flows of other options.
+    options = json.loads(state[-1])
     for lanes in chunks(by_lane):
         window = [line for lane in lanes for line in by_lane[lane]]
         documents, sha = replay(window, read_at, flow_console, timeout, options=options)
@@ -1310,8 +1313,10 @@ def build_report(conn, examples=3, top=10, exclude_stale=False):
             'SELECT i.name, i.release, i.stale_wait, i.outer_loop, m.read_at, '
             '(SELECT COUNT(*) FROM events e WHERE e.installation = i.name) AS events '
             'FROM installations i LEFT JOIN materializations m ON m.installation = i.name ORDER BY i.name')]
+        # Releases of excluded (stale) installations are left out with their flows.
         release_order = [r[0] for r in conn.execute(
-            'SELECT release FROM ingests WHERE release IS NOT NULL GROUP BY release ORDER BY MIN(id), release')]
+            'SELECT release FROM ingests WHERE release IS NOT NULL AND installation NOT IN (%s) '
+            'GROUP BY release ORDER BY MIN(id), release' % ', '.join('?' * len(stale)), stale)]
         events = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
         revisions = conn.execute('SELECT COUNT(*) FROM revisions').fetchone()[0]
     finally:
@@ -1550,6 +1555,33 @@ def render_markdown(report):
     return '\n'.join(out) + '\n'
 
 
+# SQLite's companion files: writing over one corrupts the archive too.
+ARCHIVE_SUFFIXES = ('', '-journal', '-wal', '-shm')
+
+
+def refuse_archive_output(output, db):
+    """Refuse an --output that is the archive (or a companion file): the same resolved path (symlinks
+    followed) or the same file (a hard link: same device and inode)."""
+    if output in (None, '-'):
+        return
+    target = os.path.realpath(output)
+    archive = os.path.realpath(db)
+    try:
+        written = os.stat(output)
+    except OSError:
+        written = None
+    for suffix in ARCHIVE_SUFFIXES:
+        if target == archive + suffix:
+            raise Refusal('output-is-archive', '--output names the archive itself')
+        if written is not None:
+            try:
+                info = os.stat(archive + suffix)
+            except OSError:
+                continue
+            if (written.st_dev, written.st_ino) == (info.st_dev, info.st_ino):
+                raise Refusal('output-is-archive', '--output is a link to the archive')
+
+
 def write_output(text, output):
     if output in (None, '-'):
         sys.stdout.write(text)
@@ -1672,6 +1704,7 @@ def main(argv=None):
                 raise Refusal(refused[0]['refused'], '%d installation(s) not materialized: %s'
                               % (len(refused), ', '.join(row['installation'] for row in refused)))
         elif args.command == 'report':
+            refuse_archive_output(args.output, args.db)
             conn = open_db(args.db, create=False, readonly=True)
             try:
                 report = build_report(conn, exclude_stale=args.exclude_stale)
@@ -1681,6 +1714,7 @@ def main(argv=None):
                     else render_markdown(report))
             write_output(text, args.output)
         else:
+            refuse_archive_output(args.output, args.db)
             conn = open_db(args.db, create=False, readonly=True)
             try:
                 text = export(conn, args.installation)
