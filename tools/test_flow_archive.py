@@ -388,10 +388,12 @@ class StorageTests(Archive):
         self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
 
     def test_a_readable_database_is_refused_and_0600_accepted(self):
-        os.chmod(self.path, 0o644)
-        with self.assertRaises(fa.Refusal) as refused:
-            fa.open_db(self.path, create=False)
-        self.assertEqual(refused.exception.reason, 'database-mode')
+        for mode in (0o644, 0o640, 0o604, 0o620, 0o602, 0o610):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.path, mode)
+                with self.assertRaises(fa.Refusal) as refused:
+                    fa.open_db(self.path, create=False)
+                self.assertEqual(refused.exception.reason, 'database-mode')
         os.chmod(self.path, 0o600)
         fa.open_db(self.path, create=False).close()
 
@@ -703,6 +705,50 @@ class CanonicalOutcomeTests(Archive):
                 self.materialize()
         self.assertEqual(refused.exception.reason, 'lane-too-large')
         self.assertEqual(self.flows('a'), whole)
+
+    def test_a_repaired_delivery_is_no_first_pass(self):
+        # #2 of the live snapshot was repaired after an external review; here
+        # its repair child is also merged, so it is delivered after a repair.
+        lane = [x for x in fixture_lines('factory-live-2026-12-01') if b'"issue":2,' in x]
+        child = json.loads(lane[-1])
+        merge = {'version': fa.V3, 'id': 'f' * 24, 'time': '2026-12-01T09:30:00Z', 'component': 'release-manager',
+                 'repository': child['repository'], 'issue': 2, 'workItem': child['workItem'], 'attempt': 2,
+                 'stage': 'merge', 'step': 'verdict', 'kind': 'completed', 'work': 'automated'}
+        fixture = os.path.join(self.directory, 'repaired.jsonl')
+        Path(fixture).write_bytes(b'\n'.join(lane + [line(merge)]) + b'\n')
+        with running_console(flow_console(), fixture) as url:
+            with urllib.request.urlopen(url + '/api/factory', timeout=30) as response:
+                served = json.load(response)
+        self.assertEqual((served['yield']['delivered'], served['yield']['firstPass'], served['flows'][0]['repaired']),
+                         (1, 0, True))
+        self.ingest('a', lane + [line(merge)])
+        self.materialize()
+        self.assertEqual(self.conn.execute('SELECT outcome, repaired, first_pass FROM flows').fetchall(),
+                         [('delivered', 1, 0)])
+        report = fa.build_report(self.conn)
+        self.assertEqual((report['overall']['successRate'], report['overall']['firstPassRate']), (1.0, 0.0))
+        # Twin: the same flow without its repair evidence is a first pass.
+        self.ingest('b', fixture_lines('live-battery-35'))
+        self.materialize()
+        self.assertEqual(self.count("SELECT MIN(first_pass) FROM flows WHERE installation = 'b'"), 1)
+
+    def test_every_chunk_is_read_at_the_installation_s_newest_event(self):
+        binary = flow_console()
+        self.ingest_fixture('evaluation-batteries-29-30', 'a')
+        log = os.path.join(self.directory, 'argv.log')
+        path = os.path.join(self.directory, 'logging-console')
+        with open(path, 'w') as out:
+            out.write('#!%s\nimport os, sys\nwith open(%r, "a") as log:\n    log.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                      'os.execv(%r, [%r] + sys.argv[1:])\n' % (sys.executable, log, binary, binary))
+        os.chmod(path, 0o700)
+        with unittest.mock.patch.object(fa, 'MAX_REPLAY_LANES', 4):
+            fa.materialize(self.conn, flow_console=path)
+        newest = self.conn.execute('SELECT time FROM events ORDER BY time_ns DESC LIMIT 1').fetchone()[0]
+        calls = Path(log).read_text().splitlines()
+        self.assertEqual(len(calls), 7)
+        for call in calls:
+            self.assertTrue(call.endswith('-fixture-documents -fixture-now ' + newest), call)
+        self.assertEqual(self.conn.execute('SELECT read_at, replays FROM materializations').fetchone(), (newest, 7))
 
     def test_model_calls_come_from_api_work(self):
         self.ingest_fixture('evaluation-batteries-29-30', 'a')
