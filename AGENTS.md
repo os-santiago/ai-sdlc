@@ -56,6 +56,48 @@ These rules come from repeated review findings in this repository. They apply to
 - **Interface changes:** check all callers and test doubles, update the affected ones, and run the relevant suite. For runtime changes follow the validation in [CONTRIBUTING.md](CONTRIBUTING.md), including the database-backed fixtures and their skips.
 - **Historical migration fixtures** pin their source migration count. Only tests about the latest migration may use offsets from the end of the catalog.
 
+## Security- and state-boundary changes
+
+This applies to changes that touch the installer, rotation, disconnect, gates,
+migrations, credentials, delivery or dependency disposition. Before you write
+code, put these two things in the pull request body. The
+[pull request template](.github/pull_request_template.md) has both sections.
+
+- **Adversarial checklist:**
+  - every entry point of the input;
+  - every writer of the state;
+  - every path to the same end state;
+  - which inputs are forgeable, and by whom.
+- **Per-phase invariant table:** for each phase, the effect of a crash at that
+  point. After each irreversible step, give the way out: resume, rollback or
+  abandon.
+
+The independent audit checks the table first.
+
+**Review order.** Keep this order. First, CI finishes on the head commit.
+Then the CodeRabbit review covers that same head commit. Then, with 0
+unresolved review threads, request the independent audit. Check these on the
+pull request itself;
+`tools/pre_audit_check.py` does not. Run that script as well: it checks that
+the branch contains `origin/main` (fetch first), that the working tree is
+clean, that the `tools/test_check_*.py` suites pass, and that no test file
+waits on the real clock more often than its allowlist entry accepts. Any
+product-code change after the audit needs a delta re-audit.
+
+**Tests for these changes:**
+
+- Every refusal gets a positive twin: the same input with the refusing
+  condition removed must pass.
+- Every ordering barrier gets an assertion on the order of the calls.
+- New waits use the harness's fake clock (`testing/synctest` in Go, a
+  patched clock in Python). `tools/pre_audit_check.py` refuses a real-clock
+  sleep in a test beyond the count its reviewed allowlist accepts for that
+  file. Out of its scope: failure-bound timeouts (a `select` on
+  `time.After`, `context.WithTimeout`, `subprocess` `timeout=`,
+  `Event.wait(timeout)`), indirections (`getattr`, `importlib`, rebinding)
+  and shell `sleep` in child processes.
+- Report mutants as a list of names, not a count.
+
 ## Validation
 
 ```bash
