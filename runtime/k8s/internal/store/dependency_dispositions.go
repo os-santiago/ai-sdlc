@@ -232,7 +232,7 @@ func RequestDisposition(ctx context.Context, tx *sql.Tx, r DispositionRequest) (
 // base revision, which is the revision the worker checks out. A row that is
 // no longer in state from is refused.
 func ObserveDisposition(ctx context.Context, tx *sql.Tx, key DispositionKey, from, base string) error {
-	if tx == nil || !key.valid() || !readinessRevision.MatchString(base) || (from != DispositionPending && from != DispositionRunning && from != DispositionDecided) {
+	if tx == nil || !key.valid() || !readinessRevision.MatchString(base) || (from != DispositionPending && from != DispositionRunning) {
 		return ErrDisposition
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE dependency_dispositions SET observed_at=clock_timestamp(),base_revision=CASE WHEN state='pending' THEN $5 ELSE base_revision END

@@ -335,6 +335,61 @@ func TestDispositionTriggersAreInstalled(t *testing.T) {
 	if transition != 1 || intent != 1 || public {
 		t.Fatal("disposition guards missing, disabled or PUBLIC", transition, intent, public)
 	}
+	// Each guard function runs as its caller with a pinned search_path: a
+	// SECURITY DEFINER function would run as its owner (a non-superuser
+	// maintenance owner then breaks every intent insert), and an unpinned
+	// path resolves names through the caller's (#1806 LOW-a).
+	for _, function := range []string{"dependency_disposition_transition", "disposition_feedback_intent", "dependency_disposition_history"} {
+		var definer bool
+		var config string
+		if err := f.admin.Pool.QueryRow(`SELECT prosecdef, coalesce(array_to_string(proconfig, '|'), '') FROM pg_proc WHERE oid=('public.'||$1||'()')::regprocedure`, function).Scan(&definer, &config); err != nil {
+			t.Fatal(function, err)
+		}
+		if definer || config != "search_path=pg_catalog, public, pg_temp" {
+			t.Fatal("a guard function runs as its owner or resolves names freely", function, definer, config)
+		}
+	}
+	var history int
+	if err := f.admin.Pool.QueryRow(`SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgenabled='O' AND tgname IN
+ ('dependency_disposition_no_delete','dependency_disposition_no_truncate','disposition_feedback_no_delete','disposition_feedback_no_truncate')`).Scan(&history); err != nil || history != 4 {
+		t.Fatal("history guards missing or disabled", history, err)
+	}
+}
+
+// Disposition history is never deleted: the owner's DELETE and TRUNCATE of
+// either table are refused (0103), while emptying through the guards, the
+// test fixtures' path, still works (#1806 LOW-c).
+func TestDispositionHistoryIsNeverDeleted(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	authority := dispositionRevision('a')
+	if _, err := f.requestDisposition(1, dispositionRevision('1'), dispositionRevision('b'), authority); err != nil {
+		t.Fatal(err)
+	}
+	f.seedDisposition(1, dispositionSettled)
+	if err := f.intake.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO disposition_feedback(repository,issue_number,body_sha256,base_revision,template,content_revision,request) VALUES($1,1,$2,$3,'not-affected-v1',$4,1)`,
+			f.repository, dispositionRevision('b'), readinessBase('a'), dispositionRevision('1'))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The row trigger fires before the feedback foreign key is checked, so
+	// each refusal is the guard's.
+	for _, table := range []string{"disposition_feedback", "dependency_dispositions"} {
+		if _, err := f.admin.Pool.ExecContext(ctx, `DELETE FROM `+table+` WHERE repository=$1`, f.repository); err == nil || !strings.Contains(err.Error(), "dependency disposition history is never deleted") {
+			t.Fatal("deleted", table, err)
+		}
+	}
+	for _, table := range []string{"disposition_feedback", "dependency_dispositions"} {
+		if _, err := f.admin.Pool.ExecContext(ctx, `TRUNCATE `+table+` CASCADE`); err == nil || !strings.Contains(err.Error(), "dependency disposition history is never deleted") {
+			t.Fatal("truncated", table, err)
+		}
+	}
+	var rows, intents int
+	if err := f.admin.Pool.QueryRow(`SELECT (SELECT count(*) FROM dependency_dispositions WHERE repository=$1), (SELECT count(*) FROM disposition_feedback WHERE repository=$1)`, f.repository).Scan(&rows, &intents); err != nil || rows != 1 || intents != 1 {
+		t.Fatal("history changed", rows, intents, err)
+	}
 }
 
 // Dispositions states written straight into a row (owner, triggers off) as
@@ -404,6 +459,13 @@ func TestDispositionTransitionsLayerByLayer(t *testing.T) {
 		// The transition trigger alone, for the owner.
 		{"owner never moves a bound", "", f.admin, `SET expires_at=expires_at+interval '1 minute'`, trigger + "a dependency disposition keeps its identity"},
 		{"owner never changes a verdict", fmt.Sprintf(dispositionDecided, "affected"), f.admin, `SET verdict='undetermined',reason='x'`, trigger + "a dependency disposition verdict never changes"},
+		{"owner never changes a decided summary", fmt.Sprintf(dispositionDecided, "affected"), f.admin, `SET summary='{"outcome":"rewritten"}'`, trigger + "a dependency disposition verdict never changes"},
+		{"owner never moves a row to another policy", fmt.Sprintf(dispositionDecided, "affected"), f.admin, `SET authority_revision='` + dispositionRevision('e') + `'`, trigger + "a dependency disposition keeps its identity"},
+		// The summary CHECK (0103): evidence stands only with a verdict. Row
+		// security, the worker's grants and the observe shortcut all admit it.
+		{"worker never writes a summary without a verdict", dispositionRunning, f.worker, `SET summary='{"outcome":"x"}'`, "dependency_dispositions_summary_needs_verdict"},
+		{"worker never names a run without a verdict", dispositionLapsed, f.worker, `SET pipeline_run='r'`, "dependency_dispositions_summary_needs_verdict"},
+		{"worker writes the summary with the verdict", dispositionRunning, f.worker, `SET state='decided',verdict='affected',decided_at=clock_timestamp(),lease_token=NULL,lease_until=NULL,pipeline_run='r',summary='{"outcome":"affected"}'`, ok},
 	}
 	for _, c := range cases {
 		issue++
@@ -479,5 +541,31 @@ func (f readinessFixture) seedDisposition(issue int, set string) {
 	}
 	if err != nil {
 		f.t.Fatal(err)
+	}
+}
+
+// ObserveDisposition observes a pending or running row only: it refuses a
+// decided one before writing, so the caller's transaction stays usable (the
+// intake's WITH CHECK would refuse the write and abort it) (#1806 LOW-d).
+func TestDispositionObserveRefusesADecidedRowWithoutWriting(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	row, err := f.requestDisposition(1, dispositionRevision('1'), dispositionRevision('b'), dispositionRevision('a'))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.seedDisposition(1, fmt.Sprintf(dispositionDecided, "affected"))
+	err = f.intake.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := ObserveDisposition(ctx, tx, row.DispositionKey, DispositionDecided, readinessBase('a')); err != ErrDisposition {
+			t.Fatal("a decided row was observed", err)
+		}
+		_, found, _, err := LockDisposition(ctx, tx, f.repository, 1, dispositionRevision('1'))
+		if err != nil || !found {
+			t.Fatal("the refusal aborted the transaction", found, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
