@@ -130,7 +130,8 @@ COORDINATE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
 VERSION = re.compile(r'[0-9][0-9A-Za-z._+-]{0,63}')
 ADVISORY = re.compile(r'CVE-[0-9]{4}-[0-9]{4,7}|GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}')
 SEGMENT = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
-REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}')
+# The repository grammar of the dependency_dispositions column check (migration 0102), which the task reuses.
+REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
 REVISION = re.compile(r'[0-9a-f]{40}')
 SEVERITY = ('critical', 'high', 'medium', 'low', 'unknown')
 
@@ -418,12 +419,14 @@ REASONS = frozenset((
     'provided-scope-only',   # a fixed package resolves in provided or system scope: the server may supply its own copy
     'uncovered-profile-dependencies',  # a profile outside the default build declares dependencies or repositories
     'uncovered-profile-properties',    # a profile outside the default build overrides a property a version uses
+    'profile-dependencies',  # a covered (default-only) profile declares dependencies or repositories: -P !id drops them
 ))
 
 # Scopes whose artifact the runtime, not the application, supplies: a fixed version there proves nothing
 # about the copy that runs (#1732 stage 3 design review, V5).
 SUPPLIED_SCOPES = frozenset(('provided', 'system'))
-# Elements of a profile outside the default build that change the resolution without a property.
+# Elements of a profile that change the resolution without a property. Refused in every profile: an
+# uncovered one may be turned on, and a covered one turned off by an explicit -P !id (#1805).
 UNCOVERED_REFUSED = ('dependencies', 'dependencyManagement', 'repositories')
 PROPERTY_REFERENCE = re.compile(r'\$\{([^${}]{1,200})\}')
 
@@ -983,7 +986,7 @@ def check_profiles(models, reported, tree):
     if not models:
         raise ListingError('resolution-failed', 'no POM of the model')
     reported_ids = parse_reported_profiles(reported, tree)
-    walked, explicit, keyed, count, uncovered, tokens = set(), set(), set(), 0, [], set()
+    walked, explicit, keyed, count, uncovered, tokens, every = set(), set(), set(), 0, [], set(), []
     for model in models:
         # Maven activates a POM's activeByDefault profiles only when no other profile of the same POM is
         # active, and a production build can activate any explicit or property-keyed sibling.
@@ -1028,6 +1031,7 @@ def check_profiles(models, reported, tree):
                         explicit.add(profile_id)
                     token = profile_id
                 declared.append((profile, by_default and prop is None, token))
+                every.append(profile)
         for index, (profile, default_only, token) in enumerate(declared):
             # A default profile is covered only while every sibling is default-only too: activating any
             # other sibling turns it off.
@@ -1037,7 +1041,7 @@ def check_profiles(models, reported, tree):
     if walked != reported_ids:
         raise ListingError('resolution-malformed', 'the walked parent chain has other profiles than Maven reported')
     try:
-        check_uncovered(models, uncovered)
+        check_uncovered(models, uncovered, every)
         veto = None
     except ListingError as error:
         # Applied by decide only to a result that would be not_affected: a vulnerable version the
@@ -1076,18 +1080,27 @@ def version_properties(roots):
     return used
 
 
-def check_uncovered(models, uncovered):
-    """ListingError when a profile outside the default build (explicitOnly, or keyed on a property a
-    default build does not set) could change the resolution the disposition holds for: it declares
-    dependencies, dependency management or repositories, or it overrides a property that a version (or a
-    dependency or parent field) of the chain reads. A production build that activates it could then
-    resolve another version (#1732 stage 3 design review, V5)."""
-    if not uncovered:
-        return
+def check_uncovered(models, uncovered, every=()):
+    """ListingError when a profile could change the resolution the disposition holds for:
+    - an uncovered profile (one a production build can turn on or off) declares dependencies,
+      dependency management or repositories (uncovered-profile-dependencies), or overrides a property
+      that a version (or a dependency or parent field) of the chain reads (uncovered-profile-properties):
+      a production build that activates it could resolve another version (#1732 stage 3 design
+      review, V5);
+    - any other profile of every (a covered, default-only one) declares them (profile-dependencies):
+      an explicit -P !id drops them from a production build (#1805).
+    A covered profile may still override a version property, and a production -Dprop= may still
+    override one: the documented assumption is that production passes no -D override of a property a
+    version reads."""
     for profile in uncovered:
         if any(_children(profile, name) for name in UNCOVERED_REFUSED):
             raise ListingError('uncovered-profile-dependencies',
                                'a profile outside the default build declares dependencies or repositories')
+    for profile in every:
+        if any(_children(profile, name) for name in UNCOVERED_REFUSED):
+            raise ListingError('profile-dependencies', 'a default profile declares dependencies or repositories')
+    if not uncovered:
+        return
     used = version_properties([_model(m['text']) for m in models])
     for profile in uncovered:
         for properties in _children(profile, 'properties'):
