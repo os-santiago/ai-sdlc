@@ -16,6 +16,13 @@ in the workflow, and only in a step and job without an ``if:`` condition.
 * A part under an ``if:`` condition is a finding: a matrix value or an event
   could skip it silently.
 
+A suite in SHARDED (issue #1783) runs in shard jobs. Every file of it runs
+in exactly one shard job (not in another job, not in two shards), every
+shard job runs at least one, and the aggregate job that keeps the check's
+name needs exactly the shard jobs, runs ``if: always()`` (a failed shard
+would otherwise skip it, and a skipped job is not a failure) and runs the
+pinned script that requires ``success`` from every shard.
+
 Invocations are read with tools/check_orphaned_tests.py, so the same forms
 count (``unittest discover``, ``unittest MODULE``, ``python3 test_x.py``) and
 a command it cannot read with certainty is a finding here too.
@@ -24,6 +31,7 @@ Standard library only; no network access. Exit status 1 lists every finding.
 """
 import argparse
 from pathlib import Path
+import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -47,6 +55,90 @@ REPEATS = {
 }
 
 
+# workflow -> sharded suite: its start directory and pattern, the shard jobs and the aggregate job.
+SHARDED = {
+    '.github/workflows/installer.yml': {
+        'suite': ('tools', 'test_install_*.py'),
+        'shards': ('installer-unit-1', 'installer-unit-2', 'installer-unit-3'),
+        'aggregate': 'installer-unit',
+    },
+}
+AGGREGATE_RESULTS = "${{ join(needs.*.result, ' ') }}"
+AGGREGATE_SCRIPT = (
+    'set -eu\n'
+    'count=0\n'
+    'for result in $RESULTS; do\n'
+    '  test "$result" = success\n'
+    '  count=$((count + 1))\n'
+    'done\n'
+    'test "$count" -eq "$SHARDS"\n')
+NEEDS = re.compile(r'^    needs:\s*\[([^\]]*)\]\s*$')
+
+
+def check_shards(root, workflow, spec):
+    """Findings for one sharded suite of a workflow (see the module docstring)."""
+    findings = []
+    path = Path(root) / workflow
+    lines = path.read_text().splitlines()
+    spans = {name: (first, last) for name, first, last in jobs(lines)}
+    shards, aggregate = tuple(spec['shards']), spec['aggregate']
+    for name in shards + (aggregate,):
+        if name not in spans:
+            findings.append(orphaned.Finding(workflow, 1, 'shard or aggregate job %s does not exist' % name))
+    if findings:
+        return findings
+    start, pattern = spec['suite']
+    suite = orphaned.discovered(root, start, pattern)
+    _, invocations, _ = orphaned.scan_workflow(path, root)
+
+    def job_of(line):
+        return next((name for name, (first, last) in spans.items() if first <= line - 1 <= last), None)
+
+    where = {name: [] for name in suite}
+    for invocation in invocations:
+        for name in invocation.files:
+            if name in where:
+                where[name].append(job_of(invocation.line))
+    for name in suite:
+        jobs_ = where[name]
+        in_shards = [job for job in jobs_ if job in shards]
+        outside = sorted({job for job in jobs_ if job not in shards})
+        if not in_shards:
+            findings.append(orphaned.Finding(name, 1, 'matches %s/%s but no shard job of %s runs it (add it to one '
+                                             'of %s)' % (start, pattern, workflow, ', '.join(shards))))
+        elif len(in_shards) > 1:
+            findings.append(orphaned.Finding(name, 1, 'runs in %d shard jobs (%s); each module belongs to one shard'
+                                             % (len(in_shards), ', '.join(sorted(in_shards)))))
+        if outside:
+            findings.append(orphaned.Finding(name, 1, 'runs outside the shard jobs, in %s' % ', '.join(outside)))
+    for shard in shards:
+        if not any(shard in jobs_ for jobs_ in where.values()):
+            findings.append(orphaned.Finding(workflow, spans[shard][0] + 1, 'shard job %s runs no module of %s/%s'
+                                             % (shard, start, pattern)))
+    first, last = spans[aggregate]
+    body = lines[first:last + 1]
+    needs = [NEEDS.match(line) for line in body]
+    needs = [match for match in needs if match]
+    listed = sorted(part.strip() for part in needs[0].group(1).split(',')) if len(needs) == 1 else None
+    if listed != sorted(shards):
+        findings.append(orphaned.Finding(workflow, first + 1, 'aggregate job %s must need exactly %s (as one flow '
+                                         'list), not %s' % (aggregate, ', '.join(shards), listed)))
+    nodes = ci_text.decode_yaml(body)
+    condition = [node.value for node in nodes if node.path == (aggregate,) and node.key == 'if']
+    if condition != ['always()']:
+        findings.append(orphaned.Finding(workflow, first + 1, 'aggregate job %s must run if: always() (a failed '
+                                         'shard would otherwise skip it), not %s' % (aggregate, condition)))
+    step = (aggregate, 'steps', '-')
+    runs = [node.value for node in nodes if node.path == step and node.key == 'run']
+    uses = [node for node in nodes if node.path == step and node.key == 'uses']
+    env = {node.key: node.value for node in nodes if node.path == step + ('env',)}
+    expected = {'RESULTS': AGGREGATE_RESULTS, 'SHARDS': str(len(shards))}
+    if len(runs) != 1 or uses or runs[0].strip() != AGGREGATE_SCRIPT.strip() or env != expected:
+        findings.append(orphaned.Finding(workflow, first + 1, 'aggregate job %s must have one step with env %s and '
+                                         'the pinned script AGGREGATE_SCRIPT' % (aggregate, expected)))
+    return findings
+
+
 def conditions(lines):
     """{line index: description of the if: conditions over it} for each step."""
     guarded = {}
@@ -63,11 +155,17 @@ def conditions(lines):
     return guarded
 
 
-def check(root, splits=None, repeats=None):
+def check(root, splits=None, repeats=None, sharded=None):
     root = Path(root)
     splits = SPLITS if splits is None else splits
     repeats = REPEATS if repeats is None else repeats
+    sharded = SHARDED if sharded is None else sharded
     findings = []
+    for workflow, spec in sorted(sharded.items()):
+        if (root / workflow).is_file():
+            findings.extend(check_shards(root, workflow, spec))
+        else:
+            findings.append(orphaned.Finding(workflow, 1, 'workflow does not exist'))
     for workflow, (start, pattern) in sorted(splits.items()):
         path = root / workflow
         if not path.is_file():
@@ -130,6 +228,10 @@ def main(argv=None):
         print('%s: each of the %d files of %s/%s runs unconditionally, once (or twice when listed in '
               'REPEATS: %d)' % (workflow, len(orphaned.discovered(args.root, start, pattern)), start, pattern,
                                 len(REPEATS.get(workflow, {}))))
+    for workflow, spec in sorted(SHARDED.items()):
+        print('%s: each of the %d files of %s/%s runs in exactly one of %s; %s needs them all' % (
+            workflow, len(orphaned.discovered(args.root, *spec['suite'])), *spec['suite'], ', '.join(spec['shards']),
+            spec['aggregate']))
     return 0
 
 
