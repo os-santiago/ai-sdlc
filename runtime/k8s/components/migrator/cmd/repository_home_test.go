@@ -182,7 +182,7 @@ func TestRepositoryHomeAgainstRealDatabase(t *testing.T) {
 	}
 	out, err = run("set-repository-home", set)
 	if err != nil || json.Unmarshal(out.Bytes(), &revision) != nil || revision.Revision.Epoch != 2 || revision.Revision.Repository != target ||
-		revision.Revision.Kind != store.HomeSetHome {
+		revision.Revision.Kind != store.HomeSetHome || revision.Revision.OptionsDigest != options || revision.Revision.PlanDigest != plan {
 		t.Fatal("the set-home was not recorded", err)
 	}
 	if _, err := run("abort-home-plan", map[string]any{"planDigest": plan}); err == nil || err.Error() != "repository home plan abort denied: plan-done" {

@@ -152,6 +152,11 @@ func TestHomeGenesisNamesTheNewestConnectedRecord(t *testing.T) {
 		}
 	}
 	served := f.connect(f.home)
+	// The newest row is the home's, but the genesis names the home's older
+	// row: only the newest row is evidence.
+	if _, err := f.admin.RecordHomeGenesis(ctx, f.genesisRequest(older)); !errors.Is(err, ErrHomeUnverified) || f.revisions() != 0 {
+		t.Fatal("a genesis naming an older row of its repository was admitted", err)
+	}
 	if revision := f.genesis(served); revision.ConnectionID != served || revision.ConnectionID == revision.Digest {
 		t.Fatal("the genesis does not name its connection record", revision)
 	}
@@ -758,5 +763,54 @@ func TestHomeChainVerifiesEveryLink(t *testing.T) {
 				t.Fatal("a chain with a broken link was read", err)
 			}
 		})
+	}
+}
+
+// Each trigger check of a set-home revision holds on its own: with the
+// plan's head made stale (a restored database), a revision extending the
+// real head is refused for not naming the plan's head, and one naming the
+// plan's head is refused for not extending the real head. A second active
+// plan written directly is refused by the one-active index alone.
+func TestHomeTriggerChecksHoldIndependently(t *testing.T) {
+	f := newHomeFixture(t)
+	ctx := context.Background()
+	target, _ := f.served()
+	head := f.genesis(f.newestHomeConnection())
+	plan := homeDigest("plan", target)
+	if _, err := f.admin.RegisterHomePlan(ctx, HomePlan{PlanDigest: plan, Target: target, Actor: "gh:operator"}); err != nil {
+		t.Fatal(err)
+	}
+	// One-active: an anchored second plan, as the owner writes it directly.
+	if err := f.insertPlan(homeDigest("second plan"), f.home, target, head.Digest, f.newest()); err == nil {
+		t.Fatal("a second active set-home plan was admitted")
+	}
+	stale := homeDigest("stale head")
+	for _, statement := range [][]any{{`ALTER TABLE repository_home_plans DISABLE TRIGGER repository_home_plan_transition`},
+		{`UPDATE repository_home_plans SET head_digest=$1 WHERE plan_digest=$2`, stale, plan},
+		{`ALTER TABLE repository_home_plans ENABLE TRIGGER repository_home_plan_transition`}} {
+		if _, err := f.admin.Pool.Exec(statement[0].(string), statement[1:]...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revision := HomeRevision{Epoch: 2, Repository: target, Kind: HomeSetHome, PlanDigest: plan, OptionsDigest: homeDigest("o"),
+		ConnectionID: f.newest(), Actor: "gh:operator", Reason: "direct"}
+	for name, previous := range map[string]string{"the real head, not the plan's": head.Digest, "the plan's head, not the real one": stale} {
+		r := revision
+		r.PreviousDigest = previous
+		if err := f.insertRevision(r); err == nil {
+			t.Fatal("the trigger admitted a revision naming", name)
+		}
+	}
+	// Twin: with the plan's head restored, the same revision extends the chain.
+	for _, statement := range [][]any{{`ALTER TABLE repository_home_plans DISABLE TRIGGER repository_home_plan_transition`},
+		{`UPDATE repository_home_plans SET head_digest=$1 WHERE plan_digest=$2`, head.Digest, plan},
+		{`ALTER TABLE repository_home_plans ENABLE TRIGGER repository_home_plan_transition`}} {
+		if _, err := f.admin.Pool.Exec(statement[0].(string), statement[1:]...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revision.PreviousDigest = head.Digest
+	if err := f.insertRevision(revision); err != nil {
+		t.Fatal("twin: the anchored revision was refused", err)
 	}
 }
