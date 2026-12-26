@@ -1561,7 +1561,9 @@ class CredentialRescopeTests(RotationHarness):
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.Call) and getattr(node.func, 'attr', getattr(node.func, 'id', None)) == 'rescope':
                     callers.append(path.name)
-        self.assertEqual(callers, ['install_repository_rotate.py'])
+        # The audited repository commands only: rotate, and connect (#1757
+        # S7c: to the target, and back to the parked repository on recovery).
+        self.assertEqual(sorted(set(callers)), ['install_repository_connect.py', 'install_repository_rotate.py'])
 
     def test_the_normal_path_still_refuses_another_repository(self):
         api = rotation.secrets_api(self.adapter())

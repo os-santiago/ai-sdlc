@@ -37,6 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / 'evaluation'))
 import eval_repos  # noqa: E402
 
 AUTHORITY = rotation.AUTHORITY
+# The parked installation, built once per process (ConnectHarness.park).
+PARKED = {}
 EVAL_NEW = 'os-santiago/ai-sdlc-eval-go-20261226z'
 
 
@@ -61,6 +63,28 @@ class ConnectHarness(dbase.DisconnectHarness):
 
     def setUp(self):
         super().setUp()
+        if PARKED:
+            self.restore_parked()
+        else:
+            self.park()
+            PARKED.update(self.parked_snapshot())
+        self.outputs = ''
+        self.other_manifest = self.root / 'other.project.json'
+        self.other_manifest.write_text(json.dumps(eval_repos.fill(eval_repos.load_template('go'), OTHER)))
+        self.push[OTHER] = True
+        self.push[EVAL_NEW] = True
+        self.lock = {'image': {'repository': 'quay.io/os-santiago/ai-sdlc', 'tag': 'c0ffee'}, 'components': {},
+                     'migrator': {'digest': 'sha256:' + 'e' * 64}}
+        for name, value in (('checkout_lock', lambda adapter: copy.deepcopy(self.lock)), ('git', fake_git())):
+            patcher = patch.object(connection, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.context = dict(self.context, heartbeat=False)
+        self.hooks = {}
+
+    def park(self):
+        """Serve TARGET with a real compiled manifest, then disconnect it
+        with the real command (parked on TARGET)."""
         # As the rotation that served TARGET left it: its manifest filled with
         # the rule it reconciled, which TARGET still has.
         filled = rotation.filled_manifest(project_install.load(self.manifest, TARGET), 501)
@@ -86,19 +110,29 @@ class ConnectHarness(dbase.DisconnectHarness):
             cluster['database']['cursors'][TARGET] = [rotation.text_digest(base.intake_config(TARGET))]
         self.update(bind_project)
         self.disconnected = self.confirmed()
-        self.outputs = ''
-        self.other_manifest = self.root / 'other.project.json'
-        self.other_manifest.write_text(json.dumps(eval_repos.fill(eval_repos.load_template('go'), OTHER)))
-        self.push[OTHER] = True
-        self.push[EVAL_NEW] = True
-        self.lock = {'image': {'repository': 'quay.io/os-santiago/ai-sdlc', 'tag': 'c0ffee'}, 'components': {},
-                     'migrator': {'digest': 'sha256:' + 'e' * 64}}
-        for name, value in (('checkout_lock', lambda adapter: copy.deepcopy(self.lock)), ('git', fake_git())):
-            patcher = patch.object(connection, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.context = dict(self.context, heartbeat=False)
-        self.hooks = {}
+
+    def parked_snapshot(self):
+        files = {}
+        for path in sorted(self.state.rglob('*')):
+            files[str(path.relative_to(self.state))] = (path.is_dir(), path.stat().st_mode & 0o777,
+                                                       None if path.is_dir() else path.read_bytes())
+        return {'root': str(self.root), 'files': files, 'cluster': self.fake.read_text(),
+                'disconnected': json.dumps(self.disconnected)}
+
+    def restore_parked(self):
+        """The parked installation the first test of this module built (the
+        real disconnect runs once): its state files and cluster document,
+        with that test's temporary root replaced by this one's."""
+        old, new = PARKED['root'].encode(), str(self.root).encode()
+        for name, (directory, mode, content) in PARKED['files'].items():
+            path = self.state / name
+            if directory:
+                path.mkdir(exist_ok=True)
+            else:
+                path.write_bytes(content.replace(old, new))
+            os.chmod(path, mode)
+        self.fake.write_text(PARKED['cluster'].replace(PARKED['root'], str(self.root)))
+        self.disconnected = json.loads(PARKED['disconnected'].replace(PARKED['root'], str(self.root)))
 
     # --- the allowlist ------------------------------------------------------------
 

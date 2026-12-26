@@ -45,21 +45,20 @@ class RealWorkflowTests(unittest.TestCase):
             'matches tools/test_*install*.py but no part of %s runs it' % WORKFLOW)])
 
     def test_a_narrowed_pattern_loses_the_files_it_no_longer_matches(self):
-        text = self.mutate("-p 'test_install_*.py'", "-p 'test_install_[!r]*.py'")
+        text = self.mutate("-p 'test_install_[!r]*.py'", "-p 'test_install_[!rc]*.py'")
         lost = sorted(path for path, message in self.findings(text) if 'no part' in message)
-        self.assertEqual(lost, ['tools/test_install_read_retry.py', 'tools/test_install_repository_disconnect.py',
-                                'tools/test_install_repository_drain.py',
-                                'tools/test_install_repository_rotate.py', 'tools/test_install_rotation.py'])
+        self.assertEqual(lost, ['tools/test_install_config.py', 'tools/test_install_console.py',
+                                'tools/test_install_container_run.py'])
 
     def test_a_part_under_a_condition_is_reported(self):
-        step = "      - name: Run the installer unit tests (test_install_*.py)\n"
+        step = "      - name: Run the installer unit tests (test_install_*.py but the repository commands)\n"
         for condition in ("        if: github.event_name == 'push'\n", "        if: matrix.shard == 'unit'\n"):
             with self.subTest(condition=condition):
                 messages = [message for _, message in self.findings(self.mutate(step, step + condition))]
                 self.assertTrue(messages)
                 self.assertTrue(all('runs under an if: condition of a step of job installer-unit' in message
                                     for message in messages), messages)
-                self.assertIn('tools/test_install_repository_rotate.py runs under an if: condition of a step of '
+                self.assertIn('tools/test_install_config.py runs under an if: condition of a step of '
                               'job installer-unit; a split part must always run', messages)
 
     def test_a_job_under_a_condition_is_reported(self):
@@ -74,8 +73,8 @@ class RealWorkflowTests(unittest.TestCase):
         line = "          python3 -m unittest discover -s tools -p test_install.py -v\n"
         found = self.findings(self.mutate(line, line + line.replace('test_install.py', "'test_install_r*.py'")))
         self.assertEqual(sorted(path for path, _ in found), [
-            'tools/test_install_read_retry.py', 'tools/test_install_repository_disconnect.py',
-            'tools/test_install_repository_drain.py',
+            'tools/test_install_read_retry.py', 'tools/test_install_repository_connect.py',
+            'tools/test_install_repository_disconnect.py', 'tools/test_install_repository_drain.py',
             'tools/test_install_repository_rotate.py', 'tools/test_install_rotation.py'])
         self.assertTrue(all(message.startswith('runs 2 times in %s' % WORKFLOW) for _, message in found), found)
 
