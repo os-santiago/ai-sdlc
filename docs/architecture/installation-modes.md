@@ -1376,8 +1376,12 @@ FILE`, the same base and installer session) serves a repository again from an un
     - the frozen runtime with intake paused, so no intake or delivery effect;
     - `plan-aborted`, at its next barrier and at `connect-repository`, once the token is aborted.
 
-    A live connect can therefore lose its credentials to the parked repository mid-run, but it cannot record
-    a connection.
+    A live connect can therefore lose its credentials to the parked repository mid-run. It cannot record a
+    connection once the token is aborted. A connect suspended past mark (no heartbeat, so the watch and V2
+    pass) that resumes before the abort can still record (its record barrier admits the active token). Then
+    the abort finds the token connected, `--clear-marker` refuses and leaves the marker, and the connect
+    finishes forward with `--recover --confirm D`. For `--to` the credentials were already moved back to the
+    parked repository, so `--recover` refuses until they are scoped to the target again.
   - **The S7b residual (manual):** an intent lost after the installer upgraded the runtime, with the token still
     active, cannot be cleared (V2 refuses: the runtime is bound). List the revisions that bind to the parked
     row with `--rollback-candidates`, `helm rollback ai-sdlc <revision> -n ai-sdlc-runtime` to one that binds,

@@ -727,7 +727,10 @@ def annotations_removed(adapter, intent, phase, resource):
         return True
     if step != 2:
         return False
-    if rotation.binding_state_annotation(resource) is not None or rotation.connect_marker(resource) is not None:
+    # Literally absent: an explicit binding-state=bound is not the crash's
+    # signature either (binding_state_annotation reads it as None).
+    annotations = ((resource or {}).get('metadata') or {}).get('annotations') or {}
+    if rotation.BINDING_STATE_ANNOTATION in annotations or rotation.connect_marker(resource) is not None:
         return False
     recorded = (intent.get('completed') or {}).get('record') or {}
     report = inspect_token(adapter, intent['planDigest'])

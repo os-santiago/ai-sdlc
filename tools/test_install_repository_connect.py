@@ -777,6 +777,18 @@ class ResumeTests(ConnectHarness):
         self.assertEqual(after, before, 'a refused resume changed the cluster')
         self.assertEqual(self.annotations()[rotation.BINDING_STATE_ANNOTATION], 'unbound')
         self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 2)
+        # An explicit binding-state=bound (written out of band; no writer
+        # writes it) is not the signature either: the key must be absent.
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.BINDING_STATE_ANNOTATION: 'bound'}))
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, 'layers-disagree: The authority ConfigMap records the installation bound'):
+            self.run_connect(confirm=token, resume=True, **self.inputs())
+        after = self.cluster()
+        for document in (before, after):
+            document['log'] = []
+        self.assertEqual(after, before, 'a refused resume changed the cluster')
+        self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 2)
         # Twin: the exact crash signature (both absent) is admitted.
         self.setUp()
         token = self.removed_before_save()
