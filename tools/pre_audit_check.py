@@ -208,9 +208,11 @@ def _binds_only_import(path, name):
         tree = ast.parse(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
         return False
+    if any(isinstance(node, ast.Global) and name in node.names for node in ast.walk(tree)):
+        return False  # a function may rebind the module's name
     imported = False
     top = {id(statement) for statement in tree.body}
-    for node in ast.walk(tree):
+    for node in _module_scope_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 bound = alias.asname or alias.name.split('.')[0]
@@ -226,8 +228,6 @@ def _binds_only_import(path, name):
             return False
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
             return False
-        elif isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
-            return False
         elif isinstance(node, ast.ExceptHandler) and node.name == name:
             return False
         elif isinstance(node, ast.arg) and node.arg == name:
@@ -237,6 +237,33 @@ def _binds_only_import(path, name):
         elif isinstance(node, ast.MatchStar) and node.name == name:
             return False
     return imported
+
+
+def _module_scope_nodes(tree):
+    """Yield the nodes whose bindings are module globals.
+
+    Function, lambda and class bodies and comprehension targets bind local
+    names; decorators, defaults, bases and the function or class name itself
+    run or bind in the module.
+    """
+    local = set()
+    stack = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if id(node) in local:
+            continue
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stack.extend(node.decorator_list)
+            stack.extend(d for d in node.args.defaults + node.args.kw_defaults if d is not None)
+        elif isinstance(node, ast.Lambda):
+            stack.extend(d for d in node.args.defaults + node.args.kw_defaults if d is not None)
+        elif isinstance(node, ast.ClassDef):
+            stack.extend(node.decorator_list + node.bases + [k.value for k in node.keywords])
+        else:
+            if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+                local.update(id(n) for generator in node.generators for n in ast.walk(generator.target))
+            stack.extend(ast.iter_child_nodes(node))
 
 
 def _patch_target_is_module(target, module, path, root):
@@ -475,7 +502,7 @@ def _go_shadowed(code, name):
     return bool(re.search(rf'(?<![\w.]){n}(?:\s*,\s*\w+)*\s*:=', code)
                 or re.search(rf'\b(?:var|const|type)\s+(?:\w+\s*,\s*)*{n}\b', code)
                 or re.search(rf'[(,]\s*{n}\s*(?:,|\s[\w*\[(])', code)
-                or re.search(rf'(?m)^\s*{n}(?:\s*,\s*\w+)*\s*(?:=(?!=)|\s[\w*\[(])', code))
+                or re.search(rf'(?m)^\s*(?:\w+\s*,\s*)*{n}(?:\s*,\s*\w+)*\s*(?:=(?!=)|\s[\w*\[(])', code))
 
 
 def _go_bubble_name(imports, code):

@@ -336,6 +336,11 @@ class PythonWaitTest(unittest.TestCase):
         self.assertEqual(self.dotted({'tools/helper.py': 'import time\n'}, target='tools.helper.time.sleep'), [])
         self.assertEqual(self.dotted({'pkg/mod/__init__.py': 'import time\n'}, target='pkg.mod.time.sleep'), [])
         self.assertEqual(self.dotted({'tools/helper.py': 'import time as time\n'}), [])
+        # Local bindings of the name leave the module's time alone.
+        local = ('import time\ndef f(time):\n    return time\n'
+                 'def g():\n    time = 1\n    import os as time\n'
+                 'lambda time: time\nclass C:\n    time = 2\n[time for time in range(2)]\n')
+        self.assertEqual(self.dotted({'tools/helper.py': local}), [])
 
     def test_dotted_patch_target_not_resolving_to_the_standard_module_is_a_wait(self):
         cases = {
@@ -346,6 +351,12 @@ class PythonWaitTest(unittest.TestCase):
             'conditional import': {'tools/helper.py': 'if FAST:\n    import time\n'},
             'function named time': {'tools/helper.py': 'import time\ndef time():\n    pass\n'},
             'global rebinding': {'tools/helper.py': 'import time\ndef f():\n    global time\n'},
+            'global rebinding in a method': {'tools/helper.py': 'import time\nclass C:\n    def m(self):\n'
+                                                                '        global time\n        time = 1\n'},
+            'rebound in a module-level block': {'tools/helper.py': 'import time\nif X:\n    time = None\n'},
+            'walrus in a comprehension': {'tools/helper.py': 'import time\n[(time := x) for x in xs]\n'},
+            'decorator rebinding': {'tools/helper.py': 'import time\n@d(time := 1)\ndef f():\n    pass\n'},
+            'class named time': {'tools/helper.py': 'import time\nclass time:\n    pass\n'},
             'star import': {'tools/helper.py': 'import time\nfrom fakes import *\n'},
             'submodule import': {'tools/helper.py': 'import time.fake\n'},
             'no import': {'tools/helper.py': 'x = 1\n'},
@@ -487,6 +498,8 @@ class GoWaitTest(unittest.TestCase):
             'var list': f'var a, synctest = 1, fake{{}}\nfunc TestX(t *testing.T) {{ {call} }}',
             'var block': f'var (\n\tsynctest = fake{{}}\n)\nfunc TestX(t *testing.T) {{ {call} }}',
             'typed var block': f'var (\n\ta = 1\n\tsynctest fake\n)\nfunc TestX(t *testing.T) {{ {call} }}',
+            'var block list': f'func TestX(t *testing.T) {{\n\tvar (\n\t\t_, synctest = 0, fake{{}}\n\t)\n\t{call}\n}}',
+            'typed var block list': f'var (\n\ta, synctest fake\n)\nfunc TestX(t *testing.T) {{ {call} }}',
             'const': f'const synctest = 1\nfunc TestX(t *testing.T) {{ {call} }}',
             'type': f'type synctest struct{{}}\nfunc TestX(t *testing.T) {{ {call} }}',
             'parameter': f'func helper(t *testing.T, synctest fake) {{ {call} }}',
