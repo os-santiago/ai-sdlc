@@ -249,8 +249,9 @@ func connectRepository(input io.Reader, output io.Writer) error {
 		FrozenPolicyJSON string `json:"frozenPolicyJSON"`
 		PolicyJSON       string `json:"policyJSON"`
 		IntakeConfigJSON string `json:"intakeConfigJSON"`
+		ManifestSHA256   string `json:"manifestSHA256"`
 	}
-	if !readConnectRequest(input, 512*1024, []string{"databaseURL", "planDigest", "frozenPolicyJSON", "policyJSON", "intakeConfigJSON"}, &request,
+	if !readConnectRequest(input, 512*1024, []string{"databaseURL", "planDigest", "frozenPolicyJSON", "policyJSON", "intakeConfigJSON", "manifestSHA256"}, &request,
 		func() string { return request.DatabaseURL }) {
 		return errors.New(denied)
 	}
@@ -273,7 +274,8 @@ func connectRepository(input io.Reader, output io.Writer) error {
 	defer cancel()
 	defer db.Close()
 	result, err := db.ConnectRepository(ctx, store.ConnectRequest{PlanDigest: request.PlanDigest, Repository: policy.Repository,
-		AuthorityRevision: policy.Revision(), FrozenRevision: frozen.Revision(), ProjectSHA256: policy.ProjectSHA256, IntakeDigest: config.Digest()})
+		AuthorityRevision: policy.Revision(), FrozenRevision: frozen.Revision(), ProjectSHA256: policy.ProjectSHA256, IntakeDigest: config.Digest(),
+		ManifestSHA256: request.ManifestSHA256})
 	if err != nil {
 		return connectRefusal(denied, err)
 	}

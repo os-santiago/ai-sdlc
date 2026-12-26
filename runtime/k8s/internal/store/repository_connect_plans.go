@@ -340,12 +340,18 @@ type ConnectRequest struct {
 	Repository                        string
 	AuthorityRevision, FrozenRevision string
 	ProjectSHA256, IntakeDigest       string
+	// ManifestSHA256 is the digest of the reviewed project manifest the
+	// plan was confirmed with (the installer's manifest_digest, before the
+	// merge rule is filled and the migrator compiles it): what an allowlist
+	// entry pins (#1757 S7c). ProjectSHA256 is the compiled manifest's,
+	// which differs from it, so an entry is never compared with it.
+	ManifestSHA256 string
 }
 
 func (r ConnectRequest) valid() bool {
 	return modelDigest.MatchString(r.PlanDigest) && laneRepository.MatchString(r.Repository) && modelDigest.MatchString(r.AuthorityRevision) &&
 		modelDigest.MatchString(r.FrozenRevision) && r.AuthorityRevision != r.FrozenRevision && modelDigest.MatchString(r.ProjectSHA256) &&
-		modelDigest.MatchString(r.IntakeDigest)
+		modelDigest.MatchString(r.IntakeDigest) && modelDigest.MatchString(r.ManifestSHA256)
 }
 
 // ConnectResult is what ConnectRepository recorded: the connected row's id
@@ -374,7 +380,7 @@ type ConnectResult struct {
 //     from the parked (unbound) record's;
 //   - ErrConnectNotAllowed unless the target is admitted in the same
 //     transaction: an entry of the allowlist head (the validated chain) for
-//     it must pin r.ProjectSHA256 as its manifest; with no entry,
+//     it must pin r.ManifestSHA256 (the reviewed manifest) as its manifest; with no entry,
 //     admitWithoutEntry decides (ErrConnectRevoked for a repository an
 //     entry of any revision once named; the parked repository restored; a
 //     built-in evaluation repository served before).
@@ -434,7 +440,7 @@ func (db *DB) ConnectRepository(ctx context.Context, r ConnectRequest) (ConnectR
 		if allowlist.Document != nil {
 			for _, candidate := range allowlist.Document.Entries {
 				if strings.EqualFold(candidate.Repository, r.Repository) {
-					if candidate.ManifestSHA256 != r.ProjectSHA256 {
+					if candidate.ManifestSHA256 != r.ManifestSHA256 {
 						return ErrConnectNotAllowed
 					}
 					entry = true

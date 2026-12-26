@@ -64,7 +64,7 @@ func connectAfterUnbind(t *testing.T, admin *DB, parked, target string) {
 		t.Fatal(err)
 	}
 	if _, err := admin.ConnectRepository(ctx, ConnectRequest{PlanDigest: plan, Repository: target, AuthorityRevision: c.AuthorityRevision,
-		FrozenRevision: qhex("frozen", target), ProjectSHA256: c.ProjectSHA256, IntakeDigest: c.IntakeDigest}); err != nil {
+		FrozenRevision: qhex("frozen", target), ProjectSHA256: c.ProjectSHA256, IntakeDigest: c.IntakeDigest, ManifestSHA256: c.ProjectSHA256}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -75,14 +75,14 @@ func connectDigest(parts ...any) string { return qhex(append([]any{"connect plan
 // the frozen one, and the target's project and intake digests.
 func toRequest(plan, target string) ConnectRequest {
 	return ConnectRequest{PlanDigest: plan, Repository: target, AuthorityRevision: qhex("policy", target), FrozenRevision: qhex("frozen", target),
-		ProjectSHA256: qhex("project", target), IntakeDigest: qhex("intake", target)}
+		ProjectSHA256: qhex("compiled", target), IntakeDigest: qhex("intake", target), ManifestSHA256: qhex("project", target)}
 }
 
 // restoreRequest is the restore of the parked binding: its frozen
 // revision, project and intake digests, with the unfrozen revision.
 func (f *connectFixture) restoreRequest(plan string) ConnectRequest {
 	return ConnectRequest{PlanDigest: plan, Repository: f.parked, AuthorityRevision: qhex("unfrozen", f.parked), FrozenRevision: f.row.AuthorityRevision,
-		ProjectSHA256: f.row.ProjectSHA256, IntakeDigest: f.row.IntakeDigest}
+		ProjectSHA256: f.row.ProjectSHA256, IntakeDigest: f.row.IntakeDigest, ManifestSHA256: qhex("reviewed", f.parked)}
 }
 
 // allow records an allowlist head that admits repository with manifest
@@ -559,7 +559,7 @@ func TestConnectRepositoryChecksTheBindingAndTheAllowlist(t *testing.T) {
 			before := f.connections()
 			restore := ConnectRequest{PlanDigest: plan, Repository: target, AuthorityRevision: qhex("unfrozen", target),
 				FrozenRevision: frozenConnection(target).AuthorityRevision, ProjectSHA256: frozenConnection(target).ProjectSHA256,
-				IntakeDigest: frozenConnection(target).IntakeDigest}
+				IntakeDigest: frozenConnection(target).IntakeDigest, ManifestSHA256: qhex("reviewed", target)}
 			if _, err := f.admin.ConnectRepository(ctx, restore); !errors.Is(err, ErrConnectRevoked) || f.connections() != before {
 				t.Fatal("a restore of a revoked repository was admitted", target, err)
 			}
@@ -592,14 +592,14 @@ func TestConnectRepositoryChecksTheBindingAndTheAllowlist(t *testing.T) {
 				t.Fatal(err)
 			}
 			arbitrary := toRequest(plan, target)
-			arbitrary.ProjectSHA256 = qhex("arbitrary", target)
+			arbitrary.ManifestSHA256 = qhex("arbitrary", target)
 			before = g.connections()
 			if _, err := g.admin.ConnectRepository(ctx, arbitrary); !errors.Is(err, ErrConnectRevoked) || g.connections() != before ||
 				g.state(plan) != ConnectPlanActive {
 				t.Fatal("a revoked repository was admitted through the served-before fallback", target, err)
 			}
 			// Twin: listed again with this manifest, it is admitted.
-			g.allow(target, arbitrary.ProjectSHA256)
+			g.allow(target, arbitrary.ManifestSHA256)
 			if _, err := g.admin.ConnectRepository(ctx, arbitrary); err != nil {
 				t.Fatal("a repository listed again was refused", target, err)
 			}
@@ -711,23 +711,34 @@ func TestConnectPlanTableGuards(t *testing.T) {
 		ConnectActor, ConnectReason("connect/guard", plan)).Scan(&ownID); err != nil {
 		t.Fatal(err)
 	}
+	// X21 (#1781 delta audit): rows that carry this plan's reason but are
+	// not connected: a move to connected naming one is refused.
+	disconnectedID := ""
+	if err := f.admin.Pool.QueryRow(`INSERT INTO repository_connections(id,repository,state,authority_revision,project_sha256,intake_digest,actor,reason)
+ VALUES(gen_random_uuid(),'connect/guard','disconnected',$1,$2,$3,$4,$5) RETURNING id::text`, qhex("g2 policy"), qhex("g2 project"), qhex("g2 intake"),
+		ConnectActor, ConnectReason("connect/guard", plan)).Scan(&disconnectedID); err != nil {
+		t.Fatal(err)
+	}
 	insert := `INSERT INTO repository_connect_plans(plan_digest,source,target,restore,unbound_connection_id,state,actor,reason) VALUES($1,$2,$3,$4,$5::uuid,$6,'repository-connect','r')`
 	for name, statement := range map[string][]any{
-		"inserted aborted":             {insert, connectDigest("g1"), f.parked, "connect/g1", false, unbound, "aborted"},
-		"inserted connected":           {insert, connectDigest("g2"), f.parked, "connect/g2", false, unbound, "connected"},
-		"second active":                {insert, connectDigest("g3"), f.parked, "connect/g3", false, unbound, "active"},
-		"connected without connection": {`UPDATE repository_connect_plans SET state='connected' WHERE plan_digest=$1`, plan},
-		"another target":               {`UPDATE repository_connect_plans SET target='connect/other' WHERE plan_digest=$1`, plan},
-		"another unbound row":          {`UPDATE repository_connect_plans SET unbound_connection_id=gen_random_uuid(),state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted with another source":  {`UPDATE repository_connect_plans SET source='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted with another target":  {`UPDATE repository_connect_plans SET target='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted as a restore":         {`UPDATE repository_connect_plans SET restore=true,target=source,state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted by another actor":     {`UPDATE repository_connect_plans SET actor='someone',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted with another reason":  {`UPDATE repository_connect_plans SET reason='other',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted created later":        {`UPDATE repository_connect_plans SET created_at=created_at+interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted updated earlier":      {`UPDATE repository_connect_plans SET updated_at=updated_at-interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
-		"connected naming another row": {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid WHERE plan_digest=$1`, plan, connectedID},
-		"connected naming no row":      {`UPDATE repository_connect_plans SET state='connected',connection_id=gen_random_uuid() WHERE plan_digest=$1`, plan},
+		"inserted aborted":                 {insert, connectDigest("g1"), f.parked, "connect/g1", false, unbound, "aborted"},
+		"inserted connected":               {insert, connectDigest("g2"), f.parked, "connect/g2", false, unbound, "connected"},
+		"second active":                    {insert, connectDigest("g3"), f.parked, "connect/g3", false, unbound, "active"},
+		"connected without connection":     {`UPDATE repository_connect_plans SET state='connected' WHERE plan_digest=$1`, plan},
+		"another target":                   {`UPDATE repository_connect_plans SET target='connect/other' WHERE plan_digest=$1`, plan},
+		"another unbound row":              {`UPDATE repository_connect_plans SET unbound_connection_id=gen_random_uuid(),state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted with another source":      {`UPDATE repository_connect_plans SET source='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted with another target":      {`UPDATE repository_connect_plans SET target='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted as a restore":             {`UPDATE repository_connect_plans SET restore=true,target=source,state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted by another actor":         {`UPDATE repository_connect_plans SET actor='someone',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted with another reason":      {`UPDATE repository_connect_plans SET reason='other',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted created later":            {`UPDATE repository_connect_plans SET created_at=created_at+interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted updated earlier":          {`UPDATE repository_connect_plans SET updated_at=updated_at-interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
+		"connected naming another row":     {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid WHERE plan_digest=$1`, plan, connectedID},
+		"connected naming no row":          {`UPDATE repository_connect_plans SET state='connected',connection_id=gen_random_uuid() WHERE plan_digest=$1`, plan},
+		"connected naming its unbound row": {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid WHERE plan_digest=$1`, plan, unbound},
+		"connected naming a disconnected row of its reason": {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid WHERE plan_digest=$1`,
+			plan, disconnectedID},
 		"connected with another actor": {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid,actor='someone' WHERE plan_digest=$1`, plan, ownID},
 		"delete":                       {`DELETE FROM repository_connect_plans WHERE plan_digest=$1`, plan},
 		"truncate":                     {`TRUNCATE repository_connect_plans`},
@@ -803,4 +814,107 @@ func TestConnectPlanTableGuards(t *testing.T) {
 	if _, err := f.admin.Pool.Exec(`TRUNCATE repository_connect_plans`); err == nil {
 		t.Fatal("the fixture left the TRUNCATE guard disabled")
 	}
+}
+
+// The admission gaps of the #1781 delta audit and the S7c manifest pin.
+func TestConnectAdmissionPinsAndFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	t.Run("reviewed-manifest-pin", func(t *testing.T) {
+		// An entry pins the reviewed manifest (the installer's
+		// manifest_digest), never the compiled project digest the policy
+		// binds: an entry pinned to the compiled digest refuses, the
+		// reviewed one admits.
+		f := newConnectFixture(t)
+		target := "connect/pinned-" + strings.ReplaceAll(NewID(), "-", "")[:8]
+		plan := connectDigest("pin", target)
+		request := toRequest(plan, target)
+		if request.ProjectSHA256 == request.ManifestSHA256 {
+			t.Fatal("the fixture must tell the two digests apart")
+		}
+		if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: f.parked, Target: target}); err != nil {
+			t.Fatal(err)
+		}
+		f.allow(target, request.ProjectSHA256)
+		before := f.connections()
+		if _, err := f.admin.ConnectRepository(ctx, request); !errors.Is(err, ErrConnectNotAllowed) || f.connections() != before {
+			t.Fatal("an entry pinned to the compiled project digest admitted the connect", err)
+		}
+		missing := request
+		missing.ManifestSHA256 = ""
+		if _, err := f.admin.ConnectRepository(ctx, missing); !errors.Is(err, ErrConnectPlan) {
+			t.Fatal("a connect without the reviewed manifest digest was not refused as invalid", err)
+		}
+		f.allow(target, request.ManifestSHA256)
+		if _, err := f.admin.ConnectRepository(ctx, request); err != nil || f.state(plan) != ConnectPlanConnected {
+			t.Fatal("an entry pinned to the reviewed manifest was refused", err)
+		}
+	})
+	t.Run("X8-broken-chain", func(t *testing.T) {
+		// A broken allowlist chain fails closed (not-allowed): it is never
+		// read as an empty allowlist, which would lose the revocation of a
+		// repository and admit the restore of it.
+		target := "connect/ai-sdlc-eval-chain" + strings.ReplaceAll(NewID(), "-", "")[:6]
+		f := newConnectFixture(t)
+		connectAfterUnbind(t, f.admin, f.parked, target)
+		if _, err := f.admin.UnbindRepository(ctx, frozenConnection(target)); err != nil {
+			t.Fatal(err)
+		}
+		inspection, err := f.admin.InspectRepositoryAllowlist(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.admin.RecordRepositoryAllowlist(ctx, RepositoryAllowlistChange{Document: allowlistFixture(RepositoryAllowlistEntry{Repository: "connect/unrelated",
+			ManifestSHA256: qhex("project")}), PreviousDigest: inspection.HeadDigest, Actor: "gh:operator", Reason: "remove " + target}); err != nil {
+			t.Fatal(err)
+		}
+		plan := connectDigest("broken chain", target)
+		if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: target, Target: target}); err != nil {
+			t.Fatal(err)
+		}
+		restore := ConnectRequest{PlanDigest: plan, Repository: target, AuthorityRevision: qhex("unfrozen", target),
+			FrozenRevision: frozenConnection(target).AuthorityRevision, ProjectSHA256: frozenConnection(target).ProjectSHA256,
+			IntakeDigest: frozenConnection(target).IntakeDigest, ManifestSHA256: qhex("reviewed", target)}
+		// Twin: the intact chain refuses it as revoked.
+		if _, err := f.admin.ConnectRepository(ctx, restore); !errors.Is(err, ErrConnectRevoked) {
+			t.Fatal("the intact chain did not refuse the revoked repository", err)
+		}
+		// The owner renumbers the head past a gap behind the store.
+		if _, err := f.admin.Pool.Exec(`ALTER TABLE public.repository_allowlist_revisions DISABLE TRIGGER USER;
+UPDATE public.repository_allowlist_revisions SET revision=revision+10 WHERE revision=(SELECT max(revision) FROM public.repository_allowlist_revisions);
+ALTER TABLE public.repository_allowlist_revisions ENABLE TRIGGER USER`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.admin.InspectRepositoryAllowlist(ctx); !errors.Is(err, ErrRepositoryAllowlistChain) {
+			t.Fatal("the tampered chain still validated", err)
+		}
+		before := f.connections()
+		if _, err := f.admin.ConnectRepository(ctx, restore); !errors.Is(err, ErrConnectNotAllowed) || f.connections() != before ||
+			f.state(plan) != ConnectPlanActive {
+			t.Fatal("a broken allowlist chain did not refuse the connect as not-allowed", err)
+		}
+	})
+	t.Run("X9-revoked-mixed-case", func(t *testing.T) {
+		// An entry named in another case is revoked by its removal: --to
+		// the lower-case name is refused revoked, never read as unlisted.
+		f := newConnectFixture(t)
+		suffix := strings.ReplaceAll(NewID(), "-", "")[:8]
+		listed, target := "Connect/Revoked-"+suffix, "connect/revoked-"+strings.ToLower(suffix)
+		f.allow(listed, qhex("project", target))
+		inspection, err := f.admin.InspectRepositoryAllowlist(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.admin.RecordRepositoryAllowlist(ctx, RepositoryAllowlistChange{Document: allowlistFixture(RepositoryAllowlistEntry{Repository: "connect/unrelated",
+			ManifestSHA256: qhex("project")}), PreviousDigest: inspection.HeadDigest, Actor: "gh:operator", Reason: "remove " + listed}); err != nil {
+			t.Fatal(err)
+		}
+		plan := connectDigest("mixed case", target)
+		if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: f.parked, Target: target}); err != nil {
+			t.Fatal(err)
+		}
+		before := f.connections()
+		if _, err := f.admin.ConnectRepository(ctx, toRequest(plan, target)); !errors.Is(err, ErrConnectRevoked) || f.connections() != before {
+			t.Fatal("a repository listed in another case and removed was not refused revoked", err)
+		}
+	})
 }
