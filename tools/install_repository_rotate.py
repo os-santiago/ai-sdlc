@@ -1464,7 +1464,8 @@ def strict_history(state):
                 record = None
             if not isinstance(record, dict) or not isinstance(record.get('plan'), dict):
                 raise AllowlistRefused(DELIVERY_COLLISION, 'The archived rotation record ' + path.name + ' cannot be read '
-                                       'to check delivery collisions')
+                                       'to check delivery collisions; if it is not a rotation record, move it out of '
+                                       + str(directory) + ' and retry')
             records.append(record)
     return records
 

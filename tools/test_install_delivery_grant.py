@@ -687,6 +687,8 @@ class ReviewFollowUpTests(DeliveryGrantHarness):
                 self.record(allowlist_document(self.grant_entry(path, THIRD)))
                 error = self.assert_refused_before_intent(rotation.DELIVERY_COLLISION, target=THIRD, manifest=path)
                 self.assertIn('zz-broken.json', str(error))
+                # Issue #1765 (#1769 audit): the refusal says how to recover.
+                self.assertIn('move it out of ' + str(self.state / rotation.HISTORY) + ' and retry', str(error))
         (self.state / rotation.HISTORY / 'zz-broken.json').unlink()
         self.assert_delivery_kept(self.planned(target=THIRD, manifest=path)['plan'])
 
@@ -785,6 +787,36 @@ class OptionFileTests(unittest.TestCase):
             self.assertEqual(refused.exception.reason, rotation.DELIVERY_GRANT_DIFFERS)
             self.assertIn('cannot be read', str(refused.exception))
             self.assertFalse(install_rotation.delivery_granted(options, delivering(OTHER, 'rest-fights', 30085), grant))
+
+
+class DeliveryImagesTests(unittest.TestCase):
+    """Issue #1765 (#1769 audit, M6): delivery_images() reads the pin from
+    the bytes install.py already read (and the delivery gate hashed), never
+    from the file again, so a pin rewritten after that read is not what Helm
+    installs."""
+
+    LOCK = {'image': {'tag': 'r' * 40}}
+
+    @staticmethod
+    def pin(digit):
+        return json.dumps({'version': 'ai-sdlc.delivery-images/v1', 'revision': 'r' * 40,
+                           'digest': 'sha256:' + digit * 64}).encode()
+
+    def test_the_bytes_read_once_decide_the_pin(self):
+        import install
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'delivery-images.json'
+            path.write_bytes(self.pin('b'))
+            self.assertEqual(install.delivery_images(path, self.LOCK, self.pin('a')), 'sha256:' + 'a' * 64)
+            path.unlink()
+            self.assertEqual(install.delivery_images(path, self.LOCK, self.pin('a')), 'sha256:' + 'a' * 64)
+            # Twin: without the bytes, the file is read.
+            path.write_bytes(self.pin('b'))
+            self.assertEqual(install.delivery_images(path, self.LOCK), 'sha256:' + 'b' * 64)
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, 'Delivery needs delivery-images.json'):
+                install.delivery_images(path, self.LOCK)
 
 
 class DeliveryGrantGateTests(unittest.TestCase):
