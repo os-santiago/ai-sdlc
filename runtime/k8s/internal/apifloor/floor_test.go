@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/cel-go/common"
-	"github.com/google/cel-go/parser"
+	"cel.dev/cel-go/common"
+	"cel.dev/cel-go/parser"
 )
 
 var pod = map[string]string{"object": "PodSpec", "oldObject": "PodSpec"}
