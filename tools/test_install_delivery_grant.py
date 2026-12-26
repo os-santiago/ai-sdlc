@@ -703,6 +703,20 @@ class DeliveryGrantGateTests(unittest.TestCase):
             self.assertEqual(refused.exception.reason, rotation.DELIVERY_GRANT_DIFFERS)
             self.assertTrue(run(True, digest).allows_delivery(ENVIRONMENT))
 
+    def test_local_gate_refuses_a_disconnect_intent_before_the_delivery_gate(self):
+        # A disconnect (#1757 S6) runs no installer: its intent is refused
+        # before any delivery logic, even with a kept grant.
+        intent = self.intent(OTHER, True)
+        intent['plan']['operation'] = 'disconnect'
+        intent.update(planDigest='t' * 64, phase='upgrade')
+        args = SimpleNamespace(command='local', rotation_intent='t' * 64, repository=OTHER,
+                               project_manifest=Path('/nonexistent'), refresh_github_credential=False, delivery=True)
+        with patch.object(rotation, 'read_intent', return_value=intent), \
+                patch.object(rotation, 'lock_held', return_value=True), \
+                patch.object(rotation, 'delivery_gate', side_effect=AssertionError('the delivery gate ran')):
+            with self.assertRaisesRegex(rotation.Refused, 'never applies to a repository disconnect'):
+                rotation.local_gate(Path('/nonexistent'), args)
+
     def test_configure_identities_refuses_ungranted_delivery_before_any_write(self):
         identity = harness.IdentityRotationTests('test_the_intended_rebind_keeps_keys_and_environment')
         identity.setUp()
