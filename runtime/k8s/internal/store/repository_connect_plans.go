@@ -219,7 +219,7 @@ func (db *DB) RegisterConnectPlan(ctx context.Context, p ConnectPlan) (ConnectPl
 			out = existing
 			return nil
 		}
-		if !newest.found || !strings.EqualFold(newest.repository, p.Source) {
+		if !newest.found || newest.state != RepositoryUnbound || !strings.EqualFold(newest.repository, p.Source) {
 			return ErrConnectPlanNotUnbound
 		}
 		var active bool

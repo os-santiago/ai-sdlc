@@ -495,6 +495,19 @@ func TestConnectRepositoryChecksTheBindingAndTheAllowlist(t *testing.T) {
 		if _, err := f.admin.ConnectRepository(ctx, toRequest(plan, strings.ToUpper(eval))); !errors.Is(err, ErrConnectNotAllowed) {
 			t.Fatal("an entry with another manifest was bypassed by the history", err)
 		}
+		// An evaluation repository never served (and never listed) is
+		// refused.
+		never := "connect/ai-sdlc-eval-never" + strings.ReplaceAll(NewID(), "-", "")[:6]
+		if _, err := f.admin.AbortConnectPlan(ctx, plan); err != nil {
+			t.Fatal(err)
+		}
+		plan = connectDigest("never served eval")
+		if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: f.parked, Target: never}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.admin.ConnectRepository(ctx, toRequest(plan, never)); !errors.Is(err, ErrConnectNotAllowed) {
+			t.Fatal("an evaluation repository never served was admitted", err)
+		}
 		// Twin: an evaluation repository served before and never listed.
 		g := newConnectFixture(t)
 		if _, err := g.admin.Pool.Exec(emptyRepositoryConnections); err != nil {
@@ -700,28 +713,25 @@ func TestConnectPlanTableGuards(t *testing.T) {
 	}
 	insert := `INSERT INTO repository_connect_plans(plan_digest,source,target,restore,unbound_connection_id,state,actor,reason) VALUES($1,$2,$3,$4,$5::uuid,$6,'repository-connect','r')`
 	for name, statement := range map[string][]any{
-		"inserted aborted":              {insert, connectDigest("g1"), f.parked, "connect/g1", false, unbound, "aborted"},
-		"inserted connected":            {insert, connectDigest("g2"), f.parked, "connect/g2", false, unbound, "connected"},
-		"second active":                 {insert, connectDigest("g3"), f.parked, "connect/g3", false, unbound, "active"},
-		"connected without connection":  {`UPDATE repository_connect_plans SET state='connected' WHERE plan_digest=$1`, plan},
-		"another target":                {`UPDATE repository_connect_plans SET target='connect/other' WHERE plan_digest=$1`, plan},
-		"another unbound row":           {`UPDATE repository_connect_plans SET unbound_connection_id=gen_random_uuid(),state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted with another source":   {`UPDATE repository_connect_plans SET source='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted with another target":   {`UPDATE repository_connect_plans SET target='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted as a restore":          {`UPDATE repository_connect_plans SET restore=true,target=source,state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted by another actor":      {`UPDATE repository_connect_plans SET actor='someone',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted with another reason":   {`UPDATE repository_connect_plans SET reason='other',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted created later":         {`UPDATE repository_connect_plans SET created_at=created_at+interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
-		"aborted updated earlier":       {`UPDATE repository_connect_plans SET updated_at=updated_at-interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
-		"connected naming another row":  {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid WHERE plan_digest=$1`, plan, connectedID},
-		"connected naming no row":       {`UPDATE repository_connect_plans SET state='connected',connection_id=gen_random_uuid() WHERE plan_digest=$1`, plan},
-		"connected with another actor":  {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid,actor='someone' WHERE plan_digest=$1`, plan, ownID},
-		"inserted from a connected row": {insert, connectDigest("g6"), f.parked, "connect/g6", false, connectedID, "active"},
-		"inserted from another source":  {insert, connectDigest("g7"), "connect/someone-else", "connect/g7", false, unbound, "active"},
-		"inserted from no row":          {insert, connectDigest("g8"), f.parked, "connect/g8", false, NewID(), "active"},
-		"delete":                        {`DELETE FROM repository_connect_plans WHERE plan_digest=$1`, plan},
-		"truncate":                      {`TRUNCATE repository_connect_plans`},
-		"truncate cascade":              {`TRUNCATE repository_connect_plans CASCADE`},
+		"inserted aborted":             {insert, connectDigest("g1"), f.parked, "connect/g1", false, unbound, "aborted"},
+		"inserted connected":           {insert, connectDigest("g2"), f.parked, "connect/g2", false, unbound, "connected"},
+		"second active":                {insert, connectDigest("g3"), f.parked, "connect/g3", false, unbound, "active"},
+		"connected without connection": {`UPDATE repository_connect_plans SET state='connected' WHERE plan_digest=$1`, plan},
+		"another target":               {`UPDATE repository_connect_plans SET target='connect/other' WHERE plan_digest=$1`, plan},
+		"another unbound row":          {`UPDATE repository_connect_plans SET unbound_connection_id=gen_random_uuid(),state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted with another source":  {`UPDATE repository_connect_plans SET source='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted with another target":  {`UPDATE repository_connect_plans SET target='connect/other',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted as a restore":         {`UPDATE repository_connect_plans SET restore=true,target=source,state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted by another actor":     {`UPDATE repository_connect_plans SET actor='someone',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted with another reason":  {`UPDATE repository_connect_plans SET reason='other',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted created later":        {`UPDATE repository_connect_plans SET created_at=created_at+interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
+		"aborted updated earlier":      {`UPDATE repository_connect_plans SET updated_at=updated_at-interval '1 second',state='aborted' WHERE plan_digest=$1`, plan},
+		"connected naming another row": {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid WHERE plan_digest=$1`, plan, connectedID},
+		"connected naming no row":      {`UPDATE repository_connect_plans SET state='connected',connection_id=gen_random_uuid() WHERE plan_digest=$1`, plan},
+		"connected with another actor": {`UPDATE repository_connect_plans SET state='connected',connection_id=$2::uuid,actor='someone' WHERE plan_digest=$1`, plan, ownID},
+		"delete":                       {`DELETE FROM repository_connect_plans WHERE plan_digest=$1`, plan},
+		"truncate":                     {`TRUNCATE repository_connect_plans`},
+		"truncate cascade":             {`TRUNCATE repository_connect_plans CASCADE`},
 	} {
 		if _, err := f.admin.Pool.Exec(statement[0].(string), statement[1:]...); err == nil {
 			t.Fatal("the guard admitted:", name)
@@ -740,6 +750,17 @@ func TestConnectPlanTableGuards(t *testing.T) {
 	}
 	if _, err := f.admin.Pool.Exec(`UPDATE repository_connect_plans SET state='active' WHERE plan_digest=$1`, plan); err == nil {
 		t.Fatal("an aborted plan returned to active")
+	}
+	// With no plan active (so the one-active index cannot refuse first),
+	// an insert must name an unbound row of its source.
+	for name, args := range map[string][]any{
+		"inserted from a connected row": {connectDigest("g6"), f.parked, "connect/g6", false, connectedID, "active"},
+		"inserted from another source":  {connectDigest("g7"), "connect/someone-else", "connect/g7", false, unbound, "active"},
+		"inserted from no row":          {connectDigest("g8"), f.parked, "connect/g8", false, NewID(), "active"},
+	} {
+		if _, err := f.admin.Pool.Exec(insert, args...); err == nil || !strings.Contains(err.Error(), "starts from an unbound record naming its source") {
+			t.Fatal("the insert guard admitted:", name, err)
+		}
 	}
 	// With no plan active, a restore whose source is not its target is
 	// refused by the check alone; the twin (a plan to another repository,
