@@ -90,10 +90,12 @@ func TestUnbindRepositoryEndsWorkAndRecordsUnbound(t *testing.T) {
 	if bound(t, admin, f.repository) || bound(t, admin, other.repository) {
 		t.Fatal("an unbound installation reads bound")
 	}
-	// The next connection binds the installation again.
-	if err := admin.RecordRepositoryConnection(ctx, quiescenceConnection(other.repository)); err != nil {
-		t.Fatal(err)
+	// A rotation's record cannot bind it again (issue #1757 S7a); the next
+	// connect does.
+	if err := admin.RecordRepositoryConnection(ctx, quiescenceConnection(other.repository)); !errors.Is(err, ErrRepositoryUnbound) {
+		t.Fatal("a rotation's record bound an unbound installation", err)
 	}
+	connectAfterUnbind(t, admin, f.repository, other.repository)
 	if !bound(t, admin, other.repository) {
 		t.Fatal("a connection after an unbind reads unbound")
 	}
@@ -224,10 +226,8 @@ func TestDisconnectAfterUnbind(t *testing.T) {
 	if result, err := admin.DisconnectRepository(ctx, quiescenceConnection(g.repository)); err != nil || result.WorkItems != 1 {
 		t.Fatal("another repository did not disconnect while unbound", result, err)
 	}
-	// A later connection serves its repository again.
-	if err := admin.RecordRepositoryConnection(ctx, quiescenceConnection(h.repository)); err != nil {
-		t.Fatal(err)
-	}
+	// A later connect serves its repository again.
+	connectAfterUnbind(t, admin, f.repository, h.repository)
 	before = h.snapshot()
 	if _, err := admin.DisconnectRepository(ctx, quiescenceConnection(h.repository)); !errors.Is(err, ErrRepositoryServed) || h.snapshot() != before {
 		t.Fatal("the repository connected after an unbind was disconnected", err)
@@ -270,9 +270,12 @@ func TestConnectionRecordsKeepTheirWriteOrderWhenTheClockStepsBack(t *testing.T)
 	if _, err := admin.UnbindRepository(ctx, frozenConnection(f.repository)); !errors.Is(err, ErrRepositoryNotBound) {
 		t.Fatal("a second unbind was admitted", err)
 	}
-	// Two records in quick succession, both behind the future-dated one.
-	for _, repository := range []string{other.repository, f.repository} {
-		if err := admin.RecordRepositoryConnection(ctx, quiescenceConnection(repository)); err != nil {
+	// Two records in quick succession, both behind the future-dated one: a
+	// connect (the one way out of unbound), then a rotation's record.
+	for i, repository := range []string{other.repository, f.repository} {
+		if i == 0 {
+			connectAfterUnbind(t, admin, f.repository, repository)
+		} else if err := admin.RecordRepositoryConnection(ctx, quiescenceConnection(repository)); err != nil {
 			t.Fatal(err)
 		}
 		if newest, state, _ := newestConnection(t, admin); newest != repository || state != RepositoryConnected {

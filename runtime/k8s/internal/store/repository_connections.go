@@ -101,27 +101,56 @@ func (db *DB) maintenanceTx(ctx context.Context, fn func(*sql.Tx) error) error {
 // so the max read here cannot race another insert. The id is a random UUID
 // and the table is immutable, so at is the one monotonic key.
 func insertRepositoryConnection(ctx context.Context, tx *sql.Tx, c RepositoryConnection, state string) error {
-	result, err := tx.ExecContext(ctx, `INSERT INTO public.repository_connections(id,repository,state,authority_revision,project_sha256,intake_digest,actor,reason,at)
- SELECT $1,$2,$3,$4,$5,$6,$7,$8,GREATEST(clock_timestamp(),(SELECT max(at) FROM public.repository_connections)+interval '1 microsecond')`,
-		NewID(), c.Repository, state, c.AuthorityRevision, c.ProjectSHA256, c.IntakeDigest, c.Actor, c.Reason)
-	if err != nil {
-		return ErrRepositoryConnection
-	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return ErrRepositoryConnection
-	}
-	return nil
+	_, err := insertRepositoryConnectionID(ctx, tx, c, state)
+	return err
 }
 
+// insertRepositoryConnectionID is insertRepositoryConnection returning the
+// recorded row's id (store.ConnectRepository names it in its plan).
+func insertRepositoryConnectionID(ctx context.Context, tx *sql.Tx, c RepositoryConnection, state string) (string, error) {
+	id := NewID()
+	result, err := tx.ExecContext(ctx, `INSERT INTO public.repository_connections(id,repository,state,authority_revision,project_sha256,intake_digest,actor,reason,at)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,GREATEST(clock_timestamp(),(SELECT max(at) FROM public.repository_connections)+interval '1 microsecond')`,
+		id, c.Repository, state, c.AuthorityRevision, c.ProjectSHA256, c.IntakeDigest, c.Actor, c.Reason)
+	if err != nil {
+		return "", ErrRepositoryConnection
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return "", ErrRepositoryConnection
+	}
+	return id, nil
+}
+
+// ErrRepositoryUnbound refuses RecordRepositoryConnection while the
+// installation is unbound (issue #1757, stage S7a): the newest
+// connected-or-unbound record is an unbound one. Only a repository connect
+// binds an unbound installation again (ConnectRepository, under an active
+// connect plan); a rotation's record cannot.
+var ErrRepositoryUnbound = errors.New("repository connection refused: unbound")
+
 // RecordRepositoryConnection records that the installation connected to
-// c.Repository under the binding c names. It changes nothing else.
+// c.Repository under the binding c names. It changes nothing else. It
+// refuses with ErrRepositoryUnbound, recording nothing, while the
+// installation is unbound.
 func (db *DB) RecordRepositoryConnection(ctx context.Context, c RepositoryConnection) error {
 	if !c.valid() {
 		return ErrRepositoryConnection
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	err := db.maintenanceTx(ctx, func(tx *sql.Tx) error { return insertRepositoryConnection(ctx, tx, c, RepositoryConnected) })
+	err := db.maintenanceTx(ctx, func(tx *sql.Tx) error {
+		newest, err := newestServedRecord(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if newest.found && newest.state == RepositoryUnbound {
+			return ErrRepositoryUnbound
+		}
+		return insertRepositoryConnection(ctx, tx, c, RepositoryConnected)
+	})
+	if errors.Is(err, ErrRepositoryUnbound) {
+		return ErrRepositoryUnbound
+	}
 	if err != nil {
 		return ErrRepositoryConnection
 	}
@@ -211,13 +240,18 @@ func (db *DB) UnbindRepository(ctx context.Context, c RepositoryConnection) (Rep
 // unbound: what the installation serves (a connected repository) or that it
 // serves none (unbound). found is false when no such record exists.
 type servedRecord struct {
-	found             bool
-	repository, state string
+	found                 bool
+	id, repository, state string
+	// The binding the record names (#1757 S7c: the connect's content
+	// check reads it in the same snapshot as the plan).
+	authorityRevision, projectSHA256, intakeDigest string
 }
 
 func newestServedRecord(ctx context.Context, tx *sql.Tx) (servedRecord, error) {
 	var out servedRecord
-	switch err := tx.QueryRowContext(ctx, `SELECT repository,state FROM public.repository_connections WHERE state IN ('connected','unbound') ORDER BY at DESC,id DESC LIMIT 1`).Scan(&out.repository, &out.state); {
+	switch err := tx.QueryRowContext(ctx, `SELECT id::text,repository,state,authority_revision,project_sha256,intake_digest FROM public.repository_connections
+ WHERE state IN ('connected','unbound') ORDER BY at DESC,id DESC LIMIT 1`).Scan(&out.id, &out.repository, &out.state, &out.authorityRevision,
+		&out.projectSHA256, &out.intakeDigest); {
 	case err == sql.ErrNoRows:
 		return servedRecord{}, nil
 	case err != nil:
