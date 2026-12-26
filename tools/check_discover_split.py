@@ -223,18 +223,46 @@ def check_shards(root, workflow, spec):
 
 
 def tests_problem(path):
-    """Why the module may load no test, or None: it must define a test* method in a class.
+    """Why the module may load no test, or None.
 
-    A load_tests hook, which could load none, is refused by check_orphaned_tests.discovered.
+    It must define, at module level, a test case class with a ``def test*``,
+    its own or from a module-level base class (a mixin). A test case class
+    has a base that is a test case class defined earlier at module level, or
+    that is not a module-level class and whose name ends in ``TestCase``
+    (``unittest.TestCase``, an imported ``InstallTestCase``) or is imported
+    under another name (``from unittest import TestCase as Base``). A class
+    in a function or under ``if``, or a helper class that is no test case,
+    loads nothing. A load_tests hook, which could load none, is refused by
+    check_orphaned_tests.discovered.
     """
     try:
         tree = ast.parse(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
         return 'cannot be parsed (%s)' % error
-    if not any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith('test')
-               for node in ast.walk(tree) if isinstance(node, ast.ClassDef) for item in node.body):
-        return 'defines no test method'
-    return None
+    local = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+    imported = {alias.asname or alias.name for node in tree.body if isinstance(node, ast.ImportFrom)
+                for alias in node.names if alias.name.endswith('TestCase')}
+    cases, tests = set(), {}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        case = False
+        has_tests = any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith('test')
+                        for item in node.body)
+        for base in node.bases:
+            if isinstance(base, ast.Name) and base.id in local:
+                case = case or base.id in cases  # a local class counts by its lineage, not its name
+                has_tests = has_tests or tests.get(base.id, False)
+            elif isinstance(base, ast.Name):
+                case = case or base.id.endswith('TestCase') or base.id in imported
+            elif isinstance(base, ast.Attribute):
+                case = case or base.attr.endswith('TestCase')
+        tests[node.name] = has_tests
+        if case:
+            cases.add(node.name)
+            if has_tests:
+                return None
+    return 'defines no test method in a module-level test case class'
 
 
 def is_test_step(start, body, invocation_lines):
