@@ -117,3 +117,9 @@ runtime/k8s/tools/test_copy_guard.py:2:fake SSE upstream streams with a delay; p
 runtime/k8s/tools/test_delete_guard.py:4:fake SSE upstream streams with delays and keepalive pings; polls for the disconnect
 runtime/k8s/tools/test_model_gateway.py:10:fake upstream trickles SSE chunks and holds answers; polls the model slot; waits past the abandon poll
 runtime/k8s/tools/test_rewrite_guard.py:3:fake SSE upstream streams with delays and keepalive pings; polls for the disconnect
+#
+# Helpers outside the test_*.py / *_test.go pattern, scanned by name (HELPERS in the check, issue #1784).
+deploy/ansible/local-evaluation/tests/stub_tool.py:1:stub port-forward stays up until the test stops it
+runtime/k8s/internal/repositorytests/runner.go:1:polls for the child process under a deadline
+tools/browser_fixture_client.py:1:polls the fixture Pod under its 65 s bound
+tools/fixtures/rotation_fake_tools.py:1:fake port-forward stays up until the test stops it
