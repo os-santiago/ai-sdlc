@@ -576,9 +576,11 @@ def _watched_opener(watchdog):
             raise resolved[0]
         error = OSError('no address for the flow console')
         for family, kind, proto, _, sockaddr in resolved[0]:
+            if watchdog.remaining() <= 0:
+                raise TimeoutError('connecting outlasted the deadline')
             sock = socket.socket(family, kind, proto)
             try:
-                sock.settimeout(max(0.01, watchdog.remaining()))
+                sock.settimeout(max(0.001, watchdog.remaining()))
                 if source_address:
                     sock.bind(source_address)
                 sock.connect(sockaddr)

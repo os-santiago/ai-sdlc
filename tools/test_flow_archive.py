@@ -814,7 +814,16 @@ class UrlTests(Archive):
                 time.sleep(0.6)
             return real_connect(sock, address)
 
+        def many_addresses(host, port, *args, **kwargs):
+            return real_getaddrinfo('127.0.0.1', port, socket.AF_INET, socket.SOCK_STREAM)[:1] * 1000
+
+        def blackhole_connect(sock, address):
+            time.sleep(sock.gettimeout())
+            raise TimeoutError('timed out')
+
         cases = (('trickled headers', trickle_headers, 'http', None),
+                 ('many addresses that never answer', silent, 'http',
+                  [('socket.getaddrinfo', many_addresses), ('socket.socket.connect', blackhole_connect)]),
                  ('trickled headers over TLS', tls_trickle_headers, 'https', None),
                  ('a slow connect, then a TLS handshake that trickles', trickle_tls_record, 'https',
                   ('socket.socket.connect', slow_connect)),
@@ -822,9 +831,12 @@ class UrlTests(Archive):
                  ('a TLS handshake that trickles', trickle_tls_record, 'https', None),
                  ('a slow name resolution', silent, 'http', ('socket.getaddrinfo', slow_getaddrinfo)))
         for name, script, scheme, patch in cases:
-            target, replacement = patch or ('socket.getaddrinfo', real_getaddrinfo)
-            with self.subTest(name), unittest.mock.patch(target, replacement), \
-                    unittest.mock.patch('ssl._create_default_https_context', lambda *a, **k: client_tls):
+            patches = patch if isinstance(patch, list) else [patch or ('socket.getaddrinfo', real_getaddrinfo)]
+            with self.subTest(name), contextlib.ExitStack() as stack:
+                for target, replacement in patches:
+                    stack.enter_context(unittest.mock.patch(target, replacement))
+                stack.enter_context(unittest.mock.patch('ssl._create_default_https_context',
+                                                        lambda *a, **k: client_tls))
                 url = self.slow_socket(script).replace('http://127.0.0.1', scheme + '://localhost')
                 outcome = []
 
