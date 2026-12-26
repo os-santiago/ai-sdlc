@@ -1725,6 +1725,15 @@ class SuppliedScopeTests(unittest.TestCase):
         self.assertEqual(record['reason'], 'provided-scope-only')
 
 
+class RepositoryGrammarTests(unittest.TestCase):
+    def test_the_repository_grammar_is_the_disposition_column_check(self):
+        # #1805 item 3: one grammar for the check, the task and the dependency_dispositions column (0102).
+        migration = (Path(__file__).resolve().parent.parent / 'runtime/k8s/internal/store/migrations/'
+                     '0102_dependency_dispositions.sql').read_text()
+        checks = set(re.findall(r"repository text NOT NULL CHECK \(repository ~ '\^(.+?)\$'\)", migration))
+        self.assertEqual(checks, {disposition.REPOSITORY.pattern})
+
+
 class UncoveredProfileTests(unittest.TestCase):
     """#1732 stage 3 design review V5: a profile outside the default build (explicitOnly, or keyed on a
     property a default build does not set) that could change the resolution refuses not_affected."""
