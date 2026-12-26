@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 98)
+	db, name, source := upgradeFenceFixture(t, 99)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0100_append_only_truncate.sql" {
+	if last != "0101_repository_connect_plans.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -297,7 +297,10 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regclass('public.repository_allowlist_revisions') IS NOT NULL
  AND to_regprocedure('public.repository_allowlist_revision_chain()') IS NOT NULL
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='repository_connections_state_check') LIKE '%unbound%'
- AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgname IN ('repository_connection_no_truncate', 'repository_allowlist_revision_no_truncate'))`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='repository_connection_no_truncate')
+ AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='repository_allowlist_revision_no_truncate')
+ AND to_regclass('public.repository_connect_plans') IS NULL
+ AND to_regprocedure('public.repository_connect_plan_transition()') IS NULL`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.
