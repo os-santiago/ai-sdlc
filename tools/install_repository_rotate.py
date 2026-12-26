@@ -587,6 +587,32 @@ def restore_manifest_path(state, home):
     return Path(state) / BINDINGS / 'manifests' / (binding_name(home) + '.restore.project.json')
 
 
+def record_kind(record):
+    """The operation an intent or archived record belongs to: 'rotation'
+    (no operation, as every rotation plan), 'disconnect' (#1757 S6) or
+    'connect' (S7). Any other operation is refused, never skipped: a
+    history reader must handle each kind explicitly."""
+    plan_ = record.get('plan') if isinstance(record, dict) else None
+    if not isinstance(plan_, dict):
+        raise Refused('Invalid repository rotation record')
+    operation = plan_.get('operation')
+    if operation is None:
+        return 'rotation'
+    if operation == 'disconnect' and disconnecting(record):
+        return 'disconnect'
+    if operation == 'connect' and connecting(record):
+        return 'connect'
+    raise Refused('Unsupported repository operation in a rotation record: ' + str(operation)[:40])
+
+
+def disconnect_binding_path(state, repository_, plan_digest):
+    """Where a disconnect's snapshot is recorded (#1757 S7c): apart from
+    binding_path, which holds the binding a rotation recorded when it left
+    the home repository (home_binding); a home disconnect never overwrites
+    it."""
+    return Path(state) / BINDINGS / 'disconnects' / (binding_name(repository_) + '.' + plan_digest[:16] + '.json')
+
+
 def archived(state):
     """The archived rotations of this installation, oldest first."""
     directory = Path(state) / HISTORY
@@ -615,8 +641,12 @@ def home_binding(adapter, home, uid, running=False):
     current = read_intent(adapter.state) if running else None
     if isinstance(current, dict) and isinstance(current.get('plan'), dict):
         records.append(current)
+    # Only a rotation records the home binding it left (#1757 S7c): a
+    # disconnect's or connect's record is never taken for it, and an
+    # unknown operation refuses.
     left = [record for record in records
-            if record['plan'].get('source', {}).get('repository') == home
+            if record_kind(record) == 'rotation'
+            and record['plan'].get('source', {}).get('repository') == home
             and record.get('completed', {}).get('snapshot', {}).get('path') == str(path)
             and record['completed']['snapshot'].get('sha256') == sha]
     if not left:
@@ -1028,6 +1058,16 @@ def phase_validate(adapter, intent, context):
         write_state(Path(adapter.state) / HOME, {'version': HOME_VERSION, 'repository': home})
     elif recorded != home:
         raise Refused('The recorded home repository changed since the plan')
+    return validated_target(adapter, intent, manifest)
+
+
+def validated_target(adapter, intent, manifest):
+    """Phase 0's last step, a rotation's and a connect's (#1757 S7c): the
+    target's merge rule reconciled (when the plan merges), the filled
+    manifest written by its digest, and the variant derived again from it,
+    equal to the plan's, written for the installer run."""
+    plan_ = intent['plan']
+    target, home = plan_['target'], plan_['home']
     ruleset = None
     if plan_['ruleset']['action'] != 'none':
         import github_merge_install
@@ -1110,7 +1150,11 @@ def phase_snapshot(adapter, intent, context):
                # References only: name, version, scope and account; never a value.
                'credentials': {name: {key: value for key, value in found.items()} for name, found in credentials.items()},
                'release': {'valuesSHA256': digest(values), 'intakePaused': values['runtime']['intakePaused']}}
-    path = Path(adapter.state) / BINDINGS / (binding_name(source) + '.json')
+    if disconnecting(intent):
+        # Apart from the home binding a rotation recorded (#1757 S7c).
+        path = disconnect_binding_path(adapter.state, source, intent['planDigest'])
+    else:
+        path = Path(adapter.state) / BINDINGS / (binding_name(source) + '.json')
     write_state(path, binding)
     return {'path': str(path), 'sha256': digest(binding), 'intakePaused': values['runtime']['intakePaused'],
             'credentialVersions': {name: found['resourceVersion'] for name, found in sorted(credentials.items())}}
@@ -1208,10 +1252,11 @@ def migrator(adapter, operation, payload, container=None):
 
 # The connect's migrator operations (#1757 S7a, S7c) and their fixed refusal
 # suffixes; the offline ones run without a database (and without network).
-CONNECT_OPERATIONS = ('register-connect-plan', 'abort-connect-plan', 'inspect-connect-plan', 'connect-repository')
-OFFLINE_OPERATIONS = ('policy-revision', 'binding-digests')
+CONNECT_OPERATIONS = ('register-connect-plan', 'abort-connect-plan', 'inspect-connect-plan', 'connect-repository',
+                      'inspect-upgrade-migrations')
+OFFLINE_OPERATIONS = ('policy-revision', 'binding-digests', 'describe-migrations')
 CONNECT_SUFFIXES = ('not-unbound', 'other-active', 'plan-unknown', 'plan-aborted', 'plan-connected', 'plan-mismatch',
-                    'unbound-changed', 'binding', 'not-allowed', 'not-frozen-variant', 'maintenance-identity')
+                    'unbound-changed', 'binding', 'not-allowed', 'not-frozen-variant', 'revoked', 'maintenance-identity')
 
 
 def inspect_quiescence(adapter, repository_):
@@ -1494,6 +1539,10 @@ def strict_history(state):
         for path in sorted(directory.glob('*.json')):
             try:
                 record = read_state(path)
+            except Refused:
+                record = None
+            try:
+                record_kind(record)
             except Refused:
                 record = None
             if not isinstance(record, dict) or not isinstance(record.get('plan'), dict):
