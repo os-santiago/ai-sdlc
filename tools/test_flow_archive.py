@@ -67,7 +67,36 @@ def remove_binary():
 
 
 # Removed when the module's tests end and, should that not run, at exit.
+# Best effort: a SIGKILL runs neither, so the next run sweeps what an
+# earlier one left (setUpModule).
 atexit.register(remove_binary)
+
+BINARY_PREFIX = 'flow-archive-test-bin-'
+# An earlier run's build directory older than this is left over: no run of
+# this module lasts that long, so a concurrent run's directory is kept.
+STALE_BINARY_SECONDS = 6 * 3600
+
+
+def sweep_stale_binaries(root, now=None):
+    """Remove this user's flow-archive-test-bin-* directories in root older than STALE_BINARY_SECONDS."""
+    now = time.time() if now is None else now
+    removed = []
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name)
+        if not name.startswith(BINARY_PREFIX):
+            continue
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and now - info.st_mtime > STALE_BINARY_SECONDS:
+            shutil.rmtree(path, ignore_errors=True)
+            removed.append(path)
+    return removed
+
+
+def setUpModule():
+    sweep_stale_binaries(tempfile.gettempdir())
 
 
 def tearDownModule():
@@ -80,7 +109,7 @@ def flow_console():
         if shutil.which('go') is None:
             _BINARY['path'] = None
         else:
-            directory = tempfile.mkdtemp(prefix='flow-archive-test-bin-')
+            directory = tempfile.mkdtemp(prefix=BINARY_PREFIX)
             _BINARY['directory'] = directory
             path = os.path.join(directory, 'flow-console')
             subprocess.run(['go', 'build', '-o', path, './components/flow-console/cmd'], cwd=ROOT / 'runtime/k8s',
@@ -138,6 +167,29 @@ class Archive(unittest.TestCase):
             else:
                 event[key] = value
         return line(event)
+
+
+class BinarySweepTests(unittest.TestCase):
+    def test_only_stale_build_directories_are_swept(self):
+        root = tempfile.mkdtemp(prefix='flow-archive-sweep-')
+        self.addCleanup(shutil.rmtree, root, True)
+        old, fresh, other = (os.path.join(root, n) for n in (BINARY_PREFIX + 'old', BINARY_PREFIX + 'new', 'keep-me'))
+        for path in (old, fresh, other):
+            os.mkdir(path)
+        now = time.time()
+        past = now - STALE_BINARY_SECONDS - 60
+        os.utime(old, (past, past))
+        os.utime(other, (past, past))
+        kept = [BINARY_PREFIX + 'new', 'keep-me']
+        if os.getuid() == 0:
+            # Another user's stale directory is never removed.
+            foreign = os.path.join(root, BINARY_PREFIX + 'foreign')
+            os.mkdir(foreign)
+            os.chown(foreign, 65534, 65534)
+            os.utime(foreign, (past, past))
+            kept.append(BINARY_PREFIX + 'foreign')
+        self.assertEqual(sweep_stale_binaries(root, now), [old])
+        self.assertEqual(sorted(os.listdir(root)), sorted(kept))
 
 
 class ContractTests(unittest.TestCase):
@@ -540,7 +592,8 @@ class RefusalTests(Archive):
                                              **kw)['refused'], 0)
 
     def test_labels_that_read_as_hosts_are_refused(self):
-        for label in ('beta.example.com', 'console.cluster.local', 'api.sno.lab', 'host.lan', '10.0.0.1'):
+        for label in ('beta.example.com', 'console.cluster.local', 'api.sno.lab', 'host.lan', '10.0.0.1',
+                      'example.com.', 'beta.example.com.', 'host.xn--p1ai', 'xn--80ak6aa92e.xn--p1ai'):
             for key in ('installation', 'cluster'):
                 with self.subTest(label=label, key=key), self.assertRaises(fa.Refusal) as refused:
                     self.ingest(label if key == 'installation' else 'x', [line(BASE)],
@@ -551,6 +604,20 @@ class RefusalTests(Archive):
         for i, label in enumerate(('beta-2026-12-a', 'sno-1.2', 'v0.1', 'c7f3a', 'lab-3.10.1')):
             with self.subTest(admitted=label):
                 record = self.ingest(label, [self.mutate(id='%024x' % (i + 1))], cluster=label)
+                self.assertEqual(record['accepted'], 1)
+
+    def test_releases_that_read_as_hosts_or_addresses_are_refused(self):
+        for release in ('192.168.4.24', '10.0.0.1:8080', 'api.x.example.com:6443', 'beta.example.com',
+                        'console.cluster.local.', 'host.xn--p1ai', 'API.Example.COM'):
+            with self.subTest(release=release), self.assertRaises(fa.Refusal) as refused:
+                self.ingest('x', [line(BASE)], release=release)
+            self.assertEqual(refused.exception.reason, 'release-invalid')
+        self.assertEqual(self.count('SELECT COUNT(*) FROM installations'), 0)
+        # Twins: versions and revisions, dotted or not, are admitted.
+        for i, release in enumerate(('v0.1.0-alpha.3', '1.0.0-alpha.beta', 'v0.1.0-rc.final', '0.1.0', '2cca735',
+                                     'main', '1.2.3.4-rc1', 'V2.0')):
+            with self.subTest(admitted=release):
+                record = self.ingest('x', [self.mutate(id='%024x' % (i + 1))], release=release)
                 self.assertEqual(record['accepted'], 1)
 
     def test_a_cluster_label_change_is_refused_without_any_write(self):
@@ -631,6 +698,26 @@ class StorageTests(Archive):
         self.assertEqual(Path(self.path).read_bytes(), before)
         self.conn = fa.open_db(self.path, create=False)
         self.addCleanup(self.conn.close)
+
+    def test_an_archive_of_schema_1_is_refused(self):
+        # Schema 1 had no recorded console options: it is refused, never read
+        # or extended.
+        old = os.path.join(self.directory, 'schema1.db')
+        other = sqlite3.connect(old)
+        other.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        other.execute("INSERT INTO meta VALUES ('schema', '1')")
+        other.execute('CREATE TABLE installations (name TEXT PRIMARY KEY, cluster TEXT, repository TEXT, '
+                      'release TEXT, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL)')
+        other.commit()
+        other.close()
+        os.chmod(old, 0o600)
+        before = Path(old).read_bytes()
+        for create, readonly in ((False, False), (False, True), (True, False)):
+            with self.subTest(create=create, readonly=readonly), self.assertRaises(fa.Refusal) as refused:
+                fa.open_db(old, create=create, readonly=readonly)
+            self.assertEqual(refused.exception.reason, 'database-schema')
+        self.assertEqual(Path(old).read_bytes(), before)
+        self.assertEqual(fa.SCHEMA_VERSION, 2)
 
     def test_a_foreign_database_is_refused_before_any_setting(self):
         foreign = os.path.join(self.directory, 'foreign.db')
@@ -1222,6 +1309,82 @@ class CanonicalOutcomeTests(Archive):
         for good in ('90s', '1h30m', '10m'):
             self.assertEqual(self.ingest('ok-' + good.replace('h', '-h'), [], stale_wait=good)['refused'], 0)
 
+    def test_the_stale_wait_bound_is_the_consoles(self):
+        # Issue #1776 audit M1: a value the console refuses is never recorded
+        # (it would make every materialize fail for good). The real binary
+        # decides each boundary value.
+        binary = flow_console()
+        fixture = FIXTURES / 'delivery-outer-loop.jsonl'
+        seen = set()
+        for i, value in enumerate(('0s', '1s', '59s', '0m59s', '0h0m59s', '60s', '1m', '0h1m', '1m0s', '0h0m60s',
+                                   '10m', '9999h', '9999h9999m999999s')):
+            run = subprocess.run([binary, '-fixture', str(fixture), '-fixture-documents', '-stale-wait', value],
+                                 capture_output=True, stdin=subprocess.DEVNULL)
+            console = run.returncode == 0
+            if not console:
+                self.assertIn(b'flow console limits out of range', run.stderr)
+            seen.add(console)
+            with self.subTest(value=value, console=console):
+                if console:
+                    self.assertEqual(self.ingest('ok-%d' % i, [], stale_wait=value)['refused'], 0)
+                else:
+                    with self.assertRaises(fa.Refusal) as refused:
+                        self.ingest('bad-%d' % i, [], stale_wait=value)
+                    self.assertEqual(refused.exception.reason, 'stale-wait-invalid')
+        self.assertEqual(seen, {True, False})
+        self.assertEqual(self.count("SELECT COUNT(*) FROM installations WHERE name LIKE 'bad-%'"), 0)
+
+    def test_replace_options_corrects_a_recorded_option(self):
+        binary = flow_console()
+        fixture = FIXTURES / 'delivery-outer-loop.jsonl'
+
+        def direct(*flags):
+            out = subprocess.run([binary, '-fixture', str(fixture), '-fixture-documents'] + list(flags),
+                                 capture_output=True, check=True, stdin=subprocess.DEVNULL)
+            return {f['lane']: f for f in json.loads(out.stdout)['factory']['flows']}
+
+        self.ingest_fixture('delivery-outer-loop', 'a', stale_wait='2m', outer_loop=False)
+        self.materialize()
+        self.assertEqual(self.flows('a'), direct('-stale-wait', '2m', '-outer-loop=false'))
+        # Without the flag another value is refused, and nothing changes.
+        with self.assertRaises(fa.Refusal) as refused:
+            self.ingest('a', [], outer_loop=True)
+        self.assertEqual(refused.exception.reason, 'installation-options')
+        self.assertEqual(fa._stale(self.conn), [])
+        # The flag needs an option to replace.
+        with self.assertRaises(fa.Refusal) as refused:
+            self.ingest('a', [], replace_options=True)
+        self.assertEqual(refused.exception.reason, 'replace-options-empty')
+        # A replacement the console would refuse is refused before any write.
+        with self.assertRaises(fa.Refusal) as refused:
+            self.ingest('a', [], stale_wait='30s', replace_options=True)
+        self.assertEqual(refused.exception.reason, 'stale-wait-invalid')
+        self.assertEqual(fa.console_options(self.conn, 'a'), {'staleWait': '2m', 'outerLoop': False})
+        # Replaced: the record names the old value, the other option is kept,
+        # and the installation is stale until materialized with the new one.
+        record = self.ingest('a', [], outer_loop=True, replace_options=True)
+        self.assertEqual(record['optionsReplaced'], {'outerLoop': False})
+        self.assertEqual(fa.console_options(self.conn, 'a'), {'staleWait': '2m', 'outerLoop': True})
+        self.assertEqual(fa._stale(self.conn), ['a'])
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.build_report(self.conn)
+        self.assertEqual(refused.exception.reason, 'report-stale')
+        self.materialize()
+        self.assertEqual(fa._stale(self.conn), [])
+        self.assertEqual(self.flows('a'), direct('-stale-wait', '2m', '-outer-loop=true'))
+        # Twin: the same values with the flag replace nothing.
+        self.assertNotIn('optionsReplaced', self.ingest('a', [], stale_wait='2m', replace_options=True))
+        self.assertEqual(fa._stale(self.conn), [])
+
+    def test_a_collect_without_options_keeps_the_recorded_ones(self):
+        self.ingest_fixture('delivery-outer-loop', 'a', stale_wait='2m', outer_loop=True)
+        self.materialize()
+        record = self.ingest_fixture('delivery-outer-loop', 'a')
+        self.assertEqual(record['duplicates'], record['lines'] - record['skipped'])
+        self.assertNotIn('optionsReplaced', record)
+        self.assertEqual(fa.console_options(self.conn, 'a'), {'staleWait': '2m', 'outerLoop': True})
+        self.assertEqual(fa._stale(self.conn), [])
+
     def test_model_calls_come_from_api_work(self):
         self.ingest_fixture('evaluation-batteries-29-30', 'a')
         self.materialize()
@@ -1490,6 +1653,19 @@ class CliTests(Archive):
                                       '--outer-loop', 'false'])
         self.assertEqual(code, 1)
         self.assertIn('installation-options', err)
+        self.assertIn('--replace-options', err)
+        # An empty stale wait is refused, never recorded as "no option".
+        code, _, err = self.run_main(['--db', db, 'collect', '--installation', 'b', '--file', '/dev/null',
+                                      '--stale-wait', ''])
+        self.assertEqual(code, 1)
+        self.assertIn('stale-wait-invalid', err)
+        self.assertIsNone(check.execute("SELECT name FROM installations WHERE name = 'b'").fetchone())
+        # --replace-options replaces, and names what it replaced.
+        code, out, _ = self.run_main(['--db', db, 'collect', '--installation', 'a', '--file', '/dev/null',
+                                      '--outer-loop', 'false', '--replace-options'])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['optionsReplaced'], {'outerLoop': True})
+        self.assertEqual(check.execute('SELECT stale_wait, outer_loop FROM installations').fetchone(), ('2m', 0))
 
     def test_an_input_over_the_byte_bound_is_refused_whole(self):
         db = os.path.join(self.directory, 'cli.db')

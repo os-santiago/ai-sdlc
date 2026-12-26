@@ -108,7 +108,9 @@ TIME_RE = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([
 
 SNAPSHOT_VERSIONS = frozenset(['ai-sdlc.flow-snapshot/v1', 'ai-sdlc.flow-snapshot/v2'])
 FACTORY_VERSION = 'ai-sdlc.flow-factory/v1'
-SCHEMA_VERSION = 1
+# 2: the installations' recorded console options (stale_wait, outer_loop). An
+# archive of schema 1 lacks them and is refused (database-schema), never read.
+SCHEMA_VERSION = 2
 # One replay: flowevent.MaxFixtureSize events and flowconsole.MaxFactoryFlows
 # flows; a larger installation is replayed in lane-disjoint chunks.
 MAX_REPLAY_EVENTS = 50000
@@ -728,14 +730,34 @@ def _fetch_pages(base, opener, max_bytes, timeout, max_pages, clock, watchdog):
 
 
 # A label that reads as a host: dotted with a top-level-domain-like last
-# part (example.com, cluster.local) or an IPv4 address. Installation and
+# part (example.com, cluster.local, an IDN xn-- one), optionally
+# fully qualified (a trailing dot), or an IPv4 address. Installation and
 # cluster labels must be opaque, so a hostname is never stored.
-HOST_LIKE_RE = re.compile(r'(?:[a-z0-9-]+\.)+[a-z][a-z-]*[a-z]|(?:[0-9]{1,3}\.){3}[0-9]{1,3}')
+HOST_LIKE_RE = re.compile(r'(?:[a-z0-9-]+\.)+(?:[a-z][a-z-]*[a-z]|xn--[a-z0-9-]+)\.?|(?:[0-9]{1,3}\.){3}[0-9]{1,3}')
+# A release that reads as a host or address: an IPv4 address or a host-like
+# name, either with a port (192.168.4.24, api.x.example.com:6443). A version
+# or revision starting with a digit or v and a digit (1.0.0-alpha.beta,
+# v0.1.0-rc.final) is not a host.
+RELEASE_HOST_RE = re.compile(r'(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|(?![vV]?[0-9])(?:[A-Za-z0-9-]+\.)+'
+                             r'(?:[A-Za-z][A-Za-z-]*[A-Za-z]|xn--[A-Za-z0-9-]+)\.?)(?::[0-9]{1,5})?')
 
 
 # A Go duration as the console's -stale-wait takes it, in whole hours,
 # minutes and seconds (10m, 90s, 1h30m).
 DURATION_RE = re.compile(r'(?=[0-9])(?:[0-9]{1,4}h)?(?:[0-9]{1,4}m)?(?:[0-9]{1,6}s)?')
+# The console refuses a -stale-wait under one minute (flow-console
+# cmd/main.go: "flow console limits out of range"); it has no upper bound,
+# and the largest DURATION_RE value (9999h9999m999999s) is far below Go's
+# maximum duration. A value the console would refuse is never recorded, so
+# every materialize can replay with what was recorded.
+MIN_STALE_WAIT_SECONDS = 60
+
+
+def duration_seconds(value):
+    """The seconds of a DURATION_RE value."""
+    parts = re.fullmatch(r'(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)s)?', value).groups()
+    hours, minutes, seconds = (int(p or 0) for p in parts)
+    return hours * 3600 + minutes * 60 + seconds
 
 
 def _label(value, pattern, reason, opaque=False):
@@ -784,7 +806,8 @@ MAX_TIME_NS = 2 ** 63 - 1
 
 
 def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_future_skew=DEFAULT_MAX_FUTURE_SKEW,
-           cluster=None, release=None, repository=None, gap=False, stale_wait=None, outer_loop=None):
+           cluster=None, release=None, repository=None, gap=False, stale_wait=None, outer_loop=None,
+           replace_options=False):
     """Store the contract-valid events of lines in one transaction; return the ingest record.
 
     Every line is accounted for: skipped (blank or comment), accepted (a new
@@ -792,12 +815,24 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
     place; the stored content is kept and the revision appended), duplicate
     (identical to the current content), conflict (any other different content
     under a stored id; nothing is stored) or refused by reason.
+
+    The console options (stale_wait, outer_loop) are recorded once per
+    installation; another value is refused (installation-options) unless
+    replace_options is set, which replaces the given ones (the record names
+    the replaced values) and so makes the installation stale until it is
+    materialized again.
     """
     _label(installation, NAME_RE, 'installation-invalid', opaque=True)
     _label(cluster, NAME_RE, 'cluster-invalid', opaque=True)
     _label(release, VALUE_RE, 'release-invalid')
+    if release is not None and RELEASE_HOST_RE.fullmatch(release):
+        raise Refusal('release-invalid', 'a release is a version or revision, not a host or address')
     _label(repository, REPOSITORY_RE, 'repository-invalid')
     _label(stale_wait, DURATION_RE, 'stale-wait-invalid')
+    if stale_wait is not None and duration_seconds(stale_wait) < MIN_STALE_WAIT_SECONDS:
+        raise Refusal('stale-wait-invalid', 'the flow console refuses a stale wait under 1m')
+    if replace_options and stale_wait is None and outer_loop is None:
+        raise Refusal('replace-options-empty', '--replace-options needs --stale-wait or --outer-loop')
     if outer_loop is not None and not isinstance(outer_loop, bool):
         raise Refusal('outer-loop-invalid')
     outer = None if outer_loop is None else int(outer_loop)
@@ -846,6 +881,7 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
             refuse('future-time')
             continue
         candidates.setdefault(event['id'], (recorded, []))[1].append((canonical_line(event), event))
+    replaced = None
     conn.execute('BEGIN IMMEDIATE')
     try:
         row = conn.execute('SELECT cluster, stale_wait, outer_loop FROM installations WHERE name = ?',
@@ -859,10 +895,21 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
             if cluster is not None and row[0] is not None and row[0] != cluster:
                 raise Refusal('installation-identity', 'the installation was recorded with another cluster label')
             # The console options classify every archived event of the
-            # installation, so once recorded they do not change.
-            if (stale_wait is not None and row[1] is not None and row[1] != stale_wait) or \
-                    (outer is not None and row[2] is not None and row[2] != outer):
-                raise Refusal('installation-options', 'the installation was recorded with other console options')
+            # installation, so once recorded they change only on an explicit
+            # replacement, which _state sees (the flows are stale until the
+            # next materialize).
+            differs = {}
+            if stale_wait is not None and row[1] is not None and row[1] != stale_wait:
+                differs['staleWait'] = row[1]
+            if outer is not None and row[2] is not None and row[2] != outer:
+                differs['outerLoop'] = bool(row[2])
+            if differs and not replace_options:
+                raise Refusal('installation-options', 'the installation was recorded with other console options '
+                              '(collect --replace-options replaces them)')
+            if differs:
+                replaced = differs
+                conn.execute('UPDATE installations SET stale_wait = COALESCE(?, stale_wait), '
+                             'outer_loop = COALESCE(?, outer_loop) WHERE name = ?', (stale_wait, outer, installation))
             conn.execute('UPDATE installations SET last_seen = MAX(last_seen, ?), cluster = COALESCE(cluster, ?), '
                          'repository = COALESCE(?, repository), release = COALESCE(?, release), '
                          'stale_wait = COALESCE(stale_wait, ?), outer_loop = COALESCE(outer_loop, ?) WHERE name = ?',
@@ -913,6 +960,8 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
         raise
     record = dict(counts, installation=installation, ingest=ingest_id, source=source, format=fmt,
                   refusals=dict(sorted(refusals.items())), gap=gap)
+    if replaced:
+        record['optionsReplaced'] = dict(sorted(replaced.items()))
     return record
 
 
@@ -1548,6 +1597,9 @@ def main(argv=None):
                                         'and used to classify its flows')
     c.add_argument('--outer-loop', choices=('true', 'false'),
                    help="the console's -outer-loop, recorded once per installation and used to classify its flows")
+    c.add_argument('--replace-options', action='store_true',
+                   help='replace the recorded --stale-wait/--outer-loop with the given ones (the installation is '
+                        'stale until materialized again)')
     source = c.add_mutually_exclusive_group(required=True)
     source.add_argument('--file', help='snapshot JSON or JSON lines; - reads standard input')
     source.add_argument('--url', help='a port-forwarded flow console, for example http://127.0.0.1:8091')
@@ -1599,7 +1651,8 @@ def main(argv=None):
                                 now=now, max_future_skew=args.max_future_skew, cluster=args.cluster,
                                 release=args.release, repository=args.repository, gap=gap,
                                 stale_wait=args.stale_wait,
-                                outer_loop=None if args.outer_loop is None else args.outer_loop == 'true')
+                                outer_loop=None if args.outer_loop is None else args.outer_loop == 'true',
+                                replace_options=args.replace_options)
             finally:
                 conn.close()
             print(json.dumps(record, sort_keys=True))

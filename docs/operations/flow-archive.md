@@ -24,7 +24,7 @@ The archive is one SQLite file with these tables:
 
 | Table | Contents |
 |---|---|
-| `installations` | Label, opaque cluster label, target repository, release, first and last collection |
+| `installations` | Label, opaque cluster label, target repository, release, recorded console options, first and last collection |
 | `ingests` | One row per collection: source kind (`file`, `stdin` or `url`), format, SHA-256 and size of the input, release, time, and line counts (skipped, accepted, revisions, duplicates, conflicts, refused by reason, snapshot gap) |
 | `revisions` | Later contents of an event that the console revises in place under the same id (see below), each with the ingest that collected it |
 | `events` | Every contract field of each event, keyed by (installation, event id), in its v3 form, with the version it was recorded in and the ingest that first stored it |
@@ -43,7 +43,11 @@ the labels you pass on the command line.
 `beta-2026-12-a`, never a hostname, an API URL or a user name. An
 installation or cluster label that reads as a host is refused: a dotted
 name ending in a top-level-domain-like part (`beta.example.com`,
-`console.cluster.local`) or an IPv4 address.
+`console.cluster.local`, an IDN `xn--` one), with or without a trailing dot
+(`example.com.`), or an IPv4 address. A release is a version or revision: one
+that reads as a host or address, with or without a port (`192.168.4.24`,
+`api.x.example.com:6443`), is refused. A dotted release that starts with a
+digit, or with `v` and a digit (`1.0.0-alpha.beta`), is a version.
 
 ## Collect
 
@@ -163,8 +167,24 @@ python3 tools/flow_archive.py --db ~/flow-archive/archive.db collect \
   --installation beta-2026-12-a --stale-wait 10m --outer-loop true --url http://127.0.0.1:8080
 ```
 
-They are recorded once per installation, and a later collection with other
-values is refused (`installation-options`). `materialize` replays with them.
+They are recorded once per installation. A later collection without them
+keeps the recorded ones, and one with other values is refused
+(`installation-options`). `materialize` replays with them. A stale wait the
+console itself refuses (under `1m`, for example `30s`, or an empty value) is
+refused at collection (`stale-wait-invalid`), so a recorded value never
+makes `materialize` fail.
+
+To correct a recorded option, collect with `--replace-options` and the new
+value (no events are needed):
+
+```bash
+python3 tools/flow_archive.py --db ~/flow-archive/archive.db collect \
+  --installation beta-2026-12-a --stale-wait 15m --replace-options --file /dev/null
+```
+
+The output names the replaced values (`optionsReplaced`). The installation is
+then stale, and `report` refuses it until it is materialized again with the new
+options.
 An option never recorded uses the console default (stale wait 10m, no outer
 loop), and the report says so for each installation. Recording an option
 after a `materialize` makes that installation stale until it is
@@ -290,7 +310,9 @@ cases:
 - the parent directory is world-writable.
 
 Only `collect` creates the schema, and only in a new or empty file. Any
-other file must already be a flow archive of this schema: otherwise it is
+other file must already be a flow archive of this schema (schema 2, which
+added the recorded console options; a schema 1 archive is refused too, so
+collect again into a new file): otherwise it is
 refused (`database-schema`) through a read-only check, before any setting
 such as the journal mode is made, whatever the command.
 `report` and `export` open the archive read-only, so they can run on a
