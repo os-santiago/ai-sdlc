@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 100)
+	db, name, source := upgradeFenceFixture(t, 101)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0102_dependency_dispositions.sql" {
+	if last != "0103_dependency_disposition_guards.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -301,11 +301,14 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='repository_allowlist_revision_no_truncate')
  AND to_regclass('public.repository_connect_plans') IS NOT NULL
  AND to_regprocedure('public.repository_connect_plan_transition()') IS NOT NULL
- AND to_regclass('public.dependency_dispositions') IS NULL
- AND to_regclass('public.disposition_feedback') IS NULL
- AND to_regprocedure('public.dependency_disposition_transition()') IS NULL
- AND to_regprocedure('public.disposition_feedback_intent()') IS NULL
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='intake_lane_holds_reason_check') NOT LIKE '%dependency-pending%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND to_regclass('public.dependency_dispositions') IS NOT NULL
+ AND to_regclass('public.disposition_feedback') IS NOT NULL
+ AND to_regprocedure('public.dependency_disposition_transition()') IS NOT NULL
+ AND to_regprocedure('public.disposition_feedback_intent()') IS NOT NULL
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='intake_lane_holds_reason_check') LIKE '%dependency-pending%'
+ AND to_regprocedure('public.dependency_disposition_history()') IS NULL
+ AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgname IN ('dependency_disposition_no_delete','dependency_disposition_no_truncate','disposition_feedback_no_delete','disposition_feedback_no_truncate'))
+ AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='dependency_dispositions_summary_needs_verdict')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.
