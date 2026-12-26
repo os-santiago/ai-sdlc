@@ -256,6 +256,8 @@ class RefusalTests(Archive):
             (self.mutate(time='1999-12-31T23:59:59Z'), self.mutate(time='2000-01-01T00:30:00-01:00'), 'time'),
             # The UTC form is what the archive replays, and Decode checks its year again.
             (self.mutate(time='2000-01-01T00:30:00+01:00'), self.mutate(time='2000-01-01T01:30:00+01:00'), 'time'),
+            # Go checks the year in the line's own offset: 1999 there is refused even when UTC is in 2000.
+            (self.mutate(time='1999-12-31T23:30:00-01:00'), self.mutate(time='2000-01-01T00:30:00Z'), 'time'),
             (self.mutate(time='2026-12-01 10:00:00Z'), self.mutate(time='2026-12-01T10:00:00.123456789Z'), 'time'),
             (self.mutate(time='2026-12-01T10:00:00+24:00'), self.mutate(time='2026-12-01T10:00:00-23:59'), 'time'),
             (self.mutate(time=1764583200), self.mutate(), 'time'),
