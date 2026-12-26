@@ -209,6 +209,11 @@ class FixtureIngestTests(Archive):
         with self.assertRaises(fa.Refusal) as refused:
             fa.parse_input((FIXTURES / 'reopened-issue.jsonl').read_bytes(), 'snapshot')
         self.assertEqual(refused.exception.reason, 'snapshot-malformed')
+        # A version that is not a string is a refused line, not a crash.
+        for text in (b'{"version":[]}', b'{"version":{"a":1}}'):
+            fmt, lines, _ = fa.parse_input(text, 'auto')
+            self.assertEqual(fmt, 'jsonl')
+            self.assertEqual(self.ingest('odd', lines)['refusals'], {'version': 1})
 
     def test_an_export_reingests_to_the_same_events(self):
         self.ingest_fixture('delivery-dora', 'a')
@@ -248,7 +253,9 @@ class RefusalTests(Archive):
             (self.mutate(id='A' * 24), self.mutate(), 'id'),
             (self.mutate(id='a' * 24 + '\n'), self.mutate(), 'id'),
             (self.mutate(time='2026-13-01T10:00:00Z'), self.mutate(time='2026-12-01T10:00:00+05:30'), 'time'),
-            (self.mutate(time='1999-12-31T23:59:59Z'), self.mutate(time='2000-01-01T00:30:00+01:00'), 'time'),
+            (self.mutate(time='1999-12-31T23:59:59Z'), self.mutate(time='2000-01-01T00:30:00-01:00'), 'time'),
+            # The UTC form is what the archive replays, and Decode checks its year again.
+            (self.mutate(time='2000-01-01T00:30:00+01:00'), self.mutate(time='2000-01-01T01:30:00+01:00'), 'time'),
             (self.mutate(time='2026-12-01 10:00:00Z'), self.mutate(time='2026-12-01T10:00:00.123456789Z'), 'time'),
             (self.mutate(time='2026-12-01T10:00:00+24:00'), self.mutate(time='2026-12-01T10:00:00-23:59'), 'time'),
             (self.mutate(time=1764583200), self.mutate(), 'time'),
@@ -348,6 +355,66 @@ class RefusalTests(Archive):
         # Old events (a backfill) are accepted.
         self.assertEqual(self.ingest('one', [self.mutate(id='c' * 24, time='2000-01-01T00:00:00Z')])['accepted'], 1)
 
+    def hold(self, **changes):
+        event = {'version': fa.V3, 'id': 'd' * 24, 'time': '2026-12-01T10:00:00Z', 'component': 'intake',
+                 'repository': 'example/app', 'issue': 9, 'stage': 'intake', 'step': 'held', 'kind': 'waiting',
+                 'work': 'automated', 'diagnostic': 'intake-held', 'attributes': {'waitedMs': '1000'}}
+        event.update(changes)
+        return line(event)
+
+    def current(self, installation='one'):
+        return [json.loads(x) for x in fa.export(self.conn, installation).splitlines()]
+
+    def test_a_revision_the_console_makes_is_kept_as_a_revision(self):
+        self.ingest('one', [self.hold()])
+        renewed = self.hold(time='2026-12-01T10:05:00Z', attributes={'waitedMs': '301000'})
+        record = self.ingest('one', [renewed])
+        self.assertEqual((record['accepted'], record['revisions'], record['conflicts'], record['duplicates']),
+                         (0, 1, 0, 0))
+        self.assertEqual(self.current()[0]['attributes'], {'waitedMs': '301000'})
+        # The first content stays stored; the revision is appended.
+        self.assertEqual(json.loads(self.conn.execute('SELECT canonical FROM events').fetchone()[0])['time'],
+                         '2026-12-01T10:00:00Z')
+        self.assertEqual(self.ingest('one', [renewed])['duplicates'], 1)
+        # Back to an earlier content is a revision too: the newest one is current.
+        self.assertEqual(self.ingest('one', [self.hold()])['revisions'], 1)
+        self.assertEqual(self.current()[0]['time'], '2026-12-01T10:00:00Z')
+        # Within one input, each later revisable content follows the one before.
+        record = self.ingest('two', [self.hold(), renewed, renewed])
+        self.assertEqual((record['accepted'], record['revisions'], record['duplicates']), (1, 1, 1))
+        for sql in ('UPDATE revisions SET canonical = 1', 'DELETE FROM revisions'):
+            with self.subTest(sql=sql), self.assertRaises(sqlite3.DatabaseError):
+                self.conn.execute(sql)
+
+    def test_revisable_events_are_the_console_s(self):
+        verdict = dict(BASE, id='e' * 24, component='verifier', stage='verification', step='verdict', kind='failed')
+        review = dict(verdict, stage='review')
+        stranded = dict(BASE, id='e' * 24, component='release-manager', stage='merge', step='stranded', kind='blocked')
+        cases = [(self.hold(), self.hold(attributes={'waitedMs': '2'}), True),
+                 (line(stranded), line(dict(stranded, attributes={'reason': 'other'})), True),
+                 (line(verdict), line(dict(verdict, attributes={'decision': 'x'})), True),
+                 (line(verdict), line(dict(verdict, kind='stopped-safely')), True),
+                 (line(review), line(dict(review, attributes={'findings': 'missing-test.major'})), True),
+                 # A completed verdict, a review stop and another step are not revised by the console.
+                 (line(verdict), line(dict(verdict, kind='completed')), False),
+                 (line(review), line(dict(review, kind='stopped-safely')), False),
+                 (line(BASE), line(dict(BASE, attributes={'phase': 'other'})), False),
+                 # The identity of a revisable event does not change.
+                 (self.hold(), self.hold(issue=10), False),
+                 (self.hold(), self.hold(repository='example/other'), False)]
+        for i, (first, second, revision) in enumerate(cases):
+            with self.subTest(case=i):
+                name = 'r%d' % i
+                self.ingest(name, [first])
+                record = self.ingest(name, [second])
+                self.assertEqual((record['revisions'], record['conflicts']), (1, 0) if revision else (0, 1))
+
+    def test_an_event_sqlite_cannot_hold_is_refused(self):
+        late = dt.datetime(2300, 1, 1, tzinfo=dt.timezone.utc)
+        record = self.ingest('one', [self.mutate(time='2290-01-01T00:00:00Z'),
+                                     self.mutate(id='b' * 24, time='2262-04-11T23:47:16Z')], now=late)
+        self.assertEqual((record['accepted'], record['refusals']), (1, {'time-range': 1}))
+
     def test_labels_are_checked(self):
         for key, bad, good in (('installation', 'Has Space', 'sno-1'), ('cluster', 'a/b', 'c1'),
                                ('release', 'v 1', 'v0.1.0-rc.1'), ('repository', 'nope', 'example/app')):
@@ -440,6 +507,34 @@ class StorageTests(Archive):
         self.assertEqual(Path(exported).read_bytes(), line(dict(BASE, version=fa.V3)) + b'\n')
         self.assertEqual(Path(self.path).read_bytes(), before)
         self.conn = fa.open_db(self.path, create=False)
+        self.addCleanup(self.conn.close)
+
+    def test_a_foreign_database_is_refused_before_any_setting(self):
+        foreign = os.path.join(self.directory, 'foreign.db')
+        other = sqlite3.connect(foreign)
+        other.execute('PRAGMA journal_mode=WAL')
+        other.execute('CREATE TABLE t (x)')
+        other.execute('INSERT INTO t VALUES (1)')
+        other.commit()
+        other.close()
+        os.chmod(foreign, 0o600)
+        before = Path(foreign).read_bytes()
+        for readonly in (False, True):
+            with self.subTest(readonly=readonly), self.assertRaises(fa.Refusal) as refused:
+                fa.open_db(foreign, create=False, readonly=readonly)
+            self.assertEqual(refused.exception.reason, 'database-schema')
+        self.assertEqual(Path(foreign).read_bytes(), before)
+        check = sqlite3.connect(foreign)
+        self.assertEqual(check.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+        check.close()
+        # Twin: a read-only open of the archive cannot write.
+        self.conn.close()
+        reader = fa.open_db(self.path, create=False, readonly=True)
+        with self.assertRaises(sqlite3.OperationalError):
+            reader.execute("INSERT INTO meta VALUES ('x', 'y')")
+        reader.close()
+        self.conn = fa.open_db(self.path, create=False)
+        self.addCleanup(self.conn.close)
 
     def test_events_and_ingests_are_append_only(self):
         self.ingest('one', [line(BASE)])
@@ -621,6 +716,50 @@ class UrlTests(Archive):
         with self.assertRaises(fa.Refusal) as refused:
             fa.fetch_snapshot(closed, 1 << 20, 30, 10)
         self.assertEqual(refused.exception.reason, 'url-unreachable')
+
+    def test_a_snapshot_version_that_is_not_a_string(self):
+        server, url = self.serve(lambda path: (200, {}, b'{"version":[],"events":[]}'))
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.fetch_snapshot(url, 1 << 20, 30, 10)
+        self.assertEqual(refused.exception.reason, 'snapshot-malformed')
+
+    def test_the_deadline_holds_while_bytes_trickle_in(self):
+        body = json.dumps({'version': 'ai-sdlc.flow-snapshot/v2', 'cursor': 0, 'next': 0, 'more': False,
+                           'events': []}).encode()
+
+        class Trickle:
+            """A response that hands out one byte per receive; read() would wait for all of them."""
+            status = 200
+
+            def __init__(self):
+                self.data = io.BytesIO(body)
+
+            def geturl(self):
+                return 'http://127.0.0.1:1/api/snapshot?limit=5000'
+
+            def read(self, n=-1):
+                return self.data.read(n)
+
+            def read1(self, n=-1):
+                return self.data.read(1)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class Opener:
+            def open(self, request, timeout):
+                return Trickle()
+
+        ticks = iter(range(10 ** 6))
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.fetch_snapshot('http://127.0.0.1:1', 1 << 20, 20, 10, opener=Opener(), clock=lambda: float(next(ticks)))
+        self.assertEqual(refused.exception.reason, 'url-timeout')
+        ticks = iter(range(10 ** 6))
+        self.assertEqual(fa.fetch_snapshot('http://127.0.0.1:1', 1 << 20, 10 ** 4, 10, opener=Opener(),
+                                           clock=lambda: float(next(ticks)))[0], [])
 
     def test_addresses(self):
         for url, reason in (('ftp://127.0.0.1/', 'url-scheme'), ('file:///etc/passwd', 'url-scheme'),
@@ -813,6 +952,92 @@ class CanonicalOutcomeTests(Archive):
         # Twin: run again without a concurrent collection, it is stored.
         self.assertEqual(self.materialize()[0]['events'], 55)
         self.assertEqual(self.count('SELECT COUNT(*) FROM flows'), 2)
+
+    def script(self, name, body):
+        path = os.path.join(self.directory, name)
+        with open(path, 'w') as out:
+            out.write('#!%s\nimport sys, time\n%s\n' % (sys.executable, body))
+        os.chmod(path, 0o700)
+        return path
+
+    def test_replay_output_and_time_are_bounded_while_it_runs(self):
+        # Each writer passes the bound and then stays alive: only a watch
+        # while it runs refuses it before the deadline.
+        for stream in ('stdout', 'stderr'):
+            writer = self.script(stream, 'for _ in range(64):\n    sys.%s.write("x" * 65536)\n'
+                                         'sys.%s.flush()\ntime.sleep(60)' % (stream, stream))
+            started = time.monotonic()
+            with self.assertRaises(fa.Refusal) as refused:
+                fa.replay([line(BASE).decode()], None, flow_console=writer, timeout=20, max_output=1 << 20)
+            self.assertEqual(refused.exception.reason, 'replay-output-too-large', stream)
+            self.assertLess(time.monotonic() - started, 15)
+        stuck = self.script('stuck', 'time.sleep(60)')
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.replay([line(BASE).decode()], None, flow_console=stuck, timeout=0.5)
+        self.assertEqual(refused.exception.reason, 'replay-timeout')
+        failing = self.script('failing', 'sys.stderr.write("boom\\n")\nsys.exit(3)')
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.replay([line(BASE).decode()], None, flow_console=failing)
+        self.assertEqual(refused.exception.reason, 'replay-failed')
+        # Twin: the real console's documents fit the default bound.
+        documents, _ = fa.replay([line(BASE).decode()], None, flow_console=flow_console())
+        self.assertEqual(documents['factory']['yield']['flows'], 1)
+
+    def test_one_refused_installation_does_not_stop_the_others(self):
+        self.ingest_fixture('evaluation-batteries-29-30', 'big')
+        self.ingest_fixture('reopened-issue', 'small')
+        with unittest.mock.patch.object(fa, 'MAX_REPLAY_EVENTS', 60):
+            summary = fa.materialize(self.conn, flow_console=flow_console(), keep_going=True)
+            self.assertEqual(summary[0], {'installation': 'big', 'refused': 'lane-too-large'})
+            self.assertEqual((summary[1]['installation'], summary[1]['flows']), ('small', 1))
+            with self.assertRaises(fa.Refusal):
+                fa.materialize(self.conn, flow_console=flow_console())
+        with self.assertRaises(fa.Refusal) as refused:
+            fa.build_report(self.conn)
+        self.assertEqual(refused.exception.reason, 'report-stale')
+        report = fa.build_report(self.conn, exclude_stale=True)
+        self.assertEqual(report['archive']['excluded'], ['big'])
+        self.assertEqual([i['installation'] for i in report['installations']], ['small'])
+        self.assertEqual(report['overall']['flows'], 1)
+        self.assertIn('Left out, not materialized since their last collection: `big`.', fa.render_markdown(report))
+        # Twin: once materialized, nothing is left out.
+        fa.materialize(self.conn, flow_console=flow_console())
+        self.assertEqual(fa.build_report(self.conn)['archive']['excluded'], [])
+
+    def test_a_missing_release_is_not_a_release_named_like_it(self):
+        self.ingest_fixture('reopened-issue', 'a', release='unrecorded')
+        self.ingest_fixture('live-battery-35', 'b')
+        self.materialize()
+        report = fa.build_report(self.conn)
+        self.assertEqual([(r['release'], r['flows']) for r in report['releases']],
+                         [('unrecorded', 1), ('(unrecorded)', 2)])
+        with self.assertRaises(fa.Refusal):
+            self.ingest('c', [line(BASE)], release=fa.UNRECORDED)
+
+    def test_the_report_reads_one_snapshot(self):
+        self.ingest_fixture('reopened-issue', 'a')
+        self.materialize()
+        original = fa._stale
+        writer_errors = []
+
+        def stale_then_collect(conn):
+            out = original(conn)
+            writer = fa.open_db(self.path, create=False)
+            writer.execute('PRAGMA busy_timeout = 100')
+            try:
+                fa.ingest(writer, 'a', [line(BASE)], source='file', fmt='jsonl', sha256='0' * 64, size=0, now=NOW)
+            except sqlite3.OperationalError as error:
+                writer_errors.append(error)
+            finally:
+                writer.close()
+            return out
+
+        with unittest.mock.patch.object(fa, '_stale', stale_then_collect):
+            report = fa.build_report(self.conn)
+        self.assertEqual(len(writer_errors), 1)
+        self.assertEqual((report['archive']['events'], report['overall']['flows']), (54, 1))
+        # Twin: outside a report the same collection commits.
+        self.assertEqual(self.ingest('a', [line(BASE)])['accepted'], 1)
 
     def test_replay_output_is_checked(self):
         flow_console()
@@ -1048,7 +1273,9 @@ class DecodeOracleTests(unittest.TestCase):
         # Every stricter refusal is one the schema refuses too, a key Go
         # matches case-insensitively, or a time outside RFC 3339 as the
         # console writes it (Go also reads more than nine fraction digits and
-        # a +24:00 offset).
+        # a +24:00 offset), or a time whose UTC form falls before 2000 (Go
+        # checks the year in the line's own offset, and the archive replays
+        # the UTC form, which Go would then refuse).
         if jsonschema is not None:
             for raw in stricter:
                 try:
@@ -1059,7 +1286,14 @@ class DecodeOracleTests(unittest.TestCase):
                                                         for k in obj)
                 odd_time = isinstance(obj, dict) and isinstance(obj.get('time'), str) and bool(
                     re.search(r'\.[0-9]{10,}|[+-]24:', obj['time']))
-                self.assertTrue(folded or odd_time or not jsonschema.Draft202012Validator(schema).is_valid(obj), raw)
+                early = False
+                if isinstance(obj, dict) and isinstance(obj.get('time'), str) and not odd_time:
+                    try:
+                        early = dt.datetime.fromisoformat(obj['time'].replace('Z', '+00:00')).astimezone(
+                            dt.timezone.utc).year < 2000
+                    except (ValueError, OverflowError):
+                        early = False
+                self.assertTrue(folded or odd_time or early or not jsonschema.Draft202012Validator(schema).is_valid(obj), raw)
 
 
 import unittest.mock  # noqa: E402

@@ -156,7 +156,7 @@ def _integer(value):
 def normalize_time(value):
     """The event time as Go re-encodes it after flowevent.Decode: UTC, RFC 3339, fraction without trailing zeros.
 
-    Raises _LineRefused('time') outside the contract (RFC 3339, year 2000 to 9999 as written).
+    Raises _LineRefused('time') outside the contract (RFC 3339, year 2000 to 9999 as written and in UTC).
     """
     if not isinstance(value, str):
         raise _LineRefused('time')
@@ -181,7 +181,8 @@ def normalize_time(value):
         utc = local - dt.timedelta(minutes=offset)
     except OverflowError:
         raise _LineRefused('time') from None
-    if utc.year > 9999:
+    # The archive replays the UTC form, which flowevent.Decode checks again.
+    if utc.year < 2000 or utc.year > 9999:
         raise _LineRefused('time')
     fraction = fraction.rstrip('0')
     return utc.strftime('%Y-%m-%dT%H:%M:%S') + ('.' + fraction if fraction else '') + 'Z'
@@ -322,7 +323,8 @@ CREATE TABLE IF NOT EXISTS ingests (
   id INTEGER PRIMARY KEY, installation TEXT NOT NULL REFERENCES installations(name),
   source TEXT NOT NULL, format TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
   release TEXT, repository TEXT, collected_at TEXT NOT NULL,
-  lines INTEGER NOT NULL, skipped INTEGER NOT NULL, accepted INTEGER NOT NULL, duplicates INTEGER NOT NULL,
+  lines INTEGER NOT NULL, skipped INTEGER NOT NULL, accepted INTEGER NOT NULL, revisions INTEGER NOT NULL,
+  duplicates INTEGER NOT NULL,
   conflicts INTEGER NOT NULL, refused INTEGER NOT NULL, refusals TEXT NOT NULL, gap INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
   installation TEXT NOT NULL REFERENCES installations(name), id TEXT NOT NULL,
@@ -333,6 +335,11 @@ CREATE TABLE IF NOT EXISTS events (
   ingest INTEGER NOT NULL REFERENCES ingests(id),
   PRIMARY KEY (installation, id));
 CREATE INDEX IF NOT EXISTS events_lane ON events (installation, lane);
+CREATE TABLE IF NOT EXISTS revisions (
+  installation TEXT NOT NULL, id TEXT NOT NULL, time TEXT NOT NULL, time_ns INTEGER NOT NULL,
+  canonical TEXT NOT NULL, ingest INTEGER NOT NULL REFERENCES ingests(id),
+  FOREIGN KEY (installation, id) REFERENCES events (installation, id));
+CREATE INDEX IF NOT EXISTS revisions_event ON revisions (installation, id);
 CREATE TABLE IF NOT EXISTS flows (
   installation TEXT NOT NULL REFERENCES installations(name), lane TEXT NOT NULL,
   repository TEXT, issue INTEGER, outcome TEXT NOT NULL, category TEXT NOT NULL, station TEXT NOT NULL,
@@ -346,11 +353,15 @@ CREATE TABLE IF NOT EXISTS flows (
   PRIMARY KEY (installation, lane));
 CREATE TABLE IF NOT EXISTS materializations (
   installation TEXT PRIMARY KEY REFERENCES installations(name), events INTEGER NOT NULL,
-  newest_row INTEGER NOT NULL, replays INTEGER NOT NULL, read_at TEXT, documents_sha256 TEXT NOT NULL);
+  newest_row INTEGER NOT NULL, revisions INTEGER NOT NULL, newest_revision INTEGER NOT NULL, replays INTEGER NOT NULL, read_at TEXT, documents_sha256 TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_append_only_update BEFORE UPDATE ON events
   BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_append_only_delete BEFORE DELETE ON events
   BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS revisions_append_only_update BEFORE UPDATE ON revisions
+  BEGIN SELECT RAISE(ABORT, 'revisions are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS revisions_append_only_delete BEFORE DELETE ON revisions
+  BEGIN SELECT RAISE(ABORT, 'revisions are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS ingests_append_only_update BEFORE UPDATE ON ingests
   BEGIN SELECT RAISE(ABORT, 'ingests are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS ingests_append_only_delete BEFORE DELETE ON ingests
@@ -379,11 +390,13 @@ def _check_file(path):
         raise Refusal('database-mode', 'expected 0600, found %04o' % stat.S_IMODE(info.st_mode))
 
 
-def open_db(path, create):
+def open_db(path, create, readonly=False):
     """Open the archive. A new file is created 0600; an existing one must be ours, regular and 0600.
 
     The parent directory must not be world-writable (a missing one is created
-    0700 when create is set).
+    0700 when create is set). Without create, the file must already be an
+    archive of this schema, checked before anything else is set; readonly
+    opens it read-only (report, export).
     """
     path = Path(path)
     parent = path.parent if str(path.parent) else Path('.')
@@ -399,21 +412,28 @@ def open_db(path, create):
         finally:
             os.close(fd)
     _check_file(path)
+    if not create:
+        # Commands that do not collect (materialize, report, export) never
+        # create or change the schema or the journal mode: a file that is not
+        # an archive of this schema is refused before any setting is made,
+        # and report and export leave the file untouched.
+        uri = 'file:%s?mode=ro' % urllib.parse.quote(os.path.abspath(path))
+        probe = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=10)
+        try:
+            row = probe.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+        except sqlite3.DatabaseError:
+            row = None
+        finally:
+            probe.close()
+        if row is None or row[0] != str(SCHEMA_VERSION):
+            raise Refusal('database-schema', 'not a flow archive of schema %d' % SCHEMA_VERSION)
+        if readonly:
+            return sqlite3.connect(uri, uri=True, isolation_level=None, timeout=10)
     conn = sqlite3.connect(str(path), isolation_level=None, timeout=10)
     conn.execute('PRAGMA journal_mode=DELETE')
     conn.execute('PRAGMA synchronous=FULL')
     conn.execute('PRAGMA foreign_keys=ON')
     if not create:
-        # Reading commands (materialize, report, export) never create or
-        # change the schema: a file that is not an archive of this schema is
-        # refused, and a report on a backup copy leaves it untouched.
-        try:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
-        except sqlite3.DatabaseError:
-            row = None
-        if row is None or row[0] != str(SCHEMA_VERSION):
-            conn.close()
-            raise Refusal('database-schema', 'not a flow archive of schema %d' % SCHEMA_VERSION)
         return conn
     try:
         conn.execute('BEGIN IMMEDIATE')
@@ -443,6 +463,11 @@ def read_bounded(stream, max_bytes):
     return data
 
 
+def _snapshot_version(document):
+    version = document.get('version')
+    return isinstance(version, str) and version in SNAPSHOT_VERSIONS
+
+
 def snapshot_lines(document):
     """The events of a flow snapshot document as JSON lines, and its gap flag.
 
@@ -468,7 +493,7 @@ def parse_input(data, fmt):
             document = strict_json(data.decode('utf-8'))
         except (_LineRefused, ValueError, RecursionError):
             document = None
-        if isinstance(document, dict) and document.get('version') in SNAPSHOT_VERSIONS:
+        if isinstance(document, dict) and _snapshot_version(document):
             lines, gap = snapshot_lines(document)
             return 'snapshot', lines, gap
     if fmt == 'snapshot':
@@ -531,7 +556,9 @@ def fetch_snapshot(url, max_bytes, timeout, max_pages, opener=None, clock=time.m
                 while True:
                     if clock() > deadline:
                         raise Refusal('url-timeout')
-                    chunk = response.read(min(65536, max_bytes - total - len(body) + 1))
+                    # read1 returns what one receive brings, so the deadline is
+                    # checked between receives even when bytes trickle in.
+                    chunk = response.read1(min(65536, max_bytes - total - len(body) + 1))
                     if not chunk:
                         break
                     body += chunk
@@ -550,7 +577,7 @@ def fetch_snapshot(url, max_bytes, timeout, max_pages, opener=None, clock=time.m
             document = strict_json(bytes(body).decode('utf-8'))
         except (_LineRefused, ValueError, RecursionError):
             raise Refusal('snapshot-malformed') from None
-        if not isinstance(document, dict) or document.get('version') not in SNAPSHOT_VERSIONS:
+        if not isinstance(document, dict) or not _snapshot_version(document):
             raise Refusal('snapshot-malformed')
         page, page_gap = snapshot_lines(document)
         lines += page
@@ -572,13 +599,42 @@ def _label(value, pattern, reason):
     return value
 
 
+# The events the flow console itself revises in place under the same id
+# (flowconsole source.go Collector.Poll): an intake hold it refreshes
+# (derive.go intakeHold), a stranded publication whose reason changed
+# (derive.go strandingEvent), and a verification or review stop verdict that
+# a complete read revises after a partial one (source.go stopVerdict). A
+# later collection of such an event is a revision, not a conflict.
+IDENTITY = ('component', 'repository', 'issue', 'workItem', 'attempt', 'stage', 'step')
+
+
+def revisable(old, new):
+    """Whether new is a revision the console makes of old (same identity, a revisable event)."""
+    if any(old.get(k) != new.get(k) for k in IDENTITY):
+        return False
+    stage, step, kind = new['stage'], new.get('step', ''), new['kind']
+    if stage == 'intake':
+        return step == 'held'
+    if stage == 'merge':
+        return step == 'stranded'
+    if stage == 'review':
+        return step == 'verdict' and kind == 'failed'
+    return stage == 'verification' and step == 'verdict' and kind in ('failed', 'stopped-safely')
+
+
+# SQLite stores 64-bit integers: an event later than 2262 cannot be indexed.
+MAX_TIME_NS = 2 ** 63 - 1
+
+
 def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_future_skew=DEFAULT_MAX_FUTURE_SKEW,
            cluster=None, release=None, repository=None, gap=False):
     """Store the contract-valid events of lines in one transaction; return the ingest record.
 
-    Every line is accounted for: skipped (blank or comment), accepted (new),
-    duplicate (identical to a stored event), conflict (a different event
-    under a stored id; the stored one is kept) or refused by reason.
+    Every line is accounted for: skipped (blank or comment), accepted (a new
+    event), revision (a new content of an event the console revises in
+    place; the stored content is kept and the revision appended), duplicate
+    (identical to the current content), conflict (any other different content
+    under a stored id; nothing is stored) or refused by reason.
     """
     _label(installation, NAME_RE, 'installation-invalid')
     _label(cluster, NAME_RE, 'cluster-invalid')
@@ -587,13 +643,29 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
     collected = now.astimezone(dt.timezone.utc)
     collected_text = collected.strftime('%Y-%m-%dT%H:%M:%SZ')
     horizon = (calendar.timegm(collected.timetuple()) + max_future_skew) * 10 ** 9
-    counts = {'lines': 0, 'skipped': 0, 'accepted': 0, 'duplicates': 0, 'conflicts': 0, 'refused': 0}
+    counts = {'lines': 0, 'skipped': 0, 'accepted': 0, 'revisions': 0, 'duplicates': 0, 'conflicts': 0,
+              'refused': 0}
     refusals = {}
+    # id -> the input's successive contents of it: the first one, then each
+    # revision of the one before (input order).
     candidates = {}
 
     def refuse(reason):
         counts['refused'] += 1
         refusals[reason] = refusals.get(reason, 0) + 1
+
+    def follow(current, contents):
+        """Apply contents after current; return (new contents to store, current)."""
+        out = []
+        for line, event in contents:
+            if line == current[0]:
+                counts['duplicates'] += 1
+            elif revisable(current[1], event):
+                out.append((line, event))
+                current = (line, event)
+            else:
+                counts['conflicts'] += 1
+        return out, current
 
     for raw in lines:
         counts['lines'] += 1
@@ -605,18 +677,14 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
             refuse(value)
             continue
         event, recorded = value
-        if time_ns(event['time']) > horizon:
+        ns = time_ns(event['time'])
+        if ns > MAX_TIME_NS:
+            refuse('time-range')
+            continue
+        if ns > horizon:
             refuse('future-time')
             continue
-        line = canonical_line(event)
-        seen = candidates.get(event['id'])
-        if seen is not None:
-            if seen[0] == line:
-                counts['duplicates'] += 1
-            else:
-                counts['conflicts'] += 1
-            continue
-        candidates[event['id']] = (line, event, recorded)
+        candidates.setdefault(event['id'], (recorded, []))[1].append((canonical_line(event), event))
     conn.execute('BEGIN IMMEDIATE')
     try:
         row = conn.execute('SELECT cluster FROM installations WHERE name = ?', (installation,)).fetchone()
@@ -630,27 +698,30 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
             conn.execute('UPDATE installations SET last_seen = MAX(last_seen, ?), cluster = COALESCE(cluster, ?), '
                          'repository = COALESCE(?, repository), release = COALESCE(?, release) WHERE name = ?',
                          (collected_text, cluster, repository, release, installation))
-        new = []
+        new, revised = [], []
         for event_id in sorted(candidates):
-            line, event, recorded = candidates[event_id]
-            stored = conn.execute('SELECT canonical FROM events WHERE installation = ? AND id = ?',
-                                  (installation, event_id)).fetchone()
+            recorded, contents = candidates[event_id]
+            stored = conn.execute(
+                'SELECT COALESCE((SELECT r.canonical FROM revisions r WHERE r.installation = e.installation '
+                'AND r.id = e.id ORDER BY r.rowid DESC LIMIT 1), e.canonical) FROM events e '
+                'WHERE e.installation = ? AND e.id = ?', (installation, event_id)).fetchone()
             if stored is None:
-                new.append((line, event, recorded))
-            elif stored[0] == line:
-                counts['duplicates'] += 1
+                first = contents[0]
+                new.append((first[0], first[1], recorded))
+                later, _ = follow(first, contents[1:])
             else:
-                counts['conflicts'] += 1
-        counts['accepted'] = len(new)
+                later, _ = follow((stored[0], json.loads(stored[0])), contents)
+            revised += later
+        counts['accepted'], counts['revisions'] = len(new), len(revised)
         if counts['conflicts']:
             refusals['conflict'] = counts['conflicts']
         cursor = conn.execute(
             'INSERT INTO ingests (installation, source, format, sha256, bytes, release, repository, collected_at, '
-            'lines, skipped, accepted, duplicates, conflicts, refused, refusals, gap) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'lines, skipped, accepted, revisions, duplicates, conflicts, refused, refusals, gap) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (installation, source, fmt, sha256, size, release, repository, collected_text, counts['lines'],
-             counts['skipped'], counts['accepted'], counts['duplicates'], counts['conflicts'], counts['refused'],
-             json.dumps(refusals, sort_keys=True), int(gap)))
+             counts['skipped'], counts['accepted'], counts['revisions'], counts['duplicates'], counts['conflicts'],
+             counts['refused'], json.dumps(refusals, sort_keys=True), int(gap)))
         ingest_id = cursor.lastrowid
         for line, event, recorded in new:
             attributes = event.get('attributes')
@@ -663,6 +734,10 @@ def ingest(conn, installation, lines, *, source, fmt, sha256, size, now, max_fut
                  event['stage'], event.get('step'), event['kind'], event['work'], event.get('diagnostic'),
                  event.get('durationMs'), event.get('latencyMs'),
                  json.dumps(attributes, sort_keys=True) if attributes else None, lane_of(event), line, ingest_id))
+        for line, event in revised:
+            conn.execute('INSERT INTO revisions (installation, id, time, time_ns, canonical, ingest) '
+                         'VALUES (?, ?, ?, ?, ?, ?)',
+                         (installation, event['id'], event['time'], time_ns(event['time']), line, ingest_id))
         conn.execute('COMMIT')
     except BaseException:
         conn.execute('ROLLBACK')
@@ -698,21 +773,43 @@ def replay(lines, read_at, flow_console=None, timeout=900, max_output=256 << 20)
         argv = command + ['-fixture', path, '-fixture-documents']
         if read_at:
             argv += ['-fixture-now', read_at]
-        try:
-            result = subprocess.run(argv, cwd=cwd, env=_replay_env(), stdin=subprocess.DEVNULL, capture_output=True,
-                                    timeout=timeout, check=False)
-        except FileNotFoundError:
-            raise Refusal('replay-unavailable', 'flow console replay command not found (Go toolchain or '
-                                                '--flow-console)') from None
-        except subprocess.TimeoutExpired:
-            raise Refusal('replay-timeout') from None
-    if result.returncode != 0:
-        tail = result.stderr.decode('utf-8', 'replace').strip().splitlines()[-1:] or ['']
+        stdout_path, stderr_path = os.path.join(directory, 'stdout'), os.path.join(directory, 'stderr')
+        with open(stdout_path, 'xb') as out, open(stderr_path, 'xb') as err:
+            try:
+                process = subprocess.Popen(argv, cwd=cwd, env=_replay_env(), stdin=subprocess.DEVNULL, stdout=out,
+                                           stderr=err)
+            except FileNotFoundError:
+                raise Refusal('replay-unavailable', 'flow console replay command not found (Go toolchain or '
+                                                    '--flow-console)') from None
+            # Both outputs go to private files whose size is watched while the
+            # replay runs, so neither can grow past the bound.
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    try:
+                        process.wait(0.05)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if os.path.getsize(stdout_path) > max_output or os.path.getsize(stderr_path) > max_output:
+                        raise Refusal('replay-output-too-large')
+                    if time.monotonic() > deadline:
+                        raise Refusal('replay-timeout')
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        if os.path.getsize(stdout_path) > max_output or os.path.getsize(stderr_path) > max_output:
+            raise Refusal('replay-output-too-large')
+        with open(stdout_path, 'rb') as out:
+            stdout = out.read()
+        with open(stderr_path, 'rb') as err:
+            stderr = err.read()
+    if process.returncode != 0:
+        tail = stderr.decode('utf-8', 'replace').strip().splitlines()[-1:] or ['']
         raise Refusal('replay-failed', tail[0][:200])
-    if len(result.stdout) > max_output:
-        raise Refusal('replay-output-too-large')
     try:
-        documents = strict_json(result.stdout.decode('utf-8'))
+        documents = strict_json(stdout.decode('utf-8'))
     except (_LineRefused, ValueError, RecursionError):
         raise Refusal('replay-malformed') from None
     if not isinstance(documents, dict) or set(documents) != {'factory', 'work'}:
@@ -728,7 +825,7 @@ def replay(lines, read_at, flow_console=None, timeout=900, max_output=256 << 20)
                       % (len(flows), factory['yield'].get('flows')))
     if not isinstance(work, dict) or not isinstance(work.get('lanes', {}), dict):
         raise Refusal('replay-malformed')
-    return documents, hashlib.sha256(result.stdout).hexdigest()
+    return documents, hashlib.sha256(stdout).hexdigest()
 
 
 def chunks(by_lane):
@@ -770,8 +867,30 @@ def _flow_row(installation, flow, work_lanes, release):
             tokens_out, release, json.dumps(flow, sort_keys=True, separators=(',', ':')))
 
 
-def materialize(conn, installation=None, flow_console=None, timeout=900):
-    """Replace each installation's flows with the console's classification of its archived events."""
+# The current content of each archived event: its newest revision, else
+# the first content stored.
+_CURRENT = ('SELECT e.lane, COALESCE(r.canonical, e.canonical), COALESCE(r.time, e.time), '
+            'COALESCE(r.time_ns, e.time_ns), e.id FROM events e LEFT JOIN revisions r ON r.rowid = '
+            '(SELECT MAX(x.rowid) FROM revisions x WHERE x.installation = e.installation AND x.id = e.id) '
+            'WHERE e.installation = ? ORDER BY e.id')
+
+
+def _state(conn, installation):
+    """What an installation's flows derive from: events, newest event row, revisions, newest revision row."""
+    events = conn.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM events WHERE installation = ?',
+                          (installation,)).fetchone()
+    revisions = conn.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM revisions WHERE installation = ?',
+                             (installation,)).fetchone()
+    return tuple(events) + tuple(revisions)
+
+
+def materialize(conn, installation=None, flow_console=None, timeout=900, keep_going=False):
+    """Replace each installation's flows with the console's classification of its archived events.
+
+    Each installation is its own transaction. With keep_going, a refused
+    installation is reported in the summary (its previous flows stay) and
+    the others continue; otherwise the refusal is raised.
+    """
     names = [row[0] for row in conn.execute('SELECT name FROM installations ORDER BY name')]
     if installation is not None:
         if installation not in names:
@@ -779,55 +898,61 @@ def materialize(conn, installation=None, flow_console=None, timeout=900):
         names = [installation]
     summary = []
     for name in names:
-        rows = conn.execute('SELECT lane, canonical, time, time_ns, rowid FROM events WHERE installation = ? '
-                            'ORDER BY id', (name,)).fetchall()
-        by_lane = {}
-        newest_ns, read_at, newest_row = -1, None, 0
-        for lane, line, when, ns, rowid in rows:
-            by_lane.setdefault(lane, []).append(line)
-            if ns > newest_ns:
-                newest_ns, read_at = ns, when
-            newest_row = max(newest_row, rowid)
-        flows, seen, digest, replays = [], set(), hashlib.sha256(), 0
-        work_lanes = {}
-        for lanes in chunks(by_lane):
-            window = [line for lane in lanes for line in by_lane[lane]]
-            documents, sha = replay(window, read_at, flow_console, timeout)
-            replays += 1
-            digest.update(sha.encode())
-            allowed = set(lanes)
-            for flow in documents['factory']['flows']:
-                lane = flow.get('lane') if isinstance(flow, dict) else None
-                if lane not in allowed or lane in seen:
-                    raise Refusal('replay-lanes', 'a replayed flow lane does not match the exported lanes')
-                for key in ('outcome', 'category', 'station', 'first', 'last'):
-                    if not isinstance(flow.get(key), str):
-                        raise Refusal('replay-malformed')
-                seen.add(lane)
-                flows.append(flow)
-            work_lanes.update(documents['work'].get('lanes') or {})
-        conn.execute('BEGIN IMMEDIATE')
         try:
-            current = conn.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM events WHERE installation = ?',
-                                   (name,)).fetchone()
-            if current != (len(rows), newest_row):
-                raise Refusal('materialize-raced', 'events were collected during the replay; run it again')
-            conn.execute('DELETE FROM flows WHERE installation = ?', (name,))
-            for flow in sorted(flows, key=lambda f: f['lane']):
-                decided = (flow.get('decided') or {}).get('id')
-                release = conn.execute('SELECT i.release FROM events e JOIN ingests i ON i.id = e.ingest '
-                                       'WHERE e.installation = ? AND e.id = ?', (name, decided)).fetchone()
-                conn.execute('INSERT INTO flows VALUES (%s)' % ', '.join(['?'] * 32),
-                             _flow_row(name, flow, work_lanes, release[0] if release else None))
-            conn.execute('INSERT OR REPLACE INTO materializations (installation, events, newest_row, replays, read_at, '
-                         'documents_sha256) VALUES (?, ?, ?, ?, ?, ?)',
-                         (name, len(rows), newest_row, replays, read_at, digest.hexdigest()))
-            conn.execute('COMMIT')
-        except BaseException:
-            conn.execute('ROLLBACK')
-            raise
-        summary.append({'installation': name, 'events': len(rows), 'flows': len(flows), 'replays': replays})
+            summary.append(_materialize_one(conn, name, flow_console, timeout))
+        except Refusal as refusal:
+            if not keep_going:
+                raise
+            summary.append({'installation': name, 'refused': refusal.reason})
     return summary
+
+
+def _materialize_one(conn, name, flow_console, timeout):
+    state = _state(conn, name)
+    by_lane = {}
+    newest_ns, read_at = -1, None
+    for lane, line, when, ns, _ in conn.execute(_CURRENT, (name,)):
+        by_lane.setdefault(lane, []).append(line)
+        if ns > newest_ns:
+            newest_ns, read_at = ns, when
+    flows, seen, digest, replays = [], set(), hashlib.sha256(), 0
+    work_lanes = {}
+    for lanes in chunks(by_lane):
+        window = [line for lane in lanes for line in by_lane[lane]]
+        documents, sha = replay(window, read_at, flow_console, timeout)
+        replays += 1
+        digest.update(sha.encode())
+        allowed = set(lanes)
+        for flow in documents['factory']['flows']:
+            lane = flow.get('lane') if isinstance(flow, dict) else None
+            if lane not in allowed or lane in seen:
+                raise Refusal('replay-lanes', 'a replayed flow lane does not match the exported lanes')
+            for key in ('outcome', 'category', 'station', 'first', 'last'):
+                if not isinstance(flow.get(key), str):
+                    raise Refusal('replay-malformed')
+            seen.add(lane)
+            flows.append(flow)
+        work_lanes.update(documents['work'].get('lanes') or {})
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        if _state(conn, name) != state:
+            raise Refusal('materialize-raced', 'events were collected during the replay; run it again')
+        conn.execute('DELETE FROM flows WHERE installation = ?', (name,))
+        for flow in sorted(flows, key=lambda f: f['lane']):
+            decided = (flow.get('decided') or {}).get('id')
+            release = conn.execute('SELECT i.release FROM events e JOIN ingests i ON i.id = e.ingest '
+                                   'WHERE e.installation = ? AND e.id = ?', (name, decided)).fetchone()
+            conn.execute('INSERT INTO flows VALUES (%s)' % ', '.join(['?'] * 32),
+                         _flow_row(name, flow, work_lanes, release[0] if release else None))
+        conn.execute('INSERT OR REPLACE INTO materializations (installation, events, newest_row, revisions, '
+                     'newest_revision, replays, read_at, documents_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                     (name,) + state + (replays, read_at, digest.hexdigest()))
+        conn.execute('COMMIT')
+    except BaseException:
+        conn.execute('ROLLBACK')
+        raise
+    return {'installation': name, 'events': state[0], 'revisions': state[2], 'flows': len(flows),
+            'replays': replays}
 
 
 # -------------------------------------------------------------------- report
@@ -856,13 +981,12 @@ def _yield(flows):
 
 
 def _stale(conn):
+    """Installations whose events or revisions changed since their last materialization."""
     out = []
-    for name, events, newest in conn.execute(
-            'SELECT i.name, COUNT(e.id), COALESCE(MAX(e.rowid), 0) FROM installations i '
-            'LEFT JOIN events e ON e.installation = i.name GROUP BY i.name ORDER BY i.name'):
-        row = conn.execute('SELECT events, newest_row FROM materializations WHERE installation = ?',
-                           (name,)).fetchone()
-        if row is None or tuple(row) != (events, newest):
+    for (name,) in conn.execute('SELECT name FROM installations ORDER BY name').fetchall():
+        row = conn.execute('SELECT events, newest_row, revisions, newest_revision FROM materializations '
+                           'WHERE installation = ?', (name,)).fetchone()
+        if row is None or tuple(row) != _state(conn, name):
             out.append(name)
     return out
 
@@ -875,14 +999,30 @@ def _example(f):
     return {'installation': f['installation'], 'lane': f['lane'], 'decided': f['decided_id']}
 
 
-def build_report(conn, examples=3, top=10):
-    """The cross-run report as a dict, a pure function of the database's contents."""
-    stale = _stale(conn)
-    if stale:
-        raise Refusal('report-stale', 'run materialize first for: ' + ', '.join(stale))
+# The label of flows whose deciding event was collected without a release;
+# it cannot be a release (VALUE_RE refuses parentheses).
+UNRECORDED = '(unrecorded)'
+
+
+def _release(value):
+    return UNRECORDED if value is None else value
+
+
+def build_report(conn, examples=3, top=10, exclude_stale=False):
+    """The cross-run report as a dict, a pure function of the database's contents.
+
+    It reads one snapshot of the archive. An installation whose events
+    changed since its last materialization refuses the report, or with
+    exclude_stale is left out and named.
+    """
+    conn.execute('BEGIN')
     conn.row_factory = sqlite3.Row
     try:
-        flows = [dict(r) for r in conn.execute('SELECT * FROM flows ORDER BY installation, lane')]
+        stale = _stale(conn)
+        if stale and not exclude_stale:
+            raise Refusal('report-stale', 'run materialize first for: ' + ', '.join(stale))
+        flows = [dict(r) for r in conn.execute('SELECT * FROM flows ORDER BY installation, lane')
+                 if r['installation'] not in stale]
         ingests = conn.execute('SELECT COUNT(*) AS n, COALESCE(SUM(refused), 0) AS refused, '
                                'COALESCE(SUM(conflicts), 0) AS conflicts, COALESCE(SUM(gap), 0) AS gaps FROM ingests'
                                ).fetchone()
@@ -896,20 +1036,24 @@ def build_report(conn, examples=3, top=10):
         release_order = [r[0] for r in conn.execute(
             'SELECT release FROM ingests WHERE release IS NOT NULL GROUP BY release ORDER BY MIN(id), release')]
         events = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+        revisions = conn.execute('SELECT COUNT(*) FROM revisions').fetchone()[0]
     finally:
         conn.row_factory = None
+        conn.execute('ROLLBACK')
     for f in flows:
         f['flow'] = json.loads(f['flow'])
     report = {'version': 'ai-sdlc.flow-archive-report/v1',
-              'archive': {'installations': len(installations), 'events': events, 'ingests': ingests['n'],
+              'archive': {'installations': len(installations), 'events': events, 'revisions': revisions,
+                          'excluded': stale, 'ingests': ingests['n'],
                           'refusedLines': ingests['refused'], 'conflicts': ingests['conflicts'],
                           'ingestsWithGap': ingests['gaps'], 'refusals': dict(sorted(refusals.items()))},
               'overall': _yield(flows)}
     report['installations'] = [dict(_yield([f for f in flows if f['installation'] == i['name']]),
-                                    installation=i['name'], events=i['events']) for i in installations]
-    releases = release_order + (['unrecorded'] if any(f['release'] is None for f in flows) else [])
-    by_release = {r: [f for f in flows if (f['release'] or 'unrecorded') == r] for r in releases}
-    report['releases'] = [dict(_yield(by_release[r]), release=r) for r in releases]
+                                    installation=i['name'], events=i['events']) for i in installations
+                               if i['name'] not in stale]
+    releases = release_order + ([None] if any(f['release'] is None for f in flows) else [])
+    by_release = {r: [f for f in flows if f['release'] == r] for r in releases}
+    report['releases'] = [dict(_yield(by_release[r]), release=_release(r)) for r in releases]
 
     # Stage lead times: consecutive reached milestones of each flow (the
     # console's progress bar), and the delivery lead time of merged flows.
@@ -947,7 +1091,7 @@ def build_report(conn, examples=3, top=10):
     def features(f):
         out = ['attempts=%s' % ('1' if f['attempts'] <= 1 else '>1'),
                'repaired=%s' % ('yes' if f['repaired'] else 'no'),
-               'installation=%s' % f['installation'], 'release=%s' % (f['release'] or 'unrecorded'),
+               'installation=%s' % f['installation'], 'release=%s' % _release(f['release']),
                'path=%s' % (f['path'] or '-')]
         if f['repository']:
             out.append('repository=%s' % f['repository'])
@@ -976,7 +1120,7 @@ def build_report(conn, examples=3, top=10):
     previous = None
     for r in releases:
         y = _yield(by_release[r])
-        row = {'release': r, 'terminal': y['terminal'], 'classes': {}}
+        row = {'release': _release(r), 'terminal': y['terminal'], 'classes': {}}
         for c in categories:
             n = sum(1 for f in by_release[r] if f['outcome'] == 'failed' and f['category'] == c)
             entry = {'count': n, 'rate': _rate(n, y['terminal'])}
@@ -1001,7 +1145,7 @@ def build_report(conn, examples=3, top=10):
         for c in categories:
             entry = last['classes'][c]
             if entry.get('delta') is not None and entry['delta'] > 0 and entry['count'] >= 1:
-                sample = sorted((f for f in by_release[last['release']] if f['outcome'] == 'failed'
+                sample = sorted((f for f in by_release[releases[-1]] if f['outcome'] == 'failed'
                                  and f['category'] == c), key=_decided_order)
                 candidates.append({'kind': 'release-regression', 'title': 'Check whether release %s regressed %s'
                                    % (last['release'], c),
@@ -1044,10 +1188,13 @@ def render_markdown(report):
            'classification (`/api/factory`), replayed per installation. Candidates are evidence for a person to '
            'triage; nothing here files an issue.', '', '## Archive', '']
     a = report['archive']
-    out += ['| Installations | Events | Ingests | Refused lines | Conflicts | Ingests with a gap |',
-            '|---|---|---|---|---|---|',
-            '| %d | %d | %d | %d | %d | %d |' % (a['installations'], a['events'], a['ingests'], a['refusedLines'],
-                                                a['conflicts'], a['ingestsWithGap']), '']
+    out += ['| Installations | Events | Revisions | Ingests | Refused lines | Conflicts | Ingests with a gap |',
+            '|---|---|---|---|---|---|---|',
+            '| %d | %d | %d | %d | %d | %d | %d |' % (a['installations'], a['events'], a['revisions'], a['ingests'],
+                                                     a['refusedLines'], a['conflicts'], a['ingestsWithGap']), '']
+    if a['excluded']:
+        out += ['Left out, not materialized since their last collection: ' +
+                ', '.join('`%s`' % name for name in a['excluded']) + '.', '']
     if a['refusals']:
         out += ['Refused by reason: ' + ', '.join('`%s` %d' % kv for kv in a['refusals'].items()) + '.', '']
 
@@ -1138,8 +1285,8 @@ def write_output(text, output):
 def export(conn, installation):
     if conn.execute('SELECT 1 FROM installations WHERE name = ?', (installation,)).fetchone() is None:
         raise Refusal('installation-unknown')
-    return ''.join(row[0] + '\n' for row in conn.execute(
-        'SELECT canonical FROM events WHERE installation = ? ORDER BY time_ns, id', (installation,)))
+    rows = sorted((ns, event_id, line) for _, line, _, ns, event_id in conn.execute(_CURRENT, (installation,)))
+    return ''.join(line + '\n' for _, _, line in rows)
 
 
 # ----------------------------------------------------------------------- cli
@@ -1179,6 +1326,8 @@ def main(argv=None):
     r = sub.add_parser('report', help='write the cross-run report')
     r.add_argument('--format', choices=['markdown', 'json'], default='markdown')
     r.add_argument('--output', help='file to write (default standard output)')
+    r.add_argument('--exclude-stale', action='store_true',
+                   help='leave out (and name) installations not materialized since their last collection')
     e = sub.add_parser('export', help="write an installation's archived events as JSON lines")
     e.add_argument('--installation', required=True)
     e.add_argument('--output')
@@ -1216,22 +1365,29 @@ def main(argv=None):
         elif args.command == 'materialize':
             conn = open_db(args.db, create=False)
             try:
-                summary = materialize(conn, args.installation, args.flow_console, args.timeout)
+                # Every installation is tried; one that is refused keeps its
+                # previous flows and makes the command exit 1.
+                summary = materialize(conn, args.installation, args.flow_console, args.timeout,
+                                      keep_going=args.installation is None)
             finally:
                 conn.close()
             for row in summary:
                 print(json.dumps(row, sort_keys=True))
+            refused = [row for row in summary if 'refused' in row]
+            if refused:
+                raise Refusal(refused[0]['refused'], '%d installation(s) not materialized: %s'
+                              % (len(refused), ', '.join(row['installation'] for row in refused)))
         elif args.command == 'report':
-            conn = open_db(args.db, create=False)
+            conn = open_db(args.db, create=False, readonly=True)
             try:
-                report = build_report(conn)
+                report = build_report(conn, exclude_stale=args.exclude_stale)
             finally:
                 conn.close()
             text = (json.dumps(report, indent=2, sort_keys=True) + '\n' if args.format == 'json'
                     else render_markdown(report))
             write_output(text, args.output)
         else:
-            conn = open_db(args.db, create=False)
+            conn = open_db(args.db, create=False, readonly=True)
             try:
                 text = export(conn, args.installation)
             finally:

@@ -25,14 +25,15 @@ The archive is one SQLite file with these tables:
 | Table | Contents |
 |---|---|
 | `installations` | Label, opaque cluster label, target repository, release, first and last collection |
-| `ingests` | One row per collection: source kind (`file`, `stdin` or `url`), format, SHA-256 and size of the input, release, time, and line counts (skipped, accepted, duplicates, conflicts, refused by reason, snapshot gap) |
+| `ingests` | One row per collection: source kind (`file`, `stdin` or `url`), format, SHA-256 and size of the input, release, time, and line counts (skipped, accepted, revisions, duplicates, conflicts, refused by reason, snapshot gap) |
+| `revisions` | Later contents of an event that the console revises in place under the same id (see below), each with the ingest that collected it |
 | `events` | Every contract field of each event, keyed by (installation, event id), in its v3 form, with the version it was recorded in and the ingest that first stored it |
 | `flows` | One row per flow, derived by `materialize`: outcome, category, station, cause, trigger, attempts, repaired and first pass, path, deciding event, first and last time, lead time, no-change cause, model calls, generative and automated time, self-reported tokens, release, and the console's full flow object |
-| `materializations` | What each installation's flows were derived from: event count, newest row, replays, read time, SHA-256 of the documents |
+| `materializations` | What each installation's flows were derived from: event and revision counts and newest rows, replays, read time, SHA-256 of the documents |
 
-`events` and `ingests` are append-only. SQLite triggers refuse `UPDATE` and
-`DELETE` on both tables. `flows` is derived data and is rebuilt per
-installation.
+`events`, `revisions` and `ingests` are append-only. SQLite triggers refuse
+`UPDATE` and `DELETE` on all three. `flows` is derived data and is rebuilt
+per installation.
 
 Events carry no source code, prompts, model output, issue text or
 credentials, because the event contract forbids them. The archive adds only
@@ -67,8 +68,17 @@ python3 tools/flow_archive.py --db ~/flow-archive/archive.db collect \
 Collection is idempotent:
 
 - an event already stored is a counted duplicate, and nothing changes;
-- a different event under a stored id is refused as a `conflict`, and the
-  stored event is kept;
+- a new content of an event that the console itself revises under the same
+  id is a counted revision, appended without changing the stored content.
+  The console revises an intake hold it refreshes (`intake/held`), a
+  stranded publication whose reason changed (`merge/stranded`), and a
+  verification or review stop verdict that a complete read revises after a
+  partial one (verification `verdict` failed or stopped-safely, review
+  `verdict` failed). The identity fields (component, repository, issue, work
+  item, attempt, stage, step) must not change. `materialize` and `export`
+  use the newest content;
+- any other different event under a stored id is refused as a `conflict`,
+  and the stored event is kept;
 - every refused line is counted by reason in the ingest record and in the
   command's JSON summary, never silently dropped.
 
@@ -82,10 +92,11 @@ stores nothing from that input, and running it again ingests the whole input.
 | `oversized-line` | Longer than 4,095 bytes (`flowevent.MaxLineBytes` with its newline) |
 | `encoding`, `malformed`, `not-object`, `duplicate-key` | Not UTF-8, not one JSON object, or a key that appears twice |
 | `unknown-field` | A field outside the contract; keys are matched exactly, including their case |
-| `version`, `id`, `time`, `stage`, `component`, `kind`, `work` | Outside the contract. This includes a stage the line's version does not have, a component that does not own the stage, and a work class other than the one `flowevent.Classify` gives |
+| `version`, `id`, `time`, `stage`, `component`, `kind`, `work` | Outside the contract. This includes a stage the line's version does not have, a component that does not own the stage, a work class other than the one `flowevent.Classify` gives, and a time whose UTC form falls before 2000 (the archive replays the UTC form, which `flowevent.Decode` checks again) |
 | `repository`, `issue`, `work-item`, `no-lane`, `attempt`, `step`, `diagnostic`, `duration`, `latency` | Outside the contract's patterns and ranges, including `null`, an empty string or zero where the schema requires a value |
 | `attributes`, `attribute-key`, `attribute-value` | More than eight attributes, a key the line's version does not have, or a value that is not a short name |
 | `future-time` | More than `--max-future-skew` seconds (default 3600) after the collection time |
+| `time-range` | Later than 2262, which a 64-bit nanosecond time cannot hold |
 | `conflict` | A different event under an id this installation already stores |
 
 The rules combine the [schema](../../spec/flow-event.schema.json) and
@@ -153,8 +164,10 @@ console serves for the same fixture.
 By default the replay runs `go run ./components/flow-console/cmd` from this
 checkout, which needs the Go toolchain. `--flow-console PATH` uses a binary
 you have already built, for example with
-`go build -o ~/bin/flow-console ./components/flow-console/cmd`, written
-outside the repository.
+`(cd runtime/k8s && go build -o ~/bin/flow-console ./components/flow-console/cmd)`,
+written outside the repository. Both outputs of the replay are written to
+private files whose size is bounded while it runs (256 MiB), and
+`--timeout` (default 900 s) bounds each replay.
 
 An installation larger than one console window (50,000 events or 1,000 flows)
 is replayed in lane-disjoint chunks, all read at the same time. The replay's
@@ -164,7 +177,9 @@ output is checked:
 - a truncated flow list refuses;
 - a malformed document refuses.
 
-In each case the previous flows are kept.
+In each case the previous flows are kept. Each installation is its own
+transaction: without `--installation`, a refused installation is reported
+in the summary and the others still materialize, and the command exits 1.
 
 ## Report
 
@@ -199,9 +214,14 @@ The report covers every installation and release:
   person's decision.
 
 The report is a pure function of the database: the same file gives the same
-bytes, and it contains no generation time. It refuses (`report-stale`) while
-any installation has events that the last `materialize` did not cover. The
-output file is written to a temporary file and renamed, with mode 0600.
+bytes, and it contains no generation time. It reads one snapshot of the
+archive, so a collection running at the same time waits for it. It refuses
+(`report-stale`) while any installation has events or revisions that the
+last `materialize` did not cover. `--exclude-stale` leaves those
+installations out instead and names them in the report. Flows whose deciding
+event was collected without a release are grouped as `(unrecorded)`, a label
+no release can have. The output file is written to a temporary file and
+renamed, with mode 0600.
 
 ## Export
 
@@ -224,10 +244,11 @@ cases:
 - the file has any group or other permission bit;
 - the parent directory is world-writable.
 
-`materialize`, `report` and `export` never create or change the schema: a
-file that is not a flow archive is refused (`database-schema`), and `report`
-and `export` leave the file's bytes unchanged, so they can run on a backup
-copy.
+`materialize`, `report` and `export` never create or change the schema or
+the journal mode. A file that is not a flow archive is refused
+(`database-schema`) through a read-only check, before any setting is made.
+`report` and `export` open the archive read-only, so they can run on a
+backup copy.
 
 Keep the archive in a private directory, for example `~/flow-archive`.
 

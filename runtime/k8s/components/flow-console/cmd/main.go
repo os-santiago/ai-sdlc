@@ -123,7 +123,7 @@ func run() error {
 				return errors.New("invalid -fixture-now: use an RFC 3339 time")
 			}
 		}
-		return writeDocuments(os.Stdout, events, at, *stale, *outer)
+		return writeDocuments(os.Stdout, events, at, *stale, *outer, *production)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -222,7 +222,7 @@ type Documents struct {
 // and writes what the console's own HTTP handler answers at /api/factory and
 // /api/work, so an offline consumer (tools/flow_archive.py) classifies flows
 // with the console's canonical code instead of a copy of it.
-func writeDocuments(w io.Writer, events []flowevent.Event, at time.Time, staleWait time.Duration, outer bool) error {
+func writeDocuments(w io.Writer, events []flowevent.Event, at time.Time, staleWait time.Duration, outer bool, productionURL string) error {
 	if at.IsZero() {
 		for _, e := range events {
 			if e.Time.After(at) {
@@ -238,7 +238,7 @@ func writeDocuments(w io.Writer, events []flowevent.Event, at time.Time, staleWa
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	flowconsole.Fixture{Hub: hub, Events: events}.Run(ctx, at)
-	handler := (&flowconsole.Server{Hub: hub, Ready: func() bool { return true }, StaleWait: staleWait, OuterLoop: outer}).Handler()
+	handler := (&flowconsole.Server{Hub: hub, Ready: func() bool { return true }, StaleWait: staleWait, OuterLoop: outer, ProductionURL: productionURL}).Handler()
 	var out Documents
 	for _, target := range []struct {
 		path string

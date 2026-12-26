@@ -70,7 +70,7 @@ func served(t *testing.T, events []flowevent.Event, start time.Time, path string
 func documents(t *testing.T, events []flowevent.Event, at time.Time) Documents {
 	t.Helper()
 	var out bytes.Buffer
-	if err := writeDocuments(&out, events, at, 10*time.Minute, false); err != nil {
+	if err := writeDocuments(&out, events, at, 10*time.Minute, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	var docs Documents
@@ -142,5 +142,26 @@ func TestFixtureDocumentsOfNoEvents(t *testing.T) {
 	}
 	if factory.Yield.Flows != 0 || !factory.Window.Now.Equal(time.Unix(0, 0)) || len(docs.Work) == 0 {
 		t.Fatalf("empty documents %s %s", docs.Factory, docs.Work)
+	}
+}
+
+// The console's options reach the documents as they reach /api/factory:
+// the outer loop and the production address.
+func TestFixtureDocumentsCarryTheConsoleOptions(t *testing.T) {
+	events := loadFixture(t, "../fixtures/delivery-outer-loop.jsonl")
+	var out bytes.Buffer
+	if err := writeDocuments(&out, events, time.Time{}, 10*time.Minute, true, "https://app.example.test/"); err != nil {
+		t.Fatal(err)
+	}
+	var docs Documents
+	if err := json.Unmarshal(out.Bytes(), &docs); err != nil {
+		t.Fatal(err)
+	}
+	var factory flowconsole.FactoryDocument
+	if err := json.Unmarshal(docs.Factory, &factory); err != nil {
+		t.Fatal(err)
+	}
+	if !factory.OuterLoop || factory.ProductionURL != "https://app.example.test/" {
+		t.Fatalf("outer loop %v, production URL %q", factory.OuterLoop, factory.ProductionURL)
 	}
 }
