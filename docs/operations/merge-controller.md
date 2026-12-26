@@ -569,7 +569,7 @@ Its operations, each run as the maintenance identity:
 printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","source":"owner/parked","target":"owner/name"}' | migrator register-connect-plan
 printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>"}' | migrator inspect-connect-plan
 printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>"}' | migrator abort-connect-plan
-printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","frozenPolicyJSON":"...","policyJSON":"...","intakeConfigJSON":"..."}' | migrator connect-repository
+printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","frozenPolicyJSON":"...","policyJSON":"...","intakeConfigJSON":"...","manifestSHA256":"<64 hex>"}' | migrator connect-repository
 printf '%s' '{"policyJSON":"..."}' | migrator policy-revision
 printf '%s' '{"policyJSON":"...","intakeConfigJSON":"..."}' | migrator binding-digests
 ```
@@ -585,7 +585,9 @@ printf '%s' '{"policyJSON":"...","intakeConfigJSON":"..."}' | migrator binding-d
   moves it to `connected` (`ai-sdlc.repository-connect/v1`, naming the
   connection id, both policy revisions, the digests and `recovered` for a
   retry of a recorded plan). It refuses `: not-frozen-variant` unless the two
-  policies are one policy frozen and unfrozen;
+  policies are one policy frozen and unfrozen. `manifestSHA256` is the
+  reviewed project manifest's digest (what an allowlist entry pins), not the
+  compiled project digest the policy binds;
 - `policy-revision` returns Go's revision of a policy (no database);
 - `binding-digests` returns Go's policy revision and intake digest
   (`ai-sdlc.binding-digests/v1`, no database): the values a connection row

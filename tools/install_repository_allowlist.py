@@ -156,6 +156,15 @@ def plan(adapter, action, target=None, manifest_path=None, grant_delivery=False,
         if target == served.lower():
             raise rotation.Refused('The installation serves ' + target + '; rotate it away before removing it from the '
                                    'allowlist')
+        # A running or interrupted repository connect to it (#1757 S7c):
+        # the store would refuse its record as revoked mid-way; finish,
+        # roll back or clear it first.
+        marker = rotation.connect_marker(rotation.read_resource(adapter, 'configmap', rotation.AUTHORITY) or {})
+        intent = rotation.read_intent(adapter.state)
+        if (marker is not None and marker[1].lower() == target) or (
+                intent is not None and rotation.connecting(intent) and intent['plan']['target'].lower() == target):
+            raise rotation.Refused('A repository connect to ' + target + ' is running or interrupted; finish, roll '
+                                   'back or clear it before removing it from the allowlist')
         entry = found
         entries = [item for item in entries if item is not found]
         actor = account_actor(adapter, uid, served, served)
