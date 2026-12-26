@@ -435,6 +435,10 @@ class StorageTests(Archive):
         out = os.path.join(self.directory, 'report.md')
         self.assertEqual(fa.main(['--db', self.path, 'report', '--output', out]), 0)
         self.assertEqual(Path(self.path).read_bytes(), before)
+        exported = os.path.join(self.directory, 'window.jsonl')
+        self.assertEqual(fa.main(['--db', self.path, 'export', '--installation', 'one', '--output', exported]), 0)
+        self.assertEqual(Path(exported).read_bytes(), line(dict(BASE, version=fa.V3)) + b'\n')
+        self.assertEqual(Path(self.path).read_bytes(), before)
         self.conn = fa.open_db(self.path, create=False)
 
     def test_events_and_ingests_are_append_only(self):
