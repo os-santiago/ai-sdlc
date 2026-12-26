@@ -1,0 +1,23 @@
+{
+  "version": "ai-sdlc.vendored-schemas/v1",
+  "schemas": [
+    {"file": "csaf_json_schema.json", "id": "https://docs.oasis-open.org/csaf/csaf/v2.0/csaf_json_schema.json",
+     "upstream": "https://docs.oasis-open.org/csaf/csaf/v2.0/os/schemas/csaf_json_schema.json",
+     "sha256": "29c114b35b0a30831f1674f2ab8b3ed9b2890cfeaa63b924ac6ed9d70ef44262"},
+    {"file": "provider_json_schema.json", "id": "https://docs.oasis-open.org/csaf/csaf/v2.0/provider_json_schema.json",
+     "upstream": "https://docs.oasis-open.org/csaf/csaf/v2.0/os/schemas/provider_json_schema.json",
+     "sha256": "0270d0cfadf5202ff83a63502012a407e0e8ec3194a07296f13641c9f5630aba"},
+    {"file": "cvss-v2.0.json", "id": "https://www.first.org/cvss/cvss-v2.0.json",
+     "upstream": "https://www.first.org/cvss/cvss-v2.0.json",
+     "sha256": "cd1a7c0815b7a47dc12fb7dded10622b96d562841f7bc6d2d8765c5d937a28f2"},
+    {"file": "cvss-v3.0.json", "id": "https://www.first.org/cvss/cvss-v3.0.json",
+     "upstream": "https://www.first.org/cvss/cvss-v3.0.json",
+     "sha256": "b2b587e5dfa6d9a4be89e25cb593df04f14e7ffbe8fe5b167ceee17b6097d919"},
+    {"file": "cvss-v3.1.json", "id": "https://www.first.org/cvss/cvss-v3.1.json",
+     "upstream": "https://www.first.org/cvss/cvss-v3.1.json",
+     "sha256": "77ff3df106e4588e2bb5c9cf0237f962c62d35c5002443c4bf7cc7ca16ee171f"},
+    {"file": "osv-schema-v1.6.0.json", "id": "https://raw.githubusercontent.com/ossf/osv-schema/v1.6.0/validation/schema.json",
+     "upstream": "https://raw.githubusercontent.com/ossf/osv-schema/v1.6.0/validation/schema.json",
+     "sha256": "b30f59611f61a5c233dc5666379b683eeca6bb42e8c5acba172415d445f4f86e"}
+  ]
+}
