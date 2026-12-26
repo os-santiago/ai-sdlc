@@ -27,6 +27,14 @@ func concurrentLanes() bool { return os.Getenv("AI_SDLC_INTAKE_CONCURRENT_LANES"
 // repository-tests verification and no maven-build-test tool.
 func repositoryReadiness() bool { return os.Getenv("AI_SDLC_INTAKE_REPOSITORY_READINESS") != "off" }
 
+// dependencyDispositions reports whether the dependency disposition gate is
+// on (issue #1732 stage 3, docs/architecture/vulnerability-intake.md). It is
+// off by default; the chart sets "true" only with generator tools on, since
+// the worker runs the disposition PipelineRun under that grant.
+func dependencyDispositions() bool {
+	return os.Getenv("AI_SDLC_INTAKE_DEPENDENCY_DISPOSITIONS") == "true"
+}
+
 // holdLines are the bounded log lines of a scan's repository lane holds: one
 // line per hold that began in this scan (a renewed hold is not logged again),
 // one per held issue recorded for admission only and one per hold released
@@ -37,6 +45,10 @@ func holdLines(result intake.ScanResult) []string {
 	var lines []string
 	for _, h := range result.Holds {
 		if !h.Fresh {
+			continue
+		}
+		if h.Reason == store.LaneHoldDispositionPending || h.Reason == store.LaneHoldNotAffected {
+			lines = append(lines, fmt.Sprintf("intake held issue #%d: %s (base revision %s)", h.Issue, h.Reason, h.Base))
 			continue
 		}
 		if h.Reason == store.LaneHoldNotReady {
@@ -62,6 +74,19 @@ func holdLines(result intake.ScanResult) []string {
 	}
 	if result.ReadinessUnavailable > 0 {
 		lines = append(lines, fmt.Sprintf("warning: intake repository readiness gate unavailable; recorded %d issue transitions without it", result.ReadinessUnavailable))
+	}
+	for _, d := range result.Dispositions {
+		if d.Reason == store.DispositionNotAffected {
+			lines = append(lines, fmt.Sprintf("intake ended issue #%d at intake: dependency disposition not affected; no execution request is created", d.Issue))
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("intake released issue #%d to generation: dependency disposition %s", d.Issue, d.Reason))
+	}
+	if result.DispositionUnavailable > 0 {
+		lines = append(lines, fmt.Sprintf("warning: intake dependency disposition gate unavailable; recorded %d issue transitions without it", result.DispositionUnavailable))
+	}
+	if result.DispositionsSuperseded > 0 {
+		lines = append(lines, fmt.Sprintf("intake superseded %d open dependency dispositions whose issue is no longer eligible", result.DispositionsSuperseded))
 	}
 	if result.HoldReleaseFailed {
 		lines = append(lines, "warning: intake could not release repository lane holds it no longer renews; the next complete scan retries")
@@ -142,6 +167,10 @@ func main() {
 			log.Print("intake records concurrent lanes: one lane per repository is off")
 		}
 		gate := repositoryReadiness()
+		dispositions := dependencyDispositions()
+		if dispositions {
+			log.Print("intake dependency disposition gate is on")
+		}
 		if !gate {
 			log.Print("intake repository readiness gate is off")
 		}
@@ -162,7 +191,10 @@ func main() {
 				log.Print("intake credential unavailable")
 				return
 			}
-			poller := intake.Poller{DB: component.DB, Config: config, Source: client, Authority: component.Authority, ConcurrentLanes: concurrent, Readiness: gate}
+			// DispositionRequested (the authorization reads) is wired by
+			// #1732 stage 2b; until then the gate requests no disposition,
+			// keeps terminal ones and releases open ones.
+			poller := intake.Poller{DB: component.DB, Config: config, Source: client, Authority: component.Authority, ConcurrentLanes: concurrent, Readiness: gate, Dispositions: dispositions}
 			// A failed request is retried at the next refresh even while
 			// the repository is quiet; the request is bounded so a blocked
 			// journal or forge never delays the scan.
@@ -199,6 +231,9 @@ func main() {
 			}
 			// A failed hold release leaves the count unknown: the gauge
 			// keeps its previous value and the failure is counted.
+			if result.DispositionSweepFailed && dispositions {
+				log.Print("warning: intake could not supersede open dependency dispositions it no longer observes; the next complete scan retries")
+			}
 			if result.HoldReleaseFailed {
 				metrics.IntakeHoldReleaseFailed()
 			} else {
