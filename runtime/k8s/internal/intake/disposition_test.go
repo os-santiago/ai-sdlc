@@ -49,7 +49,8 @@ func TestDispositionDecisionTable(t *testing.T) {
 		{"decided row, gate off", dispositionInput{Found: true, Row: row(store.DispositionDecided, store.VerdictNotAffected), Applies: false, Now: t0}, dispositionRelease, store.ReleaseDisabled},
 		{"open row, policy changed", dispositionInput{Found: true, Row: row(store.DispositionRunning, ""), Applies: true, Authority: strings.Repeat("b", 64), Now: t0}, dispositionRelease, store.ReleasePolicyChanged},
 		{"terminal, gate on", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: true, Now: t0}, dispositionHoldTerminal, ""},
-		{"terminal, gate off", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: false, Now: t0.Add(48 * time.Hour)}, dispositionHoldTerminal, ""},
+		{"terminal, gate off", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: false, Now: t0.Add(48 * time.Hour)}, dispositionPass, ""},
+		{"terminal, not authorized", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: false, Now: t0}, dispositionPass, ""},
 		{"terminal, policy changed", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: true, Authority: strings.Repeat("b", 64), Now: t0}, dispositionHoldTerminal, ""},
 		{"to generation", dispositionInput{Found: true, Row: row(store.DispositionToGeneration, ""), Applies: true, Now: t0}, dispositionPass, ""},
 		{"unknown state", dispositionInput{Found: true, Row: row("bogus", ""), Applies: true, Now: t0}, dispositionPass, ""},
@@ -112,12 +113,36 @@ func (f laneFixture) disposition(t *testing.T, issue int) (state, verdict, relea
 	return
 }
 
-// workerDecides writes the worker's verdict on the issue's open row.
+// workerDecides writes the worker's verdict on the issue's pending row the
+// way the worker does: a claim under a live lease, then the decision under
+// it (both through migration 0102's transition trigger).
 func (f laneFixture) workerDecides(t *testing.T, issue int, verdict, reason string) {
 	t.Helper()
-	f.exec(t, `UPDATE dependency_dispositions SET state='decided',verdict=$3,reason=$4,nonce='0123456789abcdef',started_at=clock_timestamp(),decided_at=clock_timestamp(),
- pipeline_run='ai-sdlc-disposition-fixture',summary='{"outcome":"x"}' WHERE repository=$1 AND issue_number=$2 AND state IN ('pending','running')`,
+	f.exec(t, `UPDATE dependency_dispositions SET state='running',nonce='0123456789abcdef',started_at=clock_timestamp(),lease_token='00000000-0000-0000-0000-000000000000',
+ lease_until=LEAST(expires_at,clock_timestamp()+interval '10 minutes') WHERE repository=$1 AND issue_number=$2 AND state='pending'`, f.poller.Config.Repository, issue)
+	f.exec(t, `UPDATE dependency_dispositions SET state='decided',verdict=$3,reason=$4,decided_at=clock_timestamp(),lease_token=NULL,lease_until=NULL,
+ pipeline_run='ai-sdlc-disposition-fixture',summary='{"outcome":"x"}' WHERE repository=$1 AND issue_number=$2 AND state='running'`,
 		f.poller.Config.Repository, issue, verdict, reason)
+}
+
+// seedPast writes a state no component can reach in a test's time (a bound or
+// a lease already past) with triggers off: the transition trigger refuses
+// a moved deadline or a lapsed claim, by design.
+func (f laneFixture) seedPast(t *testing.T, statement string) {
+	t.Helper()
+	tx, err := f.admin.Pool.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`SET LOCAL session_replication_role = replica`); err == nil {
+		if _, err = tx.Exec(statement); err == nil {
+			err = tx.Commit()
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (f laneFixture) feedbackIntents(t *testing.T, issue int) int {
@@ -272,7 +297,7 @@ func TestDispositionExpiryAndLapsedLeaseRelease(t *testing.T) {
 		f.scan(t)
 		f.decide(t, 330, "accepted")
 		f.scan(t)
-		f.exec(t, lapse)
+		f.seedPast(t, lapse)
 		released := f.scan(t)
 		if released.Recorded != 1 || len(released.Dispositions) != 1 || released.Dispositions[0].Reason != store.ReleaseDispositionExpired {
 			t.Fatalf("%+v", released)
@@ -284,8 +309,10 @@ func TestDispositionExpiryAndLapsedLeaseRelease(t *testing.T) {
 }
 
 // Turning the gate off releases open rows (disabled) with the recorded
-// revision and leaves terminal rows terminal: the not-affected issue stays
-// held. A policy change does the same with policy-changed.
+// revision and leaves terminal rows terminal: the not-affected row keeps
+// its state, and its issue, no longer under the gate, is released from the
+// terminal hold and recorded. A policy change releases open rows with
+// policy-changed.
 func TestDispositionGateOffAndPolicyChangeReleaseOnlyOpenRows(t *testing.T) {
 	f := dispositionSetup(t, 340, 341)
 	f.advisory(340)
@@ -298,14 +325,16 @@ func TestDispositionGateOffAndPolicyChangeReleaseOnlyOpenRows(t *testing.T) {
 	f.scan(t)
 	f.poller.Dispositions = false
 	off := f.scan(t)
-	if off.Recorded != 1 || len(off.Dispositions) != 1 || off.Dispositions[0] != (DispositionRelease{Issue: 341, Reason: store.ReleaseDisabled}) {
+	if off.Recorded != 1 || len(off.Holds) != 1 || off.Holds[0] != (Hold{Issue: 341, Blocker: 340, Reason: store.LaneHoldReason, Fresh: true}) ||
+		len(off.Dispositions) != 1 || off.Dispositions[0] != (DispositionRelease{Issue: 341, Reason: store.ReleaseDisabled}) {
 		t.Fatalf("gate off %+v", off)
 	}
-	if state, _, _, _ := f.disposition(t, 340); state != store.DispositionNotAffected {
-		t.Fatal("a terminal row changed with the gate off", state)
+	if state, _, _, _ := f.disposition(t, 340); state != store.DispositionNotAffected || f.feedbackIntents(t, 340) != 1 {
+		t.Fatal("a terminal row or its intent changed with the gate off", state)
 	}
-	if reason, _, _ := f.readinessHold(t, 340); reason != store.LaneHoldNotAffected || f.recorded(t, 341) != f.lanes.main {
-		t.Fatal("terminal hold not kept, or the open row's issue not recorded", reason)
+	// 340 takes the repository's lane; 341, released, waits behind it.
+	if reason, _, _ := f.readinessHold(t, 340); reason != "" || f.recorded(t, 340) != f.lanes.main {
+		t.Fatal("an issue outside the gate kept its hold, or was not recorded", reason)
 	}
 
 	g := dispositionSetup(t, 342)
@@ -382,6 +411,124 @@ func TestDispositionNewRevisionRunsTheGateAgain(t *testing.T) {
 	h.scan(t)
 	if state, _, _, request := h.disposition(t, 352); state != store.DispositionPending || request != 2 {
 		t.Fatal("a revision the issue came back to was not requested again", state, request)
+	}
+}
+
+// A pass ends a disposition hold in the gate's own transaction, even in a
+// scan that releases no hold itself (incomplete, concurrent lanes without
+// readiness): a disposition hold never outlives the gate that wrote it
+// (LOW-1 of the #1796 audit).
+func TestDispositionPassReleasesTheHoldWithoutACompleteScan(t *testing.T) {
+	numbers := make([]int, 0, 100)
+	for n := 500; n < 600; n++ {
+		numbers = append(numbers, n)
+	}
+	f := dispositionSetup(t, numbers...)
+	f.poller.ConcurrentLanes = true
+	f.advisory(500)
+	incomplete := func() {
+		t.Helper()
+		f.due(t)
+		if _, err := f.poller.PollScan(context.Background(), time.Now()); err == nil {
+			t.Fatal("the scan completed")
+		}
+	}
+	incomplete()
+	f.decide(t, 500, "accepted")
+	incomplete()
+	f.workerDecides(t, 500, store.VerdictNotAffected, "")
+	incomplete()
+	if reason, _, _ := f.readinessHold(t, 500); reason != store.LaneHoldNotAffected {
+		t.Fatal("not held", reason)
+	}
+	f.poller.Dispositions = false
+	incomplete()
+	if reason, _, _ := f.readinessHold(t, 500); reason != "" || f.recorded(t, 500) != f.lanes.main {
+		t.Fatal("a disposition hold outlived the gate", reason)
+	}
+	if state, _, _, _ := f.disposition(t, 500); state != store.DispositionNotAffected {
+		t.Fatal("the terminal row changed", state)
+	}
+}
+
+// A claimed row is observed while its worker runs: every scan keeps the
+// issue held pending on the row's base and the row running, so a complete
+// scan's sweep never supersedes a disposition in progress.
+func TestDispositionRunningRowStaysHeldAndObserved(t *testing.T) {
+	f := dispositionSetup(t, 375)
+	f.advisory(375)
+	f.scan(t)
+	f.decide(t, 375, "accepted")
+	f.scan(t)
+	f.exec(t, `UPDATE dependency_dispositions SET state='running',nonce='0123456789abcdef',started_at=clock_timestamp(),lease_token='00000000-0000-0000-0000-000000000000',
+ lease_until=LEAST(expires_at,clock_timestamp()+interval '10 minutes') WHERE issue_number=375 AND state='pending'`)
+	for i := 0; i < 2; i++ {
+		running := f.scan(t)
+		if running.DispositionUnavailable != 0 || running.DispositionsSuperseded != 0 || running.Recorded != 0 || len(running.Holds) != 1 || running.Holds[0].Reason != store.LaneHoldDispositionPending {
+			t.Fatalf("scan %d of a running row %+v", i, running)
+		}
+		if state, _, _, _ := f.disposition(t, 375); state != store.DispositionRunning {
+			t.Fatal("a running row changed at a scan", state)
+		}
+	}
+}
+
+// A content revision the issue comes back to after an edit (A -> B -> A)
+// finds A's terminal not-affected row: it holds the issue again only while
+// the gate applies to A. With the authorization gone, or the switch off,
+// A goes to dispatch and the row stays not-affected (P1 of the #1796
+// audit).
+func TestDispositionTerminalRowHoldsOnlyUnderTheGate(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		off  func(*laneFixture)
+		held bool
+	}{
+		{"authorized", func(*laneFixture) {}, true},
+		{"authorization revoked", func(f *laneFixture) { f.poller.DispositionRequested = func(Snapshot) bool { return false } }, false},
+		{"switch off", func(f *laneFixture) { f.poller.Dispositions = false }, false},
+	} {
+		f := dispositionSetup(t, 370)
+		f.advisory(370)
+		f.scan(t)
+		f.decide(t, 370, "accepted")
+		f.scan(t)
+		f.workerDecides(t, 370, store.VerdictNotAffected, "")
+		f.scan(t)
+		a := f.lanes.issues[370]
+		b := a
+		b.Body = "Edited after the verdict"
+		f.lanes.issues[370] = b
+		if edited := f.scan(t); edited.Recorded != 1 {
+			t.Fatalf("%s: revision B not dispatched %+v", c.name, edited)
+		}
+		c.off(&f)
+		f.lanes.issues[370] = a
+		back := f.scan(t)
+		hold, _, _ := f.readinessHold(t, 370)
+		if c.held {
+			if back.Recorded != 0 || len(back.Holds) != 1 || back.Holds[0].Reason != store.LaneHoldNotAffected || hold != store.LaneHoldNotAffected {
+				t.Fatalf("%s: revision A not held again %+v", c.name, back)
+			}
+		} else if back.Recorded != 1 || len(back.Holds) != 0 || hold != "" {
+			t.Fatalf("%s: revision A held outside the gate %+v (%s)", c.name, back, hold)
+		}
+		var states []string
+		rows, err := f.admin.Pool.Query(`SELECT state FROM dependency_dispositions WHERE issue_number=370 ORDER BY requested_at`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatal(err)
+			}
+			states = append(states, s)
+		}
+		rows.Close()
+		if len(states) != 1 || states[0] != store.DispositionNotAffected || f.feedbackIntents(t, 370) != 1 || f.executionRequests(t) != 0 {
+			t.Fatalf("%s: rows %v changed", c.name, states)
+		}
 	}
 }
 

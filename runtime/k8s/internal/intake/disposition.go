@@ -28,8 +28,9 @@ import (
 //     (revision-changed): the row and the hold are keyed by revision, so a
 //     new revision runs the gate again;
 //   - a terminal not-affected row of this revision keeps the issue held
-//     (dependency-not-affected), whatever the flag or the policy: terminal
-//     rows stay terminal;
+//     (dependency-not-affected) while the gate applies; with the gate off
+//     or the authorization gone the issue goes through and the row stays
+//     as history (its state never changes: migration 0102's trigger);
 //   - a to-generation row lets the issue through;
 //   - with no row, an issue the gate applies to is held
 //     (dependency-pending) and its row is requested once admission accepted
@@ -97,6 +98,14 @@ func decideDisposition(in dispositionInput) (dispositionAction, string) {
 	}
 	switch in.Row.State {
 	case store.DispositionNotAffected:
+		// The row is terminal history; it holds the issue only while the
+		// gate applies, so the switch and a revoked authorization always
+		// let the issue through (an A->B->A edit included). A policy
+		// change alone keeps it: the content revision and its
+		// authorization are unchanged.
+		if !in.Applies {
+			return dispositionPass, ""
+		}
 		return dispositionHoldTerminal, ""
 	case store.DispositionToGeneration:
 		return dispositionPass, ""
@@ -201,6 +210,10 @@ func (p Poller) dispositionGate(ctx context.Context, tx *sql.Tx, snapshot Snapsh
 	}
 	switch action {
 	case dispositionPass:
+		// A disposition hold left from an earlier scan ends here, in the
+		// recording transaction; the lane and readiness checks may hold
+		// the issue again for their own reason.
+		err = store.ReleaseDispositionHold(ctx, tx, repository, issue)
 	case dispositionWait:
 		err = holdOn(store.LaneHoldDispositionPending, snapshot.BaseSHA)
 	case dispositionRequest:

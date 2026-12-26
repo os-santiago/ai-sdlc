@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -110,22 +111,16 @@ func TestDispositionClaimBoundsAndLapsedLease(t *testing.T) {
 	if _, err := f.requestDisposition(1, dispositionRevision('1'), dispositionRevision('b'), authority); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.admin.Pool.Exec(`UPDATE dependency_dispositions SET expires_at=clock_timestamp()+interval '4 minutes' WHERE repository=$1`, f.repository); err != nil {
-		t.Fatal(err)
-	}
+	f.seedDisposition(1, `expires_at=clock_timestamp()+interval '4 minutes'`)
 	if _, found, _ := f.worker.ClaimDisposition(ctx, f.repository, authority, 10*time.Minute); found {
 		t.Fatal("a row within MinDispositionRun of its bound was claimed")
 	}
-	if _, err := f.admin.Pool.Exec(`UPDATE dependency_dispositions SET expires_at=clock_timestamp()+interval '1 hour' WHERE repository=$1`, f.repository); err != nil {
-		t.Fatal(err)
-	}
+	f.seedDisposition(1, `expires_at=clock_timestamp()+interval '1 hour'`)
 	claim, found, err := f.worker.ClaimDisposition(ctx, f.repository, authority, time.Minute)
 	if err != nil || !found {
 		t.Fatal(found, err)
 	}
-	if _, err := f.admin.Pool.Exec(`UPDATE dependency_dispositions SET lease_until=clock_timestamp()-interval '1 second' WHERE repository=$1`, f.repository); err != nil {
-		t.Fatal(err)
-	}
+	f.seedDisposition(1, `lease_until=clock_timestamp()-interval '1 second'`)
 	if f.worker.DecideDisposition(ctx, claim, DispositionOutcome{Verdict: VerdictAffected, Summary: dispositionSummary, PipelineRun: "r"}) == nil {
 		t.Fatal("a lapsed lease recorded a verdict")
 	}
@@ -271,5 +266,218 @@ func TestDispositionRolesWriteOnlyTheirTransitions(t *testing.T) {
 	denied(f.worker, `UPDATE dependency_dispositions SET verdict='affected' WHERE repository=$1`)
 	if state, _ := f.dispositionState(1); state != DispositionDecided {
 		t.Fatal("a role moved a decided row", state)
+	}
+}
+
+// Two workers claiming at once take one row between them: the
+// per-repository advisory lock serializes the claims, so the second sees
+// the first's running row and claims nothing (LOW-3 of the #1796 audit).
+func TestDispositionTwoClaimersTakeOneRow(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	authority := dispositionRevision('a')
+	for round := 0; round < 10; round++ {
+		for _, issue := range []int{100 + 2*round, 101 + 2*round} {
+			if _, err := f.requestDisposition(issue, dispositionRevision('1'), dispositionRevision('b'), authority); err != nil {
+				t.Fatal(err)
+			}
+		}
+		start := make(chan struct{})
+		type result struct {
+			claim DispositionClaim
+			found bool
+			err   error
+		}
+		results := make(chan result, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				claim, found, err := f.worker.ClaimDisposition(ctx, f.repository, authority, 10*time.Minute)
+				results <- result{claim, found, err}
+			}()
+		}
+		close(start)
+		var claims []DispositionClaim
+		for i := 0; i < 2; i++ {
+			r := <-results
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			if r.found {
+				claims = append(claims, r.claim)
+			}
+		}
+		var running int
+		if err := f.admin.Pool.QueryRow(`SELECT count(*) FROM dependency_dispositions WHERE repository=$1 AND state='running'`, f.repository).Scan(&running); err != nil {
+			t.Fatal(err)
+		}
+		if len(claims) != 1 || running != 1 {
+			t.Fatalf("round %d: %d claims, %d running rows", round, len(claims), running)
+		}
+		if err := f.worker.DecideDisposition(ctx, claims[0], DispositionOutcome{Verdict: VerdictAffected, Summary: dispositionSummary, PipelineRun: "r"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Both guards of migration 0102 are ordinary enabled triggers, and their
+// functions are not executable by PUBLIC.
+func TestDispositionTriggersAreInstalled(t *testing.T) {
+	f := newReadinessFixture(t)
+	var transition, intent int
+	var public bool
+	if err := f.admin.Pool.QueryRow(`SELECT
+ (SELECT count(*) FROM pg_trigger WHERE tgrelid='public.dependency_dispositions'::regclass AND NOT tgisinternal AND tgenabled='O' AND tgname='dependency_disposition_transition'),
+ (SELECT count(*) FROM pg_trigger WHERE tgrelid='public.disposition_feedback'::regclass AND NOT tgisinternal AND tgenabled='O' AND tgname='disposition_feedback_intent'),
+ has_function_privilege('public', 'public.dependency_disposition_transition()', 'EXECUTE') OR has_function_privilege('public', 'public.disposition_feedback_intent()', 'EXECUTE')`).Scan(&transition, &intent, &public); err != nil {
+		t.Fatal(err)
+	}
+	if transition != 1 || intent != 1 || public {
+		t.Fatal("disposition guards missing, disabled or PUBLIC", transition, intent, public)
+	}
+}
+
+// Dispositions states written straight into a row (owner, triggers off) as
+// the starting point of a transition case.
+const (
+	dispositionClaimed = `nonce='0123456789abcdef',started_at=clock_timestamp()-interval '1 minute'`
+	dispositionRunning = `state='running',` + dispositionClaimed + `,lease_token='00000000-0000-0000-0000-000000000000',lease_until=LEAST(expires_at,clock_timestamp()+interval '10 minutes')`
+	dispositionLapsed  = `state='running',` + dispositionClaimed + `,lease_token='00000000-0000-0000-0000-000000000000',lease_until=clock_timestamp()-interval '1 second'`
+	dispositionDecided = `state='decided',` + dispositionClaimed + `,verdict='%s',decided_at=clock_timestamp(),pipeline_run='r'`
+	dispositionSettled = `state='not-affected',` + dispositionClaimed + `,verdict='not_affected',decided_at=clock_timestamp(),pipeline_run='r',finished_at=clock_timestamp()`
+)
+
+// Every transition, through the role that would write it. Each negative
+// passes every layer but the one it names, so it fails for that layer's
+// reason alone: row security (the USING filter hides the row, or WITH
+// CHECK refuses the new row), a column grant, or the transition trigger
+// (a component's write the policies and grants allow, or an owner's write
+// the trigger alone guards). An identical-row write is admitted by the
+// trigger, which is what isolates the policies.
+func TestDispositionTransitionsLayerByLayer(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	authority := dispositionRevision('a')
+	const (
+		ok      = "ok"
+		hidden  = "hidden"
+		policy  = "row-level security"
+		grant   = "permission denied"
+		trigger = "trigger: "
+	)
+	var issue int
+	cases := []struct {
+		name, from string
+		db         *DB
+		statement  string
+		want       string
+	}{
+		// Row security.
+		{"worker cannot see a decided row", fmt.Sprintf(dispositionDecided, "affected"), f.worker, `SET state=state`, hidden},
+		{"worker cannot see a terminal row", `state='to-generation',release_reason='disabled',finished_at=clock_timestamp()`, f.worker, `SET state=state`, hidden},
+		{"worker never leaves a row pending", "", f.worker, `SET state=state`, policy},
+		{"intake never writes a decided row", fmt.Sprintf(dispositionDecided, "affected"), f.intake, `SET state=state`, policy},
+		{"intake observes a terminal row as a no-op", `state='to-generation',release_reason='disabled',finished_at=clock_timestamp()`, f.intake, `SET state=state`, ok},
+		// Column grants.
+		{"intake never writes a verdict", "", f.intake, `SET verdict=''`, grant},
+		{"intake never writes a nonce", "", f.intake, `SET nonce=NULL`, grant},
+		{"worker never writes a finish", dispositionRunning, f.worker, `SET finished_at=NULL`, grant},
+		{"worker never writes a release", dispositionRunning, f.worker, `SET release_reason=''`, grant},
+		// The transition trigger, for component writes.
+		{"worker claims under a live lease", "", f.worker, `SET state='running',` + dispositionClaimed + `,lease_token='00000000-0000-0000-0000-000000000000',lease_until=LEAST(expires_at,clock_timestamp()+interval '5 minutes')`, ok},
+		{"worker never claims under a lapsed lease", "", f.worker, `SET state='running',` + dispositionClaimed + `,lease_token='00000000-0000-0000-0000-000000000000',lease_until=clock_timestamp()-interval '1 second'`, trigger + "a dependency disposition claim needs a fresh nonce and a live lease"},
+		{"worker renews a live lease", dispositionRunning, f.worker, `SET lease_until=LEAST(expires_at,clock_timestamp()+interval '20 minutes')`, ok},
+		{"worker never renews a lapsed lease", dispositionLapsed, f.worker, `SET lease_until=LEAST(expires_at,clock_timestamp()+interval '20 minutes')`, trigger + "a dependency disposition lease is renewed only while it is live"},
+		{"worker never renews under another token", dispositionRunning, f.worker, `SET lease_token='11111111-1111-1111-1111-111111111111'`, trigger + "a dependency disposition lease is renewed only while it is live"},
+		{"intake never renews a lease", dispositionRunning, f.intake, `SET lease_until=LEAST(expires_at,clock_timestamp()+interval '20 minutes')`, trigger + "a dependency disposition lease is renewed only while it is live"},
+		{"worker never claims twice", dispositionRunning, f.worker, `SET nonce='fedcba9876543210'`, trigger + "a dependency disposition is claimed once"},
+		{"worker decides under a live lease", dispositionRunning, f.worker, `SET state='decided',verdict='affected',decided_at=clock_timestamp(),lease_token=NULL,lease_until=NULL,pipeline_run='r'`, ok},
+		{"worker never decides under a lapsed lease", dispositionLapsed, f.worker, `SET state='decided',verdict='affected',decided_at=clock_timestamp(),lease_token=NULL,lease_until=NULL,pipeline_run='r'`, trigger + "a dependency disposition is decided only under its live lease"},
+		{"intake observes a running row", dispositionRunning, f.intake, `SET observed_at=clock_timestamp()`, ok},
+		{"intake moves a pending row's base", "", f.intake, `SET base_revision='` + readinessBase('c') + `'`, ok},
+		{"intake never moves a running row's base", dispositionRunning, f.intake, `SET base_revision='` + readinessBase('c') + `'`, trigger + "only a pending dependency disposition follows the base revision"},
+		{"intake releases a running row", dispositionRunning, f.intake, `SET state='to-generation',release_reason='disabled',lease_token=NULL,lease_until=NULL,finished_at=clock_timestamp()`, ok},
+		{"intake settles a not_affected verdict", fmt.Sprintf(dispositionDecided, "not_affected"), f.intake, `SET state='not-affected',finished_at=clock_timestamp()`, ok},
+		{"intake never returns a decided row to pending", fmt.Sprintf(dispositionDecided, "affected"), f.intake, `SET state='pending'`, trigger + "dependency disposition transition decided -> pending refused"},
+		{"intake never changes a not-affected row", dispositionSettled, f.intake, `SET state='superseded',release_reason='not-renewed'`, trigger + "a terminal dependency disposition never changes"},
+		{"intake never reopens a released row", `state='to-generation',release_reason='disabled',finished_at=clock_timestamp()`, f.intake, `SET state='pending',release_reason='',finished_at=NULL`, trigger + "a terminal dependency disposition never changes"},
+		// The transition trigger alone, for the owner.
+		{"owner never moves a bound", "", f.admin, `SET expires_at=expires_at+interval '1 minute'`, trigger + "a dependency disposition keeps its identity"},
+		{"owner never changes a verdict", fmt.Sprintf(dispositionDecided, "affected"), f.admin, `SET verdict='undetermined',reason='x'`, trigger + "a dependency disposition verdict never changes"},
+	}
+	for _, c := range cases {
+		issue++
+		if _, err := f.requestDisposition(issue, dispositionRevision('1'), dispositionRevision('b'), authority); err != nil {
+			t.Fatal(c.name, err)
+		}
+		if c.from != "" {
+			f.seedDisposition(issue, c.from)
+		}
+		result, err := c.db.Pool.ExecContext(ctx, `UPDATE dependency_dispositions `+c.statement+` WHERE repository=$1 AND issue_number=$2`, f.repository, issue)
+		got := ok
+		switch {
+		case err != nil:
+			got = err.Error()
+		default:
+			if n, _ := result.RowsAffected(); n == 0 {
+				got = hidden
+			}
+		}
+		want := strings.TrimPrefix(c.want, trigger)
+		if c.want == ok || c.want == hidden {
+			if got != c.want {
+				t.Errorf("%s: got %q, want %s", c.name, got, c.want)
+			}
+		} else if !strings.Contains(got, want) {
+			t.Errorf("%s: got %q, want %q", c.name, got, want)
+		}
+	}
+
+	// The comment intent's trigger: an intent the policy and grant allow,
+	// with a valid row reference, names a row that is not a not-affected row
+	// of its body and base.
+	intent := func(issue int, base string) error {
+		return f.intake.WithTx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO disposition_feedback(repository,issue_number,body_sha256,base_revision,template,content_revision,request) VALUES($1,$2,$3,$4,'not-affected-v1',$5,1)`,
+				f.repository, issue, dispositionRevision('b'), base, dispositionRevision('1'))
+			return err
+		})
+	}
+	for _, c := range []struct {
+		name, from, base string
+		ok               bool
+	}{
+		{"a decided row", fmt.Sprintf(dispositionDecided, "not_affected"), readinessBase('a'), false},
+		{"another base", dispositionSettled, readinessBase('c'), false},
+		{"the settled row", dispositionSettled, readinessBase('a'), true},
+	} {
+		issue++
+		if _, err := f.requestDisposition(issue, dispositionRevision('1'), dispositionRevision('b'), authority); err != nil {
+			t.Fatal(c.name, err)
+		}
+		f.seedDisposition(issue, c.from)
+		err := intent(issue, c.base)
+		if c.ok != (err == nil) || (err != nil && !strings.Contains(err.Error(), "a disposition feedback intent names a not-affected disposition of the same body and base")) {
+			t.Errorf("intent for %s: %v", c.name, err)
+		}
+	}
+}
+
+// seedDisposition writes a state straight into an issue's row as the
+// owner with triggers off: the starting point of a transition case.
+func (f readinessFixture) seedDisposition(issue int, set string) {
+	f.t.Helper()
+	tx, err := f.admin.Pool.Begin()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`SET LOCAL session_replication_role = replica`); err == nil {
+		if _, err = tx.Exec(`UPDATE dependency_dispositions SET `+set+` WHERE repository=$1 AND issue_number=$2`, f.repository, issue); err == nil {
+			err = tx.Commit()
+		}
+	}
+	if err != nil {
+		f.t.Fatal(err)
 	}
 }

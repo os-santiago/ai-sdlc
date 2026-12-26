@@ -87,8 +87,10 @@ CREATE INDEX dependency_dispositions_open ON dependency_dispositions(repository,
 
 ALTER TABLE dependency_dispositions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE dependency_dispositions FORCE ROW LEVEL SECURITY;
--- The intake requests a row (pending only), applies a verdict and releases
--- or supersedes a row; the worker claims, renews and decides it. The release
+-- The intake requests a row (pending only), observes a pending or running
+-- row, applies a verdict and releases or supersedes a row; the worker
+-- claims, renews and decides it (a renewal is the worker's alone: the
+-- transition trigger). The release
 -- manager reads a not-affected row to render its comment, and the flow
 -- console reads rows for the funnel. Nobody deletes a row.
 CREATE POLICY dependency_disposition_reader ON dependency_dispositions FOR SELECT
@@ -97,11 +99,82 @@ CREATE POLICY dependency_disposition_requester ON dependency_dispositions FOR IN
     WITH CHECK (current_user = 'aisdlc_intake' AND state = 'pending' AND verdict = '' AND nonce IS NULL AND summary = '{}'::jsonb);
 CREATE POLICY dependency_disposition_intake_updater ON dependency_dispositions FOR UPDATE
     USING (current_user = 'aisdlc_intake')
-    WITH CHECK (current_user = 'aisdlc_intake' AND state IN ('pending', 'not-affected', 'to-generation', 'superseded'));
+    WITH CHECK (current_user = 'aisdlc_intake' AND state IN ('pending', 'running', 'not-affected', 'to-generation', 'superseded'));
 CREATE POLICY dependency_disposition_worker_updater ON dependency_dispositions FOR UPDATE
     USING (current_user = 'aisdlc_worker' AND state IN ('pending', 'running'))
     WITH CHECK (current_user = 'aisdlc_worker' AND state IN ('running', 'decided'));
 REVOKE ALL ON dependency_dispositions FROM PUBLIC;
+
+-- The transition graph, enforced for every role (row security and column
+-- grants decide who may write; this decides what a write may be). Anything
+-- not listed raises; an identical-row update is a no-op:
+--   pending -> pending        observe: observed_at, and the base revision
+--   pending -> running        a claim: a fresh nonce and a live lease
+--   running -> running        a renewal under the live lease (the worker
+--                             role only), or an observed_at-only observe
+--   running -> decided        under the live lease, with the claim's nonce
+--   decided -> decided        observed_at only
+--   pending, running, decided -> to-generation, superseded
+--   decided -> not-affected   only for a not_affected verdict
+-- Identity columns never change; the claim (nonce, start) and the verdict
+-- (verdict, reason, summary, run, decision time) never change once set; a
+-- terminal row (not-affected, to-generation, superseded) never changes.
+CREATE FUNCTION dependency_disposition_transition() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    IF NEW IS NOT DISTINCT FROM OLD THEN
+        RETURN NEW;
+    END IF;
+    IF (NEW.repository, NEW.issue_number, NEW.content_revision, NEW.request, NEW.body_sha256, NEW.authority_revision, NEW.requested_at, NEW.expires_at)
+        IS DISTINCT FROM (OLD.repository, OLD.issue_number, OLD.content_revision, OLD.request, OLD.body_sha256, OLD.authority_revision, OLD.requested_at, OLD.expires_at) THEN
+        RAISE EXCEPTION 'a dependency disposition keeps its identity';
+    END IF;
+    IF OLD.state IN ('not-affected', 'to-generation', 'superseded') THEN
+        RAISE EXCEPTION 'a terminal dependency disposition never changes';
+    END IF;
+    IF OLD.nonce IS NOT NULL AND (NEW.nonce, NEW.started_at) IS DISTINCT FROM (OLD.nonce, OLD.started_at) THEN
+        RAISE EXCEPTION 'a dependency disposition is claimed once';
+    END IF;
+    IF OLD.verdict <> '' AND (NEW.verdict, NEW.reason, NEW.summary, NEW.pipeline_run, NEW.decided_at)
+        IS DISTINCT FROM (OLD.verdict, OLD.reason, OLD.summary, OLD.pipeline_run, OLD.decided_at) THEN
+        RAISE EXCEPTION 'a dependency disposition verdict never changes';
+    END IF;
+    IF OLD.state <> 'pending' AND NEW.base_revision IS DISTINCT FROM OLD.base_revision THEN
+        RAISE EXCEPTION 'only a pending dependency disposition follows the base revision';
+    END IF;
+    -- An observe changes observed_at (and a pending row's base) only.
+    IF NEW.state = OLD.state AND (NEW.lease_token, NEW.lease_until, NEW.nonce, NEW.started_at, NEW.verdict, NEW.release_reason, NEW.finished_at)
+        IS NOT DISTINCT FROM (OLD.lease_token, OLD.lease_until, OLD.nonce, OLD.started_at, OLD.verdict, OLD.release_reason, OLD.finished_at) THEN
+        RETURN NEW;
+    END IF;
+    IF OLD.state = 'pending' AND NEW.state = 'running' THEN
+        IF OLD.nonce IS NULL AND NEW.nonce IS NOT NULL AND NEW.lease_until > clock_timestamp() AND NEW.verdict = '' THEN
+            RETURN NEW;
+        END IF;
+        RAISE EXCEPTION 'a dependency disposition claim needs a fresh nonce and a live lease';
+    END IF;
+    IF OLD.state = 'running' AND NEW.state = 'running' THEN
+        IF current_user = 'aisdlc_worker' AND OLD.lease_until > clock_timestamp() AND NEW.lease_token = OLD.lease_token AND NEW.lease_until > clock_timestamp() AND NEW.verdict = '' THEN
+            RETURN NEW;
+        END IF;
+        RAISE EXCEPTION 'a dependency disposition lease is renewed only while it is live';
+    END IF;
+    IF OLD.state = 'running' AND NEW.state = 'decided' THEN
+        IF OLD.lease_until > clock_timestamp() AND NEW.verdict <> '' THEN
+            RETURN NEW;
+        END IF;
+        RAISE EXCEPTION 'a dependency disposition is decided only under its live lease';
+    END IF;
+    IF OLD.state IN ('pending', 'running', 'decided') AND NEW.state IN ('to-generation', 'superseded') THEN
+        RETURN NEW;
+    END IF;
+    IF OLD.state = 'decided' AND NEW.state = 'not-affected' AND OLD.verdict = 'not_affected' THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'dependency disposition transition % -> % refused', OLD.state, NEW.state;
+END $$;
+CREATE TRIGGER dependency_disposition_transition BEFORE UPDATE ON dependency_dispositions
+    FOR EACH ROW EXECUTE FUNCTION dependency_disposition_transition();
+REVOKE ALL ON FUNCTION dependency_disposition_transition() FROM PUBLIC;
 
 -- A disposition hold names no blocking issue and no readiness cause; it
 -- names the base revision the disposition runs on. dependency-pending waits
@@ -157,3 +230,19 @@ CREATE POLICY disposition_feedback_writer ON disposition_feedback FOR INSERT
 CREATE POLICY disposition_feedback_sender ON disposition_feedback FOR UPDATE
     USING (current_user = 'aisdlc_release_manager') WITH CHECK (current_user = 'aisdlc_release_manager');
 REVOKE ALL ON disposition_feedback FROM PUBLIC;
+
+-- An intent names a not-affected row of the same issue, body digest and
+-- base revision: the intake records it in the transaction that settles the
+-- row, and no other row can have one.
+CREATE FUNCTION disposition_feedback_intent() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM public.dependency_dispositions d WHERE d.repository = NEW.repository AND d.issue_number = NEW.issue_number
+                   AND d.content_revision = NEW.content_revision AND d.request = NEW.request AND d.state = 'not-affected'
+                   AND d.verdict = 'not_affected' AND d.body_sha256 = NEW.body_sha256 AND d.base_revision = NEW.base_revision) THEN
+        RAISE EXCEPTION 'a disposition feedback intent names a not-affected disposition of the same body and base';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER disposition_feedback_intent BEFORE INSERT ON disposition_feedback
+    FOR EACH ROW EXECUTE FUNCTION disposition_feedback_intent();
+REVOKE ALL ON FUNCTION disposition_feedback_intent() FROM PUBLIC;

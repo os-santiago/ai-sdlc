@@ -323,6 +323,19 @@ func HoldIssueDisposition(ctx context.Context, tx *sql.Tx, repository string, is
 	return !(active.Valid && active.Bool), nil
 }
 
+// ReleaseDispositionHold ends the issue's active hold when its reason is a
+// disposition reason (any other hold is left to its own gate).
+func ReleaseDispositionHold(ctx context.Context, tx *sql.Tx, repository string, issue int) error {
+	if tx == nil || !laneRepository.MatchString(repository) || issue < 1 {
+		return ErrLaneCheck
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since)
+ WHERE repository=$1 AND issue_number=$2 AND released_at IS NULL AND reason IN ($3,$4)`, repository, issue, LaneHoldDispositionPending, LaneHoldNotAffected); err != nil {
+		return ErrLaneCheck
+	}
+	return nil
+}
+
 // AdmissionAccepted reports whether admission accepted issue's
 // admission-only revision (revision and generation, as AdmissionRefused
 // matches them). The disposition runs only for an accepted revision.

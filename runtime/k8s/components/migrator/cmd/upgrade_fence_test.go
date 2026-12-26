@@ -75,6 +75,8 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 		// journal and the wider intake hold checks.
 		if _, err = db.Pool.ExecContext(ctx, `DROP TABLE public.disposition_feedback;
 DROP TABLE public.dependency_dispositions;
+DROP FUNCTION public.disposition_feedback_intent();
+DROP FUNCTION public.dependency_disposition_transition();
 ALTER TABLE public.intake_lane_holds DROP CONSTRAINT intake_lane_holds_reason_shape;
 ALTER TABLE public.intake_lane_holds DROP CONSTRAINT intake_lane_holds_reason_check;
 ALTER TABLE public.intake_lane_holds ADD CONSTRAINT intake_lane_holds_reason_check CHECK (reason IN ('repository-busy', 'repository-not-ready'));

@@ -303,6 +303,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regprocedure('public.repository_connect_plan_transition()') IS NOT NULL
  AND to_regclass('public.dependency_dispositions') IS NULL
  AND to_regclass('public.disposition_feedback') IS NULL
+ AND to_regprocedure('public.dependency_disposition_transition()') IS NULL
+ AND to_regprocedure('public.disposition_feedback_intent()') IS NULL
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='intake_lane_holds_reason_check') NOT LIKE '%dependency-pending%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
