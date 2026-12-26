@@ -76,18 +76,25 @@ The independent audit checks the table first.
 
 **Review order.** Request the independent audit only when all three hold: CI
 has finished, the CodeRabbit review covers the head commit, and there are 0
-unresolved review threads. `python3 tools/pre_audit_check.py` checks the
-mechanical part. Any product-code change after the audit needs a delta
-re-audit.
+unresolved review threads. Check these three on the pull request itself;
+`tools/pre_audit_check.py` does not. Run that script as well: it checks that
+the branch contains `origin/main` (fetch first), that the working tree is
+clean, that the `tools/test_check_*.py` suites pass, and that no test file
+waits on the real clock more often than its allowlist entry accepts. Any
+product-code change after the audit needs a delta re-audit.
 
 **Tests for these changes:**
 
 - Every refusal gets a positive twin: the same input with the refusing
   condition removed must pass.
 - Every ordering barrier gets an assertion on the order of the calls.
-- Waits use the harness's fake clock (`testing/synctest` in Go, a patched
-  clock in Python), never the real one. `tools/pre_audit_check.py` refuses a
-  real-clock wait in a test file that its reviewed allowlist does not list.
+- New waits use the harness's fake clock (`testing/synctest` in Go, a
+  patched clock in Python). `tools/pre_audit_check.py` refuses a real-clock
+  sleep in a test beyond the count its reviewed allowlist accepts for that
+  file. Out of its scope: failure-bound timeouts (a `select` on
+  `time.After`, `context.WithTimeout`, `subprocess` `timeout=`,
+  `Event.wait(timeout)`), indirections (`getattr`, `importlib`, rebinding)
+  and shell `sleep` in child processes.
 - Report mutants as a list of names, not a count.
 
 ## Validation

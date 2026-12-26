@@ -14,38 +14,52 @@ analysis. This check prints one named reason per line and exits 1 when:
 * ``suites-failed``: ``python -m unittest discover -s tools -p
   'test_check_*.py'`` exits nonzero (``suites-timeout`` when it outlasts
   ``--suite-timeout``). ``--skip-suites`` skips this check and says so.
-* ``real-clock-wait``: a test file waits on the real clock and is not in the
-  reviewed allowlist (tools/pre_audit_check_allowlist.txt). The test files are
-  ``tools/test_*.py`` and every ``*_test.go`` under ``runtime/``. A wait is:
+* ``real-clock-wait``: a test file waits on the real clock more often than
+  the reviewed allowlist (tools/pre_audit_check_allowlist.txt) accepts for
+  it. The test files are every ``test_*.py`` and ``*_test.go`` in the
+  repository, outside .git, node_modules, vendor, __pycache__ and
+  .devin-worktrees. A wait is:
 
-  - in Python, a call to ``time.sleep`` (also through ``import time as x`` or
-    ``from time import sleep as y``) whose argument is not the literal ``0``;
-    a reference to it that is not a call (``side_effect=time.sleep``),
-    except inside the body of a ``with`` or a function decorated by
-    ``patch('...time.sleep')`` / ``patch.object(time, 'sleep')``, where it is
-    the fake; or
-    ``time.sleep(`` with a non-zero argument inside a string literal, which
-    is a script the test runs in a child process;
-  - in Go, ``time.Sleep(`` with an argument other than ``0`` in code (not in
-    a comment or string), outside the body of the function literal passed
-    last to ``synctest.Test`` or ``synctest.Run``: inside that bubble the clock
-    is fake (the other arguments are evaluated outside it).
+  - in Python, a call to ``time.sleep`` or ``asyncio.sleep`` (also through
+    ``import time as x`` or ``from time import sleep as y``) whose argument is
+    not the literal ``0``; a reference to one that is not a call
+    (``side_effect=time.sleep``); or ``time.sleep(`` / ``asyncio.sleep(`` with
+    a non-zero argument inside a string literal, which is a script the test
+    runs in a child process. A call or reference that runs directly in the
+    body of a ``with`` or of a function decorated by ``patch('...M.sleep')``
+    / ``patch.object(M, 'sleep')`` is the fake, except inside a function or
+    lambda defined there: a closure can run after the patch ends;
+  - in Go, in code (not in a comment or string): ``time.Sleep`` called with
+    an argument other than ``0`` or used as a value (``p := time.Sleep``); and
+    a receive ``<-time.After(...)`` / ``<-time.Tick(...)`` that is not a
+    ``select`` case. A wait inside the body of the function literal passed
+    last to ``synctest.Test`` or ``synctest.Run``, in a file importing
+    ``"testing/synctest"``, runs on the bubble's fake clock and is exempt;
+    the other arguments are evaluated outside the bubble.
 
-The allowlist is fail-closed. Each line is ``path:reason`` (``#`` starts a
-comment line). These are all findings: a line that is malformed, has an
-empty reason or repeats a path (``allowlist-malformed``); and an entry whose
-file no longer has a real-clock wait or does not exist (``allowlist-stale``).
-So the list cannot rot. Entries are per file, as reviewed: a further wait in
-a listed file is not refused (review the diff of a listed file for that). A test file that cannot be read or parsed with
-certainty is ``unreadable-test``: it is reported, never skipped. Examples are
-a syntax error, ``from time import *``, Go imports of ``"time"`` under
-another name, a broken link, or a directory under runtime/ that cannot be
-listed.
+The allowlist is fail-closed. Each line is ``path:count:reason`` (``#``
+starts a comment line), where count is the exact number of waits found in
+the file, so a new wait in a listed file is refused too. These are all
+findings: a line that is malformed, has a count that is not a positive
+integer, has an empty reason or repeats a path (``allowlist-malformed``);
+and an entry whose file has fewer waits than its count, none, or does not
+exist (``allowlist-stale``). So the list cannot rot. A test file that cannot
+be read or parsed with certainty is ``unreadable-test``: it is reported,
+never skipped. Examples are a syntax error, ``from time import *``, Go
+imports of ``"time"`` under another name, a broken link, or a directory that
+cannot be listed. When the suites run, the tree must still be clean after
+them (``dirty-tree: after the suites``).
 
-Not modelled (documented limits): a sleep reached through an assignment
-(``pause = time.sleep``, then ``pause(1)``) is seen only as the reference on
-the assignment line. Other waits on the real clock (``Event.wait(5)``,
-``select`` timeouts, ``time.After``) are not scanned.
+Out of scope (documented limits):
+
+* failure-bound timeouts, which only expire when the code under test hangs:
+  a ``select`` ``case <-time.After``, ``context.WithTimeout``,
+  ``subprocess`` ``timeout=``, ``Event.wait(timeout)``;
+* indirections: ``getattr(time, 'sleep')``, ``importlib`` /
+  ``__import__``, and rebinding (``pause = time.sleep`` is reported once, as
+  the reference, not at each ``pause(1)``);
+* shell ``sleep`` in child processes, and other real-time waits not listed
+  above (``for range time.Tick``, ``time.NewTimer``).
 
 The check is advisory. It never modifies files. It does not fetch. It runs
 the suites with PYTHONDONTWRITEBYTECODE=1. Running the suites executes the
@@ -64,11 +78,14 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWLIST = 'tools/pre_audit_check_allowlist.txt'
 SUITE_COMMAND = ('-m', 'unittest', 'discover', '-s', 'tools', '-p', 'test_check_*.py')
-SKIP_DIRS = {'.git', 'node_modules', 'vendor', '__pycache__'}
+SKIP_DIRS = {'.git', '.devin-worktrees', 'node_modules', 'vendor', '__pycache__'}
+PY_TEST = re.compile(r'test_[^/]*\.py$')
 ZERO = re.compile(r'\s*0+(?:\.0*)?\s*\)')
-PY_STRING_SLEEP = re.compile(r'\btime\.sleep\(')
+PY_STRING_SLEEP = re.compile(r'\b(?:time|asyncio)\.sleep\(')
 # Go allows space (and comments, which are blanked first) around the selector.
-GO_SLEEP = re.compile(r'(?<![\w.])time\s*\.\s*Sleep\s*\(')
+GO_SLEEP = re.compile(r'(?<![\w.])time\s*\.\s*Sleep\b')
+GO_RECEIVE = re.compile(r'<-\s*time\s*\.\s*(?:After|Tick)\s*\(')
+GO_SYNCTEST_IMPORT = re.compile(r'"testing/synctest"')
 GO_BUBBLE = re.compile(r'(?<![\w.])synctest\s*\.\s*(?:Test|Run)\s*\(')
 GO_TIME_ALIAS = re.compile(r'(?<![\w.])([A-Za-z_]\w*|\.)\s+"time"')
 GO_FIRST_DECL = re.compile(r'(?m)^(?:func|type|var|const)\b')
@@ -124,67 +141,101 @@ def _is_zero(node):
             and isinstance(node.value, (int, float)) and node.value == 0)
 
 
+SLEEP_MODULES = ('time', 'asyncio')
+
+
+def _direct_nodes(statements):
+    """Yield the nodes that run when statements run: not nested function or lambda bodies.
+
+    A closure defined in a patched block can be called after the patch ends,
+    so its body never counts as patched.
+    """
+    stack = list(statements)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            # Decorators and defaults run at definition time; the body does not.
+            stack.extend(getattr(node, 'decorator_list', []))
+            stack.extend(d for d in node.args.defaults + node.args.kw_defaults if d is not None)
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+
+
 def python_waits(text):
     """Return (line, description) for each real-clock wait in Python source."""
     tree = ast.parse(text)
-    modules, functions = set(), set()
+    modules, functions = {}, {}  # local name -> 'time' | 'asyncio'
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            modules.update(a.asname or a.name for a in node.names if a.name == 'time')
-        elif isinstance(node, ast.ImportFrom) and node.module == 'time' and not node.level:
+            modules.update((a.asname or a.name, a.name) for a in node.names if a.name in SLEEP_MODULES)
+        elif isinstance(node, ast.ImportFrom) and node.module in SLEEP_MODULES and not node.level:
             for alias in node.names:
                 if alias.name == '*':
-                    raise ValueError(f'line {node.lineno}: from time import * hides time.sleep')
+                    raise ValueError(f'line {node.lineno}: from {node.module} import * hides sleep')
                 if alias.name == 'sleep':
-                    functions.add(alias.asname or 'sleep')
+                    functions[alias.asname or 'sleep'] = node.module
 
-    def is_sleep(node):
-        return ((isinstance(node, ast.Attribute) and node.attr == 'sleep'
-                 and isinstance(node.value, ast.Name) and node.value.id in modules)
-                or (isinstance(node, ast.Name) and node.id in functions))
+    def sleep_module(node):
+        """'time' or 'asyncio' when node names that module's sleep, else None."""
+        if (isinstance(node, ast.Attribute) and node.attr == 'sleep'
+                and isinstance(node.value, ast.Name) and node.value.id in modules):
+            return modules[node.value.id]
+        if isinstance(node, ast.Name) and node.id in functions:
+            return functions[node.id]
+        return None
 
-    def patches_sleep(node):
-        """patch('...time.sleep') or patch.object(<time module>, 'sleep')."""
+    def patched_module(node):
+        """The module whose sleep node patches: patch('...M.sleep') or patch.object(M, 'sleep')."""
         if not isinstance(node, ast.Call):
-            return False
+            return None
         func, args = node.func, node.args
         name = func.attr if isinstance(func, ast.Attribute) else getattr(func, 'id', '')
         if name == 'patch':
-            return (bool(args) and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str)
-                    and (args[0].value == 'time.sleep' or args[0].value.endswith('.time.sleep')))
+            if bool(args) and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+                for module in SLEEP_MODULES:
+                    if args[0].value == f'{module}.sleep' or args[0].value.endswith(f'.{module}.sleep'):
+                        return module
+            return None
         owner = func.value if isinstance(func, ast.Attribute) else None
         owner_name = owner.attr if isinstance(owner, ast.Attribute) else getattr(owner, 'id', '')
-        return (name == 'object' and owner_name == 'patch' and len(args) >= 2
+        if (name == 'object' and owner_name == 'patch' and len(args) >= 2
                 and isinstance(args[0], ast.Name) and args[0].id in modules
-                and isinstance(args[1], ast.Constant) and args[1].value == 'sleep')
+                and isinstance(args[1], ast.Constant) and args[1].value == 'sleep'):
+            return modules[args[0].id]
+        return None
 
-    # Lines where time.sleep is the patched fake: a with body or a decorated function.
-    fake = []
+    # Nodes where M.sleep is the patched fake: what runs directly in a with
+    # body or a decorated function, not closures defined there.
+    fake = set()
     for node in ast.walk(tree):
-        if isinstance(node, (ast.With, ast.AsyncWith)) and any(patches_sleep(i.context_expr) for i in node.items):
-            fake.append((node.body[0].lineno, node.body[-1].end_lineno))
-        elif (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-              and any(patches_sleep(d) for d in node.decorator_list)):
-            fake.append((node.body[0].lineno, node.body[-1].end_lineno))
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            patched = {m for i in node.items if (m := patched_module(i.context_expr))}
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            patched = {m for d in node.decorator_list if (m := patched_module(d))}
+        else:
+            continue
+        fake.update((id(n), m) for n in _direct_nodes(node.body) for m in patched)
 
-    def patched(node):
-        return any(a <= node.lineno <= b for a, b in fake)
+    def is_fake(node, module):
+        return (id(node), module) in fake
 
     waits, called = [], set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and is_sleep(node.func):
+        if isinstance(node, ast.Call) and (module := sleep_module(node.func)):
             called.add(id(node.func))
-            args = list(node.args) + [k.value for k in node.keywords if k.arg == 'secs']
-            if not (len(args) == 1 and _is_zero(args[0])) and not patched(node):
+            args = list(node.args) + [k.value for k in node.keywords if k.arg in ('secs', 'delay')]
+            if not (len(args) == 1 and _is_zero(args[0])) and not is_fake(node, module):
                 waits.append((node.lineno, ast.get_source_segment(text, node) or 'sleep call'))
     for node in ast.walk(tree):
-        if is_sleep(node) and id(node) not in called and isinstance(node.ctx, ast.Load) and not patched(node):
+        module = sleep_module(node)
+        if module and id(node) not in called and isinstance(node.ctx, ast.Load) and not is_fake(node, module):
             waits.append((node.lineno, f'reference to {ast.get_source_segment(text, node)}'))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             for match in PY_STRING_SLEEP.finditer(node.value):
                 if not ZERO.match(node.value, match.end()):
                     line = node.lineno + node.value.count('\n', 0, match.start())
-                    waits.append((line, f'time.sleep in a child script: {node.value[match.start():match.end() + 12]!r}'))
+                    waits.append((line, f'sleep in a child script: {node.value[match.start():match.end() + 12]!r}'))
     return sorted(waits)
 
 
@@ -280,7 +331,7 @@ def _bubble_body(code, open_paren):
 
 
 def go_waits(text):
-    """Return (line, description) for each real-clock time.Sleep in Go source."""
+    """Return (line, description) for each real-clock wait in Go source."""
     spans = _go_spans(text)
     code = _blank(text, spans, {'comment', 'string'})
     first = GO_FIRST_DECL.search(code)
@@ -288,37 +339,54 @@ def go_waits(text):
     for alias in GO_TIME_ALIAS.finditer(header):
         if alias.group(1) != 'import':
             raise ValueError(f'"time" imported as {alias.group(1)}')
+    # Only the real testing/synctest package makes a bubble.
     bubbles = [body for match in GO_BUBBLE.finditer(code)
-               if (body := _bubble_body(code, match.end() - 1))]
+               if (body := _bubble_body(code, match.end() - 1))] if GO_SYNCTEST_IMPORT.search(header) else []
     waits = []
-    for match in GO_SLEEP.finditer(code):
-        if ZERO.match(code, match.end()) or any(a <= match.start() < b for a, b in bubbles):
-            continue
+
+    def add(match):
+        if any(a <= match.start() < b for a, b in bubbles):
+            return
         line = code.count('\n', 0, match.start()) + 1
         end = code.find('\n', match.start())
         waits.append((line, text[match.start():end if end >= 0 else len(text)].strip()))
-    return waits
+
+    for match in GO_SLEEP.finditer(code):
+        call = re.compile(r'\s*\(').match(code, match.end())
+        if call and ZERO.match(code, call.end()):
+            continue
+        add(match)  # a call with a non-zero argument, or time.Sleep used as a value
+    for match in GO_RECEIVE.finditer(code):
+        line_start = code.rfind('\n', 0, match.start()) + 1
+        if re.match(r'case\b', code[line_start:match.start()].strip()) or ZERO.match(code, match.end()):
+            continue  # a select case is a failure bound, not a wait
+        add(match)
+    return sorted(waits)
 
 
 def test_files(root):
-    """Return (files, findings). Broken links are kept so reading them fails loudly."""
-    files = sorted(p for p in (root / 'tools').glob('test_*.py') if not p.is_dir())
-    findings = []
-    runtime = root / 'runtime'
+    """Return (files, findings): every test_*.py and *_test.go under root.
+
+    Broken links are kept so that reading them fails loudly, and a directory
+    that cannot be listed is a finding, never a tree without waits.
+    """
+    files, findings = [], []
 
     def unreadable(error):
-        where = Path(error.filename).relative_to(root).as_posix() if error.filename else 'runtime'
+        where = Path(error.filename).relative_to(root).as_posix() if error.filename else '.'
         findings.append(f'unreadable-test: {where}: cannot list: {error.strerror or error}')
 
-    if runtime.is_dir():
-        for directory, dirs, names in os.walk(runtime, onerror=unreadable):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-            files += sorted(Path(directory) / n for n in names if n.endswith('_test.go'))
+    for directory, dirs, names in os.walk(root, onerror=unreadable):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(names):
+            path = Path(directory) / name
+            if (PY_TEST.match(name) or name.endswith('_test.go')) and not path.is_dir():
+                files.append(path)
     return files, findings
 
 
 def read_allowlist(path):
-    """Return ({path: reason}, findings)."""
+    """Return ({path: (count, reason)}, findings)."""
     entries, findings = {}, []
     try:
         lines = path.read_text(encoding='utf-8').splitlines()
@@ -328,17 +396,19 @@ def read_allowlist(path):
         line = raw.strip()
         if not line or line.startswith('#'):
             continue
-        name, sep, reason = line.partition(':')
-        name, reason = name.strip(), reason.strip()
+        parts = [part.strip() for part in line.split(':', 2)]
+        name = parts[0]
         posix = PurePosixPath(name)
-        if not sep or not name or posix.is_absolute() or '..' in posix.parts or '\\' in name:
-            findings.append(f'allowlist-malformed: line {number}: expected path:reason, got {line!r}')
-        elif not reason:
+        if len(parts) < 3 or not name or posix.is_absolute() or '..' in posix.parts or '\\' in name:
+            findings.append(f'allowlist-malformed: line {number}: expected path:count:reason, got {line!r}')
+        elif not re.fullmatch(r'[1-9]\d*', parts[1]):
+            findings.append(f'allowlist-malformed: line {number}: {name}: count {parts[1]!r} is not a positive integer')
+        elif not parts[2]:
             findings.append(f'allowlist-malformed: line {number}: {name} has no reason')
         elif name in entries:
             findings.append(f'allowlist-malformed: line {number}: {name} is listed twice')
         else:
-            entries[name] = reason
+            entries[name] = (int(parts[1]), parts[2])
     return entries, findings
 
 
@@ -346,7 +416,7 @@ def check_clock(root, allowlist_path):
     entries, findings = read_allowlist(allowlist_path)
     files, listing = test_files(root)
     findings += listing
-    waiting = set()
+    found = {}
     for path in files:
         name = path.relative_to(root).as_posix()
         try:
@@ -355,13 +425,20 @@ def check_clock(root, allowlist_path):
         except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
             findings.append(f'unreadable-test: {name}: {error}')
             continue
-        if waits:
-            waiting.add(name)
-            if name not in entries:
-                findings += [f'real-clock-wait: {name}:{line}: {what}' for line, what in waits]
-    for name in entries:
-        if name not in waiting:
+        if not waits:
+            continue
+        found[name] = len(waits)
+        allowed = entries.get(name, (0, ''))[0]
+        if len(waits) > allowed:
+            if allowed:
+                findings.append(f'real-clock-wait: {name}: {len(waits)} waits, the allowlist accepts {allowed}')
+            findings += [f'real-clock-wait: {name}:{line}: {what}' for line, what in waits]
+    for name, (count, _) in entries.items():
+        if name not in found:
             findings.append(f'allowlist-stale: {name}: no real-clock wait found; remove the entry')
+        elif found[name] < count:
+            findings.append(f'allowlist-stale: {name}: {found[name]} waits, the allowlist accepts {count}; '
+                            f'lower the count to {found[name]}')
     return findings
 
 
@@ -372,7 +449,11 @@ def run(root, base='origin/main', skip_suites=False, allowlist=None, suite_timeo
     if not allow_dirty:
         findings += check_clean(root)
     if not skip_suites:
+        dirty_before = any(f.startswith('dirty-tree') for f in findings)
         findings += check_suites(root, suite_timeout)
+        if not allow_dirty and not dirty_before:
+            # The suites run the tree's code: they must leave it as they found it.
+            findings += [f.replace('dirty-tree: ', 'dirty-tree: after the suites: ', 1) for f in check_clean(root)]
     findings += check_clock(root, Path(allowlist) if allowlist else root / ALLOWLIST)
     return findings
 

@@ -22,6 +22,7 @@ import pre_audit_check as check  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SLEEP = 'time' + '.sleep'
+ASLEEP = 'asyncio' + '.sleep'
 GO_SLEEP = 'time' + '.Sleep'
 GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
                GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid',
@@ -98,6 +99,21 @@ class BaseTest(unittest.TestCase):
         findings = check.check_base(repo.root, 'origin/main')
         self.assertEqual(names(findings), ['base-missing'])
         self.assertIn('git fetch origin main', findings[0])
+
+    def test_ancestry_error_is_refused(self):
+        # merge-base --is-ancestor exits 128 (not 0 or 1) on an error: never a pass.
+        repo = Repo(self)
+        real = check.git
+
+        def failing(root, *args):
+            if args[:2] == ('merge-base', '--is-ancestor'):
+                return subprocess.CompletedProcess(args, 128, '', 'fatal: bad object\n')
+            return real(root, *args)
+
+        with mock.patch.object(check, 'git', failing):
+            findings = check.check_base(repo.root, 'origin/main')
+        self.assertEqual(findings, ['stale-base: cannot compare HEAD with origin/main: fatal: bad object'])
+        self.assertEqual(check.check_base(repo.root, 'origin/main'), [])
 
     def test_outside_a_repository_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -183,7 +199,6 @@ class PythonWaitTest(unittest.TestCase):
 
     def test_unrelated_sleep_names_are_not_waits(self):
         self.assertEqual(self.waits('def sleep(s):\n    pass\nsleep(1)\n'), [])
-        self.assertEqual(self.waits('import asyncio\nasyncio.sleep(1)\n'), [])
         self.assertEqual(self.waits('class C:\n    def sleep(self, s): pass\nC().sleep(1)\n'), [])
         self.assertEqual(self.waits(f'import time as clock\n{SLEEP}(1)\n'), [])
 
@@ -219,6 +234,31 @@ class PythonWaitTest(unittest.TestCase):
                   f'    run(["python", "-c", "import time;{SLEEP}(9)"])\n')
         self.assertEqual([line for line, _ in self.waits(source)], [3])
 
+    def test_closure_defined_in_a_patched_body_is_not_patched(self):
+        source = (f'import time\nfrom unittest import mock\n'
+                  f'with mock.patch("time.sleep"):\n'
+                  f'    later = lambda: {SLEEP}(1)\n'
+                  f'    def poll():\n        {SLEEP}(2)\n'
+                  f'    {SLEEP}(3)\n'
+                  f'@mock.patch("time.sleep")\ndef test(fake):\n'
+                  f'    def inner():\n        {SLEEP}(4)\n    {SLEEP}(5)\n    return inner\n')
+        self.assertEqual([line for line, _ in self.waits(source)], [4, 6, 11])
+
+    def test_asyncio_sleep_is_a_wait(self):
+        self.assertEqual(len(self.waits(f'import asyncio\n{ASLEEP}(1)\n')), 1)
+        self.assertEqual(len(self.waits('from asyncio import sleep as nap\nnap(0.5)\n')), 1)
+        self.assertEqual(len(self.waits(f'import asyncio\nrun(side_effect={ASLEEP})\n')), 1)
+        self.assertEqual(len(self.waits(f"run(['python', '-c', 'import asyncio;{ASLEEP}(3)'])\n")), 1)
+        with self.assertRaises(ValueError):
+            self.waits('from asyncio import *\n')
+        # Twins: asyncio.sleep(0) only yields; a patched asyncio.sleep is the fake.
+        self.assertEqual(self.waits(f'import asyncio\n{ASLEEP}(0)\n{ASLEEP}(delay=0)\n'), [])
+        self.assertEqual(self.waits(f'import asyncio\nfrom unittest import mock\n'
+                                    f'with mock.patch("asyncio.sleep"):\n    {ASLEEP}(1)\n'), [])
+        # Patching one module's sleep does not fake the other's.
+        self.assertEqual(len(self.waits(f'import asyncio, time\nfrom unittest import mock\n'
+                                        f'with mock.patch("time.sleep"):\n    {ASLEEP}(1)\n')), 1)
+
     def test_child_script_line_is_reported(self):
         source = 'X = """\nimport time\n' + SLEEP + '(5)\n"""\n'
         self.assertEqual([line for line, _ in check.python_waits(source)], [3])
@@ -228,6 +268,9 @@ class PythonWaitTest(unittest.TestCase):
             self.waits('from time import *\n')
         with self.assertRaises(SyntaxError):
             self.waits('def broken(:\n')
+
+
+SYNCTEST = '"testing"\n\t"testing/synctest"\n\t"time"'
 
 
 class GoWaitTest(unittest.TestCase):
@@ -248,8 +291,11 @@ class GoWaitTest(unittest.TestCase):
         body = (f'func TestX(t *testing.T) {{\n\tsynctest.Test(t, func(t *testing.T) {{\n'
                 f'\t\t{GO_SLEEP}(time.Minute) // fake clock (")\n\t}})\n'
                 f'\t{GO_SLEEP}(time.Second)\n}}')
-        waits = self.go(body, imports='"testing"\n\t"testing/synctest"\n\t"time"')
+        waits = self.go(body, imports=SYNCTEST)
         self.assertEqual([line for line, _ in waits], [13])
+        # Without the testing/synctest import, synctest is some other package.
+        self.assertEqual([line for line, _ in self.go(body)], [10, 12])
+        self.assertEqual(len(self.go(body, imports='"testing"\n\tsynctest "example.com/fake"\n\t"time"')), 2)
 
     def test_space_and_comments_around_the_selector(self):
         for call in ('time . Sleep (1)', 'time.Sleep /* why */ (1)', 'time.\n\tSleep(1)'):
@@ -257,21 +303,35 @@ class GoWaitTest(unittest.TestCase):
                 self.assertEqual(len(self.go(f'func f() {{ {call} }}')), 1)
         body = (f'func TestX(t *testing.T) {{\n\tsynctest.Test /* why */ (t, func(t *testing.T) {{\n'
                 f'\t\t{GO_SLEEP}(time.Minute)\n\t}})\n}}')
-        self.assertEqual(self.go(body), [])
+        self.assertEqual(self.go(body, imports=SYNCTEST), [])
         self.assertEqual(self.go('func f() { notime.Sleep(1); x.time.Sleep(1) }'), [])
 
     def test_only_the_bubble_callback_body_is_exempt(self):
         early = (f'func TestX(t *testing.T) {{\n\tsynctest.Test(\n\t\tfunc() *testing.T {{\n'
                  f'\t\t\t{GO_SLEEP}(time.Second)\n\t\t\treturn t\n\t\t}}(),\n'
                  f'\t\tfunc(t *testing.T) {{ {GO_SLEEP}(time.Minute) }},\n\t)\n}}')
-        self.assertEqual([line for line, _ in self.go(early)], [11])
+        self.assertEqual([line for line, _ in self.go(early, imports=SYNCTEST)], [12])
         named = f'func run(t *testing.T) {{ {GO_SLEEP}(1) }}\nfunc TestX(t *testing.T) {{ synctest.Test(t, run) }}'
-        self.assertEqual(len(self.go(named)), 1)
+        self.assertEqual(len(self.go(named, imports=SYNCTEST)), 1)
         trailing = f'func TestX(t *testing.T) {{ synctest.Run(func() {{ {GO_SLEEP}(1) }},\n) }}'
-        self.assertEqual(self.go(trailing), [])
+        self.assertEqual(self.go(trailing, imports=SYNCTEST), [])
         invoked = (f'func TestX(t *testing.T) {{ synctest.Test(t, func() func(*testing.T) {{\n'
                    f'\t{GO_SLEEP}(time.Second)\n\treturn func(*testing.T) {{}}\n}}()) }}')
-        self.assertEqual(len(self.go(invoked)), 1)
+        self.assertEqual(len(self.go(invoked, imports=SYNCTEST)), 1)
+
+    def test_sleep_used_as_a_value_is_a_wait(self):
+        self.assertEqual(len(self.go('var pause = time.Sleep')), 1)
+        self.assertEqual(len(self.go('func f() { run(time.Sleep) }')), 1)
+        self.assertEqual(self.go('type s struct{ time.Duration }\nvar x = time.Second'), [])
+        self.assertEqual(self.go('var s = mypkg.time.Sleep; var t = Sleeper; var u = time.Sleeper'), [])
+
+    def test_standalone_receive_from_a_timer_is_a_wait(self):
+        body = ('func f() {\n\t<-time.After(time.Second)\n\tv := <- time . Tick (time.Second)\n'
+                '\t_ = v\n\tselect {\n\tcase <-time.After(time.Second):\n'
+                '\tcase t := <-time.Tick(time.Second):\n\t\t_ = t\n\t}\n\t<-time.After(0)\n}')
+        self.assertEqual([line for line, _ in self.go(body)], [9, 10])
+        bubble = f'func TestX(t *testing.T) {{ synctest.Test(t, func(t *testing.T) {{ <-time.After(time.Hour) }}) }}'
+        self.assertEqual(self.go(bubble, imports=SYNCTEST), [])
 
     def test_aliased_time_import_with_comments_is_unreadable(self):
         for imports in ('clock /* real */ "time"', 'clock "time" /* real */', 'clock // why\n\t"time"'):
@@ -301,29 +361,60 @@ class ClockAndAllowlistTest(unittest.TestCase):
         repo.write('tools/test_slow.py', f'import time\n{SLEEP}(1)\n')
         repo.write('runtime/k8s/x/slow_test.go', f'package x\n\nimport "time"\n\nfunc f() {{ {GO_SLEEP}(1) }}\n')
         self.assertEqual(repo.clock(), [
-            f'real-clock-wait: tools/test_slow.py:2: {SLEEP}(1)',
             f'real-clock-wait: runtime/k8s/x/slow_test.go:5: {GO_SLEEP}(1) }}',
+            f'real-clock-wait: tools/test_slow.py:2: {SLEEP}(1)',
         ])
+
+    def test_test_files_anywhere_in_the_repository_are_scanned(self):
+        repo = Repo(self)
+        repo.write('deploy/x/tests/test_retry.py', f'import time\n{SLEEP}(1)\n')
+        repo.write('runtime/k8s/tools/test_gateway.py', f'import time\n{SLEEP}(1)\n')
+        repo.write('examples/y/z_test.go', f'package z\n\nimport "time"\n\nfunc f() {{ {GO_SLEEP}(1) }}\n')
+        self.assertEqual(sorted(f.split(':')[1].strip() for f in repo.clock()),
+                         ['deploy/x/tests/test_retry.py', 'examples/y/z_test.go', 'runtime/k8s/tools/test_gateway.py'])
+
+    def test_more_waits_than_the_count_are_refused(self):
+        repo = Repo(self)
+        repo.write('runtime/k8s/x/slow_test.go',
+                   f'package x\n\nimport "time"\n\nfunc f() {{ {GO_SLEEP}(1) }}\nfunc g() {{ {GO_SLEEP}(2) }}\n')
+        repo.write(check.ALLOWLIST, 'runtime/k8s/x/slow_test.go:1:polls a fake server\n')
+        self.assertEqual(repo.clock(), [
+            'real-clock-wait: runtime/k8s/x/slow_test.go: 2 waits, the allowlist accepts 1',
+            f'real-clock-wait: runtime/k8s/x/slow_test.go:5: {GO_SLEEP}(1) }}',
+            f'real-clock-wait: runtime/k8s/x/slow_test.go:6: {GO_SLEEP}(2) }}',
+        ])
+        # Twin: the exact count passes.
+        repo.write(check.ALLOWLIST, 'runtime/k8s/x/slow_test.go:2:polls a fake server\n')
+        self.assertEqual(repo.clock(), [])
+
+    def test_fewer_waits_than_the_count_are_stale(self):
+        repo = Repo(self)
+        repo.write('tools/test_slow.py', f'import time\n{SLEEP}(1)\n')
+        repo.write(check.ALLOWLIST, 'tools/test_slow.py:2:child hangs\n')
+        self.assertEqual(repo.clock(), [
+            'allowlist-stale: tools/test_slow.py: 1 waits, the allowlist accepts 2; lower the count to 1'])
 
     def test_listed_waits_pass(self):
         repo = Repo(self)
         repo.write('tools/test_slow.py', f'import time\n{SLEEP}(1)\n')
         repo.write('runtime/k8s/x/slow_test.go', f'package x\n\nimport "time"\n\nfunc f() {{ {GO_SLEEP}(1) }}\n')
-        repo.write(check.ALLOWLIST, '# reviewed\n\ntools/test_slow.py: child hangs\n'
-                                    'runtime/k8s/x/slow_test.go:polls a fake server\n')
+        repo.write(check.ALLOWLIST, '# reviewed\n\ntools/test_slow.py: 1 : child hangs\n'
+                                    'runtime/k8s/x/slow_test.go:1:polls a fake server: with a colon\n')
         self.assertEqual(repo.clock(), [])
 
     def test_files_outside_the_scanned_set_are_ignored(self):
         repo = Repo(self)
         repo.write('tools/helper.py', f'import time\n{SLEEP}(1)\n')
         repo.write('runtime/k8s/x/main.go', f'package x\n\nimport "time"\n\nfunc f() {{ {GO_SLEEP}(1) }}\n')
-        repo.write('runtime/node_modules/m/a_test.go', f'package m\nfunc f() {{ {GO_SLEEP}(1) }}\n')
+        for skipped in sorted(check.SKIP_DIRS - {'.git'}):
+            repo.write(f'{skipped}/m/a_test.go', f'package m\nfunc f() {{ {GO_SLEEP}(1) }}\n')
+            repo.write(f'deploy/{skipped}/test_x.py', f'import time\n{SLEEP}(1)\n')
         self.assertEqual(repo.clock(), [])
 
     def test_stale_entry_is_refused(self):
         repo = Repo(self)
         repo.write('tools/test_fixed.py', f'import time\n{SLEEP}(0)\n')
-        repo.write(check.ALLOWLIST, 'tools/test_fixed.py:used to hang\ntools/test_gone.py:deleted file\n')
+        repo.write(check.ALLOWLIST, 'tools/test_fixed.py:1:used to hang\ntools/test_gone.py:3:deleted file\n')
         self.assertEqual(repo.clock(), [
             'allowlist-stale: tools/test_fixed.py: no real-clock wait found; remove the entry',
             'allowlist-stale: tools/test_gone.py: no real-clock wait found; remove the entry',
@@ -332,18 +423,22 @@ class ClockAndAllowlistTest(unittest.TestCase):
     def test_malformed_entries_are_refused(self):
         repo = Repo(self)
         repo.write('tools/test_slow.py', f'import time\n{SLEEP}(1)\n')
-        cases = ['tools/test_slow.py', 'tools/test_slow.py:', 'tools/test_slow.py:   ',
-                 '/abs/test_slow.py:reason', '../tools/test_slow.py:reason', ':reason',
-                 'tools\\test_slow.py:reason']
+        cases = ['tools/test_slow.py', 'tools/test_slow.py:', 'tools/test_slow.py:1:',
+                 'tools/test_slow.py:1:   ', 'tools/test_slow.py:reason', 'tools/test_slow.py:0:reason',
+                 'tools/test_slow.py:-1:reason', 'tools/test_slow.py:01:reason', 'tools/test_slow.py:1.0:reason',
+                 '/abs/test_slow.py:1:reason', '../tools/test_slow.py:1:reason', ':1:reason',
+                 'tools\\test_slow.py:1:reason']
         for line in cases:
             with self.subTest(line=line):
                 repo.write(check.ALLOWLIST, line + '\n')
                 self.assertIn('allowlist-malformed', names(repo.clock()))
+        repo.write(check.ALLOWLIST, 'tools/test_slow.py:1:reason\n')
+        self.assertEqual(repo.clock(), [])
 
     def test_duplicate_entry_is_refused(self):
         repo = Repo(self)
         repo.write('tools/test_slow.py', f'import time\n{SLEEP}(1)\n')
-        repo.write(check.ALLOWLIST, 'tools/test_slow.py:one\ntools/test_slow.py:two\n')
+        repo.write(check.ALLOWLIST, 'tools/test_slow.py:1:one\ntools/test_slow.py:1:two\n')
         self.assertEqual(names(repo.clock()), ['allowlist-malformed'])
         self.assertIn('listed twice', repo.clock()[0])
 
@@ -360,7 +455,7 @@ class ClockAndAllowlistTest(unittest.TestCase):
         repo.write('tools/missing_target.py', f'import time\n{SLEEP}(0)\n')
         self.assertEqual(repo.clock(), [])
 
-    def test_unlistable_runtime_directory_is_refused(self):
+    def test_unlistable_directory_is_refused(self):
         repo = Repo(self)
         repo.write('runtime/k8s/x/a_test.go', 'package x\n')
         real_walk = os.walk
@@ -378,7 +473,7 @@ class ClockAndAllowlistTest(unittest.TestCase):
         repo = Repo(self)
         repo.write('tools/test_broken.py', 'def broken(:\n')
         repo.write('runtime/a_test.go', 'package a\nvar s = `open\n')
-        repo.write(check.ALLOWLIST, 'tools/test_broken.py:listing does not excuse a parse error\n')
+        repo.write(check.ALLOWLIST, 'tools/test_broken.py:1:listing does not excuse a parse error\n')
         self.assertEqual(names(repo.clock()), ['unreadable-test', 'unreadable-test', 'allowlist-stale'])
 
 
@@ -415,6 +510,41 @@ class RunTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(names(repo.run()), ['dirty-tree', 'real-clock-wait'])
         self.assertEqual(snapshot(), before)
+
+    def test_full_run_leaves_files_refs_and_fetch_head_alone(self):
+        repo = Repo(self)
+        repo.write('tools/test_check_ok2.py', PASSING_SUITE)
+        repo.commit('suites')
+        git(repo.root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        git(repo.root, 'pack-refs', '--all')
+        (repo.root / '.git/FETCH_HEAD').write_text(git(repo.root, 'rev-parse', 'HEAD') + "\t\tbranch 'main'\n")
+
+        def snapshot():
+            files = sorted(p for p in repo.root.rglob('*') if p.is_file())
+            return {str(p.relative_to(repo.root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in files
+                    if 'objects' not in p.relative_to(repo.root).parts}, git(repo.root, 'for-each-ref')
+
+        before = snapshot()
+        self.assertIn('.git/FETCH_HEAD', before[0])
+        self.assertIn('.git/packed-refs', before[0])
+        self.assertEqual(repo.run(), [])
+        self.assertEqual(snapshot(), before)
+
+    def test_suites_that_dirty_the_tree_are_refused(self):
+        repo = Repo(self)
+        repo.write('tools/test_check_writer.py', 'import pathlib, unittest\nclass T(unittest.TestCase):\n'
+                   '    def test_w(self):\n        pathlib.Path("tools/leftover.txt").write_text("x")\n')
+        repo.commit('writer')
+        self.assertEqual(repo.run(), [
+            'dirty-tree: after the suites: 1 uncommitted or untracked path(s); the result would not '
+            'describe HEAD; commit or stash them (or pass --allow-dirty)'])
+        # Twin: a suite that writes only to a temporary directory passes.
+        (repo.root / 'tools/leftover.txt').unlink()
+        repo.write('tools/test_check_writer.py', 'import tempfile, pathlib, unittest\nclass T(unittest.TestCase):\n'
+                   '    def test_w(self):\n        with tempfile.TemporaryDirectory() as d:\n'
+                   '            pathlib.Path(d, "x").write_text("x")\n')
+        repo.commit('writer in a temporary directory')
+        self.assertEqual(repo.run(), [])
 
     def test_cli_exit_status_and_output(self):
         repo = Repo(self)
