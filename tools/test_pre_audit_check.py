@@ -151,6 +151,12 @@ class CleanTreeTest(unittest.TestCase):
         self.assertEqual(check.check_clean(repo.root), [])
         self.assertEqual((repo.root / '.git/index').read_bytes(), index)
 
+    def test_untracked_file_hidden_by_git_config_is_refused(self):
+        repo = Repo(self)
+        git(repo.root, 'config', 'status.showUntrackedFiles', 'no')
+        repo.write('runtime/k8s/x/new_test.go', 'package x\n')
+        self.assertEqual(names(check.check_clean(repo.root)), ['dirty-tree'])
+
     def test_allow_dirty_skips_only_the_clean_check(self):
         repo = Repo(self)
         repo.write('tools/test_new.py', PASSING_SUITE)
@@ -173,6 +179,23 @@ class SuitesTest(unittest.TestCase):
     def test_only_test_check_files_are_run(self):
         repo = Repo(self)
         repo.write('tools/test_other.py', FAILING_SUITE)
+        self.assertEqual(check.check_suites(repo.root, 120), [])
+
+    def test_empty_discovery_is_refused(self):
+        repo = Repo(self)
+        (repo.root / 'tools/test_check_ok.py').unlink()
+        self.assertEqual(names(check.check_suites(repo.root, 120)), ['suites-empty'])
+        repo.write('tools/test_check_empty.py', 'import unittest\n')
+        self.assertEqual(names(check.check_suites(repo.root, 120)), ['suites-empty'])
+        # Python before 3.12 exits 0 and prints "Ran 0 tests".
+        old = subprocess.CompletedProcess((), 0, '', '\n---\nRan 0 tests in 0.000s\n\nOK\n')
+        with mock.patch.object(check.subprocess, 'run', return_value=old):
+            self.assertEqual(names(check.check_suites(repo.root, 120)), ['suites-empty'])
+        ok = subprocess.CompletedProcess((), 0, '', '.\n---\nRan 1 test in 0.001s\n\nOK\n')
+        with mock.patch.object(check.subprocess, 'run', return_value=ok):
+            self.assertEqual(check.check_suites(repo.root, 120), [])
+        # Twin: one test is enough.
+        repo.write('tools/test_check_one.py', PASSING_SUITE)
         self.assertEqual(check.check_suites(repo.root, 120), [])
 
     def test_suite_timeout_is_refused(self):
@@ -233,6 +256,23 @@ class PythonWaitTest(unittest.TestCase):
         source = (f'from unittest import mock\nwith mock.patch("time.sleep"):\n'
                   f'    run(["python", "-c", "import time;{SLEEP}(9)"])\n')
         self.assertEqual([line for line, _ in self.waits(source)], [3])
+
+    def test_unverifiable_patch_replacements_are_not_the_fake(self):
+        for patch in ('mock.patch("time.sleep", wraps=time.sleep)', 'mock.patch("time.sleep", new=fake)',
+                      'mock.patch("time.sleep", side_effect=hook)', 'mock.patch("time.sleep", fake)',
+                      'mock.patch("time.sleep", **options)', 'mock.patch.object(time, "sleep", fake)',
+                      'mock.patch.object(time, "sleep", new_callable=Fake)'):
+            with self.subTest(patch=patch):
+                source = f'import time\nfrom unittest import mock\nwith {patch}:\n    {SLEEP}(1)\n'
+                self.assertIn(4, [line for line, _ in self.waits(source)])
+        # Twin: return_value only shapes the mock's answer.
+        source = f'import time\nfrom unittest import mock\nwith mock.patch("time.sleep", return_value=None):\n    {SLEEP}(1)\n'
+        self.assertEqual(self.waits(source), [])
+
+    def test_name_imported_before_the_patch_keeps_the_real_sleep(self):
+        source = (f'import time\nfrom time import sleep\nfrom unittest import mock\n'
+                  f'with mock.patch("time.sleep"):\n    sleep(1)\n    run(sleep)\n    {SLEEP}(2)\n')
+        self.assertEqual([line for line, _ in self.waits(source)], [5, 6])
 
     def test_closure_defined_in_a_patched_body_is_not_patched(self):
         source = (f'import time\nfrom unittest import mock\n'
@@ -318,6 +358,20 @@ class GoWaitTest(unittest.TestCase):
         invoked = (f'func TestX(t *testing.T) {{ synctest.Test(t, func() func(*testing.T) {{\n'
                    f'\t{GO_SLEEP}(time.Second)\n\treturn func(*testing.T) {{}}\n}}()) }}')
         self.assertEqual(len(self.go(invoked, imports=SYNCTEST)), 1)
+
+    def test_select_case_split_across_lines_is_not_a_wait(self):
+        body = ('func f() {\n\tselect {\n\tcase // failure bound\n\t\t<-time.After(time.Second):\n'
+                '\tcase v, ok :=\n\t\t<-time.Tick(time.Second):\n\t\t_, _ = v, ok\n'
+                '\t\t<-time.After(time.Second)\n\t}\n\tvar casement = 1\n\t_ = casement\n'
+                '\t<-time.After(time.Second)\n}')
+        self.assertEqual([line for line, _ in self.go(body)], [15, 19])
+
+    def test_backtick_import_paths_are_read(self):
+        with self.assertRaises(ValueError):
+            self.go('', imports='clock `time`')
+        self.assertEqual(self.go('', imports='`time`'), [])
+        bubble = f'func TestX(t *testing.T) {{ synctest.Test(t, func(t *testing.T) {{ {GO_SLEEP}(1) }}) }}'
+        self.assertEqual(self.go(bubble, imports='"testing"\n\t`testing/synctest`\n\t"time"'), [])
 
     def test_sleep_used_as_a_value_is_a_wait(self):
         self.assertEqual(len(self.go('var pause = time.Sleep')), 1)

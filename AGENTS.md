@@ -74,9 +74,10 @@ code, put these two things in the pull request body. The
 
 The independent audit checks the table first.
 
-**Review order.** Request the independent audit only when all three hold: CI
-has finished, the CodeRabbit review covers the head commit, and there are 0
-unresolved review threads. Check these three on the pull request itself;
+**Review order.** Keep this order. First, CI finishes on the head commit.
+Then the CodeRabbit review covers that same head commit. Then, with 0
+unresolved review threads, request the independent audit. Check these on the
+pull request itself;
 `tools/pre_audit_check.py` does not. Run that script as well: it checks that
 the branch contains `origin/main` (fetch first), that the working tree is
 clean, that the `tools/test_check_*.py` suites pass, and that no test file

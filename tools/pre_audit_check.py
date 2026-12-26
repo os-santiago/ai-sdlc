@@ -13,7 +13,8 @@ analysis. This check prints one named reason per line and exits 1 when:
   review. ``--allow-dirty`` skips this and says so.
 * ``suites-failed``: ``python -m unittest discover -s tools -p
   'test_check_*.py'`` exits nonzero (``suites-timeout`` when it outlasts
-  ``--suite-timeout``). ``--skip-suites`` skips this check and says so.
+  ``--suite-timeout``; ``suites-empty`` when it runs no test at all).
+  ``--skip-suites`` skips this check and says so.
 * ``real-clock-wait``: a test file waits on the real clock more often than
   the reviewed allowlist (tools/pre_audit_check_allowlist.txt) accepts for
   it. The test files are every ``test_*.py`` and ``*_test.go`` in the
@@ -27,8 +28,12 @@ analysis. This check prints one named reason per line and exits 1 when:
     a non-zero argument inside a string literal, which is a script the test
     runs in a child process. A call or reference that runs directly in the
     body of a ``with`` or of a function decorated by ``patch('...M.sleep')``
-    / ``patch.object(M, 'sleep')`` is the fake, except inside a function or
-    lambda defined there: a closure can run after the patch ends;
+    / ``patch.object(M, 'sleep')`` is the fake when it is looked up as
+    ``M.sleep`` (a name imported with ``from time import sleep`` keeps the
+    real function) and the patch has no ``new``, ``wraps``, ``side_effect``
+    or ``new_callable`` (``wraps`` keeps the real clock; the others run code
+    the scan cannot verify), except inside a function or lambda defined
+    there: a closure can run after the patch ends;
   - in Go, in code (not in a comment or string): ``time.Sleep`` called with
     an argument other than ``0`` or used as a value (``p := time.Sleep``); and
     a receive ``<-time.After(...)`` / ``<-time.Tick(...)`` that is not a
@@ -85,9 +90,11 @@ PY_STRING_SLEEP = re.compile(r'\b(?:time|asyncio)\.sleep\(')
 # Go allows space (and comments, which are blanked first) around the selector.
 GO_SLEEP = re.compile(r'(?<![\w.])time\s*\.\s*Sleep\b')
 GO_RECEIVE = re.compile(r'<-\s*time\s*\.\s*(?:After|Tick)\s*\(')
-GO_SYNCTEST_IMPORT = re.compile(r'"testing/synctest"')
+GO_SYNCTEST_IMPORT = re.compile(r'"testing/synctest"|`testing/synctest`')
+# A receive that is a select case: case [v[, ok] :=|=] <-..., across lines.
+GO_CASE_BEFORE = re.compile(r'\bcase\s+(?:[\w\s,]*?(?::=|=)\s*)?$')
 GO_BUBBLE = re.compile(r'(?<![\w.])synctest\s*\.\s*(?:Test|Run)\s*\(')
-GO_TIME_ALIAS = re.compile(r'(?<![\w.])([A-Za-z_]\w*|\.)\s+"time"')
+GO_TIME_ALIAS = re.compile(r'(?<![\w.])([A-Za-z_]\w*|\.)\s+(?:"time"|`time`)')
 GO_FIRST_DECL = re.compile(r'(?m)^(?:func|type|var|const)\b')
 CLOSERS = {'(': ')', '{': '}', '[': ']'}
 
@@ -112,7 +119,7 @@ def check_base(root, base):
 
 def check_clean(root):
     """Refuse when the working tree differs from HEAD: the result must describe HEAD."""
-    status = git(root, '--no-optional-locks', 'status', '--porcelain')
+    status = git(root, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all')
     if status.returncode != 0:
         return ['dirty-tree: git status failed; cannot tell whether the result describes HEAD']
     changed = status.stdout.splitlines()
@@ -130,6 +137,10 @@ def check_suites(root, timeout):
                                 capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return [f"suites-timeout: python {' '.join(SUITE_COMMAND)} ran longer than {timeout:g}s"]
+    ran = re.search(r'^Ran (\d+) tests? in ', result.stderr, re.MULTILINE)
+    # Python 3.12+ exits 5 when no test ran; older versions exit 0 with "Ran 0 tests".
+    if result.returncode == 5 or (result.returncode == 0 and (not ran or ran.group(1) == '0')):
+        return [f"suites-empty: python {' '.join(SUITE_COMMAND)} ran no tests"]
     if result.returncode != 0:
         sys.stderr.write(''.join(result.stderr.splitlines(keepends=True)[-40:]))
         return [f"suites-failed: python {' '.join(SUITE_COMMAND)} exited {result.returncode}"]
@@ -190,16 +201,20 @@ def python_waits(text):
         if not isinstance(node, ast.Call):
             return None
         func, args = node.func, node.args
+        # A replacement the scan cannot see through (wraps= keeps the real
+        # clock; new=/side_effect= run arbitrary code) is not a verified fake.
+        if any(k.arg in ('new', 'wraps', 'side_effect', 'new_callable', None) for k in node.keywords):
+            return None
         name = func.attr if isinstance(func, ast.Attribute) else getattr(func, 'id', '')
         if name == 'patch':
-            if bool(args) and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+            if len(args) == 1 and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
                 for module in SLEEP_MODULES:
                     if args[0].value == f'{module}.sleep' or args[0].value.endswith(f'.{module}.sleep'):
                         return module
             return None
         owner = func.value if isinstance(func, ast.Attribute) else None
         owner_name = owner.attr if isinstance(owner, ast.Attribute) else getattr(owner, 'id', '')
-        if (name == 'object' and owner_name == 'patch' and len(args) >= 2
+        if (name == 'object' and owner_name == 'patch' and len(args) == 2
                 and isinstance(args[0], ast.Name) and args[0].id in modules
                 and isinstance(args[1], ast.Constant) and args[1].value == 'sleep'):
             return modules[args[0].id]
@@ -218,7 +233,10 @@ def python_waits(text):
         fake.update((id(n), m) for n in _direct_nodes(node.body) for m in patched)
 
     def is_fake(node, module):
-        return (id(node), module) in fake
+        # Only M.sleep looked up at call time is the fake: a name imported
+        # with "from time import sleep" still holds the real function.
+        target = node.func if isinstance(node, ast.Call) else node
+        return isinstance(target, ast.Attribute) and (id(node), module) in fake
 
     waits, called = [], set()
     for node in ast.walk(tree):
@@ -357,8 +375,7 @@ def go_waits(text):
             continue
         add(match)  # a call with a non-zero argument, or time.Sleep used as a value
     for match in GO_RECEIVE.finditer(code):
-        line_start = code.rfind('\n', 0, match.start()) + 1
-        if re.match(r'case\b', code[line_start:match.start()].strip()) or ZERO.match(code, match.end()):
+        if GO_CASE_BEFORE.search(code, 0, match.start()) or ZERO.match(code, match.end()):
             continue  # a select case is a failure bound, not a wait
         add(match)
     return sorted(waits)
