@@ -115,6 +115,23 @@ func TestBindingDigestsReportsGoDigests(t *testing.T) {
 		t.Fatal("binding-digests did not report Go's digests", a, b)
 	}
 	_, _, other, _ := connectPolicies(t, "example/ai-sdlc-eval-other")
+	// X15 (#1781 delta audit): the intake configuration is decoded
+	// strictly. intake.Config has no nested object, so the unknown field is
+	// one json.Unmarshal would ignore at the top level; a trailing second
+	// document is refused too.
+	var generic map[string]any
+	if err := json.Unmarshal([]byte(config), &generic); err != nil {
+		t.Fatal(err)
+	}
+	generic["unknownField"] = map[string]any{"nested": true}
+	unknown, _ := json.Marshal(generic)
+	for _, input := range []string{connectionInput(map[string]any{"policyJSON": frozen, "intakeConfigJSON": string(unknown)}),
+		connectionInput(map[string]any{"policyJSON": frozen, "intakeConfigJSON": config + config})} {
+		var out bytes.Buffer
+		if err := bindingDigests(strings.NewReader(input), &out); err == nil || err.Error() != "binding digests denied" || out.Len() != 0 {
+			t.Fatal("an intake configuration with an unknown field was not refused", err)
+		}
+	}
 	for _, input := range []string{`{}`, `null`, connectionInput(map[string]any{"policyJSON": frozen}),
 		connectionInput(map[string]any{"policyJSON": frozen, "intakeConfigJSON": other}),
 		connectionInput(map[string]any{"policyJSON": "{}", "intakeConfigJSON": config}),
@@ -134,7 +151,7 @@ func TestRepositoryConnectRejectsMalformedPrivateInput(t *testing.T) {
 	_, _, otherConfig, _ := connectPolicies(t, "example/home")
 	digest := strings.Repeat("d", 64)
 	base := map[string]any{"databaseURL": "postgres://private-sentinel@[invalid", "planDigest": digest, "frozenPolicyJSON": frozen,
-		"policyJSON": unfrozen, "intakeConfigJSON": config}
+		"policyJSON": unfrozen, "intakeConfigJSON": config, "manifestSHA256": digest}
 	with := func(key string, value any) string {
 		fields := map[string]any{}
 		for k, v := range base {
@@ -148,7 +165,7 @@ func TestRepositoryConnectRejectsMalformedPrivateInput(t *testing.T) {
 		return connectionInput(fields)
 	}
 	for _, input := range []string{`{}`, `null`, strings.Repeat(" ", 512*1024+1), with("databaseURL", ""), with("frozenPolicyJSON", "{}"),
-		with("policyJSON", "{}"), with("intakeConfigJSON", otherConfig), with("extra", 1), with("planDigest", nil), connectionInput(base)} {
+		with("policyJSON", "{}"), with("intakeConfigJSON", otherConfig), with("extra", 1), with("planDigest", nil), with("manifestSHA256", nil), connectionInput(base)} {
 		var out bytes.Buffer
 		err := connectRepository(strings.NewReader(input), &out)
 		if err == nil || err.Error() != "repository connect denied" || out.Len() != 0 || strings.Contains(err.Error(), "sentinel") {
@@ -166,7 +183,7 @@ func TestRepositoryConnectRejectsMalformedPrivateInput(t *testing.T) {
 	} {
 		var out bytes.Buffer
 		err := connectRepository(strings.NewReader(connectionInput(map[string]any{"databaseURL": base["databaseURL"],
-			"planDigest": digest, "frozenPolicyJSON": pair[0], "policyJSON": pair[1], "intakeConfigJSON": config})), &out)
+			"planDigest": digest, "frozenPolicyJSON": pair[0], "policyJSON": pair[1], "intakeConfigJSON": config, "manifestSHA256": digest})), &out)
 		if err == nil || err.Error() != "repository connect denied: not-frozen-variant" || out.Len() != 0 {
 			t.Fatal("a policy pair that is not a freeze variant was not refused as such:", name, err)
 		}
@@ -267,9 +284,12 @@ ALTER TABLE repository_connections ENABLE TRIGGER repository_connection_no_trunc
 		!inspection.UnboundCurrent || inspection.Version != ConnectInspectionVersion {
 		t.Fatal("the inspection did not read the active plan", err, inspection)
 	}
+	// The reviewed manifest's digest (the installer's manifest_digest): what
+	// the allowlist entry pins, not the compiled project digest.
+	reviewed := strings.Repeat("5", 64)
 	connectInput := func(digest string) map[string]any {
 		return map[string]any{"databaseURL": connection, "planDigest": digest, "frozenPolicyJSON": targetFrozen, "policyJSON": targetPolicy,
-			"intakeConfigJSON": targetConfig}
+			"intakeConfigJSON": targetConfig, "manifestSHA256": reviewed}
 	}
 	// Not allowed: the target was never served and is not in the allowlist.
 	if _, err := run(connect, connectInput(first)); err == nil || err.Error() != "repository connect denied: not-allowed" {
@@ -288,7 +308,7 @@ ALTER TABLE repository_connections ENABLE TRIGGER repository_connection_no_trunc
 	// Allow the target with the policy's manifest, register a second plan
 	// and connect.
 	if _, err := db.RecordRepositoryAllowlist(ctx, store.RepositoryAllowlistChange{Document: store.RepositoryAllowlist{Version: store.RepositoryAllowlistVersion,
-		ClusterUID: "00000000-0000-4000-8000-000000000001", Entries: []store.RepositoryAllowlistEntry{{Repository: target, ManifestSHA256: targetParsed.ProjectSHA256}}},
+		ClusterUID: "00000000-0000-4000-8000-000000000001", Entries: []store.RepositoryAllowlistEntry{{Repository: target, ManifestSHA256: reviewed}}},
 		PreviousDigest: store.RepositoryAllowlistGenesis, Actor: "gh:operator", Reason: "allow the target"}); err != nil {
 		t.Fatal(err)
 	}
