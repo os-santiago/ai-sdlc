@@ -244,4 +244,16 @@ func TestExternalReviewAddressedReplyFencesAnAgedIntent(t *testing.T) {
 	if len(forge2.replies) != 1 || len(forge2.resolves) != 0 {
 		t.Fatal("an aged addressed resolution intent was sent", forge2.replies, forge2.resolves)
 	}
+
+	// Issue #1765 (#1763 audit, T1): the twin with fresh intents is replied
+	// and resolved, so the refusals above come from the send bound and not
+	// from a path that never resolves.
+	cfg3 := enabledPolicy()
+	f3, threads3, forge3, planner3, subject3 := plannerFixture(t, &cfg3)
+	pushedRound(t, f3, &planner3, subject3, []externalreview.Item{{Thread: bot.ID, Path: bot.Path, Line: 3, Text: "The assertion is vacuous."}})
+	threads3.threads = []externalreview.Thread{bot}
+	planner3.Step(context.Background(), subject3)
+	if len(forge3.replies) != 1 || len(forge3.resolves) != 1 {
+		t.Fatal("a fresh addressed reply was not replied and resolved", forge3.replies, forge3.resolves)
+	}
 }
