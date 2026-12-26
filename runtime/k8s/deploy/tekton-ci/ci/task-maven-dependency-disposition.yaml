@@ -286,20 +286,126 @@ spec:
         # refused. A name that only case-folds to .mvn, maven.config or
         # jvm.config is refused, a wrapper-only .mvn passes, and core
         # extensions (they load Maven code before the build) are refused.
+        # Each search writes a file first, so a failed find refuses instead of
+        # reading as "nothing found" (#1755 audit carry-over).
+        mkdir -p /tmp/disposition
+        find "$src" -path "$src/.git" -prune -o -iname .mvn -print0 > /tmp/disposition/mvn-dirs \
+          || refuse 'the search for .mvn directories failed'
         mvn_dirs=()
-        while IFS= read -r -d '' found; do mvn_dirs+=("$found"); done \
-          < <(find "$src" -path "$src/.git" -prune -o -iname .mvn -print0)
+        while IFS= read -r -d '' found; do mvn_dirs+=("$found"); done < /tmp/disposition/mvn-dirs
+        # A build started in a directory reached through a symbolic link reads
+        # the .mvn nearest to the link's target, which a search that never
+        # follows links cannot see when the target is outside the checkout
+        # (build-link -> ../outside with outside/.mvn/maven.config). A link to
+        # a directory outside the checkout is refused; one inside it is
+        # harmless, as its target's .mvn is found where it is.
+        find "$src" -path "$src/.git" -prune -o -type l -print0 > /tmp/disposition/links \
+          || refuse 'the search for symbolic links failed'
+        while IFS= read -r -d '' link; do
+          where="${link#"$src"/}"
+          case "$where" in *[[:cntrl:]]*) refuse 'a symbolic link path has a control character';; esac
+          if [ -d "$link" ]; then
+            physical "$link" || refuse "$where cannot be resolved"
+            case "$physical_path/" in "$src"/*) ;; *) refuse "$where is a symbolic link to a directory outside the checkout";; esac
+          fi
+        done < /tmp/disposition/links
+        # The wrapper a production build may run instead of mvn must be a
+        # published Maven Wrapper file, byte for byte: a hand-edited mvnw could
+        # add -P or -D to every such build without this task seeing it (#1755
+        # audit carry-over). The digests are those of maven-wrapper-distribution
+        # 3.1.1 to 3.4.0 (bin, script and only-script) and maven-wrapper.jar;
+        # a test keeps this list equal to
+        # tools/fixtures/vulnerability-intake/dependency-disposition/maven-wrapper-sha256.json.
+        wrapper_sha256='
+        02db01cc3fa5d4e8adaef1050e716841be703078d043f0314b40fad8211d4c82
+        07e72ac35ecf8c24db67498fc6a9a8e7c64b31ab3798a7119fe73fb7cd6c0331
+        0c19516d855ca6f30e59b0fe47c0162c735418d46b6fa6df3ba5dee7620c74b9
+        1272fb220511bde801c9c42c4ecc60f01644c1c142e27659aba6d96863120fa3
+        19f1c25df8e38234e032fbb8aa908abe231fb0e029991d9d6e6c33e5ada67b39
+        1ada66a0d65291f3b5c0e12f8860cc5d422da76c9f90313a2c0f1cd280ae8ede
+        1c61ed37c2487e40eedf65497c2caff30de826aad9373423e827a4e38ac8f415
+        1eaa87fcb65e50bd40d5adcd6453210325b467fc9e39b02594f18936e24e8ee9
+        22dfd2764290b3f71a33975eeda83554ddec6019c9b87e1e135e0cebc17a48ee
+        2c5d56865bd806b57b0576adede05600fab9972121ef550d3a2f87692903e092
+        33a984fbd4334aa4ed440f807035e419ab9e4a816f0022b68232e9366c375e50
+        34ed90c7995e123bd332f14914eab9f6bdee2890d0d4359ec26c4f43d17c1dcf
+        360b616b24bc3557f0fce98549e102768f2367746501f7d74dad358d0ee794a2
+        38698eaa9548980581a52e2737fcbba0aefe8734d5277646dd9b2ae7da8a9666
+        3d8f20ce6103913be8b52aef6d994e0c54705fb527324ceb9b835b338739c7a8
+        3dc8d558cc15e5051a9ef3778099c6a8bcd83320ba0383ece14811194d08d730
+        3f683f9aaffc06d7f70836904ffe9c438b6453bad1587e3893d5de601154be38
+        3fc5f527d61b239d58d81298a824e949f4182186d1ce9d6bffb247960fab2998
+        46eedb8419bd14fe70d5bb2916d7b6f51806e51b39d5b76a42610384ca929c1c
+        4e2fbf6554bc8a4702cdfdd3bef464f423393d784ddbb037216320ce55d5e4e1
+        4f610e17ebf39037d7860cb4ae96f76e25552c412f1b54709dccc82601573f58
+        5c56c5160dfb671857545345d43d81e2d6d20ee0bf84114fa26fa930401b3520
+        64756ebaa914d6b9fc3cf2b49db1881b69d741c6f4fd3f710ef8b3c4100c66a1
+        653727967d58f4f031362263af3bf5da310720b11c8264a0edfff525d2cdf471
+        6a9d340dc210acdec3e1b8eda6eeea59c9a38ea5d5292c57ac04a6dca232255b
+        733820b4651a64d160fb4441ef1de198466bfbb65be5ccbcf4a0f80e45c8c63f
+        77dc5ab8a653657b5d5714f993e20292935eddac45de95dbc4371fdb3814a046
+        789017133fd689517d6f65d01f8cb9945d984df6e9a6bab0d6b6aea1b39b70f3
+        7cc3215e9c7ec525d793b82ea878441cdaa5b6135f859b0ef396a93bb3c8e6e7
+        7e6e5d26712efd78140f2f63dafe8d17028f6c5c97ac1f746a043110b7a1d9ad
+        7e796a867ef60ce00ae459b7ff314e4b058a238d3524252c57e777aee0e7ffa0
+        8787893032ebb8104c6dae4bc4a5585b3c620251cc770ccbe4690887c346fab0
+        8848b97e6e3d5700383ec5b14daab0079c0a830ed310afb93cb7da2b4d9753be
+        899c806e0cfe0fea34fbb269c9f79f57ffbf0165cd726c02cdc2922ec0ac5274
+        8a7d7b7a0ea364c9615d12a7d9181f33d8f08d74ad5bb08786a9628862274767
+        8c720db91d96ba5f67afa4083726b20eb4be399d86bb859e09eb67436bb230f5
+        8e994ed4c68e2eb5ec4032b6c393efb3c4d66731215f8c53839dc17959bac0d4
+        9357c87277d5b16ca7063977272529780a47fc2139aa2c27c4f9f1b0e0afbd91
+        94793c07cfa412621d5bca972fa04296cd46e32e0e53c7ebe7fc83bd6bbecaf7
+        98668ccba430bbce85d04fa3eb250bf7867a569155b92f33c006b63bef95c2ab
+        9fc29bafef5aaef519a8680bb06afa96a140b40706e81415328e8501293693c7
+        a01a71fc3814dc633456f0348a1def88f595bdb05d9eb1960584fad662e45d5d
+        a0408899a3aea3318d0d3d7849dd17d15eb7f679d33a4702de52414cf5923005
+        a3abd9e59e61e8a34782a1c6f91fdc8110dcf4ddeec215aa9e5b15e4862bc6ab
+        a606d77ee505af58c96386414ee115d9674ea4f1df79d4cbeb049868cd6356d0
+        a8dc94f88395ae5888951c7853d65006900d55288f9b91cf7116148276f968ef
+        ab56330b4bea07c920c12ae5b686e6a19b4d800fe97995b9e84684e68957416b
+        ac9d499a7b1ac4332b947828bfd6e1b91d6c400469629161b8b0b3ad54ee3bc7
+        b335d0ac35e979e842bf127d4c0882fdb1b09e4bd71aafccd0961d58575a33fd
+        b55f12a16f44d94f4f50764dd37c18bbfd54807d33bb25081b79831540fc6f8f
+        cae96cef89ebea3531221f4ae17c23cf8edf67d00eae8306d4186ae1bbed4d02
+        d2b74a8988a1fa8ef82c24594ad0ddc3cf708ffc27726fae870d35ba0612a1d7
+        d9e9038ab0f535e504aad7b71f51f223864e8e43acef3fac512a434c4bd72af4
+        da06b474a55d28fe194d8118de5794542dacfb914600ef77e159a2188a0699fe
+        dabfc9190b01a715982d7bcc58a1a10ce501c8a171219437ae0a02ba5312d385
+        dfd5f8bd31c9bd30e97d9099db4f7a9d1d37e3545e0416699a3ff2f3bc5c6fde
+        e1e5320d0f13fd6753210abec655d13c0011e741e5923e2db0b1b55ecd537c33
+        e63a53cfb9c4d291ebe3c2b0edacb7622bbc480326beaa5a0456e412f52f066a
+        e76ada6af7cefda6d5aeef9fc8508f94689df2e6c9951d8e85b130013016369e
+        e7a345ca718d745a01f80bc932aca4fc3182051978cb11a7294d2f5cd026fcc8
+        edc9b248dd301e15c9d1b8fe1588ca83de0cbc4572e9139dc049ea510d6dae0b
+        ef2db3e4b989dfc8730be62114ddf20d779c3b7a6c8bb84adf46eb54c9ca19ea
+        fa35e3b864da86eb33e87337de78ca245ef97e01e7ed10d31a8934cfafc1314d
+        ff7f21f2ef81723377e3d42d06661c4e3af60cf4bdfb7579ac8f22051399942d
+        '
+        find "$src" -path "$src/.git" -prune -o \( -iname mvnw -o -iname mvnw.cmd -o -iname mvnwDebug -o -iname mvnwDebug.cmd \
+          -o -iname maven-wrapper.jar \) -print0 > /tmp/disposition/wrappers || refuse 'the search for wrapper files failed'
+        while IFS= read -r -d '' found; do
+          where="${found#"$src"/}"
+          case "$where" in *[[:cntrl:]]*) refuse 'a wrapper path has a control character';; esac
+          [ -f "$found" ] && [ ! -L "$found" ] || refuse "$where is a symbolic link or not a regular file"
+          sum="$(sha256sum < "$found")" || refuse "$where cannot be read"
+          case "$wrapper_sha256" in *"
+        ${sum%% *}
+        "*) ;; *) refuse "$where is not a published Maven Wrapper file";; esac
+        done < /tmp/disposition/wrappers
         for found in "${mvn_dirs[@]}"; do
           where="${found#"$src"/}"
           case "$where" in *[[:cntrl:]]*) refuse 'a .mvn path has a control character';; esac
           [ "${found##*/}" = .mvn ] || refuse "$where: only .mvn, in lower case, may name a Maven configuration directory"
           [ ! -L "$found" ] && [ -d "$found" ] || refuse "$where is a symbolic link or not a directory"
+          find "$found" -mindepth 1 -maxdepth 1 \( -iname extensions.xml -o -iname maven.config -o -iname jvm.config \) -print0 \
+            > /tmp/disposition/mvn-entries || refuse "the search in $where failed"
           while IFS= read -r -d '' entry; do
             case "${entry##*/}" in
               maven.config|jvm.config) ;;
               *) refuse "$where/${entry##*/} is not accepted by maven-dependency-disposition (core extensions, or a case variant)";;
             esac
-          done < <(find "$found" -mindepth 1 -maxdepth 1 \( -iname extensions.xml -o -iname maven.config -o -iname jvm.config \) -print0)
+          done < /tmp/disposition/mvn-entries
         done
         # A token must be plain: Maven 3.9 strips quotes in maven.config and the
         # mvn script evals jvm.config.
@@ -953,7 +1059,17 @@ spec:
             'version-order-unknown', # a resolved version cannot be ordered against the fixed version
             'related-package-present',  # a named package is absent but a possible relocation or sibling resolves
             'unchecked-package',     # the issue names a package that no reported finding states
+            'provided-scope-only',   # a fixed package resolves in provided or system scope: the server may supply its own copy
+            'uncovered-profile-dependencies',  # a profile outside the default build declares dependencies or repositories
+            'uncovered-profile-properties',    # a profile outside the default build overrides a property a version uses
         ))
+
+        # Scopes whose artifact the runtime, not the application, supplies: a fixed version there proves nothing
+        # about the copy that runs (#1732 stage 3 design review, V5).
+        SUPPLIED_SCOPES = frozenset(('provided', 'system'))
+        # Elements of a profile outside the default build that change the resolution without a property.
+        UNCOVERED_REFUSED = ('dependencies', 'dependencyManagement', 'repositories')
+        PROPERTY_REFERENCE = re.compile(r'\$\{([^${}]{1,200})\}')
 
         # Qualifiers Maven orders as the release itself (ComparableVersion aliases of "").
         RELEASE_ALIASES = frozenset(('', 'ga', 'final', 'release'))
@@ -1500,15 +1616,22 @@ spec:
             (the child's effective POM never shows a parent's profiles). Allowed: activeByDefault, and a plain
             undotted property the build passes itself (-Dnative), which neither the task nor a default build
             sets. The disposition holds for the default-profile build: profiles reachable only by -P or by such
-            a property are listed in the evidence. models is read_models' list, or the ListingError it
-            raised."""
+            a property are listed in the evidence. A profile is covered (its effect is in the listing whatever
+            production passes) only when it is activeByDefault and every sibling of its POM is too: Maven turns
+            off a POM's activeByDefault profiles when any other profile of that POM is activated (-P or its
+            property), and turns off a negated property profile with -Dprop. Every other profile is uncovered
+            and listed (uncovered), and check_uncovered refuses those that could change the resolution.
+            models is read_models' list, or the ListingError it raised."""
             if isinstance(models, ListingError):
                 raise models
             if not models:
                 raise ListingError('resolution-failed', 'no POM of the model')
             reported_ids = parse_reported_profiles(reported, tree)
-            walked, explicit, keyed, count = set(), set(), set(), 0
+            walked, explicit, keyed, count, uncovered, tokens = set(), set(), set(), 0, [], set()
             for model in models:
+                # Maven activates a POM's activeByDefault profiles only when no other profile of the same POM is
+                # active, and a production build can activate any explicit or property-keyed sibling.
+                declared = []
                 for profiles in _children(_model(model['text']), 'profiles'):
                     for profile in _children(profiles, 'profile'):
                         count += 1
@@ -1538,16 +1661,83 @@ spec:
                                     or any(_local(c.tag) not in ('name', 'value') for c in condition)):
                                 raise ListingError('resolution-profile-conditional',
                                                    'a profile is keyed on a property the environment or the task sets')
+                            # Positive or negated (!name, !value): either way a production build decides it with
+                            # -Dprop, so it is uncovered. A negated one runs in the listing, a positive one does not.
                             prop = plain
                         if prop is not None:
                             keyed.add(f'{profile_id}:{prop}')
-                        elif not by_default:
-                            explicit.add(profile_id)
+                            token = f'{profile_id}:{prop}'
+                        else:
+                            if not by_default:
+                                explicit.add(profile_id)
+                            token = profile_id
+                        declared.append((profile, by_default and prop is None, token))
+                for index, (profile, default_only, token) in enumerate(declared):
+                    # A default profile is covered only while every sibling is default-only too: activating any
+                    # other sibling turns it off.
+                    if not default_only or any(not other for i, (_, other, _) in enumerate(declared) if i != index):
+                        uncovered.append(profile)
+                        tokens.add(token)
             if walked != reported_ids:
                 raise ListingError('resolution-malformed', 'the walked parent chain has other profiles than Maven reported')
-            return {'models': [{'source': m['source'], 'coordinates': m['coordinates'], 'sha256': _digest(m['text'])}
+            try:
+                check_uncovered(models, uncovered)
+                veto = None
+            except ListingError as error:
+                # Applied by decide only to a result that would be not_affected: a vulnerable version the
+                # verified listing holds stays affected (#1732 stage 3 review).
+                veto = error
+            return {'uncoveredVeto': veto, 'models': [{'source': m['source'], 'coordinates': m['coordinates'], 'sha256': _digest(m['text'])}
                                for m in models],
-                    'explicitOnly': sorted(explicit), 'propertyKeyed': sorted(keyed)}
+                    'explicitOnly': sorted(explicit), 'propertyKeyed': sorted(keyed), 'uncovered': sorted(tokens)}
+
+
+        def _references(text):
+            return set(PROPERTY_REFERENCE.findall(text or ''))
+
+
+        def version_properties(roots):
+            """The property names a version, or any field of a dependency or parent, of the model roots reads,
+            directly or through the values of properties the roots define (transitively)."""
+            used, definitions = set(), {}
+            for root in roots:
+                for element in root.iter():
+                    name = _local(element.tag)
+                    if name in ('dependency', 'parent'):
+                        for field in element.iter():
+                            used |= _references(field.text)
+                    elif name == 'version':
+                        used |= _references(element.text)
+                    elif name == 'properties':
+                        for prop in element:
+                            definitions.setdefault(_local(prop.tag), set()).update(_references(prop.text))
+            pending = list(used)
+            while pending:
+                for reference in definitions.get(pending.pop(), ()):
+                    if reference not in used:
+                        used.add(reference)
+                        pending.append(reference)
+            return used
+
+
+        def check_uncovered(models, uncovered):
+            """ListingError when a profile outside the default build (explicitOnly, or keyed on a property a
+            default build does not set) could change the resolution the disposition holds for: it declares
+            dependencies, dependency management or repositories, or it overrides a property that a version (or a
+            dependency or parent field) of the chain reads. A production build that activates it could then
+            resolve another version (#1732 stage 3 design review, V5)."""
+            if not uncovered:
+                return
+            for profile in uncovered:
+                if any(_children(profile, name) for name in UNCOVERED_REFUSED):
+                    raise ListingError('uncovered-profile-dependencies',
+                                       'a profile outside the default build declares dependencies or repositories')
+            used = version_properties([_model(m['text']) for m in models])
+            for profile in uncovered:
+                for properties in _children(profile, 'properties'):
+                    if any(_local(prop.tag) in used for prop in properties):
+                        raise ListingError('uncovered-profile-properties',
+                                           'a profile outside the default build overrides a property a version reads')
 
 
         # -- Version order ---------------------------------------------------------------------------------
@@ -1683,7 +1873,7 @@ spec:
                                      'effectivePom': {'tool': EFFECTIVE_POM_RESOLVER, 'sha256': None},
                                      'baseline': {'tool': RESOLVER, 'overrides': False, 'artifacts': None, 'sha256': None},
                                      'profiles': {'tool': PROFILES_RESOLVER, 'scope': 'default-profile-build', 'models': None,
-                                                  'explicitOnly': None, 'propertyKeyed': None, 'sha256': None}}}
+                                                  'explicitOnly': None, 'propertyKeyed': None, 'uncovered': None, 'sha256': None}}}
             try:
                 if module != advisory['module']:
                     raise ListingError('module-mismatch', 'the listing was resolved for another module')
@@ -1709,6 +1899,7 @@ spec:
             record['resolution']['crossCheck'].update(artifacts=len(tree_keys), sha256=_digest(tree))
             record['resolution']['effectivePom']['sha256'] = _digest(effective_pom)
             record['resolution']['baseline'].update(artifacts=len(baseline_artifacts), sha256=_digest(baseline))
+            veto = profile_evidence.pop('uncoveredVeto')
             record['resolution']['profiles'].update(profile_evidence, sha256=_digest(profiles))
             for package in advisory['packages']:
                 group, artifact = package['coordinates'].split(':')
@@ -1716,9 +1907,10 @@ spec:
                                 if a['group'] == group and a['artifact'] == artifact})
                 orders = [decide_version(version, package['fixed']) for version, _, _, _ in found]
                 related = related_artifacts(package['coordinates'], artifacts, present=bool(found))
+                supplied = any(scope in SUPPLIED_SCOPES for _, scope, _, _ in found)
                 if any(order is False for order in orders):
                     status = VULNERABLE  # affected either way: the flow continues
-                elif related:
+                elif related or supplied:
                     status = UNKNOWN
                 elif not found:
                     status = NOT_PRESENT
@@ -1727,15 +1919,23 @@ spec:
                 else:
                     status = UNKNOWN
                 resolved = [{'version': v, 'scope': s, 'type': t, **({'classifier': c} if c else {})} for v, s, t, c in found]
-                entry = dict(package, status=status, resolved=resolved[:MAX_RESOLVED_SHOWN], resolvedCount=len(resolved))
+                # The aggregates cover every variant, not only the ones shown.
+                entry = dict(package, status=status, resolved=resolved[:MAX_RESOLVED_SHOWN], resolvedCount=len(resolved),
+                             lowestResolved=lowest_version([v for v, _, _, _ in found]) if found else None,
+                             scopes=sorted({s for _, s, _, _ in found}))
                 if related:
                     entry['related'] = related[:MAX_RESOLVED_SHOWN]
+                if supplied:
+                    entry['supplied'] = True
                 record['packages'].append(entry)
             statuses = {p['status'] for p in record['packages']}
             if VULNERABLE in statuses:
                 record['outcome'] = AFFECTED
+            elif veto is not None:
+                record['reason'] = veto.code
             elif UNKNOWN in statuses:
                 record['reason'] = ('related-package-present' if any('related' in p for p in record['packages'])
+                                    else 'provided-scope-only' if any(p.get('supplied') for p in record['packages'])
                                     else 'version-order-unknown')
             elif statuses == {NOT_PRESENT}:
                 record.update(outcome=NOT_AFFECTED, justification=COMPONENT_NOT_PRESENT)
@@ -1892,6 +2092,70 @@ spec:
                 return ''
 
 
+        # -- Bounded summary (the Tekton result routing reads) ----------------------------------------------
+
+        # The summary travels as a JSON string inside the step's termination message. The kubelet bounds each
+        # container's message at 4096 bytes and a pod's at 12 KiB, shared by this pod's five containers, so a
+        # step's whole message stays within 2457 bytes (the task test pins it). SUMMARY_BUDGET bounds the
+        # summary as Go marshals it (quotes and backslashes escaped, <, > and & as \u00XX), which leaves room
+        # for Tekton's own entries. A summary over budget is replaced by a minimal undetermined one, never
+        # truncated (#1732 stage 3 design review, V7).
+        SUMMARY_BUDGET = 2300
+        SUMMARY_FIELDS = ('advisories', 'advisorySource', 'comment', 'issueSHA256', 'justification', 'listingArtifacts',
+                          'listingSHA256', 'listingVerified', 'mavenExitCode', 'module', 'outcome', 'packages', 'reason',
+                          'recordSHA256', 'repository', 'revision', 'treeArtifacts', 'uncoveredProfiles', 'vex',
+                          'wrapperMavenVersion')
+        # The reasons the decide step sets itself (every other reason is the check's record reason).
+        SUMMARY_REASONS = ('check-error', 'check-refused', 'issue-too-large', 'no-advisory', 'summary-too-large')
+
+
+        def lowest_version(versions):
+            """The version every other one is at or above in Maven's order, or None when that cannot be claimed."""
+            for candidate in sorted(set(versions)):
+                if all(other == candidate or decide_version(other, candidate) is True for other in versions):
+                    return candidate
+            return None
+
+
+        def summary_packages(record):
+            """The minimal per-package rows of a record: coordinates, fixed version, status, lowest resolved
+            version, resolved count and scopes. Only validated tokens."""
+            rows = []
+            for p in record['packages']:
+                resolved = p.get('resolved') or []
+                rows.append({'coordinates': p['coordinates'], 'fixed': p['fixed'], 'status': p['status'],
+                             'lowestResolved': p['lowestResolved'] if 'lowestResolved' in p else
+                             (lowest_version([r['version'] for r in resolved]) if resolved else None),
+                             'resolvedCount': p.get('resolvedCount', len(resolved)),
+                             'scopes': p['scopes'] if 'scopes' in p else sorted({r['scope'] for r in resolved})})
+            return rows
+
+
+        def uncovered_profiles(record):
+            """The tokens of the profiles the check found uncovered (an id, or id:property for a keyed one): the
+            same list check_uncovered refused on, never a re-derivation."""
+            return list(record['resolution']['profiles'].get('uncovered') or [])
+
+
+        def marshalled_size(text):
+            """The bytes text takes as a JSON string marshalled by Go's encoding/json, or more: ASCII-escaped
+            here (Go keeps UTF-8), plus the HTML escapes Go adds for <, > and &."""
+            return len(json.dumps(text)) + 5 * sum(text.count(c) for c in '<>&')
+
+
+        def encode_summary(summary):
+            """The compact JSON of summary, or of its minimal undetermined form when it exceeds SUMMARY_BUDGET.
+            Every field of SUMMARY_FIELDS is present in either form."""
+            if sorted(summary) != sorted(SUMMARY_FIELDS):
+                raise ValueError('a summary has exactly the summary fields')
+            text = json.dumps(summary, separators=(',', ':'), sort_keys=True)
+            if marshalled_size(text) <= SUMMARY_BUDGET:
+                return text
+            minimal = dict(summary, outcome=UNDETERMINED, justification=None, reason='summary-too-large', advisories=[],
+                           packages=[], uncoveredProfiles=[], comment=False, vex=False)
+            return json.dumps(minimal, separators=(',', ':'), sort_keys=True)
+
+
         def _write(directory, name, text):
             path = os.path.join(directory, name)
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
@@ -1995,9 +2259,18 @@ spec:
         work, listing, output = env['WORK'], env['LISTING'], env['OUTPUT']
         module = env['MODULE'] if re.fullmatch(r'[A-Za-z0-9_./-]{1,200}', env['MODULE']) else 'invalid'
         revision = env['REVISION'] if re.fullmatch('[0-9a-f]{40}', env['REVISION']) else None
-        summary = {'module': module, 'revision': revision, 'mavenExitCode': 255, 'listingVerified': False,
+        # vuln_disposition.REPOSITORY
+        repository = env['REPOSITORY'] if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}', env['REPOSITORY']) else None
+        summary = {'module': module, 'repository': repository, 'revision': revision, 'mavenExitCode': 255, 'listingVerified': False,
                    'outcome': 'undetermined', 'justification': None, 'reason': None, 'listingArtifacts': None,
-                   'listingSHA256': None, 'treeArtifacts': None, 'recordSHA256': None, 'comment': False, 'vex': False}
+                   'listingSHA256': None, 'treeArtifacts': None, 'recordSHA256': None, 'comment': False, 'vex': False,
+                   # Routing (#1732 stage 3) binds the result to what it authorized: the digest of the exact
+                   # issue bytes the check read, the advisory it parsed, and the per-package rows.
+                   'issueSHA256': None, 'advisories': [], 'advisorySource': None, 'packages': [],
+                   'uncoveredProfiles': [], 'wrapperMavenVersion': None}
+        sys.path.insert(0, work)
+        WRAPPER_DISTRIBUTION = re.compile(r'distributionUrl=https://repo[.]maven[.]apache[.]org/maven2/org/apache/maven/'
+                                          r'apache-maven/([0-9][0-9A-Za-z.+-]{0,63})/apache-maven-\1-bin[.]zip')
 
         def read(path, limit):
             # A regular file only, never through a symbolic link.
@@ -2047,6 +2320,28 @@ spec:
                 files[name] = data
             return files
 
+        def wrapper_version():
+            # The Maven version the nearest wrapper (from the module up to the checkout root, as mvnw
+            # looks for .mvn) downloads: evidence only, None when it names no Maven Central release.
+            parts = [] if module in ('.', 'invalid') else module.split('/')
+            for depth in range(len(parts), -1, -1):
+                path = os.path.join(env['SOURCE'], *parts[:depth], '.mvn', 'wrapper', 'maven-wrapper.properties')
+                try:
+                    text = read(path, 4096).decode('utf-8', 'replace')
+                except OSError:
+                    continue
+                # The wrapper loads the file with Properties.load, where the last entry wins: an
+                # ambiguous file (several distributionUrl entries) names no version.
+                entries = [line.strip() for line in text.splitlines()
+                           if re.match(r'\s*distributionUrl\s*[=:\s]', line)]
+                match = WRAPPER_DISTRIBUTION.fullmatch(entries[0].replace('\\:', ':')) if len(entries) == 1 else None
+                return match[1] if match else None
+            return None
+
+        try:
+            summary['wrapperMavenVersion'] = wrapper_version()
+        except Exception:
+            summary['wrapperMavenVersion'] = None
         try:
             code = read(env['MAVEN_EXIT_CODE_PATH'], 16).decode('ascii', 'replace').strip()
         except OSError:
@@ -2078,6 +2373,7 @@ spec:
                 summary['reason'] = 'issue-too-large'
             else:
                 write(os.path.join(work, 'issue.md'), issue)
+                summary['issueSHA256'] = hashlib.sha256(issue).hexdigest()
                 check = subprocess.run(
                     [sys.executable, '-I', os.path.join(work, 'vuln_disposition.py'), 'decide',
                      '--issue', os.path.join(work, 'issue.md'), '--dependency-list', paths['list'],
@@ -2111,6 +2407,13 @@ spec:
                         and re.fullmatch('[0-9a-f]{64}', resolution['sha256']) else None,
                         treeArtifacts=cross.get('artifacts') if type(cross.get('artifacts')) is int else None,
                         recordSHA256=hashlib.sha256(raw).hexdigest())
+                    import vuln_disposition as check
+                    summary.update(advisories=[a for a in record['advisories'] if isinstance(a, str) and check.ADVISORY.fullmatch(a)],
+                                   advisorySource=record['advisorySource'] if record['advisorySource'] in ('marker', 'issue')
+                                   else None,
+                                   packages=check.summary_packages(record),
+                                   uncoveredProfiles=check.uncovered_profiles(record)
+                                   if record['resolution']['profiles']['sha256'] else [])
         except Exception as error:  # every failure is a summary, never a missing result
             summary.update(outcome='undetermined', justification=None, reason='check-error')
             print('check-error: %s' % type(error).__name__, file=sys.stderr)
@@ -2127,12 +2430,32 @@ spec:
                     pass
         summary['comment'] = os.path.isfile(os.path.join(output, 'comment.md'))
         summary['vex'] = os.path.isfile(os.path.join(output, 'vex.json'))
-        text = json.dumps(summary, separators=(',', ':'), sort_keys=True)
+        try:
+            import vuln_disposition as check
+            # Measured before writing: over the budget, the minimal undetermined summary, never a cut one.
+            text = check.encode_summary(summary)
+        except Exception as error:
+            print('check-error: %s' % type(error).__name__, file=sys.stderr)
+            text = json.dumps(dict(summary, outcome='undetermined', justification=None, reason='check-error',
+                                   advisories=[], packages=[], uncoveredProfiles=[], comment=False, vex=False),
+                              separators=(',', ':'), sort_keys=True)
+        if json.loads(text)['outcome'] != 'not_affected':
+            for name in ('comment.md', 'vex.json'):
+                try:
+                    os.unlink(os.path.join(output, name))
+                except OSError:
+                    pass
         try:
             write(os.path.join(output, 'summary.json'), text.encode() + b'\n')
         except OSError:
             pass
-        with open(env['RESULT'], 'w', encoding='utf-8') as handle:
+        # The result file is created here, never written through a name an earlier step left behind.
+        try:
+            os.unlink(env['RESULT'])
+        except FileNotFoundError:
+            pass
+        fd = os.open(env['RESULT'], os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(text)
         print(text)
         DECIDE

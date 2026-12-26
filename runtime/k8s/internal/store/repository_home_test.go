@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// These tests cover the home chain and the set-home plans (migration 0102,
+// These tests cover the home chain and the set-home plans (migration 0104,
 // issue #1757 stage S8a) on the real schema: the genesis evidence (G1/G2),
 // the set-home lifecycle, each refusal with its admitted twin, the two-way
 // exclusion with connect plans, the evaluation class's owner once a chain

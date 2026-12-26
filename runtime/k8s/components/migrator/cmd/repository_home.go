@@ -20,7 +20,7 @@ import (
 // ": home-changed", ": not-allowed", ": revoked", ": home-work").
 //
 // inspect-repository-home answers "chain": "none" only from this migrator,
-// which knows migration 0102: an older migrator refuses the operation as
+// which knows migration 0104: an older migrator refuses the operation as
 // unknown, and the installer never reads that, or any error, as "none"
 // (design v1.1 C3).
 

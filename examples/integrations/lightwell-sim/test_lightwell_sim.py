@@ -2,18 +2,23 @@
 
 The CSAF 2.0 documents and provider metadata are validated against the
 official OASIS JSON schemas, and the OSV records against the OSV 1.6.0
-schema. Those schemas are fetched from their canonical URLs and checked
-against pinned SHA-256 digests (the OASIS terms do not clearly allow
-vendoring them); the schema tests are skipped when the network or the
-jsonschema package (tools/quality-requirements.txt) is unavailable, unless
+schema. Those schemas are vendored, unmodified, in schemas/ (their terms in
+schemas/NOTICE) and pinned by SHA-256 in schemas/schemas.lock.json
+(vendored_schemas.py, issue #1797). They are read offline: a copy whose
+digest is not the pinned one fails, and nothing is fetched. The whole module
+runs with outbound network refused (only loopback, for the simulated
+service). The schema tests are skipped when the jsonschema package
+(tools/quality-requirements.txt) is unavailable, unless
 LIGHTWELL_SIM_REQUIRE_SCHEMAS=1 (CI) makes that a failure.
 """
 import copy
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -25,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path[:0] = [str(HERE), str(ROOT / 'tools')]
 import lightwell_sim as sim  # noqa: E402
+import vendored_schemas  # noqa: E402
 import vuln_fetch  # noqa: E402
 import vuln_parsers  # noqa: E402
 
@@ -33,47 +39,156 @@ PUBLIC = 'https://lightwell.test'
 CSAF_URL = 'https://docs.oasis-open.org/csaf/csaf/v2.0/csaf_json_schema.json'
 PROVIDER_URL = 'https://docs.oasis-open.org/csaf/csaf/v2.0/provider_json_schema.json'
 OSV_URL = 'https://raw.githubusercontent.com/ossf/osv-schema/v1.6.0/validation/schema.json'
-SCHEMAS = {
-    CSAF_URL: '29c114b35b0a30831f1674f2ab8b3ed9b2890cfeaa63b924ac6ed9d70ef44262',
-    PROVIDER_URL: '0270d0cfadf5202ff83a63502012a407e0e8ec3194a07296f13641c9f5630aba',
-    'https://www.first.org/cvss/cvss-v2.0.json': 'cd1a7c0815b7a47dc12fb7dded10622b96d562841f7bc6d2d8765c5d937a28f2',
-    'https://www.first.org/cvss/cvss-v3.0.json': 'b2b587e5dfa6d9a4be89e25cb593df04f14e7ffbe8fe5b167ceee17b6097d919',
-    'https://www.first.org/cvss/cvss-v3.1.json': '77ff3df106e4588e2bb5c9cf0237f962c62d35c5002443c4bf7cc7ca16ee171f',
-    OSV_URL: 'b30f59611f61a5c233dc5666379b683eeca6bb42e8c5acba172415d445f4f86e',
-}
-_schema_cache = {}
+
+
+class OfflineError(OSError):
+    """An outbound connection attempted while the module runs offline."""
+
+
+# Every test here runs with outbound network refused: only loopback (the
+# simulated service) connects. Attempts are recorded, so a test can show
+# that nothing tried to fetch.
+_ATTEMPTS = []
+_CONNECT = socket.socket.connect
+
+
+def _loopback(address):
+    host = address[0] if isinstance(address, tuple) else address
+    return isinstance(host, str) and (host in ('localhost', '::1') or host.startswith('127.'))
+
+
+def _guarded_connect(self, address):
+    if self.family in (socket.AF_INET, socket.AF_INET6) and not _loopback(address):
+        _ATTEMPTS.append(address)
+        raise OfflineError(f'outbound network is disabled in these tests: {address!r}')
+    return _CONNECT(self, address)
+
+
+def setUpModule():
+    socket.socket.connect = _guarded_connect
+
+
+def tearDownModule():
+    socket.socket.connect = _CONNECT
 
 
 def official_schemas(test):
-    """{url: schema} of the pinned official schemas, or skip the test when they cannot be fetched."""
-    # CI sets LIGHTWELL_SIM_REQUIRE_SCHEMAS=1 so that a missing dependency or network fails instead of skipping.
+    """{id: schema} of the vendored, digest-pinned official schemas; skip (or fail in CI) without jsonschema."""
+    # CI sets LIGHTWELL_SIM_REQUIRE_SCHEMAS=1 so that a missing dependency fails instead of skipping.
     skip = test.fail if os.environ.get('LIGHTWELL_SIM_REQUIRE_SCHEMAS') == '1' else test.skipTest
     try:
         import jsonschema  # noqa: F401
         import referencing  # noqa: F401
     except ImportError:
         skip('jsonschema is not installed (tools/quality-requirements.txt)')
-    if not _schema_cache:
-        for url, digest in SCHEMAS.items():
-            try:
-                with urllib.request.urlopen(url, timeout=30) as response:
-                    raw = response.read(4 * 1024 * 1024)
-            except (urllib.error.URLError, OSError) as error:
-                skip(f'official schema not reachable offline: {url} ({error.__class__.__name__})')
-            actual = hashlib.sha256(raw).hexdigest()
-            test.assertEqual(actual, digest, f'{url} changed upstream; review it and update the pinned digest')
-            _schema_cache[url] = json.loads(raw)
-    return _schema_cache
+    return vendored_schemas.load()
 
 
 def validator(test, url):
-    schemas = official_schemas(test)  # skips the test without jsonschema or network
+    schemas = official_schemas(test)  # skips the test without jsonschema
     import jsonschema
     from referencing import Registry, Resource
     from referencing.jsonschema import DRAFT7
     registry = Registry().with_resources(
         (u, Resource.from_contents(s, default_specification=DRAFT7)) for u, s in schemas.items())
     return jsonschema.Draft202012Validator(schemas[url], registry=registry, format_checker=jsonschema.FormatChecker())
+
+
+class VendoredSchemas(unittest.TestCase):
+    """Issue #1797: the schemas are read offline, pinned, and never fetched."""
+
+    def setUp(self):
+        del _ATTEMPTS[:]
+        self.tmp = Path(tempfile.mkdtemp(prefix='lightwell-schemas-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.copy = self.tmp / 'schemas'
+        shutil.copytree(vendored_schemas.SCHEMA_DIR, self.copy)
+
+    def test_the_network_guard_refuses_outbound_connections(self):
+        # The guard is real (so "offline" below means something), and loopback stays open.
+        with self.assertRaises(OfflineError), socket.socket() as probe:
+            probe.connect(('192.0.2.1', 443))
+        self.assertEqual(_ATTEMPTS, [('192.0.2.1', 443)])
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            with socket.socket() as client:
+                client.connect(listener.getsockname())
+
+    def test_schemas_load_offline_from_the_pinned_copies(self):
+        schemas = vendored_schemas.load()
+        self.assertEqual(set(schemas), {e['id'] for e in vendored_schemas.entries()})
+        for url in (CSAF_URL, PROVIDER_URL, OSV_URL, 'https://www.first.org/cvss/cvss-v2.0.json',
+                    'https://www.first.org/cvss/cvss-v3.0.json', 'https://www.first.org/cvss/cvss-v3.1.json'):
+            self.assertIn(url, schemas)
+        for entry in vendored_schemas.entries():
+            raw = (vendored_schemas.SCHEMA_DIR / entry['file']).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), entry['sha256'], entry['file'])
+        self.assertEqual(_ATTEMPTS, [])
+
+    def test_a_tampered_copy_fails_the_digest_check_without_fetching(self):
+        for entry in vendored_schemas.entries():
+            with self.subTest(file=entry['file']):
+                path = self.copy / entry['file']
+                original = path.read_bytes()
+                # One trailing space: still the same JSON, so only the digest can tell.
+                path.write_bytes(original + b' ')
+                with self.assertRaisesRegex(vendored_schemas.SchemaError,
+                                            re.escape(entry['file']) + ' does not match its pinned SHA-256'):
+                    vendored_schemas.load(self.copy)
+                path.write_bytes(original)
+        self.assertEqual(_ATTEMPTS, [])
+        # Twin: the restored copy loads.
+        self.assertEqual(len(vendored_schemas.load(self.copy)), len(vendored_schemas.entries()))
+
+    def test_a_missing_copy_is_refused_and_never_fetched(self):
+        entry = vendored_schemas.entries()[-1]
+        (self.copy / entry['file']).unlink()
+        with self.assertRaisesRegex(vendored_schemas.SchemaError, re.escape(entry['file']) + ' is missing'):
+            vendored_schemas.load(self.copy)
+        self.assertEqual(_ATTEMPTS, [])
+
+    def test_the_lock_pins_exactly_the_vendored_files(self):
+        entries = vendored_schemas.entries()
+        files = {e['file'] for e in entries}
+        self.assertEqual({p.name for p in vendored_schemas.SCHEMA_DIR.glob('*.json')} - {vendored_schemas.LOCK_NAME},
+                         files)
+        notice = (vendored_schemas.SCHEMA_DIR / 'NOTICE').read_text()
+        for name in files:
+            self.assertIn(name, notice)
+        self.assertIn('Copyright © OASIS Open 2022', notice)
+        # The lock refuses entries that could escape the directory or pin nothing.
+        lock = json.loads((self.copy / vendored_schemas.LOCK_NAME).read_text())
+        for field, value in (('file', '../lightwell_sim.py'), ('file', 'schemas.lock.json'), ('sha256', 'x' * 64),
+                             ('upstream', 'http://insecure.example/schema.json')):
+            with self.subTest(**{field: value}):
+                broken = copy.deepcopy(lock)
+                broken['schemas'][0][field] = value
+                (self.copy / vendored_schemas.LOCK_NAME).write_text(json.dumps(broken))
+                with self.assertRaisesRegex(vendored_schemas.SchemaError, 'invalid entry'):
+                    vendored_schemas.load(self.copy)
+        broken = copy.deepcopy(lock)
+        broken['schemas'].append(dict(lock['schemas'][0]))
+        (self.copy / vendored_schemas.LOCK_NAME).write_text(json.dumps(broken))
+        with self.assertRaisesRegex(vendored_schemas.SchemaError, 'invalid entry'):
+            vendored_schemas.load(self.copy)
+
+    def test_the_upstream_check_reports_drift_and_fetch_failures(self):
+        entries = vendored_schemas.entries()
+        pinned = {e['upstream']: (vendored_schemas.SCHEMA_DIR / e['file']).read_bytes() for e in entries}
+        self.assertEqual(vendored_schemas.check_upstream(fetcher=pinned.__getitem__), [])
+        drifted = dict(pinned)
+        drifted[entries[0]['upstream']] += b' '
+        problems = vendored_schemas.check_upstream(fetcher=drifted.__getitem__)
+        self.assertEqual([name for name, _ in problems], [entries[0]['file']])
+        self.assertIn('pinned ' + entries[0]['sha256'], problems[0][1])
+
+        def unreachable(url):
+            raise urllib.error.HTTPError(url, 503, 'Backend.max_conn reached', {}, None)
+        problems = vendored_schemas.check_upstream(fetcher=unreachable)
+        self.assertEqual([name for name, _ in problems], [e['file'] for e in entries])
+        self.assertTrue(all('could not be fetched (HTTPError)' in p for _, p in problems))
+        self.assertEqual(_ATTEMPTS, [])
 
 
 def catalog():

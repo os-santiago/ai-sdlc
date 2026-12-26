@@ -1295,7 +1295,7 @@ S8 (design v1 to v1.3 on #1757) moves the installation's home repository from th
 (`repository-home.json`) into the database and adds `repository set-home`. S8a is its database half; the
 installer commands are S8b.
 
-- **Chain (migration 0102, `repository_home_revisions`):** append-only and hash-chained, as the allowlist (0098).
+- **Chain (migration 0104, `repository_home_revisions`):** append-only and hash-chained, as the allowlist (0098).
   Epoch 1 is the genesis; each later epoch is a `set-home`. A revision names the repository, its kind, the
   set-home plan it completes (none for the genesis), the digest of the configuration's home-only options
   (audit only), the connection row that shows the repository served (none only for a genesis before any
@@ -1335,9 +1335,9 @@ installer commands are S8b.
   the head's owner (§6.10), so a set-home moves the class to the new owner at once; a broken chain admits none.
 - **Migrator operations:** `inspect-repository-home`, `record-home-genesis`, `register-home-plan`,
   `abort-home-plan` and `set-repository-home` (docs/operations/merge-controller.md). Only a migrator that knows
-  0102 answers `chain: none`; an older one refuses the operation, and the installer never reads a refusal as
+  0104 answers `chain: none`; an older one refuses the operation, and the installer never reads a refusal as
   `none` (C3).
-- **Configuration upgrades** may apply 0102 to a source missing it (`store.HomeMigrations`, with its reviewed
+- **Configuration upgrades** may apply 0104 to a source missing it (`store.HomeMigrations`, with its reviewed
   argument in `upgrade_fence.go`).
 - Tests: `internal/store/repository_home_test.go` (genesis G1/G2, the lifecycle, every refusal with its admitted
   twin, the exclusion both ways, the evaluation owner, a broken chain, the table guards) and

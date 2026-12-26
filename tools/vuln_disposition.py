@@ -415,7 +415,17 @@ REASONS = frozenset((
     'version-order-unknown', # a resolved version cannot be ordered against the fixed version
     'related-package-present',  # a named package is absent but a possible relocation or sibling resolves
     'unchecked-package',     # the issue names a package that no reported finding states
+    'provided-scope-only',   # a fixed package resolves in provided or system scope: the server may supply its own copy
+    'uncovered-profile-dependencies',  # a profile outside the default build declares dependencies or repositories
+    'uncovered-profile-properties',    # a profile outside the default build overrides a property a version uses
 ))
+
+# Scopes whose artifact the runtime, not the application, supplies: a fixed version there proves nothing
+# about the copy that runs (#1732 stage 3 design review, V5).
+SUPPLIED_SCOPES = frozenset(('provided', 'system'))
+# Elements of a profile outside the default build that change the resolution without a property.
+UNCOVERED_REFUSED = ('dependencies', 'dependencyManagement', 'repositories')
+PROPERTY_REFERENCE = re.compile(r'\$\{([^${}]{1,200})\}')
 
 # Qualifiers Maven orders as the release itself (ComparableVersion aliases of "").
 RELEASE_ALIASES = frozenset(('', 'ga', 'final', 'release'))
@@ -962,15 +972,22 @@ def check_profiles(models, reported, tree):
     (the child's effective POM never shows a parent's profiles). Allowed: activeByDefault, and a plain
     undotted property the build passes itself (-Dnative), which neither the task nor a default build
     sets. The disposition holds for the default-profile build: profiles reachable only by -P or by such
-    a property are listed in the evidence. models is read_models' list, or the ListingError it
-    raised."""
+    a property are listed in the evidence. A profile is covered (its effect is in the listing whatever
+    production passes) only when it is activeByDefault and every sibling of its POM is too: Maven turns
+    off a POM's activeByDefault profiles when any other profile of that POM is activated (-P or its
+    property), and turns off a negated property profile with -Dprop. Every other profile is uncovered
+    and listed (uncovered), and check_uncovered refuses those that could change the resolution.
+    models is read_models' list, or the ListingError it raised."""
     if isinstance(models, ListingError):
         raise models
     if not models:
         raise ListingError('resolution-failed', 'no POM of the model')
     reported_ids = parse_reported_profiles(reported, tree)
-    walked, explicit, keyed, count = set(), set(), set(), 0
+    walked, explicit, keyed, count, uncovered, tokens = set(), set(), set(), 0, [], set()
     for model in models:
+        # Maven activates a POM's activeByDefault profiles only when no other profile of the same POM is
+        # active, and a production build can activate any explicit or property-keyed sibling.
+        declared = []
         for profiles in _children(_model(model['text']), 'profiles'):
             for profile in _children(profiles, 'profile'):
                 count += 1
@@ -1000,16 +1017,83 @@ def check_profiles(models, reported, tree):
                             or any(_local(c.tag) not in ('name', 'value') for c in condition)):
                         raise ListingError('resolution-profile-conditional',
                                            'a profile is keyed on a property the environment or the task sets')
+                    # Positive or negated (!name, !value): either way a production build decides it with
+                    # -Dprop, so it is uncovered. A negated one runs in the listing, a positive one does not.
                     prop = plain
                 if prop is not None:
                     keyed.add(f'{profile_id}:{prop}')
-                elif not by_default:
-                    explicit.add(profile_id)
+                    token = f'{profile_id}:{prop}'
+                else:
+                    if not by_default:
+                        explicit.add(profile_id)
+                    token = profile_id
+                declared.append((profile, by_default and prop is None, token))
+        for index, (profile, default_only, token) in enumerate(declared):
+            # A default profile is covered only while every sibling is default-only too: activating any
+            # other sibling turns it off.
+            if not default_only or any(not other for i, (_, other, _) in enumerate(declared) if i != index):
+                uncovered.append(profile)
+                tokens.add(token)
     if walked != reported_ids:
         raise ListingError('resolution-malformed', 'the walked parent chain has other profiles than Maven reported')
-    return {'models': [{'source': m['source'], 'coordinates': m['coordinates'], 'sha256': _digest(m['text'])}
+    try:
+        check_uncovered(models, uncovered)
+        veto = None
+    except ListingError as error:
+        # Applied by decide only to a result that would be not_affected: a vulnerable version the
+        # verified listing holds stays affected (#1732 stage 3 review).
+        veto = error
+    return {'uncoveredVeto': veto, 'models': [{'source': m['source'], 'coordinates': m['coordinates'], 'sha256': _digest(m['text'])}
                        for m in models],
-            'explicitOnly': sorted(explicit), 'propertyKeyed': sorted(keyed)}
+            'explicitOnly': sorted(explicit), 'propertyKeyed': sorted(keyed), 'uncovered': sorted(tokens)}
+
+
+def _references(text):
+    return set(PROPERTY_REFERENCE.findall(text or ''))
+
+
+def version_properties(roots):
+    """The property names a version, or any field of a dependency or parent, of the model roots reads,
+    directly or through the values of properties the roots define (transitively)."""
+    used, definitions = set(), {}
+    for root in roots:
+        for element in root.iter():
+            name = _local(element.tag)
+            if name in ('dependency', 'parent'):
+                for field in element.iter():
+                    used |= _references(field.text)
+            elif name == 'version':
+                used |= _references(element.text)
+            elif name == 'properties':
+                for prop in element:
+                    definitions.setdefault(_local(prop.tag), set()).update(_references(prop.text))
+    pending = list(used)
+    while pending:
+        for reference in definitions.get(pending.pop(), ()):
+            if reference not in used:
+                used.add(reference)
+                pending.append(reference)
+    return used
+
+
+def check_uncovered(models, uncovered):
+    """ListingError when a profile outside the default build (explicitOnly, or keyed on a property a
+    default build does not set) could change the resolution the disposition holds for: it declares
+    dependencies, dependency management or repositories, or it overrides a property that a version (or a
+    dependency or parent field) of the chain reads. A production build that activates it could then
+    resolve another version (#1732 stage 3 design review, V5)."""
+    if not uncovered:
+        return
+    for profile in uncovered:
+        if any(_children(profile, name) for name in UNCOVERED_REFUSED):
+            raise ListingError('uncovered-profile-dependencies',
+                               'a profile outside the default build declares dependencies or repositories')
+    used = version_properties([_model(m['text']) for m in models])
+    for profile in uncovered:
+        for properties in _children(profile, 'properties'):
+            if any(_local(prop.tag) in used for prop in properties):
+                raise ListingError('uncovered-profile-properties',
+                                   'a profile outside the default build overrides a property a version reads')
 
 
 # -- Version order ---------------------------------------------------------------------------------
@@ -1145,7 +1229,7 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
                              'effectivePom': {'tool': EFFECTIVE_POM_RESOLVER, 'sha256': None},
                              'baseline': {'tool': RESOLVER, 'overrides': False, 'artifacts': None, 'sha256': None},
                              'profiles': {'tool': PROFILES_RESOLVER, 'scope': 'default-profile-build', 'models': None,
-                                          'explicitOnly': None, 'propertyKeyed': None, 'sha256': None}}}
+                                          'explicitOnly': None, 'propertyKeyed': None, 'uncovered': None, 'sha256': None}}}
     try:
         if module != advisory['module']:
             raise ListingError('module-mismatch', 'the listing was resolved for another module')
@@ -1171,6 +1255,7 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
     record['resolution']['crossCheck'].update(artifacts=len(tree_keys), sha256=_digest(tree))
     record['resolution']['effectivePom']['sha256'] = _digest(effective_pom)
     record['resolution']['baseline'].update(artifacts=len(baseline_artifacts), sha256=_digest(baseline))
+    veto = profile_evidence.pop('uncoveredVeto')
     record['resolution']['profiles'].update(profile_evidence, sha256=_digest(profiles))
     for package in advisory['packages']:
         group, artifact = package['coordinates'].split(':')
@@ -1178,9 +1263,10 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
                         if a['group'] == group and a['artifact'] == artifact})
         orders = [decide_version(version, package['fixed']) for version, _, _, _ in found]
         related = related_artifacts(package['coordinates'], artifacts, present=bool(found))
+        supplied = any(scope in SUPPLIED_SCOPES for _, scope, _, _ in found)
         if any(order is False for order in orders):
             status = VULNERABLE  # affected either way: the flow continues
-        elif related:
+        elif related or supplied:
             status = UNKNOWN
         elif not found:
             status = NOT_PRESENT
@@ -1189,15 +1275,23 @@ def decide(advisory, source, listing, *, repository, revision, module, unchecked
         else:
             status = UNKNOWN
         resolved = [{'version': v, 'scope': s, 'type': t, **({'classifier': c} if c else {})} for v, s, t, c in found]
-        entry = dict(package, status=status, resolved=resolved[:MAX_RESOLVED_SHOWN], resolvedCount=len(resolved))
+        # The aggregates cover every variant, not only the ones shown.
+        entry = dict(package, status=status, resolved=resolved[:MAX_RESOLVED_SHOWN], resolvedCount=len(resolved),
+                     lowestResolved=lowest_version([v for v, _, _, _ in found]) if found else None,
+                     scopes=sorted({s for _, s, _, _ in found}))
         if related:
             entry['related'] = related[:MAX_RESOLVED_SHOWN]
+        if supplied:
+            entry['supplied'] = True
         record['packages'].append(entry)
     statuses = {p['status'] for p in record['packages']}
     if VULNERABLE in statuses:
         record['outcome'] = AFFECTED
+    elif veto is not None:
+        record['reason'] = veto.code
     elif UNKNOWN in statuses:
         record['reason'] = ('related-package-present' if any('related' in p for p in record['packages'])
+                            else 'provided-scope-only' if any(p.get('supplied') for p in record['packages'])
                             else 'version-order-unknown')
     elif statuses == {NOT_PRESENT}:
         record.update(outcome=NOT_AFFECTED, justification=COMPONENT_NOT_PRESENT)
@@ -1352,6 +1446,70 @@ def _resolver_output(path, bound=MAX_LIST_BYTES):
         return None
     except OSError:
         return ''
+
+
+# -- Bounded summary (the Tekton result routing reads) ----------------------------------------------
+
+# The summary travels as a JSON string inside the step's termination message. The kubelet bounds each
+# container's message at 4096 bytes and a pod's at 12 KiB, shared by this pod's five containers, so a
+# step's whole message stays within 2457 bytes (the task test pins it). SUMMARY_BUDGET bounds the
+# summary as Go marshals it (quotes and backslashes escaped, <, > and & as \u00XX), which leaves room
+# for Tekton's own entries. A summary over budget is replaced by a minimal undetermined one, never
+# truncated (#1732 stage 3 design review, V7).
+SUMMARY_BUDGET = 2300
+SUMMARY_FIELDS = ('advisories', 'advisorySource', 'comment', 'issueSHA256', 'justification', 'listingArtifacts',
+                  'listingSHA256', 'listingVerified', 'mavenExitCode', 'module', 'outcome', 'packages', 'reason',
+                  'recordSHA256', 'repository', 'revision', 'treeArtifacts', 'uncoveredProfiles', 'vex',
+                  'wrapperMavenVersion')
+# The reasons the decide step sets itself (every other reason is the check's record reason).
+SUMMARY_REASONS = ('check-error', 'check-refused', 'issue-too-large', 'no-advisory', 'summary-too-large')
+
+
+def lowest_version(versions):
+    """The version every other one is at or above in Maven's order, or None when that cannot be claimed."""
+    for candidate in sorted(set(versions)):
+        if all(other == candidate or decide_version(other, candidate) is True for other in versions):
+            return candidate
+    return None
+
+
+def summary_packages(record):
+    """The minimal per-package rows of a record: coordinates, fixed version, status, lowest resolved
+    version, resolved count and scopes. Only validated tokens."""
+    rows = []
+    for p in record['packages']:
+        resolved = p.get('resolved') or []
+        rows.append({'coordinates': p['coordinates'], 'fixed': p['fixed'], 'status': p['status'],
+                     'lowestResolved': p['lowestResolved'] if 'lowestResolved' in p else
+                     (lowest_version([r['version'] for r in resolved]) if resolved else None),
+                     'resolvedCount': p.get('resolvedCount', len(resolved)),
+                     'scopes': p['scopes'] if 'scopes' in p else sorted({r['scope'] for r in resolved})})
+    return rows
+
+
+def uncovered_profiles(record):
+    """The tokens of the profiles the check found uncovered (an id, or id:property for a keyed one): the
+    same list check_uncovered refused on, never a re-derivation."""
+    return list(record['resolution']['profiles'].get('uncovered') or [])
+
+
+def marshalled_size(text):
+    """The bytes text takes as a JSON string marshalled by Go's encoding/json, or more: ASCII-escaped
+    here (Go keeps UTF-8), plus the HTML escapes Go adds for <, > and &."""
+    return len(json.dumps(text)) + 5 * sum(text.count(c) for c in '<>&')
+
+
+def encode_summary(summary):
+    """The compact JSON of summary, or of its minimal undetermined form when it exceeds SUMMARY_BUDGET.
+    Every field of SUMMARY_FIELDS is present in either form."""
+    if sorted(summary) != sorted(SUMMARY_FIELDS):
+        raise ValueError('a summary has exactly the summary fields')
+    text = json.dumps(summary, separators=(',', ':'), sort_keys=True)
+    if marshalled_size(text) <= SUMMARY_BUDGET:
+        return text
+    minimal = dict(summary, outcome=UNDETERMINED, justification=None, reason='summary-too-large', advisories=[],
+                   packages=[], uncoveredProfiles=[], comment=False, vex=False)
+    return json.dumps(minimal, separators=(',', ':'), sort_keys=True)
 
 
 def _write(directory, name, text):
