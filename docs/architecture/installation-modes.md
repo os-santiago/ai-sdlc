@@ -1315,7 +1315,12 @@ FILE`, the same base and installer session) serves a repository again from an un
   (aborted or connected), and its digest covers it. The plan's inputs can repeat after a closed attempt (an
   `--abandon` at mark, a `--clear-marker`, or a later disconnect parking the same binding), and the store never
   registers a digest again, so the same inputs then plan the next attempt. Nothing registers between `--plan`
-  and `--confirm`, so both compute the same one; a closed token is never replayed.
+  and `--confirm`, so both compute the same one; a closed token is never replayed. The plan pins the live Helm
+  revision, which every upgrade advances, so a connect then disconnect repeats the inputs only after the release
+  history restarts. Known limit (pre-existing): the token is the digest of the plan alone, so byte-identical
+  plans computed on two machines share one token, and the store, the marker and the barriers cannot tell the
+  two runs apart (the rotation lock is per machine); a per-invocation nonce in the plan would give each run its
+  own token (possible future hardening).
 - **Home binding:** only a rotation's record selects the home binding (`record_kind`); a disconnect's or a
   connect's record never does, and an unknown operation refuses. A disconnect writes its snapshot to
   `BINDINGS/disconnects/<repository>.<plan16>.json`, never over `BINDINGS/<home>.json`.
@@ -1337,8 +1342,10 @@ FILE`, the same base and installer session) serves a repository again from an un
   upgrade), record (`connect-repository` with the reviewed manifest digest; forward only from here), verify
   (unfreeze and roll out, resume intake, then remove `binding-state` and the marker last, confirmed). Verify
   saves its step after each; a crash after the removal and before its save resumes (the layer check admits the
-  removed annotations at step 2 only when the token is connected with the intent's connection id and that row
-  is the newest served one) and redoes the idempotent removal.
+  removed annotations at step 2 only on that crash's exact signature, `binding-state` and the marker both
+  absent, and only when the token is connected with the intent's connection id and that row is the newest
+  served one) and redoes the idempotent removal. A `binding-state=unbound` with the marker absent at step 2 (a
+  concurrent disconnect after the removal) is not admitted: the resume refuses `layers-disagree` and leaves it.
 - **Barriers (V1):** before mark's marker, credentials, identities, upgrade and record, the token is read again
   (`inspect-connect-plan`): it must be this plan's, active (record also admits connected: a retry) with its
   unbound row still the newest, the marker this plan's and the pin unchanged. Every resume also checks each
@@ -1352,7 +1359,8 @@ FILE`, the same base and installer session) serves a repository again from an un
   - `--recover --confirm D` (intent lost): token D connected and its row the newest, by `repository-connect`
     with D's reason; the allowlist, delivery grant, credentials, render pin and the live policy's Go revision are
     checked, then verify's steps run. The recovery archives the connect as a finished one
-    (`HISTORY/<digest>.json`, phase done, the allowlist head entry), so delivery after it reads it as after a
+    (`HISTORY/<digest>.json`, phase done, the allowlist head entry at recovery time, which may be newer than
+    the entry the lost plan was validated against), so delivery after it reads it as after a
     connect that finished: the grant is kept only for a non-home target whose entry grants delivery for the live
     policy's environment while the release delivers, and the installed manifest is recorded under its digest
     for the delivery collision history.
@@ -1362,12 +1370,30 @@ FILE`, the same base and installer session) serves a repository again from an un
     digest equal the row's, the images are the checkout lock's, the migrations the catalog, and the runtime is
     scaled down and frozen, else `runtime-not-parked` (the marker stays). Then the credentials go back to the
     parked repository, the token is aborted and the marker removed.
+  - **The clear-marker window:** `--clear-marker` checks the content (V2), re-scopes the credentials, then aborts
+    the token. A connect still alive in that gap is bounded three ways:
+    - the 600 s heartbeat watch before V2 (a heartbeat refuses `connect-live`);
+    - the frozen runtime with intake paused, so no intake or delivery effect;
+    - `plan-aborted`, at its next barrier and at `connect-repository`, once the token is aborted.
+
+    A live connect can therefore lose its credentials to the parked repository mid-run, but it cannot record
+    a connection.
   - **The S7b residual (manual):** an intent lost after the installer upgraded the runtime, with the token still
     active, cannot be cleared (V2 refuses: the runtime is bound). List the revisions that bind to the parked
     row with `--rollback-candidates`, `helm rollback ai-sdlc <revision> -n ai-sdlc-runtime` to one that binds,
     wait for the scale-down, then `--clear-marker --confirm D`.
-- **Layer agreement** (the store refusing while the layers disagree beyond what the plan checks) is deferred to
-  #1790.
+- **Layer agreement:** inside `repository connect` it is implemented. Every pass checks each layer (local served
+  record, the authority ConfigMap's annotations, the database) against the phase's expectation (`EXPECTATIONS`)
+  and refuses `layers-disagree`. The same check for the other commands (plain install, `openshift up`,
+  `repository rotate`, `repository disconnect`) is deferred to #1790.
+- **Entry points to "bound" from unbound** (the PR's adversarial checklist, #1782 and #1801):
+  - `--recover` is one. It binds only a connect the database already recorded (token D connected, its row the
+    newest, by `repository-connect` with D's reason). Before verify's steps run, it re-checks the allowlist,
+    the delivery grant, the credentials, the render pin and the live policy's Go revision, so it never makes
+    a binding the store did not commit.
+  - E9 (`openshift down`, then `up`) adds no path. `down` is allowed while unbound, and `up` meets the same
+    unbound gate as any installer run. After a full uninstall, the binding goes with the cluster: a fresh
+    install is a new installation, not a connect.
 - **Allowlist interplay:** `repository allowlist --remove` refuses a repository a running or interrupted connect
   targets.
 - Tests: `tools/test_install_repository_connect.py` (on the rotation tests' stubbed tools).

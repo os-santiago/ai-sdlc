@@ -13,6 +13,7 @@ import copy
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -759,6 +760,29 @@ class ResumeTests(ConnectHarness):
         with self.assertRaisesRegex(rotation.Refused, 'layers-disagree: The authority ConfigMap records the installation bound'):
             self.run_connect(confirm=token, resume=True, **self.inputs())
 
+    def test_a_concurrent_unbound_is_not_admitted_at_step_2(self):
+        # #1801 (S7c delta audit): after the removal, a concurrent disconnect
+        # writes binding-state=unbound while the marker stays absent. At step
+        # 2 that is not the crash signature (both absent): --resume refuses
+        # and leaves the disconnect's unbound in place, nothing changed.
+        token = self.removed_before_save()
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata'].setdefault('annotations', {}).update(
+            {rotation.BINDING_STATE_ANNOTATION: 'unbound'}))
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, 'layers-disagree: The connect marker is absent'):
+            self.run_connect(confirm=token, resume=True, **self.inputs())
+        after = self.cluster()
+        for document in (before, after):
+            document['log'] = []
+        self.assertEqual(after, before, 'a refused resume changed the cluster')
+        self.assertEqual(self.annotations()[rotation.BINDING_STATE_ANNOTATION], 'unbound')
+        self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 2)
+        # Twin: the exact crash signature (both absent) is admitted.
+        self.setUp()
+        token = self.removed_before_save()
+        self.assert_connected(self.run_connect(confirm=token, resume=True, **self.inputs()))
+
+
 class AbandonTests(ConnectHarness):
     def test_a_connect_stopped_at_mark_is_abandoned(self):
         self.allow_other()
@@ -816,6 +840,35 @@ class AbandonTests(ConnectHarness):
         self.assertEqual(planned['plan']['attempt'], 0)
         self.assertEqual(self.planned_connect()['confirm'], planned['confirm'])
 
+    def test_the_same_inputs_plan_a_new_attempt_after_a_connect_and_disconnect(self):
+        # #1801 B1: a restore connected, then the real disconnect parks the
+        # same binding again, so --restore re-plans the same inputs. The
+        # connected token counts as closed: the attempt moves to 1.
+        first = self.planned_connect(restore=True)
+        self.assertEqual(first['plan']['attempt'], 0)
+        self.assert_connected(self.run_connect(confirm=first['confirm'], **self.inputs(restore=True)),
+                              target=TARGET, restore=True)
+        self.confirmed()
+        self.assert_parked()
+        # The Helm revision is a plan input and every upgrade advances it,
+        # so the inputs repeat only once the release history restarts (a
+        # reinstall): the fixture restarts it at the first plan's revision,
+        # the newest entry the current release.
+        revision = first['plan']['runtime']['helmRevision']
+
+        def restart(cluster):
+            cluster['revisions'] = cluster['revisions'][:revision - 1] + [{
+                'values': cluster['release'], 'chart': cluster['revisions'][-1]['chart']}]
+        self.update(restart)
+        again = self.planned_connect(restore=True)
+        self.assertEqual(again['plan']['attempt'], 1)
+        self.assertNotEqual(again['confirm'], first['confirm'])
+        # The same inputs: only the attempt differs.
+        self.assertEqual(dict(again['plan'], attempt=0), first['plan'])
+        self.assert_connected(self.run_connect(confirm=again['confirm'], **self.inputs(restore=True)),
+                              target=TARGET, restore=True)
+        self.assertEqual([plan_['state'] for plan_ in self.plans()], ['connected', 'connected'])
+
     def test_past_mark_an_active_token_needs_rollback(self):
         self.allow_other()
         token = self.interrupted('identities')
@@ -837,6 +890,58 @@ class AbandonTests(ConnectHarness):
         with self.assertRaisesRegex(rotation.Refused, 'runtime-not-parked'):
             self.closing('abandon', token)
         self.assertIsNotNone(rotation.read_intent(self.state))
+
+
+    def closed_records(self):
+        directory = self.state / connection.CLOSED
+        return sorted(path.name for path in directory.iterdir()) if directory.is_dir() else []
+
+    def test_an_aborted_token_with_credentials_still_moved_refuses(self):
+        # #1801 L1 (mutant Y2): aborted after its credentials phase, the
+        # runtime is still parked but the credentials name the target: V2
+        # alone would pass, the credentials check refuses.
+        self.allow_other()
+        token = self.interrupted('identities')
+        self.assertEqual(self.credentials(), {name: OTHER for name in rotation.CREDENTIALS})
+        parked = rotation.read_intent(self.state)['plan']['source']['repository']
+        self.assertNotEqual(parked, OTHER)
+        BarrierTests.abort_token(self, token)
+        with self.assertRaisesRegex(rotation.Refused, 'runtime-not-parked.*credentials not scoped to ' + re.escape(parked)):
+            self.closing('abandon', token)
+        self.assertIsNotNone(rotation.read_intent(self.state))
+        self.assertEqual(self.closed_records(), [])
+        self.assertEqual(self.annotations()[rotation.CONNECT_PLAN_ANNOTATION], token)
+        # Twin: once rolled back (credentials scoped to the parked
+        # repository again), the same aborted connect closes.
+        self.closing('rollback', token)
+        self.assert_parked()
+
+    def test_a_marker_removal_never_confirmed_archives_nothing(self):
+        # #1801 L2 (mutant Y15): three conflicting annotates, then the final
+        # re-read still finds the marker: refused, nothing archived (I3).
+        self.allow_other()
+        token = self.interrupted('credentials')
+        intent = rotation.read_intent(self.state)
+        intent['phase'] = 'mark'
+        intent['completed'].pop('mark')
+        rotation.save(self.adapter(), intent)
+        calls = []
+
+        def conflict(adapter, resource, *pairs, overwrite=False):
+            calls.append(pairs)
+            return False
+        with patch.object(connection, 'annotate', conflict), \
+                self.assertRaisesRegex(rotation.Refused, 'marker removal was not confirmed; nothing was archived'):
+            self.closing('abandon', token)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.closed_records(), [])
+        self.assertIsNotNone(rotation.read_intent(self.state))
+        self.assertEqual(self.annotations()[rotation.CONNECT_PLAN_ANNOTATION], token)
+        # Twin: without the conflict the same command removes and archives.
+        result = self.closing('abandon', token)
+        self.assertTrue(result['abandoned'])
+        self.assertEqual(len(self.closed_records()), 1)
+        self.assertNotIn(rotation.CONNECT_PLAN_ANNOTATION, self.annotations())
 
 
 class RollbackTests(ConnectHarness):
@@ -941,6 +1046,66 @@ class RecoverTests(ConnectHarness):
         self.closing('recover', token)
         self.assertNotEqual(live['environment'], environment)
         return token, None
+
+    def test_a_recovered_home_target_keeps_no_grant(self):
+        # #1801 C1: the plan keeps a delivery grant only for a non-home
+        # target; a recovery does the same. The recorded home is the target
+        # here (its entry grants delivery, the release delivers): archived
+        # finished, no kept grant, no manifest copy.
+        live = json.loads(self.cluster()['configmaps'][AUTHORITY]['data']['policy.json'])
+        self.record(allowlist_document(allowlist_entry(OTHER, self.other_sha(), delivery={
+            'environment': live['environment'], 'optionsSHA256': 'a' * 64})))
+        token = self.interrupted('record', True)
+        self.lose_intent()
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION, 'repository': OTHER})
+        self.update(lambda c: c['release'].update(delivery={'enabled': True}))
+        self.closing('recover', token)
+        record = rotation.archived(self.state)[-1]
+        self.assertEqual((record['planDigest'], record['phase'], record['plan']['home']), (token, rotation.DONE, OTHER))
+        self.assertNotIn('deliveryGrant', record['plan'])
+        self.assertIsNone(rotation.kept_delivery_grant(record['plan']))
+        self.assertNotIn('validate', record['completed'])
+        # Twin: the same recovery for a non-home target keeps the grant
+        # (test_a_recovered_connect_is_archived_as_a_finished_one).
+        self.setUp()
+        self.recovered_with_grant()
+        self.assertIsNotNone(rotation.kept_delivery_grant(rotation.archived(self.state)[-1]['plan']))
+
+    def test_an_unrecordable_manifest_with_a_kept_grant_refuses_before_any_effect(self):
+        # #1801 C5 (and C2, the read-back): the grant is kept, but the
+        # installed manifest is not JSON, or is JSON the collision history
+        # cannot load back. --recover refuses before verify's steps: no
+        # annotation, value or deployment changed, nothing archived.
+        live = json.loads(self.cluster()['configmaps'][AUTHORITY]['data']['policy.json'])
+        for installed in ('{not json', '{}'):
+            with self.subTest(installed=installed):
+                self.setUp()
+                self.record(allowlist_document(allowlist_entry(OTHER, self.other_sha(), delivery={
+                    'environment': live['environment'], 'optionsSHA256': 'a' * 64})))
+                token = self.interrupted('record', True)
+                self.lose_intent()
+
+                def edit(cluster):
+                    cluster['release'].update(delivery={'enabled': True})
+                    cluster['release'].setdefault('project', {}).update(manifestJSON=installed)
+                    # The fake's newest revision mirrors the release.
+                    if cluster.get('revisions'):
+                        cluster['revisions'][-1]['values'] = cluster['release']
+                self.update(edit)
+                before = self.cluster()
+                history = sorted((self.state / rotation.HISTORY).glob('*')) if (self.state / rotation.HISTORY).exists() else []
+                with self.assertRaisesRegex(rotation.Refused, 'installed project manifest cannot be recorded'):
+                    self.closing('recover', token)
+                after = self.cluster()
+                for document in (before, after):
+                    document['log'] = []
+                    document.pop('offlineCalls', None)
+                self.assertEqual(after, before, 'a refused recovery changed the cluster')
+                self.assertEqual(self.annotations()[rotation.BINDING_STATE_ANNOTATION], 'unbound')
+                self.assertEqual(self.annotations()[rotation.CONNECT_PLAN_ANNOTATION], token)
+                self.assertEqual(sorted((self.state / rotation.HISTORY).glob('*'))
+                                 if (self.state / rotation.HISTORY).exists() else [], history)
+                self.assertEqual(rotation.unbound_record(self.state)['repository'], TARGET)
 
     def test_a_recorded_restore_is_recovered_after_its_bound_upgrade(self):
         token = self.interrupted('record', True, restore=True)
