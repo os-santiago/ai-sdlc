@@ -51,10 +51,15 @@ func failResolveBegin(t *testing.T, f execution.PublishedMergeTestFixture) func(
 BEGIN RAISE EXCEPTION 'injected resolve-begin failure'; END $$`)
 	adminExec(t, f, `CREATE TRIGGER fail_resolve_begin BEFORE UPDATE ON external_review_replies FOR EACH ROW
  WHEN (OLD.resolve_state = 'none' AND NEW.resolve_state = 'intent') EXECUTE FUNCTION fail_resolve_begin()`)
-	return func() {
-		adminExec(t, f, `DROP TRIGGER fail_resolve_begin ON external_review_replies`)
-		adminExec(t, f, `DROP FUNCTION fail_resolve_begin()`)
+	// The trigger lives in the shared test database: a t.Fatal before the
+	// explicit restore must not leave it to fail later tests. Both the restore
+	// and the cleanup are idempotent.
+	restore := func() {
+		adminExec(t, f, `DROP TRIGGER IF EXISTS fail_resolve_begin ON external_review_replies`)
+		adminExec(t, f, `DROP FUNCTION IF EXISTS fail_resolve_begin()`)
 	}
+	t.Cleanup(restore)
+	return restore
 }
 
 func resolutionRow(t *testing.T, f execution.PublishedMergeTestFixture, thread string) (string, string) {
