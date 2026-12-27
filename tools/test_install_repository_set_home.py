@@ -2085,11 +2085,14 @@ class IntakeTests(unittest.TestCase):
                                            returncode=0)
                 return SimpleNamespace(stdout='', returncode=0)
             if words[1] == 'apply':
+                self.assertEqual(words[-4:-2], ['-o', 'json'], 'the UIDs come from the apply')
                 batch = json.loads(kwargs['input'])['items']
                 applied.append(batch)
                 for item in batch:
                     live[(item['kind'], item['metadata']['name'])] = item
-                return SimpleNamespace(stdout='', returncode=0)
+                return SimpleNamespace(stdout=json.dumps({'kind': 'List', 'items': [
+                    dict(item, metadata=dict(item['metadata'], uid='applied-' + item['metadata']['name']))
+                    for item in batch]}), returncode=0)
             raise AssertionError(words)
         journal = []
         with patch('tekton_ci_install.require_ownership'):
@@ -2105,8 +2108,40 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(len(journal), 2, 'the namespace batch, then the rest')
         self.assertEqual([entry['kind'] for entry in journal[0]], ['Namespace'])
         self.assertNotIn('vulnerability-intake-code', [entry['name'] for entry in journal[1]])
+        # CodeRabbit on #1820: the journal holds the UIDs the apply answered,
+        # never a later read's (an operator's replacement in between).
+        self.assertTrue(all(entry['uid'] == 'applied-' + entry['name'] for batch in journal for entry in batch))
         self.assertEqual(report['operatorSecrets'], [intake_install.scoped_secret_names(OTHER)[name]
                                                      for name in intake_install.OPERATOR_SECRETS])
+
+    def test_the_hold_journal_never_takes_a_uid_from_a_later_read(self):
+        # CodeRabbit on #1820: an apply answer without the UIDs refuses; it
+        # is never completed by a read by name.
+        text = intake_install.render(OTHER, intake_login='bot', api_endpoints=('10.0.0.1:6443',))
+        kinds = intake_install.stream_kinds(text)
+
+        def run(argv, **kwargs):
+            words = list(argv)
+            if words[1:3] == ['create', '--dry-run=client']:
+                items = [dict({'apiVersion': api_version, 'kind': kind, 'metadata': dict(
+                    {'name': {'Namespace': INTAKE_NS, 'CronJob': 'vulnerability-intake'}.get(kind, kind.lower())},
+                    **({} if kind == 'Namespace' else {'namespace': INTAKE_NS}))},
+                    **({'spec': {'suspend': True}} if kind == 'CronJob' else {})) for api_version, kind in kinds]
+                return SimpleNamespace(stdout=json.dumps({'kind': 'List', 'items': items}), returncode=0)
+            if words[1] == 'get':
+                found = applied and {'metadata': {'name': words[3], 'uid': 'operator-replacement'}}
+                return SimpleNamespace(stdout=json.dumps(found) if found else '', returncode=0)
+            if words[1] == 'apply':
+                applied.append(True)
+                return SimpleNamespace(stdout=json.dumps({'kind': 'List', 'items': [
+                    dict(item, metadata={'name': item['metadata']['name']})
+                    for item in json.loads(kwargs['input'])['items']]}), returncode=0)
+            raise AssertionError(words)
+        applied, journal = [], []
+        with patch('tekton_ci_install.require_ownership'), self.assertRaisesRegex(ValueError, 'has no UID after its apply'):
+            intake_install.install(run, ['kubectl'], UID, OTHER, 'bot', endpoints=['10.0.0.1:6443'],
+                                   hold={'label': 'abcdef0123456789', 'journal': journal.append})
+        self.assertEqual(journal, [])
 
     def test_t7_a_resumed_hold_keeps_the_label_of_objects_its_plan_created(self):
         # CodeRabbit on #1820: a partial apply in a pre-existing namespace,
@@ -2146,7 +2181,9 @@ class IntakeTests(unittest.TestCase):
                     # Server-side apply by the same field manager: the live
                     # labels are the applied ones.
                     live[key] = dict(item, metadata=dict(item['metadata'], uid=uid))
-                return SimpleNamespace(stdout='', returncode=0)
+                return SimpleNamespace(stdout=json.dumps({'kind': 'List', 'items': [
+                    live[(item['kind'], item['metadata']['name'])] for item in json.loads(kwargs['input'])['items']]}),
+                                       returncode=0)
             raise AssertionError(words)
         journal = []
 
