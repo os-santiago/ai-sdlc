@@ -606,7 +606,9 @@ class HistoryRefusalTest(Case):
     def test_nothing_to_release(self):
         self._retarget(self.tag_commit)
         self.evidence['date'] = '2026-12-27'
-        self.assert_refused('git-nothing-to-release')
+        stderr = self.assert_refused('git-nothing-to-release')
+        # Refused by the first guard, before git log runs.
+        self.assertIn('the candidate is the commit of v0.2.0-beta.1', stderr)
 
     def test_output_exists(self):
         self.output.mkdir()
