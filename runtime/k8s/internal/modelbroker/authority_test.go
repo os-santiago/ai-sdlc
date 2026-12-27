@@ -188,27 +188,62 @@ func TestAuthorizationRefusalStagesAreBounded(t *testing.T) {
 		t.Fatal("refusal must unwrap to ErrRejected")
 	}
 }
+
+// The deadline an earlier authority check granted bounds every later step:
+// the dispatch-stage check may return a later one, but it cannot extend the
+// context the broker already bounded. The fixture makes the expiry
+// deterministic: the dispatch check records the deadline on the context the
+// broker handed it, then waits on that context before granting a later
+// deadline, so the earlier deadline has always expired by the time dispatch
+// could proceed, however long the runner took to reach the check. The only
+// remaining wall-clock bound is reaching that check at all: two seconds of
+// bounded reservation and claim work, not a sub-second ordering between
+// checks.
 func TestBrokerAuthorityDeadlineCannotBeExtendedByLaterCheck(t *testing.T) {
 	var invoked, published, checks atomic.Int32
+	var earlier, dispatchBound time.Time
 	d, a, profile, request := brokerFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		invoked.Add(1)
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(time.Second):
-			w.Write(completionBody)
-		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(completionBody)
 	}, publisherFunc(func(context.Context, modelmailbox.Envelope) error { published.Add(1); return nil }))
 	d.Authority = fixtureAuthority(func(ctx context.Context, scope store.ModelScope) (time.Time, error) {
 		if checks.Add(1) == 1 {
-			return time.Now().Add(100 * time.Millisecond), nil
+			earlier = time.Now().Add(2 * time.Second)
+			return earlier, nil
 		}
+		// The dispatch-stage check runs on the context the first check's
+		// deadline already bounds (plus this check's own bound). Record
+		// that deadline, then wait for it to fire before granting a later
+		// one: the earlier deadline has expired before dispatch by
+		// construction.
+		if bound, ok := ctx.Deadline(); ok {
+			dispatchBound = bound
+		}
+		<-ctx.Done()
 		return scope.ExpiresAt, nil
 	})
-	started := time.Now()
 	result, err := d.Deliver(context.Background(), a.ID, profile, request)
-	if !errors.Is(err, ErrUncertain) || !result.DispatchAttempted || published.Load() != 0 || invoked.Load() != 1 || time.Since(started) > time.Second {
-		t.Fatal("later authority check extended delivery")
+	if !errors.Is(err, ErrUncertain) {
+		t.Fatalf("delivery error = %v, want ErrUncertain", err)
+	}
+	if result.FailureStage != "authorization-dispatch-deadline" {
+		t.Fatalf("failure stage = %q, want authorization-dispatch-deadline", result.FailureStage)
+	}
+	if checks.Load() != 2 {
+		t.Fatalf("authority checks = %d, want the reservation and dispatch checks", checks.Load())
+	}
+	if !dispatchBound.Equal(earlier) {
+		t.Fatalf("dispatch check observed deadline %v, want the earlier check's %v", dispatchBound, earlier)
+	}
+	if result.DispatchAttempted {
+		t.Fatal("dispatch attempted after the earlier authority deadline")
+	}
+	if invoked.Load() != 0 {
+		t.Fatalf("provider invoked %d times after the earlier authority deadline", invoked.Load())
+	}
+	if published.Load() != 0 {
+		t.Fatalf("published %d times after the earlier authority deadline", published.Load())
 	}
 	parent, _, _, _ := ledgerState(t, d.DB, a)
 	if parent != "stopped" {
