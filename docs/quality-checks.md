@@ -9,7 +9,7 @@ GitHub Actions validates this repository. AI-SDLC execution lives only in
 | `secret-scan.yml` | `gitleaks`: incoming commits on PR/push, full history weekly |
 | `codeql.yml` | Go runtime, JavaScript security log and Python wrapper static analysis, SARIF in Code scanning |
 | `sbom.yml` | `sbom`: CycloneDX inventory of Go dependencies, retained 14 days. Syft comes from `tools/ci_install_syft.py`: a checksum-pinned release asset, with a bounded retry of 403, 408, 429, 5xx, connection errors and bodies shorter than their Content-Length, all within a 240 s deadline |
-| `actionlint.yml` | Workflow syntax, expressions and shell checks, plus the CI lints in `tools/check_*.py`. `check_syft_pins.py` parses workflows and actions with PyYAML and refuses any Syft install or run that bypasses `tools/ci_install_syft.py` |
+| `actionlint.yml` | Workflow syntax, expressions and shell checks, plus the CI lints in `tools/check_*.py`. `check_syft_pins.py` parses workflows and actions with PyYAML and refuses a workflow or action step that runs Syft without a covering `tools/ci_install_syft.py` step, any Syft download or second pin in the repository's scripts, and a Syft run in a shell, make or task script, a Dockerfile, or a Python process call. Residual: Python that builds a Syft command at run time is not recognized |
 | `security-log-validate.yml` | Integrity of `SECURITY_LOG.md` when present |
 | `security-log-sign.yml` | Weekly signature evidence for the log when present, not a software release |
 

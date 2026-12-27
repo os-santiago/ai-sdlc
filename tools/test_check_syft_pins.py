@@ -426,6 +426,75 @@ class ConditionRound2Tests(Fixture):
         self.assertFinding(workflow(['      - uses: ./ci/link\n']), 'has no action.yml in the repository')
 
 
+class ReviewThreadTests(Fixture):
+    """CodeRabbit review of round 2: literal whitespace in if:, an action
+    after the install with a skippable re-install, and syft in helper scripts."""
+
+    INSTALL_IF = '      - if: %s\n        run: python3 tools/ci_install_syft.py\n'
+    SCAN_IF = '      - if: %s\n        run: syft scan .\n'
+    ACTION = '      - uses: example/add-tools@3d3c42e5aac5ba805825da76410c181273ba90b1\n'
+
+    def test_spaces_inside_an_if_literal_count(self):
+        self.assertFinding(workflow([self.INSTALL_IF % "inputs.mode == 'a  b'", self.SCAN_IF % "inputs.mode == 'a b'"]),
+                           'runs syft without')
+        # Positive twins: identical literals, and spacing between tokens only.
+        self.assertClean(workflow([self.INSTALL_IF % "inputs.mode == 'a  b'", self.SCAN_IF % "inputs.mode == 'a  b'"]))
+        self.assertClean(workflow([self.INSTALL_IF % "inputs.mode=='a b'&&github.ref_name!='x'",
+                                   self.SCAN_IF % "inputs.mode ==  'a b' && github.ref_name != 'x'"]))
+
+    def test_a_skippable_reinstall_after_an_action_restores_no_credit(self):
+        refresh = "inputs.refresh == 'yes'"
+        found = self.assertFinding(workflow([INSTALL, self.ACTION, self.INSTALL_IF % refresh, SCAN]),
+                                   'no covering install follows that action')
+        self.assertTrue(any('step 3' in message for _, _, message in found), found)
+        # The scan under the re-install's own if: is covered by it.
+        self.assertClean(workflow([INSTALL, self.ACTION, self.INSTALL_IF % refresh, self.SCAN_IF % refresh]))
+        # An unconditional re-install restores credit.
+        self.assertClean(workflow([INSTALL, self.ACTION, INSTALL, SCAN]))
+        # An action after the only install, with no re-install, is refused.
+        self.assertFinding(workflow([INSTALL, self.ACTION, SCAN]), 'no covering install follows that action')
+        # An action before the first install does not invalidate it.
+        self.assertClean(workflow([self.ACTION, INSTALL, SCAN]))
+        # An action invalidates every earlier install, not only the last one.
+        self.assertFinding(workflow([INSTALL, self.INSTALL_IF % refresh, self.ACTION, SCAN]),
+                           'no covering install follows that action')
+        # The finding names the first action after the install (step 3), not a later one.
+        found = self.assertFinding(workflow([INSTALL, self.ACTION, self.ACTION.replace('add-tools', 'more-tools'),
+                                             SCAN]), 'after the action at job sbom step 3,')
+        self.assertFalse(any('step 4' in message for _, _, message in found), found)
+
+    def test_syft_in_a_helper_script_is_refused(self):
+        script = 'set -eu\nsyft scan dir:. -o cyclonedx-json=sbom.json\n'
+        call = '      - run: bash tools/scan.sh\n'
+        # With or without a covered install, the script's coverage cannot be established.
+        for steps in ([call], [INSTALL, call]):
+            with self.subTest(steps=len(steps)):
+                self.write('tools/scan.sh', script)
+                found = self.findings(workflow(steps))
+                self.assertTrue(any(f[0] == 'tools/scan.sh' and 'outside a workflow step' in f[2] for f in found),
+                                found)
+        executable = self.write('.github/scripts/sbom', '#!/bin/sh\n/usr/local/bin/syft scan .\n')
+        executable.chmod(0o755)
+        for relative, text in (('Makefile', 'sbom:\n\tsyft scan dir:. > sbom.json\n'),
+                               ('Taskfile.yml', 'tasks:\n  sbom:\n    cmds: ["syft scan ."]\n'),
+                               ('tools/sbom.py', "import subprocess\nsubprocess.run(['syft', 'scan', '.'])\n"),
+                               ('tools/sbom2.py', 'import os\nos.system("syft scan .")\n'),
+                               ('tools/sbom3.py', "import shutil\nshutil.which('syft')\n")):
+            with self.subTest(relative=relative):
+                found = self.findings(text, relative)
+                self.assertTrue(any(f[0] == relative for f in found), found)
+                (self.root / relative).unlink()
+        self.assertTrue(any(f[0] == '.github/scripts/sbom' for f in self.findings()))
+        executable.unlink()
+        (self.root / 'tools/scan.sh').unlink()
+        # Positive twins: the scan in a workflow step after the install, comments,
+        # a digest-pinned image, and Python data naming syft.
+        self.write('tools/scan.sh', '# syft runs in the workflow step\necho done\n')
+        self.write('tools/run.sh', 'docker run ghcr.io/anchore/syft:v1@%s scan .\n' % DIGEST)
+        self.write('tools/fields.py', "KEYS = ('syft:package:foundBy',)\nTOOL = {'name': 'syft'}\n")
+        self.assertClean(workflow([INSTALL, call, SCAN]))
+
+
 class TextRuleTests(Fixture):
     def test_spelled_differently_downloads_are_refused(self):
         for relative, text in (
@@ -441,7 +510,9 @@ class TextRuleTests(Fixture):
                 ('tools/pin2.py', "    SYFT_BINARY_SHA256 = 'abc'\n")):
             with self.subTest(relative=relative, text=text):
                 found = self.findings(text, relative)
-                self.assertTrue(any(f[0] == relative for f in found), found)
+                # Rules 4 and 5 themselves, not only rule 7 (a syft run in a script).
+                self.assertTrue(any(f[0] == relative and ('download' in f[2] or 'pin' in f[2]) for f in found),
+                                found)
                 (self.root / relative).unlink()
 
     def test_round2_text_scope(self):
@@ -456,9 +527,10 @@ class TextRuleTests(Fixture):
         for relative, text in cases:
             with self.subTest(relative=relative):
                 found = self.findings(text, relative)
-                self.assertTrue(any(f[0] == relative for f in found), found)
+                self.assertTrue(any(f[0] == relative and ('download' in f[2] or 'pin' in f[2]) for f in found),
+                                found)
                 (self.root / relative).unlink()
-        self.assertTrue(any(f[0] == 'tools/fetch-tools' for f in self.findings()))
+        self.assertTrue(any(f[0] == 'tools/fetch-tools' and 'download' in f[2] for f in self.findings()))
         executable.chmod(0o644)
         self.assertFalse(any(f[0] == 'tools/fetch-tools' for f in self.findings()))
 

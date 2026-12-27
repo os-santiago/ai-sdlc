@@ -54,8 +54,10 @@ GitHub reads them.
      path, and assigns no ``PATH`` and sets no ``PATH``/loader variable in
      ``env:``;
    - follows no step in the same job that writes ``GITHUB_PATH``, or
-     ``PATH``/``LD_*`` to ``GITHUB_ENV``, and no action step between the
-     credited install and it (an action may add to ``PATH``).
+     ``PATH``/``LD_*`` to ``GITHUB_ENV``, and has a covering install with no
+     action step after it (an action may add to ``PATH``). A covering
+     install has no ``if:`` or the syft step's ``if:``; ``if:`` texts are
+     compared as token sequences, so spaces inside string literals count.
 
    The installer's ``GITHUB_PATH`` entry reaches only later steps, so a
    ``syft`` in the installer's own step is not covered. Without these rules,
@@ -79,6 +81,17 @@ exempt. Comments count.
    (an assignment, a dict key, an env name) and no copy of either installer
    digest outside the installer.
 6. An ``anchore/syft`` container image carries an ``@sha256:`` digest.
+7. No syft run outside a workflow step: whatever calls a script, this check
+   cannot establish that a credited install ran first, so a script may not
+   run syft. In shell, make and task files, Dockerfiles and executable
+   scripts, any word ``syft`` outside comments is refused, except in a
+   digest-pinned ``anchore/syft`` image reference. In Python, a
+   process call whose first argument names syft (``subprocess.*``,
+   ``Popen``, ``check_output``, ``check_call``, ``run``, ``os.system``,
+   ``os.exec*``, ``os.spawn*``, ``shutil.which``) is refused. Residual:
+   Python that builds a syft command at run time (a shell string, a
+   variable) is not recognized; Python data that merely names syft (SBOM
+   fields) stays allowed.
 
 The installer's own pin is checked as well: SYFT_URL is the linux amd64
 archive of SYFT_VERSION's release tag on github.com, and both digests are
@@ -178,6 +191,42 @@ def _read(path, relative, findings):
 
 def _line_of(text, offset):
     return text.count('\n', 0, offset) + 1
+
+
+# A Python call that starts syft as a process (its first argument names it).
+PYTHON_RUNS_SYFT = re.compile(
+    r'(?:\bsubprocess\.\w+|\bPopen|\bcheck_output|\bcheck_call|\bos\.(?:system|popen|exec\w*|spawn\w*)'
+    r'|\bshutil\.which|\brun)\s*\(\s*[\[(]?\s*[rbuRBU]?[\'"](?:[^\'"\s]*/)?syft(?=[\'"\s])', re.I)
+
+
+# The word syft as a script may run it: not a digest-pinned anchore/syft image (rule 6).
+SCRIPT_SYFT = re.compile(r'(?<![\w.-])(?<!anchore/)syft(?![\w-])', re.I)
+
+
+def _shell_like(relative):
+    name = relative.rsplit('/', 1)[-1]
+    return not name.endswith('.py')
+
+
+def script_run_findings(relative, text):
+    """Rule 7: a script outside a workflow step may not run syft. The check
+    cannot establish that a credited install precedes whatever calls the
+    script, so a syft command there is refused (fail closed). In shell-like
+    files (shell, make, task, Dockerfile, executable scripts) any word syft
+    outside comments is refused; in Python, a process call naming syft."""
+    findings = []
+    if _shell_like(relative):
+        script = ci_text.strip_shell_comments(text)
+        for match in SCRIPT_SYFT.finditer(script):
+            line = script[:match.start()].count('\n') + 1
+            findings.append((relative, line, 'may run syft outside a workflow step, where this check cannot establish '
+                             'that %s ran first; run syft in a workflow step after it' % INSTALL_SCRIPT))
+    else:
+        for match in PYTHON_RUNS_SYFT.finditer(text):
+            findings.append((relative, _line_of(text, match.start()), 'starts syft as a process (%r), where this '
+                             'check cannot establish that %s ran first; run syft in a workflow step after it'
+                             % (match.group(0)[:60], INSTALL_SCRIPT)))
+    return findings
 
 
 def text_findings(relative, text, digests=()):
@@ -377,12 +426,17 @@ def _status_condition(expression):
 
 
 def _normalized_condition(expression):
+    """The if: as its token sequence, so whitespace between tokens does not
+    matter but whitespace inside a string literal does ('a  b' is not 'a b').
+    Text that does not tokenize stays raw and so equals no credited install's
+    condition (those always tokenize)."""
     if expression is None:
         return None
     text = str(expression).strip()
     if text.startswith('${{') and text.endswith('}}'):
         text = text[3:-2]
-    return ' '.join(text.split())
+    tokens = _tokens(text)
+    return tuple(tokens) if tokens is not None else ('raw', text)
 
 
 def _install_problems(step, job, doc, composite):
@@ -440,9 +494,12 @@ def structure_findings(relative, doc, lines, local_actions, dockerfiles=None):
             report(path, 'Syft is mentioned at %s, where this check cannot verify it; mention it only in a name or a '
                    'step run script' % '.'.join(map(str, path)))
     for label, prefix, holder in step_lists:
-        installs = []  # the normalized if: of each credited install so far
+        # Each credited install so far: [normalized if:, the first action step
+        # after it, or None]. An action may add to PATH, so it invalidates every
+        # earlier install; only a later install, run whenever the syft step
+        # runs, restores credit.
+        installs = []
         path_writer = None  # an earlier step that may change PATH
-        uses_since_install = None  # an action step after the last credited install
         for index, step in enumerate(holder['steps']):
             path = prefix + (index,)
             where = '%s step %d' % (label, index + 1)
@@ -452,8 +509,10 @@ def structure_findings(relative, doc, lines, local_actions, dockerfiles=None):
                 continue
             run = step.get('run')
             if not isinstance(run, str):
-                if 'uses' in step and installs:
-                    uses_since_install = where
+                if 'uses' in step:
+                    for install in installs:
+                        if install[1] is None:
+                            install[1] = where
                 continue
             script = ci_text.strip_shell_comments(run)
             is_install = script.strip() == INSTALL_SCRIPT
@@ -465,14 +524,17 @@ def structure_findings(relative, doc, lines, local_actions, dockerfiles=None):
                 if problems:
                     report(path, '%s: the Syft install step is not credited: %s' % (where, '; '.join(problems)))
                 else:
-                    installs.append(_normalized_condition(step.get('if')))
-                    uses_since_install = None
+                    installs.append([_normalized_condition(step.get('if')), None])
                 continue
             if SYFT_WORD.search(script):
                 condition = _normalized_condition(step.get('if'))
-                if not any(earlier is None or earlier == condition for earlier in installs):
+                covering = [install for install in installs if install[0] is None or install[0] == condition]
+                if not covering:
                     report(path, '%s runs syft without an earlier credited step running %s (with no if:, or the '
                            'same allowlisted if:)' % (where, INSTALL_SCRIPT))
+                elif all(install[1] is not None for install in covering):
+                    report(path, '%s runs syft after the action at %s, which may add to PATH after the install, and '
+                           'no covering install follows that action' % (where, covering[-1][1]))
                 if _status_condition(step.get('if')):
                     report(path, '%s: a syft step\'s if: may not use always, failure, cancelled or success: it '
                            'could run after the install failed or was skipped' % where)
@@ -486,9 +548,6 @@ def structure_findings(relative, doc, lines, local_actions, dockerfiles=None):
                            % (where, ', '.join(others) or 'a PATH assignment'))
                 if path_writer is not None:
                     report(path, '%s runs syft after %s, which may change PATH' % (where, path_writer))
-                if uses_since_install is not None:
-                    report(path, '%s runs syft after the action at %s, which may add to PATH after the install'
-                           % (where, uses_since_install))
             if PATH_WRITE.search(script):
                 path_writer = where
     return findings
@@ -619,6 +678,7 @@ def check(root):
         text = _read(path, relative, findings)
         if text is not None:
             findings.extend(text_findings(relative, text, digests))
+            findings.extend(script_run_findings(relative, text))
     return sorted(set(findings))
 
 
