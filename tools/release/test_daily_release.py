@@ -96,6 +96,20 @@ LEAKS = {
     'url-private-host': ('see https://wiki.office.priv/page', 'url'),
     'opaque-mixed': ('Zm9vYmFyQmF6UXV4MTIzNDU2Nzg5MA', 'opaque-string'),
     'opaque-alnum': ('a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8', 'opaque-string'),
+    # Audit round 2: corporate and cloud domains are exact hosts, not wildcards.
+    'corp-subdomain': ('ssh to bastion.corp.redhat.com', 'hostname'),
+    'int-subdomain': ('jenkins.int.redhat.com is down', 'hostname'),
+    'lab-subdomain': ('node1.lab.redhat.io rebooted', 'hostname'),
+    'cloud-project-registry': ('push to myproj.us-docker.pkg.dev/app', 'hostname'),
+    'foundation-subdomain': ('see internal.cncf.io', 'hostname'),
+    'version-word-not-adjacent': ('fix: update allowlist for 52.14.3.9', 'ipv4'),
+    'version-quad-outside-history': ('Bump golang to 1.25.5.1', 'ipv4'),
+    'leading-zero-private-ip': ('cache at 10.0.0.01', 'ipv4'),
+    'octal-private-ip': ('cache at 012.0.0.1', 'ipv4'),
+    'homoglyph-tld': ('log in at evil.c\u043em', 'hostname'),
+    'homoglyph-label': ('pull from re\u0440o.example', 'hostname'),
+    'password-letters': ('password=hunterxyz', 'credential-assignment'),
+    'password-colon-letters': ('password: correcthorse', 'credential-assignment'),
 }
 # Free text that must pass (no false refusal).
 BENIGN = [
@@ -110,18 +124,26 @@ BENIGN = [
     'Bring your own model endpoint (OpenAI Chat Completions).',
     # The audit's false positives (P2-3).
     'Mirror images from quay.io and registry.redhat.io.',
-    'Bump golang to 1.25.5.1 and helm to v3.19.0.1.',
     'Basic authentication is not supported.',
     'Patch the apps.v1.Deployment rollout strategy.',
     'No secret: is stored in the evidence.',
     'The token: v1 format is unchanged.',
-    'Tag v1.2.3.4 names a build.',
     'Read and/or write tools/release/fixtures and spec/README.md.',
     'Bearer tokens are rotated by the operator.',
     'Modules from k8s.io, golang.org and cel.dev; see https://github.com/os-santiago/ai-sdlc/issues/1.',
     'route.openshift.io and tekton.dev/v1 objects',
     'release-notes.md, get.sh, daily_release.py and go.mod',
     'the octets 300.1.2.3 and 01.2.3.4 are not addresses',
+    'Mirror from registry.access.redhat.com, catalog.redhat.com and pkg.go.dev.',
+]
+# Commit subjects that must pass the history scan (versions=True): a dotted
+# quad directly after a version word or a "v" is a version there. Evidence and
+# context refuse them (audit round 2: context refuses every quad).
+HISTORY_BENIGN = [
+    'Bump golang to 1.25.5.1 and helm to v3.19.0.1.',
+    'Tag v1.2.3.4 names a build.',
+    'build(deps): bump helm from 3.19.0.1 to 3.19.0.2',
+    'chore: pin python 3.12.1.0 in the image',
 ]
 
 
@@ -573,7 +595,9 @@ class ChecksRefusalTest(Case):
                 self.setUp()
                 self.checks['check_runs'][-1].update(status=status, conclusion=conclusion)
                 stderr = self.assert_refused('checks-red')
-                self.assertIn(self.checks['check_runs'][-1]['name'], stderr)
+                # Named by id, never by name (audit round 2).
+                self.assertIn('check runs %d' % self.checks['check_runs'][-1]['id'], stderr)
+                self.assertNotIn(self.checks['check_runs'][-1]['name'], stderr)
 
     def test_truncated_listing(self):
         self.checks['total_count'] += 1
@@ -607,7 +631,9 @@ class ChecksRefusalTest(Case):
         runs = [run for run in self.checks['check_runs'] if run['name'] != 'sign (worker)']
         self.checks = {'total_count': len(runs), 'check_runs': runs}
         stderr = self.assert_refused('checks-unsigned-image')
-        self.assertIn('worker', stderr)
+        image = next(run['id'] for run in runs if run['name'] == 'images (worker)')
+        self.assertIn('image check runs %d' % image, stderr)
+        self.assertNotIn('worker', stderr)
 
 
 class HistoryRefusalTest(Case):
@@ -861,7 +887,9 @@ class AuditRoundOneTest(Case):
                     self.setUp()
                     self._set(name, conclusion=conclusion)
                     stderr = self.assert_refused('checks-red')
-                    self.assertIn(name, stderr)
+                    run_id = next(run['id'] for run in self.checks['check_runs'] if run['name'] == name)
+                    self.assertIn('check runs %d' % run_id, stderr)
+                    self.assertNotIn(name, stderr)
 
     def test_all_skipped_listing_is_refused(self):
         runs = [run for run in self.checks['check_runs'] if not run['name'].startswith(('images', 'sign'))]
@@ -1075,6 +1103,194 @@ class CodeRabbitRoundTest(Case):
         self.checks['check_runs'][0]['name'] = 'lint on 10.1.2.3'
         stderr = self.assert_refused('checks-sensitive')
         self.assertNotIn('10.1.2.3', stderr)
+
+
+class AuditRoundTwoTest(Case):
+    """Guards added for the delta re-audit at f9a67ec0."""
+
+    _extend_main = AuditRoundOneTest._extend_main
+    _retarget = AuditRoundOneTest._retarget
+
+    # P2-A: exact corporate hosts, justified wildcard domains.
+    def test_public_hosts(self):
+        for host in ('registry.redhat.io', 'registry.access.redhat.com', 'access.redhat.com', 'catalog.redhat.com',
+                     'quay.io', 'ghcr.io', 'pkg.go.dev', 'proxy.golang.org', 'sigs.k8s.io', 'raw.githubusercontent.com',
+                     'route.openshift.io', 'triggers.tekton.dev', 'monitoring.coreos.com', 'rekor.sigstore.dev',
+                     'mirror.gcr.io'):
+            with self.subTest(host=host):
+                self.assertTrue(dr.public_host(host))
+                self.assertEqual(dr.sensitive_rules('Pull from %s today.' % host), [])
+        for host in ('bastion.corp.redhat.com', 'jenkins.int.redhat.com', 'node1.lab.redhat.io',
+                     'myproj.us-docker.pkg.dev', 'internal.cncf.io', 'mirror.quay.io', 'evil-github.com',
+                     'github.com.evil.example', 'x.ghcr.io'):
+            with self.subTest(host=host):
+                self.assertFalse(dr.public_host(host))
+                self.assertIn('hostname', dr.sensitive_rules('Pull from %s today.' % host))
+        self.assertTrue(dr.PUBLIC_EXACT_HOSTS.isdisjoint(dr.PUBLIC_DOMAINS))
+
+    # P2-B: a quad is a version only right after a version word or a "v".
+    def test_history_version_position(self):
+        for text in HISTORY_BENIGN:
+            with self.subTest(text=text):
+                self.assertEqual(dr.sensitive_rules(text, versions=True), [])
+                self.assertEqual(dr.sensitive_rules(text), ['ipv4'])  # evidence, context, check names
+        for text in ('fix: update allowlist for 52.14.3.9', 'Bump golang and point the probe at 52.14.3.9',
+                     'release notes: host 52.14.3.9', 'pin it, then use 52.14.3.9', 'build a52.14.3.9 here',
+                     'build x1.25.5.1 here', 'unpin to 52.14.3.9', 'go to 52.14.3.9',
+                     'from 3.19.0.1 to 52.14.3.9', 'helm v3.1.0.1 and 52.14.3.9',
+                     'helm v3.1.0.1, moved to 52.14.3.9'):
+            with self.subTest(text=text):
+                self.assertEqual(dr.sensitive_rules(text, versions=True), ['ipv4'])
+
+    def test_restricted_ranges_refused_in_version_position(self):
+        # B09, B10: shared (100.64/10) and private (172.16/12) ranges, edges included.
+        for quad in ('100.64.0.1', '100.127.255.1', '172.16.0.1', '172.31.255.1', '10.1.2.3', '192.168.1.1',
+                     '127.0.0.1', '169.254.1.1'):
+            for text in ('bump to %s', 'helm v%s'):
+                with self.subTest(text=text % quad):
+                    self.assertEqual(dr.sensitive_rules(text % quad, versions=True), ['ipv4'])
+        for quad in ('100.63.0.1', '100.128.0.1', '172.15.0.1', '172.32.0.1'):
+            with self.subTest(quad=quad):
+                self.assertEqual(dr.sensitive_rules('bump to %s' % quad, versions=True), [])
+
+    def test_leading_zero_octets(self):
+        for text in ('10.0.0.01', '010.0.0.1', '172.016.0.1', '192.168.001.1', '012.1.1.1', '0.0.0.01'):
+            with self.subTest(text=text):
+                self.assertEqual(dr.sensitive_rules(text, versions=True), ['ipv4'])
+        for text in ('01.2.3.4', '1.02.3.4', '09.1.2.3'):
+            with self.subTest(text=text):
+                self.assertEqual(dr.sensitive_rules(text), [])
+
+    def test_non_ascii_hostname(self):
+        for text in ('evil.c\u043em', 're\u0440o.example/x', 'caf\u00e9.fr'):
+            with self.subTest(text=text):
+                self.assertIn('hostname', dr.sensitive_rules(text))
+        for text in ('caf\u00e9 is open. Next line', 'na\u00efve. Done', 'r\u00e9sum\u00e9.md'):
+            with self.subTest(text=text):
+                self.assertEqual(dr.sensitive_rules(text), [])
+
+    def test_password_letters(self):
+        for text in ('password=hunterxyz', 'PASSWORD: correcthorse', 'pwd = "abcdefg"', 'passwd:letmein'):
+            with self.subTest(text=text):
+                self.assertIn('credential-assignment', dr.sensitive_rules(text))
+        for text in ('The password: is never logged.', 'password=abc', 'token: verylongword'):
+            with self.subTest(text=text):
+                self.assertEqual(dr.sensitive_rules(text), [])
+
+    def test_cluster_domain_api_version_exemption(self):
+        # B21: only a Kubernetes API version label (v1, v1beta1, v2alpha3) is exempt.
+        for text in ('apps.v1beta1.Deployment', 'api.v2alpha1.Thing', 'apps.v1.Deployment'):
+            with self.subTest(text=text):
+                self.assertEqual(dr.sensitive_rules(text), [])
+        for text in ('apps.vault.cluster', 'apps.v1lab.cluster', 'api.v2x.lab', 'apps.v1gamma.cluster',
+                     'apps.1v.cluster'):
+            with self.subTest(text=text):
+                self.assertIn('cluster-domain', dr.sensitive_rules(text))
+
+    def test_history_version_subject_accepted_and_address_refused(self):
+        self._extend_main('build(deps): bump golang to 1.25.5.1 (#17)')
+        notes, _ = self.assert_accepted()
+        self.assertIn('bump golang to 1.25.5.1', notes)
+        self.setUp()
+        self._extend_main('fix: update allowlist for 52.14.3.9 (#18)', branch='extra2')
+        stderr = self.assert_refused('history-sensitive', secret='52.14.3.9')
+        self.assertIn('[ipv4]', stderr)
+
+    def test_context_refuses_version_quad(self):
+        self.context['highlights'] = ['Bump golang to 1.25.5.1']
+        self.assert_refused('context-sensitive', secret='1.25.5.1')
+
+    # LOW: overrides.
+    def test_override_of_clean_subject_is_refused(self):
+        sha = self._extend_main('fix: a clean subject (#19)')
+        self.context['title_overrides'] = {sha: 'fix: another title'}
+        stderr = self.assert_refused('override-unneeded', secret='another title')
+        self.assertIn(sha[:12], stderr)
+        self.assertNotIn('clean subject', stderr)
+
+    def test_override_of_clean_merge_body_is_refused(self):
+        log = dr.changes(self.repo, self.tag_commit, self.head)
+        merge = next(item for item in log if item['number'] is not None)
+        with self.assertRaises(dr.Refusal) as caught:
+            dr.changes(self.repo, self.tag_commit, self.head, {merge['sha']: 'x'})
+        self.assertEqual(caught.exception.code, 'override-unneeded')
+
+    def test_override_key_outside_the_release_is_refused(self):
+        self.context['title_overrides'] = {self.tag_commit: 'fix: x'}  # a full SHA, but before the release
+        stderr = self.assert_refused('override-unknown-commit', secret=self.tag_commit[:12])
+        self.assertIn('1 title_overrides key(s)', stderr)
+        self.context['title_overrides'] = {'f' * 40: 'fix: x'}
+        self.assert_refused('override-unknown-commit')
+
+    def test_short_sha_override_key_is_refused(self):
+        # B19: the schema refuses a short key, and so does the tool on its own.
+        sha = self._extend_main(LEAKY_SUBJECT)
+        self.context['title_overrides'] = {sha[:12]: 'fix: x'}
+        self.assert_refused('context-schema')
+        for key in (sha[:12], sha.upper(), sha + '0', ' ' + sha):
+            with self.subTest(key=key):
+                with self.assertRaises(dr.Refusal) as caught:
+                    dr.changes(self.repo, self.tag_commit, sha, {key: 'fix: x', sha: 'fix: y'})
+                self.assertEqual(caught.exception.code, 'override-unknown-commit')
+
+    # LOW: git environment and shallow detection.
+    def test_every_git_location_variable_is_stripped(self):
+        # B15: each variable, not only GIT_DIR.
+        expected = {'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+                    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_CEILING_DIRECTORIES',
+                    'GIT_DISCOVERY_ACROSS_FILESYSTEM', 'GIT_REPLACE_REF_BASE', 'GIT_NO_REPLACE_OBJECTS',
+                    'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE'}
+        self.assertEqual(set(dr.GIT_LOCATION_VARIABLES), expected)
+        seen = {}
+
+        def fake_run(command, **kwargs):
+            seen.update(kwargs['env'])
+            return subprocess.CompletedProcess(command, 0, b'', b'')
+
+        with mock.patch.dict(os.environ, {name: str(self.dir / 'elsewhere') for name in expected}), \
+                mock.patch.object(dr.subprocess, 'run', side_effect=fake_run):
+            dr.git(self.repo, 'status')
+        for name in sorted(expected):
+            with self.subTest(variable=name):
+                self.assertNotIn(name, seen)
+        # And a real run under every variable still reads --repo.
+        with mock.patch.dict(os.environ, {name: str(self.dir / 'elsewhere') for name in expected}):
+            self.assertEqual(dr._commit(self.repo, 'HEAD'), self.head)
+
+    def test_unknown_shallow_answer_is_refused(self):
+        # B17: anything but "false" (an old git echoing the option, an empty
+        # answer) is a shallow repository: fail closed.
+        real = dr.git
+        for answer in (b'--is-shallow-repository\n', b'\n', b'true\n', b'False\n'):
+            def fake(repo, *args, check=True, answer=answer):
+                if args[:2] == ('rev-parse', '--is-shallow-repository'):
+                    return subprocess.CompletedProcess(args, 0, answer, b'')
+                return real(repo, *args, check=check)
+            with self.subTest(answer=answer), mock.patch.object(dr, 'git', side_effect=fake):
+                self.assert_refused('git-shallow')
+
+    # LOW: check names are scanned before any refusal reads them.
+    def test_check_name_scanned_before_other_guards(self):
+        name = 'deploy to 10.1.2.3'
+        for broken in ({'head_sha': self.tag_commit}, {'id': 'x'}, {'status': 1}, {'conclusion': 'failure'}):
+            with self.subTest(broken=broken):
+                self.setUp()
+                self.checks['check_runs'][2].update(name=name, **broken)
+                stderr = self.assert_refused('checks-sensitive', secret='10.1.2.3')
+                self.assertIn('position 2 [ipv4]', stderr)
+                self.assertNotIn('deploy to', stderr)
+
+    def test_refusals_never_echo_check_names(self):
+        run = self.checks['check_runs'][1]
+        for broken, code in (({'head_sha': self.tag_commit}, 'checks-wrong-revision'),
+                             ({'id': self.checks['check_runs'][0]['id']}, 'checks-unreadable'),
+                             ({'status': 1}, 'checks-unreadable'), ({'conclusion': 'failure'}, 'checks-red')):
+            with self.subTest(code=code, broken=broken):
+                self.setUp()
+                self.checks['check_runs'][1].update(name='unit tests', **broken)
+                stderr = self.assert_refused(code)
+                self.assertNotIn('unit tests', stderr)
+        self.assertIn('name', run)
 
 
 class DeterminismTest(Case):

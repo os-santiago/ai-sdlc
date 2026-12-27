@@ -134,26 +134,41 @@ and similar) are refused. Without it, the notes carry a standard
 limitation and the standard upgrade command.
 
 Commit subjects are public text too: every title the notes and the deck show
-goes through the same refusal list. Hosts are refused unless they are public
-module, registry or API-group hosts (for example `github.com`, `k8s.io`,
-`golang.org`, `quay.io`, `registry.redhat.io`; the list is `PUBLIC_HOSTS` in
-the tool). A matching subject refuses the release with `history-sensitive`,
+goes through the same refusal list. Hosts are refused unless they are on the
+tool's public list. Corporate and cloud hosts are listed one by one
+(`PUBLIC_EXACT_HOSTS`: `quay.io`, `registry.redhat.io`, `access.redhat.com`,
+and so on), so `bastion.corp.redhat.com` is refused. Only domains whose
+subdomains are public by design match with every subdomain
+(`PUBLIC_DOMAINS`, each justified in the tool: `github.com`,
+`githubusercontent.com`, `go.dev`, `k8s.io`, API-group domains such as
+`openshift.io`). A matching subject refuses the release with `history-sensitive`,
 naming the commit and the rule but not the text. History cannot be rewritten,
 so give that commit a replacement title in the context file
 (`title_overrides`, keyed by the full commit SHA). The replacement is scanned
 as well, and the notes and the deck mark it with `(title redacted)`, so
-history is never rewritten silently. An override needs a reviewer's sign-off,
+history is never rewritten silently. An override is refused when its key is
+not the full SHA of a commit in the release (`override-unknown-commit`) or
+when the original subject already passes the refusal list
+(`override-unneeded`). An override needs a reviewer's sign-off,
 recorded in the release pull request or the release log before publication,
 and a context file with overrides is always attached to the release as
 `context.json`.
 
 The refusal list normalizes text first (NFKC, dot look-alikes, any Unicode
 digit), so fullwidth or look-alike characters do not hide a host or an
-address. A four-part number is an IPv4 address unless it follows a `v` or a
-version word (version, release, bump, upgrade, update, pin, toolchain,
-golang, python, helm, kubernetes, openshift, ocp) earlier in the same text;
-private, loopback, link-local, shared and documentation ranges are refused
-in every context.
+address, and a hostname-shaped token with a non-ASCII letter (a homoglyph
+such as a Cyrillic `о`) is refused. In a commit subject, a four-part number
+is a version, not an IPv4 address, only in a version position: right after a
+`v`, right after a version word (version, release, bump, upgrade, update,
+pin, toolchain, golang, python, helm, kubernetes, openshift, ocp), optionally
+followed by `to` or `from` (`Bump golang to 1.25.5.1`), or as the second
+version of a `from A to B` range. A version word elsewhere in the subject
+exempts nothing (`update allowlist for 52.14.3.9` is refused). Private,
+loopback, link-local, shared and documentation ranges are refused even in a
+version position, including with leading-zero octets (`10.0.0.01`). Evidence,
+context and check names refuse every address-shaped four-part number. Check
+run names are scanned before any other check is made, and a refusal names a
+check run by its position or id, never by its name.
 ## What blocks a release
 
 Any of these stops the day's release; fix the cause or take an older
@@ -187,8 +202,8 @@ reasons are `version-format`, `previous-tag-format`, `candidate-format`,
 `checks-unsigned-image`, `context-unreadable`, `context-schema`,
 `context-sensitive`, `git-unknown-commit`, `git-unknown-tag`,
 `git-not-on-main`, `git-not-descendant`, `git-nothing-to-release`,
-`history-sensitive`, `checks-sensitive`, `git-shallow`, `git-failed` and
-`output-exists`.
+`history-sensitive`, `override-unknown-commit`, `override-unneeded`,
+`checks-sensitive`, `git-shallow`, `git-failed` and `output-exists`.
 
 ## Write the notes and the deck
 

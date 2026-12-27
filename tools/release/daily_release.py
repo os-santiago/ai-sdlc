@@ -87,16 +87,44 @@ SIGN_CHECK = re.compile(r'sign \(([^()]+)\)')
 
 # -- refusal list ---------------------------------------------------------------
 
-# Hosts that may be named in public text (commit subjects, context): public
-# module, registry and API-group hosts and their subdomains. Anything else
-# with a hostname shape is refused.
-PUBLIC_HOSTS = (
-    'github.com', 'githubusercontent.com', 'ghcr.io', 'k8s.io', 'kubernetes.io', 'golang.org', 'go.dev', 'gopkg.in',
-    'cel.dev', 'quay.io', 'redhat.io', 'redhat.com', 'docker.io', 'docker.com', 'gcr.io', 'pkg.dev', 'npmjs.com',
-    'npmjs.org', 'pypi.org', 'maven.org', 'apache.org', 'sigstore.dev', 'tekton.dev', 'openshift.io', 'coreos.com',
-    'cncf.io', 'opencontainers.org', 'json-schema.org', 'knative.dev', 'cert-manager.io', 'prometheus.io',
-    'kubevirt.io', 'istio.io', 'helm.sh', 'patternfly.org', 'nodejs.org', 'python.org', 'gnu.org', 'mozilla.org',
-    'w3.org', 'ietf.org', 'slsa.dev', 'spdx.org', 'cyclonedx.org', 'osv.dev', 'nvd.nist.gov',
+# Hosts that may be named in public text (commit subjects, context). Anything
+# else with a hostname shape is refused.
+#
+# Exact hosts: public registries, module mirrors and documentation sites. A
+# corporate or cloud domain is listed host by host, never as a wildcard: its
+# other subdomains name someone's infrastructure (a bastion, a lab node, a
+# project's private registry).
+PUBLIC_EXACT_HOSTS = frozenset((
+    'ghcr.io', 'quay.io', 'cdn.quay.io', 'registry.redhat.io', 'registry.access.redhat.com', 'access.redhat.com',
+    'catalog.redhat.com', 'console.redhat.com', 'developers.redhat.com', 'docs.redhat.com', 'www.redhat.com',
+    'redhat.com', 'redhat.io', 'mirror.openshift.com', 'docker.io', 'registry-1.docker.io', 'hub.docker.com',
+    'docs.docker.com', 'docker.com', 'www.docker.com', 'gcr.io', 'mirror.gcr.io', 'mcr.microsoft.com', 'public.ecr.aws',
+    'gopkg.in', 'cel.dev', 'npmjs.com', 'www.npmjs.com', 'registry.npmjs.org', 'npmjs.org', 'pypi.org',
+    'files.pythonhosted.org', 'repo1.maven.org', 'repo.maven.apache.org', 'maven.org', 'central.sonatype.com',
+    'apache.org', 'www.apache.org', 'cncf.io', 'www.cncf.io', 'opencontainers.org', 'json-schema.org',
+    'prometheus.io', 'helm.sh', 'get.helm.sh', 'patternfly.org', 'www.patternfly.org', 'nodejs.org', 'python.org',
+    'www.python.org', 'docs.python.org', 'gnu.org', 'www.gnu.org', 'mozilla.org', 'developer.mozilla.org', 'w3.org',
+    'www.w3.org', 'ietf.org', 'datatracker.ietf.org', 'www.rfc-editor.org', 'slsa.dev', 'spdx.org', 'spdx.dev',
+    'cyclonedx.org', 'osv.dev', 'api.osv.dev', 'nvd.nist.gov', 'semver.org', 'conventionalcommits.org',
+    'www.conventionalcommits.org', 'keepachangelog.com', 'claude.com', 'docs.anthropic.com', 'kind.sigs.k8s.io',
+))
+# Wildcard domains: every subdomain is a public endpoint or a public
+# identifier by design, so naming one discloses nothing.
+PUBLIC_DOMAINS = (
+    'github.com',             # GitHub-operated public endpoints (api., gist., docs., codeload.)
+    'githubusercontent.com',  # GitHub's public content hosts (raw., objects., avatars.)
+    'go.dev',                 # the Go project's public sites (pkg., proxy., vuln.)
+    'golang.org',             # the Go module proxy and checksum database (proxy., sum.) and go/x modules
+    'k8s.io',                 # Kubernetes vanity module paths, registries and API groups (sigs., registry., apps.)
+    'kubernetes.io',          # Kubernetes API groups and well-known label prefixes (app., networking.)
+    'openshift.io',           # OpenShift API groups (route., config., operator.): identifiers, not hosts
+    'tekton.dev',             # Tekton API groups (triggers., results.) and project sites
+    'knative.dev',            # Knative API groups (serving., eventing.)
+    'cert-manager.io',        # cert-manager API groups (acme., certificates.)
+    'kubevirt.io',            # KubeVirt API groups (cdi., instancetype.)
+    'istio.io',               # Istio API groups (networking., security.)
+    'coreos.com',             # API groups such as monitoring.coreos.com and operators.coreos.com
+    'sigstore.dev',           # the public-good Sigstore instance (fulcio., rekor., tuf-repo-cdn.)
 )
 # Final labels that are file extensions, not top-level domains, even when a
 # country code shares the spelling (release.py, get.sh, README.md).
@@ -116,13 +144,26 @@ GENERIC_TLDS = frozenset(
     'sslip onion'.split())
 _LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
 HOSTNAME = re.compile(r'(?<![a-z0-9.-])((?:' + _LABEL + r'\.)+([a-z][a-z0-9-]{1,62}))(?![a-z0-9-])', re.I)
+# A hostname-shaped token with a non-ASCII letter (a homoglyph such as the
+# Cyrillic "о" in "evil.cоm", which NFKC keeps): refused, since no public host
+# this tool allows has one.
+NON_ASCII_HOST = re.compile(r'(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,}(?![\w-])')
 URL = re.compile(r'(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://([^/\s?#"\'<>]*)', re.I)
 DOTTED_QUAD = re.compile(r'(?<![0-9.])([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(?![0-9])')
-# A dotted quad is a version, not an address, after a "v" or when a version
-# word comes earlier in the same text; private, loopback, link-local, shared
-# and documentation ranges are refused regardless.
-VERSION_WORDS = re.compile(r'\b(?:versions?|releases?|bump(?:s|ed)?|upgrade[sd]?|update[sd]?|toolchain|golang|'
-                           r'python|helm|kubernetes|openshift|ocp|pin(?:s|ned)?)\b', re.I)
+# In a commit subject a dotted quad is a version, not an address, when a "v"
+# prefixes it or it directly follows a version word ("Bump golang to
+# 1.25.5.1", "helm 3.19.0.1"); a version word elsewhere in the subject exempts
+# nothing ("update allowlist for 52.14.3.9"). Private, loopback, link-local,
+# shared and documentation ranges are refused regardless, and evidence,
+# context and check names (versions=False) refuse every address-shaped quad.
+VERSION_BEFORE = re.compile(r'\b(?:versions?|releases?|bump(?:s|ed)?|upgrade[sd]?|update[sd]?|toolchain|golang|'
+                            r'python|helm|kubernetes|openshift|ocp|pin(?:s|ned)?)\s+(?:(?:to|from)\s+)?\Z', re.I)
+# The second quad of a range whose first quad is a version ("from 3.19.0.1 to
+# 3.19.0.2").
+VERSION_RANGE_TO = re.compile(r'\s+to\s+v?')
+# The longest prefix VERSION_BEFORE can need, so the check reads a bounded
+# window and stays linear.
+VERSION_WINDOW = 32
 # (rule name, pattern) for the rules that need no further judgment. Matched
 # case-insensitively on the NFKC-normalized text.
 SENSITIVE = (
@@ -137,7 +178,10 @@ SENSITIVE = (
     # stored") passes.
     ('credential-assignment', re.compile(r'\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key'
                                          r'|client[_-]?secret)\b\s*[:=]\s*["\']?'
-                                         r'(?=[^\s"\',;]{6,})[^\s"\',;]*[0-9_+/=.-]', re.I)),
+                                         r'(?=[^\s"\',;]{6,})[^\s"\',;]*[0-9_+/=.-]'
+                                         # A password needs no digit: any value of six or more letters
+                                         # ("password=hunterxyz", "password: correcthorse").
+                                         r'|\b(?:password|passwd|pwd)\s*[:=]\s*["\']?[A-Za-z]{6,}', re.I)),
     # A scheme followed by a credential-shaped token: twelve or more token
     # characters that are not all lower-case letters ("Basic authentication"
     # and "Bearer tokens" pass).
@@ -181,7 +225,8 @@ def normalize(text):
 
 def public_host(host):
     host = host.lower().rstrip('.')
-    return any(host == allowed or host.endswith('.' + allowed) for allowed in PUBLIC_HOSTS)
+    return host in PUBLIC_EXACT_HOSTS or any(host == domain or host.endswith('.' + domain)
+                                             for domain in PUBLIC_DOMAINS)
 
 
 def _ipv6_like(text):
@@ -201,23 +246,43 @@ def _restricted(octets):
             or (a == 198 and b in (18, 19)))
 
 
-def _ipv4(text):
-    word = VERSION_WORDS.search(text)
-    first_word = word.start() if word else len(text)
+def _octal(parts):
+    """The octets as inet_aton reads leading-zero parts (octal), or None."""
+    try:
+        return [int(part, 8) if len(part) > 1 and part.startswith('0') else int(part) for part in parts]
+    except ValueError:
+        return None
+
+
+def _ipv4(text, versions=False):
+    version_end = None  # where the last version quad ended ("from 3.19.0.1 to 3.19.0.2")
     for match in DOTTED_QUAD.finditer(text):
         parts = match.groups()
-        if any(len(part) > 1 and part.startswith('0') for part in parts):
-            continue
         octets = [int(part) for part in parts]
         if max(octets) > 255:
             continue
-        version = text[match.start() - 1:match.start()] in ('v', 'V') or first_word < match.start()
+        if any(len(part) > 1 and part.startswith('0') for part in parts):
+            # Not a canonical address, but a resolver may still read it, as
+            # decimal or as octal: refuse it when either names a restricted
+            # range ("10.0.0.01", "010.0.0.1").
+            octal = _octal(parts)
+            if _restricted(octets) or octal is not None and max(octal) <= 255 and _restricted(octal):
+                return True
+            continue
+        start = match.start()
+        version = versions and (text[start - 1:start] in ('v', 'V') or VERSION_BEFORE.search(
+            text, max(0, start - VERSION_WINDOW), start) is not None or version_end is not None
+            and VERSION_RANGE_TO.fullmatch(text, version_end, start) is not None)
         if _restricted(octets) or not version:
             return True
+        version_end = match.end()
     return False
 
 
 def _hostname(text):
+    if any(not match.group(0).isascii() and match.group(0).rsplit('.', 1)[1].lower() not in FILE_EXTENSIONS
+           for match in NON_ASCII_HOST.finditer(text)):
+        return True
     for match in HOSTNAME.finditer(text):
         host, last = match.group(1), match.group(2).lower()
         if last in FILE_EXTENSIONS or public_host(host):
@@ -238,8 +303,10 @@ def _url(text):
     return False
 
 
-def sensitive_rules(text):
-    """The names of the refusal-list rules that text matches, sorted."""
+def sensitive_rules(text, versions=False):
+    """The names of the refusal-list rules that text matches, sorted. With
+    versions, a dotted quad in a version position is not an address (commit
+    subjects); without, every address-shaped quad is refused."""
     if len(text) > MAX_SCANNED_CHARS:
         return ['oversize-string']
     text = normalize(text)
@@ -250,7 +317,9 @@ def sensitive_rules(text):
                 continue
             found.add(name)
             break
-    for name, check in (('ipv4', _ipv4), ('hostname', _hostname), ('url', _url)):
+    if _ipv4(text, versions):
+        found.add('ipv4')
+    for name, check in (('hostname', _hostname), ('url', _url)):
         if check(text):
             found.add(name)
     for match in OPAQUE_MIXED.finditer(text):
@@ -494,20 +563,30 @@ def check_runs(listing, candidate):
                       ' fetch every page (gh api --paginate --slurp)' % len(runs))
     if not runs:
         raise Refusal('checks-empty', 'the candidate has no check runs')
-    red, ids, built, signed = [], set(), set(), set()
-    for run in runs:
+    # Every name goes through the refusal list before anything else reads it
+    # (check names are published in checks.json); a refusal names a check run
+    # by its position or id, never by its name.
+    leaks = []
+    for position, run in enumerate(runs):
         if not isinstance(run, dict) or not isinstance(run.get('name'), str):
-            raise Refusal('checks-unreadable', 'a check run has no name')
+            raise Refusal('checks-unreadable', 'check run at position %d has no name' % position)
+        rules = sensitive_rules(run['name'])
+        if rules:
+            leaks.append('position %d [%s]' % (position, ', '.join(rules)))
+    if leaks:
+        raise Refusal('checks-sensitive', 'check run names match the refusal list: ' + ', '.join(leaks))
+    red, ids, built, signed = [], set(), set(), {}
+    for position, run in enumerate(runs):
         run_id = run.get('id')
         if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id in ids:
-            raise Refusal('checks-unreadable', 'check run ids must be unique integers (%r)' % run['name'])
+            raise Refusal('checks-unreadable', 'check run ids must be unique integers (position %d)' % position)
         ids.add(run_id)
         if run.get('head_sha') != candidate:
-            raise Refusal('checks-wrong-revision', 'check run %r is not for the candidate' % run['name'])
+            raise Refusal('checks-wrong-revision', 'check run %d is not for the candidate' % run_id)
         if not isinstance(run.get('status'), str) or not isinstance(run.get('conclusion'), (str, type(None))):
-            raise Refusal('checks-unreadable', 'check run %r has a malformed status or conclusion' % run['name'])
+            raise Refusal('checks-unreadable', 'check run %d has a malformed status or conclusion' % run_id)
         if run.get('status') != 'completed' or run.get('conclusion') not in OK_CONCLUSIONS:
-            red.append(run['name'])
+            red.append(run_id)
             continue
         image, sign = IMAGE_CHECK.fullmatch(run['name']), SIGN_CHECK.fullmatch(run['name'])
         if image or sign:
@@ -516,33 +595,33 @@ def check_runs(listing, candidate):
             # repository's own GitHub Actions workflows may report them.
             app = run.get('app')
             if run.get('conclusion') != 'success' or not isinstance(app, dict) or app.get('slug') != ACTIONS_APP:
-                red.append(run['name'])
+                red.append(run_id)
                 continue
-            (built if image else signed).add((image or sign).group(1))
+            if image:
+                built.add((image.group(1), run_id))
+            else:
+                signed[sign.group(1)] = run_id
     if red:
-        raise Refusal('checks-red', 'not green: ' + ', '.join(sorted(red)))
+        raise Refusal('checks-red', 'not green: check runs ' + ', '.join(str(run_id) for run_id in sorted(red)))
     if all(run.get('conclusion') == 'skipped' for run in runs):
         raise Refusal('checks-empty', 'every check run was skipped')
-    images = sorted(built)
+    images = sorted({image for image, _ in built})
     if not images:
         raise Refusal('checks-no-images', 'no successful "images (...)" check run: the container images were not built')
-    unsigned = [image for image in images if image not in signed]
+    unsigned = sorted(run_id for image, run_id in built if image not in signed)
     if unsigned:
-        raise Refusal('checks-unsigned-image', 'built but not signed: ' + ', '.join(unsigned))
+        raise Refusal('checks-unsigned-image', 'built but not signed: image check runs '
+                      + ', '.join(str(run_id) for run_id in unsigned))
     return len(runs), images
 
 
 def reduced_checks(listing):
     """The check-runs listing as published with the release: only the fields
     this tool reads (no summaries, URLs, node ids or app details), runs
-    ordered by id, one page. Reproduction reads it like the original. A check
-    name that matches the refusal list refuses the release."""
+    ordered by id, one page. Reproduction reads it like the original. Call it
+    after check_runs, which refuses a name that matches the refusal list."""
     pages = list(listing) if isinstance(listing, list) else [listing]
     runs = sorted((run for page in pages for run in page['check_runs']), key=lambda run: run['id'])
-    leaks = ['%d [%s]' % (run['id'], ', '.join(sensitive_rules(run['name']))) for run in runs
-             if sensitive_rules(run['name'])]
-    if leaks:
-        raise Refusal('checks-sensitive', 'check run names match the refusal list: ' + ', '.join(leaks))
     reduced = [{'id': run['id'], 'name': run['name'], 'head_sha': run['head_sha'], 'status': run['status'],
                 'conclusion': run['conclusion'],
                 'app': {'slug': run['app']['slug']} if isinstance(run.get('app'), dict)
@@ -711,7 +790,8 @@ def changes(repo, previous_commit, candidate, overrides=None):
     output = git(repo, 'log', '--first-parent', '--no-color', '--format=%H%x00%s%x00%b%x00',
                  '%s..%s' % (previous_commit, candidate)).stdout.decode('utf-8', 'replace')
     fields = output.split('\x00')
-    items, leaks = [], []
+    overrides = overrides or {}
+    items, leaks, unneeded = [], [], []
     for index in range(0, len(fields) - 2, 3):
         sha, subject, body = fields[index].strip(), fields[index + 1], fields[index + 2]
         if not SHA.fullmatch(sha):
@@ -725,12 +805,28 @@ def changes(repo, previous_commit, candidate, overrides=None):
             suffix = PR_SUFFIX.search(subject)
             if suffix:
                 number, title = int(suffix.group(1)), subject[:suffix.start()]
-        redacted = sha in (overrides or {})
-        title = CONTROL.sub(' ', overrides[sha] if redacted else title).strip()[:300] or '(no subject)'
-        rules = sensitive_rules(title)
+        original = CONTROL.sub(' ', title).strip()[:300] or '(no subject)'
+        redacted = sha in overrides
+        if redacted and not sensitive_rules(original, versions=True):
+            unneeded.append(sha[:12])
+        title = (CONTROL.sub(' ', overrides[sha]).strip()[:300] or '(no subject)') if redacted else original
+        rules = sensitive_rules(title, versions=True)
         if rules:
             leaks.append('%s [%s]' % (sha[:12], ', '.join(rules)))
         items.append({'sha': sha, 'number': number, 'title': title, 'group': classify(title), 'redacted': redacted})
+    # A replacement title is for a listed subject that cannot be published:
+    # the key must be a full SHA of a commit in this release, and its subject
+    # must match the refusal list. Neither refusal echoes the key or a title.
+    in_range = {item['sha'] for item in items}
+    # in_range holds only full SHAs (checked above), so a short, upper-case or
+    # padded key is unknown too.
+    unknown = sum(1 for key in overrides if key not in in_range)
+    if unknown:
+        raise Refusal('override-unknown-commit',
+                      '%d title_overrides key(s) are not the full SHA of a commit in this release' % unknown)
+    if unneeded:
+        raise Refusal('override-unneeded', 'title_overrides replaces a subject that already passes the refusal '
+                      'list (remove the entry): ' + ', '.join(unneeded))
     if leaks:
         raise Refusal('history-sensitive', 'commit subjects match the refusal list (give each a title_overrides '
                       'entry in the context file): ' + ', '.join(leaks))
