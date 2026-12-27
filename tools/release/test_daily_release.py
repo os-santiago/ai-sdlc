@@ -88,6 +88,7 @@ LEAKS = {
     'arabic-indic-ip': ('\u0661\u0660.\u0668\u0669.0.\u0661\u0660\u0669', 'ipv4'),
     'public-ip-no-version-context': ('host at 1.25.5.1 today', 'ipv4'),
     'private-ip-in-version-context': ('bump the pin to 10.89.0.109', 'ipv4'),
+    'public-host-lookalike': ('pull from evilgithub.com/x', 'hostname'),
     'url-public-userinfo': ('https://user@github.com/x', 'url'),
     'url-private-host': ('see https://wiki.office.priv/page', 'url'),
     'opaque-mixed': ('Zm9vYmFyQmF6UXV4MTIzNDU2Nzg5MA', 'opaque-string'),
@@ -111,6 +112,7 @@ BENIGN = [
     'Patch the apps.v1.Deployment rollout strategy.',
     'No secret: is stored in the evidence.',
     'The token: v1 format is unchanged.',
+    'Tag v1.2.3.4 names a build.',
     'Bearer tokens are rotated by the operator.',
     'Modules from k8s.io, golang.org and cel.dev; see https://github.com/os-santiago/ai-sdlc/issues/1.',
     'route.openshift.io and tekton.dev/v1 objects',
@@ -581,7 +583,8 @@ class ChecksRefusalTest(Case):
 
     def test_empty(self):
         self.checks = {'total_count': 0, 'check_runs': []}
-        self.assert_refused('checks-empty')
+        stderr = self.assert_refused('checks-empty')
+        self.assertIn('has no check runs', stderr)
 
     def test_unreadable(self):
         for checks in ({'check_runs': []}, {'total_count': '1', 'check_runs': []}, {'total_count': True, 'check_runs': []},
@@ -939,10 +942,12 @@ class AuditRoundOneTest(Case):
         self.assert_accepted()
 
     def test_upgrade_origin_must_be_an_earlier_commit_of_the_candidate(self):
-        for origin, why in (('ab' * 20, 'unknown'), (self.head, 'the candidate')):
-            with self.subTest(why=why):
+        for origin, message in (('ab' * 20, 'not a commit in this repository'),
+                                (self.head, 'cannot start from the candidate')):
+            with self.subTest(message=message):
                 self.evidence['install']['from_revision'] = origin
-                self.assert_refused('evidence-upgrade-origin')
+                stderr = self.assert_refused('evidence-upgrade-origin')
+                self.assertIn(message, stderr)
         git(self.repo, 'checkout', '-q', '-b', 'side', self.tag_commit)
         try:
             side = commit(self.repo, 'side work', '2026-12-21T10:00:00Z')

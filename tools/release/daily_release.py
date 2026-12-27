@@ -147,7 +147,7 @@ SENSITIVE = (
     # Kubernetes API version (apps.v1.Deployment).
     ('cluster-domain', re.compile(r'\b(?:apps|api|api-int|oauth-openshift|console-openshift-console)\.'
                                   r'(?!v[0-9]+(?:alpha[0-9]*|beta[0-9]*)?\.)' + _LABEL + r'\.' + _LABEL, re.I)),
-    ('home-path', re.compile(r'(?:/home/|/var/home/|/Users/|~/|\\Users\\)|(?<![\w.-])/root(?![\w.-])', re.I)),
+    ('home-path', re.compile(r'(?:/home/|/Users/|~/|\\Users\\)|(?<![\w.-])/root(?![\w.-])', re.I)),
 )
 # Opaque secrets: a long run mixing upper case, lower case and digits (base64,
 # API keys), or a long alphanumeric run with digits that is not a plain commit
