@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/os-santiago/ai-sdlc/spec/daily-release-context.schema.json",
+  "title": "AI-SDLC daily release context v1",
+  "description": "Optional hand-written text for a daily pre-release (docs/operations/daily-release.md): highlights, known limitations and upgrade notes. Each entry is one plain sentence or short paragraph. Refer to issues as #N and to documents by repository path; tools/release/daily_release.py refuses URLs, hostnames, IP addresses, local paths and credentials in this text.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema"],
+  "properties": {
+    "schema": {"const": "ai-sdlc.io/daily-release-context/v1"},
+    "highlights": {"$ref": "#/$defs/entries"},
+    "limitations": {"$ref": "#/$defs/entries"},
+    "upgrade": {"$ref": "#/$defs/entries"}
+  },
+  "$defs": {
+    "entries": {
+      "type": "array",
+      "maxItems": 12,
+      "items": {"type": "string", "minLength": 1, "maxLength": 600, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"}
+    }
+  }
+}
