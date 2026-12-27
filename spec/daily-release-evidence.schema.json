@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/os-santiago/ai-sdlc/spec/daily-release-evidence.schema.json",
+  "title": "AI-SDLC daily release validation evidence v1",
+  "description": "The outcome of the validation gate for one daily pre-release candidate (docs/operations/daily-release.md): an install or upgrade from the candidate revision plus one end-to-end flow. Every value is a number, an enumerated word or a short identifier, so no field can hold a credential, hostname, IP address, cluster domain or local path; tools/release/daily_release.py also refuses such values by a refusal list, and refuses any field this schema does not declare.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "revision", "date", "cluster", "install", "flow", "stages", "model"],
+  "properties": {
+    "schema": {"const": "ai-sdlc/daily-release-evidence/v1"},
+    "revision": {"description": "Full commit of main the cluster was built from. Must equal the release candidate.", "$ref": "#/$defs/commit"},
+    "date": {"description": "UTC date the validation ran (YYYY-MM-DD). It may not precede the candidate's commit date.", "type": "string", "pattern": "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"},
+    "cluster": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "platform"],
+      "properties": {
+        "kind": {"description": "sno: single-node OpenShift; openshift: multi-node OpenShift; kind: local kind.", "enum": ["sno", "openshift", "kind"]},
+        "platform": {"description": "Platform and version, for example openshift-4.21 or kubernetes-1.35.", "type": "string", "pattern": "^[a-z]{1,16}-[0-9]{1,3}(\\.[0-9]{1,3}){0,2}$"}
+      }
+    },
+    "install": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "result", "seconds"],
+      "properties": {
+        "mode": {"description": "install: fresh installation; upgrade: ./install.sh ... up over an existing installation.", "enum": ["install", "upgrade"]},
+        "result": {"enum": ["pass", "fail"]},
+        "from_revision": {"description": "Required for an upgrade: the full commit that was installed before.", "$ref": "#/$defs/commit"},
+        "seconds": {"$ref": "#/$defs/seconds"}
+      }
+    },
+    "flow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lane", "outcome", "attempts", "stop_reason"],
+      "properties": {
+        "lane": {"description": "The flow lane, for example fix, feature or vulnerability-remediation.", "$ref": "#/$defs/word"},
+        "outcome": {"description": "pass: the flow reached its terminal success (delivered); fail: it stopped; uncertain: an infrastructure stop. Only pass releases.", "enum": ["pass", "fail", "uncertain"]},
+        "attempts": {"type": "integer", "minimum": 1, "maximum": 10},
+        "stop_reason": {"description": "The named stop class (for example generation-no-change), or null. Must be null when the outcome is pass.", "type": ["string", "null"], "pattern": "^[a-z][a-z0-9-]{0,63}$"}
+      }
+    },
+    "stages": {
+      "description": "Per-stage wall-clock timings, in flow order. Stage names are unique.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "seconds"],
+        "properties": {
+          "name": {"$ref": "#/$defs/word"},
+          "seconds": {"$ref": "#/$defs/seconds"}
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["calls", "input_tokens", "output_tokens"],
+      "properties": {
+        "calls": {"$ref": "#/$defs/count"},
+        "input_tokens": {"$ref": "#/$defs/count"},
+        "output_tokens": {"$ref": "#/$defs/count"}
+      }
+    }
+  },
+  "$defs": {
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "word": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "seconds": {"type": "integer", "minimum": 0, "maximum": 604800},
+    "count": {"type": "integer", "minimum": 0, "maximum": 1000000000000}
+  }
+}

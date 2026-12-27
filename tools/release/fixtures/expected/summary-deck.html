@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>ai-sdlc v0.2.0-beta.2 summary</title>
+<style>
+@page { size: 13.333in 7.5in; margin: 0.5in 0.7in; }
+body, h1, h2, h3 { font-family: "Red Hat Text", "Liberation Sans", Arial, sans-serif; color: #151515; }
+body { margin: 0; }
+.slide { min-height: 6.4in; }
+h1 { font-size: 40pt; margin: 1.6in 0 0.2in 0; color: #a30000; }
+h2 { font-size: 26pt; margin: 0 0 0.25in 0; color: #a30000; }
+h3 { font-size: 14pt; margin: 0.12in 0 0.04in 0; }
+p, li, td, th { font-size: 15pt; line-height: 1.3; }
+.small li, .small td, .small th, .small { font-size: 12pt; }
+.muted { color: #6a6e73; }
+table { border-collapse: collapse; }
+td, th { text-align: left; padding: 0.03in 0.2in 0.03in 0; vertical-align: top; }
+code { font-family: "Liberation Mono", monospace; font-size: 0.9em; }
+@media screen { .slide { width: 12in; min-height: 6.5in; padding: 0.5in 0.7in; margin: 0 auto 0.3in auto;
+  border: 1px solid #d2d2d2; } }
+</style>
+</head>
+<body>
+<div class="slide"><h1>ai-sdlc v0.2.0-beta.2</h1><p>Daily pre-release, validated on 2026-12-27</p><p class="muted">From main at <code>5cc977d7965a82433c9ced6ad410600a5dc3e63e</code>. For evaluation on disposable clusters; not a production-supported release.</p></div>
+<div class="slide"><h2 style="page-break-before: always">Highlights</h2><ul><li>The home repository is a database record (#1813).</li><li>Dependency advisories are authorized at intake (#1811).</li></ul></div>
+<div class="slide"><h2 style="page-break-before: always">Validation evidence</h2><table class="small"><tr><th>Revision</th><td>5cc977d7965a82433c9ced6ad410600a5dc3e63e (the release commit)</td></tr><tr><th>Validated on</th><td>2026-12-27</td></tr><tr><th>Cluster</th><td>single-node OpenShift, openshift-4.21</td></tr><tr><th>Install</th><td>upgrade from v0.2.0-beta.1: pass in 734 s</td></tr><tr><th>Flow</th><td>fix lane: pass after 1 attempt</td></tr><tr><th>Stop reason</th><td>none</td></tr><tr><th>Flow time</th><td>1,372 s over 6 stages</td></tr><tr><th>Model</th><td>87 calls, 1,843,210 input tokens, 61,877 output tokens</td></tr><tr><th>CI</th><td>all 8 check runs green, 2 container images built and signed</td></tr></table><p class="muted small">Stages: admission 41 s, generation 512 s, verification 438 s, review 196 s, merge 64 s, production-verification 121 s</p></div>
+<div class="slide"><h2 style="page-break-before: always">What changed since v0.2.0-beta.1</h2><p class="small muted">6 changes on main; every one is listed in the release notes.</p><table class="small"><tr><th>Features (1)</th><td>feat(release): daily release notes as code (#10)</td></tr><tr><th>Fixes (1)</th><td>fix: escape &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &lt;img src=x onerror=y&gt; `tick` *bold* [a](b) |pip… (#11)</td></tr><tr><th>Documentation (1)</th><td>docs(release): the daily release runbook (closes #9) (#14)</td></tr><tr><th>Maintenance (1)</th><td>chore(deps): bump @types/node and @vitejs/plugin-react (#12)</td></tr><tr><th>Other changes (2)</th><td>Refuse a candidate with red checks (#13); and 1 more</td></tr></table></div>
+<div class="slide"><h2 style="page-break-before: always">Known limitations</h2><ul class="small"><li>This is a daily pre-release for evaluation on disposable clusters. It is not a production-supported release, and there is no upgrade promise between pre-releases.</li><li>Validated on one single-node OpenShift cluster with one flow lane; that is an observation, not a delivery rate.</li></ul><h3>Upgrade</h3><ul class="small"><li>Run ./install.sh openshift up --config FILE from a checkout of this tag, with no flows in progress.</li></ul></div>
+<div class="slide"><h2 style="page-break-before: always">How to install and give feedback</h2><ul class="small"><li>Beta testing guide:<br><code>docs/beta-testing.md in the source at v0.2.0-beta.2</code></li><li>One-line bootstrap:<br><code>curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/v0.2.0-beta.2/get.sh | bash -s -- quickstart</code></li><li>Verify the bootstrap:<br><code>cosign verify-blob with get.sh.sigstore.json (docs/quickstart.md#verifying-the-signatures)</code></li><li>Give feedback:<br><code>https://github.com/os-santiago/ai-sdlc/issues/new?template=beta-feedback.yml</code></li><li>Report a bug:<br><code>https://github.com/os-santiago/ai-sdlc/issues/new?template=beta-bug.yml</code></li></ul></div>
+</body>
+</html>
