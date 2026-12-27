@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 102)
+	db, name, source := upgradeFenceFixture(t, 103)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0104_disposition_unauthorized.sql" {
+	if last != "0105_repository_home.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -309,9 +309,14 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regprocedure('public.dependency_disposition_history()') IS NOT NULL
  AND (SELECT count(*) FROM pg_trigger WHERE tgname IN ('dependency_disposition_no_delete','dependency_disposition_no_truncate','disposition_feedback_no_delete','disposition_feedback_no_truncate')) = 4
  AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='dependency_dispositions_summary_needs_verdict')
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='dependency_dispositions_release_reason_check') NOT LIKE '%unauthorized%'
- AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='dependency_dispositions_check10')
- AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='dependency_dispositions_to_generation_reason')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='dependency_dispositions_release_reason_check') LIKE '%unauthorized%'
+ AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='dependency_dispositions_check10')
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='dependency_dispositions_to_generation_reason')
+ AND to_regclass('public.repository_home_revisions') IS NULL
+ AND to_regclass('public.repository_home_plans') IS NULL
+ AND to_regprocedure('public.repository_home_revision_chain()') IS NULL
+ AND to_regprocedure('public.repository_connect_plan_home_exclusion()') IS NULL
+ AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='repository_connect_plan_home_exclusion')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

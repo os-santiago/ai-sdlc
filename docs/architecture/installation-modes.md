@@ -1263,9 +1263,9 @@ its database half; the installer command is S7c.
     compiled project digest the policy binds is a different value and is never compared with an entry). With no head entry: a
     repository an entry of **any** revision of the chain once named is refused (`revoked`: a removal is sticky);
     otherwise the parked repository restored is admitted (its binding was checked), and a `--to` target only
-    when it is a built-in evaluation repository (`OWNER/ai-sdlc-eval-*`) the installation served before. The
-    store does not know the home repository (the installer records it locally), so it does not check the
-    evaluation repository's owner, and a home target other than the parked one needs an allowlist entry. It
+    when it is a built-in evaluation repository (`OWNER/ai-sdlc-eval-*`) the installation served before. Once
+    a home chain exists (§6.12), that evaluation repository must also be of the head home's owner; before it,
+    the store does not know the home, and a home target other than the parked one needs an allowlist entry. It
     then writes the
     connected row and moves the plan to `connected`, naming it. A retry of a connected plan with the same binding
     returns its row (recovered).
@@ -1401,6 +1401,61 @@ FILE`, the same base and installer session) serves a repository again from an un
 - **Allowlist interplay:** `repository allowlist --remove` refuses a repository a running or interrupted connect
   targets.
 - Tests: `tools/test_install_repository_connect.py` (on the rotation tests' stubbed tools).
+
+### 6.12 Repository home: the database home chain (#1757 S8a)
+
+S8 (design v1 to v1.3 on #1757) moves the installation's home repository from the operator's local state
+(`repository-home.json`) into the database and adds `repository set-home`. S8a is its database half; the
+installer commands are S8b.
+
+- **Chain (migration 0105, `repository_home_revisions`):** append-only and hash-chained, as the allowlist (0098).
+  Epoch 1 is the genesis; each later epoch is a `set-home`. A revision names the repository, its kind, the
+  set-home plan it completes (none for the genesis), the digest of the configuration's home-only options
+  (audit only), the connection row that shows the repository served (none only for a genesis before any
+  connection record), the previous revision's digest (64 zeros for the genesis), the actor (`gh:` login) and a
+  reason. Its digest is SHA-256 over `ai-sdlc.repository-home/v1` and every column but the time, one value per
+  line; a named CHECK (`repository_home_revisions_digest`) recomputes it. Rows are immutable (update, delete and
+  TRUNCATE refused for every role) and an insert must extend the head. Every read verifies the whole chain; a
+  broken chain refuses every operation and is never read as no chain.
+- **Token (`repository_home_plans`):** one row per set-home plan: its digest, the source home (the head's
+  repository), the target, the head digest it starts from, the target's connected row, its state (`active`,
+  `aborted`, `done`) and, once done, the epoch it recorded. At most one plan is active; a plan moves once, to
+  `aborted` or to `done` naming its own revision; delete and TRUNCATE are refused.
+- **Exclusion with connect plans (C6):** neither a set-home plan nor a home revision is admitted while a connect
+  plan is active, and no connect plan registers while a set-home plan is active (`home-plan-active`), in the
+  store and in the triggers both.
+- **Writers (store):**
+  - `RecordHomeGenesis` (`repository home --init`, and the first S8b command on an installation without a
+    chain): needs an empty chain and no active connect plan. G1: no connection record at all and no connection
+    id. G2: the connection id is the newest connected-or-unbound row, `connected` and naming the repository
+    (case-insensitively). Otherwise `home-unverified`. A built-in evaluation repository is refused
+    (`evaluation-home`). Idempotent for the same request; any other genesis is `chain-exists`, for good: the
+    genesis is permanent, and only a set-home moves the home.
+  - `RegisterHomePlan` (set-home's mark phase): refuses, in order, `no-chain`, `already-home` (the target is the
+    head), `evaluation-home` (a built-in evaluation repository is never the home), `connect-plan-active`,
+    `other-active`, `not-served` (the newest connected-or-unbound row must be `connected` to the target).
+    A resume of the same plan is idempotent; an aborted or done plan never registers again.
+  - `AbortHomePlan` (rollback, abandon, clear-marker): moves the active plan to `aborted`, also when the head
+    moved since (it can never record); a done plan is refused.
+  - `SetRepositoryHome` (set-home's record phase): in one transaction under the maintenance lock, requires the
+    plan active, the head still the plan's (`home-changed`), the newest connected row still the plan's
+    (`not-served`), an allowlist head entry pinning the target's manifest (`not-allowed`, or `revoked` when a
+    revision of the chain once listed it), and no work in flight for the departing home (`home-work`, the
+    quiescence classes of `repositoryQuiescence`). It appends the revision and moves the plan to `done`. A retry
+    of a done plan with the same options returns its revision.
+  - `InspectRepositoryHome` reads `chain` (`none` or `present`), the verified head, a plan, the active plan,
+    whether a connect plan is active and the newest served row, in one read-only snapshot.
+- **Evaluation class:** once a chain exists, `ConnectRepository` admits a built-in evaluation repository only of
+  the head's owner (§6.10), so a set-home moves the class to the new owner at once; a broken chain admits none.
+- **Migrator operations:** `inspect-repository-home`, `record-home-genesis`, `register-home-plan`,
+  `abort-home-plan` and `set-repository-home` (docs/operations/merge-controller.md). Only a migrator that knows
+  0105 answers `chain: none`; an older one refuses the operation, and the installer never reads a refusal as
+  `none` (C3).
+- **Configuration upgrades** may apply 0105 to a source missing it (`store.HomeMigrations`, with its reviewed
+  argument in `upgrade_fence.go`).
+- Tests: `internal/store/repository_home_test.go` (genesis G1/G2, the lifecycle, every refusal with its admitted
+  twin, the exclusion both ways, the evaluation owner, a broken chain, the table guards) and
+  `components/migrator/cmd/repository_home_test.go`.
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
 
