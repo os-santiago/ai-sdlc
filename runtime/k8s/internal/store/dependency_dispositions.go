@@ -41,8 +41,9 @@ const (
 // Release reasons. A to-generation row names the verdict (affected,
 // undetermined) or why no verdict applies: the row expired unclaimed or its
 // lease lapsed (disposition-expired), the installation turned dispositions
-// off (disabled), or the signed policy changed since the request
-// (policy-changed). A superseded row names a newer revision of the issue
+// off or the issue's body no longer has a reported finding (disabled), the
+// issue's authorization was definitely refused (unauthorized, migration
+// 0104), or the signed policy changed since the request (policy-changed). A superseded row names a newer revision of the issue
 // (revision-changed), admission's refusal of the revision
 // (admission-refused), or a complete scan that no longer saw the issue
 // eligible (not-renewed).
@@ -50,6 +51,7 @@ const (
 	ReleaseDispositionExpired = "disposition-expired"
 	ReleaseDisabled           = "disabled"
 	ReleasePolicyChanged      = "policy-changed"
+	ReleaseUnauthorized       = "unauthorized"
 	SupersededRevision        = "revision-changed"
 	SupersededAdmission       = "admission-refused"
 	SupersededNotRenewed      = "not-renewed"
@@ -242,8 +244,8 @@ func ObserveDisposition(ctx context.Context, tx *sql.Tx, key DispositionKey, fro
 
 // ReleaseDisposition ends an open row, still in state from, as
 // to-generation with reason: the verdict of a decided row other than
-// not_affected, or ReleaseDispositionExpired, ReleaseDisabled or
-// ReleasePolicyChanged for any open row. The caller records the issue's
+// not_affected, or ReleaseDispositionExpired, ReleaseDisabled,
+// ReleaseUnauthorized or ReleasePolicyChanged for any open row. The caller records the issue's
 // eligible revision in the same transaction.
 func ReleaseDisposition(ctx context.Context, tx *sql.Tx, key DispositionKey, from, reason string) error {
 	if tx == nil || !key.valid() {
@@ -254,7 +256,7 @@ func ReleaseDisposition(ctx context.Context, tx *sql.Tx, key DispositionKey, fro
 		if from != DispositionDecided {
 			return ErrDisposition
 		}
-	case reason == ReleaseDispositionExpired || reason == ReleaseDisabled || reason == ReleasePolicyChanged:
+	case reason == ReleaseDispositionExpired || reason == ReleaseDisabled || reason == ReleasePolicyChanged || reason == ReleaseUnauthorized:
 		if from != DispositionPending && from != DispositionRunning && from != DispositionDecided {
 			return ErrDisposition
 		}
@@ -355,9 +357,11 @@ func AdmissionAccepted(ctx context.Context, tx *sql.Tx, repository string, issue
 // of the repository that a complete scan started at since did not observe:
 // the issue was closed or lost its label or authorization while its row was
 // open. Together with the gate, which releases expired rows of the issues it
-// sees, no open row outlives its bound. It returns how many it superseded.
-func SupersedeUnobservedDispositions(ctx context.Context, db *DB, repository string, since time.Time) (int, error) {
-	if db == nil || !laneRepository.MatchString(repository) || since.IsZero() {
+// sees, no open row outlives its bound. The rows of the issues in except
+// (the scan skipped them: their authorization was unavailable) are left as
+// they are. It returns how many it superseded.
+func SupersedeUnobservedDispositions(ctx context.Context, db *DB, repository string, since time.Time, except []int) (int, error) {
+	if db == nil || !laneRepository.MatchString(repository) || since.IsZero() || !validIssues(except) {
 		return 0, ErrDisposition
 	}
 	var n int64
@@ -366,7 +370,7 @@ func SupersedeUnobservedDispositions(ctx context.Context, db *DB, repository str
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE dependency_dispositions SET state='superseded',release_reason='not-renewed',lease_token=NULL,lease_until=NULL,finished_at=clock_timestamp()
- WHERE repository=$1 AND state IN ('pending','running','decided') AND observed_at<$2`, repository, since)
+ WHERE repository=$1 AND state IN ('pending','running','decided') AND observed_at<$2 AND issue_number <> ALL($3::integer[])`, repository, since, issueArray(except))
 		if err != nil {
 			return err
 		}
