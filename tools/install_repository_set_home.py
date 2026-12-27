@@ -717,6 +717,22 @@ def require_done(adapter, plan_digest, target, epoch):
     return report
 
 
+def closed_on_cluster(adapter, state):
+    """Verify from its step 4 with the marker removed: the token is done,
+    and this plan's head is the one the cache recorded at step 4 (epoch and
+    target); the database head may since have moved on. A report shaped as
+    require_done's for verify's result."""
+    record = home_chain.inspect(adapter, state['planDigest'])['plan']
+    if record is None or record['state'] != 'done':
+        raise SetHomeRefused(LAYERS_DISAGREE, 'The database does not record this set-home as done')
+    cached = home_chain.cache(adapter.state)
+    if cached is None or cached['version'] != rotation.HOME_VERSION_V2 \
+            or cached['repository'].lower() != state['target'].lower() \
+            or (state.get('epoch') is not None and cached['epoch'] != state['epoch']):
+        raise SetHomeRefused(LAYERS_DISAGREE, 'The local home cache does not record this set-home\'s head')
+    return {'head': {'epoch': cached['epoch'], 'digest': cached['headDigest']}}
+
+
 def move_bindings(state, home, epoch):
     """The old home's binding (a rotation recorded it when it left the
     home) moves to BINDINGS/epoch-<e>/ (copy, verify, unlink; idempotent):
@@ -736,8 +752,15 @@ def move_bindings(state, home, epoch):
 def verify_steps(adapter, state, context, save=None, heartbeat=None):
     """Verify's steps, each idempotent and re-checked; no hold is released
     before the token is done (I2) and the marker is removed last."""
-    report = require_done(adapter, state['planDigest'], state['target'], state.get('epoch'))
     step = state.get('step', 0)
+    if step >= 4 and rotation.home_marker(authority(adapter)) is None:
+        # Finished on the cluster (the cache written at step 4, the marker
+        # removed): only the local close is left, so a later connect and
+        # set-home from another workstation (the head moved on) must not
+        # strand the intent. The token done is enough.
+        report = closed_on_cluster(adapter, state)
+    else:
+        report = require_done(adapter, state['planDigest'], state['target'], state.get('epoch'))
     if step < 1:
         values = rotation.helm_values(adapter)
         current = (values.get('authority') or {}).get('policyJSON')
@@ -925,18 +948,30 @@ def execute(adapter, intent, context=None):
     return finish(adapter, intent, still_served(adapter, intent['plan']['connection']['id']))
 
 
-def served_since(history, confirm, digest):
+def served_since(history, confirm, digest, target):
     """Whether the served record's plan digest is this set-home's, or that
-    of an operation archived done after this set-home's history record (a
-    later local rotation rewrote it). Anything else is not finished."""
+    of a rotation archived done that was planned under the home this
+    set-home recorded (its plan's home is target, and it ends on target): a
+    later local operation rewrote it (a rotation writes no connection row).
+    The order is causal, not by clock: a rotation's plan reads the home
+    from the database head, which names target only once this set-home
+    recorded, and none runs while its marker is present. finishedAt has
+    second resolution and a recover writes its history record later, so it
+    is never compared. Residual: a rotation planned under an earlier epoch
+    whose home was also target, whose served record nothing replaced since
+    (every set-home between them writes its own); it is taken as later."""
     if digest == confirm:
         return True
     if not isinstance(digest, str) or not rotation.DIGEST.fullmatch(digest):
         return False
-    own, later = rotation.read_state(history / (confirm + '.json')), rotation.read_state(history / (digest + '.json'))
-    return (isinstance(own, dict) and isinstance(later, dict) and later.get('planDigest') == digest
-            and later.get('phase') == rotation.DONE and isinstance(later.get('finishedAt'), str)
-            and isinstance(own.get('finishedAt'), str) and later['finishedAt'] > own['finishedAt'])
+    later = rotation.read_state(history / (digest + '.json'))
+    try:
+        kind = rotation.record_kind(later)
+    except Refused:
+        return False
+    plan_ = later['plan']
+    return (kind == 'rotation' and later.get('planDigest') == digest and later.get('phase') == rotation.DONE
+            and str(plan_.get('home', '')).lower() == target and str(plan_.get('target', '')).lower() == target)
 
 
 def still_served(adapter, connection_id):
@@ -1295,7 +1330,7 @@ def recover(adapter, confirm, context=None):
             cached['epoch'], cached['headDigest'], cached['repository'].lower()) == (head['epoch'], head['digest'], target)
         local = rotation.served_record(adapter.state)
         if verified and (history / (confirm + '.json')).exists() and local is not None and local['state'] == 'bound' \
-                and local['repository'].lower() == target and served_since(history, confirm, local['planDigest']):
+                and local['repository'].lower() == target and served_since(history, confirm, local['planDigest'], target):
             return {'version': rotation.VERSION, 'recovered': False, 'already': True, 'planDigest': confirm,
                     'home': target, 'epoch': head['epoch']}
         # The home-only options the head recorded (the external review
@@ -1340,11 +1375,21 @@ def recover(adapter, confirm, context=None):
                 'finishedAt': rotation.utc_now(), 'completed': {'verify': result},
                 'plan': {'operation': OPERATION, 'setHome': True, 'home': target, 'target': target,
                          'sourceHome': record['sourceHome'].lower(), 'clusterUID': uid}})
-        rotation.write_served(adapter.state, target, confirm, uid)
+        # A later rotation's served record (planned under this home, after
+        # this set-home recorded; the intent was lost meanwhile) is kept.
+        local = rotation.served_record(adapter.state)
+        kept = local is not None and local['state'] == 'bound' and local['repository'].lower() == target \
+            and local['planDigest'] != confirm and served_since(history, confirm, local['planDigest'], target)
+        if not kept:
+            rotation.write_served(adapter.state, target, confirm, uid)
         path, at = archive(adapter, 'recovered', {'planDigest': confirm, 'plan': {
             'operation': OPERATION, 'setHome': True, 'sourceHome': record['sourceHome'], 'target': target},
             'verify': result})
-    return {'version': rotation.VERSION, 'recovered': True, 'planDigest': confirm, 'home': target, 'record': path, 'at': at}
+    result = {'version': rotation.VERSION, 'recovered': True, 'planDigest': confirm, 'home': target, 'record': path,
+              'at': at}
+    if kept:
+        result['servedUntouched'] = 'a later rotation under this home wrote the served record; it is left as it is'
+    return result
 
 
 def rollback_candidates(adapter):

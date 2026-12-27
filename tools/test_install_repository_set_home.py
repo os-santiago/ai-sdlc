@@ -1568,30 +1568,111 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
         with self.assertRaisesRegex(rotation.Refused, '^layers-disagree'):
             self.unchanged_by(lambda: self.run_set_home(confirm=token, resume=True))
 
-    def test_recover_after_a_later_rotation_rewrote_the_served_record_writes_nothing(self):
-        # Delta re-audit of #1820 (LOW-1): a rotation home -> C -> home after
-        # the set-home writes no connection row but rewrites the served
-        # record with its own digest; a recover of the finished set-home is
-        # already finished. A served digest that no later done record
-        # explains is not.
-        result = self.run_set_home(confirm=self.planned_home()['confirm'])
-        token = result['planDigest']
-        own = rotation.read_state(self.state / rotation.HISTORY / (token + '.json'))
+    def later_rotation(self, token, **plan):
+        """A rotation archived done after the set-home, planned under its
+        home (OTHER) and ending there, its served record written (a
+        rotation away and back writes no connection row)."""
         later = 'a' * 64
-        rotation.write_served(self.state, OTHER, later, UID)
+        own = rotation.read_state(self.state / rotation.HISTORY / (token + '.json')) or {}
         rotation.write_state(self.state / rotation.HISTORY / (later + '.json'), {
             'version': rotation.VERSION, 'planDigest': later, 'phase': rotation.DONE,
-            'finishedAt': own['finishedAt'] + 'z', 'plan': {'source': {'repository': OTHER}, 'target': OTHER}})
+            # The same second as the set-home's (or earlier: a recover
+            # writes its history record later): the order is not by clock.
+            'finishedAt': own.get('finishedAt', '2026-12-01T00:00:00Z'),
+            'plan': dict({'source': {'repository': 'os-santiago/c'}, 'home': OTHER, 'target': OTHER}, **plan)})
+        rotation.write_served(self.state, OTHER, later, UID)
+        return later
+
+    def test_recover_after_a_later_rotation_rewrote_the_served_record_writes_nothing(self):
+        # Delta re-audits of #1820 (LOW-1, LOW-B): a rotation home -> C ->
+        # home after the set-home writes no connection row but rewrites the
+        # served record with its own digest; a recover of the finished
+        # set-home is already finished, also in the same second. Ordered
+        # causally: the rotation was planned under the home this set-home
+        # recorded.
+        token = self.run_set_home(confirm=self.planned_home()['confirm'])['planDigest']
+        later = self.later_rotation(token)
         again = self.unchanged_by(lambda: self.closing_home('recover', token))
         self.assertTrue(again['already'])
-        for finished in ('', None):
-            with self.subTest(finished=finished):
-                record = rotation.read_state(self.state / rotation.HISTORY / (later + '.json'))
-                record['finishedAt'] = own['finishedAt'] if finished == '' else None
-                rotation.write_state(self.state / rotation.HISTORY / (later + '.json'), record)
-                self.assertFalse(set_home.served_since(self.state / rotation.HISTORY, token, later))
-        self.assertTrue(set_home.served_since(self.state / rotation.HISTORY, token, token))
-        self.assertFalse(set_home.served_since(self.state / rotation.HISTORY, token, 'd' * 64))
+        history = self.state / rotation.HISTORY
+        self.assertTrue(set_home.served_since(history, token, token, OTHER.lower()))
+        self.assertTrue(set_home.served_since(history, token, later, OTHER.lower()))
+        self.assertFalse(set_home.served_since(history, token, 'd' * 64, OTHER.lower()))
+        for name, change in (('planned under the old home', {'home': HOME}), ('ends elsewhere', {'target': HOME}),
+                             ('not a rotation', {'operation': 'connect'})):
+            with self.subTest(name):
+                self.later_rotation(token, **change)
+                self.assertFalse(set_home.served_since(history, token, later, OTHER.lower()))
+        self.later_rotation(token)
+        record = rotation.read_state(history / (later + '.json'))
+        rotation.write_state(history / (later + '.json'), dict(record, phase='verify'))
+        self.assertFalse(set_home.served_since(history, token, later, OTHER.lower()))
+
+    def test_recover_after_the_intent_was_lost_keeps_a_later_rotations_served_record(self):
+        # Delta re-audit of #1820 (LOW-B): verify finished on the cluster,
+        # the intent lost, a rotation under the new home ran, then recover
+        # writes the set-home's history record (later than the rotation's):
+        # the rotation's served record is kept, and a repeat is already.
+        token = self.interrupted_home('verify', after=True)
+        (self.state / rotation.INTENT).unlink()
+        later = self.later_rotation(token)
+        result = self.closing_home('recover', token)
+        self.assertTrue(result['recovered'])
+        self.assertIn('servedUntouched', result)
+        self.assertEqual(rotation.served_record(self.state)['planDigest'], later)
+        self.assertTrue((self.state / rotation.HISTORY / (token + '.json')).exists())
+        self.assertTrue(self.unchanged_by(lambda: self.closing_home('recover', token))['already'])
+
+    def test_a_crash_after_the_marker_removal_then_a_later_set_home_elsewhere_still_closes(self):
+        # Delta re-audit of #1820 (LOW-A): verify's step 4 saved, the marker
+        # removed, the process gone; another workstation then connects and
+        # records a later set-home (the head moves past this plan). The
+        # resume closes on the token done and the head the cache recorded.
+        token = self.planned_home()['confirm']
+        original = set_home.remove_marker
+
+        def removed_then_crash(adapter, plan_digest):
+            original(adapter, plan_digest)
+            raise Crash('after the marker removal')
+        with patch.object(set_home, 'remove_marker', removed_then_crash), self.assertRaises(Crash):
+            self.run_set_home(confirm=token)
+        epoch = rotation.read_intent(self.state)['completed']['record']['epoch']
+        cache = (self.state / rotation.HOME).read_bytes()
+        self.later_set_home()
+        self.newer_connection()
+        result = self.run_set_home(confirm=token, resume=True)
+        self.assertEqual(result['epoch'], epoch)
+        self.assertIn('servedUntouched', result)
+        self.assertIsNone(rotation.read_intent(self.state))
+        self.assertEqual((self.state / rotation.HOME).read_bytes(), cache)
+
+    def test_a_later_head_before_the_marker_removal_or_a_changed_cache_still_refuses(self):
+        token = self.planned_home()['confirm']
+        with patch.object(set_home, 'remove_marker', side_effect=Crash('before the marker removal')), \
+                self.assertRaises(Crash):
+            self.run_set_home(confirm=token)
+        self.later_set_home()
+        with self.assertRaisesRegex(rotation.Refused, '^layers-disagree.*home\'s head'):
+            self.unchanged_by(lambda: self.run_set_home(confirm=token, resume=True))
+        intent = rotation.read_intent(self.state)
+        state = {'planDigest': token, 'target': intent['plan']['target'], 'epoch': intent['completed']['record']['epoch']}
+        self.assertEqual(set_home.closed_on_cluster(self.adapter(), state)['head']['epoch'], state['epoch'])
+        for name, change in (('epoch', dict(state, epoch=state['epoch'] + 1)), ('target', dict(state, target=HOME)),
+                             ('token', dict(state, planDigest='e' * 64))):
+            with self.subTest(name), self.assertRaisesRegex(rotation.Refused, '^layers-disagree'):
+                set_home.closed_on_cluster(self.adapter(), change)
+
+    def later_set_home(self):
+        def later(cluster):
+            home = cluster['database']['home']
+            head = home['revisions'][-1]
+            revision = dict(head, epoch=head['epoch'] + 1, repository='os-santiago/later', planDigest='c' * 64,
+                            previousDigest=head['digest'], at='2026-12-28T00:00:00Z')
+            revision.pop('digest')
+            revision['digest'] = home_digest(revision)
+            home['revisions'].append(revision)
+            home['plans'].append(dict(home['plans'][-1], planDigest='c' * 64, state='done', epoch=revision['epoch']))
+        self.update(later)
 
     def test_recover_rewrites_a_served_record_of_another_repository(self):
         # Delta re-audit of #1820 (X24): this plan's digest on a served
