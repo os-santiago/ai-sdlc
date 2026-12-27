@@ -99,7 +99,7 @@ var (
 	pyOtherErr            = regexp.MustCompile(`^(?:E\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception)(?::.*)?$`)
 	pyPytestFailures      = regexp.MustCompile(`^=+ FAILURES =+$`)
 	pyPytestFailed        = regexp.MustCompile(`^FAILED\s+\S+::`)
-	pyUnittestErrorHeader = regexp.MustCompile(`^(?:ERROR|FAIL):\s+`)
+	pyUnittestErrorHeader = regexp.MustCompile(`^(?:ERROR|FAIL):\s+\S+\s+\([^)]+\)$`)
 	pyUnittestVerbosePass = regexp.MustCompile(`\s+\.\.\.\s+ok$`)
 )
 

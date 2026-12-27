@@ -447,6 +447,15 @@ func TestRunnerPythonCollectionErrorEdgeCases(t *testing.T) {
 			wantFiles: []string{"src/app.py"},
 			wantTrunc: true,
 		},
+		"discovery-error-log-line-does-not-truncate": {
+			output: "ERROR: Plugin unavailable\n" +
+				"  File \"WORKSPACE/src/app.py\", line 4\n" +
+				"    def broken(\n" +
+				"SyntaxError: '(' was never closed\n",
+			wantKind:  CollectionErrorSyntax,
+			wantFiles: []string{"src/app.py"},
+			wantTrunc: false,
+		},
 	}
 
 	for name, tc := range cases {
