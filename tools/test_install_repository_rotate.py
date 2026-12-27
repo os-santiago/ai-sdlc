@@ -444,8 +444,9 @@ class PlanTests(RotationHarness):
                       call for call in after['log'] if call[0] == 'gh' and 'POST' in call]
         self.assertEqual(writes, [])
         # Between built-in repositories the allowlist (#1757) is not read.
+        # The home read (#1757 S8b) is the other read-only inspection.
         self.assertEqual({call[-1] for call in after['log'] if call[0] == 'podman'},
-                         {'inspect-repository-quiescence'})
+                         {'inspect-repository-quiescence', 'inspect-repository-home'})
         self.assertEqual(sorted(p.name for p in self.state.iterdir()), sorted([
             'merge-protection.json', 'ownership.json', rotation.LOCK, rotation.EVALUATION_LOCK]))
         self.assert_no_sentinel()
@@ -2415,7 +2416,9 @@ class QuiescenceReasonTests(RotationHarness):
             self.run_rotation(confirm=token, timeout=60, context=self.during_drain(
                 lambda c: c['database'].update(refused='invalid-request')))
         # One by the confirm's plan probe, one by the drain: no polling.
-        self.assertEqual(calls, ['inspect-repository-quiescence'] * 2, 'no polling until the deadline')
+        # The home reads (#1757 S8b, inspect-repository-home) are not polls.
+        self.assertEqual([call for call in calls if call != 'inspect-repository-home'],
+                         ['inspect-repository-quiescence'] * 2, 'no polling until the deadline')
         self.assertIs(self.cluster()['release']['runtime']['intakePaused'], False)
 
     def test_the_migrator_maps_its_own_failures_to_reasons(self):
@@ -2981,7 +2984,10 @@ class ToolBudgetRotationTests(RotationHarness):
                 self.planned()
             self.assert_refused('immutable-option-dropped')
         self.assertEqual(self.budget_runs, [])
-        self.assertFalse([entry for entry in self.cluster()['log'] if entry[0] in ('helm', 'podman')])
+        # Only the read-only home read (#1757 S8b: helm get values for the
+        # migrator image, then inspect-repository-home) reached helm or podman.
+        self.assertFalse([entry for entry in self.cluster()['log'] if entry[0] in ('helm', 'podman')
+                          and entry[-1] != 'inspect-repository-home' and 'get' not in entry])
 
     def test_an_installation_that_differs_from_the_configuration_is_refused_at_plan(self):
         # The configuration repeats 4 x 600 s; the installation holds other budgets.
@@ -3387,7 +3393,8 @@ class AllowlistCommandTests(AllowlistHarness):
         self.assertEqual(self.change(show_plan=True), planned, 'the plan is deterministic')
         after = self.cluster()
         self.assertEqual({k: v for k, v in after.items() if k != 'log'}, {k: v for k, v in before.items() if k != 'log'})
-        self.assertEqual({call[-1] for call in after['log'] if call[0] == 'podman'}, {'inspect-repository-allowlist'})
+        self.assertEqual({call[-1] for call in after['log'] if call[0] == 'podman'},
+                         {'inspect-repository-allowlist', 'inspect-repository-home'})
         plan = planned['plan']
         self.assertEqual((plan['action'], plan['repository'], plan['actor'], plan['revision']), ('add', OTHER, 'gh:operator', 1))
         self.assertEqual(plan['head'], {'revision': 0, 'digest': rotation.ALLOWLIST_GENESIS})

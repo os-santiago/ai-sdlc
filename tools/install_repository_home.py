@@ -123,8 +123,17 @@ def inspect(adapter, plan_digest=''):
                           + MANUAL) from None
     except Refused:
         raise
-    except Exception:
-        raise HomeRefused(UNVERIFIED, 'The database\'s home record cannot be read; see ' + MANUAL) from None
+    except Exception as error:
+        # A failed forward keeps its kubectl error class, never kubectl's
+        # text (as the quiescence probe, #1686); the migrator's own
+        # ValueError is the installer's text.
+        if getattr(error, 'failure', None):
+            cause = 'port-forward-failed(' + str(error.failure) + '): forwarding the maintenance database to this host failed'
+        elif isinstance(error, ValueError):
+            cause = str(error)[:300]
+        else:
+            cause = type(error).__name__
+        raise HomeRefused(UNVERIFIED, 'The database\'s home record cannot be read (' + cause + '); see ' + MANUAL) from None
     if (not isinstance(report, dict) or report.get('version') != INSPECTION_VERSION
             or report.get('chain') not in (NONE, PRESENT)
             or (report['chain'] == NONE) != (report.get('head') is None)

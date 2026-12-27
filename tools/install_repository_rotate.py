@@ -840,6 +840,12 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     # unbound installation would re-serve a repository (#1757 S5).
     refuse_unbound_cluster({'metadata': {'annotations': live['annotations']}})
     source = repository(live['policy']['repository'])
+    # --project-manifest needs the verification profile; refusing here keeps
+    # a profile the installer would reject in phase 4 from stranding a drained
+    # installation. Before the home read (#1757 S8b), which forwards the
+    # database: an option refusal needs no database.
+    if adapter.options.get('--profile', install_options.BY_FLAG['--profile'].value) != 'verification':
+        raise Refused('Repository rotation needs the verification profile: a project manifest is only accepted with it')
     home = home_of(adapter, source)
     # Not while a set-home holds the installation (#1757 S8b, N4).
     import install_repository_home
@@ -872,11 +878,6 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     if home.lower() in project_install.REFERENCES:
         raise Refused('Repository rotation is refused for a built-in reference installation (' + home + '): it has no '
                       'project manifest to rotate back to')
-    # --project-manifest needs the verification profile; refusing here keeps
-    # a profile the installer would reject in phase 4 from stranding a drained
-    # installation.
-    if adapter.options.get('--profile', install_options.BY_FLAG['--profile'].value) != 'verification':
-        raise Refused('Repository rotation needs the verification profile: a project manifest is only accepted with it')
     restored = None
     if restore:
         account = check_account(adapter, uid, target, source)

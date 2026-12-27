@@ -122,6 +122,14 @@ class HomeReaderTests(HomeChainMixin, dbase.DisconnectHarness):
             with self.assertRaisesRegex(rotation.Refused, '^home-unverified'):
                 home_chain.resolve(self.adapter())
 
+    def test_c3_a_migrator_error_is_never_no_chain(self):
+        # A forward or database failure (rotation.migrator raises ValueError
+        # or an OS error) is home-unverified, like a refusal.
+        for error in (ValueError('The migrator is unavailable'), OSError('connection reset')):
+            with self.subTest(error=type(error).__name__), patch.object(rotation, 'migrator', side_effect=error):
+                with self.assertRaisesRegex(rotation.Refused, '^home-unverified'):
+                    home_chain.resolve(self.adapter())
+
     def test_c3_an_unreadable_cache_is_never_no_cache(self):
         (self.state / rotation.HOME).write_text('{"version": "ai-sdlc.repository-home/v2", "repository": 1}')
         with self.assertRaisesRegex(rotation.Refused, '^home-unverified'):
@@ -155,6 +163,13 @@ class HomeReaderTests(HomeChainMixin, dbase.DisconnectHarness):
         self.update(lambda c: c['database']['home']['revisions'].append(moved))
         with self.assertRaisesRegex(rotation.Refused, '^home-cache-disagrees.*--recover'):
             home_chain.resolve(self.adapter())
+        # A cache naming the new head's digest at an older epoch disagrees too.
+        rotation.write_state(self.state / rotation.HOME, dict(good, repository=HOME, headDigest=moved['digest']))
+        with self.assertRaisesRegex(rotation.Refused, '^home-cache-disagrees'):
+            home_chain.resolve(self.adapter())
+        # Twin: the head's epoch, repository and digest agree.
+        rotation.write_state(self.state / rotation.HOME, dict(good, repository=HOME, epoch=2, headDigest=moved['digest']))
+        self.assertEqual(home_chain.resolve(self.adapter())[:3], (HOME, 2, moved['digest']))
 
     def test_1817_the_cache_comparison_is_case_insensitive(self):
         # The store keeps the caller's casing (#1817 info); the cache is lowercase.
@@ -169,6 +184,16 @@ class HomeReaderTests(HomeChainMixin, dbase.DisconnectHarness):
         self.seed_chain(HOME, cache='keep')
         self.assertEqual(home_chain.resolve(self.adapter()).repository, HOME)
         rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION, 'repository': OTHER})
+        with self.assertRaisesRegex(rotation.Refused, '^home-cache-disagrees'):
+            home_chain.resolve(self.adapter())
+        # Past the genesis a v1 record never agrees, even naming the head's
+        # repository (the chain moved OTHER -> HOME here).
+        first = self.seed_chain(OTHER, cache='none')
+        moved = dict(genesis(OTHER), epoch=2, kind='set-home', planDigest='c' * 64, previousDigest=first['digest'],
+                     repository=HOME)
+        moved['digest'] = home_digest(moved)
+        self.update(lambda c: c['database']['home']['revisions'].append(moved))
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION, 'repository': HOME})
         with self.assertRaisesRegex(rotation.Refused, '^home-cache-disagrees'):
             home_chain.resolve(self.adapter())
 
@@ -296,6 +321,8 @@ class GenesisTests(HomeChainMixin, base.RotationHarness):
         self.assertEqual(rotation.read_state(self.state / rotation.HOME),
                          {'version': rotation.HOME_VERSION_V2, 'repository': HOME, 'epoch': 1,
                           'headDigest': self.head()['digest']})
+        # N3: the genesis home keeps the fixed intake Secret names.
+        self.assertFalse(home_chain.scoped_intake(self.state, HOME))
         # Idempotent: the same genesis again only writes the cache.
         (self.state / rotation.HOME).unlink()
         again = self.init()
@@ -568,6 +595,7 @@ class SetHomeHarness(HomeChainMixin, cbase.ConnectHarness):
         gate = rotation.local_gate(self.state, args)
         # install.py's cluster gate (C4) and the barrier, before any apply.
         rotation.refuse_unbound_cluster(self.cluster()['configmaps'][AUTHORITY], gate)
+        self.hooks.get('before-barrier', lambda: None)()
         gate.barrier(self.reader(), 'identities')
         self.hooks.get('identities', lambda: None)()
         live = json.loads(self.cluster()['configmaps'][AUTHORITY]['data']['policy.json'])
@@ -792,7 +820,7 @@ class SetHomeRefusalTests(SetHomeHarness):
 
     def test_home_work_and_its_twin(self):
         self.update(lambda c: c['database']['busy'].update({HOME: {'executions': 1}}))
-        self.assert_home_refused('^home-work')
+        self.assert_home_refused('^home-work.*still has work; end it with --end-home-work')
         # --end-home-work without HOME's recorded binding cannot end it.
         self.assert_home_refused('^home-work.*no recorded home binding', end_home_work=True)
         self.update(lambda c: c['database']['busy'].pop(HOME))
@@ -866,6 +894,27 @@ class SetHomeBarrierTests(SetHomeHarness):
             self.run_set_home(confirm=token)
         self.assertEqual(self.head()['epoch'], 1)
 
+    @staticmethod
+    def rescope(cluster):
+        secret = cluster['secrets']['ai-sdlc-github-client']
+        document = json.loads(base.base64.b64decode(secret['data']['credential.json']).decode())
+        secret['data']['credential.json'] = base.b64(json.dumps(dict(document, repository=HOME), sort_keys=True))
+
+    def test_n4_credentials_moved_inside_the_installer_run_refuses_before_any_apply(self):
+        token = self.planned_home()['confirm']
+        self.hooks['before-barrier'] = lambda: self.update(self.rescope)
+        release = self.cluster()['release']
+        with self.assertRaisesRegex(rotation.Refused, '^credentials-moved'):
+            self.run_set_home(confirm=token)
+        self.assertEqual(self.cluster()['release'], release, 'no upgrade past the installer barrier')
+
+    def test_n4_credentials_moved_before_validate_refuses(self):
+        token = self.interrupted_home('validate')
+        self.update(self.rescope)
+        with self.assertRaisesRegex(rotation.Refused, 'credentials-moved|no longer scoped'):
+            self.run_set_home(confirm=token, resume=True)
+        self.assertNotIn('mark', rotation.read_intent(self.state)['completed'])
+
     def test_n4_credentials_moved_refuses(self):
         token = self.interrupted_home('mark', after=True)
 
@@ -876,6 +925,20 @@ class SetHomeBarrierTests(SetHomeHarness):
         self.update(rescope)
         with self.assertRaisesRegex(rotation.Refused, '^credentials-moved'):
             self.run_set_home(confirm=token, resume=True)
+
+    def test_i2_verify_releases_no_hold_before_the_token_is_done(self):
+        # verify_steps itself (its callers check the layers first): with the
+        # token still active, nothing is unfrozen or restored.
+        self.interrupted_home('record')
+        intent = rotation.read_intent(self.state)
+        release = self.cluster()['release']
+        state = {'planDigest': intent['planDigest'], 'clusterUID': intent['plan']['clusterUID'],
+                 'target': intent['plan']['target'], 'sourceHome': intent['plan']['sourceHome'],
+                 'policyJSON': intent['completed']['upgrade']['policyJSON'], 'epoch': 2, 'step': 0,
+                 'externalReviewJSON': (intent.get('held') or {}).get('externalReviewJSON')}
+        with self.assertRaisesRegex(rotation.Refused, 'layers-disagree'):
+            set_home.verify_steps(self.adapter(), state, self.context)
+        self.assertEqual(self.cluster()['release'], release)
 
     def test_the_marker_taken_over_refuses(self):
         token = self.interrupted_home('mark', after=True)
@@ -977,6 +1040,25 @@ class SetHomeExitTests(SetHomeHarness):
         token = self.interrupted_home('upgrade', after=True)
         self.closing_home('rollback', token)
         self.assertIn(INTAKE_NS, self.cluster()['namespaceObjects'])
+
+    def test_c5_a_labelled_namespace_this_run_did_not_create_is_kept(self):
+        # A namespace that existed before carries this plan's label (copied
+        # or forged): only the journal proves creation, so it stays.
+        token = self.planned_home()['confirm']
+        label = set_home.label_of(token)
+        self.update(lambda c: c.setdefault('namespaceObjects', {}).update(
+            {INTAKE_NS: {'metadata': {'name': INTAKE_NS, 'uid': 'pre-existing',
+                                      'labels': {intake_install.HOME_PLAN_LABEL: label}}}}))
+        with self.crash_home('upgrade', True), self.assertRaises(Crash):
+            self.run_set_home(confirm=token)
+        self.closing_home('rollback', token)
+        self.assertIn(INTAKE_NS, self.cluster()['namespaceObjects'])
+
+    def test_i4_a_journaled_object_that_lost_its_label_is_still_deleted(self):
+        token = self.interrupted_home('upgrade', after=True)
+        self.update(lambda c: c['namespaces'][INTAKE_NS]['cronjob'][set_home.INTAKE_CRONJOB]['metadata'].update(labels={}))
+        self.closing_home('rollback', token)
+        self.assertFalse(self.cluster().get('namespaces', {}).get(INTAKE_NS, {}).get('cronjob'))
 
     def test_c5_a_journaled_object_replaced_by_another_uid_is_never_deleted(self):
         token = self.interrupted_home('upgrade', after=True)
