@@ -1078,6 +1078,52 @@ without its decision, and the flow console then shows the generic
 `uncertain`. The verifier, migrator and flow console images must come from
 the same revision. No chart value or installer option changes.
 
+### Deterministic candidate collection failure precedence (`decide/v14`, issue #1832)
+
+When a repository's baseline suite outgrows `timeoutSeconds`, a killed baseline
+(or cross) run stops verification as `verification-timeout` (or
+`verification-out-of-memory`) under `decide/v9` even when every candidate
+repetition already failed immediately at test collection with a deterministic
+syntax or import error in the candidate's own changed files. That turns a
+repairable candidate defect into an infrastructure stop with no repair
+feedback.
+
+Since `decide/v14`, when `InfrastructureStop` fires on the baseline or cross
+run, `Decide` returns the repairable `candidate-failed` instead of stopping as
+infrastructure when **all** of these hold:
+
+1. all `repeat` candidate repetitions completed (`len == repeat`) and none was
+   killed (`InfrastructureKill() == ""`);
+2. every candidate repetition exited non-zero, not by a timeout (124), a
+   command that could not run (125), or a signal (128 or above), and reported
+   no passing test;
+3. every candidate repetition carries the same complete `CollectionError`
+   (`Truncated == false`, non-empty `Files`, same `Kind` — `SyntaxError`
+   including `IndentationError`/`TabError`, or `ImportError` including
+   `ModuleNotFoundError` — and identical `Files` and `ExitCode`);
+4. every file named in `CollectionError.Files` is a file the candidate added
+   or modified (not deleted, not untouched, and not outside the workspace or
+   inside a virtual environment).
+
+Delta refusals (`invalid-delta`, `harness-changed`, `test-deleted`,
+`no-test-change`) still apply first. When an infrastructure kill stop does
+stand, the runner records the last observed progress percentage (`Run.Progress`,
+0–100, operator-only diagnostic metadata never read by `Decide`) and the
+verifier logs it in the stop detail (`run=baseline repetition=1 progress=49%`)
+so operators can size `timeoutSeconds`.
+
+*Gaming.* The rule can never make a candidate pass: it only turns an
+infrastructure stop into a repairable `candidate-failed` refusal, and the
+candidate is never delivered. A candidate that deliberately fakes a
+`SyntaxError` or `ImportError` in its own changed files to avoid a timeout
+stop only trades an infrastructure stop for a refusal and one repair attempt,
+and any repaired candidate that avoids the collection error is still judged
+against the full baseline and cross runs.
+
+**Upgrade.** Commands signed under `decide/v13` no longer verify, so drain the
+inner loop before upgrading. The verifier and mailbox images must come from
+the same revision so both understand `Run.CollectionError` and `Run.Progress`.
+
 ### Executed test files (`decide/v11`, issue #1022)
 
 `decide/v11` changes no outcome. It adds `Summary.ExecutedTestFiles`: the

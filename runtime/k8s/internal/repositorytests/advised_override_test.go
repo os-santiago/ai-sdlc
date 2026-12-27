@@ -199,7 +199,7 @@ func TestBuildTreesWithoutOverrideIsUnchanged(t *testing.T) {
 // rules version moves (decide/v13): commands signed under decide/v12 no
 // longer verify, and no candidate passes under rules it was not signed for.
 func TestAdvisedOverrideChangesTheRulesVersion(t *testing.T) {
-	if RulesVersion != "decide/v13" {
+	if RulesVersion != "decide/v14" {
 		t.Fatal("rules version", RulesVersion)
 	}
 }

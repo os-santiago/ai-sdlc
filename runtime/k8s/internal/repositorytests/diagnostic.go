@@ -3,6 +3,7 @@ package repositorytests
 import (
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
@@ -57,6 +58,37 @@ type outputTail struct {
 	sawOutput bool
 	// failure, when set, inspects every line for a FailureSummary.
 	failure *failureCollector
+	// progress records the last test-runner progress percentage (0..100)
+	// observed in output (issue #1832).
+	progress    int
+	hasProgress bool
+}
+
+// progressPattern matches pytest-style progress indicators such as "[ 49%]" or "[100%]".
+var progressPattern = regexp.MustCompile(`\[\s*([0-9]{1,3})%\]`)
+
+// lineProgress extracts the last valid percentage (0..100) from a line.
+func lineProgress(text string) (int, bool) {
+	matches := progressPattern.FindAllStringSubmatch(text, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		n, err := strconv.Atoi(matches[i][1])
+		if err == nil && n >= 0 && n <= 100 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// DiagnosticProgress extracts the last valid progress percentage (0..100) from
+// a sanitized diagnostic excerpt, or returns (0, false) if none is present.
+func DiagnosticProgress(text string) (int, bool) {
+	best, ok := 0, false
+	for _, line := range strings.Split(text, "\n") {
+		if n, found := lineProgress(line); found {
+			best, ok = n, true
+		}
+	}
+	return best, ok
 }
 
 type capturedLine struct {
@@ -84,6 +116,9 @@ func (t *outputTail) Write(p []byte) (int, error) {
 func (t *outputTail) end() {
 	line := capturedLine{text: strings.TrimSuffix(string(t.line), "\r"), cut: t.cut}
 	t.line, t.cut = t.line[:0], false
+	if n, ok := lineProgress(line.text); ok {
+		t.progress, t.hasProgress = n, true
+	}
 	// A line cut at the capture bound is inspected only for its compiler
 	// file: its tail is gone.
 	if t.failure != nil {

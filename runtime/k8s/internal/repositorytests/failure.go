@@ -89,6 +89,12 @@ var (
 	// compilerCap is a compiler saying it stopped listing errors (Go's
 	// "too many errors", javac's "only showing the first N errors").
 	compilerCap = regexp.MustCompile(`too many errors|only showing the first`)
+	// Python test-collection errors (issue #1832): standard traceback File
+	// frames, pytest short traceback frames, and SyntaxError/ImportError lines.
+	pyFileLine   = regexp.MustCompile(`^(?:E\s+)?\s*File "([^"]+\.py)", line ([0-9]{1,8})\b`)
+	pyShortFrame = regexp.MustCompile(`^(\S+\.py):([0-9]{1,8}):(?:\s|$)`)
+	pySyntaxErr  = regexp.MustCompile(`^(?:E\s+)?(?:SyntaxError|IndentationError|TabError):\s*(.*)$`)
+	pyImportErr  = regexp.MustCompile(`^(?:E\s+)?(?:ImportError|ModuleNotFoundError):\s*(.*)$`)
 )
 
 // MissingDependencyMarkers are the output phrases of an offline resolution
@@ -203,11 +209,19 @@ type failureCollector struct {
 	locate         bool
 	files          map[string]bool
 	filesTruncated bool
+	// Python collection error tracking (issue #1832).
+	lastPyFile          string
+	lastPyLine          int
+	lastPyInside        bool
+	hasPyFrame          bool
+	collectionKind      string
+	collectionFiles     map[string]bool
+	collectionTruncated bool
 }
 
 func newFailureCollector(workspace string, literals []string) *failureCollector {
 	return &failureCollector{workspace: workspace, literals: literals, names: map[string]bool{}, messages: map[string]failuresummary.TestFailure{},
-		seen: map[SourceLocation]bool{}, files: map[string]bool{}}
+		seen: map[SourceLocation]bool{}, files: map[string]bool{}, collectionFiles: map[string]bool{}}
 }
 
 // line inspects one output line (terminal escapes already removed). A line
@@ -225,6 +239,7 @@ func (f *failureCollector) line(text string, cut bool) {
 			}
 		}
 	}
+	f.pythonCollectionLine(text, cut)
 	var m []string
 	for _, pattern := range []*regexp.Regexp{mavenCompile, goCompile, tsCompile} {
 		if m = pattern.FindStringSubmatch(text); m != nil {
@@ -303,6 +318,97 @@ func (f *failureCollector) file(name string, inside bool) {
 	default:
 		f.files[name] = true
 	}
+}
+
+// isVenvPath reports whether a workspace-relative path lies inside a Python
+// virtual environment or site-packages tree rather than repository source.
+func isVenvPath(rel string) bool {
+	return strings.HasPrefix(rel, ".venv/") || strings.HasPrefix(rel, "venv/") || strings.Contains(rel, "/site-packages/") || strings.HasPrefix(rel, "site-packages/")
+}
+
+// pythonCollectionLine tracks Python traceback frames and SyntaxError /
+// ImportError lines for Run.CollectionError (issue #1832) and FailureSummary.
+func (f *failureCollector) pythonCollectionLine(text string, cut bool) {
+	if m := pyFileLine.FindStringSubmatch(text); m != nil {
+		name, inside := f.relative(m[1])
+		if inside && isVenvPath(name) {
+			inside = false
+		}
+		line, _ := strconv.Atoi(m[2])
+		f.lastPyFile, f.lastPyLine, f.lastPyInside, f.hasPyFrame = name, line, inside, true
+		return
+	}
+	if m := pyShortFrame.FindStringSubmatch(text); m != nil {
+		name, inside := f.relative(m[1])
+		if inside && isVenvPath(name) {
+			inside = false
+		}
+		line, _ := strconv.Atoi(m[2])
+		f.lastPyFile, f.lastPyLine, f.lastPyInside, f.hasPyFrame = name, line, inside, true
+		return
+	}
+	kind, msg := "", ""
+	if m := pySyntaxErr.FindStringSubmatch(text); m != nil {
+		kind, msg = CollectionErrorSyntax, m[1]
+	} else if m := pyImportErr.FindStringSubmatch(text); m != nil {
+		kind, msg = CollectionErrorImport, m[1]
+	} else {
+		return
+	}
+	if f.locate {
+		if f.collectionKind == "" {
+			f.collectionKind = kind
+		} else if f.collectionKind != kind {
+			f.collectionTruncated = true
+		}
+		if cut || !f.hasPyFrame || !f.lastPyInside {
+			f.collectionTruncated = true
+		} else {
+			name := f.lastPyFile
+			switch {
+			case f.collectionFiles[name]:
+			case !validLocation(SourceLocation{Path: name, Line: 1}) || SensitiveFailureEntry(name, f.literals) || len(f.collectionFiles) == MaxCompileErrorFiles:
+				f.collectionTruncated = true
+			default:
+				f.collectionFiles[name] = true
+			}
+		}
+	}
+	if !cut && f.hasPyFrame && f.lastPyInside {
+		l := SourceLocation{Path: f.lastPyFile, Line: f.lastPyLine}
+		switch {
+		case f.seen[l]:
+		case !validLocation(l) || SensitiveFailureEntry(l.Path, f.literals) || len(f.locations) == MaxCompilerErrors:
+			f.truncated = true
+		default:
+			f.seen[l] = true
+			if msg != "" {
+				l.Message = f.message(kind + ": " + msg)
+			} else {
+				l.Message = f.message(kind)
+			}
+			f.locations = append(f.locations, l)
+		}
+	}
+	f.lastPyFile, f.lastPyLine, f.lastPyInside, f.hasPyFrame = "", 0, false, false
+}
+
+// collectionError returns the CollectionError of a failed run, or nil when its
+// output named no Python collection error.
+func (f *failureCollector) collectionError() *CollectionError {
+	if f.collectionKind == "" {
+		return nil
+	}
+	c := &CollectionError{
+		Kind:      f.collectionKind,
+		Files:     make([]string, 0, len(f.collectionFiles)),
+		Truncated: f.collectionTruncated,
+	}
+	for name := range f.collectionFiles {
+		c.Files = append(c.Files, name)
+	}
+	sort.Strings(c.Files)
+	return c
 }
 
 // compileErrors returns the CompileErrors of a failed run, or nil when its

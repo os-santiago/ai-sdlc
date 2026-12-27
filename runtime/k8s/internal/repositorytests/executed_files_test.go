@@ -52,7 +52,7 @@ func TestExecutedTestFilesComeFromPassingReportedCases(t *testing.T) {
 	if strings.Contains(string(raw), "executedTestFiles") {
 		t.Fatal("empty field serialized", string(raw))
 	}
-	if RulesVersion != "decide/v13" {
+	if RulesVersion != "decide/v14" {
 		t.Fatal("rules version", RulesVersion)
 	}
 }
