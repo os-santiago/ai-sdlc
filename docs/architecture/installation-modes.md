@@ -1457,6 +1457,12 @@ installer commands are S8b.
   twin, the exclusion both ways, the evaluation owner, a broken chain, the table guards) and
   `components/migrator/cmd/repository_home_test.go`.
 
+### 6.13 Repository home: `repository home --init` and `repository set-home` (#1757 S8b)
+
+S8b is the installer half of S8 (design v1 to v1.3 on #1757): the home reader and its local cache, the genesis
+command, the set-home operation, its markers and holds. This section is completed with the implementation
+(pull request for S8b).
+
 ## 7. Impact on the in-flight PRs (2026-12-21)
 
 ### #1596: model upstream private CA (`feat/model-upstream-private-ca`)
