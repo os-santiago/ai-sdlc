@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// The installation's home repository (migration 0104, issue #1757 stage
+// The installation's home repository (migration 0105, issue #1757 stage
 // S8a; design v1 with v1.1-v1.3 on #1757): an append-only hash chain with
 // an epoch, and the fencing token of `repository set-home`. The genesis
 // (epoch 1) records the home an installation already has; each later epoch

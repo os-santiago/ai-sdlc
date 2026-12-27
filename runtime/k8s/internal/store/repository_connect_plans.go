@@ -72,7 +72,7 @@ var (
 // (OWNER/ai-sdlc-eval-*, install_repository_rotate.EVAL_PREFIX): the only
 // non-restore target ConnectRepository admits without an allowlist entry,
 // and only once the installation served it. Its owner must be the home
-// chain head's owner once a chain exists (migration 0104, #1757 S8a);
+// chain head's owner once a chain exists (migration 0105, #1757 S8a);
 // before the genesis the owner is not checked here. A home target needs an
 // allowlist entry unless it is the parked repository being restored.
 var evaluationRepository = regexp.MustCompile(`(?i)^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/ai-sdlc-eval-[A-Za-z0-9._-]{0,86}$`)

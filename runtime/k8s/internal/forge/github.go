@@ -35,6 +35,7 @@ type Client struct {
 	token      string
 	base       string
 	http       *http.Client
+	now        func() time.Time
 }
 
 var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -75,9 +76,12 @@ func New(credential Credential, repository string) (*Client, error) {
 
 // APIError omits response bodies, URLs and credentials. RetryAfter is a floor,
 // not an instruction to retry immediately or bypass a durable retry budget.
+// RateLimited marks GitHub's rate limit (429, or 403 with no request
+// remaining or with Retry-After, or a GraphQL RATE_LIMITED error).
 type APIError struct {
-	Status     int
-	RetryAfter time.Duration
+	Status      int
+	RetryAfter  time.Duration
+	RateLimited bool
 }
 
 func (e *APIError) Error() string {
@@ -184,17 +188,7 @@ func (c *Client) getOnce(ctx context.Context, suffix string, query url.Values, o
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		delay := time.Minute
-		if seconds, err := strconv.ParseInt(response.Header.Get("Retry-After"), 10, 64); err == nil && seconds > 0 && seconds <= 86400 {
-			delay = time.Duration(seconds) * time.Second
-		}
-		if reset, err := strconv.ParseInt(response.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && response.Header.Get("X-RateLimit-Remaining") == "0" {
-			until := time.Until(time.Unix(reset, 0))
-			if until > delay && until <= 24*time.Hour {
-				delay = until
-			}
-		}
-		return &APIError{Status: response.StatusCode, RetryAfter: delay}
+		return refusal(response, c.clock())
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024+1))
 	// A body read cut short is a transport failure, not an exceeded bound.
@@ -246,10 +240,15 @@ func (i Issue) Validate() error {
 }
 
 type LabelEvent struct {
-	ID    int64  `json:"id"`
-	Event string `json:"event"`
-	Actor Actor  `json:"actor"`
-	Label Label  `json:"label"`
+	ID        int64     `json:"id"`
+	Event     string    `json:"event"`
+	Actor     Actor     `json:"actor"`
+	Label     Label     `json:"label"`
+	CreatedAt time.Time `json:"created_at"`
+	// ActorType is the labeler's account type (User, Bot, Organization or
+	// Mannequin). Only LabelEvent reads it; Actor itself stays the
+	// persisted shape.
+	ActorType string `json:"-"`
 }
 
 func (c *Client) Issues(ctx context.Context, since time.Time, page int) ([]Issue, error) {

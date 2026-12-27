@@ -606,7 +606,7 @@ allowlist chain once listed the target: a removal is sticky). Any other
 refusal has no suffix.
 
 The installation's home repository is a database record too (issue #1757
-S8, migration 0104, docs/architecture/installation-modes.md §6.12): an
+S8, migration 0105, docs/architecture/installation-modes.md §6.12): an
 append-only hash chain whose epoch 1 is the genesis and each later epoch one
 `repository set-home`, fenced by a set-home plan as a connect is by its
 connect plan. Its operations, each run as the maintenance identity:
@@ -623,7 +623,7 @@ printf '%s' '{"databaseURL":"<private>","planDigest":"<64 hex>","manifestSHA256"
   verified head, the plan (when `planDigest` is not empty), the active
   set-home plan, whether a connect plan is active and the newest
   connected-or-unbound row (`ai-sdlc.repository-home-inspection/v1`),
-  read-only. Only a migrator that knows migration 0104 answers `none`; an
+  read-only. Only a migrator that knows migration 0105 answers `none`; an
   older one refuses the operation as unknown;
 - `record-home-genesis` records epoch 1 (`ai-sdlc.repository-home-revision/v1`):
   with an empty `connectionID` only while `repository_connections` has no
@@ -673,7 +673,7 @@ a statement trigger refuses TRUNCATE). Row security is forced
 and no component role has a policy or grant on it. The connect plans
 (migration 0101) have the same protections, and their trigger allows only
 the move from `active` to `aborted` or `connected`. The home revisions
-(migration 0104) are immutable and only extend the chain head; the set-home
+(migration 0105) are immutable and only extend the chain head; the set-home
 plans move only from `active` to `aborted` or `done`; neither table can be
 truncated.
 
