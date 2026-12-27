@@ -892,12 +892,39 @@ class SetHomeHappyPathTests(SetHomeHarness):
         rotation.write_state(rotation.binding_path(self.state, HOME), {'version': rotation.BINDING_VERSION})
         with patch.object(rotation.install_rotation, 'DELIVERY_FLAGS', ('--repository',)), \
                 patch.object(rotation, 'refuse_delivery_scope'), \
-                self.assertRaisesRegex(rotation.Refused, '^unverified-home-binding.*6.13'):
+                self.assertRaisesRegex(rotation.Refused, '^unverified-home-binding.*set the home without delivery.*6.13'):
             self.planned_home()
         with patch.object(rotation.install_rotation, 'DELIVERY_FLAGS', ('--repository',)), \
                 patch.object(rotation, 'refuse_delivery_scope'), \
                 patch.object(rotation, 'home_binding', return_value=(None, {'project': {'manifestJSON': '{}'}}, None)):
             self.planned_home()
+        # Sixth delta re-audit of #1820 (LOW-G): moving the file out is not a
+        # route when a finished rotation recorded a binding at that path
+        # (the delivering plan then refuses it missing); the set-home
+        # without delivery is, as the refusal says.
+        path = rotation.binding_path(self.state, HOME)
+        rotation.write_state(self.state / rotation.HISTORY / ('b' * 64 + '.json'), {
+            'version': rotation.VERSION, 'planDigest': 'b' * 64, 'phase': rotation.DONE,
+            'finishedAt': '2026-12-01T00:00:00Z', 'plan': {'source': {'repository': HOME}, 'target': OTHER},
+            'completed': {'snapshot': {'path': str(path), 'sha256': 'c' * 64}}})
+        path.unlink()
+        with patch.object(rotation.install_rotation, 'DELIVERY_FLAGS', ('--repository',)), \
+                patch.object(rotation, 'refuse_delivery_scope'), \
+                self.assertRaisesRegex(rotation.Refused, 'previous home ' + HOME + ' is missing'):
+            self.planned_home()
+        self.planned_home()
+
+    def test_recover_reports_an_unverified_old_home_binding(self):
+        # Sixth delta re-audit of #1820: recover's verify skips the move as
+        # well, and its result names the file too.
+        path = rotation.binding_path(self.state, HOME)
+        rotation.write_state(path, {'version': rotation.BINDING_VERSION, 'repository': HOME, 'clusterUID': UID})
+        token = self.interrupted_home('verify', after=True)
+        (self.state / rotation.INTENT).unlink()
+        result = self.closing_home('recover', token)
+        self.assertTrue(result['recovered'])
+        self.assertEqual(result['bindingNotMoved']['path'], str(path))
+        self.assertTrue(path.exists())
 
 
 class SetHomeRefusalTests(SetHomeHarness):

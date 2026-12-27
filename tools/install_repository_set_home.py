@@ -509,9 +509,9 @@ def plan(adapter, end_home_work=False):
         if stale is not None:
             raise SetHomeRefused(UNVERIFIED_BINDING, 'The binding file of the home ' + source_home + ' (' + stale
                                  + ') was not recorded by a finished rotation (a rotation abandoned after its snapshot '
-                                 'leaves it), so its production cannot be checked for delivery collisions; check it '
-                                 'and move it out of the state directory (installation-modes.md 6.13), or set the '
-                                 'home without delivery')
+                                 'leaves it), so its production cannot be checked for delivery collisions: set the home '
+                                 'without delivery (the file stays and is reported), then enable delivery once that '
+                                 'production is clear of collisions (installation-modes.md 6.13)')
         rotation.refuse_delivery_collisions(adapter, uid, manifest, target, target, (source_home,))
     rotation.require_immutable_kept(adapter, variant.options)
     pin_runtime = connection.render_pin(adapter, {'restore': False})
@@ -1047,12 +1047,20 @@ def finish(adapter, intent, served=True):
     if not served:
         result['servedUntouched'] = ('a later operation changed the served connection: the local served record is '
                                      'left as it is')
-    stale = unverified_binding(adapter, intent['plan']['sourceHome'], intent['plan']['clusterUID'])
-    if stale is not None:
-        result['bindingNotMoved'] = {'path': stale, 'reason': UNVERIFIED_BINDING, 'next': (
-            'no finished rotation recorded this binding of the old home (an abandoned rotation leaves it), so it was '
-            'not moved aside: check it and move it out of the state directory (installation-modes.md 6.13)')}
+    result.update(binding_not_moved(adapter, intent['plan']['sourceHome'], intent['plan']['clusterUID']))
     return result
+
+
+def binding_not_moved(adapter, home, uid):
+    """{'bindingNotMoved': ...} naming the old home's binding file verify
+    left in place (unverified_binding), or {}."""
+    stale = unverified_binding(adapter, home, uid)
+    if stale is None:
+        return {}
+    return {'bindingNotMoved': {'path': stale, 'reason': UNVERIFIED_BINDING, 'next': (
+        'no finished rotation recorded this binding of the old home (an abandoned rotation leaves it), so it was not '
+        'moved aside: check it; delivery is the operator\'s to enable once that production is clear of collisions '
+        '(installation-modes.md 6.13)')}}
 
 
 def attempt_token(adapter, planned):
@@ -1432,6 +1440,7 @@ def recover(adapter, confirm, context=None):
               'at': at}
     if kept:
         result['servedUntouched'] = 'a later rotation under this home wrote the served record; it is left as it is'
+    result.update(binding_not_moved(adapter, record['sourceHome'].lower(), uid))
     return result
 
 

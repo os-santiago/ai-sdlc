@@ -1511,11 +1511,13 @@ previous home's binding that an archived rotation recorded, missing and not move
 leaves the home's binding file in place, and its record goes to the abandoned archive, not the history. Verify
 moves only a binding that a finished rotation recorded (`home_binding` verifies it). It leaves any other binding
 where it is and names it in the result (`bindingNotMoved`), so the file never reaches `bindings/epoch-<n>/`, where
-it would refuse every later delivering rotation. A delivering set-home in that state refuses
-`unverified-home-binding` before any effect. The operator checks the file (`repository-bindings/<owner>__<name>.json` in the
-state directory: which repository, which modules) and moves it out of the state directory. Its production, if
-any still runs, is then the operator's to keep free of collisions. After that the set-home (or the delivering
-plan) proceeds.
+it would refuse every later delivering rotation; `--recover` reports it the same way. A delivering set-home in that
+state refuses `unverified-home-binding` before any effect. The route that works is a set-home without delivery: it
+leaves the file in place and reports it. Delivery is then enabled by a later installer run, and keeping it clear of the
+old home's production (if any still runs; the file, `repository-bindings/<owner>__<name>.json` in the state directory,
+names its modules) is the operator's responsibility. Moving the file out and planning the delivering set-home
+again is not a route: when a finished rotation recorded a binding at that path before the abandoned rotation
+overwrote it, the plan then refuses `delivery-collision` (the recorded binding of the previous home is missing).
 
 Exits, each writing exactly one terminal record under `repository-set-homes-closed/`:
 - `--abandon --confirm TOKEN`: before any runtime change; refused `use-rollback` once the old home's work was
