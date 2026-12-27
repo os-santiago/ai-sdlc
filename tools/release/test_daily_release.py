@@ -1182,7 +1182,8 @@ class AuditRoundTwoTest(Case):
         for text in ('apps.v1beta1.Deployment', 'api.v2alpha1.Thing', 'apps.v1.Deployment'):
             with self.subTest(text=text):
                 self.assertEqual(dr.sensitive_rules(text), [])
-        for text in ('apps.vault.cluster', 'apps.v1lab.cluster', 'api.v2x.lab', 'apps.v1gamma.cluster',
+        for text in ('apps.vault.cluster', 'apps.v1lab.cluster', 'api.v2x.lab', 'apps.v1gamma.cluster', 'apps.v.cluster',
+                     'apps.vbeta1.cluster',
                      'apps.1v.cluster'):
             with self.subTest(text=text):
                 self.assertIn('cluster-domain', dr.sensitive_rules(text))
