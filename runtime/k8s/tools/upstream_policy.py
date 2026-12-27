@@ -321,6 +321,12 @@ def retry_pause(error, retry=0):
                          getattr(error, "reset_after", None))
 
 
+def hintless_pause(error, retry=0):
+    """``retry_pause`` without the rate-limit reset hint: the startup
+    benchmark's pause, so its waits stay as before issue #1816."""
+    return pause_seconds(getattr(error, "upstream_status", None), getattr(error, "retry_after", None), retry)
+
+
 def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
                    is_transient=transient, pause=retry_pause, attempts=None, window=None, last_chance=None,
                    paced=False, cancelled=None, sleep=None):
@@ -356,8 +362,10 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     Retry-After that does not fit is never slept). A connection-level failure
     keeps the window, and a window of 0 still turns every retry off. With ``cancelled`` (a ``threading.Event``), the wait is
     ``cancelled.wait`` (or ``sleep``, when given, for tests) and a set event
-    stops retrying. Every refusal to retry a transient failure records its
-    name in ``attempts.stop`` (``RETRY_STOPS``)."""
+    stops retrying. Every refusal to retry a transient failure of a caller
+    that keeps to its deadline records its name in ``attempts.stop``
+    (``RETRY_STOPS``); a caller that does not (``honors_deadline`` false) is
+    never retried and records none."""
     if not honors_deadline or not is_transient(error):
         return None
     status = getattr(error, "upstream_status", None)

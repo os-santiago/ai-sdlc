@@ -507,7 +507,7 @@ exactly like `model-provider`:
 
 ```text
 candidate reconciliation stopped safely: model-provider-rate-limited ... workerExitCode=0 failureRecorded=false request=3 ...
-gateway: {"event": "model-call", "outcome": "failed", "reason": "backend", "retried": 11, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 241.9, "upstreamStatus": 429, "retryStop": "budget-exhausted-while-paced", ...}
+gateway: {"event": "model-call", "outcome": "failed", "reason": "backend", "retried": 11, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 247.5, "upstreamStatus": 429, "retryStop": "budget-exhausted-while-paced", ...}
 ```
 
 A call that never reached the model provider (issue #1747) is named

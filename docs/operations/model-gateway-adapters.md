@@ -712,10 +712,13 @@ instead of the window:
 - The waits follow the same jittered ladder (2, 5, 10, 20, then 30 s),
   and a `Retry-After` is still a lower bound. A 300 s call makes at most
   about a dozen attempts, and `TRANSIENT_RETRIES` still caps the count.
-- **Hard ceiling.** Each wait is clamped so the response keeps its margin:
-  30 s after the wait, or 10 s for the one last-chance retry. A wait
-  that cannot be at least its `Retry-After` within that ceiling is never
-  slept: the call stops at once. A paced call never waits past its deadline,
+- **Hard ceiling.** Each wait is clamped so that at least 10 s of the
+  budget (`TRANSIENT_RETRY_LAST_CHANCE_SECONDS`) remain after it. A wait
+  that leaves less than 30 s makes the next attempt the one last-chance
+  retry (#1650), and no retry follows it, so a call that stays paced ends
+  with 10 to 30 s for its last answer, not 30 s. A wait that cannot be at
+  least its `Retry-After` within that ceiling is never slept: the call
+  stops at once. A paced call never waits past its deadline,
   and the deadline comes from the broker's call budget, so neither the
   broker's call nor the run's generation budget is ever exceeded.
 - A `502` (or other transient status) with **no** `429` before it in the
@@ -808,7 +811,7 @@ last failure was transient but was not retried also names why, as
 | `budget-exhausted` | An unpaced call: the next wait would leave less than the minimum. |
 | `window-exhausted` | An unpaced call, or a connection failure in a paced call: the retry window is spent. |
 | `retry-cap` | `TRANSIENT_RETRIES` attempts were spent. |
-| `cancelled` | The caller disconnected during the call. |
+| `cancelled` | The caller disconnected during the call. The gateway logs that call as `outcome: abandoned` before it ends the wait, so this value does not appear on a gateway `model-call` event. It is recorded on the call's attempts and is accepted by the event for any other caller of the policy. |
 
 The examples:
 
@@ -816,7 +819,7 @@ The examples:
 {"event": "model-call", "outcome": "ok", "seconds": 78.1, "budgetSeconds": 250, "promptTokens": 9180, "completionTokens": 104, "estimated": false, "retried": 1, "retriedReason": "backend", "retryWaitSeconds": 2.1}
 {"event": "model-call", "outcome": "ok", "seconds": 49.6, "budgetSeconds": 250, "promptTokens": 9180, "completionTokens": 104, "estimated": false, "retried": 4, "retriedReason": "backend", "retryWaitSeconds": 37.9}
 {"event": "model-call", "outcome": "failed", "seconds": 68.0, "budgetSeconds": 250, "reason": "backend", "retried": 5, "retriedReason": "backend", "retryWaitSeconds": 67.4, "retryStop": "window-exhausted"}
-{"event": "model-call", "outcome": "failed", "seconds": 268.4, "budgetSeconds": 300, "reason": "backend", "retried": 11, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 241.9, "upstreamStatus": 429, "retryStop": "budget-exhausted-while-paced"}
+{"event": "model-call", "outcome": "failed", "seconds": 281.6, "budgetSeconds": 300, "reason": "backend", "retried": 11, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 247.5, "upstreamStatus": 429, "retryStop": "budget-exhausted-while-paced"}
 ```
 
 ## Upstream request limits
@@ -1180,9 +1183,11 @@ forwarded or its caller leaves (issue #1747):
 - **`abandoned`**: the caller (the broker) closed its connection while the
   call was forwarded, at its own deadline or on a cancellation. The event is
   logged when the gateway sees the caller leave, within about 0.25 s, with
-  `"reason": "caller-disconnected"` and the seconds until then, while the
-  upstream call still runs to its budget (which the broker's call-seconds
-  header already bounds) and holds the model slot until it ends. Its answer
+  `"reason": "caller-disconnected"` and the seconds until then. A wait
+  between transient retries then ends at once and no further attempt is sent
+  (issue #1816); an attempt already in flight still runs to its budget
+  (which the broker's call-seconds header already bounds) and holds the
+  model slot until it ends. Its answer
   is discarded and logs no second event, so its token counts are not
   reported. The gateway sees the caller leave as end-of-file on its socket,
   which a caller that only half-closes its side also produces: such a caller

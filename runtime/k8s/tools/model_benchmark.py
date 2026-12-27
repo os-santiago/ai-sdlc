@@ -42,7 +42,7 @@ import math
 import secrets
 import time
 
-from upstream_policy import call_with_retries
+from upstream_policy import call_with_retries, hintless_pause
 
 MIN_SECONDS = 30
 TOOLS = [{"type": "function", "function": {
@@ -128,8 +128,9 @@ def _timed(adapter, request, seconds, probe=False, spent=None):
     """One probe call with the gateway's transient retry, and the duration
     of the attempt that answered alone (retry waits excluded)."""
     try:
+        # The benchmark keeps its #1634 waits: no rate-limit reset hint (#1816).
         completion, attempts = call_with_retries(lambda budget: adapter.complete(request, budget, probe), seconds,
-                                                 getattr(adapter, "honors_deadline", False))
+                                                 getattr(adapter, "honors_deadline", False), pause=hintless_pause)
     except Exception as error:
         if spent is not None:
             spent.add(getattr(error, "attempts", None))

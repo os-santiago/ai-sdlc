@@ -322,10 +322,11 @@ def caller_left(connection):
 def watch_caller(connection, abandoned, poll=ABANDON_POLL_SECONDS):
     """Calls ``abandoned`` once if the caller disconnects before the returned
     event is set (the call ended). The broker closes its connection when it
-    gives up on a call (its deadline or a cancellation); the upstream call
-    still runs to its own budget, which the broker's call-seconds header
-    already bounds, but its event is logged now, so a stop the broker names
-    is backed by one. Watching ends at the first bytes the caller sends
+    gives up on a call (its deadline or a cancellation). The gateway's
+    ``abandoned`` logs the call's event at once, so a stop the broker names is
+    backed by one, and then ends any wait between attempts so that no further
+    attempt is sent (issue #1816); an attempt already in flight still runs to
+    its own budget, which the broker's call-seconds header bounds. Watching ends at the first bytes the caller sends
     after its request, which this protocol never has."""
     finished = threading.Event()
 
@@ -384,8 +385,10 @@ class GatewayHandler(Handler):
         cancelled = threading.Event()
 
         def abandoned():
-            cancelled.set()
+            # Log first, then wake the wait: the woken handler's own
+            # ``failed`` event is then always the one dropped.
             event.emit(lambda: log_call("abandoned", started, seconds, reason="caller-disconnected", withheld=withheld))
+            cancelled.set()
         finished = watch_caller(self.connection, abandoned)
         try:
             try:

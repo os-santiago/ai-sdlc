@@ -153,6 +153,15 @@ class BenchmarkTransientRetryTests(UpstreamCase):
         self.assertEqual(event, {"event": "model-benchmark-failed", "attempt": 1, "reason": "model unavailable",
                                  "upstream": "upstream HTTP 429", "transientRetries": 5})
 
+    def test_the_benchmark_ignores_a_rate_limit_reset_hint(self):
+        """Audit LOW-4: the startup benchmark keeps its #1634 waits; a reset
+        hint (#1816) only lengthens the gateway's real calls."""
+        self.script((429, {"x-ratelimit-reset-tokens": "20s"}))
+        with unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=3.0):
+            profile = model_benchmark.benchmark(self.adapter(), 300)
+        self.assertEqual(self.waits, [3.0])
+        self.assertEqual(profile["transientRetries"], 1)
+
     def test_a_long_retry_after_or_a_deterministic_refusal_is_not_retried(self):
         for failure in ((429, {"Retry-After": "120"}), (400, {}), (401, {})):
             FakeUpstream.seen, self.waits = [], []
@@ -263,8 +272,7 @@ class RateLimitResetTests(UpstreamCase):
         # A soft target: it lengthens the wait up to the ladder's top step and
         # never becomes the least wait.
         with unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=3.0):
-            self.assertEqual(upstream_policy.retry_pause(error, 0),
-                             (upstream_policy.TRANSIENT_RETRY_PAUSE_SECONDS, upstream_policy.RESET_HINT_MAX_SECONDS))
+            self.assertEqual(upstream_policy.retry_pause(error, 0), (upstream_policy.TRANSIENT_RETRY_PAUSE_SECONDS, 30))
 
 
 class PacedRetryPolicyTests(unittest.TestCase):
@@ -387,6 +395,29 @@ class PacedRetryPolicyTests(unittest.TestCase):
             self.assertIs(failed.exception, first)
             self.assertEqual((failed.exception.attempts.last_chance, failed.exception.attempts.paced,
                               failed.exception.attempts.stop), (True, paced, stop), status)
+
+    def test_no_overrun_at_either_jitter_edge(self):
+        """Checklist A2 at the jitter's edges (0.75 and 1.25, and the busy
+        wait's 2 and 5 s): a call that stays paced never runs past its
+        deadline, and every attempt keeps at least the last-chance margin."""
+        for edge in (min, max):
+            for after in (None, 1, 7):
+                for budget in (45, 157, 300, 600):
+                    self.now[0], self.waits = 100.0, []
+                    starts = []
+
+                    def call(remaining):
+                        starts.append(remaining)
+                        self.now[0] += 0.7
+                        raise self.busy(after=after)
+                    with unittest.mock.patch.object(upstream_policy.random, "uniform", side_effect=lambda a, b: edge(a, b)), \
+                            self.assertRaises(RuntimeError) as failed:
+                        upstream_policy.call_with_retries(call, budget, paced=True, sleep=self.sleep,
+                                                          last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+                    case = (edge.__name__, after, budget)
+                    self.assertLessEqual(self.now[0], 100.0 + budget, case)
+                    self.assertTrue(all(left >= upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS for left in starts), case)
+                    self.assertEqual(failed.exception.attempts.stop, upstream_policy.STOP_BUDGET_PACED, case)
 
     def test_a_non_transient_failure_names_no_stop(self):
         attempts = upstream_policy.Attempts()
