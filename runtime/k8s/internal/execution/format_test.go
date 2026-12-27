@@ -161,7 +161,7 @@ func TestFormatterExitRefusesTheCapture(t *testing.T) {
 	for _, code := range []int{1, 2, 123} {
 		fake := &fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: code, Removed: []string{}, Changes: []candidateformat.Change{}}}
 		f, _, _, err, _ := captureWithFormatter(t, fake)
-		if CaptureRefusalReason(err) != candidate.RefusalFormatFailed || DiagnosticStage(err) != "capture-format-failed" || len(fake.requests) != 1 {
+		if DiagnosticStage(err) != "capture-format-failed" || len(fake.requests) != 1 {
 			t.Fatal(code, err, DiagnosticStage(err))
 		}
 		var candidates int

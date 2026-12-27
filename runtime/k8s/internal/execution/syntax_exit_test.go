@@ -118,8 +118,10 @@ func TestStoredSyntaxLocationIsBounded(t *testing.T) {
 		"line bound":   {29, "a.py", 10000001},
 	} {
 		if _, err := f.Admin.Pool.Exec(`INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,syntax_path,syntax_line) VALUES($1,$2,$3,$4,$5,$6)`,
-			l.durable.Claim.ID, pod, container, values[0], values[1], values[2]); err == nil {
-			t.Fatal("database admitted", name)
+			l.durable.Claim.ID, pod, container, values[0], values[1], values[2]); err == nil || !strings.Contains(err.Error(), "23514") {
+			// 23514: check_violation. Any other error (a malformed check)
+			// would refuse valid rows too.
+			t.Fatal("database admitted, or refused for another reason:", name, err)
 		}
 	}
 	if err := f.db.RecordExecutionFailureSyntax(ctx, l.durable, pod, container, candidate.SyntaxInvalidExitCode, valid); err != nil {

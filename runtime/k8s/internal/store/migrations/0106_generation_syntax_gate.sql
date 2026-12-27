@@ -32,7 +32,7 @@
 -- console observer's column read grant; this adds no table, role or policy.
 ALTER TABLE execution_failures
     ADD COLUMN syntax_path text
-        CHECK (syntax_path ~ '^[A-Za-z0-9._@+/-]{1,512}$'),
+        CHECK (length(syntax_path) BETWEEN 1 AND 512 AND syntax_path ~ '^[A-Za-z0-9._@+/-]+$'),
     ADD COLUMN syntax_line integer
         CHECK (syntax_line BETWEEN 0 AND 10000000),
     ADD CONSTRAINT execution_failures_syntax_check
