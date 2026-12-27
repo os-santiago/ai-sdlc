@@ -44,6 +44,13 @@ class Stub(BaseHTTPRequestHandler):
         Stub.counts[self.path] = count = Stub.counts.get(self.path, 0) + 1
         if self.path == '/slow/v1/chat/completions':
             time.sleep(3)
+        bad_202 = re.fullmatch(r'/(empty|partial|ticket)-202/v1/chat/completions', self.path)
+        if bad_202:
+            # A 202 whose body is not a complete completion (#1829).
+            whole = json.dumps({'choices': [{'message': {'role': 'assistant', 'content': 'OK'},
+                                             'finish_reason': 'length'}]}).encode()
+            return self.reply(202, {'empty': b'', 'partial': whole[:30],
+                                    'ticket': b'{"id": "job-1", "status": "queued"}'}[bad_202.group(1)])
         # /hang-once-S: the first request answers after S seconds, later ones at
         # once. /delay-S: every latency (non-streamed) request answers after S
         # seconds. /reset and /reset-once: the connection is closed without an
@@ -206,7 +213,7 @@ class Stub(BaseHTTPRequestHandler):
         data = b''.join(b'data: ' + (event if isinstance(event, bytes) else json.dumps(event).encode()) + b'\n\n'
                         for event in events) + b'data: [DONE]\n\n'
         try:
-            self.send_response(200)
+            self.send_response(self.success_status(streamed=True))
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
@@ -214,7 +221,18 @@ class Stub(BaseHTTPRequestHandler):
         except OSError:
             pass  # the client gave up (timeout case)
 
+    def success_status(self, streamed=False):
+        """The status of a successful answer: 200, or the NNN of an
+        /as-NNN path (every answer) or a /stream-as-NNN path (only the
+        streamed second request), #1829."""
+        match = re.fullmatch(r'/(stream-)?as-(\d{3})/v1/chat/completions', self.path)
+        if match is None or (match.group(1) and not streamed):
+            return 200
+        return int(match.group(2))
+
     def reply(self, status, data):
+        if status == 200:
+            status = self.success_status()
         try:
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
@@ -264,6 +282,40 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual((tool['type'], tool['function']['name']), ('function', 'read_file'))
         self.assertIn('read_file', second['body']['messages'][1]['content'])
         self.assertNotIn('chat_template_kwargs', second['body'])
+
+    def test_a_202_answer_is_reachable_like_200_and_reports_202(self):
+        # #1829: a provider that answers a complete completion with 202.
+        result = probe.probe(self.upstream('/as-202'))
+        self.assertEqual((result['status'], result.get('errorClass'), result['httpStatus']), ('reachable', None, 202))
+        self.assertEqual(len(Stub.seen), 2)
+
+    def test_any_other_2xx_is_http_status_on_either_request(self):
+        for status in (201, 203, 205, 206, 207):
+            with self.subTest(status=status, request='first'):
+                Stub.seen = []
+                result = probe.probe(self.upstream('/as-%d' % status))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'http-status', status))
+                self.assertEqual(len(Stub.seen), 1)
+            with self.subTest(status=status, request='second'):
+                Stub.seen = []
+                result = probe.probe(self.upstream('/stream-as-%d' % status))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'http-status', status))
+                self.assertEqual(len(Stub.seen), 2)
+        result = probe.probe(self.upstream('/as-204'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'http-status', 204))
+
+    def test_a_202_without_a_complete_answer_is_invalid_response(self):
+        for name in ('empty', 'partial', 'ticket'):
+            with self.subTest(body=name):
+                result = probe.probe(self.upstream('/%s-202' % name))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'invalid-response', 202))
+
+    def test_the_probe_accepts_exactly_the_gateways_statuses(self):
+        self.assertEqual(probe.upstream_policy.COMPLETION_STATUSES, frozenset((200, 202)))
 
     def test_direct_answers_sends_the_chat_template_kwargs(self):
         result = probe.probe(dict(self.upstream(), directAnswers=True))

@@ -508,7 +508,11 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
     the upstream's sanitized message), streaming-unsupported,
     tool-calls-unsupported, parameter-unsupported, timeout,
     connection-refused, name-resolution, tls, connection-failed or
-    invalid-response. Never raises for an upstream failure."""
+    invalid-response. As in the gateway, an answer is accepted only with a status
+    in upstream_policy.COMPLETION_STATUSES (200, or 202 from providers that
+    answer a complete completion with it; issue #1829) and any other status
+    is http-status; httpStatus reports the real one. Never raises for an
+    upstream failure."""
     headers = {'Content-Type': 'application/json'}
     if credential:
         headers['Authorization'] = 'Bearer ' + credential
@@ -532,7 +536,7 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
         return _result('unavailable', _connection_class(error), measured(), **spent.fields())
     except Exception:  # never let the worker thread die into a false timeout
         return _result('unavailable', 'invalid-response', measured(), **spent.fields())
-    if status != 200:
+    if status not in upstream_policy.COMPLETION_STATUSES:
         return _result('unavailable', 'http-status', measured(), httpStatus=status, **spent.fields())
     try:
         answer = json.loads(body[:BODY_LIMIT])
@@ -548,10 +552,10 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
 def _shape(upstream, headers, credential, deadline, opener, measured, spent):
     """The probe's second request: the benchmark's tool call streamed
     (shape_request), read inside the window the reachability request left
-    (until deadline). A non-SSE 200 is read as bounded JSON, the same
+    (until deadline). A non-SSE 200 or 202 is read as bounded JSON, the same
     fallback the gateway applies (model_adapters._read_completion). Same
     result contract as _probe: a refusal is classified by _refusal like the
-    first request's, and a 200 whose first proposed tool call is not
+    first request's, and a 200 or 202 whose first proposed tool call is not
     read_file (as the benchmark requires) is tool-calls-unsupported."""
     request = urllib.request.Request(upstream['url'],
                                      data=json.dumps(shape_request(upstream['model'],
@@ -574,7 +578,7 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
     except Exception:  # never let the worker thread die into a false timeout
         return _result('unavailable', 'invalid-response', measured(), **spent.fields())
     elapsed = measured()
-    if status != 200:
+    if status not in upstream_policy.COMPLETION_STATUSES:
         return _result('unavailable', 'http-status', elapsed, httpStatus=status, **spent.fields())
     if problem is not None:
         return _result('unavailable', 'invalid-response', elapsed, httpStatus=status, message=problem,
@@ -589,7 +593,7 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
 
 
 def _json_answer(body):
-    """A 200 answer that is not SSE, parsed the way the gateway reads a server
+    """A 200 or 202 answer that is not SSE, parsed the way the gateway reads a server
     that ignored ``stream`` (model_adapters._read_completion): (names,
     problem) where names is {0: the name of the first tool call
     choices[0].message proposed} and problem a fixed line when the body is not

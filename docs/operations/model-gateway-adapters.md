@@ -128,7 +128,10 @@ timed out, 25 minutes later. Three read-only checks now name it as
 
    Like the gateway, the probe
    uses no proxy and follows no redirect. HTTPS is verified against the host's
-   system trust store. Only an HTTP 200 answer with a `choices` list passes.
+   system trust store. Only an HTTP 200 or 202 answer with a `choices` list passes
+   (202: some OpenAI-compatible providers answer a complete completion with it,
+   [#1829](https://github.com/os-santiago/ai-sdlc/issues/1829)); any other
+   status, 204 and 206 included, is `http-status`.
    Anything else refuses the installation, for example:
 
    ```text
@@ -1272,11 +1275,22 @@ A failed call whose last attempt the upstream answered with an HTTP error
 carries that status as `"upstreamStatus"` (for example 401 for a refused
 credential, 403 for a key without access to the model, 404 for an unknown
 model, 429 for a rate limit). `reason` stays `backend`, so the status is what
-separates a credential problem from a busy provider:
+separates a credential problem from a busy provider.
+
+A call that succeeded carries the status that answered it as
+`"upstreamStatus"` too: 200, or 202 from a provider that answers a complete
+completion with it
+([#1829](https://github.com/os-santiago/ai-sdlc/issues/1829)). Only those two
+statuses are read as a completion, and both pass the same validation of the
+body (a JSON answer with exactly one assistant choice, or a stream that ends
+with a finish reason). Any other status, for example 201, 204, 205 or 206, is
+refused before its body is read as `reason: upstream-status`, with its
+`upstreamStatus`, and is never retried. The broker always receives the
+gateway's own 200 for a successful call.
 
 ```json
 {"event": "model-call", "outcome": "failed", "seconds": 0.1, "budgetSeconds": 300, "reason": "backend", "requestBytes": 4543, "upstreamStatus": 401}
-{"event": "model-call", "outcome": "ok", "seconds": 2.3, "budgetSeconds": 300, "promptTokens": 1135, "completionTokens": 8, "estimated": false, "retried": 1, "retriedReason": "backend", "retryWaitSeconds": 3.4, "retriedStatus": 429, "requestBytes": 4543}
+{"event": "model-call", "outcome": "ok", "seconds": 2.3, "budgetSeconds": 300, "promptTokens": 1135, "completionTokens": 8, "estimated": false, "retried": 1, "retriedReason": "backend", "retryWaitSeconds": 3.4, "retriedStatus": 429, "upstreamStatus": 202, "requestBytes": 4543}
 ```
 
 Every call that sent an upstream body carries its size in `"requestBytes"`.

@@ -99,7 +99,7 @@ from socketserver import ThreadingMixIn
 from codexcli_openai_wrapper import REFUSAL_REASONS, Handler, narrow_tools, tool_allowlist
 from model_adapters import adapter_from_environ
 from model_benchmark import BenchmarkFailed, benchmark
-from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, FAILURE_CLASSES,  # noqa: F401
+from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, COMPLETION_STATUSES, FAILURE_CLASSES,  # noqa: F401
                              TRANSIENT_BACKOFF_JITTER, TRANSIENT_BACKOFF_SECONDS, TRANSIENT_CLASSES,
                              TRANSIENT_RETRIES, TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
                              TRANSIENT_RETRY_MIN_SECONDS, TRANSIENT_RETRY_PAUSE_SECONDS,
@@ -172,7 +172,9 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     (``retriedReason``) and, when it was an upstream HTTP status, that status
     (``retriedStatus``); a failed call answered by the upstream with an HTTP
     error records the status (``upstreamStatus``: 401, 403, 429, ...), so an
-    operator can tell a refused credential from a rate limit. A transient
+    operator can tell a refused credential from a rate limit; a successful
+    call records the status that answered it (``upstreamStatus``: 200 or
+    202, issue #1829), so a provider answering 202 stays visible. A transient
     failure that was not retried names why (``retryStop``, one of
     ``RETRY_STOPS``; issue #1816). Never request or
     response content, tool names or paths.
@@ -211,6 +213,8 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     if outcome == "failed" and retry_stop in RETRY_STOPS:
         event["retryStop"] = retry_stop
     if outcome == "failed" and type(upstream_status) is int and 100 <= upstream_status <= 599:
+        event["upstreamStatus"] = upstream_status
+    elif outcome == "ok" and type(upstream_status) is int and upstream_status in COMPLETION_STATUSES:
         event["upstreamStatus"] = upstream_status
     if type(request_bytes) is int and 0 < request_bytes <= 64 * 1024 * 1024:
         event["requestBytes"] = request_bytes
@@ -426,6 +430,7 @@ class GatewayHandler(Handler):
                                         copy_passed=getattr(completion, "copy_passed", 0),
                                         delete_retries=_retries(failures, completion, "delete_retries"),
                                         delete_passed=getattr(completion, "delete_passed", 0),
+                                        upstream_status=getattr(completion, "upstream_status", None),
                                         **self._retried(failures, waited), **_sizes(failures, completion)))
             return completion.message
         finally:

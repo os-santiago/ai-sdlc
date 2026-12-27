@@ -116,6 +116,14 @@ TRANSIENT_RETRY_PAUSE_SECONDS = 1
 # unavailable and Anthropic's "overloaded". Any other status (a refused,
 # unauthorized or invalid request) is deterministic: never retried.
 TRANSIENT_STATUSES = frozenset((429, 502, 503, 504, 529))
+# Upstream HTTP statuses whose body is read as a completion (issue #1829):
+# 200, and 202, which some OpenAI-compatible providers answer with the same
+# complete body. Both are then held to the same body validation. Any other
+# status (204, 205, 206, 201, 203, ...) is refused before its body is read,
+# as ``upstream status``, and is never retried: a fail-closed allowlist,
+# widened only on evidence of a provider that needs it. The gateway and
+# the installer's probe share it.
+COMPLETION_STATUSES = frozenset((200, 202))
 # An upstream's Retry-After on a transient status, in whole seconds, is the
 # least the next wait lasts (a provider pacing by token volume understates
 # the wait it needs). A busy upstream (429) without one is first retried

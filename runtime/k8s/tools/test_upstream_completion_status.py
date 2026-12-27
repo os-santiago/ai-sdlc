@@ -1,0 +1,218 @@
+"""Upstream completion statuses (issue #1829): an OpenAI-compatible provider
+may answer a complete completion with HTTP 202. Only 200 and 202 are read as
+a completion, both through the same body validation; every other status is
+refused before its body is read and never retried. The status that answered
+is recorded in the gateway's ``model-call`` event."""
+import contextlib
+import io
+import json
+import os
+import threading
+import unittest
+import unittest.mock
+import urllib.error
+import urllib.request
+
+import model_adapters as adapters
+import model_gateway
+import upstream_policy
+from test_model_gateway import (READ_CALL, REQUEST, TOKEN, FakeUpstream, UpstreamCase, chunk, openai_reply,
+                                stream)
+
+SSE = {"Content-Type": "text/event-stream"}
+USAGE = {"prompt_tokens": 7, "completion_tokens": 3}
+# Not completion semantics, or a body that is partial or proxy-transformed
+# by definition: refused whatever the body holds.
+REFUSED_2XX = (201, 203, 204, 205, 206, 207, 208, 226)
+
+
+def complete_body():
+    return dict(openai_reply("", READ_CALL, USAGE),
+                choices=[{"index": 0, "finish_reason": "tool_calls",
+                          "message": {"role": "assistant", "content": "", "tool_calls": READ_CALL}}])
+
+
+def complete_stream():
+    return stream(chunk(role="assistant", content=""),
+                  chunk(calls=[{"index": 0, "id": "a", "type": "function",
+                                "function": {"name": "read_file", "arguments": "{\"path\": \"README.md\"}"}}]),
+                  chunk(finish="tool_calls"), chunk(usage=USAGE, choices=False))
+
+
+class AcceptedSetTests(unittest.TestCase):
+    def test_the_accepted_set_is_exactly_200_and_202(self):
+        self.assertEqual(upstream_policy.COMPLETION_STATUSES, frozenset((200, 202)))
+        # The adapter and the gateway read the shared constant, not a copy.
+        self.assertIs(adapters.COMPLETION_STATUSES, upstream_policy.COMPLETION_STATUSES)
+        self.assertIs(model_gateway.COMPLETION_STATUSES, upstream_policy.COMPLETION_STATUSES)
+
+
+class OpenAIStatusTests(UpstreamCase):
+    def adapter(self):
+        return adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "gpt-oss-120b", 5)
+
+    def test_a_complete_json_answer_succeeds_on_200_and_202_and_records_the_status(self):
+        for status in (200, 202):
+            with self.subTest(status=status):
+                FakeUpstream.reply = (status, complete_body(), {})
+                result = self.adapter().complete(REQUEST)
+                self.assertEqual(result.message["tool_calls"][0]["function"]["name"], "read_file")
+                self.assertEqual((result.prompt_tokens, result.completion_tokens, result.estimated), (7, 3, False))
+                self.assertEqual(result.upstream_status, status)
+
+    def test_a_complete_stream_succeeds_on_202(self):
+        FakeUpstream.reply = (202, complete_stream(), SSE)
+        result = self.adapter().complete(REQUEST)
+        self.assertEqual(result.message["tool_calls"][0]["function"]["name"], "read_file")
+        self.assertEqual(result.upstream_status, 202)
+
+    def test_an_incomplete_202_answer_fails_closed_like_200(self):
+        """Empty, cut off, an async job ticket, a choice that is not an
+        assistant message, a truncated answer and a stream without a finish
+        reason: each fails on 202 exactly as on 200."""
+        cases = (("empty", b"", {}, "invalid completion"),
+                 ("partial", json.dumps(complete_body()).encode()[:40], {}, "invalid completion"),
+                 ("ticket", {"id": "job-1", "object": "response", "status": "queued"}, {}, "invalid completion"),
+                 ("no choices", {"choices": []}, {}, "invalid completion"),
+                 ("not assistant", {"choices": [{"message": {"role": "user", "content": "x"}}]}, {}, "invalid completion"),
+                 ("truncated", {"choices": [{"finish_reason": "length",
+                                             "message": {"role": "assistant", "content": "par"}}]}, {}, "truncated completion"),
+                 ("empty stream", b"", SSE, "completion backend failed"),
+                 ("stream without finish", stream(chunk(role="assistant", content="Reading")), SSE,
+                  "completion backend failed"))
+        for name, payload, headers, message in cases:
+            outcomes = []
+            for status in (200, 202):
+                FakeUpstream.reply = (status, payload, headers)
+                with self.assertRaises((ValueError, RuntimeError)) as caught:
+                    self.adapter().complete(REQUEST)
+                outcomes.append(str(caught.exception))
+            with self.subTest(case=name):
+                self.assertEqual(outcomes[0], outcomes[1])
+                self.assertTrue(outcomes[1].startswith(message), outcomes[1])
+
+    def test_any_other_2xx_is_refused_with_its_status_and_never_retried(self):
+        for status in REFUSED_2XX:
+            with self.subTest(status=status):
+                # Even with a complete body: the status alone refuses it.
+                FakeUpstream.reply = (status, complete_body(), {})
+                with self.assertRaises(RuntimeError) as caught:
+                    self.adapter().complete(REQUEST)
+                error = caught.exception
+                self.assertEqual(str(error), "upstream status")
+                self.assertEqual(error.upstream_status, status)
+                self.assertEqual(upstream_policy.failure_class(error), "upstream-status")
+                self.assertFalse(upstream_policy.transient(error))
+
+    def test_a_status_is_not_carried_over_from_an_earlier_answer(self):
+        adapter = self.adapter()
+        FakeUpstream.reply = (202, complete_body(), {})
+        self.assertEqual(adapter.complete(REQUEST).upstream_status, 202)
+        FakeUpstream.reply = (200, complete_body(), {})
+        self.assertEqual(adapter.complete(REQUEST).upstream_status, 200)
+
+
+class AnthropicStatusTests(UpstreamCase):
+    def adapter(self):
+        return adapters.AnthropicAdapter(self.base + "/v1/messages", "claude-test", 5, "k" * 40)
+
+    def answer(self):
+        return {"role": "assistant", "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 1}}
+
+    def test_the_same_rule_applies_to_the_messages_api(self):
+        for status in (200, 202):
+            FakeUpstream.reply = (status, self.answer(), {})
+            result = self.adapter().complete(REQUEST)
+            self.assertEqual((result.message["content"], result.upstream_status), ("done", status))
+        FakeUpstream.reply = (202, b"", {})
+        with self.assertRaises(ValueError):
+            self.adapter().complete(REQUEST)
+        FakeUpstream.reply = (204, self.answer(), {})
+        with self.assertRaises(RuntimeError) as caught:
+            self.adapter().complete(REQUEST)
+        self.assertEqual((str(caught.exception), caught.exception.upstream_status), ("upstream status", 204))
+
+
+class GatewayStatusTests(UpstreamCase):
+    """The gateway always answers the broker with its own 200; the provider's
+    status is visible only in the event."""
+
+    def gateway(self):
+        os.environ["CODEX_WRAPPER_TOKEN"] = TOKEN
+        self.addCleanup(os.environ.pop, "CODEX_WRAPPER_TOKEN", None)
+        adapter = adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "gpt-oss-120b", 120)
+        server = model_gateway.GatewayServer(("127.0.0.1", 0), model_gateway.GatewayHandler, adapter)
+        server.profile = {"timeoutSeconds": 120}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        sleep = unittest.mock.patch.object(model_gateway.time, "sleep")
+        server.retry_sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+        return "http://127.0.0.1:%d/v1/chat/completions" % server.server_address[1]
+
+    def post(self, url):
+        out = io.StringIO()
+        request = urllib.request.Request(url, data=json.dumps(REQUEST).encode(), headers={"Authorization": "Bearer " + TOKEN})
+        with contextlib.redirect_stdout(out):
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    status = response.status
+                    response.read()
+            except urllib.error.HTTPError as error:
+                status = error.code
+                error.read()
+        events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+        return status, events
+
+    def test_ok_event_records_the_upstream_status(self):
+        url = self.gateway()
+        for upstream in (200, 202):
+            with self.subTest(upstream=upstream):
+                FakeUpstream.reply = (upstream, complete_stream(), SSE)
+                status, events = self.post(url)
+                self.assertEqual(status, 200)
+                self.assertEqual([(e["outcome"], e.get("upstreamStatus"), e.get("promptTokens")) for e in events],
+                                 [("ok", upstream, 7)])
+
+    def test_a_refused_2xx_fails_once_with_its_status_in_the_event(self):
+        url = self.gateway()
+        FakeUpstream.seen = []
+        FakeUpstream.reply = (204, b"", {})
+        status, events = self.post(url)
+        self.assertEqual(status, 502)
+        self.assertEqual(len(FakeUpstream.seen), 1)  # never retried
+        [event] = events
+        self.assertEqual((event["outcome"], event["reason"], event["upstreamStatus"]), ("failed", "upstream-status", 204))
+        self.assertNotIn("retried", event)
+
+    def test_an_empty_202_fails_closed_through_the_gateway(self):
+        url = self.gateway()
+        FakeUpstream.reply = (202, b"", {})
+        status, events = self.post(url)
+        self.assertEqual(status, 400)
+        self.assertEqual([(e["outcome"], e["reason"]) for e in events], [("failed", "invalid")])
+
+
+class LogCallStatusTests(unittest.TestCase):
+    def event(self, outcome, status):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            model_gateway.log_call(outcome, 0.0, 30, upstream_status=status)
+        return json.loads(out.getvalue())
+
+    def test_an_ok_event_records_only_an_accepted_status(self):
+        self.assertEqual(self.event("ok", 200)["upstreamStatus"], 200)
+        self.assertEqual(self.event("ok", 202)["upstreamStatus"], 202)
+        for status in (None, 204, 201, 429, 999, "202", 202.0, True):
+            with self.subTest(status=status):
+                self.assertNotIn("upstreamStatus", self.event("ok", status))
+
+    def test_refused_and_abandoned_events_never_carry_it(self):
+        for outcome in ("refused", "abandoned"):
+            self.assertNotIn("upstreamStatus", self.event(outcome, 202))
+
+
+if __name__ == "__main__":
+    unittest.main()
