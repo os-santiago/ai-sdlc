@@ -59,6 +59,13 @@ jobs:
         run: |
           python3 tools/check_discover_split.py
           python3 -m unittest discover -s tools -p test_check_discover_split.py -v
+      - name: 'Check that a SecretRef holds only a literal Secret name (issue #1827)'
+        run: |
+          python3 tools/check_secret_ref.py
+          python3 -m unittest discover -s tools -p test_check_secret_ref.py -v
+          python3 -m unittest discover -s tools -p test_secret_ref.py -v
+          python3 -m unittest discover -s tools -p test_check_codeql_fixture.py -v
+          python3 -m unittest discover -s tools -p test_check_secret_ref_wiring.py -v
       - name: Test the pre-audit check and run it on this tree (issue #1774)
         run: |
           python3 -m unittest discover -s tools -p test_pre_audit_check.py -v
