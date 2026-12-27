@@ -849,6 +849,40 @@ func TestConnectAdmissionPinsAndFailsClosed(t *testing.T) {
 			t.Fatal("an entry pinned to the reviewed manifest was refused", err)
 		}
 	})
+	t.Run("Z5-restore-entry-pin", func(t *testing.T) {
+		// #1801 L3: a restore of a repository with an allowlist entry
+		// presents the reviewed manifest the entry must pin, as a --to
+		// does: an entry pinned to another manifest refuses not-allowed
+		// (the installer's restore_pin refuses first; the store is pinned
+		// too). Twin: the entry pinned to the presented manifest admits.
+		target := "connect/ai-sdlc-eval-rpin" + strings.ReplaceAll(NewID(), "-", "")[:6]
+		f := newConnectFixture(t)
+		connectAfterUnbind(t, f.admin, f.parked, target)
+		if _, err := f.admin.UnbindRepository(ctx, frozenConnection(target)); err != nil {
+			t.Fatal(err)
+		}
+		plan := connectDigest("restore pin", target)
+		if _, err := f.admin.RegisterConnectPlan(ctx, ConnectPlan{PlanDigest: plan, Source: target, Target: target}); err != nil {
+			t.Fatal(err)
+		}
+		restore := ConnectRequest{PlanDigest: plan, Repository: target, AuthorityRevision: qhex("unfrozen", target),
+			FrozenRevision: frozenConnection(target).AuthorityRevision, ProjectSHA256: frozenConnection(target).ProjectSHA256,
+			IntakeDigest: frozenConnection(target).IntakeDigest, ManifestSHA256: qhex("reviewed", target)}
+		other := qhex("another reviewed", target)
+		if other == restore.ManifestSHA256 || restore.ManifestSHA256 == restore.ProjectSHA256 {
+			t.Fatal("the fixture must tell the digests apart")
+		}
+		f.allow(target, other)
+		before := f.connections()
+		if _, err := f.admin.ConnectRepository(ctx, restore); !errors.Is(err, ErrConnectNotAllowed) || f.connections() != before ||
+			f.state(plan) != ConnectPlanActive {
+			t.Fatal("a restore whose entry pins another manifest was admitted", err)
+		}
+		f.allow(target, restore.ManifestSHA256)
+		if _, err := f.admin.ConnectRepository(ctx, restore); err != nil || f.state(plan) != ConnectPlanConnected {
+			t.Fatal("a restore whose entry pins the presented manifest was refused", err)
+		}
+	})
 	t.Run("X8-broken-chain", func(t *testing.T) {
 		// A broken allowlist chain fails closed (not-allowed): it is never
 		// read as an empty allowlist, which would lose the revocation of a
