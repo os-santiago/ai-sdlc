@@ -2394,7 +2394,8 @@ class ToolBudgetRotationTests(RotationHarness):
         # Only the read-only home read (#1757 S8b: helm get values for the
         # migrator image, then inspect-repository-home) reached helm or podman.
         self.assertFalse([entry for entry in self.cluster()['log'] if entry[0] in ('helm', 'podman')
-                          and entry[-1] != 'inspect-repository-home' and 'get' not in entry])
+                          and entry[-1] != 'inspect-repository-home'
+                          and entry[len(HELM):len(HELM) + 2] != ['get', 'values']])
 
     def test_an_installation_that_differs_from_the_configuration_is_refused_at_plan(self):
         # The configuration repeats 4 x 600 s; the installation holds other budgets.

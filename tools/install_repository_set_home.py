@@ -1211,7 +1211,8 @@ def recover(adapter, confirm, context=None):
     with rotation.rotation_lock(adapter.state), rotation.evaluation_exclusion(adapter.state):
         no_intent_for(adapter, confirm, '--recover')
         uid = rotation.cluster_uid(adapter)
-        marker = rotation.home_marker(authority(adapter))
+        resource = authority(adapter)
+        marker = rotation.home_marker(resource)
         if marker is not None and marker[0] != confirm:
             raise SetHomeRefused(MARKER_CHANGED, 'The set-home marker names another plan (' + marker[0][:16] + ')')
         report = home_chain.inspect(adapter, confirm)
@@ -1222,7 +1223,33 @@ def recover(adapter, confirm, context=None):
                                  + ': --recover only finishes a recorded set-home forward; see ' + MANUAL
                                  + ' and --clear-marker')
         target = record['target'].lower()
-        require_done(adapter, confirm, target, None)
+        report = require_done(adapter, confirm, target, None)
+        # Only a bound installation still serving the plan's connection: a
+        # later disconnect (unbound, its parked record kept for connect
+        # --restore), connect or newer connection record is another
+        # operation's state, never re-served by this recover.
+        if rotation.binding_state_annotation(resource) is not None or rotation.unbound_record(adapter.state) is not None \
+                or rotation.connect_marker(resource) is not None:
+            raise SetHomeRefused(NOT_BOUND, 'The installation is unbound or a connect or disconnect holds it: --recover '
+                                 'finishes a set-home only while its new home is still served; nothing was changed')
+        served = report.get('served') or {}
+        if served.get('state') != 'connected' or served.get('id') != record['connectionID']:
+            raise SetHomeRefused(NOT_SERVED, 'The database\'s newest connection record is no longer the one this set-home '
+                                 'recorded (a later connect or disconnect); nothing was changed')
+        # Already finished: the marker gone and the cache at the head. A
+        # repeat writes nothing.
+        cached = home_chain.cache(adapter.state)
+        head = report['head']
+        if marker is None and cached is not None and cached['version'] == rotation.HOME_VERSION_V2 and (
+                cached['epoch'], cached['headDigest'], cached['repository'].lower()) == (
+                head['epoch'], head['digest'], target):
+            return {'version': rotation.VERSION, 'recovered': False, 'already': True, 'planDigest': confirm,
+                    'home': target, 'epoch': head['epoch']}
+        # The home-only options the head recorded (the external review
+        # policy is rendered from them below).
+        if home_chain.home_options_digest(adapter.options) != head['optionsDigest']:
+            raise SetHomeRefused(CONFIGURATION, 'The configuration\'s home-only options differ from the ones this set-home '
+                                 'recorded; recover with the same configuration')
         if str(adapter.options.get('--repository', '')).lower() != target:
             raise SetHomeRefused(CONFIGURATION, 'Recover with the new home\'s configuration (its --repository is ' + target
                                  + ')')

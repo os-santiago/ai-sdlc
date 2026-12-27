@@ -4850,6 +4850,13 @@ def forget_plan(config):
                             + str(intent['phase']) + '): forgetting its state would drop the intent that resumes or '
                             'rolls it back while its marker and token stay, so --forget-state is refused until it is '
                             'resumed, rolled back or abandoned')
+        if intent is not None and install_repository_rotate.setting_home(intent):
+            # #1757 S8b: only this state resumes, rolls back or abandons the
+            # set-home; the cluster carries its marker and database token.
+            warnings.append('A repository set-home is interrupted (plan ' + str(intent['planDigest']) + ', phase '
+                            + str(intent['phase']) + '): forgetting its state would drop the intent that resumes, '
+                            'rolls back or abandons it while its marker and token stay, so --forget-state is refused '
+                            'until it is resumed, rolled back or abandoned')
         if warnings:
             plan['warnings'] = warnings
     if marker.exists() and bridge_egress.settings(config):

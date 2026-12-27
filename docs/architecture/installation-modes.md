@@ -1503,7 +1503,10 @@ Exits, each writing exactly one terminal record under `repository-set-homes-clos
   precondition guards its contents. The result and the closed record name it (`namespaceKept`) with the manual
   command, for the operator to run once it holds nothing of theirs;
 - `--recover --confirm TOKEN`: a recorded set-home whose intent is lost is finished forward, and its history
-  record written when absent (a finished set-home keeps its full record);
+  record written when absent. Only while the installation is bound and the database's newest connection record is
+  the one the set-home recorded (a later disconnect or connect is refused, nothing changed), with the home-only
+  options the head recorded; a finished set-home (marker gone, cache at the head) is reported and nothing is
+  written;
 - `--clear-marker --confirm TOKEN`: a stale marker with no local intent. It watches the heartbeat, requires the
   runtime parked on the token's connection row (policy revision, project digest, intake digest, no external
   review policy, the intake not paused, no delivery without the allowlist grant; N1), deletes only labelled intake objects of the
@@ -1514,7 +1517,8 @@ Exits, each writing exactly one terminal record under `repository-set-homes-clos
 **Vulnerability intake for a non-genesis home (N3 option 1).** The intake Secrets of a home recorded by a
 set-home (epoch > 1) carry a scoped name, `<base>-<first 16 hex of sha256(lowercase repository)>`, so the old
 home's Secrets are never read for the new one; a genesis home keeps the fixed names. The database's home chain
-decides (the local home cache is only its cross-check), so a lost cache never falls back to the fixed names. A
+decides (the local home cache is only its cross-check), so neither a lost cache nor a lost state directory
+falls back to the fixed names; the installer applies the intake after the chart, so the database is there to read. A
 resumed set-home run keeps the label of the intake objects its earlier interrupted run created and journals
 them again. The installer has no Secret
 verb in the intake namespace: the operator creates the scoped Secrets the run's output names

@@ -754,6 +754,22 @@ class SetHomeHarness(HomeChainMixin, cbase.ConnectHarness):
         self.assertEqual([plan['state'] for plan in cluster['database']['home']['plans']], ['done'])
         self.assertIsNone(rotation.read_intent(self.state))
 
+    def unchanged_by(self, call):
+        """Run call; the cluster (log aside) and every state file stay as
+        they were."""
+        def snapshot():
+            cluster = self.cluster()
+            cluster['log'] = []
+            files = {str(path): path.read_bytes() for path in sorted(self.state.rglob('*')) if path.is_file()}
+            return cluster, files
+        before = snapshot()
+        try:
+            return call()
+        finally:
+            # Also (above all) when call refuses: the refusal must come
+            # before any effect.
+            self.assertEqual(snapshot(), before, 'the call changed the cluster or the state')
+
     def closed_records(self):
         directory = self.state / set_home.CLOSED
         return sorted(path.name for path in directory.glob('*.json')) if directory.is_dir() else []
@@ -820,13 +836,20 @@ class SetHomeHappyPathTests(SetHomeHarness):
         self.assertEqual(home_chain.intake_scope(SimpleNamespace(intake_hold=lambda: hold), self.adapter(), OTHER),
                          {'hold': hold})
 
-    def test_n3_a_fresh_installation_reads_no_chain_for_its_intake(self):
+    def test_n3_a_lost_state_directory_still_uses_the_scoped_names(self):
+        # The audit of #1820 (P2a): the whole state directory lost (down
+        # --forget-state, a new host) and the database kept (H8); the head
+        # (epoch 2, OTHER) decides the scoped names, never the local files.
         import shutil
-        for name in (rotation.HOME, rotation.INTENT):
+        self.homed()
+        self.assertEqual(self.head()['epoch'], 2)
+        for name in (rotation.HOME, rotation.INTENT, rotation.SERVED):
             (self.state / name).unlink(missing_ok=True)
         shutil.rmtree(self.state / rotation.HISTORY, ignore_errors=True)
-        with patch.object(home_chain, 'inspect', side_effect=AssertionError('no database read')):
-            self.assertEqual(home_chain.intake_scope(None, self.adapter(), HOME), {})
+        self.assertEqual(home_chain.intake_scope(None, self.adapter(), OTHER), {'scoped': True})
+        self.assertEqual(home_chain.intake_scope(None, self.reader(), OTHER), {'scoped': True})
+        # A chain at the genesis (or none) keeps the fixed names.
+        self.assertEqual(home_chain.intake_scope(None, self.adapter(), HOME), {})
 
     def test_a_second_run_is_already_home(self):
         self.homed()
@@ -945,6 +968,61 @@ class SetHomeBarrierTests(SetHomeHarness):
             self.run_set_home(confirm=token)
         self.assertEqual(self.head()['epoch'], 1)
 
+    def moved_head(self):
+        moved = dict(genesis(HOME), epoch=2, kind='set-home', planDigest='9' * 64,
+                     previousDigest=self.genesis['digest'], repository=TARGET)
+        moved['digest'] = home_digest(moved)
+        self.update(lambda c: c['database']['home']['revisions'].append(moved))
+
+    def assert_no_upgrade(self, pattern, hook):
+        """A change injected inside the installer run before its barrier:
+        refused there, before any apply (no Helm upgrade, no identities)."""
+        token = self.planned_home()['confirm']
+        self.hooks['before-barrier'] = hook
+        configured = []
+        original = rotation.Rotation.identities
+        with patch.object(rotation.Rotation, 'identities', lambda gate, *a: configured.append(1) or original(gate, *a)):
+            release = self.cluster()['release']
+            with self.assertRaisesRegex(rotation.Refused, pattern):
+                self.run_set_home(confirm=token)
+        self.assertEqual(self.cluster()['release'], release, 'no Helm upgrade')
+        self.assertEqual(configured, [], 'no identities configured')
+        self.assertNotIn('upgrade', rotation.read_intent(self.state)['completed'])
+
+    def test_audit_a06_an_aborted_token_refuses_before_the_installer_applies(self):
+        # The in-installer barrier's own token check (the store's later
+        # plan-aborted refusal would mask its loss).
+        self.assert_no_upgrade('plan-aborted', lambda: self.update(
+            lambda c: [plan.update(state='aborted') for plan in c['database']['home']['plans']]))
+
+    def test_audit_a01_a_head_moved_before_the_upgrade_refuses_before_any_apply(self):
+        self.assert_no_upgrade('^home-changed', self.moved_head)
+
+    def test_audit_a45_a_lost_heartbeat_refuses_at_the_barrier(self):
+        # Stopped after mark was saved: the next effectful phase's barrier
+        # sees the heartbeat lost and runs nothing.
+        token = self.interrupted_home('end-home-work')
+        self.assertIn('mark', rotation.read_intent(self.state)['completed'])
+
+        class Lost:
+            lost = True
+
+            def __init__(self, *args):
+                pass
+
+            def start(self):
+                return self
+
+            def stop(self):
+                pass
+        release = self.cluster()['release']
+        intent = rotation.read_intent(self.state)
+        self.context = dict(self.context, heartbeat=True)
+        with patch.object(set_home, 'Heartbeat', Lost), self.assertRaisesRegex(rotation.Refused, '^marker-changed'):
+            self.run_set_home(confirm=token, resume=True)
+        self.assertEqual(self.cluster()['release'], release, 'no Helm upgrade')
+        self.assertEqual(rotation.read_intent(self.state)['completed'], intent['completed'], 'no phase ran')
+
     @staticmethod
     def rescope(cluster):
         secret = cluster['secrets']['ai-sdlc-github-client']
@@ -1023,6 +1101,14 @@ class SetHomeResumeTests(SetHomeHarness):
                     token = self.interrupted_home(phase, after=after)
                     result = self.run_set_home(confirm=token, resume=True)
                     self.assert_home_set(result)
+
+    def test_audit_a43_a_resume_with_other_inputs_is_refused_and_changes_nothing(self):
+        token = self.interrupted_home('mark', after=True)
+        with self.assertRaisesRegex(rotation.Refused, 'same inputs'):
+            self.unchanged_by(lambda: self.run_set_home(confirm=token, resume=True, end_home_work=True))
+        self.config = dict(self.config, reason='another configuration')
+        with self.assertRaisesRegex(rotation.Refused, 'same inputs'):
+            self.unchanged_by(lambda: self.run_set_home(confirm=token, resume=True))
 
     def test_a_crash_after_the_marker_removal_before_its_save_resumes(self):
         # CodeRabbit on #1820: verifyStep 4 saved, the marker removed, the
@@ -1214,22 +1300,98 @@ class SetHomeExitTests(SetHomeHarness):
         with self.assertRaisesRegex(rotation.Refused, 'plan-'):
             self.closing_home('recover', 'f' * 64)
 
-    def test_recover_after_the_set_home_finished_keeps_its_history_record(self):
-        # CodeRabbit on #1820: a recover of a finished set-home never
-        # replaces its full history record with the recovered one.
+    def test_audit_a11_abandon_after_the_upgrade_is_refused_and_changes_nothing(self):
+        token = self.interrupted_home('upgrade', after=True)
+        with self.assertRaisesRegex(rotation.Refused, '^use-rollback'):
+            self.unchanged_by(lambda: self.closing_home('abandon', token))
+
+    def test_audit_a38_a_closed_token_is_never_offered_again(self):
+        first = self.interrupted_home('mark', after=True)
+        self.closing_home('abandon', first)
+        again = self.planned_home()
+        self.assertNotEqual(again['confirm'], first)
+        self.assertEqual(again['plan']['attempt'], 1)
+        with self.assertRaisesRegex(rotation.Refused, 'does not match'):
+            self.unchanged_by(lambda: self.run_set_home(confirm=first))
+
+    def lost_after_record(self):
+        token = self.interrupted_home('record', after=True)
+        (self.state / rotation.INTENT).unlink()
+        return token
+
+    def test_audit_a23_to_a26_every_recover_refusal_changes_nothing(self):
+        cases = {
+            '^credentials-moved': lambda: self.update(SetHomeBarrierTests.rescope),
+            '^layers-disagree': lambda: self.update(lambda c: c['configmaps'][AUTHORITY]['data'].update(
+                {'policy.json': json.dumps(dict(json.loads(c['configmaps'][AUTHORITY]['data']['policy.json']),
+                                                repository=HOME), sort_keys=True)})),
+            '^configuration-repository': lambda: setattr(self, 'config', dict(self.config, repository=HOME)),
+            '^marker-changed': lambda: self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+                {rotation.HOME_PLAN_ANNOTATION: 'e' * 64})),
+        }
+        for pattern, change in cases.items():
+            with self.subTest(refusal=pattern):
+                self.setUp()
+                token = self.lost_after_record()
+                change()
+                with self.assertRaisesRegex(rotation.Refused, pattern):
+                    self.unchanged_by(lambda: self.closing_home('recover', token))
+
+    def test_recover_after_the_set_home_finished_writes_nothing(self):
+        # CodeRabbit and the audit of #1820: a recover of a finished
+        # set-home (marker gone, cache at the head) writes nothing: no
+        # history, served or closed record, no runtime change.
         result = self.run_set_home(confirm=self.planned_home()['confirm'])
         path = self.state / rotation.HISTORY / (result['planDigest'] + '.json')
-        before = path.read_bytes()
         self.assertIn('intakeJournal', rotation.read_state(path))
-        recovered = self.closing_home('recover', result['planDigest'])
-        self.assertTrue(recovered['recovered'])
-        self.assertEqual(path.read_bytes(), before)
+        again = self.unchanged_by(lambda: self.closing_home('recover', result['planDigest']))
+        self.assertEqual((again['recovered'], again['already']), (False, True))
+
+    def test_recover_refuses_other_home_only_options(self):
+        # The external review policy is rendered from the configuration:
+        # its home-only options must be the ones the head recorded.
+        token = self.interrupted_home('record', after=True)
+        (self.state / rotation.INTENT).unlink()
+        self.context = dict(self.context)
+        with patch.object(home_chain, 'home_options_digest', return_value='e' * 64):
+            with self.assertRaisesRegex(rotation.Refused, '^configuration-repository'):
+                self.unchanged_by(lambda: self.closing_home('recover', token))
 
     def test_recover_refuses_an_active_plan(self):
         token = self.interrupted_home('upgrade', after=True)
         (self.state / rotation.INTENT).unlink()
         with self.assertRaisesRegex(rotation.Refused, 'plan-active'):
             self.closing_home('recover', token)
+
+
+class SetHomeRecoverBoundTests(SetHomeHarness):
+    """The audit of #1820 (P1): --recover finishes a set-home only on a bound
+    installation whose newest connection record is the plan's (without the
+    intake: a disconnect refuses while it is installed)."""
+
+    def test_audit_p1_recover_never_reserves_a_disconnected_installation(self):
+        # The audit of #1820 (P1): set-home D finished, then B disconnected
+        # (unbound, the parked record kept for connect --restore); a recover
+        # of D is refused and changes nothing (no unfreeze, no intake resume,
+        # no bound served record).
+        result = self.run_set_home(confirm=self.planned_home()['confirm'])
+        self.confirmed(end_home_work=True)
+        annotations = self.cluster()['configmaps'][AUTHORITY]['metadata']['annotations']
+        self.assertEqual(annotations.get(rotation.BINDING_STATE_ANNOTATION), 'unbound')
+        with self.assertRaisesRegex(rotation.Refused, '^not-bound'):
+            self.unchanged_by(lambda: self.closing_home('recover', result['planDigest']))
+        live = json.loads(self.cluster()['configmaps'][AUTHORITY]['data']['policy.json'])
+        self.assertIs(live['freeze'], True)
+        self.assertEqual(rotation.read_state(self.state / rotation.SERVED)['state'], 'unbound')
+
+    def test_audit_p1_recover_refuses_once_a_newer_connection_record_serves(self):
+        # Bound, but the newest connected record is not the one the plan
+        # recorded (a later connect): refused, nothing written.
+        token = self.interrupted_home('record', after=True)
+        (self.state / rotation.INTENT).unlink()
+        self.update(lambda c: [plan.update(connectionID='999999') for plan in c['database']['home']['plans']])
+        with self.assertRaisesRegex(rotation.Refused, '^not-served'):
+            self.unchanged_by(lambda: self.closing_home('recover', token))
 
 
 class SetHomeClearMarkerTests(SetHomeHarness):
@@ -1265,6 +1427,16 @@ class SetHomeClearMarkerTests(SetHomeHarness):
         self.assertFalse(set(rotation.HOME_ANNOTATIONS) & set(cluster['configmaps'][AUTHORITY]['metadata']['annotations']))
         self.assertEqual(self.head()['epoch'], 1)
         self.assertEqual(len(self.closed_records()), 1)
+
+    def test_audit_a17_clear_marker_refuses_a_done_token_and_deletes_nothing(self):
+        # A recorded set-home (token done, marker still there) whose intent
+        # is lost: --recover finishes it; --clear-marker would delete B's
+        # held intake objects.
+        token = self.interrupted_home('record', after=True)
+        (self.state / rotation.INTENT).unlink()
+        self.assertTrue(self.cluster()['namespaces'][INTAKE_NS]['cronjob'])
+        with self.assertRaisesRegex(rotation.Refused, 'plan-done'):
+            self.unchanged_by(lambda: self.closing_home('clear_marker', token))
 
     def test_t2_clear_marker_never_cascades_to_an_operator_object(self):
         token = self.lost_after_upgrade()
@@ -1622,6 +1794,25 @@ class IntakeTests(unittest.TestCase):
                     self.assertNotIn(('Namespace', INTAKE_NS), labelled, 'the pre-existing namespace')
         self.assertEqual(sorted((entry['kind'], entry['name']) for entry in journal), sorted(created),
                          'the resume journals them, once each')
+
+
+class ForgetStateTests(unittest.TestCase):
+    def test_forgetting_an_interrupted_set_home_warns(self):
+        import openshift_install
+        import openshift_up
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'XDG_STATE_HOME': directory}):
+            config = {'cluster': 'ai-sdlc-beta'}
+            state = Path(directory) / 'ai-sdlc' / 'ai-sdlc-beta'
+            state.mkdir(parents=True, mode=0o700)
+            (state / openshift_install.MARKER).write_text(json.dumps({'clusterUID': UID}))
+            plan_ = {'operation': set_home.OPERATION, 'setHome': True, 'phases': list(set_home.PHASES)}
+            rotation.save(SimpleNamespace(state=state), {'version': rotation.VERSION, 'planDigest': rotation.digest(plan_),
+                                                         'plan': plan_, 'phase': 'upgrade', 'completed': {}})
+            with patch.object(openshift_up.bridge_egress, 'settings', return_value=None):
+                plan_ = openshift_up.forget_plan(config)
+        warning, = plan_['warnings']
+        self.assertIn('repository set-home is interrupted', warning)
+        self.assertIn('phase upgrade', warning)
 
 
 if __name__ == '__main__':

@@ -276,13 +276,11 @@ def scoped_intake(adapter, repository_):
     repository-scoped Secret names (design v1.3 N3 option 1): the database's
     head names repository_ after the genesis (epoch 2 or later). The head
     decides, as for the delivery gate; the local cache is only its
-    cross-check (resolve), so a lost cache never falls back to the fixed
-    names. A state that records no home and no rotation is a fresh
-    installation (no chain to read before its runtime exists). The genesis
-    home keeps the fixed names."""
-    state = Path(adapter.state)
-    if not isinstance(repository_, str) or not any(
-            (state / name).exists() for name in (rotation.HOME, rotation.INTENT, rotation.HISTORY)):
+    cross-check (resolve), so neither a lost cache nor a lost state
+    directory (a kept database, H8) falls back to the fixed names. The
+    installer applies the intake after the chart, so the database is there
+    to read. The genesis home keeps the fixed names."""
+    if not isinstance(repository_, str):
         return False
     home = resolve(adapter)
     return home.chain == PRESENT and home.epoch > 1 and home.repository == repository_.lower()
