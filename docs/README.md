@@ -39,6 +39,9 @@ Start here:
 - [Delivery roadmap](delivery-roadmap.md): the autonomous coverage target, where ai-sdlc stands, and the phases toward it.
 - [Release plan](releases/release-plan.md): where AI-SDLC stands and the exit
   criteria for Beta, Release Candidate and General Availability.
+- [Daily pre-release](operations/daily-release.md): versioning, the candidate
+  rule, the validation gate, what blocks a release, and how to write the notes
+  and summary deck with `tools/release/daily_release.py` and publish.
 - [Latest end-to-end evidence](evidence/2026-11-20-issue-only-e2e.md).
 - [Evaluation harness](operations/evaluation-harness.md): delivery rates per
   repository and model path, with 95% intervals and the Beta gate check.
