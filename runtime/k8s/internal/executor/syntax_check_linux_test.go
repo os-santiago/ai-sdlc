@@ -1,0 +1,398 @@
+package executor
+
+import (
+	"bytes"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/syntaxgate"
+)
+
+// completeGateway and truncatedGateway replay issue #1831: the candidate
+// left src/context_peer/gateway.py with a logging call cut inside its
+// string literal (context-peer#48), and pytest failed at collection in both
+// candidate repetitions.
+const completeGateway = "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef serve(host, port, hub):\n" +
+	"    log.info(\"gateway listening on https://%s:%d (hub %s)\", host, port, hub)\n    return host\n"
+
+const truncatedGateway = "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef serve(host, port, hub):\n" +
+	"    log.info(\"gateway listening on https://%s:%d (hub %s)\", host, port, hub)\n" +
+	"    log.info(\"gateway listening on https://%s:%d (hub\n    return host\n"
+
+// fixedGateway is the generator's repair: it changes the file and parses.
+const fixedGateway = "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef serve(host, port, hub):\n" +
+	"    log.info(\"gateway listening on https://%s:%d (hub %s)\", host, port, hub)\n" +
+	"    log.info(\"gateway ready on https://%s:%d (hub %s)\", host, port, hub)\n    return host\n"
+
+var syntaxBaseline = map[string]string{
+	"src/context_peer/gateway.py": completeGateway,
+	"cmd/main.go":                 "package main\n\nfunc main() {}\n",
+	"config/app.json":             "{\"a\": 1}\n",
+	"legacy/broken.json":          "{\n",
+	"deploy/app.yaml":             "a: 1\n",
+	"README.md":                   "# x\n",
+}
+
+// withPython points the gate at the local python3 (the worker image's
+// /usr/bin/python3 in production) and captures the gate's log line.
+func withPython(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	path, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal("python3 required for the syntax gate tests")
+	}
+	savedPython, savedLog := pythonInterpreter, syntaxLog
+	var log bytes.Buffer
+	pythonInterpreter, syntaxLog = path, &log
+	t.Cleanup(func() { pythonInterpreter, syntaxLog = savedPython, savedLog })
+	return &log
+}
+
+func newSyntaxFixture(t *testing.T, steps int) snapshotFixture {
+	t.Helper()
+	f := newSnapshotFixture(t, syntaxBaseline)
+	if err := os.Mkdir(filepath.Join(f.parent, "run"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.writeState("run/summary.json", `{"tool_calls_total":`+strconv.Itoa(steps)+`}`)
+	f.writeState("run/prompt.md", "original prompt\n")
+	return f
+}
+
+// The replay of issue #1831 is a finding with the file and line; its twin,
+// a changed file that parses, passes.
+func TestWorkspaceSyntaxRefusesTheTruncatedStringReplay(t *testing.T) {
+	withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	r, err := workspaceSyntax(f.ctx, f.parent, f.baseline)
+	if err != nil || len(r.Findings) != 1 {
+		t.Fatal(r, err)
+	}
+	if got := r.Findings[0]; got.Path != "src/context_peer/gateway.py" || got.Line != 8 || got.Language != syntaxgate.Python || !strings.Contains(got.Message, "unterminated string literal") {
+		t.Fatal(got)
+	}
+	f.write("src/context_peer/gateway.py", fixedGateway)
+	if r, err = workspaceSyntax(f.ctx, f.parent, f.baseline); err != nil || r.Refused() || r.Checked != 1 {
+		t.Fatal(r, err)
+	}
+	// The check writes nothing to the repository and leaves no index.
+	if _, err := os.Lstat(filepath.Join(f.parent, "tmp", "ai-sdlc-syntax-index")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("index left behind", err)
+	}
+}
+
+// Every language: a negative twin per changed file, a base that already
+// failed is skipped, a deleted file has nothing to parse, a link is skipped
+// with its reason, and an unsupported file is skipped with its reason.
+func TestWorkspaceSyntaxListsAsTheExportAndRecordsSkips(t *testing.T) {
+	withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("cmd/main.go", "package main\n\nfunc main() { \"x }\n")
+	f.write("config/app.json", "{\"a\": 1,}\n")
+	f.write("deploy/app.yaml", "a: [1\n")
+	f.write("legacy/broken.json", "{\n  \n")
+	f.write("README.md", "# y\n")
+	f.write("new/ok.py", "x = 1\n")
+	if err := os.Symlink("cmd/main.go", filepath.Join(f.repo, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	r, err := workspaceSyntax(f.ctx, f.parent, f.baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, x := range r.Findings {
+		found = append(found, x.Path+":"+x.Language)
+	}
+	if strings.Join(found, ",") != "cmd/main.go:go,config/app.json:json,deploy/app.yaml:yaml" {
+		t.Fatal(found)
+	}
+	want := []syntaxgate.Skipped{{Path: "README.md", Reason: syntaxgate.SkipUnsupported}, {Path: "legacy/broken.json", Reason: syntaxgate.SkipBaseUnparseable}, {Path: "link.go", Reason: syntaxgate.SkipNotRegular}}
+	if !reflect.DeepEqual(r.Skipped, want) {
+		t.Fatal(r.Skipped)
+	}
+	// Positive twins: the same files parsing, and a deleted file.
+	f.write("cmd/main.go", "package main\n\nfunc main() { _ = \"x\" }\n")
+	f.write("config/app.json", "{\"a\": 2}\n")
+	f.write("deploy/app.yaml", "a: [1]\n")
+	if err := os.Remove(filepath.Join(f.repo, "src/context_peer/gateway.py")); err != nil {
+		t.Fatal(err)
+	}
+	if r, err = workspaceSyntax(f.ctx, f.parent, f.baseline); err != nil || r.Refused() {
+		t.Fatal(r, err)
+	}
+}
+
+// A gate that cannot tell leaves the generation as it was: a Git directory
+// with info/attributes refuses the listing, and a missing interpreter skips
+// the Python files with their reason. Neither is a pass that hides a
+// finding it could read: the Go file is still refused without Python.
+func TestSyntaxGateThatCannotTellKeepsTheExit(t *testing.T) {
+	log := withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	pythonInterpreter = "/nonexistent/python3"
+	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline); code != 0 || finding != nil {
+		t.Fatal(code, finding)
+	}
+	if !strings.Contains(log.String(), "stage=final outcome=passed") || !strings.Contains(log.String(), "skipReasons=interpreter-unavailable=1") ||
+		!strings.Contains(log.String(), "skippedFiles=src/context_peer/gateway.py=interpreter-unavailable") {
+		t.Fatal(log.String())
+	}
+	f.write("cmd/main.go", "package main\nfunc main() {\n")
+	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline); code != SyntaxInvalidExitCode || finding == nil || finding.Path != "cmd/main.go" {
+		t.Fatal(code, finding)
+	}
+	f.write("cmd/main.go", syntaxBaseline["cmd/main.go"])
+	if err := os.MkdirAll(filepath.Join(f.parent, "git", "info"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.writeState("git/info/attributes", "* -text\n")
+	log.Reset()
+	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline); code != 0 || finding != nil || !strings.Contains(log.String(), "outcome=unavailable") {
+		t.Fatal(code, finding, log.String())
+	}
+}
+
+// The final gate decides every exit the controller would export (a clean
+// exit, the budget, livelock, unbuilt-final-edit and model-failure codes)
+// and no other; a candidate that parses keeps its code.
+func TestSyntaxGateExitDecidesEveryExportedExitOnly(t *testing.T) {
+	log := withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	exported := []int{0, candidate.StepBudgetExitCode, candidate.TimeBudgetExitCode, candidate.LivelockExitCode, candidate.UnbuiltFinalEditExitCode, ModelFailureExitCode}
+	for _, code := range exported {
+		got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline)
+		if got != SyntaxInvalidExitCode || finding == nil || finding.Path != "src/context_peer/gateway.py" || finding.Line != 8 {
+			t.Fatal(code, got, finding)
+		}
+	}
+	if !strings.Contains(log.String(), "stage=final outcome=refused checked=1 findings=1 skipped=0 first=src/context_peer/gateway.py:8") {
+		t.Fatal(log.String())
+	}
+	log.Reset()
+	for _, code := range []int{1, 124, candidate.NoChangeExitCode, 20, 21} {
+		if got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline); got != code || finding != nil {
+			t.Fatal(code, got)
+		}
+	}
+	if log.Len() != 0 {
+		t.Fatal("the gate ran on an exit that is not exported", log.String())
+	}
+	// Positive twin.
+	f.write("src/context_peer/gateway.py", fixedGateway)
+	for _, code := range exported {
+		if got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline); got != code || finding != nil {
+			t.Fatal(code, got, finding)
+		}
+	}
+	// The code is never exported, captured or verified.
+	if candidate.ExportedExitCode(SyntaxInvalidExitCode) || exportedLauncherExit(SyntaxInvalidExitCode) || candidate.GenerationEnded(SyntaxInvalidExitCode) != "" {
+		t.Fatal("exit 29 is exported")
+	}
+}
+
+// A clean exit with an unparseable changed file continues with the note
+// naming the file, line and message, within the generation's steps; a
+// continuation that repairs it ends the loop, and the final gate passes.
+func TestSyntaxCheckFeedsTheFindingBackAndStopsWhenItParses(t *testing.T) {
+	withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	r := &scopeRun{f: f, edit: func() { f.write("src/context_peer/gateway.py", fixedGateway) }}
+	first := sccRun{label: "first"}
+	end := syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), first, r.run, f.baseline)
+	if len(r.calls) != 1 || end.err != nil || end.salvage || end.unbuilt {
+		t.Fatal(len(r.calls), end)
+	}
+	args := r.calls[0]
+	if i := slices.Index(args, "--max-steps"); i < 0 || args[i+1] != "21" {
+		t.Fatal("steps", args)
+	}
+	prompt := promptOf(t, args)
+	if !strings.HasPrefix(prompt, "original prompt\n") {
+		t.Fatal("the original prompt does not lead")
+	}
+	for _, want := range []string{"## Syntax check (ai-sdlc)", "  - src/context_peer/gateway.py:8 (python): unterminated string literal", "Do not delete the file"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatal(want, prompt)
+		}
+	}
+	if raw, err := os.ReadFile(f.parent + "/run/summary-syntax-0.json"); err != nil || !strings.Contains(string(raw), "10") {
+		t.Fatal("the first summary was not moved aside", err)
+	}
+	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline); code != 0 || finding != nil {
+		t.Fatal(code, finding)
+	}
+}
+
+// A generator that does not repair the file gets at most MaxSyntaxNudges
+// continuations, each counting every earlier run's steps, and the final
+// gate then refuses the candidate (29) with its location.
+func TestSyntaxCheckIsBoundedAndTheFinalGateRefuses(t *testing.T) {
+	withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	r := &scopeRun{f: f, edit: func() { f.write("README.md", "# touched\n") }}
+	end := syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{label: "first"}, r.run, f.baseline)
+	if len(r.calls) != MaxSyntaxNudges || end.err != nil {
+		t.Fatal(len(r.calls), end)
+	}
+	// The second continuation counts both earlier runs: 32 - (10 + 4) - 2.
+	if i := slices.Index(r.calls[1], "--max-steps"); i < 0 || r.calls[1][i+1] != "16" {
+		t.Fatal("steps", r.calls[1])
+	}
+	code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline)
+	if code != SyntaxInvalidExitCode || finding == nil || finding.Path != "src/context_peer/gateway.py" || finding.Line != 8 {
+		t.Fatal(code, finding)
+	}
+}
+
+// No continuation starts when the budgets do not fit one, when a summary is
+// unreadable, or for a candidate that parses; nothing is written then.
+func TestSyntaxCheckStaysWithinTheBudgets(t *testing.T) {
+	withPython(t)
+	for name, c := range map[string]struct {
+		steps   int
+		summary string
+		content string
+	}{
+		"steps":      {32 - MinNudgeSteps, "", truncatedGateway},
+		"unreadable": {10, "not json", truncatedGateway},
+		"parses":     {10, "", fixedGateway},
+	} {
+		f := newSyntaxFixture(t, c.steps)
+		if c.summary != "" {
+			f.writeState("run/summary.json", c.summary)
+		}
+		f.write("src/context_peer/gateway.py", c.content)
+		r := &scopeRun{f: f}
+		first := sccRun{label: "first"}
+		before := f.files()
+		end := syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), first, r.run, f.baseline)
+		if len(r.calls) != 0 || !reflect.DeepEqual(end, first) || !reflect.DeepEqual(f.files(), before) {
+			t.Fatal(name, len(r.calls), end)
+		}
+		entries, _ := os.ReadDir(f.parent + "/run")
+		if len(entries) != 2 {
+			t.Fatal(name, "run directory", entries)
+		}
+	}
+	// A profile without generator tools never continues.
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	p := buildCheckProfile()
+	p.Tools = nil
+	r := &scopeRun{f: f}
+	if syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, p, f.parent+"/run/prompt.md", time.Now(), sccRun{}, r.run, f.baseline); len(r.calls) != 0 {
+		t.Fatal("continued without tools")
+	}
+}
+
+// A continuation that fails on its own gets the finished candidate restored
+// and is salvaged, as the build check's; a call-budget end is returned as is.
+func TestSyntaxCheckContinuationEnds(t *testing.T) {
+	withPython(t)
+	failed := exec.Command("/bin/sh", "-c", "exit 1").Run()
+	if failed == nil {
+		t.Fatal("no exit error")
+	}
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	finished := f.files()
+	r := &scopeRun{f: f, end: sccRun{err: failed}, edit: func() { f.write("src/Half.py", "def") }}
+	end := syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{label: "first"}, r.run, f.baseline)
+	if len(r.calls) != 1 || !end.salvage || end.err == nil {
+		t.Fatal(len(r.calls), end)
+	}
+	if !reflect.DeepEqual(f.files(), finished) {
+		t.Fatal("the finished candidate was not restored")
+	}
+	// The salvaged candidate still does not parse: the final gate refuses
+	// the exit 28 it would have been.
+	if code := launcherExit(Assignment{}, buildCheckProfile(), end, false, time.Second, time.Second); code != UnbuiltFinalEditExitCode {
+		t.Fatal("exit", code)
+	}
+	if code, _ := syntaxGateExit(f.ctx, f.parent, UnbuiltFinalEditExitCode, f.baseline); code != SyntaxInvalidExitCode {
+		t.Fatal("final", code)
+	}
+	g := newSyntaxFixture(t, 10)
+	g.write("src/context_peer/gateway.py", truncatedGateway)
+	spent := &scopeRun{f: g, end: sccRun{byCallBudget: true}}
+	if end := syntaxCheck(g.ctx, g.ctx, g.parent, Assignment{}, buildCheckProfile(), g.parent+"/run/prompt.md", time.Now(), sccRun{}, spent.run, g.baseline); len(spent.calls) != 1 || !end.byCallBudget {
+		t.Fatal(end)
+	}
+}
+
+// A clean continuation that left an edit no build_test run covered keeps
+// the unbuilt-final-edit label.
+func TestSyntaxContinuationKeepsTheUnbuiltLabel(t *testing.T) {
+	withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	r := &scopeRun{f: f, edit: func() { f.write("src/context_peer/gateway.py", fixedGateway) }}
+	a := Assignment{Tools: &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"src"}}}}}
+	end := syntaxCheck(f.ctx, f.ctx, f.parent, a, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, r.run, f.baseline)
+	if len(r.calls) != 1 || !end.unbuilt {
+		t.Fatal(len(r.calls), end)
+	}
+}
+
+func TestSyntaxCheckNoteIsBoundedAndSanitized(t *testing.T) {
+	var findings []syntaxgate.Finding
+	findings = append(findings, syntaxgate.Finding{Path: "bad path.py", Language: "python", Line: 1, Message: "m"})
+	for i := 0; i < 12; i++ {
+		findings = append(findings, syntaxgate.Finding{Path: "f" + strconv.Itoa(i) + ".py", Language: "python", Line: i, Message: "line\nbreak\x1b"})
+	}
+	note := SyntaxCheckNote(findings)
+	if strings.Contains(note, "bad path.py") || !strings.Contains(note, "  - and 3 more not listed here") || strings.Contains(note, "\x1b") ||
+		!strings.Contains(note, "  - f1.py:1 (python): line break\n") || !strings.Contains(note, "  - f0.py (python)") {
+		t.Fatal(note)
+	}
+}
+
+// Run wires both gates: the continuation after the build check, on clean
+// exits only, and the final gate after alignExport and before the exit code
+// is returned, writing the termination record when it refuses.
+func TestRunWiresTheSyntaxGateAfterTheFinalEdit(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "launch_linux.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "Run" || fn.Recv != nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok {
+					switch id.Name {
+					case "buildChecked", "syntaxChecked", "launcherExit", "alignExport", "syntaxGateExit", "writeSCCTermination":
+						order = append(order, id.Name)
+					}
+				}
+			}
+			return true
+		})
+	}
+	if strings.Join(order, ",") != "buildChecked,syntaxChecked,writeSCCTermination,launcherExit,alignExport,syntaxGateExit,writeSCCTermination" {
+		t.Fatal(order)
+	}
+}

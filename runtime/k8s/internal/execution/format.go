@@ -28,10 +28,14 @@ import (
 // downstream can tell a formatted tree from a generated one except the
 // evidence (store.CandidateRecord.Format and the worker's capture line).
 //
-// The step is fail-safe: a formatter that fails, a pod that cannot run, a
-// missing dependency cache, too little claim time or an output that breaks a
-// rule leaves the candidate exactly as generated, with the reason in the
-// evidence. It never stops the run and never spends a model call. Manifests
+// The step is fail-safe for the platform's own failures: a pod that cannot
+// run, a formatter timeout or invalid result, a missing dependency cache, too
+// little claim time or an output that breaks a rule leaves the candidate
+// exactly as generated, with the reason in the evidence, and never spends a
+// model call. A formatter that exits nonzero is the exception (issue #1831):
+// it refused the candidate's tree, typically a file it cannot parse, so
+// capture refuses the candidate as format-failed instead of handing it to
+// verification unformatted and unnoticed. Manifests
 // without a format section run exactly as before and record nothing.
 
 // FormatInstallationEnv names the worker variable that enables format pods.

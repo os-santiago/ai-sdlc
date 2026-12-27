@@ -117,14 +117,16 @@ func TestFormattedCandidateIsCapturedAsTheFormattedTree(t *testing.T) {
 	}
 }
 
-// A formatter that fails, or whose output touches a file the generation left
-// alone, leaves the candidate exactly as generated, with the reason.
+// A formatter that times out, or whose output touches a file the generation
+// left alone, leaves the candidate exactly as generated, with the reason.
 func TestFormatterFailureOrDisallowedChangeKeepsTheCandidate(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fake *fakeFormatter
 		want string
 	}{
-		"failure":        {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 1, Removed: []string{}, Changes: []candidateformat.Change{}}}, "failed/formatter-exit"},
+		// A timeout is the platform's, not the candidate's: it keeps today's
+		// fail-safe path (the positive twin of the format-failed refusal).
+		"timeout":        {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 124, TimedOut: true, Removed: []string{}, Changes: []candidateformat.Change{}}}, "failed/formatter-timeout"},
 		"untouched file": {&fakeFormatter{result: formattedResult(candidateformat.Change{Path: formatSourcePath, Data: []byte(formattedJava)}, candidateformat.Change{Path: "src/main/java/Other.java", Data: []byte("class Other { }\n")})}, "refused/untouched-path"},
 		"harness file":   {&fakeFormatter{result: formattedResult(candidateformat.Change{Path: "src/pom.xml", Data: []byte("<project></project>\n")})}, "refused/untouched-path"},
 		"pod failure":    {&fakeFormatter{err: errors.New("transport")}, "skipped/infrastructure"},
@@ -147,6 +149,26 @@ func TestFormatterFailureOrDisallowedChangeKeepsTheCandidate(t *testing.T) {
 				t.Fatal("evidence", format, state, e)
 			}
 		})
+	}
+}
+
+// Issue #1831: a formatter that exits nonzero refused the candidate's tree
+// (ruff format refuses an unparseable file with exit 2). The candidate is not
+// handed to verification unformatted and unnoticed: the capture is refused
+// as format-failed, no candidate row is written and the request stops with
+// that reason.
+func TestFormatterExitRefusesTheCapture(t *testing.T) {
+	for _, code := range []int{1, 2, 123} {
+		fake := &fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: code, Removed: []string{}, Changes: []candidateformat.Change{}}}
+		f, _, _, err, _ := captureWithFormatter(t, fake)
+		if CaptureRefusalReason(err) != candidate.RefusalFormatFailed || DiagnosticStage(err) != "capture-format-failed" || len(fake.requests) != 1 {
+			t.Fatal(code, err, DiagnosticStage(err))
+		}
+		var candidates int
+		var reason string
+		if e := f.Admin.Pool.QueryRow(`SELECT (SELECT count(*) FROM execution_candidates), (SELECT stop_reason FROM execution_requests)`).Scan(&candidates, &reason); e != nil || candidates != 0 || reason != "capture-format-failed" {
+			t.Fatal(code, candidates, reason, e)
+		}
 	}
 }
 

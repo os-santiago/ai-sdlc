@@ -42,10 +42,33 @@ var errScopeCheck = errors.New("scope check unavailable")
 func workspaceScopeChanges(ctx context.Context, parent, baseline string) ([]project.ScopeChange, error) {
 	ctx, cancel := context.WithTimeout(ctx, scopeCheckBound)
 	defer cancel()
+	listed, err := workspaceChanges(ctx, parent, baseline, "ai-sdlc-scope-index", maxScopeCheckBytes)
+	if err != nil {
+		return nil, err
+	}
+	changes := make([]project.ScopeChange, len(listed))
+	for i, c := range listed {
+		changes[i] = c.ScopeChange
+	}
+	return changes, nil
+}
+
+// workspaceChange is one listed change and the baseline blob id of its
+// path ("" for a new file).
+type workspaceChange struct {
+	project.ScopeChange
+	BaseBlob string
+}
+
+// workspaceChanges is workspaceScopeChanges' listing with each change's
+// baseline blob id, through the private index file indexName under the
+// generation's tmp directory, reading at most limit bytes of new content.
+// Every failure is errScopeCheck: the caller cannot tell.
+func workspaceChanges(ctx context.Context, parent, baseline, indexName string, limit int) ([]workspaceChange, error) {
 	if _, err := os.Lstat(filepath.Join(parent, "git", "info", "attributes")); !errors.Is(err, os.ErrNotExist) {
 		return nil, errScopeCheck
 	}
-	index := filepath.Join(parent, "tmp", "ai-sdlc-scope-index")
+	index := filepath.Join(parent, "tmp", indexName)
 	defer os.Remove(index)
 	if err := os.Remove(index); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, errScopeCheck
@@ -72,7 +95,7 @@ func workspaceScopeChanges(ctx context.Context, parent, baseline string) ([]proj
 	if len(fields)%2 != 0 {
 		return nil, errScopeCheck
 	}
-	var changes []project.ScopeChange
+	var changes []workspaceChange
 	read := 0
 	for i := 0; i < len(fields); i += 2 {
 		if ctx.Err() != nil {
@@ -84,16 +107,16 @@ func workspaceScopeChanges(ctx context.Context, parent, baseline string) ([]proj
 		if !strings.HasPrefix(fields[i], ":") || len(meta) != 5 || path == "" {
 			return nil, errScopeCheck
 		}
-		change := project.ScopeChange{Path: path}
+		change := workspaceChange{ScopeChange: project.ScopeChange{Path: path}}
 		if meta[0] != "000000" {
-			change.Before, change.BeforeMode = true, gitFileMode(meta[0])
+			change.Before, change.BeforeMode, change.BaseBlob = true, gitFileMode(meta[0]), meta[2]
 		}
 		if meta[4] == "D" {
 			change.Deleted = true
 			changes = append(changes, change)
 			continue
 		}
-		mode, data, err := scopeContent(root, path, maxScopeCheckBytes-read)
+		mode, data, err := scopeContent(root, path, limit-read)
 		if err != nil {
 			return nil, errScopeCheck
 		}

@@ -855,6 +855,29 @@ var DispositionUnauthorizedMigrations = []string{"0104_disposition_unauthorized.
 //     migrator applies the missing migrations in order.
 var HomeMigrations = []string{"0105_repository_home.sql"}
 
+// SyntaxGateMigrations is NOT a relaxation either: 0106 adds the syntax_path
+// and syntax_line columns to execution_failures (issue #1831), the
+// operator-only location of the first unparseable changed file of a
+// syntax-invalid exit (29), and admits the capture-format-failed stop reason
+// in execution_requests' stop check. The configuration fence admits a source
+// missing it by the same reviewed arguments as the model call stop (0091),
+// which added a column to the same worker-written table, and the capture
+// refusal reasons (0059):
+//   - both columns are NULL for every existing observation, which is what
+//     such an observation is: no earlier release records a location, and an
+//     observation without one reads as before everywhere (the flow console
+//     shows the stage alone);
+//   - they grant and decide nothing: no stop, retry, capture, verification,
+//     review, publication or merge reads them;
+//   - the widened stop check admits every row the replaced check admitted;
+//     only the worker's capture refusal writes the new value, under a claim;
+//   - it adds no table, role or policy (role provisioning extends the
+//     worker's column insert grant and the observer's column read grant), so
+//     the fence locks and inventories the same tables;
+//   - an observation or stop recorded across the upgrade belongs to a
+//     claimed execution, in-flight work the fence already refuses.
+var SyntaxGateMigrations = []string{"0106_generation_syntax_gate.sql"}
+
 var dependencyDispositionTables = []string{"dependency_dispositions", "disposition_feedback"}
 
 var repositoryReadinessTables = []string{"readiness_feedback", "repository_readiness"}
@@ -874,11 +897,11 @@ var externalRepairTables = []string{"external_repair_executions", "external_repa
 // reviewed tool journal and external review additions.
 func configurationSource(source []MigrationIdentity) bool {
 	catalog, err := MigrationCatalog()
-	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations)-len(MergeStrandingMigrations)-len(ReviewFindingMigrations)-len(ModelStopDiagnosticMigrations)-len(RepositoryConnectionMigrations)-len(EngineMetricsMigrations)-len(StopFeedbackNoteMigrations)-len(RepositoryAllowlistMigrations)-len(AppendOnlyGuardMigrations)-len(ConnectPlanMigrations)-len(DependencyDispositionMigrations)-len(DispositionGuardMigrations)-len(DispositionUnauthorizedMigrations)-len(HomeMigrations) {
+	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations)-len(MergeStrandingMigrations)-len(ReviewFindingMigrations)-len(ModelStopDiagnosticMigrations)-len(RepositoryConnectionMigrations)-len(EngineMetricsMigrations)-len(StopFeedbackNoteMigrations)-len(RepositoryAllowlistMigrations)-len(AppendOnlyGuardMigrations)-len(ConnectPlanMigrations)-len(DependencyDispositionMigrations)-len(DispositionGuardMigrations)-len(DispositionUnauthorizedMigrations)-len(HomeMigrations)-len(SyntaxGateMigrations) {
 		return false
 	}
 	for _, migration := range catalog[len(source):] {
-		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) && !slices.Contains(DeliveryJournalMigrations, migration.Filename) && !slices.Contains(GenerationTraceMigrations, migration.Filename) && !slices.Contains(DeliveryQuarantineMigrations, migration.Filename) && !slices.Contains(DeliveryApprovalMigrations, migration.Filename) && !slices.Contains(DeliveryDrillMigrations, migration.Filename) && !slices.Contains(IntakeBackoffMigrations, migration.Filename) && !slices.Contains(IntakeLaneMigrations, migration.Filename) && !slices.Contains(StopFeedbackMigrations, migration.Filename) && !slices.Contains(NoChangeDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryReadinessMigrations, migration.Filename) && !slices.Contains(StopFeedbackDetailMigrations, migration.Filename) && !slices.Contains(MergeStrandingMigrations, migration.Filename) && !slices.Contains(ReviewFindingMigrations, migration.Filename) && !slices.Contains(ModelStopDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryConnectionMigrations, migration.Filename) && !slices.Contains(EngineMetricsMigrations, migration.Filename) && !slices.Contains(StopFeedbackNoteMigrations, migration.Filename) && !slices.Contains(RepositoryAllowlistMigrations, migration.Filename) && !slices.Contains(AppendOnlyGuardMigrations, migration.Filename) && !slices.Contains(ConnectPlanMigrations, migration.Filename) && !slices.Contains(DependencyDispositionMigrations, migration.Filename) && !slices.Contains(DispositionGuardMigrations, migration.Filename) && !slices.Contains(DispositionUnauthorizedMigrations, migration.Filename) && !slices.Contains(HomeMigrations, migration.Filename) {
+		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) && !slices.Contains(DeliveryJournalMigrations, migration.Filename) && !slices.Contains(GenerationTraceMigrations, migration.Filename) && !slices.Contains(DeliveryQuarantineMigrations, migration.Filename) && !slices.Contains(DeliveryApprovalMigrations, migration.Filename) && !slices.Contains(DeliveryDrillMigrations, migration.Filename) && !slices.Contains(IntakeBackoffMigrations, migration.Filename) && !slices.Contains(IntakeLaneMigrations, migration.Filename) && !slices.Contains(StopFeedbackMigrations, migration.Filename) && !slices.Contains(NoChangeDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryReadinessMigrations, migration.Filename) && !slices.Contains(StopFeedbackDetailMigrations, migration.Filename) && !slices.Contains(MergeStrandingMigrations, migration.Filename) && !slices.Contains(ReviewFindingMigrations, migration.Filename) && !slices.Contains(ModelStopDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryConnectionMigrations, migration.Filename) && !slices.Contains(EngineMetricsMigrations, migration.Filename) && !slices.Contains(StopFeedbackNoteMigrations, migration.Filename) && !slices.Contains(RepositoryAllowlistMigrations, migration.Filename) && !slices.Contains(AppendOnlyGuardMigrations, migration.Filename) && !slices.Contains(ConnectPlanMigrations, migration.Filename) && !slices.Contains(DependencyDispositionMigrations, migration.Filename) && !slices.Contains(DispositionGuardMigrations, migration.Filename) && !slices.Contains(DispositionUnauthorizedMigrations, migration.Filename) && !slices.Contains(HomeMigrations, migration.Filename) && !slices.Contains(SyntaxGateMigrations, migration.Filename) {
 			return false
 		}
 	}

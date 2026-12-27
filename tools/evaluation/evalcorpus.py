@@ -51,7 +51,7 @@ STOP_REASONS = {
                   'capture-lifecycle', 'capture-export-size', 'capture-bundle', 'capture-prepared-input', 'capture-claim-lapsed',
                   'capture-timeout', 'capture-canceled', 'capture-proof-phase', 'capture-no-change', 'capture-repair-unchanged-tree',
                   'capture-external-review-declaration', 'capture-external-review-scope', 'capture-delta-build', 'capture-store',
-                  'capture-internal'),
+                  'capture-internal', 'capture-format-failed'),
     'handoff': ('unsupported-recipe', 'revoked', 'impossible'),
     'verification': ('expired', 'revoked', 'uncertain', 'rejected', 'comparison-failed'),
     'review': ('expired', 'revoked', 'uncertain', 'rejected', 'request-changes'),

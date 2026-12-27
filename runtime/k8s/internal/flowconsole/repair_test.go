@@ -180,6 +180,7 @@ func TestCaptureRefusalsAreNamedOnTheLane(t *testing.T) {
 		"delta-build":                 {flowevent.KindFailed, "capture-delta-build"},
 		"store":                       {flowevent.KindStoppedSafely, "capture-store"},
 		"internal":                    {flowevent.KindStoppedSafely, "capture-internal"},
+		"format-failed":               {flowevent.KindFailed, "capture-format-failed"},
 	}
 	if len(want) != len(candidate.CaptureRefusals) {
 		t.Fatal("every capture refusal needs a lane mapping")

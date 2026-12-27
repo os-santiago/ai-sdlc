@@ -619,6 +619,64 @@ The code needs the worker image and the controller of this change together.
 This changes no configuration: the execution configuration, its digest and
 every compiled workload are unchanged.
 
+#### Syntax-invalid exit 29
+
+Issue #1831. After the generator's last edit, the launcher runs a
+deterministic syntax gate over every changed file (`internal/syntaxgate`,
+`internal/executor/syntax_check.go`). Python files are compiled with the
+worker image's own `python3 -I -B -S` (`compile()` builds the code object in
+memory: no bytecode is written and no repository code runs). Go files go
+through `go/parser`, JSON through `encoding/json` and YAML through `yaml.v3`
+(every document of a stream; aliases are not expanded). No model is called
+and nothing is fetched. Every other file is skipped with a recorded reason:
+`unsupported-language`, `base-unparseable` (the file's base version already
+failed to parse), `jsonc` (`tsconfig*.json`, `jsconfig*.json`, `.vscode/`,
+`devcontainer.json`, `.eslintrc.json`), `templated-yaml` (contains `{{`),
+`fixture-path` (under `testdata/`, `fixtures/` or `__fixtures__/`),
+`not-regular-file`, `parser-limit`, `over-limit` and
+`interpreter-unavailable`.
+
+The gate runs twice:
+
+- **After a clean SCC exit**, once the scope and build checks are done. If a
+  changed file does not parse and the generation's step and time budgets
+  allow, SCC runs again on the same workspace. Its prompt is the original
+  prompt plus a fixed note (`## Syntax check (ai-sdlc)`). The note names each
+  file, its line, its language and the parser's message, sanitized to
+  printable ASCII and at most 200 bytes. The launcher does this at most twice
+  (`MaxSyntaxNudges`). The continuation works like a build-check
+  continuation: the finished candidate is snapshotted first, and a
+  continuation that fails or is cut is restored and salvaged.
+- **After the export is aligned**, on every exit the controller would export
+  (0, 23, 25, 26, 27 and 28). A candidate that still holds an unparseable
+  changed file exits 29 instead.
+
+Exit 29 is never exported, captured or verified. The controller retains the
+observation and stops the attempt as `generation-syntax`. The candidate
+spends no verification attempt and no verification repair. The worker logs
+`candidate reconciliation stopped safely: generation-syntax ... workerExitCode=29 ... syntaxFile=<path> syntaxLine=<line>`.
+The location comes from the termination record's `syntax=<path>:<line>`
+field. It is accepted only as a clean repository path with a bounded line,
+and it is kept with the observation (`execution_failures.syntax_path` and
+`syntax_line`, migration 0106). The flow console's `execution/stop` event is
+`failed` with diagnostic `generation-syntax` and the attributes `syntaxFile`
+(the base name, since a flow-event value cannot hold `/`) and `syntaxLine`.
+Each gate run also writes one line to the launcher's stderr, which is the
+executor container's log:
+`ai-sdlc syntax gate: stage=<continue|final> outcome=<passed|refused|unavailable> checked=N findings=N skipped=N first=<path>:<line> skipReasons=... skippedFiles=...`.
+
+When the gate cannot tell, it leaves the exit code as it was, and
+verification decides as before. This covers an unreadable workspace, a Git
+directory with `info/attributes`, more changed content than the gate reads,
+and a missing interpreter (the Python files are then skipped as
+`interpreter-unavailable`). Python syntax is CPython's syntax as of the
+worker image's interpreter. Syntax that only a newer CPython accepts would
+be refused unless the file's base version also fails to parse.
+
+The code needs the worker image and the controller of this change together.
+This changes no configuration: the execution configuration, its digest and
+every compiled workload are unchanged.
+
 #### Telling a time-out from a step-budget stop
 
 Exit 25 is a step-budget stop. Exit 26 is a time-out, or a step-budget stop
@@ -1246,12 +1304,13 @@ changed nothing net, which stops as `repair-no-change`.
 | `prepared-input` | `capture-prepared-input` | A prepared input did not decode: the original source, the assignment, the repair's starting tree or its review items. An assignment refused only because its expiry or its external review round's deadline passed is `claim-lapsed` (or `timeout`/`canceled` when the capture's context ended first), never `prepared-input`. | `stopped-safely` |
 | `lifecycle` | `capture-lifecycle` | The lifecycle could not capture at all: a concurrent capture held it, or it had already stopped or captured. The claim is not stopped again. | `stopped-safely` |
 | `internal` | `capture-internal` | The capture panicked. | `stopped-safely` |
+| `format-failed` | `capture-format-failed` | The manifest's formatter (the [format step](project-manifest-installation.md)) exited nonzero on the exported candidate, typically because it cannot parse a changed file (issue #1831, migration 0106). A formatter timeout or an invalid runner result is not this refusal: the candidate is captured unformatted, as before. | `failed` |
 
 Like `uncertain` before it, every reason is terminal for the attempt. It
 grants no candidate, retry, claim renewal or release, and only the claim
 holder can write it. The reasons that refuse the exported work itself
 (`export-size`, `external-review-declaration`, `external-review-scope`,
-`delta-build`) show in the flow console as a `failed` execution, and in
+`delta-build`, `format-failed`) show in the flow console as a `failed` execution, and in
 `/api/factory` as category `generation-refused` (a safe stop is
 `generation-stopped`). A retry of the same work would be
 refused again. Every other reason is a safe stop. Of the safe stops, the

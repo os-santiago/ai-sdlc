@@ -150,6 +150,13 @@ func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte,
 	if l.format != nil {
 		if manifest, ok := project.Bound(assignment.Repository, l.prepared.projectSHA256); ok {
 			formatted, evidence := l.format.apply(manifest, source, result)
+			if evidence.Outcome == candidateformat.Failed && evidence.Reason == candidateformat.ReasonExit {
+				// The formatter exited nonzero on this exact tree (issue
+				// #1831): it refused a file, typically one it cannot
+				// parse. The candidate is not handed to verification
+				// unformatted and unnoticed; the refusal names it.
+				return refuse(candidate.RefusalFormatFailed)
+			}
 			if assignment.Repair != nil && evidence.Outcome == candidateformat.Applied && evidence.OutputTreeSHA256 == assignment.Repair.Reference.ParentTreeSHA256 {
 				// A repair whose only difference from the rejected
 				// candidate was formatting addressed nothing.

@@ -93,6 +93,23 @@ const NoChangeExitCode = 10
 // repair-no-change (repair.NoChangeStage).
 const GenerationNoChangeStage = "generation-no-change"
 
+// SyntaxInvalidExitCode is the executor launcher's exit code for a
+// generation whose final candidate holds a changed file that does not parse
+// (issue #1831): a Python, Go, JSON or YAML file the language's reference
+// parser refuses, which the base version of that file did not (the syntax
+// gate, executor syntax_check.go). The launcher feeds the parser's file, line
+// and message back to the same generation while its budgets allow; this code
+// is what remains. It is the launcher's own code, outside SCC's documented
+// codes and apart from every exported code: the workspace is never exported,
+// captured or verified, so a syntax error spends no verification attempt and
+// no verification repair.
+const SyntaxInvalidExitCode = 29
+
+// GenerationSyntaxStage is the enumerated stop of a generation that exited
+// with SyntaxInvalidExitCode. The worker log, its metric and the flow console
+// name it, with the first unparseable file and its line.
+const GenerationSyntaxStage = "generation-syntax"
+
 // GenerationEndedStepBudget is the bounded marker a captured candidate carries
 // when its generation ended on the step budget. It is evaluation data only:
 // verification, review, publication and merge never read it, and it grants

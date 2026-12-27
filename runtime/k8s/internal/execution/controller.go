@@ -57,6 +57,11 @@ const RepairNoChangeStage = repair.NoChangeStage
 // initial generation that exited without proposing a change.
 const GenerationNoChangeStage = candidate.GenerationNoChangeStage
 
+// GenerationSyntaxStage is candidate.GenerationSyntaxStage, the stop of a
+// generation whose candidate still held an unparseable changed file
+// (candidate.SyntaxInvalidExitCode, issue #1831).
+const GenerationSyntaxStage = candidate.GenerationSyntaxStage
+
 func (e workerFailure) Error() string {
 	if e.stage != "" {
 		return "execution controller stopped: " + e.stage
@@ -77,6 +82,11 @@ func (e workerFailure) Unwrap() error {
 // other exit the generic worker-exit stage (""). Only the signed
 // assignment's attempt and repair references are read.
 func workerExitStage(assignment []byte, code int32) string {
+	if code == candidate.SyntaxInvalidExitCode {
+		// The launcher's syntax gate refused the candidate (issue #1831),
+		// for any generation: initial, repair or external review repair.
+		return GenerationSyntaxStage
+	}
 	if code != candidate.NoChangeExitCode {
 		return ""
 	}
@@ -152,6 +162,28 @@ func NoChangeDiagnostic(err error) (cause, counts string, ok bool) {
 		return "", "", false
 	}
 	return failed.noChange.Cause, counts, true
+}
+
+// GenerationSyntaxDiagnostic returns the location of the first unparseable
+// changed file of a generation-syntax stop (issue #1831): a clean repository
+// path and its line (0 when the parser named none), from the launcher's
+// untrusted termination record. ok is false for every other stop and for a
+// stop whose record carried none.
+func GenerationSyntaxDiagnostic(err error) (path string, line int, ok bool) {
+	var failed workerFailure
+	if !errors.As(err, &failed) || failed.stage != GenerationSyntaxStage || failed.scc.SyntaxPath == "" ||
+		!executor.ValidSyntaxLocation(failed.scc.SyntaxPath, failed.scc.SyntaxLine) {
+		return "", 0, false
+	}
+	return failed.scc.SyntaxPath, failed.scc.SyntaxLine, true
+}
+
+// GenerationSyntaxStopForTest is a generation-syntax stop whose termination
+// record names path and line, for other packages' tests (the worker's log
+// line); it grants and decides nothing.
+func GenerationSyntaxStopForTest(path string, line int) error {
+	return workerFailure{code: candidate.SyntaxInvalidExitCode, recorded: true, stage: GenerationSyntaxStage,
+		scc: executor.SCCTermination{Label: "exit:0", SyntaxPath: path, SyntaxLine: line}}
 }
 
 // NoChangeStopForTest is a generation-no-change stop carrying diagnostic,
@@ -250,7 +282,7 @@ func DiagnosticStage(err error) string {
 		}
 	}
 	switch stopped.Stage {
-	case "source-preflight-authority", "source-preflight-snapshot-stale", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, GenerationNoChangeStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
+	case "source-preflight-authority", "source-preflight-snapshot-stale", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, GenerationNoChangeStage, GenerationSyntaxStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
 		return stopped.Stage
 	}
 	if strings.HasPrefix(stopped.Stage, "model-") {
@@ -624,7 +656,14 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		// A worker the controller stopped after a failed model call keeps
 		// that call's stop with the observation (issue #1634), so the stop
 		// comment and the flow console can name the model provider.
-		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange, modelStopOf(modelStop))
+		// A syntax-invalid exit (issue #1831) keeps the location of its
+		// first unparseable file, from the launcher's termination record,
+		// with the observation: diagnostic only, like the no-change cause.
+		var syntax *store.SyntaxLocation
+		if observed && code == candidate.SyntaxInvalidExitCode && scc.SyntaxPath != "" {
+			syntax = &store.SyntaxLocation{Path: scc.SyntaxPath, Line: scc.SyntaxLine}
+		}
+		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange, modelStopOf(modelStop), syntax)
 		// The engine self-report (issue #1670) of a worker whose exit was
 		// observed and that is not exported: an exported one is recorded
 		// with its export below. Evaluation data only, before the stop.

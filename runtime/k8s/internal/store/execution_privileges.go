@@ -13,7 +13,7 @@ var executionPrivileges = []string{
 	`GRANT SELECT ON external_repair_executions,external_repair_model_budgets TO aisdlc_worker`,
 	`GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON external_repair_model_budgets TO aisdlc_worker`,
 	`GRANT SELECT ON execution_failures TO aisdlc_worker`,
-	`GRANT INSERT(request_id,pod_uid,container_id,exit_code,no_change_cause,no_change_counts,model_stop) ON execution_failures TO aisdlc_worker`,
+	`GRANT INSERT(request_id,pod_uid,container_id,exit_code,no_change_cause,no_change_counts,model_stop,syntax_path,syntax_line) ON execution_failures TO aisdlc_worker`,
 	// Engine self-reported metrics (0094, issue #1670): insert-only, one row
 	// per attempt; read back by the worker only for its own idempotence.
 	`GRANT SELECT ON execution_engine_metrics TO aisdlc_worker`,
