@@ -75,7 +75,18 @@ to attach and to reproduce from.
 ## The validation gate
 
 Build a cluster from the candidate revision and record the outcome as
-validation evidence:
+validation evidence.
+
+0. **Preflight**, before upgrading (or installing) the validation cluster:
+   confirm that the validation model path is reachable from the host and
+   from the cluster. The host must resolve the model's name, and the
+   installer's model probe must pass. If the path needs an interactive
+   operator VPN, the release waits for the operator. Never use
+   `--skip-model-probe` to work around an unreachable model in a validation
+   run: the flow would then fail on the same path, and the evidence would
+   describe the network, not the candidate. A validation model path that
+   needs no interactive VPN keeps the daily cadence independent of the
+   operator.
 
 1. **Install or upgrade** from that revision: a fresh `./install.sh openshift up`
    (or `local` on kind), or an upgrade with `up` over the previous release.
