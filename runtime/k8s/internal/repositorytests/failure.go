@@ -91,10 +91,16 @@ var (
 	compilerCap = regexp.MustCompile(`too many errors|only showing the first`)
 	// Python test-collection errors (issue #1832): standard traceback File
 	// frames, pytest short traceback frames, and SyntaxError/ImportError lines.
-	pyFileLine   = regexp.MustCompile(`^(?:E\s+)?\s*File "([^"]+\.py)", line ([0-9]{1,8})\b`)
-	pyShortFrame = regexp.MustCompile(`^(\S+\.py):([0-9]{1,8}):(?:\s|$)`)
-	pySyntaxErr  = regexp.MustCompile(`^(?:E\s+)?(?:SyntaxError|IndentationError|TabError):\s*(.*)$`)
-	pyImportErr  = regexp.MustCompile(`^(?:E\s+)?(?:ImportError|ModuleNotFoundError):\s*(.*)$`)
+	pyFileLine            = regexp.MustCompile(`^(?:E\s+)?\s*File "([^"]+\.py)", line ([0-9]{1,8})\b`)
+	pyShortFrame          = regexp.MustCompile(`^(\S+\.py):([0-9]{1,8}):(?:\s|$)`)
+	pyUnittestDiscovery   = regexp.MustCompile(`^ImportError:\s*Failed to import test module:\s*`)
+	pySyntaxErr           = regexp.MustCompile(`^(?:E\s+)?(?:SyntaxError|IndentationError|TabError):\s*(.*)$`)
+	pyImportErr           = regexp.MustCompile(`^(?:E\s+)?(?:ImportError|ModuleNotFoundError):\s*(.*)$`)
+	pyOtherErr            = regexp.MustCompile(`^(?:E\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception)(?::.*)?$`)
+	pyPytestFailures      = regexp.MustCompile(`^=+ FAILURES =+$`)
+	pyPytestFailed        = regexp.MustCompile(`^FAILED\s+\S+::`)
+	pyUnittestErrorHeader = regexp.MustCompile(`^(?:ERROR|FAIL):\s+`)
+	pyUnittestVerbosePass = regexp.MustCompile(`\s+\.\.\.\s+ok$`)
 )
 
 // MissingDependencyMarkers are the output phrases of an offline resolution
@@ -329,6 +335,23 @@ func isVenvPath(rel string) bool {
 // pythonCollectionLine tracks Python traceback frames and SyntaxError /
 // ImportError lines for Run.CollectionError (issue #1832) and FailureSummary.
 func (f *failureCollector) pythonCollectionLine(text string, cut bool) {
+	// Runtime test execution markers mean collection already succeeded (or
+	// tests ran alongside errors); mark collection evidence incomplete so a
+	// runtime ImportError/SyntaxError never overrides an infrastructure stop.
+	if pyPytestFailures.MatchString(text) || pyPytestFailed.MatchString(text) ||
+		pyUnittestVerbosePass.MatchString(text) ||
+		(pyUnittestErrorHeader.MatchString(text) && !strings.Contains(text, "unittest.loader._FailedTest")) {
+		if f.locate {
+			f.collectionTruncated = true
+		}
+		return
+	}
+	// unittest.loader._FailedTest prints a wrapper ImportError line before
+	// the real traceback; ignore the wrapper so the inner SyntaxError or
+	// ImportError and its frame are captured cleanly.
+	if pyUnittestDiscovery.MatchString(text) {
+		return
+	}
 	if m := pyFileLine.FindStringSubmatch(text); m != nil {
 		name, inside := f.relative(m[1])
 		if inside && isVenvPath(name) {
@@ -353,6 +376,13 @@ func (f *failureCollector) pythonCollectionLine(text string, cut bool) {
 	} else if m := pyImportErr.FindStringSubmatch(text); m != nil {
 		kind, msg = CollectionErrorImport, m[1]
 	} else {
+		// Any other Python exception closing a traceback means collection had
+		// an error outside SyntaxError/ImportError (possibly in an untouched
+		// file), so fail closed by marking collection evidence truncated.
+		if f.locate && f.hasPyFrame && pyOtherErr.MatchString(text) {
+			f.collectionTruncated = true
+			f.lastPyFile, f.lastPyLine, f.lastPyInside, f.hasPyFrame = "", 0, false, false
+		}
 		return
 	}
 	if f.locate {

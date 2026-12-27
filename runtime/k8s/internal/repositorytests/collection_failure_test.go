@@ -398,6 +398,76 @@ E   ImportError: cannot import name 'x'`,
 	}
 }
 
+func TestRunnerPythonCollectionErrorEdgeCases(t *testing.T) {
+	cases := map[string]struct {
+		output    string
+		wantKind  string
+		wantFiles []string
+		wantTrunc bool
+	}{
+		"unittest-discovery-syntax-error": {
+			output: "ERROR: test_app (unittest.loader._FailedTest.test_app)\n" +
+				"----------------------------------------------------------------------\n" +
+				"ImportError: Failed to import test module: test_app\n" +
+				"Traceback (most recent call last):\n" +
+				"  File \"/usr/lib/python3.12/unittest/loader.py\", line 394, in _find_test_path\n" +
+				"    module = self._get_module_from_name(name)\n" +
+				"  File \"WORKSPACE/src/app.py\", line 3, in <module>\n" +
+				"    def broken(\n" +
+				"SyntaxError: '(' was never closed\n" +
+				"Ran 1 test in 0.000s\n" +
+				"FAILED (errors=1)\n",
+			wantKind:  CollectionErrorSyntax,
+			wantFiles: []string{"src/app.py"},
+			wantTrunc: false,
+		},
+		"unittest-runtime-import-error-marked-truncated": {
+			output: "ERROR: test_runs (tests.test_app.AppTest)\n" +
+				"----------------------------------------------------------------------\n" +
+				"Traceback (most recent call last):\n" +
+				"  File \"WORKSPACE/tests/test_app.py\", line 10, in test_runs\n" +
+				"    import missing_runtime_dep\n" +
+				"ModuleNotFoundError: No module named 'missing_runtime_dep'\n" +
+				"Ran 1 test in 0.001s\n" +
+				"FAILED (errors=1)\n",
+			wantKind:  CollectionErrorImport,
+			wantFiles: []string{"tests/test_app.py"},
+			wantTrunc: true,
+		},
+		"pytest-syntax-error-plus-runtime-error-in-unchanged-file": {
+			output: "____ ERROR collecting tests/test_app.py ____\n" +
+				"  File \"WORKSPACE/src/app.py\", line 4\n" +
+				"    def broken(\n" +
+				"SyntaxError: '(' was never closed\n" +
+				"____ ERROR collecting tests/test_other.py ____\n" +
+				"  File \"WORKSPACE/src/unchanged.py\", line 12, in <module>\n" +
+				"    raise RuntimeError('bad env')\n" +
+				"RuntimeError: bad env\n",
+			wantKind:  CollectionErrorSyntax,
+			wantFiles: []string{"src/app.py"},
+			wantTrunc: true,
+		},
+	}
+
+	for name, tc := range cases {
+		r, ws := runner(t, []string{"/bin/sh", "-c", "exit 1"}, "")
+		script := "cat <<'EOF'\n" + strings.ReplaceAll(tc.output, "WORKSPACE", filepath.Clean(ws)) + "\nEOF\nexit 1"
+		r.Verification.Command = []string{"/bin/sh", "-c", script}
+		r.Locate = true
+		r.Summarize = true
+		got, err := r.Run(context.Background())
+		if err != nil {
+			t.Fatalf("%s: Run error %v", name, err)
+		}
+		if got.CollectionError == nil {
+			t.Fatalf("%s: expected CollectionError, got nil", name)
+		}
+		if got.CollectionError.Kind != tc.wantKind || got.CollectionError.Truncated != tc.wantTrunc || !reflect.DeepEqual(got.CollectionError.Files, tc.wantFiles) {
+			t.Fatalf("%s: got %+v, want kind=%q files=%v trunc=%v", name, got.CollectionError, tc.wantKind, tc.wantFiles, tc.wantTrunc)
+		}
+	}
+}
+
 func TestRunnerExtractsTimeoutProgress(t *testing.T) {
 	script := `printf 'tests/test_a.py .... [ 12%%]\ntests/test_b.py ..... [ 49%%]\n'; sleep 60`
 	r, _ := runner(t, []string{"/bin/sh", "-c", script}, "")
