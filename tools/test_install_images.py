@@ -831,7 +831,12 @@ class SignatureVerificationTests(unittest.TestCase):
         self.assertEqual(len(installs), 1)
         self.assertEqual(len(sbom), 1)
         self.assertLess(installs[0], sbom[0])
-        self.assertNotIn('if:', steps[installs[0]])
+        # The install runs under the scan's own condition (tools/check_syft_pins.py
+        # requires the two to be identical), so pull requests skip the download.
+        condition = "        if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+        self.assertIn(condition, steps[installs[0]])
+        self.assertIn(condition, steps[sbom[0]])
+        self.assertIn('timeout-minutes: 7\n', steps[installs[0]])
         self.assertEqual(steps[sbom[0]].count('syft scan "$IMAGE" -o "cyclonedx-json=$SBOM"'), 2)
         self.assertNotIn('continue-on-error', steps[sbom[0]])
         self.assertIn('set -euo pipefail', steps[sbom[0]])

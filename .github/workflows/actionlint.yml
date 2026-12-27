@@ -36,8 +36,18 @@ jobs:
         run: |
           python3 tools/check_apt_retries.py
           python3 -m unittest discover -s tools -p test_check_apt_retries.py -v
+      # check_syft_pins.py parses workflows with PyYAML and fails closed without
+      # it. The venv (hash-pinned PyYAML, the chart tests' requirement file) is
+      # first on PATH for the rest of the job, like chart.yml's; it only adds
+      # PyYAML to the same interpreter.
+      - name: Install PyYAML for the Syft pin check (issue #1824)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/syft-lint"
+          "$RUNNER_TEMP/syft-lint/bin/pip" install --require-hashes --only-binary :all: --no-deps -r tools/chart-test-requirements.txt
+          echo "$RUNNER_TEMP/syft-lint/bin" >> "$GITHUB_PATH"
       - name: Check that CI installs Syft only from its checksum pin (issue #1824)
         run: |
+          python3 -c 'import yaml'
           python3 tools/check_syft_pins.py
           python3 -m unittest discover -s tools -p test_check_syft_pins.py -v
           python3 -m unittest discover -s tools -p test_ci_install_syft.py -v

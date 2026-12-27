@@ -152,9 +152,13 @@ jobs:
       # Syft comes from a checksum-pinned release asset, with a bounded retry of
       # transient download failures (403, 429, 5xx, connection errors), instead
       # of sbom-action's run-time installer script (issue #1824; the pin lives
-      # in tools/ci_install_syft.py). It is installed on every run, pull
-      # requests included, so a pull request exercises the same install.
+      # in tools/ci_install_syft.py). It is installed under the scan's own
+      # condition, so pull requests do not download it 16 times; the sbom
+      # workflow runs the same installer on every pull request.
+      # tools/check_syft_pins.py requires the two if: values to be identical.
       - name: Install the checksum-pinned Syft
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        timeout-minutes: 7
         run: python3 tools/ci_install_syft.py
       # Syft pulls the pushed digest from Quay, which can fail transiently
       # (issue #897), so the scan gets exactly one retry after a pause.

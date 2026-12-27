@@ -18,6 +18,7 @@ jobs:
       # Checksum-pinned Syft with a bounded retry of transient download
       # failures (issue #1824); the pin lives in tools/ci_install_syft.py.
       - name: Install the checksum-pinned Syft
+        timeout-minutes: 7  # above the installer's 240 s deadline plus socket timeouts
         run: python3 tools/ci_install_syft.py
       - name: Generate CycloneDX SBOM of the current Go runtime
         env:

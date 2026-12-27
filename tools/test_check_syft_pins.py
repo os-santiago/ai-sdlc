@@ -62,6 +62,20 @@ class RepositoryTests(unittest.TestCase):
             self.assertIn('syft scan ', text, name)
             self.assertNotIn('anchore/sbom-action', text, name)
 
+    def test_ci_runs_the_check_with_hash_pinned_pyyaml(self):
+        import yaml
+        steps = yaml.safe_load((lint.ROOT / '.github/workflows/actionlint.yml').read_text())['jobs']['lint']['steps']
+        runs = [str(step.get('run', '')) for step in steps]
+        install = next(i for i, run in enumerate(runs) if 'syft-lint/bin/pip' in run)
+        check = next(i for i, run in enumerate(runs) if 'python3 tools/check_syft_pins.py' in run)
+        self.assertLess(install, check)
+        self.assertIn('install --require-hashes --only-binary :all: --no-deps -r tools/chart-test-requirements.txt',
+                      runs[install])
+        self.assertIn('echo "$RUNNER_TEMP/syft-lint/bin" >> "$GITHUB_PATH"', runs[install])
+        self.assertTrue(runs[check].startswith("python3 -c 'import yaml'\n"))
+        requirements = (lint.ROOT / 'tools/chart-test-requirements.txt').read_text()
+        self.assertRegex(requirements, r'PyYAML==\d+\.\d+\.\d+ \\\n\s+--hash=sha256:[0-9a-f]{64}')
+
     def test_main_reports_and_exits_one_on_a_finding(self):
         with tempfile.TemporaryDirectory() as root:
             (Path(root) / '.github/workflows').mkdir(parents=True)
@@ -81,7 +95,7 @@ class ActionAndDownloadTests(Fixture):
                      'anchore/sbom-action/download-syft@fffec3d851af758d56fee099cf3fbf8aa8779843',
                      '"anchore/sbom-action@v0"', "'Anchore/SBOM-Action@v0'", 'someone/setup-syft@v1',
                      'docker://anchore/syft:v1.54.0'):
-            for prefix in ('      - uses: ', '      -   uses:   ', '        uses: '):
+            for prefix in ('      - uses: ', '      -   uses:   '):
                 with self.subTest(uses=uses, prefix=prefix):
                     self.assertFinding(workflow([prefix + uses + '\n']), 'fetches Syft at run time')
 
@@ -124,42 +138,87 @@ class ActionAndDownloadTests(Fixture):
 class InstallOrderTests(Fixture):
     def test_install_then_scan_passes(self):
         self.assertClean(workflow([INSTALL, SCAN]))
-        self.assertClean(workflow(['      - name: Install\n        run: python3 tools/ci_install_syft.py\n',
+        self.assertClean(workflow(['      - name: Install\n        timeout-minutes: 7\n        id: install\n'
+                                   '        run: python3 tools/ci_install_syft.py\n',
                                    '      - name: Scan\n        env:\n          SYFT_CHECK_FOR_APP_UPDATE: "false"\n'
                                    '        run: |\n          set -euo pipefail\n          syft scan "$IMAGE"\n']))
 
     def test_a_scan_without_an_install_is_refused(self):
         for scan in (SCAN, '      - run: $RUNNER_TEMP/bin/syft version\n', '      - run: SYFT=1 Syft version\n',
                      '      - run: |\n          if true; then\n            syft scan .\n          fi\n',
-                     '      - run: sudo syft scan /\n', '      - run: echo ok; syft version\n'):
+                     '      - run: sudo syft scan /\n', '      - run: echo ok; syft version\n',
+                     '      - run: \'"$RUNNER_TEMP/bin/syft" version\'\n'):
             with self.subTest(scan=scan):
-                self.assertFinding(workflow([scan]), 'runs syft without an earlier unconditional step')
+                self.assertFinding(workflow([scan]), 'runs syft without an earlier credited step')
 
     def test_a_scan_before_the_install_or_in_another_job_is_refused(self):
         self.assertFinding(workflow([SCAN, INSTALL]), 'runs syft without')
         other_job = workflow([INSTALL]) + '  other:\n    runs-on: ubuntu-latest\n    steps:\n' + SCAN
-        found = self.assertFinding(other_job, 'job other runs syft without')
+        found = self.assertFinding(other_job, 'job other step 1 runs syft without')
         self.assertEqual(len(found), 1)
 
     def test_a_scan_in_the_install_step_is_refused(self):
-        self.assertFinding(workflow(['      - run: |\n          python3 tools/ci_install_syft.py\n'
-                                     '          syft version\n']), 'GITHUB_PATH reaches later steps only')
-        # Positive twin: an earlier install already put syft on PATH.
-        self.assertClean(workflow([INSTALL, '      - run: |\n          python3 tools/ci_install_syft.py\n'
-                                   '          syft version\n']))
+        both = '      - run: |\n          python3 tools/ci_install_syft.py\n          syft version\n'
+        found = self.findings(workflow([both]))
+        self.assertTrue(any('must run exactly' in f[2] for f in found), found)
+        self.assertTrue(any('runs syft without' in f[2] for f in found), found)
+        # Positive twin: the use in its own later step.
+        self.assertClean(workflow([INSTALL, '      - run: syft version\n']))
 
-    def test_a_conditional_or_soft_failing_install_covers_nothing(self):
-        for flag in ("        if: github.event_name == 'push'\n", '        continue-on-error: true\n'):
-            with self.subTest(flag=flag):
-                text = workflow(['      - name: Install\n' + flag + '        run: python3 tools/ci_install_syft.py\n',
-                                 SCAN])
-                found = self.findings(text)
-                self.assertTrue(any('must run unconditionally' in f[2] for f in found), found)
+    def test_a_soft_failing_install_is_not_credited(self):
+        soft = {
+            'continue-on-error': '      - continue-on-error: true\n        run: python3 tools/ci_install_syft.py\n',
+            'pipe': '      - run: python3 tools/ci_install_syft.py | tee install.log\n',
+            'set +e': '      - run: |\n          set +e\n          python3 tools/ci_install_syft.py\n',
+            'trailing command': '      - run: python3 tools/ci_install_syft.py; true\n',
+            'or-true': '      - run: python3 tools/ci_install_syft.py || true\n',
+            'env GITHUB_PATH': ('      - env:\n          GITHUB_PATH: /dev/null\n'
+                                + INSTALL.replace('      - ', '        ')),
+            'step working-directory': '      - working-directory: runtime\n' + INSTALL.replace('      - ', '        '),
+            'step shell pwsh': '      - shell: pwsh\n        run: python3 tools/ci_install_syft.py\n',
+            'unstable if always()': "      - if: always()\n        run: python3 tools/ci_install_syft.py\n",
+        }
+        for name, step in soft.items():
+            with self.subTest(name=name):
+                found = self.findings(workflow([step, SCAN]))
                 self.assertTrue(any('runs syft without' in f[2] for f in found), found)
+                self.assertTrue(any('not credited' in f[2] or 'must run exactly' in f[2] for f in found), found)
 
-    def test_a_non_posix_shell_install_covers_nothing(self):
-        text = workflow(['      - shell: pwsh\n        run: python3 tools/ci_install_syft.py\n', SCAN])
-        self.assertFinding(text, 'non-POSIX shell')
+    def test_inherited_defaults_and_env_are_not_credited(self):
+        base = workflow([INSTALL, SCAN])
+        variants = {
+            'job working-directory': base.replace('    runs-on: ubuntu-latest\n',
+                                                  '    runs-on: ubuntu-latest\n    defaults:\n      run:\n'
+                                                  '        working-directory: runtime\n', 1),
+            'workflow shell': base.replace('jobs:\n', 'defaults:\n  run:\n    shell: pwsh\njobs:\n', 1),
+            'workflow env PYTHONPATH': base.replace('jobs:\n', 'env:\n  PYTHONPATH: /tmp/x\njobs:\n', 1),
+            'job env BASH_ENV': base.replace('    runs-on: ubuntu-latest\n',
+                                             '    runs-on: ubuntu-latest\n    env:\n      BASH_ENV: /tmp/x\n', 1),
+        }
+        for name, text in variants.items():
+            with self.subTest(name=name):
+                self.assertFinding(text, 'not credited')
+        # Positive twin: a harmless job env and a bash default shell.
+        self.assertClean(base.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    env:\n'
+                                      '      TZ: UTC\n    defaults:\n      run:\n        shell: bash\n', 1))
+
+    def test_an_identical_stable_if_is_credited(self):
+        condition = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        install = '      - if: %s\n        run: python3 tools/ci_install_syft.py\n'
+        scan = '      - if: %s\n        run: syft scan "$IMAGE"\n'
+        self.assertClean(workflow([install % condition, scan % condition]))
+        self.assertClean(workflow([install % ('${{ %s }}' % condition), scan % ("  %s " % condition)]))
+        self.assertClean(workflow([install % "matrix.component == 'x' && startsWith(github.ref, 'refs/tags/')",
+                                   scan % "matrix.component == 'x' && startsWith(github.ref, 'refs/tags/')"]))
+        # A different condition, or no condition on the scan, is not covered.
+        self.assertFinding(workflow([install % condition, scan % "github.event_name == 'push'"]), 'runs syft without')
+        self.assertFinding(workflow([install % condition, SCAN]), 'runs syft without')
+        # Identical but unstable conditions are not credited.
+        for unstable in ('always()', 'failure()', "steps.build.outcome == 'success'", "env.DO == '1'",
+                         "hashFiles('x') != ''", 'cancelled() || true', "job.status == 'success'",
+                         "success() && github.ref == x"):
+            with self.subTest(unstable=unstable):
+                self.assertFinding(workflow([install % unstable, scan % unstable]), 'not credited')
 
     def test_text_that_only_mentions_the_installer_covers_nothing(self):
         for fake in ('      - run: echo python3 tools/ci_install_syft.py\n',
@@ -172,28 +231,194 @@ class InstallOrderTests(Fixture):
             with self.subTest(fake=fake):
                 self.assertFinding(workflow([fake, SCAN]), 'runs syft without')
 
-    def test_comments_and_names_are_not_uses_but_undecodable_nodes_fail_closed(self):
+    def test_comments_and_names_are_not_uses(self):
         self.assertClean(workflow(['      - name: Explain Syft\n        run: |\n          # syft runs later\n'
                                    '          true\n']))
         self.assertClean(workflow(['      - env:\n          SYFT_CHECK_FOR_APP_UPDATE: "false"\n        run: true\n']))
-        self.assertFinding(workflow(['      - run: [syft, version]\n']), 'cannot read')
-        self.assertFinding(workflow(['      - run: "syft version\n']), 'cannot read')
+        self.assertClean(workflow(['      # syft is installed below\n', INSTALL]))
+
+    def test_mentions_outside_a_name_or_run_fail_closed(self):
+        for step in ('      - run: [syft, version]\n',
+                     '      - env:\n          CMD: syft scan .\n        run: $CMD\n',
+                     '      - uses: actions/github-script@v7\n        with:\n          script: exec("syft version")\n',
+                     "      - if: contains('syft', 'x')\n        run: true\n",
+                     '      - run: true\n        syft: 1\n'):
+            with self.subTest(step=step):
+                self.assertFinding(workflow([step]), 'cannot verify')
+
+    def test_unreadable_files_are_named_findings(self):
+        self.assertFinding(workflow(['      - run: "syft version\n']), 'not readable YAML')
+        self.assertFinding(workflow([INSTALL, '      - run: true\n        run: syft version\n']), 'duplicate key')
+        self.write('.github/workflows/bin.yml', 'x')
+        (self.root / '.github/workflows/bin.yml').write_bytes(b'jobs:\n  a: \xff\xfe syft\n')
+        self.assertTrue(any(f[0] == '.github/workflows/bin.yml' and 'not UTF-8' in f[2] for f in self.findings()))
+        (self.root / '.github/workflows/bin.yml').unlink()
+        self.write('tools/run.sh', 'x')
+        (self.root / 'tools/run.sh').write_bytes(b'\xff curl get.anchore.io\n')
+        self.assertTrue(any(f[0] == 'tools/run.sh' and 'not UTF-8' in f[2] for f in self.findings()))
+        self.assertFinding('- just a list mentioning syft\n', 'not a workflow or action mapping')
 
     def test_the_installer_path_itself_is_not_a_use(self):
         self.assertClean(workflow([INSTALL]))
 
     def test_composite_actions_are_checked(self):
-        action = 'runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: syft version\n'
-        self.assertFinding(action, 'job composite runs syft without', relative='.github/actions/a/action.yml')
-        action = ('runs:\n  using: composite\n  steps:\n'
-                  '    - shell: bash\n      run: python3 tools/ci_install_syft.py\n'
-                  '    - shell: bash\n      run: syft version\n')
-        self.assertClean(action, relative='.github/actions/a/action.yml')
+        for name in ('action.yml', 'action.yaml'):
+            with self.subTest(name=name):
+                relative = '.github/actions/a/' + name
+                action = 'runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: syft version\n'
+                self.assertFinding(action, 'composite action step 1 runs syft without', relative=relative)
+                action = ('runs:\n  using: composite\n  steps:\n'
+                          '    - shell: bash\n      run: python3 tools/ci_install_syft.py\n'
+                          '    - shell: bash\n      run: syft version\n')
+                self.assertClean(action, relative=relative)
+                # A composite step needs its shell: without one it is not credited.
+                self.assertFinding(action.replace('    - shell: bash\n      run: python3', '    - run: python3'),
+                                   'not credited', relative=relative)
+                (self.root / relative).unlink()
 
-    def test_misindented_jobs_that_mention_syft_are_reported(self):
+    def test_local_actions_are_followed_wherever_they_live(self):
+        self.write('ci/sbom/action.yml', 'runs:\n  using: composite\n  steps:\n    - shell: bash\n'
+                                         '      run: syft scan .\n')
+        self.assertFinding(workflow(['      - uses: ./ci/sbom\n']), 'composite action step 1 runs syft without')
+        found = self.findings(workflow(['      - uses: ./ci/sbom\n']))
+        self.assertTrue(any(f[0] == 'ci/sbom/action.yml' for f in found), found)
+        self.assertFinding(workflow(['      - uses: ./ci/missing\n']), 'local action ./ci/missing has no action.yml')
+        self.assertFinding(workflow(['      - uses: ./../outside\n']), 'has no action.yml in the repository')
+        # Positive twin: the same action with its own credited install.
+        self.write('ci/sbom/action.yml', 'runs:\n  using: composite\n  steps:\n'
+                                         '    - shell: bash\n      run: python3 tools/ci_install_syft.py\n'
+                                         '    - shell: bash\n      run: syft scan .\n')
+        self.assertClean(workflow(['      - uses: ./ci/sbom\n']))
+
+    def test_jobs_at_any_indentation_are_read(self):
         text = 'on: push\njobs:\n    sbom:\n      runs-on: ubuntu-latest\n      steps:\n        - run: syft version\n'
-        self.assertFinding(text, 'no jobs found under jobs:')
-        self.assertClean(text.replace('syft version', 'true'))
+        self.assertFinding(text, 'runs syft without')
+        self.assertClean(text.replace('        - run: syft', '        - run: python3 tools/ci_install_syft.py\n'
+                                      '        - run: syft'))
+
+    def test_yaml_forms_that_bypassed_the_line_reader_are_caught(self):
+        # Audit round 1, P2-3: each passed with rc=0 before PyYAML.
+        bypasses = {
+            'folded uses': workflow(['      - uses: >-\n          anchore/sbom-action@fffec3d851af758d56fee099cf3f'
+                                     'bf8aa8779843\n']),
+            'quoted uses key': workflow(['      - "uses": anchore/sbom-action@v0\n']),
+            'flow step': workflow(['      - {uses: anchore/sbom-action@v0, with: {path: .}}\n']),
+            'flow jobs': 'on: push\njobs: {sbom: {runs-on: ubuntu-latest, steps: [{run: syft scan .}]}}\n',
+            'quoted jobs key': 'on: push\n"jobs":\n  sbom:\n    runs-on: x\n    steps:\n      - run: syft scan .\n',
+        }
+        for name, text in bypasses.items():
+            with self.subTest(name=name):
+                found = self.findings(text)
+                self.assertTrue(found, name)
+                self.assertTrue(any('fetches Syft' in f[2] or 'runs syft without' in f[2] for f in found), found)
+
+    def test_a_finding_names_the_line(self):
+        found = self.findings(workflow(['      - run: true\n', SCAN]))
+        self.assertEqual([f[1] for f in found], [9])
+        found = self.findings(workflow(['      - name: x\n        uses: >-\n          anchore/sbom-action@v0\n']))
+        self.assertEqual([f[1] for f in found], [9])
+
+    def test_missing_pyyaml_fails_closed(self):
+        self.write('.github/workflows/w.yml', workflow([INSTALL, SCAN]))
+        with mock.patch.object(lint, 'yaml', None):
+            found = lint.check(self.root)
+        self.assertTrue(any('PyYAML is not installed' in f[2] for f in found), found)
+
+
+class TextRuleTests(Fixture):
+    def test_spelled_differently_downloads_are_refused(self):
+        for relative, text in (
+                ('tools/fetch.sh', 'curl -fsSLO "https://example/syft_${V}_linux_amd64.tar.gz"\n'),
+                ('tools/fetch.sh', 'curl -fsSL "https://github.com/$O/syft/releases/download/v1/x"\n'),
+                ('Makefile', 'tools:\n\tbrew install syft\n'),
+                ('build/tools.mk', 'x:\n\tsudo apt-get install -y syft\n'),
+                ('scripts/ci.mk', 'x:\n\tgo install github.com/anchore/syft/cmd/syft@latest\n'),
+                ('tools/get_syft.py', 'import requests\nrequests.get(f"https://github.com/{owner}/syft/releases/x")\n'),
+                ('tools/sub/get.py', 'urllib.request.urlopen("https://h/syft_1.0.0_linux_amd64.tar.gz")\n'),
+                ('deep/dir/setup.sh', 'curl https://get.anchore.io/syft | sh\n'),
+                ('tools/pin.py', "SYFT_VERSION = '1.58.0'\n"),
+                ('tools/pin2.py', "    SYFT_BINARY_SHA256 = 'abc'\n")):
+            with self.subTest(relative=relative, text=text):
+                found = self.findings(text, relative)
+                self.assertTrue(any(f[0] == relative for f in found), found)
+                (self.root / relative).unlink()
+
+    def test_text_rule_positive_twins(self):
+        self.assertClean('# Syft inventories the image (see docs)\nsyft_report=out.json\n', 'tools/notes.sh')
+        self.assertClean("SBOM_PATH = 'x'\nprint('syft-inferred')\n", 'tools/sbom_tool.py')
+        self.assertClean('docker run ghcr.io/anchore/syft:v1@%s\n' % DIGEST, 'tools/run.sh')
+
+    def test_the_exempt_files_are_exactly_the_pin_and_its_checks(self):
+        self.assertEqual(lint.TEXT_EXEMPT, {'tools/ci_install_syft.py', 'tools/check_syft_pins.py',
+                                            'tools/test_check_syft_pins.py', 'tools/test_ci_install_syft.py'})
+
+
+class WorkflowStepTests(unittest.TestCase):
+    """The containers images-job SBOM step, run with bash against a fake syft."""
+
+    def setUp(self):
+        import yaml
+        workflow = yaml.safe_load((lint.ROOT / '.github/workflows/containers.yml').read_text())
+        steps = workflow['jobs']['images']['steps']
+        self.install = next(step for step in steps if step.get('run') == 'python3 tools/ci_install_syft.py')
+        self.scan = next(step for step in steps if 'syft scan' in str(step.get('run')))
+        self.temp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp)
+        self.log = self.temp / 'calls'
+        # Exported shell functions take precedence over PATH, so the step's
+        # syft and sleep are these fakes whatever the host has installed.
+        self.functions = {
+            'BASH_FUNC_syft%%': '() { echo "syft $*" >> "$LOG"; '
+                                'if [ -f "$FAIL_ONCE" ]; then rm "$FAIL_ONCE"; return 1; fi; '
+                                'printf \'{"bomFormat":"CycloneDX"}\' > "${4#cyclonedx-json=}"; }',
+            'BASH_FUNC_sleep%%': '() { echo "sleep $*" >> "$LOG"; }',
+        }
+
+    def run_scan(self, image, fail_once=False):
+        import os
+        import subprocess
+        fail = self.temp / 'fail-once'
+        if fail_once:
+            fail.write_text('')
+        env = {**self.functions, 'PATH': os.environ['PATH'], 'LOG': str(self.log),
+               'FAIL_ONCE': str(fail), 'IMAGE': image, 'SBOM': str(self.temp / 'x.cdx.json')}
+        result = subprocess.run(['bash', '-e', '-c', self.scan['run']], env=env, capture_output=True, text=True,
+                                timeout=60)
+        return result, self.log.read_text() if self.log.exists() else ''
+
+    def test_the_install_and_scan_share_the_condition_and_the_format(self):
+        self.assertEqual(self.install['if'], self.scan['if'])
+        self.assertEqual(self.install['timeout-minutes'], 7)
+        self.assertEqual(self.scan['env']['SYFT_CHECK_FOR_APP_UPDATE'], 'false')
+        self.assertEqual(self.scan['env']['SBOM'], '${{ matrix.component }}.cdx.json')
+        import yaml
+        sbom = yaml.safe_load((lint.ROOT / '.github/workflows/sbom.yml').read_text())['jobs']['sbom']['steps']
+        self.assertIn('syft scan dir:runtime/k8s -o "cyclonedx-json=$SBOM_PATH"',
+                      [step.get('run') for step in sbom])
+        self.assertEqual(next(s for s in sbom if s.get('run') == 'python3 tools/ci_install_syft.py')
+                         ['timeout-minutes'], 7)
+
+    def test_the_scan_writes_cyclonedx_for_a_digest_reference(self):
+        result, calls = self.run_scan('quay.io/os-santiago/ai-sdlc@sha256:' + 'a' * 64)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 'syft scan quay.io/os-santiago/ai-sdlc@sha256:%s -o cyclonedx-json=%s\n'
+                         % ('a' * 64, self.temp / 'x.cdx.json'))
+        self.assertIn('CycloneDX', (self.temp / 'x.cdx.json').read_text())
+
+    def test_the_digest_guard_refuses_a_tag_or_short_digest_before_syft_runs(self):
+        for image in ('quay.io/os-santiago/ai-sdlc:latest', 'quay.io/os-santiago/ai-sdlc@sha256:abc',
+                      'quay.io/os-santiago/ai-sdlc@', 'quay.io/os-santiago/ai-sdlc@sha256:%sz' % ('a' * 64)):
+            with self.subTest(image=image):
+                result, calls = self.run_scan(image)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, '')
+
+    def test_the_scan_is_retried_exactly_once(self):
+        result, calls = self.run_scan('quay.io/os-santiago/ai-sdlc@sha256:' + 'b' * 64, fail_once=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[0] for line in calls.splitlines()], ['syft', 'sleep', 'syft'],
+                         (calls, result.stderr))
+        self.assertIn('sleep 30', calls)
 
 
 class InstallerPinTests(Fixture):
