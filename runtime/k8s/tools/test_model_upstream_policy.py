@@ -367,6 +367,27 @@ class PacedRetryPolicyTests(unittest.TestCase):
         self.assertLess(time.perf_counter() - began, 10)
         self.assertEqual((result[0], attempts.stop), (None, upstream_policy.STOP_CANCELLED))
 
+    def test_a_last_chance_retry_that_hits_its_deadline_names_the_budget_stop(self):
+        """The one last-chance retry (#1650) ran into its own deadline: the
+        call fails with the provider's failure before it, and the stop is
+        named by the budget, paced or not."""
+        for status, paced, stop in ((429, True, upstream_policy.STOP_BUDGET_PACED),
+                                    (502, False, upstream_policy.STOP_BUDGET),
+                                    (None, False, upstream_policy.STOP_BUDGET)):
+            self.now[0], self.waits = 100.0, []
+            first = self.busy(status) if status is not None else RuntimeError("completion backend failed")
+            errors = [first, RuntimeError("completion deadline exceeded")]
+
+            def call(budget):
+                self.now[0] += 95  # 25 s left: the 2 s wait makes the retry the last chance
+                raise errors.pop(0)
+            with self.assertRaises(RuntimeError) as failed:
+                upstream_policy.call_with_retries(call, 120, paced=True, sleep=self.sleep,
+                                                  last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+            self.assertIs(failed.exception, first)
+            self.assertEqual((failed.exception.attempts.last_chance, failed.exception.attempts.paced,
+                              failed.exception.attempts.stop), (True, paced, stop), status)
+
     def test_a_non_transient_failure_names_no_stop(self):
         attempts = upstream_policy.Attempts()
         self.assertIsNone(upstream_policy.wait_for_retry(self.busy(401), 0, self.now[0] + 300, attempts=attempts,
