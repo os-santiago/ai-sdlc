@@ -38,40 +38,40 @@ GIT_ENV = {
 }
 HOSTILE_TITLE = 'fix: escape <script>alert("x")</script> & <img src=x onerror=y> `tick` *bold* [a](b) |pipe|'
 
-# Values the refusal list must catch, one per rule (and variants).
+# Values the refusal list must catch: (text, the rule that must name it).
 LEAKS = {
-    'ghp-token': 'use ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2' + ' here',
-    'github-pat': 'github_pat_' + '11ABCDEFG0123456789abcdef',
-    'openai-key': 'key sk-' + 'proj0123456789abcdefXYZ',
-    'aws-key': 'AKIA' + 'ABCDEFGHIJKLMNOP',
-    'openshift-token': 'sha256~' + 'abcdefghijklmnopqrstuvwxyz012345',
-    'jwt': 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig',
-    'private-key': '-----BEGIN OPENSSH PRIVATE KEY-----',
-    'certificate': '-----BEGIN CERTIFICATE-----',
-    'kubeconfig': 'client-key-data is set',
-    'password-assignment': 'password=hunter2',
-    'token-assignment': 'token: abc',
-    'bearer': 'Authorization header Bearer abcdef123456',
-    'url': 'see https://example.org/x',
-    'url-no-tld': 'ftp://files',
-    'email': 'contact someone@corp.example',
-    'ipv4': 'node at 10.89.0.109 now',
-    'ipv4-edge': '192.168.4.24:4222',
-    'ipv6': 'fe80::1ff:fe23:4567:890a',
-    'ipv6-full': '2001:db8:85a3:0:0:8a2e:370:7334',
-    'hostname': 'mirror.internal',
-    'fqdn': 'registry.example.com',
-    'localhost': 'localhost:8080',
-    'cluster-domain': 'apps.cluster-abc12.sandbox',
-    'api-domain': 'api.ocp.lab',
-    'svc': 'gateway.ai-sdlc.svc',
-    'home-path': '/home/someone/project',
-    'root-path': 'run from /root',
-    'macos-home': '/Users/someone',
-    'tilde': 'read ~/kubeconfig',
-    'windows-home': 'C:\\Users\\someone',
-    'opaque-mixed': 'Zm9vYmFyQmF6UXV4MTIzNDU2Nzg5MA',
-    'opaque-alnum': 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8',
+    'ghp-token': ('use ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2' + ' here', 'token-prefix'),
+    'github-pat': ('github_pat_' + '11ABCDEFG0123456789abcdef', 'token-prefix'),
+    'openai-key': ('key sk-' + 'proj0123456789abcdefXYZ', 'token-prefix'),
+    'aws-key': ('AKIA' + 'ABCDEFGHIJKLMNOP', 'token-prefix'),
+    'openshift-token': ('sha256~' + 'abcdefghijklmnopqrstuvwxyz012345', 'token-prefix'),
+    'jwt': ('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig', 'jwt'),
+    'private-key': ('-----BEGIN OPENSSH PRIVATE KEY-----', 'private-key'),
+    'certificate': ('-----BEGIN CERTIFICATE-----', 'private-key'),
+    'kubeconfig': ('client-key-data is set', 'kubeconfig-data'),
+    'password-assignment': ('password=hunter2', 'credential-assignment'),
+    'token-assignment': ('token: abc', 'credential-assignment'),
+    'bearer': ('Authorization header Bearer abcdef123456', 'auth-header'),
+    'url': ('see https://example.org/x', 'url'),
+    'url-no-tld': ('ftp://files', 'url'),
+    'email': ('contact someone@corp.example', 'email'),
+    'ipv4': ('node at 10.89.0.109 now', 'ipv4'),
+    'ipv4-edge': ('192.168.4.24:4222', 'ipv4'),
+    'ipv6': ('fe80::1ff:fe23:4567:890a', 'ipv6'),
+    'ipv6-full': ('2001:db8:85a3:0:0:8a2e:370:7334', 'ipv6'),
+    'hostname': ('mirror.internal', 'hostname'),
+    'fqdn': ('registry.example.com', 'hostname'),
+    'localhost': ('localhost:8080', 'hostname'),
+    'cluster-domain': ('apps.cluster-abc12.sandbox', 'cluster-domain'),
+    'api-domain': ('api.ocp.lab', 'cluster-domain'),
+    'svc': ('gateway.ai-sdlc.svc', 'hostname'),
+    'home-path': ('/home/someone/project', 'home-path'),
+    'root-path': ('run from /root', 'home-path'),
+    'macos-home': ('/Users/someone', 'home-path'),
+    'tilde': ('read ~/kubeconfig', 'home-path'),
+    'windows-home': ('C:\\Users\\someone', 'home-path'),
+    'opaque-mixed': ('Zm9vYmFyQmF6UXV4MTIzNDU2Nzg5MA', 'opaque-string'),
+    'opaque-alnum': ('a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8', 'opaque-string'),
 }
 # Free text that must pass (no false refusal).
 BENIGN = [
@@ -410,7 +410,9 @@ class EvidenceRefusalTest(Case):
             with self.subTest(case=name):
                 argv = self.argv()
                 argv[argv.index('--evidence') + 1] = str(self.write('bad.json', text))
-                self.assert_refused('evidence-unreadable', argv)
+                stderr = self.assert_refused('evidence-unreadable', argv)
+                if name == 'oversize':
+                    self.assertIn('larger than', stderr)
         argv = self.argv()
         argv[argv.index('--evidence') + 1] = str(self.dir / 'missing.json')
         self.assert_refused('evidence-unreadable', argv)
@@ -430,7 +432,7 @@ class EvidenceRefusalTest(Case):
 
 class SanitizationTest(Case):
     def test_every_leak_is_refused_in_the_evidence_before_the_schema(self):
-        for name, leak in LEAKS.items():
+        for name, (leak, _) in LEAKS.items():
             with self.subTest(rule=name):
                 self.setUp()
                 self.evidence['notes'] = leak  # also an extra field: the leak is reported first
@@ -438,14 +440,14 @@ class SanitizationTest(Case):
                 self.assertIn('$.notes', stderr)
 
     def test_every_leak_is_refused_in_a_key(self):
-        for name, leak in LEAKS.items():
+        for name, (leak, _) in LEAKS.items():
             with self.subTest(rule=name):
                 self.setUp()
                 self.evidence['flow'][leak] = 'x'
                 self.assert_refused('evidence-sensitive', secret=leak)
 
     def test_every_leak_is_refused_in_the_context(self):
-        for name, leak in LEAKS.items():
+        for name, (leak, _) in LEAKS.items():
             for field in ('highlights', 'limitations', 'upgrade'):
                 with self.subTest(rule=name, field=field):
                     self.setUp()
@@ -473,6 +475,13 @@ class SanitizationTest(Case):
             for text in texts:
                 dr.sensitive_rules(text)
         self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_each_leak_is_named_by_its_rule(self):
+        # Rules overlap (an opaque token is also a long mixed string), so each
+        # leak asserts the rule meant for it: removing one rule is caught.
+        for name, (leak, rule) in LEAKS.items():
+            with self.subTest(leak=name):
+                self.assertIn(rule, dr.sensitive_rules(leak))
 
     def test_rule_names_are_reported(self):
         self.assertEqual(dr.sensitive_rules('10.0.0.1'), ['ipv4'])
