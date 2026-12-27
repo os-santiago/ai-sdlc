@@ -406,6 +406,7 @@ class EvidenceRefusalTest(Case):
                            ('huge float', good.replace('734', '1e999')),
                            ('truncated', good[:-1]), ('empty', ''), ('not utf-8', b'\xff\xfe{}'),
                            ('nested', '[' * 100000 + ']' * 100000),
+                           ('nested within the size cap', '{"a":' * 17 + '1' + '}' * 17),
                            ('oversize', ' ' * (dr.MAX_INPUT_BYTES + 1) + good)):
             with self.subTest(case=name):
                 argv = self.argv()
@@ -413,9 +414,16 @@ class EvidenceRefusalTest(Case):
                 stderr = self.assert_refused('evidence-unreadable', argv)
                 if name == 'oversize':
                     self.assertIn('larger than', stderr)
+                if name == 'nested within the size cap':
+                    self.assertIn('deeper than', stderr)
         argv = self.argv()
         argv[argv.index('--evidence') + 1] = str(self.dir / 'missing.json')
         self.assert_refused('evidence-unreadable', argv)
+
+    def test_depth_limit_has_a_positive_twin(self):
+        self.assertEqual(dr._depth(json.loads('{"a":' * 16 + '1' + '}' * 16)), 16)
+        self.assertEqual(dr._depth(json.loads('[' * 40 + ']' * 40)), dr.MAX_DEPTH + 1)  # walk stops early
+        self.assertLessEqual(dr._depth(self.evidence), dr.MAX_DEPTH)
 
     def test_two_concatenated_values(self):
         argv = self.argv()

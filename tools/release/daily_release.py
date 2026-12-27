@@ -15,7 +15,7 @@ It refuses, before writing anything, when:
   or already exists as a tag for another commit; the candidate is not a full
   commit SHA;
 * the validation evidence (spec/daily-release-evidence.schema.json) is not
-  strict JSON, has a field the schema does not declare or misses a required
+  strict JSON (at most 1 MiB and 16 levels deep), has a field the schema does not declare or misses a required
   one, names another revision, is dated before the candidate commit, or does
   not record a pass for both the installation and the flow;
 * the evidence or the context holds anything on the refusal list
@@ -61,6 +61,9 @@ CONTEXT_SCHEMA = ROOT / 'spec' / 'daily-release-context.schema.json'
 NOTES_NAME = 'release-notes.md'
 DECK_NAME = 'summary-deck.html'
 MAX_INPUT_BYTES = 1 << 20
+# Deeper input is refused before any recursive walk (the scan, the validator);
+# the deepest valid document nests four levels.
+MAX_DEPTH = 16
 
 SHA = re.compile(r'[0-9a-f]{40}')
 VERSION = re.compile(r'v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})-beta\.([1-9][0-9]{0,3})')
@@ -200,9 +203,24 @@ def read_json(path, what):
         raise Refusal(code, 'the %s file is larger than %d bytes' % (what, MAX_INPUT_BYTES))
     try:
         text = data.decode('utf-8')
-        return _decode_values(text)
+        value = _decode_values(text)
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise Refusal(code, 'the %s file is not strict JSON (%s)' % (what, type(error).__name__)) from None
+    if _depth(value) > MAX_DEPTH:
+        raise Refusal(code, 'the %s file nests deeper than %d levels' % (what, MAX_DEPTH))
+    return value
+
+
+def _depth(value):
+    """Nesting depth of a decoded JSON value, walked without recursion."""
+    deepest, stack = 0, [(value, 1)]
+    while stack:
+        item, level = stack.pop()
+        if isinstance(item, (dict, list)):
+            deepest = max(deepest, level)
+            if level <= MAX_DEPTH:
+                stack.extend((child, level + 1) for child in (item.values() if isinstance(item, dict) else item))
+    return deepest
 
 
 def _decode_values(text):
