@@ -27,6 +27,12 @@ updates:
       minor-patch:
         update-types: [minor, patch]
         exclude-patterns: ["k8s.io/*"]
+    ignore:
+      # cel.dev/cel-go is the test-side oracle for admission policies and must
+      # match the version vendored by the target Kubernetes minor (k8s.io/*).
+      # Update it together with a k8s.io/* minor bump (#1791,
+      # runtime/k8s/internal/apifloor/cel_version_test.go).
+      - dependency-name: "cel.dev/cel-go"
     labels: [dependencies]
     commit-message:
       prefix: "chore(deps)"
