@@ -271,6 +271,12 @@ func (db *DB) RecordHomeGenesis(ctx context.Context, g HomeGenesisRequest) (Home
 	if !g.valid() {
 		return HomeRevision{}, ErrHome
 	}
+	// A built-in evaluation repository is never the home, at the genesis
+	// as at a set-home: the genesis is permanent (no second genesis), so a
+	// mistaken one would bind the evaluation class to that owner for good.
+	if evaluationRepository.MatchString(g.Repository) {
+		return HomeRevision{}, ErrHomeEvaluation
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var out HomeRevision

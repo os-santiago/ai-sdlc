@@ -71,6 +71,107 @@ func TestRepositoryHomeRejectsMalformedPrivateInput(t *testing.T) {
 	}
 }
 
+// With a reachable database, a request that is complete but for strictness
+// (an unknown field) is refused before the store is called: the plain
+// denial, no output, nothing written. A lenient decode would reach the
+// store, which would answer (an inspection), write (a genesis) or refuse
+// with a named suffix.
+func TestRepositoryHomeStrictDecodeReachesNoStore(t *testing.T) {
+	connection := os.Getenv("AI_SDLC_TEST_DATABASE_URL")
+	if connection == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	db := homeDatabase(t, connection)
+	for _, c := range homeCommands() {
+		fields := map[string]any{"extra": 1}
+		for k, v := range c.fields {
+			fields[k] = v
+		}
+		fields["databaseURL"] = connection
+		var out bytes.Buffer
+		err := c.run(strings.NewReader(connectionInput(fields)), &out)
+		if err == nil || err.Error() != c.denied || out.Len() != 0 {
+			t.Fatal(c.name, "an unknown field reached the store:", err)
+		}
+		// Twin: the same request without the unknown field reaches it.
+		delete(fields, "extra")
+		out.Reset()
+		err = c.run(strings.NewReader(connectionInput(fields)), &out)
+		if err != nil && err.Error() == c.denied {
+			t.Fatal(c.name, "the complete request did not reach the store")
+		}
+		if c.name == "record-home-genesis" {
+			// The twin recorded a genesis: start over for the next command.
+			if _, err := db.Pool.ExecContext(context.Background(), emptyHomeTables); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var revisions int
+	if err := db.Pool.QueryRowContext(context.Background(), `SELECT count(*) FROM repository_home_revisions`).Scan(&revisions); err != nil || revisions != 0 {
+		t.Fatal("a refused request wrote a revision", err, revisions)
+	}
+}
+
+// homeDatabase opens the disposable database, migrates it and empties the
+// home and connection records before and after the test.
+func homeDatabase(t *testing.T, connection string) *store.DB {
+	t.Helper()
+	ctx := context.Background()
+	db, err := store.Open(ctx, connection)
+	if err != nil {
+		t.Fatal("fixture unavailable")
+	}
+	t.Cleanup(func() { db.Close() })
+	if err = db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Pool.ExecContext(ctx, emptyHomeTables); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = db.Pool.ExecContext(context.Background(), emptyHomeTables) })
+	return db
+}
+
+// G2 through the migrator: once connection records exist, the genesis must
+// forward the connection id it is given (the newest connected row of the
+// home); without it, home-unverified.
+func TestRepositoryHomeGenesisForwardsItsConnection(t *testing.T) {
+	connection := os.Getenv("AI_SDLC_TEST_DATABASE_URL")
+	if connection == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	homeDatabase(t, connection)
+	home := "home/g2-" + strings.ReplaceAll(store.NewID(), "-", "")[:8]
+	frozen, _, config, _ := connectPolicies(t, home)
+	var none bytes.Buffer
+	if err := recordRepositoryConnection(strings.NewReader(connectionInput(map[string]any{"databaseURL": connection, "policyJSON": frozen,
+		"intakeConfigJSON": config, "actor": "repository-rotate", "reason": "test"})), &none); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := inspectRepositoryHome(strings.NewReader(connectionInput(map[string]any{"databaseURL": connection, "planDigest": ""})), &out); err != nil {
+		t.Fatal(err)
+	}
+	var inspection HomeInspectionReport
+	if json.Unmarshal(out.Bytes(), &inspection) != nil || inspection.Served == nil || inspection.Served.ID == "" {
+		t.Fatal("the inspection does not name the served row")
+	}
+	genesis := map[string]any{"databaseURL": connection, "repository": home, "optionsDigest": strings.Repeat("3", 64), "connectionID": "",
+		"actor": "gh:operator", "reason": "genesis"}
+	out.Reset()
+	if err := recordHomeGenesis(strings.NewReader(connectionInput(genesis)), &out); err == nil || err.Error() != "repository home genesis denied: home-unverified" {
+		t.Fatal("a genesis without its connection was not refused as such once records exist", err)
+	}
+	genesis["connectionID"] = inspection.Served.ID
+	out.Reset()
+	var revision HomeRevisionReport
+	if err := recordHomeGenesis(strings.NewReader(connectionInput(genesis)), &out); err != nil || json.Unmarshal(out.Bytes(), &revision) != nil ||
+		revision.Revision.ConnectionID != inspection.Served.ID || revision.Revision.Epoch != 1 {
+		t.Fatal("the G2 genesis did not record its connection", err)
+	}
+}
+
 // Each named store refusal maps to its own suffix, the one the store's
 // message ends with; a wrapped refusal keeps it; any other error is the
 // plain denial.

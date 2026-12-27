@@ -611,6 +611,15 @@ append-only hash chain whose epoch 1 is the genesis and each later epoch one
 `repository set-home`, fenced by a set-home plan as a connect is by its
 connect plan. Its operations, each run as the maintenance identity:
 
+> **Warning.** `record-home-genesis`, `register-home-plan`, `abort-home-plan`
+> and `set-repository-home` are installer-internal until `repository home
+> --init` and `repository set-home` ship (#1757 S8b): run them by hand only
+> under a documented recovery procedure. The genesis is permanent: once
+> recorded, every other genesis is refused `: chain-exists` for the life of
+> the database, and only a `repository set-home` moves the home. A built-in
+> evaluation repository (`OWNER/ai-sdlc-eval-*`) is refused at the genesis
+> (`: evaluation-home`), as at a set-home.
+
 ```bash
 printf '%s' '{"databaseURL":"<private>","planDigest":""}' | migrator inspect-repository-home
 printf '%s' '{"databaseURL":"<private>","repository":"owner/home","optionsDigest":"<64 hex>","connectionID":"","actor":"gh:login","reason":"..."}' | migrator record-home-genesis

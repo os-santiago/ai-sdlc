@@ -1398,8 +1398,9 @@ installer commands are S8b.
   - `RecordHomeGenesis` (`repository home --init`, and the first S8b command on an installation without a
     chain): needs an empty chain and no active connect plan. G1: no connection record at all and no connection
     id. G2: the connection id is the newest connected-or-unbound row, `connected` and naming the repository
-    (case-insensitively). Otherwise `home-unverified`. Idempotent for the same request; any other genesis is
-    `chain-exists`.
+    (case-insensitively). Otherwise `home-unverified`. A built-in evaluation repository is refused
+    (`evaluation-home`). Idempotent for the same request; any other genesis is `chain-exists`, for good: the
+    genesis is permanent, and only a set-home moves the home.
   - `RegisterHomePlan` (set-home's mark phase): refuses, in order, `no-chain`, `already-home` (the target is the
     head), `evaluation-home` (a built-in evaluation repository is never the home), `connect-plan-active`,
     `other-active`, `not-served` (the newest connected-or-unbound row must be `connected` to the target).

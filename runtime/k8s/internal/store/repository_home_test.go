@@ -117,6 +117,13 @@ func TestHomeGenesisBeforeAnyConnectionRecord(t *testing.T) {
 	if _, err := f.admin.RecordHomeGenesis(ctx, f.genesisRequest(NewID())); !errors.Is(err, ErrHomeUnverified) || f.revisions() != 0 {
 		t.Fatal("a genesis naming a connection record that does not exist was admitted", err)
 	}
+	// A built-in evaluation repository is never the home (the genesis is
+	// permanent); the twin below records the home.
+	evaluation := f.genesisRequest("")
+	evaluation.Repository = "home/ai-sdlc-eval-go"
+	if _, err := f.admin.RecordHomeGenesis(ctx, evaluation); !errors.Is(err, ErrHomeEvaluation) || f.revisions() != 0 {
+		t.Fatal("a built-in evaluation repository's genesis was not refused as such", err)
+	}
 	first := f.genesis("")
 	if first.Epoch != 1 || first.Kind != HomeGenesis || first.PreviousDigest != homeGenesisDigest || first.ConnectionID != "" || first.PlanDigest != "" {
 		t.Fatalf("unexpected genesis %+v", first)
@@ -552,6 +559,13 @@ func TestABrokenHomeChainFailsClosed(t *testing.T) {
 	if _, err := f.admin.RecordHomeGenesis(ctx, f.genesisRequest("")); !errors.Is(err, ErrHome) {
 		t.Fatal("a broken chain admitted a genesis", err)
 	}
+	// The plain refusal, never a named one: a broken chain is not "no
+	// chain" and not a moved head.
+	for _, digest := range []string{plan, homeDigest("another plan", target)} {
+		if _, err := f.admin.RegisterHomePlan(ctx, HomePlan{PlanDigest: digest, Target: target, Actor: "gh:operator"}); err != ErrHome {
+			t.Fatal("a broken chain registered a plan, or refused it with a named reason", err)
+		}
+	}
 }
 
 // A broken chain is never read as no chain: the evaluation class refuses
@@ -606,6 +620,69 @@ func TestHomeTablesGuards(t *testing.T) {
 	// Twin: the store's own record passes every guard.
 	if _, err := f.admin.SetRepositoryHome(ctx, f.setRequest(plan, manifest, target)); err != nil {
 		t.Fatal(err)
+	}
+	// A done plan never moves again by direct SQL, to aborted or to done.
+	for name, statement := range map[string]string{
+		"done to aborted": `UPDATE repository_home_plans SET state='aborted',home_epoch=NULL,updated_at=clock_timestamp() WHERE plan_digest=$1`,
+		"done to done":    `UPDATE repository_home_plans SET state='done',updated_at=clock_timestamp() WHERE plan_digest=$1`,
+	} {
+		if _, err := f.admin.Pool.Exec(statement, plan); err == nil {
+			t.Fatal("the guard admitted a done plan's move:", name)
+		}
+	}
+	if f.planState(plan) != HomePlanDone || f.revisions() != 2 {
+		t.Fatal("a refused move changed the plan")
+	}
+}
+
+// A revision completes only an active plan: an aborted plan whose head,
+// target and connection are all current is refused by the trigger; the twin,
+// an active plan with the same anchors, records.
+func TestHomeRevisionNeedsAnActivePlan(t *testing.T) {
+	f := newHomeFixture(t)
+	ctx := context.Background()
+	target, _ := f.served()
+	head := f.genesis(f.newestHomeConnection())
+	aborted := homeDigest("aborted plan", target)
+	if _, err := f.admin.RegisterHomePlan(ctx, HomePlan{PlanDigest: aborted, Target: target, Actor: "gh:operator"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.admin.AbortHomePlan(ctx, aborted); err != nil {
+		t.Fatal(err)
+	}
+	revision := func(plan string) HomeRevision {
+		return HomeRevision{Epoch: 2, Repository: target, Kind: HomeSetHome, PlanDigest: plan, OptionsDigest: homeDigest("o"),
+			ConnectionID: f.newest(), PreviousDigest: head.Digest, Actor: "gh:operator", Reason: "direct"}
+	}
+	if err := f.insertRevision(revision(aborted)); err == nil || f.revisions() != 1 {
+		t.Fatal("the trigger admitted a revision completing an aborted plan")
+	}
+	active := homeDigest("active plan", target)
+	if _, err := f.admin.RegisterHomePlan(ctx, HomePlan{PlanDigest: active, Target: target, Actor: "gh:operator"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.insertRevision(revision(active)); err != nil {
+		t.Fatal("twin: the active plan's revision was refused", err)
+	}
+}
+
+// Both home tables are forced row security with no policy and no PUBLIC
+// grant (migration 0105), as the connect plans are (0101).
+func TestHomeTablesAreForcedRowSecurityWithoutGrants(t *testing.T) {
+	f := newHomeFixture(t)
+	for _, table := range []string{"repository_home_revisions", "repository_home_plans"} {
+		var forced, public bool
+		var policies int
+		if err := f.admin.Pool.QueryRow(`SELECT c.relrowsecurity AND c.relforcerowsecurity,
+ (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid),
+ has_table_privilege('public', c.oid, 'SELECT') OR has_table_privilege('public', c.oid, 'INSERT')
+ OR has_table_privilege('public', c.oid, 'UPDATE') OR has_table_privilege('public', c.oid, 'DELETE')
+ FROM pg_class c WHERE c.oid=('public.' || $1)::regclass`, table).Scan(&forced, &policies, &public); err != nil {
+			t.Fatal(err)
+		}
+		if !forced || policies != 0 || public {
+			t.Fatal("the home table is not forced row security with no policy and no PUBLIC grant", table, forced, policies, public)
+		}
 	}
 }
 
