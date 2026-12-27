@@ -280,16 +280,18 @@ func TestSkipsAreNarrow(t *testing.T) {
 	workflow := []byte("on: push\njobs:\n  build:\n    runs-on: ${{ matrix.os }}\n    steps:\n      - run: echo ${{ github.sha }}\n")
 	brokenWorkflow := []byte("on: push\njobs:\n  build:\n    runs-on: ${{ matrix.os }}\n    steps: [\n")
 	refused := []File{
-		{Path: "tests/fixtures/helpers.py", Data: brokenPy},          // a Python file is never a fixture
-		{Path: "pkg/fixtures/gen.go", Data: brokenGo},                // only testdata holds Go fixtures
-		{Path: "myfixtures/data.json", Data: brokenJSON},             // a directory named whole
-		{Path: "testdata.json", Data: brokenJSON},                    // a file name is not a directory
-		{Path: "web/ts.json", Data: brokenJSON},                      // not a TypeScript configuration
-		{Path: "web/mytsconfig.json", Data: brokenJSON},              // the name starts with tsconfig
-		{Path: "docs/my.vscode/settings.json", Data: brokenJSON},     // .vscode named whole
-		{Path: "x.vscode.json", Data: brokenJSON},                    // .vscode is a directory
-		{Path: ".github/workflows/broken.yml", Data: brokenWorkflow}, // ${{ is a GitHub Actions expression
-		{Path: "deploy/app.yaml", Data: brokenYAML},                  // one brace is YAML flow syntax
+		{Path: "tests/fixtures/helpers.py", Data: brokenPy},                                  // a Python file is never a fixture
+		{Path: "pkg/fixtures/gen.go", Data: brokenGo},                                        // only testdata holds Go fixtures
+		{Path: "myfixtures/data.json", Data: brokenJSON},                                     // a directory named whole
+		{Path: "testdata.json", Data: brokenJSON},                                            // a file name is not a directory
+		{Path: "web/ts.json", Data: brokenJSON},                                              // not a TypeScript configuration
+		{Path: "web/mytsconfig.json", Data: brokenJSON},                                      // the name starts with tsconfig
+		{Path: "docs/my.vscode/settings.json", Data: brokenJSON},                             // .vscode named whole
+		{Path: "x.vscode.json", Data: brokenJSON},                                            // .vscode is a directory
+		{Path: ".github/workflows/broken.yml", Data: brokenWorkflow},                         // ${{ is a GitHub Actions expression
+		{Path: "deploy/app.yaml", Data: brokenYAML},                                          // one brace is YAML flow syntax
+		{Path: "chart/templates/service.yaml", Data: brokenYAML},                             // a templates directory without a directive
+		{Path: "openshift/templates/app.yaml", Data: []byte("kind: Template\nobjects: [\n")}, // an OpenShift Template
 	}
 	r := Check(context.Background(), refused, python)
 	if len(r.Findings) != len(refused) || len(r.Skipped) != 0 || r.Checked != len(refused) {
@@ -306,7 +308,6 @@ func TestSkipsAreNarrow(t *testing.T) {
 		SkipFixture + ":json":     {Path: "app/fixtures/data.json", Data: brokenJSON},
 		SkipJSONC + ":dash":       {Path: "tsconfig-base.json", Data: brokenJSON},
 		SkipJSONC + ":vscode":     {Path: "web/.vscode/launch.json", Data: brokenJSON},
-		SkipTemplated + ":helm":   {Path: "chart/templates/service.yaml", Data: brokenYAML},
 		SkipTemplated + ":braces": {Path: "deploy/values.yaml", Data: []byte("a: ${{ x }}\nb: {{ .y }}\n")},
 		SkipTemplated + ":start":  {Path: "deploy/start.yaml", Data: []byte("{{ include \"x\" . }}\n")},
 	}

@@ -979,18 +979,30 @@ The worker's capture line names the outcome, for example
 `untouched-path`, `outside-paths`, `harness`, `publication-scope`,
 `publication-limits`, `reverts-candidate`) and `skipped` (`installation`,
 `time`, `dependencies-unavailable`, `external-review`, `infrastructure`,
-`candidate-invalid`). A repair whose only difference from the refused
+`candidate-invalid`, `formatter-unavailable`). A repair whose only difference from the refused
 candidate was formatting is refused as `repair-no-change`.
 
 The step calls no model. It stops a run in one case only: a formatter that
 ran and exited with its own nonzero verdict refused the candidate's tree,
 and the capture is refused as `capture-format-failed` (issue #1831). It is
 not captured unformatted and handed to verification unnoticed. An exit that
-is no verdict on the candidate is `skipped/infrastructure`, and the
-candidate is captured unformatted as before: 125, which the runner reports
-for a formatter not on the reviewed `PATH` and for one killed by a signal
-(an out-of-memory kill, say), and 128 or above, a shell's report of a
-signal. A changed file that does not parse is
+is no verdict on the candidate skips the step, and the candidate is captured
+unformatted as before:
+
+- `skipped/formatter-unavailable`: 127, which the runner reports for a
+  formatter not on the reviewed `PATH` (and a shell wrapper for "not
+  found"), and 126, a shell's "cannot execute";
+- `skipped/infrastructure`: 125, a formatter the runner could not start or
+  that a signal killed (an out-of-memory kill, say), and 128 or above, a
+  shell's report of a signal.
+
+Exit 124 is a timeout only when the step's own `timeoutSeconds` expired. A
+`timeout` wrapper inside the format command exits 124 on its own expiry,
+which is the command's verdict and refuses the capture: bound the formatter
+with `timeoutSeconds` instead. Each outcome is counted in
+[`ai_sdlc_candidate_format_total`](metrics.md#candidate-format), so a
+formatter that cannot run on any candidate shows there (and in the worker's
+capture line) rather than passing silently. A changed file that does not parse is
 normally caught earlier, by the launcher's
 [syntax gate](executor-failure-diagnostics.md#syntax-invalid-exit-29), which
 feeds it back to the generation. A formatter that fails on files the

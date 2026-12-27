@@ -52,8 +52,9 @@ const (
 	// SkipJSONC: a file that conventionally holds JSON with comments.
 	SkipJSONC = "jsonc"
 	// SkipTemplated: a YAML file holding a template directive: "{{" not
-	// preceded by "$" (a GitHub Actions expression is plain YAML), or any
-	// YAML file under a Helm chart's templates directory.
+	// preceded by "$" (a GitHub Actions expression is plain YAML). A file
+	// in a templates directory without one (an OpenShift Template, a Helm
+	// template with no directive) is plain YAML and is parsed.
 	SkipTemplated = "templated-yaml"
 	// SkipFixture: a JSON or YAML file in a test fixture directory, or a Go
 	// file under testdata, which may be invalid on purpose.
@@ -211,14 +212,10 @@ func jsonc(p string) bool {
 	return false
 }
 
-// templated reports a YAML file holding a template directive: any file
-// under a Helm chart's templates directory, and a "{{" not preceded by "$"
-// elsewhere. A GitHub Actions expression (${{ ... }}) is a plain YAML
+// templated reports a YAML file holding a template directive: a "{{" not
+// preceded by "$". A GitHub Actions expression (${{ ... }}) is a plain YAML
 // scalar and is parsed.
-func templated(p string, data []byte) bool {
-	if inDirectory(p, map[string]bool{"templates": true}) {
-		return true
-	}
+func templated(data []byte) bool {
 	for i := bytes.Index(data, []byte("{{")); i >= 0; {
 		if i == 0 || data[i-1] != '$' {
 			return true
@@ -254,7 +251,7 @@ func Check(ctx context.Context, files []File, python PythonChecker) Report {
 		case language == JSON && jsonc(f.Path):
 			r.Skipped = append(r.Skipped, Skipped{f.Path, SkipJSONC})
 			continue
-		case language == YAML && templated(f.Path, f.Data):
+		case language == YAML && templated(f.Data):
 			r.Skipped = append(r.Skipped, Skipped{f.Path, SkipTemplated})
 			continue
 		case r.Checked >= MaxFiles || len(f.Data) > MaxFileBytes || len(f.Base) > MaxFileBytes || total+len(f.Data)+len(f.Base) > MaxTotalBytes:

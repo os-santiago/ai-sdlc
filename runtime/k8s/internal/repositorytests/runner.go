@@ -224,16 +224,27 @@ func (r Runner) Analyze(ctx context.Context) ([]int, error) {
 	return codes, nil
 }
 
+// FormatNotFoundExitCode is Format's exit code for a formatter whose bare
+// program name is not on the reviewed PATH (nothing ran): a shell's 127
+// for "command not found", kept apart from 125, a command killed by a
+// signal (issue #1831), so the format step can name either.
+const FormatNotFoundExitCode = 127
+
 // Format executes the manifest's formatter (project.Format) once in the
-// workspace with the format timeout and returns its exit code (124 for a
-// timeout, 125 for a command that could not run). Its output is discarded,
-// and a failing formatter is a result, not an error (issue #1512).
+// workspace with the format timeout and returns its exit code: 124 for a
+// timeout, FormatNotFoundExitCode (127) for a program not on the reviewed
+// PATH, 125 for a command that could not start or was killed by a signal.
+// Its output is discarded, and a failing formatter is a result, not an error
+// (issue #1512).
 func (r Runner) Format(ctx context.Context) (code int, timedOut bool, err error) {
 	f := r.Verification.Format
 	if f == nil || len(f.Command) == 0 {
 		return 0, false, refuse(RunnerFailureSetup)
 	}
-	code, _, timedOut, err = r.execute(ctx, f.Command, time.Duration(f.TimeoutSeconds)*time.Second, nil)
+	code, found, timedOut, err := r.execute(ctx, f.Command, time.Duration(f.TimeoutSeconds)*time.Second, nil)
+	if err == nil && !found {
+		return FormatNotFoundExitCode, false, nil
+	}
 	return code, timedOut, err
 }
 

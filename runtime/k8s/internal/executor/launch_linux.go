@@ -363,10 +363,12 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	}
 	monotonic, wall := time.Since(started), time.Now().Round(0).Sub(started.Round(0))
 	code := launcherExit(a, p, end, runCtx.Err() != nil, monotonic, wall)
-	// The export holds only what build_test and the build check see (issue
-	// #1099): ignored files the baseline lacks are removed before an
-	// exported exit. Generations without tools keep their workspace as is.
-	if p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
+	// The export holds only what build_test, the build check and the
+	// syntax gate see (issues #1099 and #1831): ignored files the baseline
+	// lacks are removed before an exported exit, with or without generator
+	// tools, so the syntax gate's listing (which follows the ignore rules)
+	// is exactly the export.
+	if p.Version == ProfileVersion {
 		code = alignExport(ctx, WorkspaceDirectory, code, baseline)
 	}
 	// The final syntax gate (issue #1831), on the export as aligned: an
@@ -376,7 +378,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	// first such file and line for the operator.
 	if p.Version == ProfileVersion {
 		var finding *syntaxgate.Finding
-		if code, finding = syntaxGateExit(ctx, WorkspaceDirectory, code, baseline, !ToolsEnabled(p, a.Tools)); finding != nil {
+		if code, finding = syntaxGateExit(ctx, WorkspaceDirectory, code, baseline); finding != nil {
 			if ValidSyntaxLocation(finding.Path, finding.Line) {
 				termination.SyntaxPath, termination.SyntaxLine = finding.Path, finding.Line
 			}

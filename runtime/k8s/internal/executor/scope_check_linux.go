@@ -58,19 +58,23 @@ func workspaceScopeChanges(ctx context.Context, parent, baseline string) ([]proj
 type workspaceChange struct {
 	project.ScopeChange
 	BaseBlob string
+	// OverLimit marks a regular file left unread because it did not fit
+	// the read budget (changeListing.overLimit).
+	OverLimit bool
 }
 
-// changeListing selects what workspaceChanges lists and reads.
+// changeListing selects what workspaceChanges reads.
 type changeListing struct {
-	// ignored also lists the new files the ignore rules ignore (git add
-	// --force): the export of a generation without tools ships them, as
-	// it ships every file of the repository (alignExport prunes them only
-	// with tools).
-	ignored bool
 	// read, when set, names the changed paths whose content is read; any
 	// other path keeps its mode (0644 for a regular file, 0 otherwise) and
 	// no data. nil reads every changed path.
 	read func(path string) bool
+	// overLimit, when set, marks a file that does not fit the read budget
+	// (or the export's per-file bound) OverLimit, with no data, and goes
+	// on with the next one, instead of failing the whole listing. Changed
+	// tracked files are read before new ones, so a large new file cannot
+	// crowd out an edit to an existing one.
+	overLimit bool
 }
 
 // workspaceChanges is workspaceScopeChanges' listing with each change's
@@ -91,11 +95,7 @@ func workspaceChanges(ctx context.Context, parent, baseline, indexName string, l
 	if _, err := workspaceGit(ctx, parent, index, 0, nil, "read-tree", baseline); err != nil {
 		return nil, errScopeCheck
 	}
-	add := []string{"add", "-A", "--", "."}
-	if listing.ignored {
-		add = []string{"add", "-A", "--force", "--", "."}
-	}
-	if _, err := workspaceGit(ctx, parent, index, 0, nil, add...); err != nil {
+	if _, err := workspaceGit(ctx, parent, index, 0, nil, "add", "-A", "--", "."); err != nil {
 		return nil, errScopeCheck
 	}
 	raw, err := workspaceGit(ctx, parent, index, maxListingBytes, nil, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", baseline)
@@ -115,7 +115,6 @@ func workspaceChanges(ctx context.Context, parent, baseline, indexName string, l
 		return nil, errScopeCheck
 	}
 	var changes []workspaceChange
-	read := 0
 	for i := 0; i < len(fields); i += 2 {
 		if ctx.Err() != nil {
 			return nil, errScopeCheck
@@ -138,27 +137,51 @@ func workspaceChanges(ctx context.Context, parent, baseline, indexName string, l
 			changes = append(changes, change)
 			continue
 		}
-		if listing.read != nil && !listing.read(path) {
-			info, err := root.Lstat(path)
+		changes = append(changes, change)
+	}
+	// Read the content: changed tracked files first, then new ones, each in
+	// path order (Git's listing order), within limit.
+	order := make([]int, 0, len(changes))
+	for _, before := range []bool{true, false} {
+		for i, c := range changes {
+			if !c.Deleted && c.Before == before {
+				order = append(order, i)
+			}
+		}
+	}
+	read := 0
+	for _, i := range order {
+		if ctx.Err() != nil {
+			return nil, errScopeCheck
+		}
+		change := &changes[i]
+		if listing.read != nil && !listing.read(change.Path) {
+			info, err := root.Lstat(change.Path)
 			if err != nil {
 				return nil, errScopeCheck
 			}
 			if info.Mode().IsRegular() {
 				change.Mode = 0644
 			}
-			changes = append(changes, change)
 			continue
 		}
-		mode, data, err := scopeContent(root, path, limit-read)
+		mode, data, err := scopeContent(root, change.Path, limit-read)
+		if listing.overLimit && errors.Is(err, errOverLimit) {
+			change.Mode, change.OverLimit = 0644, true
+			continue
+		}
 		if err != nil {
 			return nil, errScopeCheck
 		}
 		read += len(data)
 		change.Mode, change.Data = mode, data
-		changes = append(changes, change)
 	}
 	return changes, nil
 }
+
+// errOverLimit is a regular file larger than the export accepts or than the
+// listing's remaining read budget.
+var errOverLimit = errors.New("changed file over the read limit")
 
 // gitFileMode is the export's mode of a Git tree mode: 0644 or 0755 for a
 // regular file, and 0 (never a publishable mode) for anything else.
@@ -176,7 +199,7 @@ func gitFileMode(mode string) uint32 {
 // them: a regular file is 0755 when its owner may execute it and 0644
 // otherwise. Anything else (a link, a nested repository) has mode 0, which no
 // publication accepts. A file larger than the export accepts, or than limit,
-// cannot be checked.
+// is errOverLimit: it cannot be checked.
 func scopeContent(root *os.Root, rel string, limit int) (uint32, []byte, error) {
 	info, err := root.Lstat(rel)
 	if err != nil {
@@ -186,7 +209,7 @@ func scopeContent(root *os.Root, rel string, limit int) (uint32, []byte, error) 
 		return 0, nil, nil
 	}
 	if info.Size() > workspacebundle.MaxFileBytes || info.Size() > int64(limit) {
-		return 0, nil, errScopeCheck
+		return 0, nil, errOverLimit
 	}
 	f, info, err := openRegular(root, rel)
 	if err != nil {
@@ -194,7 +217,7 @@ func scopeContent(root *os.Root, rel string, limit int) (uint32, []byte, error) 
 	}
 	defer f.Close()
 	if info.Size() > workspacebundle.MaxFileBytes || info.Size() > int64(limit) {
-		return 0, nil, errScopeCheck
+		return 0, nil, errOverLimit
 	}
 	data, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
 	if err != nil || int64(len(data)) != info.Size() {

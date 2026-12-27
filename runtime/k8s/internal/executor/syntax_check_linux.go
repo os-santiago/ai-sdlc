@@ -32,37 +32,45 @@ var errSyntaxCheck = errors.New("syntax check unavailable")
 
 var gitObjectID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
+// syntaxReadLimit bounds the changed content one gate run reads; a variable
+// only for tests.
+var syntaxReadLimit = syntaxgate.MaxTotalBytes
+
 // workspaceSyntax runs the syntax gate over the workspace's changes against
 // the baseline commit baseline, listed as the export holds them
-// (workspaceChanges). With ignored, the new files the ignore rules ignore
-// are listed too: a generation without tools exports them (alignExport
-// prunes them only with tools), so the gate must parse them. With tools the
-// final gate runs after alignExport removed them, and a continuation does
-// not nudge on a file the export will not hold. Only the content of a file
-// in a language the gate parses is read. Deleted paths have nothing to
+// (workspaceChanges, with the ignore rules: alignExport removes every
+// ignored new file before the final gate, in every mode, so neither gate
+// parses or nudges on a file the export will not hold). Only the content of
+// a file in a language the gate parses is read, changed tracked files
+// first, within syntaxReadLimit; a file that does not fit is skipped as
+// over-limit and the gate goes on with the rest, so one large file never
+// makes the whole gate unable to tell. Deleted paths have nothing to
 // parse; a changed path that is not a regular file is skipped
 // (not-regular-file). The base version of a file is read, by its baseline
 // blob id, only for a file that fails, so the gate can skip a file that
 // already failed to parse at the base; a base that is not a regular file
 // has no blob id, and the file is decided without a base. The Python
 // checker runs in a fresh private directory, removed afterwards.
-func workspaceSyntax(ctx context.Context, parent, baseline string, ignored bool) (syntaxgate.Report, error) {
+func workspaceSyntax(ctx context.Context, parent, baseline string) (syntaxgate.Report, error) {
 	ctx, cancel := context.WithTimeout(ctx, syntaxCheckBound)
 	defer cancel()
-	listing := changeListing{ignored: ignored, read: func(path string) bool { return syntaxgate.Language(path) != "" }}
-	changes, err := workspaceChanges(ctx, parent, baseline, "ai-sdlc-syntax-index", syntaxgate.MaxTotalBytes, listing)
+	listing := changeListing{read: func(path string) bool { return syntaxgate.Language(path) != "" }, overLimit: true}
+	changes, err := workspaceChanges(ctx, parent, baseline, "ai-sdlc-syntax-index", syntaxReadLimit, listing)
 	if err != nil {
 		return syntaxgate.Report{}, errSyntaxCheck
 	}
 	var files []syntaxgate.File
-	var notRegular []syntaxgate.Skipped
+	var unread []syntaxgate.Skipped
 	blobs := map[string]string{}
 	for _, c := range changes {
 		switch {
 		case c.Deleted:
 			continue
 		case c.Mode == 0:
-			notRegular = append(notRegular, syntaxgate.Skipped{Path: c.Path, Reason: syntaxgate.SkipNotRegular})
+			unread = append(unread, syntaxgate.Skipped{Path: c.Path, Reason: syntaxgate.SkipNotRegular})
+			continue
+		case c.OverLimit:
+			unread = append(unread, syntaxgate.Skipped{Path: c.Path, Reason: syntaxgate.SkipOverLimit})
 			continue
 		}
 		files = append(files, syntaxgate.File{Path: c.Path, Data: c.Data})
@@ -108,7 +116,7 @@ func workspaceSyntax(ctx context.Context, parent, baseline string, ignored bool)
 		report.Findings = append(kept, decided.Findings...)
 		report.Skipped = append(report.Skipped, decided.Skipped...)
 	}
-	report.Skipped = append(report.Skipped, notRegular...)
+	report.Skipped = append(report.Skipped, unread...)
 	report.Sort()
 	return report, nil
 }
@@ -158,9 +166,8 @@ func syntaxNudge(p Profile, runs, usedSteps int, elapsed time.Duration) (nudgePl
 // A continuation that ends cleanly is checked again against the build
 // record, so an edit it left unbuilt keeps the unbuilt-final-edit label.
 func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, run func(args []string) sccRun, baseline string) sccRun {
-	ignored := !ToolsEnabled(p, a.Tools)
 	for n := 0; n < MaxSyntaxNudges; n++ {
-		report, err := workspaceSyntax(runCtx, parent, baseline, ignored)
+		report, err := workspaceSyntax(runCtx, parent, baseline)
 		_, _ = io.WriteString(syntaxLog, syntaxLogLine("continue", report, err))
 		if err != nil || !report.Refused() {
 			return end
@@ -250,14 +257,12 @@ func generationSteps(parent string) (steps, runs int, ok bool) {
 // generation: for an exit the controller would export (exportedLauncherExit)
 // whose candidate holds a changed file that does not parse, it returns
 // SyntaxInvalidExitCode and that file's location; any other exit, a
-// candidate that parses and a gate that cannot tell keep code. ignored
-// lists the ignored new files too (workspaceSyntax), for a generation
-// without tools, whose export holds them.
-func syntaxGateExit(ctx context.Context, parent string, code int, baseline string, ignored bool) (int, *syntaxgate.Finding) {
+// candidate that parses and a gate that cannot tell keep code.
+func syntaxGateExit(ctx context.Context, parent string, code int, baseline string) (int, *syntaxgate.Finding) {
 	if !exportedLauncherExit(code) {
 		return code, nil
 	}
-	report, err := workspaceSyntax(ctx, parent, baseline, ignored)
+	report, err := workspaceSyntax(ctx, parent, baseline)
 	_, _ = io.WriteString(syntaxLog, syntaxLogLine("final", report, err))
 	if err != nil || !report.Refused() {
 		return code, nil

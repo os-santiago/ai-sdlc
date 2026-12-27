@@ -2,10 +2,12 @@ package candidateformat
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -117,27 +119,30 @@ func TestApplyKeepsTheCandidateUnformattedWithADiagnostic(t *testing.T) {
 	}{
 		"formatter exit":    {Result{Version: ResultVersion, ExitCode: 1, Removed: []string{}, Changes: []Change{}}, Failed, ReasonExit},
 		"formatter timeout": {Result{Version: ResultVersion, ExitCode: 124, TimedOut: true, Removed: []string{}, Changes: []Change{}}, Failed, ReasonTimeout},
-		// Exits that are no verdict on the candidate (issue #1831): the
-		// runner's 125 (not on the reviewed PATH, or killed by a signal) and
-		// a shell's 128+ signal report are infrastructure; 124 without the
-		// runner's timeout and 126/127 are the command's own exit.
-		"formatter not run":  {Result{Version: ResultVersion, ExitCode: 125, Removed: []string{}, Changes: []Change{}}, Skipped, SkipInfrastructure},
-		"formatter signal":   {Result{Version: ResultVersion, ExitCode: 128, Removed: []string{}, Changes: []Change{}}, Skipped, SkipInfrastructure},
-		"formatter oom":      {Result{Version: ResultVersion, ExitCode: 137, Removed: []string{}, Changes: []Change{}}, Skipped, SkipInfrastructure},
-		"formatter exit 124": {Result{Version: ResultVersion, ExitCode: 124, Removed: []string{}, Changes: []Change{}}, Failed, ReasonExit},
-		"formatter exit 126": {Result{Version: ResultVersion, ExitCode: 126, Removed: []string{}, Changes: []Change{}}, Failed, ReasonExit},
-		"formatter exit 127": {Result{Version: ResultVersion, ExitCode: 127, Removed: []string{}, Changes: []Change{}}, Failed, ReasonExit},
-		"invalid result":     {Result{}, Failed, ReasonResult},
-		"not idempotent":     {Result{Version: ResultVersion, Removed: []string{}, Changes: []Change{fixed("src/main/java/App.java")}}, Refused, ReasonNotIdempotent},
-		"removed file":       {Result{Version: ResultVersion, Idempotent: true, Removed: []string{"src/main/java/App.java"}, Changes: []Change{}}, Refused, ReasonRemovedFile},
-		"truncated":          {Result{Version: ResultVersion, Idempotent: true, Truncated: true, Removed: []string{}, Changes: []Change{}}, Refused, ReasonTruncated},
-		"unknown path":       {ok(fixed("src/main/java/New.java")), Refused, ReasonUnknownPath},
-		"untouched file":     {ok(fixed("src/main/java/App.java"), fixed("src/main/java/Other.java")), Refused, ReasonUntouchedPath},
-		"harness file":       {ok(fixed("pom.xml")), Refused, ReasonHarness},
-		"harness glob":       {ok(fixed("src/main/java/generated/Gen.java")), Refused, ReasonHarness},
-		"publication scope":  {ok(fixed("docs/guide.md")), Refused, ReasonPublication},
-		"publication limit":  {ok(Change{Path: "src/main/java/App.java", Data: bytes.Repeat([]byte("x"), 4000)}), Refused, ReasonLimits},
-		"binary content":     {ok(Change{Path: "src/main/java/App.java", Data: []byte("a\x00b")}), Refused, ReasonLimits},
+		// Exits that are no verdict on the candidate (issue #1831): 126
+		// and 127 (cannot execute, not found: the runner's and a shell
+		// wrapper's) are formatter-unavailable; the runner's 125 (could not
+		// start, or killed by a signal) and a shell's 128+ signal report are
+		// infrastructure; 124 without the runner's timeout (a timeout
+		// wrapper inside the command) is the command's own verdict.
+		"formatter not run":        {Result{Version: ResultVersion, ExitCode: 125, Removed: []string{}, Changes: []Change{}}, Skipped, SkipInfrastructure},
+		"formatter signal":         {Result{Version: ResultVersion, ExitCode: 128, Removed: []string{}, Changes: []Change{}}, Skipped, SkipInfrastructure},
+		"formatter oom":            {Result{Version: ResultVersion, ExitCode: 137, Removed: []string{}, Changes: []Change{}}, Skipped, SkipInfrastructure},
+		"formatter exit 124":       {Result{Version: ResultVersion, ExitCode: 124, Removed: []string{}, Changes: []Change{}}, Failed, ReasonExit},
+		"formatter cannot execute": {Result{Version: ResultVersion, ExitCode: 126, Removed: []string{}, Changes: []Change{}}, Skipped, SkipFormatterUnavailable},
+		"formatter not found":      {Result{Version: ResultVersion, ExitCode: 127, Removed: []string{}, Changes: []Change{}}, Skipped, SkipFormatterUnavailable},
+		"formatter exit 123":       {Result{Version: ResultVersion, ExitCode: 123, Removed: []string{}, Changes: []Change{}}, Failed, ReasonExit},
+		"invalid result":           {Result{}, Failed, ReasonResult},
+		"not idempotent":           {Result{Version: ResultVersion, Removed: []string{}, Changes: []Change{fixed("src/main/java/App.java")}}, Refused, ReasonNotIdempotent},
+		"removed file":             {Result{Version: ResultVersion, Idempotent: true, Removed: []string{"src/main/java/App.java"}, Changes: []Change{}}, Refused, ReasonRemovedFile},
+		"truncated":                {Result{Version: ResultVersion, Idempotent: true, Truncated: true, Removed: []string{}, Changes: []Change{}}, Refused, ReasonTruncated},
+		"unknown path":             {ok(fixed("src/main/java/New.java")), Refused, ReasonUnknownPath},
+		"untouched file":           {ok(fixed("src/main/java/App.java"), fixed("src/main/java/Other.java")), Refused, ReasonUntouchedPath},
+		"harness file":             {ok(fixed("pom.xml")), Refused, ReasonHarness},
+		"harness glob":             {ok(fixed("src/main/java/generated/Gen.java")), Refused, ReasonHarness},
+		"publication scope":        {ok(fixed("docs/guide.md")), Refused, ReasonPublication},
+		"publication limit":        {ok(Change{Path: "src/main/java/App.java", Data: bytes.Repeat([]byte("x"), 4000)}), Refused, ReasonLimits},
+		"binary content":           {ok(Change{Path: "src/main/java/App.java", Data: []byte("a\x00b")}), Refused, ReasonLimits},
 	} {
 		tree, e := Apply(manifest(), source, exported, tc.r)
 		if e.Outcome != tc.outcome || e.Reason != tc.reason || digest(tree) != digest(exported) || e.OutputTreeSHA256 != digest(exported) || e.InputTreeSHA256 != e.OutputTreeSHA256 {
@@ -242,5 +247,23 @@ func TestEvidenceSampleFitsTheEncodedBound(t *testing.T) {
 	raw := e.Encode()
 	if raw == nil || len(raw) > MaxEvidenceBytes || e.Files != 6 || len(e.Paths) == 0 || len(e.Paths) == 6 || e.Reason != ReasonUntouchedPath {
 		t.Fatal("evidence", len(raw), e.Files, len(e.Paths))
+	}
+}
+
+// The capture counter's closed label sets name every outcome and reason
+// (metrics.CandidateFormat), so no evidence is folded to "other".
+func TestEveryOutcomeAndReasonIsACounterLabel(t *testing.T) {
+	for outcome, rs := range reasons {
+		if !slices.Contains(metrics.CandidateFormatOutcomes, outcome) {
+			t.Fatal("outcome", outcome)
+		}
+		for reason := range rs {
+			if reason == "" {
+				reason = "none"
+			}
+			if !slices.Contains(metrics.CandidateFormatReasons, reason) {
+				t.Fatal("reason", reason)
+			}
+		}
 	}
 }

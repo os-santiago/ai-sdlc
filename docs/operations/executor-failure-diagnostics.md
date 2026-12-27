@@ -633,9 +633,10 @@ and nothing is fetched. Every other file is skipped with a recorded reason:
 failed to parse; a base that is not a regular file, such as a link, counts
 as no base), `jsonc` (TypeScript configuration such as `tsconfig.json`,
 `tsconfig.app.json` or `jsconfig.json`, a file in a `.vscode` directory,
-`devcontainer.json`, `.eslintrc.json`), `templated-yaml` (a YAML file under a
-`templates` directory, or one containing `{{` not preceded by `$`: a GitHub
-Actions `${{ ... }}` expression is parsed as plain YAML), `fixture-path` (a
+`devcontainer.json`, `.eslintrc.json`), `templated-yaml` (a YAML file
+containing `{{` not preceded by `$`: a GitHub Actions `${{ ... }}`
+expression, an OpenShift Template or any other YAML without a directive is
+parsed as plain YAML), `fixture-path` (a
 JSON or YAML file in a `testdata/`, `fixtures/` or `__fixtures__/`
 directory, or a Go file under `testdata/`; a Python file is never skipped
 as a fixture), `not-regular-file`, `parser-limit`, `over-limit` and
@@ -643,11 +644,15 @@ as a fixture), `not-regular-file`, `parser-limit`, `over-limit` and
 directory with an empty environment (apart from `LC_ALL`); isolated mode
 keeps a module planted in the repository or on `PYTHONPATH` out of it.
 
-The gate lists the files the export holds. A generation without generator
-tools exports every file of the repository, including new files its ignore
-rules ignore, so the gate lists those too. With tools, `alignExport` removes
-such files before the final gate, and the continuation does not nudge on
-them.
+The gate lists the files the export holds. It lists the candidate with the
+repository's ignore rules, and the launcher removes every ignored new file
+(a virtualenv, a type checker's cache) before every exported exit, with or
+without generator tools ([ignored files are not exported](verification-repair.md#ignored-files-are-not-exported)),
+so the gate never parses or nudges on a vendored file and the export holds
+no file the gate did not see. Only files in a language the gate parses are
+read, changed tracked files first, within 64 MiB. A file that does not fit
+is skipped as `over-limit` and the gate goes on with the rest, so a large
+new file never hides an edit to an existing one.
 
 The gate runs twice:
 
@@ -1323,7 +1328,7 @@ changed nothing net, which stops as `repair-no-change`.
 | `prepared-input` | `capture-prepared-input` | A prepared input did not decode: the original source, the assignment, the repair's starting tree or its review items. An assignment refused only because its expiry or its external review round's deadline passed is `claim-lapsed` (or `timeout`/`canceled` when the capture's context ended first), never `prepared-input`. | `stopped-safely` |
 | `lifecycle` | `capture-lifecycle` | The lifecycle could not capture at all: a concurrent capture held it, or it had already stopped or captured. The claim is not stopped again. | `stopped-safely` |
 | `internal` | `capture-internal` | The capture panicked. | `stopped-safely` |
-| `format-failed` | `capture-format-failed` | The manifest's formatter (the [format step](project-manifest-installation.md)) exited nonzero on the exported candidate, typically because it cannot parse a changed file (issue #1831, migration 0106). A formatter timeout, an invalid runner result, or an exit that is no verdict (125 for a formatter not on the reviewed `PATH` or killed by a signal, 128 or above) is not this refusal: the candidate is captured unformatted, as before. | `failed` |
+| `format-failed` | `capture-format-failed` | The manifest's formatter (the [format step](project-manifest-installation.md)) exited nonzero on the exported candidate, typically because it cannot parse a changed file (issue #1831, migration 0106). A formatter timeout, an invalid runner result, or an exit that is no verdict (126 and 127, `skipped/formatter-unavailable`; 125 and 128 or above, `skipped/infrastructure`) is not this refusal: the candidate is captured unformatted, as before. | `failed` |
 
 Like `uncertain` before it, every reason is terminal for the attempt. It
 grants no candidate, retry, claim renewal or release, and only the claim

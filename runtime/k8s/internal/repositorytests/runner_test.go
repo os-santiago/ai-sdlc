@@ -283,3 +283,30 @@ func TestRunWithAMissingProgramReadsNoReport(t *testing.T) {
 		t.Fatal("a command that could not be found has no report", got, err)
 	}
 }
+
+// Format names a formatter not on the reviewed PATH 127, apart from a
+// command killed by a signal (125) and its own exit codes (issue #1831).
+func TestFormatSeparatesNotFoundFromASignal(t *testing.T) {
+	r, _ := runner(t, nil, "")
+	format := func(command ...string) int {
+		t.Helper()
+		r.Verification.Format = &project.Format{Command: command, TimeoutSeconds: 30}
+		code, timedOut, err := r.Format(context.Background())
+		if err != nil || timedOut {
+			t.Fatal(command, err, timedOut)
+		}
+		return code
+	}
+	if got := format("no-such-formatter-1831"); got != FormatNotFoundExitCode {
+		t.Fatal("not found", got)
+	}
+	if got := format("/bin/sh", "-c", "kill -KILL $$"); got != 125 {
+		t.Fatal("signal", got)
+	}
+	if got := format("/bin/sh", "-c", "exit 2"); got != 2 {
+		t.Fatal("own exit", got)
+	}
+	if got := format("/bin/sh", "-c", "exit 0"); got != 0 {
+		t.Fatal("success", got)
+	}
+}

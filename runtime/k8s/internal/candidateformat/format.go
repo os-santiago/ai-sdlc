@@ -67,25 +67,29 @@ const (
 
 // Reasons for a non-applied outcome.
 const (
-	ReasonExit           = "formatter-exit"
-	ReasonTimeout        = "formatter-timeout"
-	ReasonResult         = "result-invalid"
-	ReasonNotIdempotent  = "not-idempotent"
-	ReasonRemovedFile    = "removed-file"
-	ReasonTruncated      = "truncated"
-	ReasonUnknownPath    = "unknown-path"
-	ReasonUntouchedPath  = "untouched-path"
-	ReasonOutsidePaths   = "outside-paths"
-	ReasonHarness        = "harness"
-	ReasonPublication    = "publication-scope"
-	ReasonLimits         = "publication-limits"
-	ReasonRevertsChange  = "reverts-candidate"
-	SkipInstallation     = "installation"
-	SkipTime             = "time"
-	SkipDependencies     = "dependencies-unavailable"
-	SkipExternalReview   = "external-review"
-	SkipInfrastructure   = "infrastructure"
-	SkipCandidateInvalid = "candidate-invalid"
+	ReasonExit          = "formatter-exit"
+	ReasonTimeout       = "formatter-timeout"
+	ReasonResult        = "result-invalid"
+	ReasonNotIdempotent = "not-idempotent"
+	ReasonRemovedFile   = "removed-file"
+	ReasonTruncated     = "truncated"
+	ReasonUnknownPath   = "unknown-path"
+	ReasonUntouchedPath = "untouched-path"
+	ReasonOutsidePaths  = "outside-paths"
+	ReasonHarness       = "harness"
+	ReasonPublication   = "publication-scope"
+	ReasonLimits        = "publication-limits"
+	ReasonRevertsChange = "reverts-candidate"
+	SkipInstallation    = "installation"
+	SkipTime            = "time"
+	SkipDependencies    = "dependencies-unavailable"
+	SkipExternalReview  = "external-review"
+	SkipInfrastructure  = "infrastructure"
+	// SkipFormatterUnavailable: the formatter could not be run at all, its
+	// program not found or not executable (exit 127 or 126, the runner's
+	// and a shell wrapper's "not found" and "cannot execute"; issue #1831).
+	SkipFormatterUnavailable = "formatter-unavailable"
+	SkipCandidateInvalid     = "candidate-invalid"
 )
 
 var reasons = map[string]map[string]bool{
@@ -94,7 +98,7 @@ var reasons = map[string]map[string]bool{
 	Failed:    {ReasonExit: true, ReasonTimeout: true, ReasonResult: true},
 	Refused: {ReasonNotIdempotent: true, ReasonRemovedFile: true, ReasonTruncated: true, ReasonUnknownPath: true, ReasonUntouchedPath: true,
 		ReasonOutsidePaths: true, ReasonHarness: true, ReasonPublication: true, ReasonLimits: true, ReasonRevertsChange: true},
-	Skipped: {SkipInstallation: true, SkipTime: true, SkipDependencies: true, SkipExternalReview: true, SkipInfrastructure: true, SkipCandidateInvalid: true},
+	Skipped: {SkipInstallation: true, SkipTime: true, SkipDependencies: true, SkipExternalReview: true, SkipInfrastructure: true, SkipCandidateInvalid: true, SkipFormatterUnavailable: true},
 }
 
 // ErrResult is an invalid runner result.
@@ -223,15 +227,27 @@ func Skip(tree workspacebundle.Bundle, reason string) Evidence {
 	return Evidence{Version: EvidenceVersion, Outcome: Skipped, Reason: reason, InputTreeSHA256: digest, OutputTreeSHA256: digest}
 }
 
-// formatterDidNotDecide reports an exit code that is no verdict of the
-// formatter on the candidate (issue #1831): 125, which the runner reports
-// for a program not on the reviewed PATH and for a command killed by a
-// signal (an out-of-memory kill, say), and 128 or above, a shell's report of
-// a child killed by a signal. The step is then skipped as infrastructure and
-// the candidate is captured unformatted, as before; only a formatter that
-// ran and exited with its own nonzero verdict is Failed (formatter-exit),
-// which capture refuses.
-func formatterDidNotDecide(code int) bool { return code == 125 || code >= 128 }
+// formatterSkip names an exit code that is no verdict of the formatter on
+// the candidate (issue #1831), or "" for a verdict. 126 and 127 are a
+// program that cannot execute or was not found (the runner reports 127 for
+// a program not on the reviewed PATH; a shell wrapper reports both):
+// formatter-unavailable. 125 is a command the runner could not start or
+// that a signal killed (an out-of-memory kill, say), and 128 or above a
+// shell's report of a child killed by a signal: infrastructure. The step is
+// then skipped and the candidate is captured unformatted, as before; only
+// a formatter that ran and exited with its own nonzero verdict is Failed
+// (formatter-exit), which capture refuses. A timeout wrapper inside the
+// manifest command exits 124 on its own expiry, which is such a verdict:
+// bound the formatter with format.timeoutSeconds instead.
+func formatterSkip(code int) string {
+	switch {
+	case code == 126 || code == 127:
+		return SkipFormatterUnavailable
+	case code == 125 || code >= 128:
+		return SkipInfrastructure
+	}
+	return ""
+}
 
 // Apply decides the formatter's result r for the exported candidate tree
 // against source, the original base tree the candidate's delta is built
@@ -239,7 +255,7 @@ func formatterDidNotDecide(code int) bool { return code == 125 || code >= 128 }
 // evidence. The tree is the formatted one only when every rule holds:
 //
 //   - the formatter exited 0 within its timeout (an exit that is no verdict,
-//     formatterDidNotDecide, is skipped as infrastructure), and a second run on its own
+//     formatterSkip, is skipped), and a second run on its own
 //     output changed nothing (idempotent);
 //   - it removed no tracked file and its changes were not truncated;
 //   - every file it changed is a file of the candidate tree that the
@@ -267,8 +283,8 @@ func Apply(m project.Manifest, source, tree workspacebundle.Bundle, r Result) (w
 		return keep(Failed, ReasonResult, nil)
 	case r.TimedOut:
 		return keep(Failed, ReasonTimeout, nil)
-	case formatterDidNotDecide(r.ExitCode):
-		return keep(Skipped, SkipInfrastructure, nil)
+	case formatterSkip(r.ExitCode) != "":
+		return keep(Skipped, formatterSkip(r.ExitCode), nil)
 	case r.ExitCode != 0:
 		return keep(Failed, ReasonExit, nil)
 	case len(r.Removed) > 0:
