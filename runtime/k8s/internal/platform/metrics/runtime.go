@@ -127,6 +127,11 @@ var (
 	intakeReadinessFailOpen = Default.NewCounter("ai_sdlc_intake_readiness_fail_open_total",
 		"Eligible issue revisions the intake recorded without a ready repository, by warning: readiness-error (every readiness attempt ended in an infrastructure error), readiness-unclaimed, readiness-overdue, gate-unavailable (the gate could not run).",
 		OneOf("warning", IntakeReadinessWarnings...))
+	intakeAuthorizationUnavailable = Default.NewCounter("ai_sdlc_intake_authorization_unavailable_total",
+		"Eligible dependency advisory issues the intake skipped in a scan because their authorization could not be read completely, by reason: label-event (the authorizing label event), authorship (the GraphQL read), body-mismatch, updated-mismatch (docs/operations/metrics.md#intake-authorization).",
+		OneOf("reason", IntakeAuthorizationUnavailableReasons...))
+	intakeAuthorizationUnavailableIssues = Default.NewGauge("ai_sdlc_intake_authorization_unavailable_issues",
+		"Issues whose authorization was unavailable in at least 5 intake scans in a row (in memory: a restart resets it); each keeps its hold and its open dependency disposition until a scan reads it.")
 	intakeReadinessInherited = Default.NewCounter("ai_sdlc_intake_readiness_inherited_total",
 		"Eligible issue revisions the intake recorded on an earlier base revision's recent ready result while their own base revision was checked for the first time (readiness-inherited, docs/operations/repository-readiness.md).")
 )
@@ -137,6 +142,26 @@ func IntakeReadinessInherited(n int) {
 	if n > 0 {
 		intakeReadinessInherited.Add(float64(n))
 	}
+}
+
+// IntakeAuthorizationUnavailableReasons is the closed label set of
+// unavailable authorization reads (intake.AuthorizationUnavailableReasons).
+var IntakeAuthorizationUnavailableReasons = []string{"label-event", "authorship", "body-mismatch", "updated-mismatch"}
+
+// IntakeAuthorizationUnavailable counts n issues skipped for reason;
+// reasons outside the closed set and n below 1 record nothing.
+func IntakeAuthorizationUnavailable(reason string, n int) {
+	for _, r := range IntakeAuthorizationUnavailableReasons {
+		if r == reason && n > 0 {
+			intakeAuthorizationUnavailable.Add(float64(n), r)
+		}
+	}
+}
+
+// IntakeAuthorizationUnavailableIssues records how many issues are past the
+// unavailable streak; negative counts record 0.
+func IntakeAuthorizationUnavailableIssues(n int) {
+	intakeAuthorizationUnavailableIssues.Set(float64(max(n, 0)))
 }
 
 // IntakeReadinessWarnings is the closed label set of readiness fail-open

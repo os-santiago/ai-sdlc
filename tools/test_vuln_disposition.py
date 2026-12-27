@@ -2092,5 +2092,25 @@ class SummaryTests(unittest.TestCase):
             disposition.encode_summary(missing)
 
 
+
+class FindingCorpusTests(unittest.TestCase):
+    """The intake's Go pre-filter (runtime/k8s/internal/intake/finding.go, #1732 stage 3 part 2b) reads the
+    same reported-finding grammar: both test the shared corpus finding-lines.json."""
+
+    def test_the_shared_corpus_is_the_finding_grammar(self):
+        corpus = json.loads((FIXTURES / 'finding-lines.json').read_text())['lines']
+        self.assertTrue(any(c['finding'] for c in corpus) and not all(c['finding'] for c in corpus))
+        for case in corpus:
+            with self.subTest(line=case['line']):
+                self.assertEqual(disposition.FINDING.fullmatch(case['line']) is not None, case['finding'])
+                if case['finding']:
+                    # The line is read as a finding: the check decides it (an advisory, or a refusal of
+                    # its module or package), never "no finding".
+                    try:
+                        self.assertIsNotNone(disposition.parse_findings(case['line']))
+                    except disposition.AdvisoryError:
+                        pass
+
+
 if __name__ == '__main__':
     unittest.main()

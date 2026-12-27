@@ -43,10 +43,6 @@ type Poller struct {
 	// otherwise. The installation sets it only with generator tools on.
 	// Off, open dispositions are released (disabled) and terminal ones stay.
 	Dispositions bool
-	// DispositionRequested reports whether a snapshot is an authorized
-	// dependency advisory (the intake's authorization reads, stage 2b).
-	// Nil requests none.
-	DispositionRequested func(Snapshot) bool
 }
 
 // Hold is one issue the scan held: because another issue's lane of the
@@ -111,6 +107,24 @@ type ScanResult struct {
 	DispositionUnavailable int
 	DispositionsSuperseded int
 	DispositionSweepFailed bool
+	// AuthorizationUnavailable lists the issues this scan skipped because
+	// their authorization could not be read completely (authorization.go):
+	// nothing was recorded for them and their hold and disposition row
+	// stay as they were. The end-of-scan sweeps leave them out.
+	AuthorizationUnavailable []AuthorizationUnavailable
+	// AuthorizationDeferred lists the issues this scan deferred: the gate
+	// would have decided them, but their authorization was not read (their
+	// head changed between the snapshot and the recording). Like skipped
+	// issues, nothing was recorded for them and the sweeps leave them out;
+	// they are not counted unavailable.
+	AuthorizationDeferred []int
+}
+
+// AuthorizationUnavailable is one issue a scan skipped, with the reason
+// (AuthorizationUnavailableReasons).
+type AuthorizationUnavailable struct {
+	Issue  int
+	Reason string
 }
 type lease struct {
 	token    string
@@ -244,6 +258,11 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 	if err := p.DB.Pool.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&started); err != nil {
 		return result, scanFailure("lane-clock", errors.New("intake database clock unavailable"))
 	}
+	// skipped are the issues whose authorization was unavailable: the scan
+	// stays complete for the sweeps, which leave exactly these issues out
+	// (design v1.2, M1), so an issue unreadable on every scan never stops
+	// the sweeps of the rest of the repository.
+	var skipped []int
 	for page := 1; page <= p.Config.MaxPages; page++ {
 		issues, err := p.Source.Issues(ctx, time.Time{}, page)
 		if err != nil {
@@ -272,16 +291,26 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 			// Capture the start of the actual authoritative reads, not a later
 			// database commit time that could follow a long row-lock wait.
 			observedAt := time.Now().UTC()
-			snapshot, err := p.snapshot(ctx, listed.Number)
+			snapshot, auth, err := p.snapshot(ctx, listed.Number)
 			if err != nil {
 				return result, err
 			}
 			if !snapshot.Eligible && !tracked {
 				continue
 			}
-			outcome, err := p.record(ctx, snapshot, reserved.token, observedAt)
+			outcome, err := p.record(ctx, snapshot, auth, reserved.token, observedAt)
 			if err != nil {
 				return result, scanFailure("record", err)
+			}
+			if outcome.skipped {
+				result.AuthorizationUnavailable = append(result.AuthorizationUnavailable, AuthorizationUnavailable{Issue: snapshot.Issue.Number, Reason: auth.reason})
+				skipped = append(skipped, snapshot.Issue.Number)
+				continue
+			}
+			if outcome.deferred {
+				result.AuthorizationDeferred = append(result.AuthorizationDeferred, snapshot.Issue.Number)
+				skipped = append(skipped, snapshot.Issue.Number)
+				continue
 			}
 			if outcome.created {
 				result.Recorded++
@@ -321,8 +350,10 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 			// Only a complete scan proves that an open disposition it did
 			// not observe is no longer wanted (its issue was closed or lost
 			// its label or authorization): it is superseded, so no open row
-			// outlives the scan that stopped seeing its issue.
-			if superseded, err := store.SupersedeUnobservedDispositions(ctx, p.DB, p.Config.Repository, started); err == nil {
+			// outlives the scan that stopped seeing its issue. A skipped
+			// issue keeps its row: the next scan that reads it releases it
+			// once past its bound (disposition-expired).
+			if superseded, err := store.SupersedeUnobservedDispositions(ctx, p.DB, p.Config.Repository, started, skipped); err == nil {
 				result.DispositionsSuperseded = superseded
 			} else {
 				result.DispositionSweepFailed = true
@@ -333,14 +364,14 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 			// written (role provisioning has not granted it yet) fails the
 			// scan only when this scan held an issue.
 			if !p.ConcurrentLanes {
-				if held, err := store.ReleaseStaleHolds(ctx, p.DB, p.Config.Repository, started); err == nil {
+				if held, err := store.ReleaseStaleHolds(ctx, p.DB, p.Config.Repository, started, skipped); err == nil {
 					result.Held = held
 				} else if len(result.Holds) > 0 {
 					return result, scanFailure("lane-holds", err)
 				} else {
 					result.HoldReleaseFailed = true
 				}
-			} else if err := store.ReleaseRepositoryHolds(ctx, p.DB, p.Config.Repository); err != nil {
+			} else if err := store.ReleaseRepositoryHolds(ctx, p.DB, p.Config.Repository, skipped); err != nil {
 				// With concurrent lanes no issue waits for another's lane:
 				// lane holds left from before the option was set are
 				// released. A release that cannot be written is reported,
@@ -350,7 +381,7 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 				// Readiness holds still apply with concurrent lanes: those
 				// this complete scan did not renew are released (all of
 				// them when the readiness gate is off too).
-				if held, err := store.ReleaseStaleHolds(ctx, p.DB, p.Config.Repository, started); err == nil {
+				if held, err := store.ReleaseStaleHolds(ctx, p.DB, p.Config.Repository, started, skipped); err == nil {
 					result.Held = held
 				} else {
 					result.HoldReleaseFailed = true
@@ -414,37 +445,110 @@ func sameRequest(a, b forge.Issue) bool {
 	return true
 }
 
-func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, error) {
+// snapshot reads an issue twice, its authorizing label event between the
+// reads and, when the disposition gate needs it (authorizationRequested),
+// its authorship facts between them too, so every fact belongs to the one
+// version the two equal reads show. It returns the snapshot and the issue's
+// authorization; a rate limit on the authorship reads is a scan failure,
+// any other failure of them an unavailable authorization.
+func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, authorization, error) {
+	none := authorization{}
 	first, err := p.Source.Issue(ctx, number)
 	if err != nil {
-		return Snapshot{}, scanFailure("snapshot-issue", err)
+		return Snapshot{}, none, scanFailure("snapshot-issue", err)
 	}
 	actor, event, err := p.Source.LabelActor(ctx, number, p.Config.TriggerLabel)
 	if err != nil {
-		return Snapshot{}, scanFailure("snapshot-label-actor", err)
+		return Snapshot{}, none, scanFailure("snapshot-label-actor", err)
+	}
+	var reads *authorshipReads
+	if source, ok := p.Source.(AuthorshipSource); ok && p.authorizationRequested(first, actor, event) {
+		// A dispatched issue enters the gate again only when record
+		// delivers it again (a stranded pull request the release manager
+		// superseded, issue #1508); otherwise record returns at its
+		// dispatch key first. Its authorization is read only then: no
+		// call is spent on a dispatched issue, and a failing read never
+		// counts it unavailable. A head lookup that fails stops the scan.
+		// Whatever the head shows by the time record runs, record never
+		// lets an unread issue reach the gate (authorizationDue).
+		dispatched, err := p.dispatchedHead(ctx, first, actor, event)
+		if err != nil {
+			return Snapshot{}, none, scanFailure("revision-lookup", err)
+		}
+		if !dispatched {
+			read, err := readAuthorship(ctx, source, number, event, p.Config.TriggerLabel, actor.ID)
+			if err != nil {
+				return Snapshot{}, none, scanFailure("snapshot-authorship", err)
+			}
+			reads = &read
+		}
 	}
 	last, err := p.Source.Issue(ctx, number)
 	if err != nil {
-		return Snapshot{}, scanFailure("snapshot-issue", err)
+		return Snapshot{}, none, scanFailure("snapshot-issue", err)
 	}
 	a, _ := json.Marshal(first)
 	b, _ := json.Marshal(last)
 	if authority.Digest(a) != authority.Digest(b) {
-		return Snapshot{}, scanFailure("snapshot-changed", errors.New("issue changed during authorization read"))
+		return Snapshot{}, none, scanFailure("snapshot-changed", errors.New("issue changed during authorization read"))
 	}
 	snapshot := Snapshot{Version: 1, Repository: p.Config.Repository, Issue: last, ConfigDigest: p.Config.Digest(), AuthorizedActor: actor, LabelEventID: event}
 	snapshot.Eligible = last.State == "open" && last.HasLabel(p.Config.TriggerLabel) && p.Config.AllowsActor(actor) && event > 0
 	if snapshot.Eligible {
 		snapshot.BaseSHA, err = p.Source.BaseSHA(ctx, p.Config.BaseBranch)
 		if err != nil {
-			return Snapshot{}, scanFailure("snapshot-base", err)
+			return Snapshot{}, none, scanFailure("snapshot-base", err)
 		}
 	}
 	snapshot.Revision = snapshot.ContentRevision()
 	if err := snapshot.validateContent(p.Config); err != nil {
-		return Snapshot{}, scanFailure("snapshot-content", err)
+		return Snapshot{}, none, scanFailure("snapshot-content", err)
 	}
-	return snapshot, nil
+	// The reads were requested on the first read; the second is equal to
+	// it, so the snapshot is eligible and its issue is the one they bind.
+	auth := none
+	if reads != nil && snapshot.Eligible {
+		auth = p.decideAuthorization(*reads, last)
+	}
+	return snapshot, auth, nil
+}
+
+// dispatchedHead reports whether the issue's head is the dispatch key of the
+// eligible snapshot the first read shows (contentKey, under the current
+// configuration and authority revision) and record would not deliver it
+// again: the issue was recorded for dispatch with this content, and no
+// stranded pull request of its generation was superseded (the check record
+// makes, strandedSuperseded). The second read must equal the first, so the
+// snapshot record sees has the same key. When the head record sees is not
+// what this check saw (a supersession committed, or the policy revision
+// changed, in between), record defers the unread issue to the next scan.
+func (p Poller) dispatchedHead(ctx context.Context, first forge.Issue, actor forge.Actor, event int64) (bool, error) {
+	policy, _, err := p.current()
+	if err != nil {
+		return false, err
+	}
+	s := Snapshot{Version: 1, Repository: p.Config.Repository, Issue: first, ConfigDigest: p.Config.Digest(), AuthorizedActor: actor, LabelEventID: event, Eligible: true, AuthorityRevision: policy.Revision()}
+	s.Revision = s.ContentRevision()
+	var head string
+	err = p.DB.Pool.QueryRowContext(ctx, `SELECT content_key FROM intake_heads WHERE repository=$1 AND issue_number=$2`, p.Config.Repository, first.Number).Scan(&head)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.New("intake head lookup failed")
+	}
+	if head != contentKey(s, false) {
+		return false, nil
+	}
+	superseded := false
+	if err := p.DB.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		superseded, err = p.strandedSuperseded(ctx, tx, s)
+		return err
+	}); err != nil {
+		return false, errors.New("intake stranding lookup failed")
+	}
+	return !superseded, nil
 }
 
 // recordOutcome is what record did with one snapshot: recorded a new
@@ -465,6 +569,13 @@ type recordOutcome struct {
 	redelivered bool
 	readiness   readinessOutcome
 	disposition dispositionOutcome
+	// skipped: the issue's authorization was unavailable and the gate
+	// would have decided it; nothing was recorded or released.
+	skipped bool
+	// deferred: the gate would have decided the issue but its
+	// authorization was not read this scan; nothing was recorded or
+	// released.
+	deferred bool
 }
 
 // contentKey identifies what the intake recorded for an issue: the content
@@ -480,7 +591,7 @@ func contentKey(snapshot Snapshot, admissionOnly bool) string {
 	return authority.Digest([]byte(key))
 }
 
-func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string, observedAt time.Time) (recordOutcome, error) {
+func (p Poller) record(ctx context.Context, snapshot Snapshot, auth authorization, leaseToken string, observedAt time.Time) (recordOutcome, error) {
 	if observedAt.IsZero() || observedAt.After(time.Now().Add(5*time.Second)) {
 		return recordOutcome{}, errors.New("invalid issue observation time")
 	}
@@ -545,6 +656,26 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 				return observe(generation, dispatchKey)
 			}
 			outcome.redelivered = true
+		}
+		// The gate decides every other eligible observation: one whose
+		// authorization is unavailable is skipped (design v1.1, M1). Its
+		// hold, its row and its observation stay as they are; a dispatched
+		// issue was observed above, as before, unless it is delivered
+		// again, which the gate decides like any other.
+		if snapshot.Eligible && auth.state == authorizationUnavailable {
+			outcome.skipped = true
+			return nil
+		}
+		// No eligible observation reaches the gate with unread facts
+		// (#1811 audit LOW-5, LOW-6): the reads were skipped because the
+		// head was dispatched when the snapshot was taken, and the head
+		// record sees differs (a supersession committed, or the policy
+		// revision changed, in between). The issue is deferred like a
+		// skipped one, without counting it unavailable; the next scan
+		// reads it.
+		if snapshot.Eligible && auth.state == authorizationNotRequested && p.authorizationDue(snapshot.Issue, snapshot.AuthorizedActor, snapshot.LabelEventID) {
+			outcome = recordOutcome{deferred: true}
+			return nil
 		}
 		// The head is this content's admission-only revision (issue #1355):
 		// admission decides it independently of the lane. A refused one
@@ -613,7 +744,7 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 		if snapshot.Eligible {
 			// The disposition gate runs first (disposition.go): a
 			// not_affected issue waits for no lane and no readiness.
-			gate, err := p.dispositionGate(ctx, tx, snapshot, generation, queuedHead)
+			gate, err := p.dispositionGate(ctx, tx, snapshot, auth, generation, queuedHead)
 			if err != nil {
 				return err
 			}

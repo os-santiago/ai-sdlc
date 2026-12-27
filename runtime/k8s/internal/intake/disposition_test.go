@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -50,7 +51,11 @@ func TestDispositionDecisionTable(t *testing.T) {
 		{"open row, policy changed", dispositionInput{Found: true, Row: row(store.DispositionRunning, ""), Applies: true, Authority: strings.Repeat("b", 64), Now: t0}, dispositionRelease, store.ReleasePolicyChanged},
 		{"terminal, gate on", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: true, Now: t0}, dispositionHoldTerminal, ""},
 		{"terminal, gate off", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: false, Now: t0.Add(48 * time.Hour)}, dispositionPass, ""},
-		{"terminal, not authorized", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: false, Now: t0}, dispositionPass, ""},
+		{"terminal, not authorized", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: false, Refused: true, Now: t0}, dispositionPass, ""},
+		{"open row, refused", dispositionInput{Found: true, Row: row(store.DispositionPending, ""), Refused: true, Now: t0}, dispositionRelease, store.ReleaseUnauthorized},
+		{"running row, refused", dispositionInput{Found: true, Row: row(store.DispositionRunning, ""), Refused: true, Now: t0}, dispositionRelease, store.ReleaseUnauthorized},
+		{"decided row, refused", dispositionInput{Found: true, Row: row(store.DispositionDecided, store.VerdictNotAffected), Refused: true, Now: t0}, dispositionRelease, store.ReleaseUnauthorized},
+		{"no row, refused", dispositionInput{Refused: true, Accepted: true}, dispositionPass, ""},
 		{"terminal, policy changed", dispositionInput{Found: true, Row: row(store.DispositionNotAffected, store.VerdictNotAffected), Applies: true, Authority: strings.Repeat("b", 64), Now: t0}, dispositionHoldTerminal, ""},
 		{"to generation", dispositionInput{Found: true, Row: row(store.DispositionToGeneration, ""), Applies: true, Now: t0}, dispositionPass, ""},
 		{"unknown state", dispositionInput{Found: true, Row: row("bogus", ""), Applies: true, Now: t0}, dispositionPass, ""},
@@ -80,10 +85,12 @@ TRUNCATE disposition_feedback, dependency_dispositions;
 ALTER TABLE dependency_dispositions ENABLE TRIGGER dependency_disposition_no_truncate;
 ALTER TABLE disposition_feedback ENABLE TRIGGER disposition_feedback_no_truncate;`
 
-const advisoryBody = "Dependency advisory fixture"
+// advisoryBody is a dependency advisory body: one visible reported finding
+// (reportsFinding).
+const advisoryBody = "Dependency advisory fixture\n\n> rest-villains: CVE-2022-22965 critical, package org.springframework:spring-beans, fixed in 5.3.18.\n"
 
-// dispositionSetup turns the gate on for issues whose body is the advisory
-// fixture (the stand-in for the stage 2b authorization reads).
+// dispositionSetup turns the gate on; the lane source's authorship reads
+// authorize every advisory body by default.
 func dispositionSetup(t *testing.T, numbers ...int) laneFixture {
 	t.Helper()
 	f := laneSetup(t, numbers...)
@@ -96,7 +103,6 @@ func dispositionSetup(t *testing.T, numbers ...int) laneFixture {
 	}
 	t.Cleanup(func() { _ = truncate() })
 	f.poller.Dispositions = true
-	f.poller.DispositionRequested = func(s Snapshot) bool { return s.Issue.Body == advisoryBody }
 	return f
 }
 
@@ -493,7 +499,9 @@ func TestDispositionTerminalRowHoldsOnlyUnderTheGate(t *testing.T) {
 		held bool
 	}{
 		{"authorized", func(*laneFixture) {}, true},
-		{"authorization revoked", func(f *laneFixture) { f.poller.DispositionRequested = func(Snapshot) bool { return false } }, false},
+		{"authorization revoked", func(f *laneFixture) {
+			f.lanes.authorship[370] = func(a *forge.Authorship) { a.Author = &forge.Account{Type: "Bot"} }
+		}, false},
 		{"switch off", func(f *laneFixture) { f.poller.Dispositions = false }, false},
 	} {
 		f := dispositionSetup(t, 370)
@@ -578,7 +586,6 @@ func TestDispositionGateRunsBeforeReadiness(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = f.admin.Pool.Exec(emptyDispositions) })
 	f.poller.Dispositions = true
-	f.poller.DispositionRequested = func(s Snapshot) bool { return s.Issue.Body == advisoryBody }
 	f.advisory(370)
 	first := f.scan(t)
 	if len(first.Holds) != 1 || first.Holds[0].Reason != store.LaneHoldDispositionPending {

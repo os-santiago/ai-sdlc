@@ -404,3 +404,24 @@ func TestIntakeHoldReleaseFailuresAreCounted(t *testing.T) {
 		t.Fatal("hold release failure not counted", v, ok)
 	}
 }
+
+func TestIntakeAuthorizationUnavailableIsCountedByClosedReason(t *testing.T) {
+	before, _ := Default.Sample("ai_sdlc_intake_authorization_unavailable_total", "body-mismatch")
+	IntakeAuthorizationUnavailable("body-mismatch", 2)
+	IntakeAuthorizationUnavailable("body-mismatch", 0)
+	IntakeAuthorizationUnavailable("issue text", 3)
+	if v, ok := Default.Sample("ai_sdlc_intake_authorization_unavailable_total", "body-mismatch"); !ok || v != before+2 {
+		t.Fatal("unavailable authorization not counted", v, ok)
+	}
+	if _, ok := Default.Sample("ai_sdlc_intake_authorization_unavailable_total", "issue text"); ok {
+		t.Fatal("unknown reason recorded")
+	}
+	IntakeAuthorizationUnavailableIssues(3)
+	if v, ok := Default.Sample("ai_sdlc_intake_authorization_unavailable_issues"); !ok || v != 3 {
+		t.Fatal("unavailable issues not recorded", v, ok)
+	}
+	IntakeAuthorizationUnavailableIssues(-1)
+	if v, _ := Default.Sample("ai_sdlc_intake_authorization_unavailable_issues"); v != 0 {
+		t.Fatal("negative count recorded", v)
+	}
+}
