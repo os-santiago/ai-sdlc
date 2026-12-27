@@ -1436,9 +1436,17 @@ def _exchange(url, payload, headers, seconds, read, context=None):
             raise UpstreamRequestTooLarge() from None
         error = RuntimeError("completion backend failed")
         error.upstream_status = failure.code if type(failure.code) is int else 0
-        error.retry_after = retry_after(failure.headers)
-        # A soft target for the wait, clamped by the caller (issue #1816).
-        error.reset_after = rate_limit_reset(failure.headers)
+        # The pacing hints never change the failure: a hint that cannot be
+        # read is no hint (issue #1816). Retry-After, then a soft target for
+        # the wait that the caller clamps.
+        try:
+            error.retry_after = retry_after(failure.headers)
+        except Exception:
+            error.retry_after = None
+        try:
+            error.reset_after = rate_limit_reset(failure.headers)
+        except Exception:
+            error.reset_after = None
         failure.close()
         raise error from None
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, http.client.HTTPException, AttributeError):

@@ -243,7 +243,7 @@ func Render(row store.StopFeedback, outcome store.StopFeedbackOutcome) (string, 
 // to dispatch it) is not named.
 var modelStopCauses = map[string]string{
 	"provider-rate-limited": "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) until the model gateway's retries or the call's time ran out (`model-provider-rate-limited`). " +
-		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider's rate limits or quota.",
+		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider's rate limits or quota, or to enable or widen the model gateway's retry window.",
 	"provider": "Cause: a model call to the model provider failed or did not answer in time (`model-provider`). " +
 		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider.",
 	"gateway": "Cause: a model call did not reach the model provider: the installation's model gateway refused it before forwarding it, or could not be reached (`model-gateway`). " +

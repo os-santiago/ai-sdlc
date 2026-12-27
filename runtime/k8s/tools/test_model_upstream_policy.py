@@ -257,6 +257,44 @@ class RateLimitResetTests(UpstreamCase):
         for value in ("-1", "1.5", "Wed, 21 Oct 2026 07:28:00 GMT", ""):
             self.assertIsNone(upstream_policy.retry_after(Headers(("Retry-After", value))), value)
 
+    def test_unbounded_zero_padding_never_raises_or_changes_the_failure(self):
+        """Delta audit round 3: zero padding is unbounded in the pattern, and
+        Python refuses ``int`` past about 4,300 digits. A padded hint near
+        the 64 KiB header-line limit is read as its value, raises nothing,
+        and a 429 that carries it stays a transient backend failure with its
+        status."""
+        pad = "0" * 60000
+        for value, seconds in ((pad + "1m", 60), (pad + "1s", 1), (pad + "250ms", 1), (pad + "1.5s", 2), (pad + "7", 7)):
+            self.assertEqual(upstream_policy.rate_limit_reset(Headers(("x-ratelimit-reset", value))), seconds, value[-6:])
+        for unit in ("1m", "1s", "250ms"):
+            FakeUpstream.seen = []
+            FakeUpstream.reply = (429, {"error": {"message": "paced"}}, {"x-ratelimit-reset": pad + unit})
+            adapter = adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "hosted-model", 5)
+            with self.assertRaises(RuntimeError) as failed:
+                adapter.complete(REQUEST)
+            error = failed.exception
+            self.assertEqual((upstream_policy.failure_class(error), error.upstream_status), ("backend", 429), unit)
+            self.assertTrue(upstream_policy.transient(error), unit)
+
+    def test_a_hint_conversion_error_is_no_hint(self):
+        """The guard in ``_reset_seconds``: any conversion it refuses (here a
+        pattern that lets 5,000 unpadded digits through) reads as no hint."""
+        with unittest.mock.patch.object(upstream_policy, "_RESET_DURATION", __import__("re").compile(r"(\d+)m()?()?")):
+            self.assertIsNone(upstream_policy.rate_limit_reset(Headers(("x-ratelimit-reset", "9" * 5000 + "m"))))
+
+    def test_a_hint_parser_that_raises_never_changes_the_failure(self):
+        """The adapter's guard: whatever a hint parser raises, the 429 stays
+        a transient backend failure with its status, and no hint."""
+        FakeUpstream.reply = (429, {"error": {"message": "paced"}}, {"x-ratelimit-reset": "5"})
+        adapter = adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "hosted-model", 5)
+        for name in ("rate_limit_reset", "retry_after"):
+            with unittest.mock.patch.object(adapters, name, side_effect=ValueError("hostile")), \
+                    self.assertRaises(RuntimeError) as failed:
+                adapter.complete(REQUEST)
+            error = failed.exception
+            self.assertEqual((upstream_policy.failure_class(error), error.upstream_status), ("backend", 429), name)
+            self.assertIsNone(getattr(error, "reset_after" if name == "rate_limit_reset" else "retry_after"), name)
+
     def test_the_largest_well_formed_hint_wins(self):
         headers = Headers(("x-ratelimit-reset-requests", "250ms"), ("x-ratelimit-reset-tokens", "12s"),
                           ("x-ratelimit-reset", "1767225600"))
@@ -472,6 +510,12 @@ class PacedRetryPolicyTests(unittest.TestCase):
         # The twin: a 429 after 0.5 s leaves 297.5 s; the model was slow.
         raised = run((0.5, self.busy()), (None, deadline()))
         self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop), ("deadline", None))
+        # Exactly half (a 429 after 148 s and the 2 s wait leave 150 s):
+        # still the pacing's (the bound is inclusive).
+        exact = self.busy()
+        raised = run((148, exact), (None, deadline()))
+        self.assertIs(raised, exact)
+        self.assertEqual(raised.attempts.stop, upstream_policy.STOP_BUDGET_PACED)
         # Just over the share (a 429 after 140 s leaves 158 s): a deadline.
         raised = run((140, self.busy()), (None, deadline()))
         self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop), ("deadline", None))
@@ -532,6 +576,15 @@ class PacedRetryPolicyTests(unittest.TestCase):
         self.assertEqual((raised.degenerate_retries, raised.rewrite_retries, raised.size_retries, raised.request_bytes,
                           raised.tool_results_compacted), (1, 1, 1, 4096, 2))
         self.assertEqual(raised.copy_retries, 1)
+        # A deadline attempt without size fields never clears the earlier
+        # failure's own.
+        self.now[0] = 100.0
+        late = self.busy()
+        late.request_bytes, late.tool_results_compacted = 2048, 1
+        errors = [late, RuntimeError("completion deadline exceeded")]
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep, window=60)
+        self.assertEqual((failed.exception.request_bytes, failed.exception.tool_results_compacted), (2048, 1))
 
     def test_a_non_transient_failure_names_no_stop(self):
         attempts = upstream_policy.Attempts()

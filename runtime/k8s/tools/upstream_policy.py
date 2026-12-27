@@ -216,7 +216,19 @@ def retry_after(headers):
 
 
 def _reset_seconds(value):
-    """One rate-limit reset hint in whole seconds (rounded up), or None."""
+    """One rate-limit reset hint in whole seconds (rounded up), or None,
+    also for any value a conversion refuses: a hostile upstream must never
+    raise from here (it runs inside the adapter's HTTPError handler)."""
+    try:
+        return _parse_reset(value)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _parse_reset(value):
+    """``_reset_seconds`` without its guard. Zero padding, unbounded in the
+    pattern, is stripped before any conversion (Python refuses ``int`` of
+    more than about 4,300 digits)."""
     value = value.strip()
     if not value or not value.isascii():
         return None
@@ -227,9 +239,9 @@ def _reset_seconds(value):
         match = _RESET_DURATION.fullmatch(value)
         if match is None or (match.group(1) is None and match.group(2) is None):
             return None
-        total = int(match.group(1) or 0) * 60.0
+        total = int((match.group(1) or "0").lstrip("0") or "0") * 60.0
         if match.group(2) is not None:
-            total += float(match.group(2)) / (1000.0 if match.group(3) == "ms" else 1.0)
+            total += float(match.group(2).lstrip("0") or "0") / (1000.0 if match.group(3) == "ms" else 1.0)
         seconds = int(total) + (1 if total > int(total) else 0)
     return seconds if seconds <= RETRY_AFTER_MAX else None
 
