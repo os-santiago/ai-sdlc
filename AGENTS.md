@@ -101,6 +101,30 @@ product-code change after the audit needs a delta re-audit.
   `*_test.go` pattern are scanned only when listed in its `HELPERS`.
 - Report mutants as a list of names, not a count.
 
+## Secret names, secret values and CodeQL alerts
+
+- **Names are not values.** A Kubernetes Secret's name (and a namespace, a
+  data key name, a file path, a rule label) is public configuration; its data
+  is a credential. Never read Secret data in installer code when the name is
+  enough, never log, store or hash a value, and send generated values to the
+  API server on stdin only.
+- **Carry Secret names as `SecretRef`** (`tools/secret_ref.py`): construct it
+  from a string literal (`SecretRef('lightwell-sim-token')`) or derive it with
+  `.scoped(repository)`, and render `ref.name`. `tools/check_secret_ref.py`
+  (actionlint job) refuses any other construction. Do not put a value in any
+  object to hide it from a scanner.
+- **Triage a CodeQL alert with evidence.** Download the analysis SARIF
+  (`gh api -H 'Accept: application/sarif+json'
+  repos/OWNER/REPO/code-scanning/analyses/ID`) and follow every code flow from
+  its source to its sink. If a credential value reaches the sink, it is a real
+  finding: fix the code (digest or log a reference, not the value). If only a
+  name or label does, write that evidence (source node, path, why it is not a
+  value) in the pull request.
+- **Dismissals belong to the owner.** Agents never dismiss an alert, disable a
+  query, add `query-filters` or production `paths-ignore`, add inline
+  suppressions, or rename identifiers to avoid a heuristic. Details:
+  [docs/security/baseline-scan.md](docs/security/baseline-scan.md#codeql-scope-and-alert-policy).
+
 ## Validation
 
 ```bash

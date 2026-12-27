@@ -83,9 +83,64 @@ schedule, and fails the job on any unsuppressed finding or scanner error (the
 suppressed fingerprints are listed above). gitleaks only detects literal secret
 shapes; it does not see credentials that exist only at runtime.
 
+The fixture directory `.github/codeql/fixtures/` is excluded for the opposite
+reason: it deliberately logs, stores and hashes sensitive values, and the
+codeql (python) job analyses it on its own (see below) and fails unless those
+alerts are reported.
+
 Production code is never excluded. An alert in shipped code needs either a real
 fix or a human dismissal with a written reason; agents do not dismiss alerts and
 do not reshape code only to avoid a query. Adding a path to `paths-ignore`
 requires that the path is test-only (not imported by shipped code), named
 exactly rather than by a broad glob where practical, and a reviewed change to
 this section.
+
+### Secret names versus values (issue #1827)
+
+CodeQL's sensitive-data queries (`py/clear-text-logging-sensitive-data`,
+`py/clear-text-storage-sensitive-data`, `*/weak-sensitive-data-hashing`)
+find their sources by **identifier name**. A variable such as `SIM_SECRET`
+that holds a Secret's *name* is classified as a secret *value*, and every
+line that prints it is reported. Alerts #41-#43, #48 and #56 were of this
+kind. Alert #24 (Go) was too: its only source is the rule label constant
+`secretscan.RuleGoogleAPIKey = "google-api-key"`, which reaches
+`authority.Digest()` as part of the redaction placeholder
+`[redacted:google-api-key]` in an already redacted review request.
+
+Models-as-data barriers cannot address this in CodeQL 2.27.7. A barrier takes
+effect only for queries that consult its kind ("The barrier kind must match
+the kind used in the query where the barrier should take effect", CodeQL docs,
+*Customizing library models for Go/Python*). None of these queries consults
+any kind: `go-all` 9.0.1 and `python-all` 7.2.11 give them no models-as-data
+barrier.
+
+What the repository does instead:
+
+- Python installer code carries Secret names as `tools/secret_ref.SecretRef`
+  and renders `ref.name`. CodeQL does not propagate taint through an attribute
+  read, so the name is not reported.
+- `SecretRef` holds exactly one validated, immutable attribute (a DNS-1123
+  name), cannot be subclassed, and in shipped code is constructed only from a
+  string literal or derived by `.scoped(repository)`.
+  `tools/check_secret_ref.py` (actionlint job) enforces this, so a runtime
+  value cannot be hidden in it.
+- `tools/check_codeql_fixture.py` runs `.github/codeql/fixtures/secret-ref/`
+  in the codeql (python) job, with the same CLI and query packs as the
+  analysis. Each marked line must be reported: real passwords and secrets that
+  are logged, stored or hashed, including a value next to a `SecretRef` name,
+  and the plain-string name that shows the false positive. The `SecretRef`
+  lines must not be reported. A CodeQL upgrade that changes either half fails
+  the job.
+- Go has no equivalent here: the alert-24 source is a rule label that flows by
+  string concatenation, and no type changes that without reshaping code to
+  avoid the query.
+
+Triage before any dismissal:
+
+1. Download the SARIF of the analysis
+   (`gh api -H 'Accept: application/sarif+json' repos/OWNER/REPO/code-scanning/analyses/ID`).
+2. Read every code flow from its source node to its sink.
+3. If a credential value reaches the sink, fix the code.
+4. Otherwise, write the evidence in the pull request: the source node, the
+   path, and why it is a name, not a value.
+5. The owner decides on the dismissal and writes its reason.
