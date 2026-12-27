@@ -24,3 +24,8 @@ paths-ignore:
   - 'runtime/k8s/internal/flowconsole/web/src/test/**'
   - '**/*.test.js'
   - '**/*.test.ts'
+  # A test-only regression fixture that deliberately logs, stores and hashes
+  # sensitive values. tools/check_codeql_fixture.py analyses it on its own in
+  # the codeql (python) job and fails unless those alerts are reported
+  # (issue #1827). Nothing shipped imports it.
+  - '.github/codeql/fixtures/secret-ref/*.py'

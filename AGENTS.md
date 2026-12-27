@@ -101,6 +101,38 @@ product-code change after the audit needs a delta re-audit.
   `*_test.go` pattern are scanned only when listed in its `HELPERS`.
 - Report mutants as a list of names, not a count.
 
+## Secret names, secret values and CodeQL alerts
+
+- **Names are not values.** A Kubernetes Secret's name (and a namespace, a
+  data key name, a file path, a rule label) is public configuration; its data
+  is a credential. Never read Secret data in installer code when the name is
+  enough, never log, store or hash a value, and send generated values to the
+  API server on stdin only.
+- **Carry Secret names as `SecretRef`** (`tools/secret_ref.py`): add the name
+  to its reviewed `DECLARED` list (only a literal Kubernetes Secret object
+  name, used at its call sites only as a Secret name in kubectl/API calls,
+  messages and plans, never as or next to a value; the owning module is named
+  in a comment; the change is reviewed), construct it from a string literal
+  (`SecretRef('lightwell-sim-token')`) or derive it with `.scoped(repository)`,
+  and render `ref.name`. At run time a SecretRef only ever yields a declared
+  name or its scoped form, however it was built. `tools/check_secret_ref.py`
+  (actionlint job) also refuses non-literal construction in shipped code; its
+  named residuals are listed in its docstring. Never monkeypatch
+  `secret_ref` (its `DECLARED`, `_derive` or the class's `name`) outside
+  tests. Do not put a value in any object to
+  hide it from a scanner: CodeQL still tracks a value stored into an attribute.
+- **Triage a CodeQL alert with evidence.** Download the analysis SARIF
+  (`gh api -H 'Accept: application/sarif+json'
+  repos/OWNER/REPO/code-scanning/analyses/ID`) and follow every code flow from
+  its source to its sink. If a credential value reaches the sink, it is a real
+  finding: fix the code (digest or log a reference, not the value). If only a
+  name or label does, write that evidence (source node, path, why it is not a
+  value) in the pull request.
+- **Dismissals belong to the owner.** Agents never dismiss an alert, disable a
+  query, add `query-filters` or production `paths-ignore`, add inline
+  suppressions, or rename identifiers to avoid a heuristic. Details:
+  [docs/security/baseline-scan.md](docs/security/baseline-scan.md#codeql-scope-and-alert-policy).
+
 ## Validation
 
 ```bash
