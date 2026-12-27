@@ -456,6 +456,19 @@ func TestRunnerPythonCollectionErrorEdgeCases(t *testing.T) {
 			wantFiles: []string{"src/app.py"},
 			wantTrunc: false,
 		},
+		"unittest-subtest-runtime-import-error-marked-truncated": {
+			output: "ERROR: test_runs (tests.test_app.AppTest) [case] (i=1)\n" +
+				"----------------------------------------------------------------------\n" +
+				"Traceback (most recent call last):\n" +
+				"  File \"WORKSPACE/tests/test_app.py\", line 10, in test_runs\n" +
+				"    import missing_runtime_dep\n" +
+				"ModuleNotFoundError: No module named 'missing_runtime_dep'\n" +
+				"Ran 1 test in 0.001s\n" +
+				"FAILED (errors=1)\n",
+			wantKind:  CollectionErrorImport,
+			wantFiles: []string{"tests/test_app.py"},
+			wantTrunc: true,
+		},
 	}
 
 	for name, tc := range cases {
