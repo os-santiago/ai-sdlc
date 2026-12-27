@@ -140,10 +140,11 @@ RETRY_AFTER_TOO_LONG = RETRY_AFTER_MAX + 1
 # rounded up. A value that is not one of them, or longer than
 # RETRY_AFTER_MAX (an epoch timestamp, a date), is ignored rather than read
 # as a long wait. The largest hint wins. Unlike Retry-After it is only a soft
-# target: it lengthens the planned wait up to RESET_HINT_MAX_SECONDS (the
-# ladder's top step), which the window or the budget then clamps, and never
-# refuses a retry by itself (a reset hint names when a limit is whole again,
-# often much later than the next request is admitted).
+# target, and only on the gateway's real calls (``paced=True``): it lengthens
+# the planned wait up to RESET_HINT_MAX_SECONDS (the ladder's top step), but
+# only by what the window and the budget still allow, so it never refuses a
+# retry the wait without it would have made (a reset hint names when a limit
+# is whole again, often much later than the next request is admitted).
 RATE_LIMIT_RESET_HEADERS = ("x-ratelimit-reset", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests")
 RESET_HINT_MAX_SECONDS = TRANSIENT_BACKOFF_SECONDS[-1]
 _RESET_DURATION = re.compile(r"(?:(\d{1,3})m)?(?:(\d{1,3}(?:\.\d{1,3})?)(s|ms))?")
@@ -205,7 +206,8 @@ def _reset_seconds(value):
     if not value or not value.isascii():
         return None
     if value.isdigit():
-        seconds = int(value) if len(value) <= RETRY_AFTER_DIGITS else RETRY_AFTER_TOO_LONG
+        digits = value.lstrip("0") or "0"  # leading zeros never widen the value
+        seconds = int(digits) if len(digits) <= RETRY_AFTER_DIGITS else RETRY_AFTER_TOO_LONG
     else:
         match = _RESET_DURATION.fullmatch(value)
         if match is None or (match.group(1) is None and match.group(2) is None):
@@ -291,7 +293,7 @@ def backoff_seconds(retry):
     return base * random.uniform(1 - TRANSIENT_BACKOFF_JITTER, 1 + TRANSIENT_BACKOFF_JITTER)
 
 
-def pause_seconds(status, after, retry=0, reset=None):
+def pause_seconds(status, after, retry=0):
     """``(least, wait)`` before retry number ``retry`` (0 for the first) of a
     failure with HTTP ``status`` (``None`` without an answer) and Retry-After
     ``after`` (``retry_after``): ``least`` is the shortest acceptable wait,
@@ -299,32 +301,34 @@ def pause_seconds(status, after, retry=0, reset=None):
     bound, issue #1634), never under ``TRANSIENT_RETRY_PAUSE_SECONDS``;
     ``wait`` is the planned wait, at least ``least``: a random
     ``BUSY_WAIT_SECONDS`` for a busy upstream's (429) first retry without a
-    Retry-After, otherwise the jittered backoff (``backoff_seconds``),
-    lengthened to a ``reset`` hint (``rate_limit_reset``, at most
-    ``RESET_HINT_MAX_SECONDS``) when one was sent (issue #1816; never
-    ``least``). A caller waits less than ``wait`` only to
-    stay in its window or budget, and never less than ``least``."""
+    Retry-After, otherwise the jittered backoff (``backoff_seconds``). A
+    caller waits less than ``wait`` only to stay in its window or budget, and
+    never less than ``least``; ``wait_for_retry`` may lengthen it by a reset
+    hint (``reset_extension``)."""
     stated = status is not None and type(after) is int and 0 <= after
     least = max(TRANSIENT_RETRY_PAUSE_SECONDS, after) if stated else TRANSIENT_RETRY_PAUSE_SECONDS
     if status == BUSY_STATUS and retry == 0 and not stated:
         wait = random.uniform(*BUSY_WAIT_SECONDS)
     else:
         wait = backoff_seconds(retry)
-    if status is not None and type(reset) is int and 0 <= reset <= RETRY_AFTER_MAX:
-        wait = max(wait, min(reset, RESET_HINT_MAX_SECONDS))
     return least, max(least, wait)
 
 
 def retry_pause(error, retry=0):
     """``pause_seconds`` for an adapter ``error``."""
-    return pause_seconds(getattr(error, "upstream_status", None), getattr(error, "retry_after", None), retry,
-                         getattr(error, "reset_after", None))
-
-
-def hintless_pause(error, retry=0):
-    """``retry_pause`` without the rate-limit reset hint: the startup
-    benchmark's pause, so its waits stay as before issue #1816."""
     return pause_seconds(getattr(error, "upstream_status", None), getattr(error, "retry_after", None), retry)
+
+
+def reset_extension(error):
+    """The seconds an adapter ``error``'s rate-limit reset hint
+    (``reset_after``, ``rate_limit_reset``) asks a wait to last, at most
+    ``RESET_HINT_MAX_SECONDS``; 0 without a hint or without an HTTP status
+    (issue #1816). A soft target: ``wait_for_retry`` only lengthens a wait to
+    it as far as the window and the budget allow."""
+    reset = getattr(error, "reset_after", None)
+    if getattr(error, "upstream_status", None) is None or type(reset) is not int or not 0 <= reset <= RETRY_AFTER_MAX:
+        return 0
+    return min(reset, RESET_HINT_MAX_SECONDS)
 
 
 def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
@@ -395,9 +399,13 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
         return None
     least, wait = planned
     window = _configured_window() if window is None else window
+    # A reset hint, on the gateway's real calls only, lengthens the wait as
+    # far as the room left allows; it never decides whether to retry.
+    soft = reset_extension(error) if paced else 0
+    room = deadline - time.monotonic() - floor
     if by_budget and window > 0:
         # The hard ceiling: never wait into the margin the response needs.
-        wait = min(wait, deadline - time.monotonic() - floor)
+        wait = min(max(wait, soft), room)
         if wait < least:
             return stop(budget_stop)
     else:
@@ -405,8 +413,9 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
         wait = min(wait, window - spent)
         if wait < least:
             return stop(STOP_WINDOW)
-        if deadline - time.monotonic() < floor + wait:
+        if room < wait:
             return stop(budget_stop)
+        wait = max(wait, min(soft, room, window - spent))
     slept = time.monotonic()
     if attempts is not None:
         attempts.waiting_since = slept
@@ -497,10 +506,14 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
             result = call(budget)
         except Exception as error:
             attempts.seconds = time.monotonic() - attempt
-            if attempts.last_chance and attempts.failures and failure_class(error) == "deadline":
-                # The last-chance retry ran into its own (short) deadline:
-                # the provider's failure before it is the call's cause. Any
-                # other failure is a real answer and is raised as itself.
+            if (attempts.failures and failure_class(error) == "deadline"
+                    and (attempts.last_chance
+                         or (attempts.paced and getattr(attempts.failures[-1], "upstream_status", None) is not None))):
+                # The last-chance retry ran into its own (short) deadline,
+                # or a paced call's attempt ran out of its budget (issue
+                # #1816): the provider's failure before it is the call's
+                # cause. Any other failure is a real answer and is raised as
+                # itself.
                 cause = attempts.failures[-1]
                 attempts.stop = (STOP_BUDGET_PACED if attempts.paced and getattr(cause, "upstream_status", None) is not None
                                  else STOP_BUDGET)

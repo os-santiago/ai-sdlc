@@ -689,11 +689,14 @@ again, inside the same call, when all of these hold:
   `x-ratelimit-reset-requests` hint (plain seconds or a duration such as
   `1.5s`, `6m0s` or `250ms`; the largest well-formed one) only lengthens
   the planned wait, up to the ladder's 30 s top step
-  (`RESET_HINT_MAX_SECONDS`), and is then cut like any other wait. It never
-  refuses a retry by itself, because a reset hint says when a limit is full
-  again, often long after the next request would be admitted. A hint that is
+  (`RESET_HINT_MAX_SECONDS`), and only as far as the window and the budget
+  still allow. It never decides whether to retry: a retry that fits without
+  the hint is made, with the wait lengthened to the room left. The reason is
+  that a reset hint says when a limit is full again, often long after the
+  next request would be admitted. Only the gateway's real calls read it; the
+  startup benchmark and the installer probe ignore it. A hint that is
   malformed, sent twice, or longer than 600 s (an epoch timestamp, for
-  example) is ignored.
+  example) is ignored, and leading zeros are allowed.
 - **The adapter keeps to its deadline.** The `agent-cli` adapter runs on its
   own fixed timeout, so it is never retried.
 
@@ -729,7 +732,11 @@ instead of the window:
 - A paced call that runs out of budget is answered like a final `429`: HTTP
   502 with `X-AI-SDLC-Model-Failure: upstream-rate-limited`, so the stop
   reads `model-provider-rate-limited`. Its event names the stop as
-  `"retryStop": "budget-exhausted-while-paced"`.
+  `"retryStop": "budget-exhausted-while-paced"`. This also covers an
+  attempt after a `429` that runs into the call's deadline. The call then
+  fails with the provider failure before it, as the last-chance retry
+  already does. After a connection failure, or with no `429` before it, a
+  deadline stays a `deadline`.
 - **Cancellation.** When the broker disconnects (its own deadline or a
   cancellation), the wait in progress ends at once and no further attempt is
   sent upstream. The call's one event is `abandoned`, as before.

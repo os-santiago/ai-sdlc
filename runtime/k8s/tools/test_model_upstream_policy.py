@@ -242,7 +242,7 @@ class RateLimitResetTests(UpstreamCase):
 
     def test_plain_seconds_and_durations_are_read_rounded_up(self):
         for value, seconds in (("0", 0), ("7", 7), ("600", 600), ("1s", 1), ("1.5s", 2), ("250ms", 1), ("6m0s", 360),
-                               ("1m", 60), ("10m", 600), ("007", 7)):
+                               ("1m", 60), ("10m", 600), ("007", 7), ("0007", 7), ("0600", 600), ("0000", 0)):
             self.assertEqual(upstream_policy.rate_limit_reset(Headers(("x-ratelimit-reset", value))), seconds, value)
 
     def test_malformed_negative_epoch_or_repeated_hints_are_ignored(self):
@@ -269,10 +269,11 @@ class RateLimitResetTests(UpstreamCase):
         error = failed.exception
         self.assertEqual((error.upstream_status, error.retry_after, error.reset_after), (429, None, 360))
         self.assertNotIn("paced", str(error))
-        # A soft target: it lengthens the wait up to the ladder's top step and
-        # never becomes the least wait.
+        # A soft target, capped at the documented 30 s, that never becomes the
+        # least wait: the pause itself ignores it.
+        self.assertEqual(upstream_policy.reset_extension(error), 30)
         with unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=3.0):
-            self.assertEqual(upstream_policy.retry_pause(error, 0), (upstream_policy.TRANSIENT_RETRY_PAUSE_SECONDS, 30))
+            self.assertEqual(upstream_policy.retry_pause(error, 0), (upstream_policy.TRANSIENT_RETRY_PAUSE_SECONDS, 3.0))
 
 
 class PacedRetryPolicyTests(unittest.TestCase):
@@ -418,6 +419,54 @@ class PacedRetryPolicyTests(unittest.TestCase):
                     self.assertLessEqual(self.now[0], 100.0 + budget, case)
                     self.assertTrue(all(left >= upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS for left in starts), case)
                     self.assertEqual(failed.exception.attempts.stop, upstream_policy.STOP_BUDGET_PACED, case)
+
+    def test_a_reset_hint_never_refuses_a_retry_the_plain_wait_allows(self):
+        """CodeRabbit on #1818: an unpaced 503 with 25 s left and a 30 s
+        reset hint. The 2 s ladder wait fits, so the call retries; the hint
+        only lengthens the wait to the room left (15 s past the 10 s
+        margin)."""
+        error = self.busy(503, after=None)
+        error.reset_after = 30
+        attempts = upstream_policy.Attempts()
+        result = upstream_policy.wait_for_retry(error, 0, self.now[0] + 25, attempts=attempts, window=60, paced=True,
+                                                sleep=self.sleep, last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+        self.assertIsNotNone(result[0])
+        self.assertEqual((self.waits, attempts.stop), ([15], None))
+        # Inside a short window, the window bounds the hint too.
+        self.waits, attempts = [], upstream_policy.Attempts()
+        upstream_policy.wait_for_retry(error, 0, self.now[0] + 300, attempts=attempts, window=8, paced=True, sleep=self.sleep)
+        self.assertEqual(self.waits, [8])
+
+    def test_a_paced_attempt_that_runs_out_of_budget_names_the_paced_stop(self):
+        """CodeRabbit on #1818: after 429s, an attempt that runs into the
+        call's deadline (not the last chance) fails with the 429 before it,
+        stopped as budget-exhausted-while-paced. After a connection failure,
+        or without pacing, the deadline is raised as itself."""
+        for first, cause, stop in ((self.busy(), "first", upstream_policy.STOP_BUDGET_PACED),
+                                   (self.busy(502), "deadline", None)):
+            self.now[0], self.waits = 100.0, []
+            deadline = RuntimeError("completion deadline exceeded")
+            errors = [first, deadline]
+
+            def call(budget):
+                self.now[0] += 0.5 if errors[0] is first else budget
+                raise errors.pop(0)
+            with self.assertRaises(RuntimeError) as failed:
+                upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep,
+                                                  last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+            self.assertIs(failed.exception, first if cause == "first" else deadline)
+            self.assertEqual(getattr(failed.exception, "attempts").stop, stop)
+        # A 429, then a connection failure, then the deadline: raised as itself.
+        self.now[0] = 100.0
+        connection = RuntimeError("completion backend failed")
+        errors = [self.busy(), connection, deadline]
+
+        def call(budget):
+            self.now[0] += budget if errors[0] is deadline else 0.5
+            raise errors.pop(0)
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep)
+        self.assertIs(failed.exception, deadline)
 
     def test_a_non_transient_failure_names_no_stop(self):
         attempts = upstream_policy.Attempts()
