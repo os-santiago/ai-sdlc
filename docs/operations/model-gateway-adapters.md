@@ -691,7 +691,9 @@ again, inside the same call, when all of these hold:
   the planned wait, up to the ladder's 30 s top step
   (`RESET_HINT_MAX_SECONDS`), and only as far as the window and the budget
   still allow. It never decides whether to retry: a retry that fits without
-  the hint is made, with the wait lengthened to the room left. The reason is
+  the hint is made, with the wait lengthened to the room left. When the
+  plain wait would leave a full retry (at least 30 s), the hint never cuts
+  that to a last-chance retry. The reason is
   that a reset hint says when a limit is full again, often long after the
   next request would be admitted. Only the gateway's real calls read it; the
   startup benchmark and the installer probe ignore it. A hint that is
@@ -733,10 +735,13 @@ instead of the window:
   502 with `X-AI-SDLC-Model-Failure: upstream-rate-limited`, so the stop
   reads `model-provider-rate-limited`. Its event names the stop as
   `"retryStop": "budget-exhausted-while-paced"`. This also covers an
-  attempt after a `429` that runs into the call's deadline. The call then
-  fails with the provider failure before it, as the last-chance retry
-  already does. After a connection failure, or with no `429` before it, a
-  deadline stays a `deadline`.
+  attempt after a `429` that runs into the call's deadline, when the pacing
+  left that attempt at most half the call's budget
+  (`PACED_DEADLINE_SHARE`). The call then fails with the provider failure
+  before it, as the last-chance retry already does. An attempt that still
+  had more than half of the budget timed out on its own, because the model
+  was slow or hung, so it stays a `deadline` (`model-provider`). The same
+  holds after a connection failure, or with no `429` before it.
 - **Cancellation.** When the broker disconnects (its own deadline or a
   cancellation), the wait in progress ends at once and no further attempt is
   sent upstream. The call's one event is `abandoned`, as before.

@@ -147,6 +147,12 @@ RETRY_AFTER_TOO_LONG = RETRY_AFTER_MAX + 1
 # is whole again, often much later than the next request is admitted).
 RATE_LIMIT_RESET_HEADERS = ("x-ratelimit-reset", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests")
 RESET_HINT_MAX_SECONDS = TRANSIENT_BACKOFF_SECONDS[-1]
+# A paced call's attempt that runs into the call's deadline is named by the
+# pacing (issue #1816) only when the pacing shortened it materially: it began
+# with at most this share of the call's budget (or under the minimum, the
+# #1650 last chance). An attempt that still had most of the budget timed out
+# on its own (a slow or hung model) and stays a ``deadline``.
+PACED_DEADLINE_SHARE = 0.5
 _RESET_DURATION = re.compile(r"(?:(\d{1,3})m)?(?:(\d{1,3}(?:\.\d{1,3})?)(s|ms))?")
 
 # Why a transient failure was not retried (issue #1816), the event's
@@ -402,10 +408,17 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     # A reset hint, on the gateway's real calls only, lengthens the wait as
     # far as the room left allows; it never decides whether to retry.
     soft = reset_extension(error) if paced else 0
-    room = deadline - time.monotonic() - floor
+    left = deadline - time.monotonic()
+    room = left - floor
+
+    def soft_room(plain):
+        # The hint never turns what would be a full retry (at least
+        # min_seconds left after the plain wait) into a last-chance one.
+        return left - min_seconds if left - plain >= min_seconds else room
     if by_budget and window > 0:
         # The hard ceiling: never wait into the margin the response needs.
-        wait = min(max(wait, soft), room)
+        wait = min(wait, room)
+        wait = max(wait, min(soft, soft_room(wait)))
         if wait < least:
             return stop(budget_stop)
     else:
@@ -415,7 +428,7 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
             return stop(STOP_WINDOW)
         if room < wait:
             return stop(budget_stop)
-        wait = max(wait, min(soft, room, window - spent))
+        wait = max(wait, min(soft, soft_room(wait), window - spent))
     slept = time.monotonic()
     if attempts is not None:
         attempts.waiting_since = slept
@@ -508,12 +521,15 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
             attempts.seconds = time.monotonic() - attempt
             if (attempts.failures and failure_class(error) == "deadline"
                     and (attempts.last_chance
-                         or (attempts.paced and getattr(attempts.failures[-1], "upstream_status", None) is not None))):
+                         or (attempts.paced and getattr(attempts.failures[-1], "upstream_status", None) is not None
+                             and budget <= max(min_seconds, PACED_DEADLINE_SHARE * seconds)))):
                 # The last-chance retry ran into its own (short) deadline,
-                # or a paced call's attempt ran out of its budget (issue
+                # or a paced call's attempt that the pacing left at most
+                # PACED_DEADLINE_SHARE of the budget ran out of it (issue
                 # #1816): the provider's failure before it is the call's
-                # cause. Any other failure is a real answer and is raised as
-                # itself.
+                # cause. An attempt that still had most of the budget timed
+                # out on its own and is raised as itself, like any other
+                # failure that is a real answer.
                 cause = attempts.failures[-1]
                 attempts.stop = (STOP_BUDGET_PACED if attempts.paced and getattr(cause, "upstream_status", None) is not None
                                  else STOP_BUDGET)

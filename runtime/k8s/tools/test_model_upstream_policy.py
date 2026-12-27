@@ -437,36 +437,59 @@ class PacedRetryPolicyTests(unittest.TestCase):
         upstream_policy.wait_for_retry(error, 0, self.now[0] + 300, attempts=attempts, window=8, paced=True, sleep=self.sleep)
         self.assertEqual(self.waits, [8])
 
-    def test_a_paced_attempt_that_runs_out_of_budget_names_the_paced_stop(self):
-        """CodeRabbit on #1818: after 429s, an attempt that runs into the
-        call's deadline (not the last chance) fails with the 429 before it,
-        stopped as budget-exhausted-while-paced. After a connection failure,
-        or without pacing, the deadline is raised as itself."""
-        for first, cause, stop in ((self.busy(), "first", upstream_policy.STOP_BUDGET_PACED),
-                                   (self.busy(502), "deadline", None)):
+    def test_a_paced_attempt_shortened_by_the_pacing_names_the_paced_stop(self):
+        """CodeRabbit and the delta audit on #1818: after a 429, an attempt
+        that runs into the call's deadline is named by the pacing only when
+        the pacing left it at most half the budget (PACED_DEADLINE_SHARE). It
+        then fails with the 429 before it, stopped as
+        budget-exhausted-while-paced. An attempt that still had most of the
+        budget timed out on its own and stays a deadline, and so does any
+        deadline without pacing or after a connection failure."""
+        def run(*steps):
+            """``steps``: (seconds the attempt takes, or None for its whole
+            budget; the error it raises)."""
             self.now[0], self.waits = 100.0, []
-            deadline = RuntimeError("completion deadline exceeded")
-            errors = [first, deadline]
+            steps = list(steps)
 
             def call(budget):
-                self.now[0] += 0.5 if errors[0] is first else budget
-                raise errors.pop(0)
+                cost, error = steps.pop(0)
+                self.now[0] += budget if cost is None else cost
+                raise error
             with self.assertRaises(RuntimeError) as failed:
-                upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep,
+                upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep, window=60,
                                                   last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
-            self.assertIs(failed.exception, first if cause == "first" else deadline)
-            self.assertEqual(getattr(failed.exception, "attempts").stop, stop)
-        # A 429, then a connection failure, then the deadline: raised as itself.
-        self.now[0] = 100.0
-        connection = RuntimeError("completion backend failed")
-        errors = [self.busy(), connection, deadline]
+            return failed.exception
 
-        def call(budget):
-            self.now[0] += budget if errors[0] is deadline else 0.5
-            raise errors.pop(0)
-        with self.assertRaises(RuntimeError) as failed:
-            upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep)
-        self.assertIs(failed.exception, deadline)
+        def deadline():
+            return RuntimeError("completion deadline exceeded")
+        # A 429 after 160 s: the 2 s wait leaves 138 s, under half the
+        # 300 s budget, so the pacing is the cause.
+        late = self.busy()
+        raised = run((160, late), (None, deadline()))
+        self.assertIs(raised, late)
+        self.assertEqual(raised.attempts.stop, upstream_policy.STOP_BUDGET_PACED)
+        # The twin: a 429 after 0.5 s leaves 297.5 s; the model was slow.
+        raised = run((0.5, self.busy()), (None, deadline()))
+        self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop), ("deadline", None))
+        # Just over the share (a 429 after 140 s leaves 158 s): a deadline.
+        raised = run((140, self.busy()), (None, deadline()))
+        self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop), ("deadline", None))
+        # Unpaced, or after a connection failure: the deadline as itself.
+        raised = run((160, self.busy(502)), (None, deadline()))
+        self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop), ("deadline", None))
+        raised = run((160, self.busy()), (0.5, RuntimeError("completion backend failed")), (None, deadline()))
+        self.assertEqual(upstream_policy.failure_class(raised), "deadline")
+
+    def test_a_reset_hint_never_turns_a_full_retry_into_the_last_chance(self):
+        """Delta audit LOW-A: 45 s left, a 429 with a 30 s reset hint and a
+        2 s ladder wait. The plain wait leaves 43 s, a full retry, so the
+        hint lengthens the wait only to 15 s, keeping the 30 s minimum."""
+        error = self.busy()
+        error.reset_after = 30
+        attempts = upstream_policy.Attempts()
+        result = upstream_policy.wait_for_retry(error, 0, self.now[0] + 45, attempts=attempts, window=60, paced=True,
+                                                sleep=self.sleep, last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+        self.assertEqual((self.waits, result[0], attempts.last_chance), ([15], 30, False))
 
     def test_a_non_transient_failure_names_no_stop(self):
         attempts = upstream_policy.Attempts()

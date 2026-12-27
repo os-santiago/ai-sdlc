@@ -501,7 +501,7 @@ A call the upstream still refuses with HTTP 429 once the gateway's
 call's budget is spent (issue #1634: a token-paced provider), or a paced call
 whose budget runs out ([paced calls](model-gateway-adapters.md#paced-calls-retry-by-budget),
 issue #1816, `"retryStop": "budget-exhausted-while-paced"`, also when an
-attempt after the pacing runs into the call's deadline), fails at the
+attempt that the pacing left at most half the budget runs into the call's deadline), fails at the
 gateway with HTTP 502 and `X-AI-SDLC-Model-Failure: upstream-rate-limited`.
 The broker names that stop `model-provider-rate-limited` and follows it
 exactly like `model-provider`:

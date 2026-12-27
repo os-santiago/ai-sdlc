@@ -1592,13 +1592,20 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual((event["upstreamStatus"], event["retryStop"]), (502, model_gateway.STOP_BUDGET_PACED))
 
     def test_a_paced_attempt_that_hits_the_deadline_is_named_rate_limited(self):
-        """CodeRabbit on #1818: a paced call whose attempt runs out of the
-        budget is answered like a final 429, with the paced stop."""
+        """CodeRabbit and the delta audit on #1818: a paced call whose
+        attempt, shortened by the pacing to under half the budget, runs out
+        of it is answered like a final 429, with the paced stop. The twin: a
+        429 early, then an attempt on a near-full budget that times out is
+        the model's own deadline, with no rate-limit header."""
         self.advance_on_sleep()
-        self.script((0.5, self.busy(1)), (0.5, self.busy(1)), (240, RuntimeError("completion deadline exceeded")))
+        self.script((150, self.busy(1)), (98, RuntimeError("completion deadline exceeded")))
         status, header, event = self.post_with_headers()
         self.assertEqual((status, header), (502, [model_gateway.RATE_LIMITED_FAILURE]))
         self.assertEqual((event["upstreamStatus"], event["retryStop"]), (429, model_gateway.STOP_BUDGET_PACED))
+        self.script((0.5, self.busy(1)), (247.5, RuntimeError("completion deadline exceeded")))
+        status, header, event = self.post_with_headers()
+        self.assertEqual((status, header, event["reason"]), (502, None, "deadline"))
+        self.assertNotIn("retryStop", event)
         # Unpaced: the deadline stays a deadline, with no header.
         self.script((0.5, backend_failure(502)), (240, RuntimeError("completion deadline exceeded")))
         status, header, event = self.post_with_headers()

@@ -242,8 +242,8 @@ func Render(row store.StopFeedback, outcome store.StopFeedbackOutcome) (string, 
 // generation stop only). A "deadline" stop (the call's own time left no room
 // to dispatch it) is not named.
 var modelStopCauses = map[string]string{
-	"provider-rate-limited": "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) for longer than the installation's retry window, while time and steps were still left (`model-provider-rate-limited`). " +
-		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider's rate limits or quota, or to widen the model gateway's retry window.",
+	"provider-rate-limited": "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) until the model gateway's retries or the call's time ran out (`model-provider-rate-limited`). " +
+		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider's rate limits or quota.",
 	"provider": "Cause: a model call to the model provider failed or did not answer in time (`model-provider`). " +
 		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the model provider.",
 	"gateway": "Cause: a model call did not reach the model provider: the installation's model gateway refused it before forwarding it, or could not be reached (`model-gateway`). " +
