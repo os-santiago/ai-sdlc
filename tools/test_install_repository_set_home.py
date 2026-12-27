@@ -322,13 +322,27 @@ class GenesisTests(HomeChainMixin, base.RotationHarness):
                          {'version': rotation.HOME_VERSION_V2, 'repository': HOME, 'epoch': 1,
                           'headDigest': self.head()['digest']})
         # N3: the genesis home keeps the fixed intake Secret names.
-        self.assertFalse(home_chain.scoped_intake(self.state, HOME))
+        self.assertFalse(home_chain.scoped_intake(self.adapter(), HOME))
         # Idempotent: the same genesis again only writes the cache.
         (self.state / rotation.HOME).unlink()
         again = self.init()
         self.assertTrue(again['already'])
         self.assertEqual(len(self.cluster()['database']['home']['revisions']), 1)
         self.assertTrue((self.state / rotation.HOME).exists())
+
+    def test_a_repeat_keeps_the_evidence_of_a_restored_database(self):
+        # CodeRabbit on #1820: the cache says epoch 3, the database is back
+        # at the same genesis: the repeat refuses and leaves the cache.
+        self.init()
+        cache = dict(rotation.read_state(self.state / rotation.HOME), epoch=3, headDigest='a' * 64)
+        rotation.write_state(self.state / rotation.HOME, cache)
+        with self.assertRaisesRegex(rotation.Refused, '^home-rolled-back'):
+            self.init(plan_only=True)
+        self.assertEqual(rotation.read_state(self.state / rotation.HOME), cache)
+        # A disagreeing digest at the head's epoch takes compare's way too.
+        rotation.write_state(self.state / rotation.HOME, dict(cache, epoch=1))
+        with self.assertRaisesRegex(rotation.Refused, '^home-cache-disagrees'):
+            self.init(plan_only=True)
 
     def test_c7_g1_refuses_local_rotation_evidence(self):
         import install_repository_connect
@@ -777,6 +791,33 @@ class SetHomeHappyPathTests(SetHomeHarness):
         self.assertTrue(rotation.built_in(TARGET, OTHER), 'an evaluation repository of the new home\'s owner')
         self.assertTrue(home_chain.scoped_intake(self.state, OTHER))
 
+    def test_n3_the_head_decides_the_scoped_intake_names_without_the_cache(self):
+        # A plain run with --vulnerability-intake after the set-home: the
+        # chain head (epoch 2, OTHER) decides the scoped names; a lost local
+        # cache never falls back to the fixed names (CodeRabbit T6).
+        self.homed()
+        (self.state / rotation.HOME).unlink()
+        self.assertEqual(home_chain.intake_scope(None, self.adapter(), OTHER), {'scoped': True})
+        self.assertEqual(home_chain.intake_scope(None, self.adapter(), OTHER.upper()), {'scoped': True})
+        self.assertEqual(home_chain.intake_scope(None, self.adapter(), HOME), {})
+        # The cache stays a cross-check: a disagreeing cache refuses.
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION_V2, 'repository': HOME,
+                                                          'epoch': 2, 'headDigest': self.head()['digest']})
+        with self.assertRaisesRegex(rotation.Refused, '^home-cache-disagrees'):
+            home_chain.intake_scope(None, self.adapter(), OTHER)
+        # A set-home's own run holds the intake instead.
+        hold = {'label': 'x' * 16}
+        self.assertEqual(home_chain.intake_scope(SimpleNamespace(intake_hold=lambda: hold), self.adapter(), OTHER),
+                         {'hold': hold})
+
+    def test_n3_a_fresh_installation_reads_no_chain_for_its_intake(self):
+        import shutil
+        for name in (rotation.HOME, rotation.INTENT):
+            (self.state / name).unlink(missing_ok=True)
+        shutil.rmtree(self.state / rotation.HISTORY, ignore_errors=True)
+        with patch.object(home_chain, 'inspect', side_effect=AssertionError('no database read')):
+            self.assertEqual(home_chain.intake_scope(None, self.adapter(), HOME), {})
+
     def test_a_second_run_is_already_home(self):
         self.homed()
         with self.assertRaisesRegex(rotation.Refused, '^already-home'):
@@ -973,6 +1014,21 @@ class SetHomeResumeTests(SetHomeHarness):
                     result = self.run_set_home(confirm=token, resume=True)
                     self.assert_home_set(result)
 
+    def test_a_crash_after_the_marker_removal_before_its_save_resumes(self):
+        # CodeRabbit on #1820: verifyStep 4 saved, the marker removed, the
+        # process gone before step 5 was saved.
+        token = self.planned_home()['confirm']
+        original = set_home.remove_marker
+
+        def removed_then_crash(adapter, plan_digest):
+            original(adapter, plan_digest)
+            if rotation.read_intent(self.state).get('verifyStep') == 4:
+                raise Crash('after the marker removal')
+        with patch.object(set_home, 'remove_marker', removed_then_crash), self.assertRaises(Crash):
+            self.run_set_home(confirm=token)
+        self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 4)
+        self.assert_home_set(self.run_set_home(confirm=token, resume=True))
+
     def test_a_crash_between_the_intake_batches_is_rolled_back_by_label(self):
         token = self.planned_home()['confirm']
 
@@ -1040,12 +1096,32 @@ class SetHomeExitTests(SetHomeHarness):
         after = self.cluster()
         self.assertEqual(after['release'], before, 'I4: exactly the snapshot values')
         self.assertFalse(any(after.get('namespaces', {}).get(INTAKE_NS, {}).values()), 'I4: no journaled object left')
-        self.assertNotIn(INTAKE_NS, after.get('namespaceObjects', {}), 'the namespace this run created')
+        # The namespace this run created is kept and reported (its deletion
+        # would cascade to whatever else it holds).
+        self.assertIn(INTAKE_NS, after.get('namespaceObjects', {}))
+        self.assertEqual(result['namespaceKept']['name'], INTAKE_NS)
+        self.assertIn('kubectl delete namespace ' + INTAKE_NS, result['namespaceKept']['manual'])
+        record = rotation.read_state(self.state / set_home.CLOSED / self.closed_records()[0])
+        self.assertEqual(record['rolledBack']['namespaceKept']['name'], INTAKE_NS)
         self.assertEqual(self.head()['epoch'], 1)
         self.assertEqual([plan['state'] for plan in after['database']['home']['plans']], ['aborted'])
         self.assertEqual(len(self.closed_records()), 1)
         # Every delete carried the UID precondition (the fake refuses another UID).
         self.assertTrue(after['deletes'])
+
+    def operator_secret(self):
+        # An operator's own, unlabelled object added after the run created
+        # the namespace (a scoped Secret, N3).
+        self.update(lambda c: c['namespaces'][INTAKE_NS].setdefault('secret', {}).update(
+            {'operator-own': {'metadata': {'name': 'operator-own', 'uid': 'operator-uid'}}}))
+
+    def test_t2_rollback_never_cascades_to_an_operator_object_in_the_created_namespace(self):
+        token = self.interrupted_home('upgrade', after=True)
+        self.operator_secret()
+        result = self.closing_home('rollback', token)
+        self.assertIn('operator-own', self.cluster()['namespaces'][INTAKE_NS]['secret'])
+        self.assertNotIn('/api/v1/namespaces/' + INTAKE_NS, self.cluster()['deletes'])
+        self.assertEqual(result['namespaceKept']['name'], INTAKE_NS)
 
     def test_c5_rollback_keeps_a_namespace_this_run_did_not_create(self):
         self.update(lambda c: c.setdefault('namespaceObjects', {}).update(
@@ -1081,6 +1157,24 @@ class SetHomeExitTests(SetHomeHarness):
             self.closing_home('rollback', token)
         self.assertIn(set_home.INTAKE_CRONJOB, self.cluster()['namespaces'][INTAKE_NS]['cronjob'])
 
+    def test_a_rollback_never_applies_its_snapshot_once_closed_elsewhere(self):
+        # CodeRabbit on #1820: another workstation cleared the marker
+        # (token aborted, marker gone) and a later operation changed the
+        # release; this intent's rollback leaves the runtime alone.
+        token = self.interrupted_home('upgrade', after=True)
+        self.update(lambda c: [plan.update(state='aborted') for plan in c['database']['home']['plans']])
+        self.update(lambda c: [c['configmaps'][AUTHORITY]['metadata']['annotations'].pop(k, None)
+                               for k in rotation.HOME_ANNOTATIONS])
+        values = rotation.helm_values(self.adapter())
+        values['runtime']['later'] = 'operation'
+        rotation.apply_values(self.adapter(), values)
+        release = self.cluster()['release']
+        result = self.closing_home('rollback', token)
+        self.assertTrue(result['runtimeUntouched'])
+        self.assertEqual(self.cluster()['release'], release)
+        self.assertEqual(len(self.closed_records()), 1)
+        self.assertIsNone(rotation.read_intent(self.state))
+
     def test_rollback_is_refused_after_the_record(self):
         token = self.interrupted_home('record', after=True)
         with self.assertRaisesRegex(rotation.Refused, 'plan-done'):
@@ -1098,6 +1192,15 @@ class SetHomeExitTests(SetHomeHarness):
         self.assertFalse(set(rotation.HOME_ANNOTATIONS)
                          & set(self.cluster()['configmaps'][AUTHORITY]['metadata']['annotations']))
         self.assertEqual(len(self.closed_records()), 1)
+        # CodeRabbit on #1820: the history records the move, so the delivery
+        # gate counts the earlier records (naming HOME) no longer.
+        rotation.write_state(self.state / rotation.HISTORY / ('0' * 64 + '.json'),
+                             {'planDigest': '0' * 64, 'phase': rotation.DONE, 'finishedAt': '2026-01-01T00:00:00Z',
+                              'plan': {'home': HOME, 'target': TARGET, 'source': {'repository': HOME}}})
+        history = rotation.read_state(self.state / rotation.HISTORY / (token + '.json'))
+        self.assertEqual(rotation.record_kind(history), 'set-home')
+        rotation.delivery_gate(self.state, SimpleNamespace(command='local', delivery=True, repository=OTHER), None,
+                               self.reader(), UID)
         with self.assertRaisesRegex(rotation.Refused, 'plan-'):
             self.closing_home('recover', 'f' * 64)
 
@@ -1136,10 +1239,20 @@ class SetHomeClearMarkerTests(SetHomeHarness):
         cluster = self.cluster()
         self.assertEqual([plan['state'] for plan in cluster['database']['home']['plans']], ['aborted'])
         self.assertFalse(any(cluster.get('namespaces', {}).get(INTAKE_NS, {}).values()))
-        self.assertNotIn(INTAKE_NS, cluster.get('namespaceObjects', {}))
+        self.assertIn(INTAKE_NS, cluster.get('namespaceObjects', {}), 'kept and reported, never cascaded')
+        self.assertEqual(result['namespaceKept']['name'], INTAKE_NS)
         self.assertFalse(set(rotation.HOME_ANNOTATIONS) & set(cluster['configmaps'][AUTHORITY]['metadata']['annotations']))
         self.assertEqual(self.head()['epoch'], 1)
         self.assertEqual(len(self.closed_records()), 1)
+
+    def test_t2_clear_marker_never_cascades_to_an_operator_object(self):
+        token = self.lost_after_upgrade()
+        self.helm_rollback()
+        self.update(lambda c: c['namespaces'][INTAKE_NS].setdefault('secret', {}).update(
+            {'operator-own': {'metadata': {'name': 'operator-own', 'uid': 'operator-uid'}}}))
+        result = self.closing_home('clear_marker', token)
+        self.assertIn('operator-own', self.cluster()['namespaces'][INTAKE_NS]['secret'])
+        self.assertEqual(result['namespaceKept']['name'], INTAKE_NS)
 
     def test_n2_a_runtime_off_the_row_refuses_and_deletes_nothing(self):
         # The held upgrade alone keeps B's served binding (freeze and the
@@ -1401,6 +1514,74 @@ class IntakeTests(unittest.TestCase):
         self.assertNotIn('vulnerability-intake-code', [entry['name'] for entry in journal[1]])
         self.assertEqual(report['operatorSecrets'], [intake_install.scoped_secret_names(OTHER)[name]
                                                      for name in intake_install.OPERATOR_SECRETS])
+
+    def test_t7_a_resumed_hold_keeps_the_label_of_objects_its_plan_created(self):
+        # CodeRabbit on #1820: a partial apply in a pre-existing namespace,
+        # interrupted before its journal; the resume finds the objects and
+        # must keep this plan's label (server-side apply drops a label the
+        # applied object omits) and journal them; a second interruption
+        # leaves every created object findable by label or journal, a
+        # pre-existing one never labelled.
+        text = intake_install.render(OTHER, intake_login='bot', api_endpoints=('10.0.0.1:6443',))
+        kinds = intake_install.stream_kinds(text)
+        label = 'abcdef0123456789'
+        live = {('Namespace', INTAKE_NS): {'metadata': {'name': INTAKE_NS, 'uid': 'uid-pre-existing'}}}
+
+        def name_of(kind):
+            return {'Namespace': INTAKE_NS, 'CronJob': 'vulnerability-intake'}.get(kind, kind.lower())
+
+        def run(argv, **kwargs):
+            words = list(argv)
+            if words[1:3] == ['create', '--dry-run=client']:
+                items = []
+                for api_version, kind in kinds:
+                    item = {'apiVersion': api_version, 'kind': kind, 'metadata': {'name': name_of(kind)}}
+                    if kind != 'Namespace':
+                        item['metadata']['namespace'] = INTAKE_NS
+                    if kind == 'CronJob':
+                        item['spec'] = {'suspend': True}
+                    items.append(item)
+                return SimpleNamespace(stdout=json.dumps({'kind': 'List', 'items': items}), returncode=0)
+            if words[1] == 'get':
+                kind = next((k for _, k in kinds if words[2].split('.')[0] in (intake_install.PLURALS[k], 'cronjob')), None)
+                found = live.get((kind, words[3]))
+                return SimpleNamespace(stdout=json.dumps(found) if found else '', returncode=0)
+            if words[1] == 'apply':
+                for item in json.loads(kwargs['input'])['items']:
+                    key = (item['kind'], item['metadata']['name'])
+                    uid = (live.get(key) or {}).get('metadata', {}).get('uid') or 'uid-' + item['metadata']['name']
+                    # Server-side apply by the same field manager: the live
+                    # labels are the applied ones.
+                    live[key] = dict(item, metadata=dict(item['metadata'], uid=uid))
+                return SimpleNamespace(stdout='', returncode=0)
+            raise AssertionError(words)
+        journal = []
+
+        def interrupted(entries):
+            if entries and entries[0]['kind'] != 'Namespace':
+                raise Crash('before the journal')
+            journal.extend(entries)
+
+        def recorded(entries):
+            for entry in entries:
+                if entry not in journal:
+                    journal.append(entry)
+        with patch('tekton_ci_install.require_ownership'):
+            for attempt in (interrupted, recorded, interrupted):
+                with self.subTest(journal=attempt.__name__):
+                    try:
+                        intake_install.install(run, ['kubectl'], UID, OTHER, 'bot', endpoints=['10.0.0.1:6443'],
+                                               hold={'label': label, 'journal': attempt})
+                    except Crash:
+                        pass
+                    created = {key for key in live if key[0] != 'Namespace'}
+                    labelled = {key for key, item in live.items()
+                                if (item['metadata'].get('labels') or {}).get(intake_install.HOME_PLAN_LABEL) == label}
+                    self.assertTrue(created)
+                    self.assertEqual(labelled, created, 'every object this plan created keeps its label')
+                    self.assertNotIn(('Namespace', INTAKE_NS), labelled, 'the pre-existing namespace')
+        self.assertEqual(sorted((entry['kind'], entry['name']) for entry in journal), sorted(created),
+                         'the resume journals them, once each')
 
 
 if __name__ == '__main__':

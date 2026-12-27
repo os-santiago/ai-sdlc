@@ -1498,17 +1498,24 @@ Exits, each writing exactly one terminal record under `repository-set-homes-clos
   ended (C1);
 - `--rollback --confirm TOKEN`: past mark and not recorded: the snapshot values return, the plan is aborted, and
   every intake object this run created (journaled by UID, labelled `ai-sdlc.io/home-plan=<digest prefix>`) is
-  deleted with a UID precondition; a namespace that existed before is kept (C5, I4);
+  deleted with a UID precondition (C5, I4). The intake Namespace itself is never deleted, even one this run
+  created: a Namespace deletion cascades to everything in it, an operator's own Secrets included, and no
+  precondition guards its contents. The result and the closed record name it (`namespaceKept`) with the manual
+  command, for the operator to run once it holds nothing of theirs;
 - `--recover --confirm TOKEN`: a recorded set-home whose intent is lost is finished forward;
 - `--clear-marker --confirm TOKEN`: a stale marker with no local intent. It watches the heartbeat, requires the
   runtime parked on the token's connection row (policy revision, project digest, intake digest, no external
   review policy, no delivery without the allowlist grant; N1), deletes only labelled intake objects of the
-  rendered kinds (N2, N2a), aborts the plan and removes the marker last (C2). `--rollback-candidates` lists the
+  rendered kinds (N2, N2a), keeps and reports the namespace as `--rollback` does, aborts the plan and removes
+  the marker last (C2). `--rollback-candidates` lists the
   Helm revisions that bind, read-only.
 
 **Vulnerability intake for a non-genesis home (N3 option 1).** The intake Secrets of a home recorded by a
 set-home (epoch > 1) carry a scoped name, `<base>-<first 16 hex of sha256(lowercase repository)>`, so the old
-home's Secrets are never read for the new one; a genesis home keeps the fixed names. The installer has no Secret
+home's Secrets are never read for the new one; a genesis home keeps the fixed names. The database's home chain
+decides (the local home cache is only its cross-check), so a lost cache never falls back to the fixed names. A
+resumed set-home run keeps the label of the intake objects its earlier interrupted run created and journals
+them again. The installer has no Secret
 verb in the intake namespace: the operator creates the scoped Secrets the run's output names
 (`kubectl -n ai-sdlc-vuln-intake create secret generic <scoped name> ...`, the same keys as the fixed ones), then
 unsuspends the CronJob. A set-home refuses while an intake is installed for the old home

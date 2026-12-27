@@ -504,14 +504,14 @@ def recorded_home(state):
     return None if record is None else record['repository'].lower()
 
 
-def home_of(adapter, live):
+def home_of(adapter, live, inspection=None):
     """The home repository: the database's head once a home chain exists
     (#1757 S8b, install_repository_home.resolve, which compares the local
     cache with it); before, the recorded home repository, or, before the
     first rotation, the repository the installation serves when its
     configuration names it."""
     import install_repository_home
-    resolved = install_repository_home.resolve(adapter)
+    resolved = install_repository_home.resolve(adapter, inspection)
     if resolved.chain == install_repository_home.PRESENT:
         return resolved.repository
     home = recorded_home(adapter.state)
@@ -846,10 +846,12 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     # database: an option refusal needs no database.
     if adapter.options.get('--profile', install_options.BY_FLAG['--profile'].value) != 'verification':
         raise Refused('Repository rotation needs the verification profile: a project manifest is only accepted with it')
-    home = home_of(adapter, source)
-    # Not while a set-home holds the installation (#1757 S8b, N4).
+    # One home inspection serves the home read and N4 (#1757 S8b).
     import install_repository_home
-    install_repository_home.refuse_home_plan(adapter, resource={'metadata': {'annotations': live['annotations']}})
+    inspection = install_repository_home.inspect(adapter)
+    home = home_of(adapter, source, inspection)
+    # Not while a set-home holds the installation (#1757 S8b, N4).
+    install_repository_home.refuse_home_plan(adapter, inspection, {'metadata': {'annotations': live['annotations']}})
     if restore:
         target = home
     elif target == home and source != home:

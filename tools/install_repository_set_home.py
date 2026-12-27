@@ -363,8 +363,12 @@ def delete_object(adapter, entry):
 def remove_held_objects(adapter, plan_digest, journal, kinds, created_namespace):
     """--rollback and --clear-marker (C5, N2): the journaled objects, then
     every object still labelled for this plan, each with its UID
-    precondition (the namespace only when this run created it, last); then
-    the labelled listing must be empty."""
+    precondition; then the labelled listing must be empty. The Namespace is
+    never deleted, even when this run created it: its deletion cascades to
+    every object in it, an operator's own (a Secret the installer may not
+    even list, N3) included, and no precondition guards contents. Returns
+    (deleted, kept): kept names the namespace this run created, for the
+    operator to delete once it holds nothing of theirs."""
     deleted = []
     entries = [entry for entry in journal if entry['kind'] != 'Namespace']
     entries += [entry for entry in labelled(adapter, plan_digest, [k for k in kinds if k[1] != 'Namespace'])
@@ -372,20 +376,18 @@ def remove_held_objects(adapter, plan_digest, journal, kinds, created_namespace)
     for entry in entries:
         delete_object(adapter, entry)
         deleted.append(entry)
-    namespace = [entry for entry in journal if entry['kind'] == 'Namespace']
-    namespace += [entry for entry in labelled(adapter, plan_digest, [k for k in kinds if k[1] == 'Namespace'])
-                  if entry not in namespace]
-    for entry in namespace:
-        if not created_namespace(entry):
-            continue
-        delete_object(adapter, entry)
-        deleted.append(entry)
-    left = [entry for entry in labelled(adapter, plan_digest, kinds) if entry['kind'] != 'Namespace'
-            or created_namespace(entry)]
+    left = [entry for entry in labelled(adapter, plan_digest, kinds) if entry['kind'] != 'Namespace']
     if left:
         raise Refused('Objects labelled for this set-home are still present (' + ', '.join(
             entry['kind'] + '/' + entry['name'] for entry in left[:5]) + '); run the same command again')
-    return deleted
+    namespace = [entry for entry in journal if entry['kind'] == 'Namespace']
+    namespace += [entry for entry in labelled(adapter, plan_digest, [k for k in kinds if k[1] == 'Namespace'])
+                  if entry not in namespace]
+    kept = next((entry for entry in namespace if created_namespace(entry)), None)
+    if kept is not None:
+        kept = dict(kept, manual='kubectl get all,configmaps,secrets -n ' + INTAKE_NAMESPACE + ' (check it holds '
+                    'nothing of yours), then kubectl delete namespace ' + INTAKE_NAMESPACE)
+    return deleted, kept
 
 
 # --- the plan --------------------------------------------------------------------
@@ -826,7 +828,10 @@ def expect_layers(adapter, intent, phase):
     marker = rotation.home_marker(resource)
     seen = 'absent' if marker is None else 'plan' if marker == (intent['planDigest'], intent['plan']['target']) else 'other'
     admitted = expected['marker']
-    if phase == 'verify' and intent.get('verifyStep', 0) < 5:
+    if phase == 'verify' and intent.get('verifyStep', 0) < 4:
+        # The marker goes only in verify's last step (after step 4 saved):
+        # from there a crash between its removal and the save of step 5
+        # leaves it absent, which the token (done) admits.
         admitted = ('plan',)
     if seen not in admitted:
         raise SetHomeRefused(MARKER_CHANGED if seen == 'other' else LAYERS_DISAGREE, 'The set-home marker is ' + seen
@@ -1061,6 +1066,17 @@ def rollback(adapter, confirm, context=None):
             raise token_refusal('done', intent['planDigest'])
         if token == 'none':
             raise token_refusal('unknown', intent['planDigest'])
+        if token == 'aborted' and rotation.home_marker(authority(adapter)) != (intent['planDigest'], plan_['target']):
+            # Closed elsewhere (another workstation's --clear-marker aborted
+            # the token, then removed the marker), or by this rollback before
+            # a crash: the runtime may serve a later operation now, so the
+            # snapshot is never applied over it; only this intent is closed.
+            path, at = archive(adapter, 'rolled-back', dict(intent, rolledBack={
+                'token': token, 'deleted': [], 'runtimeUntouched': 'the token was aborted and the marker gone'}))
+            os.unlink(Path(adapter.state) / rotation.INTENT)
+            return {'version': rotation.VERSION, 'rolledBack': True, 'runtimeUntouched': True,
+                    'planDigest': intent['planDigest'], 'phase': intent['phase'], 'home': plan_['sourceHome'],
+                    'record': path, 'at': at}
         document = snapshot_document(intent)
         recheck_pin(adapter, intent)
         values = rotation.helm_values(adapter)
@@ -1072,12 +1088,14 @@ def rollback(adapter, confirm, context=None):
         journal = intent.get('intakeJournal') or []
         current = rotation.read_intent(adapter.state) or {}
         journal = journal + [entry for entry in current.get('intakeJournal') or [] if entry not in journal]
-        deleted = remove_held_objects(adapter, intent['planDigest'], journal, intake_kinds(plan_['target']),
-                                      created_namespace_of(journal))
+        deleted, kept = remove_held_objects(adapter, intent['planDigest'], journal, intake_kinds(plan_['target']),
+                                            created_namespace_of(journal))
         if token == 'active':
             home_chain.migrate(adapter, 'abort-home-plan', {'planDigest': intent['planDigest']}, home_chain.UNVERIFIED)
         remove_marker(adapter, intent['planDigest'])
         rolled = {'token': token, 'deleted': deleted}
+        if kept is not None:
+            rolled['namespaceKept'] = kept
         ended = (intent['completed'].get('end-home-work') or {}).get('homeWorkEnded')
         if ended:
             rolled['homeWorkEnded'] = ended
@@ -1087,7 +1105,8 @@ def rollback(adapter, confirm, context=None):
         path, at = archive(adapter, 'rolled-back', dict(intent, rolledBack=rolled))
         os.unlink(Path(adapter.state) / rotation.INTENT)
     return {'version': rotation.VERSION, 'rolledBack': True, 'planDigest': intent['planDigest'], 'phase': intent['phase'],
-            'home': plan_['sourceHome'], 'record': path, 'at': at}
+            'home': plan_['sourceHome'], 'record': path, 'at': at,
+            **({'namespaceKept': kept} if kept is not None else {})}
 
 
 def no_intent_for(adapter, plan_digest, command):
@@ -1163,16 +1182,17 @@ def clear_marker(adapter, confirm, context=None):
         kinds = intake_kinds(record['target'].lower())
         labelled_now = labelled(adapter, confirm, kinds)
         # Without the intent the label is the only journal (N2): the
-        # namespace is deleted only when it carries this plan's label.
-        deleted = remove_held_objects(adapter, confirm, [], kinds, lambda entry: entry in labelled_now)
+        # namespace is reported (never deleted) only when it carries this
+        # plan's label.
+        deleted, kept = remove_held_objects(adapter, confirm, [], kinds, lambda entry: entry in labelled_now)
         if record['state'] == 'active':
             home_chain.migrate(adapter, 'abort-home-plan', {'planDigest': confirm}, home_chain.UNVERIFIED)
         remove_marker(adapter, confirm)
         path, at = archive(adapter, 'marker-cleared', {'planDigest': confirm, 'plan': {
             'operation': OPERATION, 'setHome': True, 'sourceHome': record['sourceHome'], 'target': record['target']},
-            'deleted': deleted, 'token': record['state']})
+            'deleted': deleted, 'token': record['state'], **({'namespaceKept': kept} if kept is not None else {})})
     return {'version': rotation.VERSION, 'markerCleared': True, 'planDigest': confirm, 'home': record['sourceHome'],
-            'deleted': len(deleted), 'record': path, 'at': at}
+            'deleted': len(deleted), 'record': path, 'at': at, **({'namespaceKept': kept} if kept is not None else {})}
 
 
 def recover(adapter, confirm, context=None):
@@ -1219,6 +1239,15 @@ def recover(adapter, confirm, context=None):
         state = {'planDigest': confirm, 'clusterUID': uid, 'target': target, 'sourceHome': record['sourceHome'].lower(),
                  'policyJSON': unfrozen, 'epoch': None, 'step': 0, 'externalReviewJSON': held}
         result = verify_steps(adapter, state, context)
+        # The history records the move too, as finish does: its readers
+        # (current_epoch, the delivery gate) count earlier records only up
+        # to the newest set-home.
+        history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
+        rotation.write_state(history / (confirm + '.json'), {
+            'version': rotation.VERSION, 'planDigest': confirm, 'phase': rotation.DONE, 'recovered': True,
+            'finishedAt': rotation.utc_now(), 'completed': {'verify': result},
+            'plan': {'operation': OPERATION, 'setHome': True, 'home': target, 'target': target,
+                     'sourceHome': record['sourceHome'].lower(), 'clusterUID': uid}})
         rotation.write_served(adapter.state, target, confirm, uid)
         path, at = archive(adapter, 'recovered', {'planDigest': confirm, 'plan': {
             'operation': OPERATION, 'setHome': True, 'sourceHome': record['sourceHome'], 'target': target},

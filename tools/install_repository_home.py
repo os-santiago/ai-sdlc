@@ -271,17 +271,32 @@ def refuse_home_plan(adapter, report=None, resource=None):
     return report
 
 
-def scoped_intake(state, repository_):
+def scoped_intake(adapter, repository_):
     """Whether the vulnerability intake of repository_ references the
-    repository-scoped Secret names (design v1.3 N3 option 1): the local
-    cache records repository_ as a home after the genesis (epoch 2 or
-    later). The genesis home keeps the fixed names."""
-    try:
-        record = rotation.home_record(state)
-    except Refused:
+    repository-scoped Secret names (design v1.3 N3 option 1): the database's
+    head names repository_ after the genesis (epoch 2 or later). The head
+    decides, as for the delivery gate; the local cache is only its
+    cross-check (resolve), so a lost cache never falls back to the fixed
+    names. A state that records no home and no rotation is a fresh
+    installation (no chain to read before its runtime exists). The genesis
+    home keeps the fixed names."""
+    state = Path(adapter.state)
+    if not isinstance(repository_, str) or not any(
+            (state / name).exists() for name in (rotation.HOME, rotation.INTENT, rotation.HISTORY)):
         return False
-    return (record is not None and record['version'] == rotation.HOME_VERSION_V2 and record['epoch'] > 1
-            and isinstance(repository_, str) and record['repository'].lower() == repository_.lower())
+    home = resolve(adapter)
+    return home.chain == PRESENT and home.epoch > 1 and home.repository == repository_.lower()
+
+
+def intake_scope(rotation_, adapter, repository_):
+    """The vulnerability intake's scope keywords for an installer run: a
+    repository set-home's run holds the intake (suspended CronJob, labelled
+    and journalled objects); otherwise a non-genesis home uses the scoped
+    Secret names (scoped_intake)."""
+    hold = rotation_.intake_hold() if rotation_ is not None else None
+    if hold is not None:
+        return {'hold': hold}
+    return {'scoped': True} if scoped_intake(adapter, repository_) else {}
 
 
 def home_options_digest(options):
@@ -381,6 +396,12 @@ def genesis_plan(adapter, reason):
     if report['chain'] == PRESENT:
         head = report['head']
         if (head['epoch'] == 1 and head['kind'] == 'genesis' and head_repository(report) == repository_):
+            # A repeat is idempotent only while the local cache agrees (or is
+            # absent): a cache ahead of the head is a restored database's
+            # evidence (home-rolled-back) and is never overwritten here.
+            refused = compare(record, report)
+            if refused is not None:
+                raise refused
             return {'version': GENESIS_VERSION, 'state': 'recorded', 'clusterUID': uid, 'repository': repository_,
                     'head': {'epoch': 1, 'digest': head['digest']}}, report
         raise HomeRefused(CHAIN_EXISTS, 'The database already records a home (' + head_repository(report) + ', epoch '

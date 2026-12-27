@@ -1928,6 +1928,7 @@ def _main(argv, stack):
     # the authority ConfigMap of an unbound installation refuses every
     # changing run but a connect's (rotation), even when the local served
     # record (local_gate) is lost. configure_identities checks it again.
+    reader = None
     if COMMAND_EFFECTS.get(args.command) == WRITES:
         install_repository_rotate.refuse_unbound_cluster(read_resource(kubectl, 'configmap', 'ai-sdlc-authority'),
                                                          rotation)
@@ -2376,12 +2377,7 @@ def _main(argv, stack):
         # Secret names; a repository set-home's run holds the CronJob
         # suspended, labels and journals what it creates (#1757 S8b).
         import install_repository_home
-        intake_hold = rotation.intake_hold() if rotation is not None else None
-        intake_scope = {}
-        if intake_hold is not None:
-            intake_scope['hold'] = intake_hold
-        elif install_repository_home.scoped_intake(state, args.repository):
-            intake_scope['scoped'] = True
+        intake_scope = install_repository_home.intake_scope(rotation, reader, args.repository)
         vulnerability_intake = vulnerability_intake_install.install(run, kubectl, cluster_uid, args.repository,
                                                                     args.vulnerability_intake_login, args.platform,
                                                                     intake_endpoints,

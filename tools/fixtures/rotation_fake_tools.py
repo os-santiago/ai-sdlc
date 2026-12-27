@@ -80,6 +80,10 @@ def kubectl(state, args):
             sys.stderr.write('Error from server (Conflict): Precondition failed: UID in precondition\n')
             raise SystemExit(1)
         del container[key]
+        if parts[-2] == 'namespaces':
+            # Kubernetes cascades a Namespace's deletion to everything in it,
+            # labelled, journaled or not.
+            state.get('namespaces', {}).pop(key, None)
         return ''
     if args[0] == 'get' and '-l' in args:
         namespace = args[args.index('-n') + 1]

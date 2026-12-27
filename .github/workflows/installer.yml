@@ -12,7 +12,7 @@ jobs:
   # (issue #1783): in one step they reached its 20 min limit on main (about
   # 1205 s of tests in run 51884266147). Shards are balanced by measured module
   # time; a module runs whole, in exactly one shard:
-  #   1: test_install_repository_rotate.py (about 620 s; it cannot be split
+  #   1: test_install_repository_rotate.py (about 620 s before S8b's home reads; it cannot be split
   #      further without splitting the file)
   #   2: test_install_repository_disconnect.py (about 270 s) and half the small modules
   #   3: test_install_delivery_grant.py (about 160 s), the model probe and hosted
@@ -25,7 +25,7 @@ jobs:
   installer-unit-1:
     name: installer-unit (shard 1/5)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
@@ -46,7 +46,10 @@ jobs:
               output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
           PY
       - name: Run the installer unit tests, shard 1/5
-        timeout-minutes: 18
+        # About 10.5 min on main before #1757 S8b; the home inspection that
+        # every rotate plan, validate and execute pass now runs (C3, N4) took
+        # it past 18 min on a hosted runner, so 28 min as for shard 4.
+        timeout-minutes: 28
         env:
           # The installation-mode contract tests (test_install_modes_contract.py,
           # epic #1597) fail instead of skipping without helm.
@@ -156,7 +159,7 @@ jobs:
   installer-unit-4:
     name: installer-unit (shard 4/5)
     runs-on: ubuntu-latest
-    timeout-minutes: 33
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
@@ -179,8 +182,9 @@ jobs:
       - name: Run the installer unit tests, shard 4/5
         # repository connect (#1757 S7c): about 13 min locally, its own shard.
         # On hosted runners it took about 18 of 20 min on main (run
-        # 51999941980) and timed out under load (#1804), so 28 min.
-        timeout-minutes: 28
+        # 51999941980) and timed out under load (#1804), so 28 min; with
+        # #1757 S8b's home reads it took 24.5 min, so 35 min.
+        timeout-minutes: 35
         working-directory: tools
         run: |
           python3 -m unittest test_install_repository_connect -v
