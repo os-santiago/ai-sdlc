@@ -1736,9 +1736,13 @@ def delivery_gate(state, args, rotation_=None, reader=None, uid=None, contents=N
         # checked the shared namespace at its plan).
         return
     home = recorded_home(state)
-    if reader is not None:
-        # With the cluster: the database's head once a home chain exists,
-        # compared with the local cache (#1757 S8b, H2).
+    if reader is not None and (home is not None or read_state(Path(state) / INTENT) is not None
+                               or (Path(state) / HISTORY).exists()):
+        # With the cluster, once this state records a home or a rotation:
+        # the database's head when a home chain exists, compared with the
+        # local cache (#1757 S8b, H2). A fresh installation (no record, no
+        # rotation) serves its configured repository and needs no database
+        # read before its runtime exists.
         import install_repository_home
         resolved = install_repository_home.resolve(reader)
         if resolved.chain == install_repository_home.PRESENT:
