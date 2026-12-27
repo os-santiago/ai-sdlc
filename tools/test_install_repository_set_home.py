@@ -915,6 +915,19 @@ class SetHomeBarrierTests(SetHomeHarness):
             self.run_set_home(confirm=token, resume=True)
         self.assertNotIn('mark', rotation.read_intent(self.state)['completed'])
 
+    def test_n4_credentials_moved_refuses_before_the_old_homes_work_ends(self):
+        # The host barrier before end-home-work (the installer's own barrier
+        # comes only later, inside the installer run).
+        rotation.write_state(rotation.binding_path(self.state, HOME), {'version': rotation.BINDING_VERSION, 'repository': HOME})
+        self.update(lambda c: c['database']['busy'].update({HOME: {'outbox': 1}}))
+        with patch.object(rotation, 'home_binding', SetHomeExitTests.fake_home_binding.__get__(self)):
+            token = self.interrupted_home('mark', after=True, end_home_work=True)
+            self.update(self.rescope)
+            with self.assertRaisesRegex(rotation.Refused, '^credentials-moved'):
+                self.run_set_home(confirm=token, resume=True, end_home_work=True)
+        self.assertEqual(self.cluster()['database']['busy'].get(HOME), {'outbox': 1}, 'the old home\'s work is not ended')
+        self.assertNotIn('end-home-work', rotation.read_intent(self.state)['completed'])
+
     def test_n4_credentials_moved_refuses(self):
         token = self.interrupted_home('mark', after=True)
 
