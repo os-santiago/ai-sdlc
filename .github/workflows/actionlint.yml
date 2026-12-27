@@ -36,6 +36,11 @@ jobs:
         run: |
           python3 tools/check_apt_retries.py
           python3 -m unittest discover -s tools -p test_check_apt_retries.py -v
+      - name: Check that CI installs Syft only from its checksum pin (issue #1824)
+        run: |
+          python3 tools/check_syft_pins.py
+          python3 -m unittest discover -s tools -p test_check_syft_pins.py -v
+          python3 -m unittest discover -s tools -p test_ci_install_syft.py -v
       - name: Check that every Python test file runs in a workflow (issue #1599)
         run: |
           python3 tools/check_orphaned_tests.py
