@@ -42,6 +42,8 @@ import tempfile
 import time
 import urllib.parse
 
+from secret_ref import SecretRef
+
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / 'deploy' / 'inventory-remediation'
 TRIGGER_EXAMPLE = ROOT / 'examples' / 'integrations' / 'remediation-trigger'
@@ -60,13 +62,16 @@ FIELD_MANAGER = 'ai-sdlc-inventory-remediation'
 # The same manager as examples/integrations/remediation-trigger/create-configmaps.sh.
 TRIGGER_CONFIG_MANAGER = 'ai-sdlc-remediation-trigger'
 SIM_NAMESPACE = 'lightwell-sim'
-SIM_SECRET = 'lightwell-sim-token'
-TRIGGER_SECRET = 'remediation-trigger-lightwell'
+# Secrets are referenced by name only (tools/secret_ref.py, #1827); their values are generated into local
+# variables and sent on stdin.
+SIM_SECRET = SecretRef('lightwell-sim-token')
+TRIGGER_SECRET = SecretRef('remediation-trigger-lightwell')
 ORTELIUS_NAMESPACE = 'ortelius'
 ORTELIUS_URL = 'http://ortelius.ortelius.svc:8080'
 # The namespaces that NetworkPolicy api-ingress (deploy/inventory-remediation/ortelius/base) admits to the API.
 ORTELIUS_CLIENT_NAMESPACES = ('ai-sdlc-runtime', 'ai-sdlc-ci', 'ai-sdlc-vuln-intake')
-ORTELIUS_SECRETS = ('arangodb', 'token-encryption', 'ortelius-admin-bootstrap', 'ortelius-admin')
+ORTELIUS_SECRETS = (SecretRef('arangodb'), SecretRef('token-encryption'), SecretRef('ortelius-admin-bootstrap'),
+                    SecretRef('ortelius-admin'))
 ARANGO_PVC = 'arangodata-arangodb-0'
 MODE_MARKER = 'remediation-trigger-mode'
 PRIVATE_RANGES = [ipaddress.ip_network(c) for c in
@@ -541,12 +546,12 @@ class Installer:
             else:
                 objects.update(identity(d) for d in split_documents(text))
         if self.selected('lightwell-sim'):
-            objects.add(('Secret', SIM_NAMESPACE, SIM_SECRET))
+            objects.add(('Secret', SIM_NAMESPACE, SIM_SECRET.name))
         if self.selected('trigger'):
-            objects.add(('Secret', self.o.trigger_namespace, TRIGGER_SECRET))
+            objects.add(('Secret', self.o.trigger_namespace, TRIGGER_SECRET.name))
             objects.add(('ConfigMap', self.o.trigger_namespace, MODE_MARKER))
         if self.selected('ortelius'):
-            objects.update(('Secret', ORTELIUS_NAMESPACE, n) for n in ORTELIUS_SECRETS)
+            objects.update(('Secret', ORTELIUS_NAMESPACE, ref.name) for ref in ORTELIUS_SECRETS)
         return objects
 
     def check_ownership(self):
@@ -573,7 +578,7 @@ class Installer:
         unusable access, so a missing one stops the run with a recovery path."""
         if not self.selected('ortelius'):
             return
-        present = {n: self.k.exists('secret', n, ORTELIUS_NAMESPACE) for n in ORTELIUS_SECRETS}
+        present = {ref.name: self.k.exists('secret', ref.name, ORTELIUS_NAMESPACE) for ref in ORTELIUS_SECRETS}
         if not all(present.values()) and self.ortelius_initialized():
             missing = [n for n, ok in present.items() if not ok]
             raise InstallError('Ortelius is initialized (its data volume, database or admin rotation exists) but these '
@@ -591,14 +596,14 @@ class Installer:
         non-secret generation label, so a partial write is detected and never kept."""
         if not (self.selected('lightwell-sim') or self.selected('trigger')):
             return None
-        sim_gen = self.k.label('secret', SIM_SECRET, TOKEN_GENERATION_LABEL, SIM_NAMESPACE)
-        sim = self.k.exists('secret', SIM_SECRET, SIM_NAMESPACE)
+        sim_gen = self.k.label('secret', SIM_SECRET.name, TOKEN_GENERATION_LABEL, SIM_NAMESPACE)
+        sim = self.k.exists('secret', SIM_SECRET.name, SIM_NAMESPACE)
         if self.o.rotate_token:
             return 'both'
         if not self.selected('trigger'):
             return 'keep' if sim else 'sim-only'
-        trigger = self.k.exists('secret', TRIGGER_SECRET, self.o.trigger_namespace)
-        trigger_gen = self.k.label('secret', TRIGGER_SECRET, TOKEN_GENERATION_LABEL, self.o.trigger_namespace)
+        trigger = self.k.exists('secret', TRIGGER_SECRET.name, self.o.trigger_namespace)
+        trigger_gen = self.k.label('secret', TRIGGER_SECRET.name, TOKEN_GENERATION_LABEL, self.o.trigger_namespace)
         if sim and trigger and sim_gen and sim_gen == trigger_gen:
             return 'keep'
         if not self.selected('lightwell-sim'):
@@ -627,9 +632,9 @@ class Installer:
     def write_tokens(self, plan):
         generation = secrets.token_hex(8)
         token = secrets.token_urlsafe(32)
-        holders = [(SIM_NAMESPACE, SIM_SECRET, 'lightwell-sim')]
+        holders = [(SIM_NAMESPACE, SIM_SECRET.name, 'lightwell-sim')]
         if plan == 'both':
-            holders.append((self.o.trigger_namespace, TRIGGER_SECRET, 'trigger'))
+            holders.append((self.o.trigger_namespace, TRIGGER_SECRET.name, 'trigger'))
         for namespace, name, component in holders:
             self.put_secret(namespace, name, {'token': token}, component, {TOKEN_GENERATION_LABEL: generation})
 
@@ -671,10 +676,10 @@ class Installer:
         if token == 'keep':
             self.steps.append('keep the Lightwell token Secrets (same generation)')
         elif token == 'sim-only':
-            self.steps.append('generate a Lightwell token into %s/%s (never printed)' % (SIM_NAMESPACE, SIM_SECRET))
+            self.steps.append('generate a Lightwell token into %s/%s (never printed)' % (SIM_NAMESPACE, SIM_SECRET.name))
         elif token == 'both':
             self.steps.append('generate one Lightwell token into %s/%s and %s/%s (never printed)'
-                              % (SIM_NAMESPACE, SIM_SECRET, self.o.trigger_namespace, TRIGGER_SECRET))
+                              % (SIM_NAMESPACE, SIM_SECRET.name, self.o.trigger_namespace, TRIGGER_SECRET.name))
 
     def sim(self, apply, token):
         manifest = self.ensure_namespaces(self.rendered['lightwell-sim'], apply)
@@ -695,7 +700,7 @@ class Installer:
     def ortelius(self, apply):
         base = self.ensure_namespaces(self.rendered['ortelius'], apply)
         missing = [n for n, ok in self.ortelius_present.items() if not ok]
-        for name in ORTELIUS_SECRETS:
+        for name in (ref.name for ref in ORTELIUS_SECRETS):
             self.steps.append(('generate Secret %s/%s (never printed)' if name in missing else
                                'keep Secret %s/%s') % (ORTELIUS_NAMESPACE, name))
         self.steps.append('apply Ortelius (ArangoDB, API, frontend, NetworkPolicies, db-init and admin-rotate Jobs); '
