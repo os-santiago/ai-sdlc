@@ -128,7 +128,10 @@ class OpenAIStatusTests(UpstreamCase):
         """Audit P2 of #1830: a 202 that delivered no stream event is
         ``upstream status`` (never transient); on 200 it stays a transient
         backend failure."""
-        for payload in (b"", b": ping\n\n", stream(done=True)):
+        # Mutation round 3 of #1830: an error chunk as the first event, or
+        # [DONE] alone, delivered no completion event either.
+        for payload in (b"", b": ping\n\n", stream(done=True), stream({"error": {"message": "overloaded"}}),
+                        stream({"error": {"message": "overloaded"}}, chunk(role="assistant", content="Hi"))):
             FakeUpstream.reply = (200, payload, SSE)
             with self.assertRaises(RuntimeError) as caught:
                 self.adapter().complete(REQUEST)
@@ -144,6 +147,23 @@ class OpenAIStatusTests(UpstreamCase):
             self.assertFalse(upstream_policy.transient(error))
             # For the event only: the retry and pacing policy never see it.
             self.assertEqual((error.answered_status, getattr(error, "upstream_status", None)), (202, None))
+
+    def test_an_eventless_202_after_a_degenerate_retry_is_refused(self):
+        """Mutation round 3 of #1830: the event count is reset for each post.
+        The first 202 stream delivers events and degenerates; its retry, in
+        the same attempt, answers 202 with nothing: that post delivered no
+        event, so it is refused and never retried."""
+        answers = [(202, stream(chunk(role="assistant", content="I will read the file"), chunk(content="?" * 300),
+                                chunk(finish="stop")), SSE),
+                   (202, b"", SSE)]
+        FakeUpstream.reply = lambda _body: answers.pop(0)
+        with self.assertRaises(RuntimeError) as caught:
+            adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "gpt-oss-120b", 30).complete(REQUEST)
+        error = caught.exception
+        self.assertEqual((len(FakeUpstream.seen), error.degenerate_retries), (2, 1))
+        self.assertEqual(str(error), "upstream status: incomplete 202 answer")
+        self.assertFalse(upstream_policy.transient(error))
+        self.assertEqual(error.answered_status, 202)
 
     def test_a_buffered_202_needs_a_final_finish_reason(self):
         """Audit P1 of #1830: an asynchronous job's 202 (``finish_reason``
@@ -366,6 +386,54 @@ class ScopedFailureTests(unittest.TestCase):
         with unittest.mock.patch.object(adapters, "RewriteGuard", Guard), self.assertRaises(ValueError) as caught:
             Accepted(seconds=30).complete(request)
         self.assertFalse(hasattr(caught.exception, "answered_status"))
+
+
+class AttemptScopeTests(unittest.TestCase):
+    """Mutation round 3 of #1830: each attempt starts with no status and no
+    event count; it never inherits the attempt before it (a rewrite retry
+    after a stream stopped early, which keeps no answer to fail open to)."""
+
+    def run_attempts(self, second):
+        refusal = adapters.Refusal("rewrite", "README.md", None)
+        request = dict(REQUEST, tools=REQUEST["tools"] + [
+            {"type": "function", "function": {"name": "write_file", "description": "Write a file",
+             "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}])
+
+        class Guard:
+            def __init__(self, *args, **kwargs):
+                self.retries = {refusal: request}
+
+        class TwoAttempts(adapters.Adapter):
+            attempts = 0
+
+            def backend(self, request, messages, tools, names, tokens, seconds):
+                TwoAttempts.attempts += 1
+                if TwoAttempts.attempts == 1:
+                    # A 202 stream that delivered events, stopped by the guard.
+                    self._call.upstream_status, self._call.upstream_events = 202, 3
+                    raise adapters.RewriteRefused(refusal)
+                second(self._call)
+                raise RuntimeError("completion backend failed")
+
+        with unittest.mock.patch.object(adapters, "RewriteGuard", Guard), self.assertRaises(RuntimeError) as caught:
+            TwoAttempts(seconds=30).complete(request)
+        self.assertEqual(TwoAttempts.attempts, 2)
+        return caught.exception
+
+    def test_a_failure_before_any_answer_names_no_earlier_status(self):
+        error = self.run_attempts(lambda call: None)
+        self.assertEqual(str(error), "completion backend failed")
+        self.assertFalse(hasattr(error, "answered_status"))
+        self.assertTrue(upstream_policy.transient(error))
+
+    def test_an_eventless_202_never_inherits_an_earlier_event_count(self):
+        def accepted_without_events(call):
+            call.upstream_status = 202
+
+        error = self.run_attempts(accepted_without_events)
+        self.assertEqual(str(error), "upstream status: incomplete 202 answer")
+        self.assertEqual(error.answered_status, 202)
+        self.assertFalse(upstream_policy.transient(error))
 
 
 class SlowBody(BaseHTTPRequestHandler):

@@ -1301,8 +1301,12 @@ truncates on purpose. A buffered 200 answer keeps the earlier rule: only a
 truncation is refused. An empty or malformed buffered 202 body (no JSON,
 JSON cut off mid-document, or no `choices`) fails as `invalid`, like the
 same 200 body. A 202 whose transfer fails before it delivered any stream
-event (an empty stream, a stream of keep-alive comments only, or a buffered
-body interrupted by the connection) fails as `upstream-status`. Neither is
+event (an empty stream, a stream of keep-alive comments only, a stream
+whose first event is an error chunk, a stream that sends only `[DONE]`, or a
+buffered body interrupted by the connection) fails as `upstream-status`: an
+error chunk or `[DONE]` is not a completion event, and the count restarts
+with each post, so a retry inside one call (after a degenerate answer, for
+example) is judged by its own events only. Neither is
 retried, because posting again could start an asynchronous generation
 again. A 202 stream that had delivered at least
 one event and then dropped, with no final reason, is retried exactly like

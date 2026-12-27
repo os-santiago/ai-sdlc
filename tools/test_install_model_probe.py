@@ -57,16 +57,16 @@ class Stub(BaseHTTPRequestHandler):
                 'tool_calls': [{'id': 'call_1', 'type': 'function',
                                 'function': {'name': 'read_file', 'arguments': '{}'}}]},
                 'finish_reason': {'unfinished': None, 'length': 'length'}.get(kind, 'tool_calls')}]}).encode())
-        stream_202 = re.fullmatch(r'/stream-(unfinished|length)-202/v1/chat/completions', self.path)
+        stream_202 = re.fullmatch(r'/stream-(unfinished|length)-(200|202)/v1/chat/completions', self.path)
         if stream_202 and body.get('stream'):
-            # A 202 stream proposing read_file that ends without a final
-            # reason, or with a truncation (#1830).
+            # A 202 (or 200) stream proposing read_file that ends without a
+            # final reason, or with a truncation (#1830).
             event = {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_1',
                      'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}}]},
                      'finish_reason': None if stream_202.group(1) == 'unfinished' else 'length'}]}
             data = b'data: ' + json.dumps(event).encode() + b'\n\ndata: [DONE]\n\n'
             try:
-                self.send_response(202)
+                self.send_response(int(stream_202.group(2)))
                 self.send_header('Content-Type', 'text/event-stream')
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
@@ -74,6 +74,15 @@ class Stub(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        if self.path == '/no-role-202/v1/chat/completions':
+            # Both answers buffered 202 JSON whose message names no role,
+            # which the gateway reads as an assistant message (#1830).
+            message = {'content': ''}
+            if body.get('stream'):
+                message['tool_calls'] = [{'id': 'call_1', 'type': 'function',
+                                          'function': {'name': 'read_file', 'arguments': '{}'}}]
+            return self.reply(202, json.dumps({'choices': [{
+                'message': message, 'finish_reason': 'tool_calls' if body.get('stream') else 'length'}]}).encode())
         if self.path == '/role-202/v1/chat/completions':
             return self.reply(202, json.dumps({'choices': [{'message': {'role': 'user', 'content': 'O'},
                                                             'finish_reason': 'stop'}]}).encode())
@@ -410,6 +419,25 @@ class ProbeTests(unittest.TestCase):
                                  ('unavailable', 'invalid-response', 202))
                 self.assertIn('finish_reason', result['message'])
                 self.assertEqual(len(Stub.seen), requests)
+
+    def test_a_202_whose_message_names_no_role_is_an_assistant_answer(self):
+        # Mutation round 3 of #1830: the role defaults to assistant, as the
+        # gateway's adapter reads it (model_adapters.OpenAIAdapter.parse).
+        result = probe.probe(self.upstream('/no-role-202'))
+        self.assertEqual((result['status'], result.get('errorClass'), result['httpStatus']),
+                         ('reachable', None, 202))
+        self.assertEqual(len(Stub.seen), 2)
+
+    def test_a_200_stream_keeps_its_rule_without_a_final_reason(self):
+        # Mutation round 3 of #1830 (the 200 exemption): the final-reason
+        # check binds only a 202 stream; a 200 stream whose second answer
+        # names no finish_reason is accepted by the probe as before this PR.
+        # Residual, out of scope here: the gateway refuses that stream
+        # (_Stream.answer), so the probe stays more lenient than it on 200.
+        result = probe.probe(self.upstream('/stream-unfinished-200'))
+        self.assertEqual((result['status'], result.get('errorClass'), result['httpStatus']),
+                         ('reachable', None, 200))
+        self.assertEqual(len(Stub.seen), 2)
 
     def test_a_refused_status_is_decided_before_its_body_is_read(self):
         # LOW-3 of the #1830 audit: the slow body arrives 2 s after the
