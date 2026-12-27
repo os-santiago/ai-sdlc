@@ -1930,8 +1930,8 @@ def _main(argv, stack):
     # record (local_gate) is lost. configure_identities checks it again.
     reader = None
     if COMMAND_EFFECTS.get(args.command) == WRITES:
-        install_repository_rotate.refuse_unbound_cluster(read_resource(kubectl, 'configmap', 'ai-sdlc-authority'),
-                                                         rotation)
+        live_authority = read_resource(kubectl, 'configmap', 'ai-sdlc-authority')
+        install_repository_rotate.refuse_unbound_cluster(live_authority, rotation)
         reader = SimpleNamespace(
             state=state, run=run, kubectl=kubectl, provider=provider,
             helm=[binaries['helm'], '--kubeconfig', str(kubeconfig), '--kube-context', kube_context],
@@ -1944,7 +1944,8 @@ def _main(argv, stack):
         # non-home repository's delivery rests on its allowlist entry as the
         # database chain records it, and on no collision in the shared
         # namespace (its offline half ran in local_gate).
-        install_repository_rotate.delivery_gate(state, args, rotation, reader, cluster_uid, delivery_contents)
+        install_repository_rotate.delivery_gate(state, args, rotation, reader, cluster_uid, delivery_contents,
+                                                live_authority)
 
     # The derived production link, read on every install once the cluster is
     # known to be ours: the address changes when the cluster is recreated,

@@ -909,14 +909,31 @@ def execute(adapter, intent, context=None):
     if rotation.cluster_uid(adapter) != intent['plan']['clusterUID']:
         raise Refused('Cluster identity changed since the plan')
     expect_layers(adapter, intent, rotation.DONE)
-    return finish(adapter, intent)
+    return finish(adapter, intent, still_served(adapter, intent['plan']['connection']['id']))
 
 
-def finish(adapter, intent):
+def still_served(adapter, connection_id):
+    """Whether the installation is still bound on the set-home's connection:
+    no binding-state annotation, no local unbound record, no connect marker,
+    and the database's newest connected row is connection_id. A later
+    operation (from another workstation) makes it False."""
+    resource = authority(adapter)
+    if rotation.binding_state_annotation(resource) is not None or rotation.unbound_record(adapter.state) is not None \
+            or rotation.connect_marker(resource) is not None:
+        return False
+    served = home_chain.inspect(adapter).get('served') or {}
+    return served.get('state') == 'connected' and served.get('id') == connection_id
+
+
+def finish(adapter, intent, served=True):
+    """The done intent into the history and the served record (only while
+    the installation still serves its connection: a later operation's
+    served record is never replaced), then the intent removed."""
     intent['finishedAt'] = rotation.utc_now()
     history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
     rotation.write_state(history / (intent['planDigest'] + '.json'), intent)
-    rotation.write_served(adapter.state, intent['plan']['target'], intent['planDigest'], intent['plan']['clusterUID'])
+    if served:
+        rotation.write_served(adapter.state, intent['plan']['target'], intent['planDigest'], intent['plan']['clusterUID'])
     os.unlink(Path(adapter.state) / rotation.INTENT)
     verified = intent['completed']['verify']
     result = {'version': rotation.VERSION, 'homeSet': True, 'home': intent['plan']['target'],
@@ -930,6 +947,9 @@ def finish(adapter, intent):
     ended = (intent['completed'].get('end-home-work') or {}).get('homeWorkEnded')
     if ended:
         result['homeWorkEnded'] = ended
+    if not served:
+        result['servedUntouched'] = ('a later operation changed the served connection: the local served record is '
+                                     'left as it is')
     return result
 
 
@@ -1240,9 +1260,10 @@ def recover(adapter, confirm, context=None):
         # repeat writes nothing.
         cached = home_chain.cache(adapter.state)
         head = report['head']
-        if marker is None and cached is not None and cached['version'] == rotation.HOME_VERSION_V2 and (
-                cached['epoch'], cached['headDigest'], cached['repository'].lower()) == (
-                head['epoch'], head['digest'], target):
+        history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
+        verified = marker is None and cached is not None and cached['version'] == rotation.HOME_VERSION_V2 and (
+            cached['epoch'], cached['headDigest'], cached['repository'].lower()) == (head['epoch'], head['digest'], target)
+        if verified and (history / (confirm + '.json')).exists():
             return {'version': rotation.VERSION, 'recovered': False, 'already': True, 'planDigest': confirm,
                     'home': target, 'epoch': head['epoch']}
         # The home-only options the head recorded (the external review
@@ -1269,13 +1290,18 @@ def recover(adapter, confirm, context=None):
                               sort_keys=True)
         state = {'planDigest': confirm, 'clusterUID': uid, 'target': target, 'sourceHome': record['sourceHome'].lower(),
                  'policyJSON': unfrozen, 'epoch': None, 'step': 0, 'externalReviewJSON': held}
-        result = verify_steps(adapter, state, context)
+        if verified:
+            # verify ran to its end (marker removed last, the cache at the
+            # head) but the local close did not: complete it without
+            # repeating any runtime change.
+            result = {'epoch': head['epoch'], 'headDigest': head['digest'], 'runtimeUntouched': True}
+        else:
+            result = verify_steps(adapter, state, context)
         # The history records the move too, as finish does: its readers
         # (current_epoch, the delivery gate) count earlier records only up
         # to the newest set-home.
         # Only when absent: a recover after the set-home finished never
         # replaces its full record (journal, steps, snapshot reference).
-        history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
         if not (history / (confirm + '.json')).exists():
             rotation.write_state(history / (confirm + '.json'), {
                 'version': rotation.VERSION, 'planDigest': confirm, 'phase': rotation.DONE, 'recovered': True,

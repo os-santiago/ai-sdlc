@@ -521,7 +521,7 @@ class LocalGateOrderTests(DeliveryGrantHarness):
         class Reached(Exception):
             pass
 
-        def gate(state, args, rotation_=None, reader=None, uid=None, contents=None):
+        def gate(state, args, rotation_=None, reader=None, uid=None, contents=None, authority=None):
             seen.append((reader is not None, uid, contents))
             if reader is not None:
                 self.assertTrue(callable(reader.run) and reader.kubectl and reader.helm)

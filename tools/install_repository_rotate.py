@@ -1721,7 +1721,7 @@ def current_epoch(records):
     return records[len(kinds) - 1 - kinds[::-1].index('set-home'):]
 
 
-def delivery_gate(state, args, rotation_=None, reader=None, uid=None, contents=None):
+def delivery_gate(state, args, rotation_=None, reader=None, uid=None, contents=None, authority=None):
     """install.py local's delivery gate (#1757 S3): delivery for a repository
     other than the recorded home only under a kept allowlist grant, in a
     rotation's installer run or in a plain run after it. Offline (reader
@@ -1739,12 +1739,14 @@ def delivery_gate(state, args, rotation_=None, reader=None, uid=None, contents=N
         return
     home = recorded_home(state)
     if reader is not None and (home is not None or read_state(Path(state) / INTENT) is not None
-                               or (Path(state) / HISTORY).exists()):
+                               or (Path(state) / HISTORY).exists() or authority is not None):
         # With the cluster, once this state records a home or a rotation:
         # the database's head when a home chain exists, compared with the
-        # local cache (#1757 S8b, H2). A fresh installation (no record, no
-        # rotation) serves its configured repository and needs no database
-        # read before its runtime exists.
+        # local cache (#1757 S8b, H2); also once a runtime is installed
+        # (authority, the ConfigMap install.py read), even with the local
+        # files lost. Only a first deployment (no runtime, no record, no
+        # rotation) serves its configured repository without a database
+        # read: no database exists yet.
         import install_repository_home
         resolved = install_repository_home.resolve(reader)
         if resolved.chain == install_repository_home.PRESENT:

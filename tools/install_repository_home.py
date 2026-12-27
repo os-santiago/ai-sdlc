@@ -63,6 +63,9 @@ CONNECT_PLAN_ACTIVE = 'connect-plan-active'
 CHAIN_EXISTS = 'chain-exists'
 MANUAL = 'docs/architecture/installation-modes.md section 6.13'
 # The home-only options (design v1 section 4): what moves with the home.
+# Home-only options the registry types STR that name a file: digested by
+# content, as PATH options are, so another file at the same path differs.
+FILE_OPTIONS = ('--vulnerability-intake-policy',)
 HOME_ONLY_PREFIXES = ('--delivery', '--vulnerability-intake', '--external-review-')
 
 Home = namedtuple('Home', 'repository epoch head_digest chain report')
@@ -301,7 +304,8 @@ def home_options_digest(options):
     """The SHA-256 of a configuration's home-only options (design v1 section
     4): every configured --delivery*, --vulnerability-intake* and
     --external-review-* option, a path option by its file's SHA-256, as
-    canonical JSON (an empty selection has a digest too). Audit only: the
+    canonical JSON (an empty selection has a digest too); a file-valued STR
+    option (FILE_OPTIONS) by its file's SHA-256 too. Audit only: the
     revision records it; later installer runs do not compare it."""
     selected = {}
     for flag in sorted(options):
@@ -311,7 +315,7 @@ def home_options_digest(options):
         if value in (None, False, [], ''):
             continue
         option = install_options.BY_FLAG.get(flag)
-        if option is not None and option.kind == install_options.PATH:
+        if (option is not None and option.kind == install_options.PATH) or flag in FILE_OPTIONS:
             try:
                 value = {'sha256': hashlib.sha256(Path(value).read_bytes()).hexdigest()}
             except OSError:

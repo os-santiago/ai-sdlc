@@ -1394,6 +1394,77 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
             self.unchanged_by(lambda: self.closing_home('recover', token))
 
 
+    def newer_connection(self):
+        """A later operation (another workstation) served another row."""
+        def add(cluster):
+            row = dict(cluster['database']['connections'][-1], repository=TARGET, state='connected')
+            row.pop('id', None)
+            cluster['database']['connections'].append(row)
+        self.update(add)
+
+    def test_a_done_intent_closes_without_replacing_a_later_served_record(self):
+        # CodeRabbit on #1820: the intent saved at done (the process gone
+        # before its local close) is resumed after another operation served
+        # another row: closed, its history written, the served record left.
+        token = self.planned_home()['confirm']
+        with patch.object(set_home, 'finish', side_effect=Crash('before the close')), self.assertRaises(Crash):
+            self.run_set_home(confirm=token)
+        self.assertEqual(rotation.read_intent(self.state)['phase'], rotation.DONE)
+        served = (self.state / rotation.SERVED).read_bytes()
+        self.newer_connection()
+        result = self.run_set_home(confirm=token, resume=True)
+        self.assertIn('servedUntouched', result)
+        self.assertEqual((self.state / rotation.SERVED).read_bytes(), served)
+        self.assertTrue((self.state / rotation.HISTORY / (token + '.json')).exists())
+        self.assertIsNone(rotation.read_intent(self.state))
+
+    def test_a_done_intent_still_served_writes_its_served_record(self):
+        token = self.planned_home()['confirm']
+        with patch.object(set_home, 'finish', side_effect=Crash('before the close')), self.assertRaises(Crash):
+            self.run_set_home(confirm=token)
+        result = self.run_set_home(confirm=token, resume=True)
+        self.assertNotIn('servedUntouched', result)
+        self.assertEqual(rotation.read_state(self.state / rotation.SERVED)['planDigest'], token)
+
+    def test_recover_completes_a_lost_local_close_without_runtime_changes(self):
+        # CodeRabbit on #1820: verify finished (marker gone, cache at the
+        # head) but the local close did not: recover writes the history
+        # record and changes nothing in the cluster.
+        result = self.run_set_home(confirm=self.planned_home()['confirm'])
+        digest = result['planDigest']
+        (self.state / rotation.HISTORY / (digest + '.json')).unlink()
+        cluster = self.cluster()
+        recovered = self.closing_home('recover', digest)
+        self.assertTrue(recovered['recovered'])
+        after = self.cluster()
+        for document in (cluster, after):
+            document['log'] = []
+        self.assertEqual(after, cluster, 'no runtime change')
+        history = rotation.read_state(self.state / rotation.HISTORY / (digest + '.json'))
+        self.assertTrue(history['recovered'])
+        self.assertTrue(history['completed']['verify']['runtimeUntouched'])
+        # The delivery gate counts the move again.
+        self.assertEqual(rotation.record_kind(history), 'set-home')
+
+    def test_the_delivery_gate_reads_the_chain_once_a_runtime_exists(self):
+        # CodeRabbit on #1820: the home moved to OTHER, then the local files
+        # lost (home, intent, history, served); a local --delivery run for
+        # HOME is refused from the chain head, not admitted as a first
+        # deployment. With no runtime (no authority ConfigMap) the first
+        # deployment's exception still applies.
+        import install_repository_allowlist  # noqa: F401
+        self.homed()
+        import shutil
+        for name in (rotation.HOME, rotation.INTENT, rotation.SERVED):
+            (self.state / name).unlink(missing_ok=True)
+        shutil.rmtree(self.state / rotation.HISTORY, ignore_errors=True)
+        args = SimpleNamespace(command='local', delivery=True, repository=HOME)
+        live = self.cluster()['configmaps'][AUTHORITY]
+        with self.assertRaisesRegex(rotation.Refused, 'not the home repository'):
+            rotation.delivery_gate(self.state, args, None, self.reader(), UID, None, live)
+        rotation.delivery_gate(self.state, args, None, self.reader(), UID, None, None)
+
+
 class SetHomeClearMarkerTests(SetHomeHarness):
     """--clear-marker: the C2 order (watch, content, deletions, abort,
     marker), the N1 reference (the token's connection row), N2/N2a."""
@@ -1668,6 +1739,20 @@ class IntakeTests(unittest.TestCase):
         for name in names.values():
             self.assertIn(name, result['intake']['next'])
         self.assertIn(set_home.INTAKE_CRONJOB, result['intake']['next'])
+
+    def test_the_intake_policy_file_is_digested_by_content(self):
+        # CodeRabbit on #1820: --vulnerability-intake-policy is a STR option
+        # naming a file; the options digest follows its content.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'policy.json'
+            path.write_text('{"maxIssuesPerRun": 5}')
+            options = {'--vulnerability-intake': True, '--vulnerability-intake-policy': str(path)}
+            first = home_chain.home_options_digest(options)
+            path.write_text('{"maxIssuesPerRun": 6}')
+            self.assertNotEqual(home_chain.home_options_digest(options), first)
+            path.unlink()
+            with self.assertRaisesRegex(rotation.Refused, 'cannot be read'):
+                home_chain.home_options_digest(options)
 
     def test_n3_the_installer_grants_itself_no_secret_verb_in_the_intake_namespace(self):
         import openshift_installer_identity as identity

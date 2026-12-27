@@ -1505,8 +1505,8 @@ Exits, each writing exactly one terminal record under `repository-set-homes-clos
 - `--recover --confirm TOKEN`: a recorded set-home whose intent is lost is finished forward, and its history
   record written when absent. Only while the installation is bound and the database's newest connection record is
   the one the set-home recorded (a later disconnect or connect is refused, nothing changed), with the home-only
-  options the head recorded; a finished set-home (marker gone, cache at the head) is reported and nothing is
-  written;
+  options the head recorded; a finished set-home (marker gone, cache at the head, its history record present) is
+  reported and nothing is written, and one whose local close was lost gets that close without any runtime change;
 - `--clear-marker --confirm TOKEN`: a stale marker with no local intent. It watches the heartbeat, requires the
   runtime parked on the token's connection row (policy revision, project digest, intake digest, no external
   review policy, the intake not paused, no delivery without the allowlist grant; N1), deletes only labelled intake objects of the
