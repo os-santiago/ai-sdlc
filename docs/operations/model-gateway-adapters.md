@@ -731,7 +731,8 @@ instead of the window:
   cancellation), the wait in progress ends at once and no further attempt is
   sent upstream. The call's one event is `abandoned`, as before.
 
-The startup benchmark and the installer's probe do not use paced mode. They
+`modelGateway.retryWindowSeconds: 0` still turns every transient retry off,
+paced or not. The startup benchmark and the installer's probe do not use paced mode. They
 keep the window exactly as before.
 
 The policy lives in one module, `runtime/k8s/tools/upstream_policy.py`

@@ -1694,6 +1694,13 @@ class TransientRetryTests(unittest.TestCase):
             self.assertEqual(self.waits(), waits, window)
             self.assertEqual(event.get("retried"), len(waits) or None)
             self.assertEqual(event.get("retryWaitSeconds"), sum(waits) or None)
+        # A window of 0 turns retries off for a paced call too (issue #1816).
+        self.server.retry_window = 0
+        self.sleep.reset_mock()
+        self.script(*[(0, self.busy(1))] * 40)
+        status, header, event = self.post_with_headers()
+        self.assertEqual((status, header, self.waits(), event["retryStop"]),
+                         (502, [model_gateway.RATE_LIMITED_FAILURE], [], model_gateway.STOP_WINDOW))
 
     def test_the_retry_window_setting_is_validated(self):
         env = "AI_SDLC_MODEL_RETRY_WINDOW_SECONDS"  # the chart's modelGateway.retryWindowSeconds

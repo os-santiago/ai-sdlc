@@ -354,7 +354,7 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     the planned wait is clamped to the budget left after the minimum, and the
     call stops only when that is shorter than the least wait (an upstream
     Retry-After that does not fit is never slept). A connection-level failure
-    keeps the window. With ``cancelled`` (a ``threading.Event``), the wait is
+    keeps the window, and a window of 0 still turns every retry off. With ``cancelled`` (a ``threading.Event``), the wait is
     ``cancelled.wait`` (or ``sleep``, when given, for tests) and a set event
     stops retrying. Every refusal to retry a transient failure records its
     name in ``attempts.stop`` (``RETRY_STOPS``)."""
@@ -386,13 +386,13 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     if planned is None:
         return None
     least, wait = planned
-    if by_budget:
+    window = _configured_window() if window is None else window
+    if by_budget and window > 0:
         # The hard ceiling: never wait into the margin the response needs.
         wait = min(wait, deadline - time.monotonic() - floor)
         if wait < least:
             return stop(budget_stop)
     else:
-        window = _configured_window() if window is None else window
         spent = attempts.waited if attempts is not None else 0.0
         wait = min(wait, window - spent)
         if wait < least:
