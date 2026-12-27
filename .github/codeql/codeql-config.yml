@@ -28,4 +28,4 @@ paths-ignore:
   # sensitive values. tools/check_codeql_fixture.py analyses it on its own in
   # the codeql (python) job and fails unless those alerts are reported
   # (issue #1827). Nothing shipped imports it.
-  - '.github/codeql/fixtures/**'
+  - '.github/codeql/fixtures/secret-ref/*.py'

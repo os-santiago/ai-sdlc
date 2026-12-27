@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Fail when production code can put a runtime value into a SecretRef (#1827).
+"""Keep SecretRef construction literal in shipped code (#1827).
 
 tools/secret_ref.SecretRef carries a Kubernetes Secret's name, never its
-value. CodeQL does not track taint through ``ref.name``, so the type is only
-safe if nothing but a reviewed name can get into it. This check enforces
-that over every Python file outside tests (``test_*.py``, ``*_test.py``,
-``conftest.py``), outside tools/secret_ref.py itself, which derives
-scoped names, this checker and the CodeQL regression fixture under
-.github/codeql/fixtures, which constructs one from a value on purpose.
+value. What it can hold is closed at run time: only names in
+secret_ref.DECLARED (or their scoped form), recomputed and validated on every
+read of ``name``. This check adds a review-time rule on top, over every
+Python file outside tests (``test_*.py``, ``*_test.py``, ``conftest.py``),
+outside tools/secret_ref.py itself, this checker, and the CodeQL regression
+fixture (``.github/codeql/fixtures/secret-ref/*.py``, which offers values to a
+SecretRef on purpose). Every such file is parsed; there is no text
+prefilter, so ``'Secret' 'Ref'`` is seen as the string ``'SecretRef'``.
 
 Allowed uses of the name ``SecretRef`` (as ``SecretRef`` or as an attribute
 ``<module>.SecretRef``):
@@ -18,17 +20,20 @@ Allowed uses of the name ``SecretRef`` (as ``SecretRef`` or as an attribute
   literal);
 * ``from secret_ref import SecretRef`` without ``as``.
 
-Everything else is a finding: a call with a variable, an expression, an
-f-string, keyword or unpacked arguments; an alias (``R = SecretRef``,
-``import ... as``); a subclass; ``object.__new__(SecretRef)``; rebinding
-the name; ``from secret_ref import *``; and the string ``'SecretRef'``
-itself (``getattr(module, 'SecretRef')``). A file that mentions SecretRef
-and cannot be read or parsed is a finding too, never skipped.
+Findings: a call with a variable, an expression, an f-string, keyword or
+unpacked arguments; an alias (``R = SecretRef``, ``import ... as``); a
+subclass; ``object.__new__(SecretRef)``; rebinding the name; ``from
+secret_ref import *``; the string ``'SecretRef'`` (``getattr(module,
+'SecretRef')``, also when written as adjacent literals); and a file that
+cannot be read or parsed.
 
-Documented limits: a file is parsed only when its text contains
-``SecretRef``, so a name assembled at run time (``'Secret' + 'Ref'``) is not
-seen; reflection through ``importlib`` or ``globals()`` is out of scope.
-Review covers those.
+Named residuals, not seen by this check: reaching the class through an
+instance (``ref.__class__(v)``, ``type(ref)(v)``, ``object.__new__(type(ref))``
+with ``object.__setattr__``), and through ``importlib``, ``vars()``,
+``globals()`` or a module ``__dict__``. They are harmless by construction:
+whatever they pass, the constructor refuses a name outside DECLARED, and
+``name`` refuses stored parts that do not validate, so no route yields an
+arbitrary string (tools/test_secret_ref.py exercises each route).
 
 Standard library only. Exit status 1 lists every finding.
 """
@@ -43,8 +48,9 @@ MODULE = 'secret_ref'
 DEFINITION = Path('tools') / 'secret_ref.py'
 # The definition derives scoped names; this checker names the class it checks.
 EXEMPT = {DEFINITION, Path('tools') / 'check_secret_ref.py'}
-# The CodeQL regression fixture constructs a SecretRef from a value on purpose.
-FIXTURES = Path('.github') / 'codeql' / 'fixtures'
+# The CodeQL regression fixture offers values to a SecretRef on purpose; the
+# same files .github/codeql/codeql-config.yml excludes from the analysis.
+FIXTURE = Path('.github') / 'codeql' / 'fixtures' / 'secret-ref'
 SKIP_DIRS = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', 'vendor', '.devin-worktrees'}
 
 
@@ -56,7 +62,7 @@ def candidate_files(root):
     for path in sorted(root.rglob('*.py')):
         relative = path.relative_to(root)
         if (any(part in SKIP_DIRS for part in relative.parts[:-1]) or is_test(path) or relative in EXEMPT
-                or FIXTURES in relative.parents):
+                or relative.parent == FIXTURE):
             continue
         yield path, relative
 
@@ -136,8 +142,7 @@ def check(root):
         except (OSError, UnicodeDecodeError) as error:
             findings.append('%s:0: unreadable: %s' % (relative, error.__class__.__name__))
             continue
-        if NAME in text:
-            findings.extend(check_source(text, str(relative)))
+        findings.extend(check_source(text, str(relative)))
     return findings
 
 

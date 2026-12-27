@@ -70,7 +70,7 @@ jobs:
           category: /language:python
       # Same CLI and query packs as the analysis above: a real secret value
       # must still alert and a SecretRef name must not (issue #1827).
-      - name: SecretRef CodeQL fixture (issue #1827)
+      - name: 'SecretRef CodeQL fixture (issue #1827)'
         env:
           CODEQL_CLI: ${{ steps.init.outputs.codeql-path }}
         run: python3 tools/check_codeql_fixture.py --codeql "$CODEQL_CLI"

@@ -2,8 +2,12 @@
 
 The real run (CLI, database, queries) is the 'SecretRef CodeQL fixture' step of the codeql (python) job.
 """
+import json
+import os
 from pathlib import Path
+import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -27,16 +31,35 @@ class ExpectationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root, 'cases.py')
             path.write_text('a = 1\nprint(x)  # codeql-expect: %s\nf(y)  #codeql-expect: %s, %s\n'
-                            'g()  # codeql-expect: Not A Rule\n' % (LOG, STORE, HASH))
-            expected, findings = fixture.expectations([path])
+                            'g()  # codeql-expect: Not A Rule\nh()  # codeql-residual: %s\n'
+                            'i()  # codeql-residual:\n' % (LOG, STORE, HASH, LOG))
+            expected, residual, findings = fixture.expectations([path])
         self.assertEqual(expected, {('cases.py', 2): {LOG}, ('cases.py', 3): {STORE, HASH}})
-        self.assertEqual(findings, ['cases.py:4: malformed codeql-expect marker'])
+        self.assertEqual(residual, {('cases.py', 5): {LOG}})
+        self.assertEqual(findings, ['cases.py:4: malformed codeql-expect marker',
+                                    'cases.py:6: malformed codeql-residual marker'])
 
     def test_the_committed_fixture_exercises_every_query(self):
-        expected, findings = fixture.expectations(sorted(fixture.FIXTURE.glob('*.py')))
+        expected, residual, findings = fixture.expectations(sorted(fixture.FIXTURE.glob('*.py')))
         self.assertEqual(findings, [])
         self.assertEqual(set().union(*expected.values()), set(fixture.QUERIES.values()))
+        self.assertTrue(residual)
         self.assertTrue(all(path.exists() for path in fixture.SUPPORT))
+        # A residual marker tolerates a missing alert, so it is only for a value offered to a SecretRef (closed at
+        # run time); turning a real-value case into a residual one fails here.
+        lines = {path.name: path.read_text().splitlines() for path in fixture.FIXTURE.glob('*.py')}
+        for name, number in residual:
+            with self.subTest(line=number):
+                text = lines[name][number - 1]
+                self.assertTrue(any(route in text for route in ('SecretRef(', 'SIM_SECRET', "'Secret' 'Ref'",
+                                                                'ref.name')), text)
+
+    def test_the_analysis_excludes_exactly_the_files_the_check_reads(self):
+        config = (fixture.ROOT / '.github' / 'codeql' / 'codeql-config.yml').read_text()
+        entries = [line.strip()[2:].strip("'") for line in config.splitlines() if 'fixtures' in line
+                   and line.strip().startswith('- ')]
+        self.assertEqual(entries, [fixture.FIXTURE.relative_to(fixture.ROOT).as_posix() + '/*.py'])
+        self.assertEqual(sorted(fixture.FIXTURE.rglob('*.py')), sorted(fixture.FIXTURE.glob('*.py')))
 
 
 class CompareTests(unittest.TestCase):
@@ -71,6 +94,16 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(fixture.compare(expected, actual, ran, RULES),
                          ['%s: no codeql-expect marker exercises it' % HASH])
 
+    def test_a_residual_line_may_or_may_not_be_reported_but_nothing_else(self):
+        residual = {('cases.py', 40): frozenset({LOG})}
+        for extra in ([], [('cases.py', 40, LOG)]):
+            with self.subTest(extra=extra):
+                actual, ran, _ = fixture.actual_results(sarif(self.matching + extra))
+                self.assertEqual(fixture.compare(self.expected, actual, ran, RULES, residual), [])
+        actual, ran, _ = fixture.actual_results(sarif(self.matching + [('cases.py', 40, STORE)]))
+        self.assertEqual(fixture.compare(self.expected, actual, ran, RULES, residual),
+                         ['cases.py:40: unexpected %s (a Secret-name case is reported again)' % STORE])
+
     def test_unreadable_sarif_fails_closed(self):
         for document in ({}, {'runs': []}, [], None):
             with self.subTest(document=document):
@@ -80,10 +113,70 @@ class CompareTests(unittest.TestCase):
         self.assertIn('sarif: a result without a rule, file and line', self.check(broken))
 
 
+FAKE_CLI = textwrap.dedent("""\
+    import os, pathlib, shutil, sys
+    args = sys.argv[1:]
+    log = pathlib.Path(os.environ['FAKE_CODEQL_LOG'])
+    log.write_text(log.read_text() + ' '.join(args[:2]) + '\\n' if log.exists() else ' '.join(args[:2]) + '\\n')
+    if args[:2] == ['database', 'create']:
+        pathlib.Path(args[2]).mkdir()
+        sys.exit(0)
+    if args[:2] == ['database', 'analyze']:
+        source = os.environ['FAKE_SARIF']
+        if source == 'fail':
+            sys.exit(2)
+        shutil.copy(source, args[args.index('--output') + 1])
+        sys.exit(0)
+    sys.exit(3)
+""")
+
+
 class MainTests(unittest.TestCase):
     def test_a_failing_cli_fails(self):
         with mock.patch('sys.stdout'):
             self.assertEqual(fixture.main(['--codeql', '/nonexistent/codeql']), 1)
+
+    def run_main(self, results, rules=RULES, raw=None, fail=False):
+        """main() end to end against a fake CLI that returns the given SARIF; (exit status, output)."""
+        with tempfile.TemporaryDirectory() as root:
+            cli = Path(root, 'codeql')
+            cli.write_text('#!' + sys.executable + '\n' + FAKE_CLI)
+            cli.chmod(0o755)
+            document = Path(root, 'fake.sarif')
+            document.write_text(raw if raw is not None else json.dumps(sarif(results, rules)))
+            env = {'FAKE_SARIF': 'fail' if fail else str(document), 'FAKE_CODEQL_LOG': str(Path(root, 'log'))}
+            with mock.patch.dict(os.environ, env), mock.patch('sys.stdout') as stdout:
+                status = fixture.main(['--codeql', str(cli)])
+            output = ''.join(call.args[0] for call in stdout.write.call_args_list)
+            return status, output, Path(root, 'log').read_text()
+
+    def committed(self):
+        expected, _, _ = fixture.expectations(sorted(fixture.FIXTURE.glob('*.py')))
+        return [(name, line, rule) for (name, line), rules in sorted(expected.items()) for rule in rules]
+
+    def test_main_passes_on_the_committed_expectations(self):
+        status, output, log = self.run_main(self.committed())
+        self.assertEqual(status, 0, output)
+        self.assertIn('expected alert line(s) reported', output)
+        self.assertEqual(log, 'database create\ndatabase analyze\n')
+
+    def test_main_fails_when_a_real_value_alert_disappears(self):
+        status, output, _ = self.run_main(self.committed()[1:])
+        self.assertEqual(status, 1)
+        self.assertIn('not reported (a real value is no longer detected)', output)
+
+    def test_main_fails_on_an_unexpected_alert(self):
+        status, output, _ = self.run_main(self.committed() + [('cases.py', 1, LOG)])
+        self.assertEqual(status, 1)
+        self.assertIn('cases.py:1: unexpected', output)
+
+    def test_main_fails_on_unreadable_sarif_and_a_failing_analysis(self):
+        status, output, _ = self.run_main([], raw='{not json')
+        self.assertEqual((status, output.strip()), (1, 'sarif: unreadable: JSONDecodeError'))
+        status, output, log = self.run_main(self.committed(), fail=True)
+        self.assertEqual(status, 1)
+        self.assertTrue(output.startswith('codeql: '), output)
+        self.assertEqual(log, 'database create\ndatabase analyze\n')
 
 
 if __name__ == '__main__':

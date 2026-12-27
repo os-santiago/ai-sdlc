@@ -108,11 +108,15 @@ product-code change after the audit needs a delta re-audit.
   is a credential. Never read Secret data in installer code when the name is
   enough, never log, store or hash a value, and send generated values to the
   API server on stdin only.
-- **Carry Secret names as `SecretRef`** (`tools/secret_ref.py`): construct it
-  from a string literal (`SecretRef('lightwell-sim-token')`) or derive it with
-  `.scoped(repository)`, and render `ref.name`. `tools/check_secret_ref.py`
-  (actionlint job) refuses any other construction. Do not put a value in any
-  object to hide it from a scanner.
+- **Carry Secret names as `SecretRef`** (`tools/secret_ref.py`): add the name
+  to its reviewed `DECLARED` list, construct it from a string literal
+  (`SecretRef('lightwell-sim-token')`) or derive it with `.scoped(repository)`,
+  and render `ref.name`. At run time a SecretRef only ever yields a declared
+  name or its scoped form, however it was built. `tools/check_secret_ref.py`
+  (actionlint job) also refuses non-literal construction in shipped code; its
+  named residuals (reaching the class through an instance, `importlib`,
+  `vars()`) are listed in its docstring. Do not put a value in any object to
+  hide it from a scanner: CodeQL still tracks a value stored into an attribute.
 - **Triage a CodeQL alert with evidence.** Download the analysis SARIF
   (`gh api -H 'Accept: application/sarif+json'
   repos/OWNER/REPO/code-scanning/analyses/ID`) and follow every code flow from

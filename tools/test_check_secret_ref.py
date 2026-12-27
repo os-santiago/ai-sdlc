@@ -56,6 +56,7 @@ class CheckSourceTests(unittest.TestCase):
             'def SecretRef():\n    pass': 'redefinition',
             'def f(SecretRef):\n    pass': 'parameter',
             "cls = getattr(secret_ref, 'SecretRef')": 'string lookup',
+            "cls = getattr(secret_ref, 'Secret' 'Ref')": 'string lookup through adjacent literals',
             'from secret_ref import SecretRef as R': 'renamed import',
             'from secret_ref import *': 'star import',
             'from other import SecretRef': 'import from another module',
@@ -81,17 +82,27 @@ class TreeTests(unittest.TestCase):
     def test_scans_production_files_and_skips_tests_exempt_and_vendored(self):
         with tempfile.TemporaryDirectory() as root:
             bad = 'SecretRef(value)\n'
-            self.write(root, 'tools/prod.py', bad)
-            self.write(root, 'deploy/x/prod2.py', bad)
+            scanned = ['tools/prod.py', 'deploy/x/prod2.py',
+                       # Names that only resemble the test patterns are production files (is_test is exact).
+                       'tools/test.py', 'tools/latest_x.py', 'tools/contest.py', 'tools/x_tests.py',
+                       'tools/attest_x.py', 'tools/conftest_x.py', 'tools/x_test.pyc.py',
+                       # Only the fixture directory's own files are exempt, as in codeql-config.yml.
+                       '.github/codeql/fixtures/secret-ref/sub/x.py', '.github/codeql/fixtures/other.py']
+            for path in scanned:
+                self.write(root, path, bad)
             for skipped in ('tools/test_x.py', 'tools/x_test.py', 'tools/conftest.py', 'tools/secret_ref.py',
-                            'tools/check_secret_ref.py', '.github/codeql/fixtures/secret-ref/cases.py', 'node_modules/a.py', '.git/a.py', 'tools/__pycache__/a.py'):
+                            'tools/check_secret_ref.py', '.github/codeql/fixtures/secret-ref/cases.py',
+                            'node_modules/a.py', '.git/a.py', 'tools/__pycache__/a.py'):
                 self.write(root, skipped, bad)
             self.write(root, 'tools/ok.py', "SecretRef('a')\n")
-            self.write(root, 'tools/unrelated.py', 'def broken(:\n')
-            self.assertEqual(check.check(Path(root)), ['deploy/x/prod2.py:1: SecretRef(...) takes exactly one '
-                                                       'string literal',
-                                                       'tools/prod.py:1: SecretRef(...) takes exactly one string '
-                                                       'literal'])
+            self.write(root, 'tools/unrelated.py', 'x = 1\n')
+            self.write(root, 'tools/broken.py', 'def broken(:\n')
+            # No text prefilter: the file never spells SecretRef, the parsed string does.
+            self.write(root, 'tools/lookup.py', "make = getattr(module, 'Secret' 'Ref')\n")
+            expected = sorted(['%s:1: SecretRef(...) takes exactly one string literal' % path for path in scanned]
+                              + ['tools/broken.py:1: unreadable: SyntaxError',
+                                 "tools/lookup.py:1: the string 'SecretRef' (indirect lookup)"])
+            self.assertEqual(sorted(check.check(Path(root))), expected)
 
     def test_an_undecodable_file_is_a_finding(self):
         with tempfile.TemporaryDirectory() as root:

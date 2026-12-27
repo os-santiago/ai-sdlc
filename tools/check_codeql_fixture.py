@@ -14,7 +14,10 @@ the same CLI and query packs it just analysed the repository with:
 2. ``codeql database create --language=python --build-mode=none``;
 3. ``codeql database analyze`` with QUERIES, to SARIF;
 4. compare: a fixture line ending in ``# codeql-expect: <rule>[, <rule>]``
-   must get exactly those rule IDs, and every other line none.
+   must get exactly those rule IDs; a line ending in
+   ``# codeql-residual: <rule>[, <rule>]`` may get any of those rule IDs or
+   none (a route CodeQL is known not to see, closed by a run-time check
+   instead; listed in the output), and every other line none.
 
 Fails closed: a SARIF file that cannot be read, has no run, a result
 without a file and line, a query from QUERIES that did not run, or a query
@@ -40,24 +43,24 @@ QUERIES = {
     'codeql/python-queries:Security/CWE-312/CleartextStorage.ql': 'py/clear-text-storage-sensitive-data',
     'codeql/python-queries:Security/CWE-327/WeakSensitiveDataHashing.ql': 'py/weak-sensitive-data-hashing',
 }
-MARKER = re.compile(r'#\s*codeql-expect:\s*(.*?)\s*$')
+MARKER = re.compile(r'#\s*codeql-(expect|residual):\s*(.*?)\s*$')
 RULE = re.compile(r'[a-z]+/[a-z0-9-]+')
 
 
 def expectations(files):
-    """{(file name, line): frozenset(rule IDs)} from the markers, and marker findings."""
-    expected, findings = {}, []
+    """({(file name, line): frozenset(rule IDs)} expected, the same for residual lines, marker findings)."""
+    expected, residual, findings = {}, {}, []
     for path in files:
         for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
             match = MARKER.search(line)
             if not match:
                 continue
-            rules = [rule.strip() for rule in match.group(1).split(',')]
+            rules = [rule.strip() for rule in match.group(2).split(',')]
             if not rules or not all(RULE.fullmatch(rule) for rule in rules):
-                findings.append('%s:%d: malformed codeql-expect marker' % (path.name, number))
+                findings.append('%s:%d: malformed codeql-%s marker' % (path.name, number, match.group(1)))
                 continue
-            expected[(path.name, number)] = frozenset(rules)
-    return expected, findings
+            (expected if match.group(1) == 'expect' else residual)[(path.name, number)] = frozenset(rules)
+    return expected, residual, findings
 
 
 def actual_results(sarif):
@@ -83,7 +86,9 @@ def actual_results(sarif):
     return {key: frozenset(rules) for key, rules in results.items()}, ran, findings
 
 
-def compare(expected, actual, ran, rules):
+def compare(expected, actual, ran, rules, residual=None):
+    """Findings, comparing actual results with expected and residual lines."""
+    residual = residual or {}
     findings = []
     for rule in sorted(rules):
         if rule not in ran:
@@ -94,7 +99,7 @@ def compare(expected, actual, ran, rules):
         wanted, got = expected.get(key, frozenset()), actual.get(key, frozenset())
         for rule in sorted(wanted - got):
             findings.append('%s:%d: expected %s, not reported (a real value is no longer detected)' % (key + (rule,)))
-        for rule in sorted(got - wanted):
+        for rule in sorted(got - wanted - residual.get(key, frozenset())):
             findings.append('%s:%d: unexpected %s (a Secret-name case is reported again)' % (key + (rule,)))
     return findings
 
@@ -124,19 +129,22 @@ def main(argv=None):
         except (OSError, subprocess.CalledProcessError) as error:
             print('codeql: %s' % error)
             return 1
-        expected, findings = expectations(files)
+        expected, residual, findings = expectations(files)
         try:
             sarif = json.loads(output.read_text(encoding='utf-8'))
         except (OSError, ValueError) as error:
             print('sarif: unreadable: %s' % error.__class__.__name__)
             return 1
     actual, ran, more = actual_results(sarif)
-    findings += more + compare(expected, actual, ran, set(QUERIES.values()))
+    findings += more + compare(expected, actual, ran, set(QUERIES.values()), residual)
     for finding in findings:
         print(finding)
     if findings:
         return 1
-    print('SecretRef fixture: %d expected alert line(s) reported, no other alert' % len(expected))
+    for key in sorted(residual):
+        print('%s:%d: residual, %s (closed at run time)' % (key + ('reported' if actual.get(key) else 'not reported',)))
+    print('SecretRef fixture: %d expected alert line(s) reported, %d residual line(s), no other alert'
+          % (len(expected), len(residual)))
     return 0
 
 

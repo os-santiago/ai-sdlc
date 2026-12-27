@@ -83,8 +83,8 @@ schedule, and fails the job on any unsuppressed finding or scanner error (the
 suppressed fingerprints are listed above). gitleaks only detects literal secret
 shapes; it does not see credentials that exist only at runtime.
 
-The fixture directory `.github/codeql/fixtures/` is excluded for the opposite
-reason: it deliberately logs, stores and hashes sensitive values, and the
+The fixture files `.github/codeql/fixtures/secret-ref/*.py` are excluded for
+the opposite reason: it deliberately logs, stores and hashes sensitive values, and the
 codeql (python) job analyses it on its own (see below) and fails unless those
 alerts are reported.
 
@@ -117,21 +117,38 @@ barrier.
 What the repository does instead:
 
 - Python installer code carries Secret names as `tools/secret_ref.SecretRef`
-  and renders `ref.name`. CodeQL does not propagate taint through an attribute
-  read, so the name is not reported.
-- `SecretRef` holds exactly one validated, immutable attribute (a DNS-1123
-  name), cannot be subclassed, and in shipped code is constructed only from a
-  string literal or derived by `.scoped(repository)`.
-  `tools/check_secret_ref.py` (actionlint job) enforces this, so a runtime
-  value cannot be hidden in it.
+  and renders `ref.name`. In CodeQL 2.27.7, taint on an object does not flow
+  to an attribute read, so a name read this way from a variable named like a
+  secret is not reported. A value *stored into* an attribute of an object is
+  still tracked; the fixture below checks both.
+- What a SecretRef can hold is closed at run time: its constructor accepts
+  only names in the reviewed `DECLARED` list, `.scoped(repository)` appends
+  the first 16 hex characters of the SHA-256 of a validated owner/name, and
+  `name` is recomputed from those validated parts on every read. So an
+  instance built any other way (`ref.__class__(v)`, `type(ref)(v)`,
+  `object.__new__` with `object.__setattr__`, copy, pickle) yields a declared
+  name or raises. It cannot be subclassed. `tools/test_secret_ref.py`
+  exercises each route.
+- `tools/check_secret_ref.py` (actionlint job) parses every shipped Python
+  file and refuses any construction other than one string literal. Its named
+  residuals are reaching the class through an instance and reflection
+  (`importlib`, `vars()`, a module `__dict__`). The runtime closure makes
+  them harmless.
 - `tools/check_codeql_fixture.py` runs `.github/codeql/fixtures/secret-ref/`
   in the codeql (python) job, with the same CLI and query packs as the
-  analysis. Each marked line must be reported: real passwords and secrets that
-  are logged, stored or hashed, including a value next to a `SecretRef` name,
-  and the plain-string name that shows the false positive. The `SecretRef`
-  lines must not be reported. A CodeQL upgrade that changes either half fails
-  the job.
-- Go has no equivalent here: the alert-24 source is a rule label that flows by
+  analysis. Each line marked `codeql-expect` must be reported: real passwords
+  and secrets that are logged, stored or hashed, including a value next to a
+  `SecretRef` name and a value stored in another object's attribute, plus the
+  plain-string name that shows the false positive. Lines marked
+  `codeql-residual` may or may not be reported: these are routes CodeQL does
+  not see, each closed at run time as above. Every other line must not be
+  reported. A CodeQL upgrade that changes either half fails the job.
+- Enforcement: both steps fail their job and are pinned by
+  `tools/test_check_secret_ref_wiring.py` (no step removal, `if:`,
+  `continue-on-error` or `|| true`). Neither `codeql (python)` nor
+  `actionlint / lint` is a required check today; whether to require them is
+  pending an owner decision.
+- Go has no equivalent here. The alert-24 source is a rule label that flows by
   string concatenation, and no type changes that without reshaping code to
   avoid the query.
 
