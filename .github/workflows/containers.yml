@@ -147,34 +147,36 @@ jobs:
           }) + '\n')
           PY
       # SBOM generation runs here, without an OIDC token, so third-party tooling
-      # (sbom-action downloads syft at run time) can never mint the signing
-      # identity. The sign job attests the file after checking digest and size.
-      # sbom-action downloads syft from GitHub releases, which can fail
-      # transiently (issue #897), so it gets exactly one retry after a pause.
-      # The first attempt may fail without failing the job; the retry may not.
-      - name: Generate the image SBOM
-        id: sbom
+      # (Syft) can never mint the signing identity. The sign job attests the
+      # file after checking digest and size.
+      # Syft comes from a checksum-pinned release asset, with a bounded retry of
+      # transient download failures (403, 429, 5xx, connection errors), instead
+      # of sbom-action's run-time installer script (issue #1824; the pin lives
+      # in tools/ci_install_syft.py). It is installed under the scan's own
+      # condition, so pull requests do not download it 16 times; the sbom
+      # workflow runs the same installer on every pull request.
+      # tools/check_syft_pins.py requires the two if: values to be identical.
+      - name: Install the checksum-pinned Syft
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        continue-on-error: true
-        uses: anchore/sbom-action@fffec3d851af758d56fee099cf3fbf8aa8779843  # v0.24.3
-        with:
-          image: quay.io/os-santiago/ai-sdlc@${{ steps.build.outputs.digest }}
-          format: cyclonedx-json
-          output-file: ${{ matrix.component }}.cdx.json
-          upload-artifact: false
-          upload-release-assets: false
-      - name: Wait before retrying the image SBOM
-        if: steps.sbom.outcome == 'failure'
-        run: sleep 30
-      - name: Retry the image SBOM
-        if: steps.sbom.outcome == 'failure'
-        uses: anchore/sbom-action@fffec3d851af758d56fee099cf3fbf8aa8779843  # v0.24.3
-        with:
-          image: quay.io/os-santiago/ai-sdlc@${{ steps.build.outputs.digest }}
-          format: cyclonedx-json
-          output-file: ${{ matrix.component }}.cdx.json
-          upload-artifact: false
-          upload-release-assets: false
+        timeout-minutes: 7
+        run: python3 tools/ci_install_syft.py
+      # Syft pulls the pushed digest from Quay, which can fail transiently
+      # (issue #897), so the scan gets exactly one retry after a pause.
+      - name: Generate the image SBOM
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: 'false'
+          IMAGE: quay.io/os-santiago/ai-sdlc@${{ steps.build.outputs.digest }}
+          SBOM: ${{ matrix.component }}.cdx.json
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]
+          if ! syft scan "$IMAGE" -o "cyclonedx-json=$SBOM"; then
+            echo "::warning::the first SBOM scan of $IMAGE failed; retrying once in 30 s"
+            rm -f "$SBOM"
+            sleep 30
+            syft scan "$IMAGE" -o "cyclonedx-json=$SBOM"
+          fi
       - name: Record the SBOM digest and size
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:

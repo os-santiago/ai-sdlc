@@ -206,6 +206,12 @@ any `image:` without one. The image pipeline's tools are:
 | `normalize` | the catalog's Python image (Python standard library only) | digest, shared with `dependency-overlay-claim` |
 | `attach` | `ghcr.io/oras-project/oras:v1.5.0` | tag and multi-arch index digest |
 
+GitHub Actions does not use this image. The `sbom` workflow and the
+`containers` images job install Syft with `tools/ci_install_syft.py`, the only
+Syft pin in `.github` (a release asset with its SHA-256, checked by
+`tools/check_syft_pins.py`). Its docstring describes how to move that pin.
+The CI pin and the Tekton pin are versioned separately.
+
 To move the syft or oras pin, take the index digest of the new release tag
 (`skopeo inspect --format '{{.Digest}}' docker://ghcr.io/anchore/syft:<v>-debug-nonroot`),
 replace tag and digest in `task-oci-image-append.yaml`, and check before
