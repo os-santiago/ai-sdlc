@@ -8,12 +8,15 @@ import io
 import json
 import os
 import threading
+import time
 import unittest
 import unittest.mock
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import model_adapters as adapters
+import model_benchmark
 import model_gateway
 import upstream_policy
 from test_model_gateway import (READ_CALL, REQUEST, TOKEN, FakeUpstream, UpstreamCase, chunk, openai_reply,
@@ -76,10 +79,7 @@ class OpenAIStatusTests(UpstreamCase):
                  ("no choices", {"choices": []}, {}, "invalid completion"),
                  ("not assistant", {"choices": [{"message": {"role": "user", "content": "x"}}]}, {}, "invalid completion"),
                  ("truncated", {"choices": [{"finish_reason": "length",
-                                             "message": {"role": "assistant", "content": "par"}}]}, {}, "truncated completion"),
-                 ("empty stream", b"", SSE, "completion backend failed"),
-                 ("stream without finish", stream(chunk(role="assistant", content="Reading")), SSE,
-                  "completion backend failed"))
+                                             "message": {"role": "assistant", "content": "par"}}]}, {}, "truncated completion"))
         for name, payload, headers, message in cases:
             outcomes = []
             for status in (200, 202):
@@ -90,6 +90,58 @@ class OpenAIStatusTests(UpstreamCase):
             with self.subTest(case=name):
                 self.assertEqual(outcomes[0], outcomes[1])
                 self.assertTrue(outcomes[1].startswith(message), outcomes[1])
+
+    def test_an_empty_or_cut_off_202_stream_is_refused_while_200_keeps_its_class(self):
+        """Audit P2 of #1830: on 202 it is ``upstream status`` (never
+        transient); on 200 it stays a transient backend failure."""
+        for payload in (b"", stream(chunk(role="assistant", content="Reading"))):
+            FakeUpstream.reply = (200, payload, SSE)
+            with self.assertRaises(RuntimeError) as caught:
+                self.adapter().complete(REQUEST)
+            self.assertEqual(str(caught.exception), "completion backend failed")
+            self.assertTrue(upstream_policy.transient(caught.exception))
+            self.assertEqual(caught.exception.answered_status, 200)
+            FakeUpstream.reply = (202, payload, SSE)
+            with self.assertRaises(RuntimeError) as caught:
+                self.adapter().complete(REQUEST)
+            error = caught.exception
+            self.assertEqual(str(error), "upstream status: incomplete 202 answer")
+            self.assertEqual(upstream_policy.failure_class(error), "upstream-status")
+            self.assertFalse(upstream_policy.transient(error))
+            # For the event only: the retry and pacing policy never see it.
+            self.assertEqual((error.answered_status, getattr(error, "upstream_status", None)), (202, None))
+
+    def test_a_buffered_202_needs_a_final_finish_reason(self):
+        """Audit P1 of #1830: an asynchronous job's 202 (``finish_reason``
+        null) is not an answer. A 200 keeps its earlier rule (residual)."""
+        def body(reason):
+            return {"id": "job", "status": "in_progress",
+                    "choices": [{"index": 0, "finish_reason": reason,
+                                 "message": {"role": "assistant", "content": "partial answ"}}]}
+        for reason in (None, "content_filter", "function_call", "length", "pause", ""):
+            with self.subTest(reason=reason):
+                FakeUpstream.reply = (202, body(reason), {})
+                with self.assertRaises(ValueError) as caught:
+                    self.adapter().complete(REQUEST)
+                self.assertTrue(str(caught.exception).startswith(("invalid completion", "truncated completion")))
+                self.assertEqual(caught.exception.answered_status, 202)
+        for reason in ("stop", "tool_calls"):
+            FakeUpstream.reply = (202, body(reason), {})
+            self.assertEqual(self.adapter().complete(REQUEST).message["content"], "partial answ")
+        # The startup benchmark truncates on purpose: "length" passes there.
+        FakeUpstream.reply = (202, body("length"), {})
+        self.assertEqual(self.adapter().complete(REQUEST, probe=True).upstream_status, 202)
+        # Residual: 200 is unchanged (only a truncation is refused).
+        FakeUpstream.reply = (200, body(None), {})
+        self.assertEqual(self.adapter().complete(REQUEST).message["content"], "partial answ")
+
+    def test_a_refusal_after_an_earlier_accepted_post_names_no_status(self):
+        seen = adapters._Call(0)
+        seen.upstream_status, seen.upstream_streamed = 202, True
+        FakeUpstream.reply = (500, {"error": "x"}, {})
+        with self.assertRaises(RuntimeError):
+            adapters.post_completion(self.base + "/v1/chat/completions", {"x": 1}, {}, 5, seen=seen)
+        self.assertEqual((seen.upstream_status, seen.upstream_streamed), (None, False))
 
     def test_any_other_2xx_is_refused_with_its_status_and_never_retried(self):
         for status in REFUSED_2XX:
@@ -132,6 +184,21 @@ class AnthropicStatusTests(UpstreamCase):
         with self.assertRaises(RuntimeError) as caught:
             self.adapter().complete(REQUEST)
         self.assertEqual((str(caught.exception), caught.exception.upstream_status), ("upstream status", 204))
+
+    def test_a_202_needs_a_final_stop_reason(self):
+        for reason in (None, "pause_turn", "refusal", "max_tokens"):
+            with self.subTest(reason=reason):
+                FakeUpstream.reply = (202, dict(self.answer(), stop_reason=reason), {})
+                with self.assertRaises(ValueError):
+                    self.adapter().complete(REQUEST)
+        for reason in ("end_turn", "tool_use", "stop_sequence"):
+            FakeUpstream.reply = (202, dict(self.answer(), stop_reason=reason), {})
+            self.assertEqual(self.adapter().complete(REQUEST).upstream_status, 202)
+        FakeUpstream.reply = (202, dict(self.answer(), stop_reason="max_tokens"), {})
+        self.assertEqual(self.adapter().complete(REQUEST, probe=True).upstream_status, 202)
+        # Residual: 200 is unchanged.
+        FakeUpstream.reply = (200, dict(self.answer(), stop_reason=None), {})
+        self.assertEqual(self.adapter().complete(REQUEST).upstream_status, 200)
 
 
 class GatewayStatusTests(UpstreamCase):
@@ -192,7 +259,90 @@ class GatewayStatusTests(UpstreamCase):
         FakeUpstream.reply = (202, b"", {})
         status, events = self.post(url)
         self.assertEqual(status, 400)
-        self.assertEqual([(e["outcome"], e["reason"]) for e in events], [("failed", "invalid")])
+        self.assertEqual([(e["outcome"], e["reason"], e.get("upstreamStatus")) for e in events],
+                         [("failed", "invalid", 202)])
+
+    def test_an_empty_202_stream_is_one_attempt_naming_202(self):
+        """Audit P2 of #1830: it was 33 attempts logged as backend/retry-cap
+        without a status."""
+        url = self.gateway()
+        FakeUpstream.seen = []
+        FakeUpstream.reply = (202, b"", SSE)
+        status, events = self.post(url)
+        self.assertEqual((status, len(FakeUpstream.seen)), (502, 1))
+        [event] = events
+        self.assertEqual((event["outcome"], event["reason"], event["upstreamStatus"]), ("failed", "upstream-status", 202))
+        self.assertNotIn("retried", event)
+        self.assertNotIn("retryStop", event)
+
+    def test_an_empty_200_stream_keeps_its_transient_retry(self):
+        url = self.gateway()
+        FakeUpstream.seen = []
+        FakeUpstream.reply = (200, b"", SSE)
+        status, events = self.post(url)
+        self.assertEqual(status, 502)
+        self.assertGreater(len(FakeUpstream.seen), 1)
+        [event] = events
+        self.assertEqual((event["outcome"], event["reason"], event["upstreamStatus"]), ("failed", "backend", 200))
+        self.assertGreaterEqual(event["retried"], 1)
+
+
+class SlowBody(BaseHTTPRequestHandler):
+    """A 206 status line at once, its body only when the test ends."""
+    released = threading.Event()
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.dumps(complete_body()).encode()
+        try:
+            self.send_response(206)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.flush()
+            SlowBody.released.wait(10)
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+
+class RefusedBeforeBodyTests(unittest.TestCase):
+    def test_a_refused_status_never_waits_for_its_body(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowBody)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        SlowBody.released.clear()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(SlowBody.released.set)
+        adapter = adapters.OpenAIAdapter("http://127.0.0.1:%d/v1/chat/completions" % server.server_address[1],
+                                         "gpt-oss-120b", 30)
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as caught:
+            adapter.complete(REQUEST)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual((str(caught.exception), caught.exception.upstream_status), ("upstream status", 206))
+
+
+class BenchmarkStatusTests(UpstreamCase):
+    def failure(self):
+        adapter = adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "gpt-oss-120b", 300)
+        with unittest.mock.patch.object(upstream_policy.time, "sleep") as slept, \
+                self.assertRaises(model_benchmark.BenchmarkFailed) as failed:
+            model_benchmark.benchmark(adapter, 300)
+        slept.assert_not_called()
+        return failed.exception
+
+    def test_a_refused_2xx_names_its_status_and_an_empty_202_is_an_invalid_answer(self):
+        FakeUpstream.reply = (204, b"", {})
+        failure = self.failure()
+        self.assertEqual((str(failure), failure.upstream, failure.retries), ("model unavailable", "upstream HTTP 204", 0))
+        FakeUpstream.reply = (202, b"", SSE)
+        failure = self.failure()
+        self.assertEqual((str(failure), failure.upstream, failure.retries),
+                         ("model unavailable", "invalid upstream answer", 0))
 
 
 class LogCallStatusTests(unittest.TestCase):
@@ -208,6 +358,14 @@ class LogCallStatusTests(unittest.TestCase):
         for status in (None, 204, 201, 429, 999, "202", 202.0, True):
             with self.subTest(status=status):
                 self.assertNotIn("upstreamStatus", self.event("ok", status))
+
+    def test_a_failed_event_names_the_accepted_status_after_an_answer(self):
+        error = RuntimeError("completion backend failed")
+        error.answered_status = 202
+        self.assertEqual(model_gateway._status(error), 202)
+        error.upstream_status = 429
+        self.assertEqual(model_gateway._status(error), 429)
+        self.assertIsNone(model_gateway._status(RuntimeError("completion backend failed")))
 
     def test_refused_and_abandoned_events_never_carry_it(self):
         for outcome in ("refused", "abandoned"):

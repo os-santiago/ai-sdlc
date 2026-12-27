@@ -511,8 +511,12 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
     invalid-response. As in the gateway, an answer is accepted only with a status
     in upstream_policy.COMPLETION_STATUSES (200, or 202 from providers that
     answer a complete completion with it; issue #1829) and any other status
-    is http-status; httpStatus reports the real one. Never raises for an
-    upstream failure."""
+    is http-status, refused from its status line before any body is read;
+    httpStatus reports the real one. A buffered 202 answer must also name a
+    final finish_reason (PROBE_FINISHED_202), else it is invalid-response.
+    A reachable result's httpStatus is the second request's (the one shaped
+    like the gateway's calls); the first request's status is checked by the
+    same rule but not reported. Never raises for an upstream failure."""
     headers = {'Content-Type': 'application/json'}
     if credential:
         headers['Authorization'] = 'Bearer ' + credential
@@ -527,6 +531,9 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
         return max(clock() - started - spent.waited, 0.0)
 
     def read(response):
+        # The status first: a body is read only under an accepted status.
+        if response.status not in upstream_policy.COMPLETION_STATUSES:
+            return response.status, b''
         return response.status, response.read(BODY_LIMIT + 1)
     try:
         status, body = _exchange(opener, request, upstream, deadline, read, spent)
@@ -544,6 +551,9 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
         answer = None
     if not isinstance(answer, dict) or not isinstance(answer.get('choices'), list) or not answer['choices']:
         return _result('unavailable', 'invalid-response', measured(), httpStatus=status, **spent.fields())
+    if status == upstream_policy.ACCEPTED_STATUS and not _finished(answer['choices'][0]):
+        return _result('unavailable', 'invalid-response', measured(), httpStatus=status,
+                       message='the 202 answer named no final finish_reason', **spent.fields())
     # Reachable: the second request is the gateway's first benchmark call, in
     # the window the first request left (#1306).
     return _shape(upstream, headers, credential, deadline, opener, measured, spent)
@@ -564,10 +574,14 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
                                      method='POST', headers=headers)
 
     def read(response):
+        # The status first: a body is read only under an accepted status.
+        if response.status not in upstream_policy.COMPLETION_STATUSES:
+            return response.status, None, None
         media = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
         if media == 'text/event-stream':
             return (response.status,) + _read_stream(response, credential)
-        return (response.status,) + _json_answer(response.read(BODY_LIMIT + 1))
+        return (response.status,) + _json_answer(response.read(BODY_LIMIT + 1),
+                                                 response.status == upstream_policy.ACCEPTED_STATUS)
     try:
         status, names, problem = _exchange(opener, request, upstream, max(deadline, time.monotonic() + 1), read,
                                            spent)
@@ -592,7 +606,19 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
     return _result('reachable', None, elapsed, httpStatus=status, **spent.fields())
 
 
-def _json_answer(body):
+# A buffered 202 answer must name a final reason, as in the gateway
+# (upstream_policy.FINISHED_202_OPENAI). Both probe requests are the startup
+# benchmark's own, which the gateway runs with truncation allowed, so
+# "length" passes here too: the first request asks for one token.
+PROBE_FINISHED_202 = upstream_policy.FINISHED_202_OPENAI | {'length'}
+
+
+def _finished(choice):
+    """Whether a buffered 202 answer's first choice names a final reason."""
+    return isinstance(choice, dict) and choice.get('finish_reason') in PROBE_FINISHED_202
+
+
+def _json_answer(body, accepted=False):
     """A 200 or 202 answer that is not SSE, parsed the way the gateway reads a server
     that ignored ``stream`` (model_adapters._read_completion): (names,
     problem) where names is {0: the name of the first tool call
@@ -605,6 +631,8 @@ def _json_answer(body):
     choices = answer.get('choices') if isinstance(answer, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None, 'the answer was not a Chat Completions JSON object'
+    if accepted and not _finished(choices[0]):
+        return None, 'the 202 answer named no final finish_reason'
     calls = (choices[0].get('message') or {}).get('tool_calls')
     names = {}
     if isinstance(calls, list) and calls and isinstance(calls[0], dict):

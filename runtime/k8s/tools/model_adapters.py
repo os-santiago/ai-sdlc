@@ -74,7 +74,8 @@ from codexcli_openai_wrapper import (MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_
                                      UpstreamRequestTooLarge, assistant_message, encoded_size, validate_request)
 # Retry-After is read once, by the shared upstream policy (also the startup
 # benchmark's and the installer probe's); its names stay importable here.
-from upstream_policy import (COMPLETION_STATUSES, COMPLETIONS_SUFFIX, MESSAGES_SUFFIX, RETRY_AFTER_DIGITS,  # noqa: F401
+from upstream_policy import (ACCEPTED_STATUS, COMPLETION_STATUSES, COMPLETIONS_SUFFIX, FINISHED_202_ANTHROPIC,
+                             FINISHED_202_OPENAI, MESSAGES_SUFFIX, RETRY_AFTER_DIGITS,  # noqa: F401
                              RETRY_AFTER_MAX, RETRY_AFTER_TOO_LONG, SAMPLING_PARAMETERS, endpoint_path, rate_limit_reset,
                              retry_after)
 
@@ -764,10 +765,13 @@ class _Call:
         self.request_bytes = None
         self.compacted = 0
         self.size_retries = 0
-        # The HTTP status of the last answer accepted (``_exchange``), one of
-        # ``COMPLETION_STATUSES``. An answer is only ever returned after its
-        # own status was recorded here, so it never names an earlier one.
+        # The HTTP status of the answer to the last upstream post, when it
+        # was accepted (``_exchange``: one of ``COMPLETION_STATUSES``), else
+        # None; and whether that answer was a stream (``post_completion``).
+        # Both are reset at the start of every post, so neither ever names
+        # an earlier attempt's answer.
         self.upstream_status = None
+        self.upstream_streamed = False
         # The payload whose compaction ``compacted`` counts, and the ids of
         # its tool result holders compacted so far.
         self.fitted = None
@@ -1415,13 +1419,16 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None):
     other status is refused before its body is read (``upstream status``,
     with ``upstream_status`` set; never transient). The accepted status is
     recorded as ``seen.upstream_status`` when ``seen`` (the ``_Call``) is
-    given. One total deadline covers the whole call: a watchdog armed
+    given; it is reset first, so a post that fails before an answer is
+    accepted leaves None. One total deadline covers the whole call: a watchdog armed
     before connecting shuts the socket down. ``read`` ends early by raising
     ``_Stop``; the connection is then shut down before the error is raised.
     ``payload`` is the encoded body (``fit_payload``) or a value to encode; a
     body over ``MAX_UPSTREAM_REQUEST_BYTES`` is never sent. ``context`` is the
     installation's private CA context (``upstream_tls_context``), or ``None``
     for the system trust store."""
+    if seen is not None:
+        seen.upstream_status, seen.upstream_streamed = None, False
     raw = payload if isinstance(payload, bytes) else encode_payload(payload)
     if len(raw) > MAX_UPSTREAM_REQUEST_BYTES:
         raise UpstreamRequestTooLarge()
@@ -1689,6 +1696,8 @@ def post_completion(url, payload, headers, seconds, rewrite=None, context=None, 
     and guarded when the upstream streams (see ``_exchange``)."""
     answer = _exchange(url, payload, headers, seconds,
                        lambda response, deadline: _read_completion(response, deadline, rewrite), context, seen)
+    if seen is not None:
+        seen.upstream_streamed = isinstance(answer, _Stream)
     return answer.answer() if isinstance(answer, _Stream) else answer
 
 
@@ -1811,12 +1820,13 @@ class Adapter:
                 kept, request, retried = (completion, refusal), retry, refusal.kind
                 messages, tools, names, tokens = validate_request(request)
         except Exception as error:
+            error = self._accepted_failure(error, call)
             error.degenerate_retries = call.degenerate_retries
             error.rewrite_retries, error.copy_retries = int(retried == "rewrite"), int(retried == "copy")
             error.delete_retries = int(retried == "delete")
             error.request_bytes, error.tool_results_compacted = call.request_bytes, call.compacted
             error.size_retries = call.size_retries
-            raise
+            raise error
         finally:
             self.truncation_ok, self._call = False, None
         completion.degenerate_retries = call.degenerate_retries
@@ -1830,6 +1840,28 @@ class Adapter:
         completion.edit_patches_recounted = recount_edit_patches(completion.message)
         return completion
 
+    @staticmethod
+    def _accepted_failure(error, call):
+        """``error`` with the status of an answer that was accepted before it
+        failed (``answered_status``, for the call's event only: the retry and
+        pacing policy read ``upstream_status``, which stays unset). A 202
+        whose answer then failed as a backend failure (empty, cut off, or a
+        stream without a final reason) is refused as ``upstream status``
+        instead, so it is never retried as a connection failure: a 202 may
+        come from an asynchronous provider whose body is a job, not an
+        answer, and posting again would start the generation again. A 200
+        keeps its retry."""
+        status = call.upstream_status
+        if status is None or getattr(error, "upstream_status", None) is not None:
+            return error
+        if status == ACCEPTED_STATUS and str(error).startswith("completion backend failed"):
+            error = RuntimeError("upstream status: incomplete 202 answer")
+        try:
+            error.answered_status = status
+        except AttributeError:
+            pass
+        return error
+
     truncation_ok = False
     _call = None
     # Whether ``backend`` keeps to the ``seconds`` it is given. An adapter
@@ -1839,6 +1871,16 @@ class Adapter:
 
     def backend(self, request, messages, tools, names, tokens, seconds):
         raise NotImplementedError
+
+    def finished(self, reason, final, truncated):
+        """Refuses a buffered 202 answer whose final reason is not in
+        ``final`` (``upstream_policy.FINISHED_202_OPENAI`` or
+        ``FINISHED_202_ANTHROPIC``): it may be a job still running (audit of
+        #1830). The ``truncated`` reason passes only where truncation does
+        (the startup benchmark's probes)."""
+        if reason in final or (reason == truncated and self.truncation_ok):
+            return
+        raise ValueError("invalid completion: unfinished 202 answer")
 
 
 class AgentCLIAdapter(Adapter):
@@ -1899,6 +1941,8 @@ class OpenAIAdapter(Adapter):
                     continue
                 raise
             completion = self.parse(answer, messages, names)
+            if call.upstream_status == ACCEPTED_STATUS and not call.upstream_streamed:
+                self.finished(answer["choices"][0].get("finish_reason"), FINISHED_202_OPENAI, "length")
             completion.upstream_status = call.upstream_status  # this answer's own (see _Call)
             return completion
 
@@ -2013,6 +2057,8 @@ class AnthropicAdapter(Adapter):
             raise ValueError("invalid completion")
         if answer.get("stop_reason") == "max_tokens" and not self.truncation_ok:
             raise ValueError("truncated completion")
+        if status == ACCEPTED_STATUS:
+            self.finished(answer.get("stop_reason"), FINISHED_202_ANTHROPIC, "max_tokens")
         text, proposed = [], []
         for block in answer["content"]:
             kind = block.get("type") if isinstance(block, dict) else None

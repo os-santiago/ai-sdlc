@@ -124,6 +124,24 @@ TRANSIENT_STATUSES = frozenset((429, 502, 503, 504, 529))
 # widened only on evidence of a provider that needs it. The gateway and
 # the installer's probe share it.
 COMPLETION_STATUSES = frozenset((200, 202))
+# A 202 means "accepted": some providers send it with a finished answer,
+# but an asynchronous one may send it with a job that is still running
+# (audit of #1830). A buffered (non-SSE) 202 answer is therefore complete
+# only when it names a final reason, and a stream needs one whatever its
+# status. OpenAI-compatible: "stop" (natural end or stop sequence) and
+# "tool_calls" (the model hands over to a tool). "length" is a truncation
+# (refused unless the startup benchmark truncates on purpose);
+# "content_filter" is an answer cut by moderation; "function_call" is the
+# legacy shape the adapter never reads; null or any other value is
+# unfinished. Anthropic Messages: "end_turn", "tool_use" and
+# "stop_sequence"; "max_tokens" is a truncation as above, "pause_turn" a
+# paused server-tool turn and "refusal" a stopped answer. A 200 answer keeps
+# its earlier rules (only a truncation is refused): no provider in use was
+# checked to always send a final reason on 200.
+FINISHED_202_OPENAI = frozenset(("stop", "tool_calls"))
+FINISHED_202_ANTHROPIC = frozenset(("end_turn", "tool_use", "stop_sequence"))
+# The status whose buffered answer must name a final reason.
+ACCEPTED_STATUS = 202
 # An upstream's Retry-After on a transient status, in whole seconds, is the
 # least the next wait lasts (a provider pacing by token volume understates
 # the wait it needs). A busy upstream (429) without one is first retried

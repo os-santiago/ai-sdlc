@@ -172,7 +172,9 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     (``retriedReason``) and, when it was an upstream HTTP status, that status
     (``retriedStatus``); a failed call answered by the upstream with an HTTP
     error records the status (``upstreamStatus``: 401, 403, 429, ...), so an
-    operator can tell a refused credential from a rate limit; a successful
+    operator can tell a refused credential from a rate limit, and a failed
+    call whose answer was accepted and then failed (empty, cut off or outside
+    the contract) records that answer's status (200 or 202); a successful
     call records the status that answered it (``upstreamStatus``: 200 or
     202, issue #1829), so a provider answering 202 stays visible. A transient
     failure that was not retried names why (``retryStop``, one of
@@ -244,6 +246,15 @@ def _retries(failures, outcome, name):
     attempts before a transient retry (``failures``) and the last one."""
     values = [getattr(attempt, name, 0) for attempt in list(failures) + [outcome]]
     return max(value if type(value) is int else 0 for value in values)
+
+
+def _status(error):
+    """The upstream status a failed call's event names: the HTTP error that
+    refused it (``upstream_status``), else the accepted status (200 or 202)
+    of an answer that failed after it was received (``answered_status``,
+    which the retry policy never reads; audit of #1830)."""
+    status = getattr(error, "upstream_status", None)
+    return status if status is not None else getattr(error, "answered_status", None)
 
 
 def _sizes(failures, outcome):
@@ -413,7 +424,7 @@ class GatewayHandler(Handler):
                                             rewrite_retries=_retries(failures, error, "rewrite_retries"),
                                             copy_retries=_retries(failures, error, "copy_retries"),
                                             delete_retries=_retries(failures, error, "delete_retries"),
-                                            upstream_status=getattr(error, "upstream_status", None), retry_stop=stop,
+                                            upstream_status=_status(error), retry_stop=stop,
                                             **self._retried(failures, waited), **_sizes(failures, error)))
                 # A final 429, or a paced call whose budget ran out (whatever
                 # HTTP failure came last), is the provider's rate limit.

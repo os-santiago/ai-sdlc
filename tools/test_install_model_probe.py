@@ -44,6 +44,17 @@ class Stub(BaseHTTPRequestHandler):
         Stub.counts[self.path] = count = Stub.counts.get(self.path, 0) + 1
         if self.path == '/slow/v1/chat/completions':
             time.sleep(3)
+        json_202 = re.fullmatch(r'/json-(unfinished|finished)-202/v1/chat/completions', self.path)
+        if json_202 and body.get('stream'):
+            # The streamed request answered by a buffered 202 JSON proposing
+            # read_file, its finish_reason null (a running job) or final.
+            return self.reply(202, json.dumps({'choices': [{'message': {'role': 'assistant', 'content': '',
+                'tool_calls': [{'id': 'call_1', 'type': 'function',
+                                'function': {'name': 'read_file', 'arguments': '{}'}}]},
+                'finish_reason': None if json_202.group(1) == 'unfinished' else 'tool_calls'}]}).encode())
+        if self.path == '/unfinished-202/v1/chat/completions':
+            return self.reply(202, json.dumps({'id': 'job', 'status': 'in_progress', 'choices': [
+                {'message': {'role': 'assistant', 'content': 'O'}, 'finish_reason': None}]}).encode())
         bad_202 = re.fullmatch(r'/(empty|partial|ticket)-202/v1/chat/completions', self.path)
         if bad_202:
             # A 202 whose body is not a complete completion (#1829).
@@ -290,7 +301,7 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(len(Stub.seen), 2)
 
     def test_any_other_2xx_is_http_status_on_either_request(self):
-        for status in (201, 203, 205, 206, 207):
+        for status in (201, 203, 204, 205, 206, 207):
             with self.subTest(status=status, request='first'):
                 Stub.seen = []
                 result = probe.probe(self.upstream('/as-%d' % status))
@@ -303,9 +314,6 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
                                  ('unavailable', 'http-status', status))
                 self.assertEqual(len(Stub.seen), 2)
-        result = probe.probe(self.upstream('/as-204'))
-        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
-                         ('unavailable', 'http-status', 204))
 
     def test_a_202_without_a_complete_answer_is_invalid_response(self):
         for name in ('empty', 'partial', 'ticket'):
@@ -313,6 +321,30 @@ class ProbeTests(unittest.TestCase):
                 result = probe.probe(self.upstream('/%s-202' % name))
                 self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
                                  ('unavailable', 'invalid-response', 202))
+
+    def test_a_buffered_202_needs_a_final_finish_reason_on_either_request(self):
+        # Audit P1 of #1830: a running job's 202 is not an answer.
+        result = probe.probe(self.upstream('/unfinished-202'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'invalid-response', 202))
+        self.assertIn('finish_reason', result['message'])
+        self.assertEqual(len(Stub.seen), 1)
+        Stub.seen = []
+        result = probe.probe(self.upstream('/json-unfinished-202'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'invalid-response', 202))
+        self.assertIn('finish_reason', result['message'])
+        result = probe.probe(self.upstream('/json-finished-202'))
+        self.assertEqual((result['status'], result['httpStatus']), ('reachable', 202))
+
+    def test_a_refused_status_is_decided_before_its_body_is_read(self):
+        # LOW-3 of the #1830 audit: the slow body arrives 2 s after the
+        # status line; a refusal from the status line never waits for it.
+        started = time.monotonic()
+        result = probe.probe(self.upstream('/slow-body-206'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'http-status', 206))
+        self.assertLess(time.monotonic() - started, 1.5)
 
     def test_the_probe_accepts_exactly_the_gateways_statuses(self):
         self.assertEqual(probe.upstream_policy.COMPLETION_STATUSES, frozenset((200, 202)))
