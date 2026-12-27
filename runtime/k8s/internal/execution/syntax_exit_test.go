@@ -7,6 +7,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
 // Issue #1831: the launcher's syntax-invalid exit (29) is never exported or
@@ -80,5 +81,52 @@ func TestGenerationSyntaxStageAndDiagnostic(t *testing.T) {
 	}
 	if _, _, ok := GenerationSyntaxDiagnostic(GenerationSyntaxStopForTest("../a.py", 3)); ok {
 		t.Fatal("unclean path named")
+	}
+}
+
+// The store keeps a location only for exit 29 and only in its exact form,
+// and the database (migration 0106) refuses anything else even from the
+// owner.
+func TestStoredSyntaxLocationIsBounded(t *testing.T) {
+	f, l, _, _, pod := exitedWorkerFixture(t)
+	candidatePrivileges(t, f.preparationFixture.fixture)
+	ctx := context.Background()
+	container := "containerd://" + strings.Repeat("b", 64)
+	valid := store.SyntaxLocation{Path: "src/a.py", Line: 3}
+	for name, c := range map[string]struct {
+		code     int32
+		location store.SyntaxLocation
+	}{
+		"another exit": {candidate.UnbuiltFinalEditExitCode, valid},
+		"unclean path": {candidate.SyntaxInvalidExitCode, store.SyntaxLocation{Path: "../a.py", Line: 3}},
+		"empty path":   {candidate.SyntaxInvalidExitCode, store.SyntaxLocation{Line: 3}},
+		"line":         {candidate.SyntaxInvalidExitCode, store.SyntaxLocation{Path: "a.py", Line: -1}},
+	} {
+		if err := f.db.RecordExecutionFailureSyntax(ctx, l.durable, pod, container, c.code, c.location); err == nil {
+			t.Fatal("refused location recorded", name)
+		}
+	}
+	if f.Count(t, `SELECT count(*) FROM execution_failures`) != 0 {
+		t.Fatal("a refused location wrote a row")
+	}
+	for name, values := range map[string][3]any{
+		"another exit": {28, "a.py", 1},
+		"path only":    {29, "a.py", nil},
+		"line only":    {29, nil, 1},
+		"space":        {29, "a b.py", 1},
+		"too long":     {29, strings.Repeat("a", 513), 1},
+		"line bound":   {29, "a.py", 10000001},
+	} {
+		if _, err := f.Admin.Pool.Exec(`INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,syntax_path,syntax_line) VALUES($1,$2,$3,$4,$5,$6)`,
+			l.durable.Claim.ID, pod, container, values[0], values[1], values[2]); err == nil {
+			t.Fatal("database admitted", name)
+		}
+	}
+	if err := f.db.RecordExecutionFailureSyntax(ctx, l.durable, pod, container, candidate.SyntaxInvalidExitCode, valid); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := f.Admin.Pool.QueryRow(`SELECT syntax_path||':'||syntax_line FROM execution_failures`).Scan(&got); err != nil || got != "src/a.py:3" {
+		t.Fatal(got, err)
 	}
 }
