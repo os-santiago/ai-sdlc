@@ -123,6 +123,8 @@ jobs:
           python3 -m unittest discover -s tools -p test_fixture_cleanup.py -v
           python3 -m unittest discover -s tools -p test_provenance_registry_state.py -v
           python3 -m unittest discover -s tools -p test_real_controller.py -v
+      - name: Test the daily release notes and deck tool (issue #1821)
+        run: python3 -m unittest discover -s tools/release -p 'test_*.py' -v
   # The flow archive (issue #1773) replays archived events through the flow
   # console built from this checkout, so it needs Go; AI_SDLC_REQUIRE_GO makes
   # a missing toolchain a failure instead of a skip.
