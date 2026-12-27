@@ -793,7 +793,9 @@ class AuditRoundOneTest(Case):
         sha = self._extend_main(LEAKY_SUBJECT)
         self.context['title_overrides'] = {sha: 'fix: allow the documented test range'}
         notes, deck = self.assert_accepted()
-        self.assertIn('- fix: allow the documented test range (#15)', notes)
+        self.assertIn('- fix: allow the documented test range (#15) (title redacted)\n', notes)
+        self.assertIn('fix: allow the documented test range (#15) (title redacted)', deck)
+        self.assertEqual(notes.count('(title redacted)'), 1)  # only the overridden commit
         self.assertIn(sha, notes)  # the release commit, in the header
         for text in (notes, deck):
             self.assertNotIn('192.0.2.10', text)

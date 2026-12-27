@@ -122,8 +122,12 @@ module, registry or API-group hosts (for example `github.com`, `k8s.io`,
 the tool). A matching subject refuses the release with `history-sensitive`,
 naming the commit and the rule but not the text. History cannot be rewritten,
 so give that commit a replacement title in the context file
-(`title_overrides`, keyed by the full commit SHA); the replacement is scanned
-as well.
+(`title_overrides`, keyed by the full commit SHA). The replacement is scanned
+as well, and the notes and the deck mark it with `(title redacted)`, so
+history is never rewritten silently. An override needs a reviewer's sign-off,
+recorded in the release pull request or the release log before publication,
+and a context file with overrides is always attached to the release as
+`context.json`.
 
 The refusal list normalizes text first (NFKC, dot look-alikes, any Unicode
 digit), so fullwidth or look-alike characters do not hide a host or an
@@ -228,7 +232,8 @@ before you attach it. The HTML file also prints from a browser.
    ```
 
    Attach `context.json` too when you used one (it holds no secret: the tool
-   refused anything sensitive in it).
+   refused anything sensitive in it). It is **required** when it holds
+   `title_overrides`, together with the reviewer's sign-off for each override.
 
 3. Publishing starts the [`release-bootstrap`](../../.github/workflows/release-bootstrap.yml)
    workflow. It checks that the tag still names the commit, stamps and signs

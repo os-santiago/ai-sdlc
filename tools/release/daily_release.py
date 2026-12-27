@@ -654,11 +654,12 @@ def changes(repo, previous_commit, candidate, overrides=None):
             suffix = PR_SUFFIX.search(subject)
             if suffix:
                 number, title = int(suffix.group(1)), subject[:suffix.start()]
-        title = CONTROL.sub(' ', (overrides or {}).get(sha, title)).strip()[:300] or '(no subject)'
+        redacted = sha in (overrides or {})
+        title = CONTROL.sub(' ', overrides[sha] if redacted else title).strip()[:300] or '(no subject)'
         rules = sensitive_rules(title)
         if rules:
             leaks.append('%s [%s]' % (sha[:12], ', '.join(rules)))
-        items.append({'sha': sha, 'number': number, 'title': title, 'group': classify(title)})
+        items.append({'sha': sha, 'number': number, 'title': title, 'group': classify(title), 'redacted': redacted})
     if leaks:
         raise Refusal('history-sensitive', 'commit subjects match the refusal list (give each a title_overrides '
                       'entry in the context file): ' + ', '.join(leaks))
@@ -746,8 +747,17 @@ def install_lines(version):
     ]
 
 
+REDACTED_MARK = ' (title redacted)'
+
+
 def pr_ref(item):
     return '#%d' % item['number'] if item['number'] else item['sha'][:12]
+
+
+def title_line(item, title):
+    """A change line: the title, its reference, and a marker when the title
+    came from title_overrides, so the notes never silently rewrite history."""
+    return '%s (%s)%s' % (title, pr_ref(item), REDACTED_MARK if item.get('redacted') else '')
 
 
 def render_notes(release):
@@ -769,7 +779,7 @@ def render_notes(release):
               '%d changes on `main` (%s..%s).' % (len(release['changes']), previous, release['candidate'][:12])]
     for label, items in grouped(release['changes']):
         lines += ['', '### %s' % label, '']
-        lines += ['- %s (%s)' % (md(item['title']), pr_ref(item)) for item in items]
+        lines += ['- ' + title_line(item, md(item['title'])) for item in items]
     lines += ['', '## Known limitations', '']
     lines += ['- ' + md(entry) for entry in list(DEFAULT_LIMITATIONS) + list(context.get('limitations', []))]
     lines += ['', '## Upgrade', '']
@@ -827,7 +837,7 @@ def deck_changes(changes):
     row per group (seven at most)."""
     rows = []
     for label, items in grouped(changes):
-        shown = ['%s (%s)' % (_cut(item['title'], DECK_TITLE_CHARS), pr_ref(item))
+        shown = [title_line(item, _cut(item['title'], DECK_TITLE_CHARS))
                  for item in items[:DECK_TITLES_PER_GROUP]]
         rows.append((label, len(items), shown, len(items) - len(shown)))
     return rows
