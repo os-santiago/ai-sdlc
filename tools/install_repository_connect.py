@@ -828,7 +828,13 @@ def plan(adapter, target=None, manifest_path=None, restore=False):
     if marker is not None:
         raise ConnectRefused(CONNECT_IN_PROGRESS, 'A repository connect (plan ' + marker[0] + ', to ' + marker[1]
                              + ') holds the authority ConfigMap; resume, recover or clear it first')
-    home = rotation.recorded_home(adapter.state) or adapter.options.get('--repository')
+    if rotation.home_marker({'metadata': {'annotations': parked['annotations']}}) is not None:
+        raise ConnectRefused(rotation.HOME_PLAN_ACTIVE, 'A repository set-home holds the authority ConfigMap; finish or '
+                             'clear it first')
+    # The database's head once a home chain exists (#1757 S8b); before, the
+    # local record or the configuration (S7's interim rule below).
+    import install_repository_home
+    home = install_repository_home.interim_home(adapter)
     if not home:
         raise Refused('No home repository is recorded; it cannot be planned')
     home = rotation.repository(home)
@@ -990,11 +996,10 @@ def phase_validate(adapter, intent, context):
         raise Refused('The source read credential Secret ' + rotation.SOURCE_READER + ' belongs to another repository')
     if rotation.check_account(adapter, uid, plan_['target'], plan_['source']['repository']) != plan_['account']:
         raise Refused('The installed GitHub credentials changed since the plan')
-    recorded = rotation.recorded_home(adapter.state)
-    if recorded is None:
-        rotation.write_state(Path(adapter.state) / rotation.HOME, {'version': rotation.HOME_VERSION, 'repository': plan_['home']})
-    elif recorded != plan_['home']:
-        raise Refused('The recorded home repository changed since the plan')
+    # The v1 record only while the database records no home, else only the
+    # v2 cache from its head (#1757 S8b, H5).
+    import install_repository_home
+    install_repository_home.require_home(adapter, plan_['home'])
     recheck_pin(adapter, intent)
     return rotation.validated_target(adapter, intent, manifest)
 
@@ -1575,7 +1580,8 @@ def recover(adapter, confirm, context=None):
         if (newest is None or newest.get('state') != 'connected' or newest.get('actor') != ACTOR
                 or newest.get('reason') != reason_of(target, confirm) or served.get('id') != record['connectionID']):
             raise ConnectRefused(LAYERS_DISAGREE, 'The database\'s newest connection record is not this connect\'s')
-        home = rotation.recorded_home(adapter.state) or adapter.options.get('--repository')
+        import install_repository_home
+        home = install_repository_home.interim_home(adapter)
         allowlist = rotation.read_allowlist(adapter, uid)
         entry = rotation.allowlist_entry(allowlist, target)
         values = rotation.helm_values(adapter)

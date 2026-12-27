@@ -2372,13 +2372,24 @@ def _main(argv, stack):
     if args.vulnerability_intake:
         # After Tekton CI: its Tasks and Pipeline need the Tekton CRDs.
         import vulnerability_intake_install
+        # A home that is not the genesis home references repository-scoped
+        # Secret names; a repository set-home's run holds the CronJob
+        # suspended, labels and journals what it creates (#1757 S8b).
+        import install_repository_home
+        intake_hold = rotation.intake_hold() if rotation is not None else None
+        intake_scope = {}
+        if intake_hold is not None:
+            intake_scope['hold'] = intake_hold
+        elif install_repository_home.scoped_intake(state, args.repository):
+            intake_scope['scoped'] = True
         vulnerability_intake = vulnerability_intake_install.install(run, kubectl, cluster_uid, args.repository,
                                                                     args.vulnerability_intake_login, args.platform,
                                                                     intake_endpoints,
                                                                     **({'storage_class': args.storage_class}
                                                                        if args.storage_class else {}),
                                                                     **({'policy_document': intake_policy}
-                                                                       if intake_policy is not None else {}))
+                                                                       if intake_policy is not None else {}),
+                                                                    **intake_scope)
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).

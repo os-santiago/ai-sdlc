@@ -1460,8 +1460,59 @@ installer commands are S8b.
 ### 6.13 Repository home: `repository home --init` and `repository set-home` (#1757 S8b)
 
 S8b is the installer half of S8 (design v1 to v1.3 on #1757): the home reader and its local cache, the genesis
-command, the set-home operation, its markers and holds. This section is completed with the implementation
-(pull request for S8b).
+command, the set-home operation, its markers and holds. The database half (migration 0105, the store and the
+five migrator operations) is S8a (§6.12).
+
+**The home reader.** Once a chain exists, the database head decides the home; the configuration file is only a
+cross-check and never moves it. The local file `repository-home.json` becomes a cache
+(`ai-sdlc.repository-home/v2`: repository, epoch, head digest), compared case-insensitively. A cache that names
+another repository or digest refuses `home-cache-disagrees`; a cache ahead of the head (a database restored from
+a backup) refuses `home-rolled-back`. A v1 file is accepted only as the genesis cross-check. "No chain" is read
+only from a migrator that knows 0105: an older migrator, any error, an invalid answer or an unreadable cache
+refuses `home-unverified` (C3). Readers write nothing; the validate phases of rotate, connect and disconnect
+rebuild a missing cache from the head and write v1 only while no chain exists.
+
+**`./install.sh repository home --config LOCAL.json --init --reason TEXT (--plan | --confirm TOKEN)`** records
+the genesis (epoch 1). G1: no connection record in the database and no local rotation evidence (served record,
+bindings, history, abandoned, closed connect or set-home records; C7). G2: the newest connected record names
+the live policy repository, as does a local served record when present. A built-in evaluation repository, a
+reference installation, an unbound installation, an active connect plan or a set-home marker refuse. A repeat
+of the same genesis only rewrites the cache.
+
+**`./install.sh repository set-home --config LOCAL.json [--end-home-work] (--plan | --confirm TOKEN [--resume])`**
+makes the repository the installation serves (connected and allowlisted, its reviewed manifest pinned) the new
+home. The configuration must already name it. Phases: validate, snapshot, mark (the `ai-sdlc.io/home-plan`,
+`home-target` and `home-heartbeat` annotations on the authority ConfigMap, and the plan registered `active`),
+end-home-work (only with `--end-home-work`: the old home's work is ended by the disconnect machinery; this is
+irreversible), identities and upgrade (the installer run with the policy frozen, intake paused, the external
+review policy held back, and the vulnerability intake CronJob suspended), record (`set-repository-home`: the
+next epoch, forward only), and verify (unfreeze, restore the external review policy, resume intake, write the
+cache, move the old home's binding to `bindings/epoch-<n>/`, then remove the marker last).
+
+While the marker is present, every installer run and live writer except this set-home's own installer run is
+refused `home-plan-active` (C4); rotate, disconnect and `allowlist --remove` refuse it at plan, at validate and on
+every execute pass, as does a connect plan, and the store excludes connect and set-home plans both ways (N4, C6).
+
+Exits, each writing exactly one terminal record under `repository-set-homes-closed/`:
+- `--abandon --confirm TOKEN`: before any runtime change; refused `use-rollback` once the old home's work was
+  ended (C1);
+- `--rollback --confirm TOKEN`: past mark and not recorded: the snapshot values return, the plan is aborted, and
+  every intake object this run created (journaled by UID, labelled `ai-sdlc.io/home-plan=<digest prefix>`) is
+  deleted with a UID precondition; a namespace that existed before is kept (C5, I4);
+- `--recover --confirm TOKEN`: a recorded set-home whose intent is lost is finished forward;
+- `--clear-marker --confirm TOKEN`: a stale marker with no local intent. It watches the heartbeat, requires the
+  runtime parked on the token's connection row (policy revision, project digest, intake digest, no external
+  review policy, no delivery without the allowlist grant; N1), deletes only labelled intake objects of the
+  rendered kinds (N2, N2a), aborts the plan and removes the marker last (C2). `--rollback-candidates` lists the
+  Helm revisions that bind, read-only.
+
+**Vulnerability intake for a non-genesis home (N3 option 1).** The intake Secrets of a home recorded by a
+set-home (epoch > 1) carry a scoped name, `<base>-<first 16 hex of sha256(lowercase repository)>`, so the old
+home's Secrets are never read for the new one; a genesis home keeps the fixed names. The installer has no Secret
+verb in the intake namespace: the operator creates the scoped Secrets the run's output names
+(`kubectl -n ai-sdlc-vuln-intake create secret generic <scoped name> ...`, the same keys as the fixed ones), then
+unsuspends the CronJob. A set-home refuses while an intake is installed for the old home
+(`vulnerability-intake-installed`): remove it first.
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
 

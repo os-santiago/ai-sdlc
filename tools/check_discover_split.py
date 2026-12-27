@@ -75,7 +75,8 @@ REPEATS = {
 SHARDED = {
     '.github/workflows/installer.yml': {
         'suite': ('tools', 'test_install_*.py'),
-        'shards': ('installer-unit-1', 'installer-unit-2', 'installer-unit-3', 'installer-unit-4'),
+        'shards': ('installer-unit-1', 'installer-unit-2', 'installer-unit-3', 'installer-unit-4',
+                   'installer-unit-5'),
         'aggregate': 'installer-unit',
     },
 }

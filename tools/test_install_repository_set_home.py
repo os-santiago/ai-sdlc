@@ -1,0 +1,1312 @@
+"""repository home --init and repository set-home (#1757 S8b) on the stubbed
+cluster of the rotation tests (fixtures/rotation_fake_tools.py, whose
+migrator also serves the S8a home store).
+
+- The home reader: the database's head decides once a chain exists; the
+  local file is a cache (v2), compared case-insensitively; "no chain" only
+  from a 0105 migrator (C3); every reader refuses a disagreeing cache; the
+  three validate writers stop writing v1 (H5); the configuration never
+  moves the home (H4).
+- The genesis: G1 (no connection record, no local rotation evidence, C7)
+  and G2 (the newest connected record); every refusal with its twin.
+- The evaluation class (#1817): the installer's is within the store's.
+- The set-home marker refuses every installer run and live writer but its
+  own set-home's (C4), and rotate, disconnect and allowlist --remove while
+  a set-home holds the installation (N4).
+- repository set-home: the happy path with its holds, every plan refusal,
+  the V1 barrier, a crash and resume at each phase, --abandon (C1),
+  --rollback (C5, I4), --recover, --clear-marker (C2, N1, N2, N2a), and
+  every exit's single terminal state (I5).
+- The vulnerability intake: scoped Secret names (N3 option 1), the render's
+  kinds (N2a), the hold's labels and journal, and no Secret verb."""
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import install  # noqa: E402
+import install_repository_allowlist as allowlist_command  # noqa: E402
+import install_repository_connect as connection  # noqa: E402
+import install_repository_disconnect as disconnection  # noqa: E402
+import install_repository_home as home_chain  # noqa: E402
+import install_repository_rotate as rotation  # noqa: E402
+import install_repository_set_home as set_home  # noqa: E402
+import test_install_repository_connect as cbase  # noqa: E402
+import test_install_repository_disconnect as dbase  # noqa: E402
+import test_install_repository_rotate as base  # noqa: E402
+import vulnerability_intake_install as intake_install  # noqa: E402
+from test_install_repository_rotate import HOME, OTHER, TARGET, UID, Crash, local_home  # noqa: E402
+
+AUTHORITY = rotation.AUTHORITY
+INTAKE_NS = intake_install.NAMESPACE
+SERVING = {}
+
+
+def home_digest(revision):
+    """The fake store's revision digest (rotation_fake_tools.home_digest)."""
+    return hashlib.sha256('\n'.join(['ai-sdlc.repository-home/v1', str(revision['epoch']), revision['repository'],
+                                     revision['kind'], revision.get('planDigest', ''), revision['optionsDigest'],
+                                     revision.get('connectionID', ''), revision['previousDigest'], revision['actor'],
+                                     revision['reason']]).encode()).hexdigest()
+
+
+def genesis(repository_, connection_id=''):
+    revision = {'epoch': 1, 'repository': repository_, 'kind': 'genesis', 'optionsDigest': 'f' * 64,
+                'previousDigest': '0' * 64, 'actor': 'gh:operator', 'reason': 'fixture', 'at': '2026-12-27T09:00:00Z'}
+    if connection_id:
+        revision['connectionID'] = connection_id
+    revision['digest'] = home_digest(revision)
+    return revision
+
+
+def marked(resource, plan_digest, target):
+    resource = copy.deepcopy(resource)
+    resource.setdefault('metadata', {}).setdefault('annotations', {}).update(
+        {rotation.HOME_PLAN_ANNOTATION: plan_digest, rotation.HOME_TARGET_ANNOTATION: target})
+    return resource
+
+
+class HomeChainMixin:
+    """Seeding the fake database's home chain and the local cache."""
+
+    def seed_chain(self, repository_=HOME, connection_id='', cache='v2'):
+        revision = genesis(repository_, connection_id)
+        self.update(lambda c: c['database'].update(home={'revisions': [revision], 'plans': []}))
+        if cache == 'v2':
+            rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION_V2,
+                                                              'repository': repository_.lower(), 'epoch': 1,
+                                                              'headDigest': revision['digest']})
+        elif cache == 'none' and (self.state / rotation.HOME).exists():
+            (self.state / rotation.HOME).unlink()
+        return revision
+
+    def head(self):
+        return self.cluster()['database'].get('home', {}).get('revisions', [None])[-1]
+
+    def home_fail(self, operation, suffix):
+        self.update(lambda c: c['database'].setdefault('homeFail', {}).update({operation: suffix}))
+
+
+# --- the home reader ----------------------------------------------------------------
+
+class HomeReaderTests(HomeChainMixin, dbase.DisconnectHarness):
+    """The installation serves TARGET (an evaluation repository of HOME's
+    owner), its home HOME recorded locally (v1)."""
+
+    def test_c3_no_chain_only_from_a_0105_migrator(self):
+        # A 0105 migrator's "none": the v1 record decides (twin).
+        self.assertEqual(home_chain.resolve(self.adapter())[:4], (HOME, 0, None, home_chain.NONE))
+        for suffix in ('unknown', '', 'maintenance-identity'):
+            with self.subTest(suffix=suffix):
+                self.home_fail('inspect-repository-home', suffix)
+                with self.assertRaisesRegex(rotation.Refused, '^home-unverified'):
+                    home_chain.resolve(self.adapter())
+                with self.assertRaisesRegex(rotation.Refused, '^home-unverified'):
+                    rotation.home_of(self.adapter(), TARGET)
+        self.update(lambda c: c['database'].pop('homeFail'))
+        # An invalid answer is never "none" either.
+        with patch.object(rotation, 'migrator', return_value={'version': home_chain.INSPECTION_VERSION, 'chain': 'none',
+                                                              'head': genesis(HOME), 'connectPlanActive': False}):
+            with self.assertRaisesRegex(rotation.Refused, '^home-unverified'):
+                home_chain.resolve(self.adapter())
+
+    def test_c3_an_unreadable_cache_is_never_no_cache(self):
+        (self.state / rotation.HOME).write_text('{"version": "ai-sdlc.repository-home/v2", "repository": 1}')
+        with self.assertRaisesRegex(rotation.Refused, '^home-unverified'):
+            home_chain.resolve(self.adapter())
+
+    def test_the_head_decides_and_the_cache_must_agree(self):
+        revision = self.seed_chain(OTHER)
+        self.assertEqual(home_chain.resolve(self.adapter())[:4], (OTHER, 1, revision['digest'], home_chain.PRESENT))
+        # H4: the configuration (HOME) never moves the home once a chain exists.
+        self.assertEqual(rotation.home_of(self.adapter(), TARGET), OTHER)
+        cases = {
+            'repository': ({'repository': HOME}, '^home-cache-disagrees'),
+            'digest': ({'headDigest': 'a' * 64}, '^home-cache-disagrees'),
+            'behind': ({'epoch': 1}, None),
+            'ahead': ({'epoch': 2}, '^home-rolled-back'),
+        }
+        good = rotation.read_state(self.state / rotation.HOME)
+        for name, (change, pattern) in cases.items():
+            with self.subTest(case=name):
+                rotation.write_state(self.state / rotation.HOME, dict(good, **change))
+                if pattern is None:
+                    home_chain.resolve(self.adapter())
+                else:
+                    with self.assertRaisesRegex(rotation.Refused, pattern):
+                        home_chain.resolve(self.adapter())
+        # A cache behind the head (a set-home recorded without its verify).
+        rotation.write_state(self.state / rotation.HOME, good)
+        moved = dict(genesis(OTHER), epoch=2, kind='set-home', planDigest='c' * 64, previousDigest=good['headDigest'],
+                     repository=HOME)
+        moved['digest'] = home_digest(moved)
+        self.update(lambda c: c['database']['home']['revisions'].append(moved))
+        with self.assertRaisesRegex(rotation.Refused, '^home-cache-disagrees.*--recover'):
+            home_chain.resolve(self.adapter())
+
+    def test_1817_the_cache_comparison_is_case_insensitive(self):
+        # The store keeps the caller's casing (#1817 info); the cache is lowercase.
+        mixed = 'OS-Santiago/Quarkus-Super-Heroes'
+        revision = self.seed_chain(mixed)
+        self.assertEqual(rotation.read_state(self.state / rotation.HOME)['repository'], HOME)
+        self.assertEqual(home_chain.resolve(self.adapter()).repository, HOME)
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION, 'repository': HOME})
+        self.assertEqual(home_chain.resolve(self.adapter()).head_digest, revision['digest'])
+
+    def test_a_v1_record_is_only_the_genesis_cross_check(self):
+        self.seed_chain(HOME, cache='keep')
+        self.assertEqual(home_chain.resolve(self.adapter()).repository, HOME)
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION, 'repository': OTHER})
+        with self.assertRaisesRegex(rotation.Refused, '^home-cache-disagrees'):
+            home_chain.resolve(self.adapter())
+
+    def test_h3_a_lost_cache_grants_nothing_and_is_rebuilt_from_the_head(self):
+        revision = self.seed_chain(HOME, cache='none')
+        self.assertEqual(home_chain.resolve(self.adapter()).repository, HOME)
+        self.assertFalse((self.state / rotation.HOME).exists(), 'a reader writes nothing')
+        home_chain.require_home(self.adapter(), HOME)
+        self.assertEqual(rotation.read_state(self.state / rotation.HOME),
+                         {'version': rotation.HOME_VERSION_V2, 'repository': HOME, 'epoch': 1,
+                          'headDigest': revision['digest']})
+
+    def test_a_v2_cache_without_a_chain_is_a_rolled_back_database(self):
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION_V2, 'repository': HOME,
+                                                          'epoch': 1, 'headDigest': 'a' * 64})
+        with self.assertRaisesRegex(rotation.Refused, '^home-rolled-back'):
+            home_chain.resolve(self.adapter())
+
+    def test_h5_require_home_writes_v1_only_without_a_chain(self):
+        (self.state / rotation.HOME).unlink()
+        home_chain.require_home(self.adapter(), HOME)
+        self.assertEqual(rotation.read_state(self.state / rotation.HOME)['version'], rotation.HOME_VERSION)
+        (self.state / rotation.HOME).unlink()
+        self.seed_chain(HOME, cache='none')
+        home_chain.require_home(self.adapter(), HOME)
+        self.assertEqual(rotation.read_state(self.state / rotation.HOME)['version'], rotation.HOME_VERSION_V2)
+        with self.assertRaisesRegex(rotation.Refused, '^home-changed'):
+            home_chain.require_home(self.adapter(), OTHER)
+
+    def test_h2_every_reader_refuses_a_disagreeing_cache(self):
+        self.seed_chain(HOME)
+        good = rotation.read_state(self.state / rotation.HOME)
+        readers = {
+            'rotate plan': lambda: self.planned(),
+            'disconnect plan': lambda: self.run_disconnect(show_plan=True),
+            'allowlist plan': lambda: allowlist_command.plan(self.adapter(), 'add', OTHER, self.manifest, reason='r'),
+            'delivery gate': lambda: rotation.delivery_gate(self.state, SimpleNamespace(command='local', delivery=True,
+                                                                                         repository=HOME), None,
+                                                            self.adapter(), UID),
+            'status': lambda: (_ for _ in ()).throw(rotation.Refused(
+                home_chain.status(self.adapter())['cache'])) if home_chain.status(self.adapter())['cache'] != 'agrees'
+            else None,
+        }
+        for name, read in readers.items():
+            with self.subTest(reader=name):
+                rotation.write_state(self.state / rotation.HOME, dict(good, repository=OTHER))
+                with self.assertRaisesRegex(rotation.Refused, 'home-cache-disagrees'):
+                    read()
+                # Twin: the agreeing cache passes this reader's home check.
+                rotation.write_state(self.state / rotation.HOME, good)
+                try:
+                    read()
+                except rotation.Refused as refused:
+                    self.assertNotIn('home-cache-disagrees', str(refused))
+
+    def test_h5_the_rotate_and_disconnect_validates_write_no_v1_once_a_chain_exists(self):
+        self.seed_chain(HOME, cache='none')
+        token = self.planned()['confirm']
+        with patch.object(disconnection, 'PHASE_FUNCTIONS', dict(disconnection.PHASE_FUNCTIONS, snapshot=self.stop)):
+            with self.assertRaises(Crash):
+                self.run_disconnect(confirm=token)
+        self.assertEqual(rotation.read_state(self.state / rotation.HOME)['version'], rotation.HOME_VERSION_V2)
+
+    @staticmethod
+    def stop(*args, **kwargs):
+        raise Crash('stop')
+
+    def test_h10_the_built_in_class_follows_the_head_owner(self):
+        self.assertTrue(rotation.built_in(TARGET, HOME))
+        self.assertFalse(rotation.built_in(TARGET, 'someone/else'))
+        self.assertTrue(rotation.built_in('Os-Santiago/AI-SDLC-Eval-Go-1', HOME), 'case-insensitive')
+        self.seed_chain('someone/else')
+        with self.assertRaisesRegex(rotation.Refused, 'outside the rotation allowlist'):
+            # TARGET (HOME's owner) is no longer built-in once the head is someone/else's.
+            self.update(lambda c: c['database'].update(connections=c['database']['connections']))
+            rotation.home_of(self.adapter(), TARGET) and rotation.plan(self.adapter(), OTHER, self.manifest)
+
+
+class EvaluationClassTests(unittest.TestCase):
+    """#1817: the installer's evaluation class is within the store's."""
+
+    def store_pattern(self):
+        source = (install.ROOT / 'runtime/k8s/internal/store/repository_connect_plans.go').read_text()
+        found = re.search(r'evaluationRepository = regexp\.MustCompile\(`([^`]+)`\)', source)
+        self.assertIsNotNone(found)
+        pattern = found.group(1)
+        flags = re.I if pattern.startswith('(?i)') else 0
+        return re.compile(pattern.replace('(?i)', ''), flags)
+
+    def test_the_installer_evaluation_class_is_within_the_stores(self):
+        store = self.store_pattern()
+        names = ['os-santiago/ai-sdlc-eval-' + suffix for suffix in (
+            'a', 'go-20261222a', 'x' * 85, 'x' * 86, 'x' * 87, 'x' * 99, '.x', '-x', '_x', 'a.b_c-d')]
+        for name in names:
+            with self.subTest(length=len(name)):
+                try:
+                    installer = rotation.evaluation(name)
+                except rotation.Refused:
+                    installer = False
+                if installer:
+                    self.assertIsNotNone(store.match(name), name + ' is evaluation for the installer only')
+        self.assertTrue(rotation.evaluation('os-santiago/ai-sdlc-eval-' + 'x' * 86))
+        self.assertFalse(rotation.evaluation('os-santiago/ai-sdlc-eval-' + 'x' * 87), 'the 86-character cap')
+        self.assertFalse(rotation.built_in('os-santiago/ai-sdlc-eval-' + 'x' * 87, HOME))
+
+
+# --- the genesis ------------------------------------------------------------------
+
+class GenesisTests(HomeChainMixin, base.RotationHarness):
+    """A fresh installation serving HOME (never rotated)."""
+
+    def init(self, **kwargs):
+        reason = kwargs.pop('reason', 'record the home')
+        planned = home_chain.init(self.adapter(), reason, show_plan=True)
+        if kwargs.pop('plan_only', False):
+            return planned
+        return home_chain.init(self.adapter(), reason, confirm=planned['confirm'])
+
+    def test_g1_records_the_live_policy_repository(self):
+        planned = self.init(plan_only=True)['plan']
+        self.assertEqual((planned['case'], planned['repository'], planned['evidence']['connectionID']), ('G1', HOME, ''))
+        result = self.init()
+        self.assertEqual((result['recorded'], result['epoch'], result['case']), (True, 1, 'G1'))
+        self.assertEqual(self.head()['repository'], HOME)
+        self.assertEqual(rotation.read_state(self.state / rotation.HOME),
+                         {'version': rotation.HOME_VERSION_V2, 'repository': HOME, 'epoch': 1,
+                          'headDigest': self.head()['digest']})
+        # Idempotent: the same genesis again only writes the cache.
+        (self.state / rotation.HOME).unlink()
+        again = self.init()
+        self.assertTrue(again['already'])
+        self.assertEqual(len(self.cluster()['database']['home']['revisions']), 1)
+        self.assertTrue((self.state / rotation.HOME).exists())
+
+    def test_c7_g1_refuses_local_rotation_evidence(self):
+        import install_repository_connect
+        evidence = {rotation.SERVED: lambda: rotation.write_served(self.state, HOME, 'a' * 64, UID),
+                    rotation.BINDINGS: lambda: rotation.write_state(self.state / rotation.BINDINGS / 'x.json', {}),
+                    rotation.HISTORY: lambda: rotation.write_state(self.state / rotation.HISTORY / 'x.json', {}),
+                    rotation.ABANDONED: lambda: rotation.write_state(self.state / rotation.ABANDONED / 'x.json', {}),
+                    install_repository_connect.CLOSED:
+                        lambda: rotation.write_state(self.state / install_repository_connect.CLOSED / 'x.json', {}),
+                    home_chain.CLOSED: lambda: rotation.write_state(self.state / home_chain.CLOSED / 'x.json', {})}
+        for name, write in evidence.items():
+            with self.subTest(evidence=name):
+                write()
+                with self.assertRaisesRegex(rotation.Refused, '^home-unverified.*' + re.escape(name)):
+                    self.init(plan_only=True)
+                target = self.state / name
+                if target.is_dir():
+                    import shutil
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+                # Twin: without it, G1 plans.
+                self.assertEqual(self.init(plan_only=True)['plan']['case'], 'G1')
+
+    def test_g2_names_the_newest_connected_record(self):
+        self.update(lambda c: c['database'].update(connections=[dbase.connected_row(HOME)]))
+        rotation.write_served(self.state, HOME, 'a' * 64, UID)
+        planned = self.init(plan_only=True)['plan']
+        self.assertEqual((planned['case'], planned['evidence']['connectionID']), ('G2', 'row-0'))
+        self.init()
+        self.assertEqual((self.head()['repository'], self.head()['connectionID']), (HOME, 'row-0'))
+
+    def test_g2_refuses_when_the_newest_record_is_another_repository(self):
+        self.update(lambda c: c['database'].update(connections=[dbase.connected_row(HOME), dbase.connected_row(TARGET)]))
+        with self.assertRaisesRegex(rotation.Refused, '^home-unverified'):
+            self.init(plan_only=True)
+        self.update(lambda c: c['database'].update(connections=[dbase.connected_row(TARGET), dbase.connected_row(HOME)]))
+        self.assertEqual(self.init(plan_only=True)['plan']['case'], 'G2')
+
+    def test_g2_refuses_a_local_served_record_of_another_repository(self):
+        self.update(lambda c: c['database'].update(connections=[dbase.connected_row(HOME)]))
+        rotation.write_served(self.state, TARGET, 'a' * 64, UID)
+        with self.assertRaisesRegex(rotation.Refused, '^home-unverified.*local served record'):
+            self.init(plan_only=True)
+        rotation.write_served(self.state, HOME, 'a' * 64, UID)
+        self.init(plan_only=True)
+
+    def test_the_configuration_is_only_a_cross_check(self):
+        self.config = local_home(repository=OTHER)
+        with self.assertRaisesRegex(rotation.Refused, '^configuration-repository'):
+            self.init(plan_only=True)
+        self.config = local_home()
+        self.init(plan_only=True)
+
+    def test_an_evaluation_repository_is_never_the_genesis(self):
+        self.write_cluster(base.cluster_document(live=TARGET))
+        self.config = local_home(repository=TARGET)
+        with self.assertRaisesRegex(rotation.Refused, '^evaluation-home'):
+            self.init(plan_only=True)
+
+    def test_refused_while_a_connect_plan_or_a_marker_holds_it_or_unbound(self):
+        self.update(lambda c: c['database'].update(connectPlans=[{'planDigest': 'c' * 64, 'state': 'active',
+                                                                  'source': HOME, 'target': OTHER}]))
+        with self.assertRaisesRegex(rotation.Refused, '^connect-plan-active'):
+            self.init(plan_only=True)
+        self.update(lambda c: c['database'].update(connectPlans=[]))
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.HOME_PLAN_ANNOTATION: 'd' * 64, rotation.HOME_TARGET_ANNOTATION: OTHER}))
+        with self.assertRaisesRegex(rotation.Refused, '^home-plan-active'):
+            self.init(plan_only=True)
+        self.update(lambda c: [c['configmaps'][AUTHORITY]['metadata']['annotations'].pop(key)
+                               for key in (rotation.HOME_PLAN_ANNOTATION, rotation.HOME_TARGET_ANNOTATION)])
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.BINDING_STATE_ANNOTATION: 'unbound'}))
+        with self.assertRaisesRegex(rotation.Refused, '^not-bound'):
+            self.init(plan_only=True)
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].pop(rotation.BINDING_STATE_ANNOTATION))
+        self.init(plan_only=True)
+
+    def test_a_chain_of_another_genesis_refuses(self):
+        self.seed_chain(OTHER, cache='none')
+        with self.assertRaisesRegex(rotation.Refused, '^chain-exists'):
+            self.init(plan_only=True)
+
+    def test_an_older_migrator_refuses_home_unverified(self):
+        self.home_fail('inspect-repository-home', 'unknown')
+        with self.assertRaisesRegex(rotation.Refused, '^home-unverified'):
+            self.init(plan_only=True)
+
+    def test_the_confirm_token_covers_the_plan(self):
+        planned = self.init(plan_only=True)
+        with self.assertRaisesRegex(rotation.Refused, 'does not match'):
+            home_chain.init(self.adapter(), 'another reason', confirm=planned['confirm'])
+        self.assertFalse(self.cluster()['database'].get('home', {}).get('revisions'))
+
+
+# --- the set-home marker in every writer (C4) and the N4 refusals ----------------------
+
+class MarkerGateTests(unittest.TestCase):
+    """refuse_unbound_cluster reads the home marker (C4)."""
+
+    BOUND = {'metadata': {'annotations': {}}}
+    D = 'd' * 64
+
+    def intent(self, digest=None, target=OTHER):
+        return {'planDigest': digest or self.D, 'plan': {'operation': 'set-home', 'setHome': True, 'target': target}}
+
+    def test_the_marker_refuses_every_run_but_its_own_set_homes(self):
+        rotation.refuse_unbound_cluster(self.BOUND)
+        resource = marked(self.BOUND, self.D, OTHER)
+        connect = {'planDigest': 'c' * 64, 'plan': {'operation': 'connect', 'connect': True, 'target': OTHER}}
+        for rotation_ in (None, connect, {'planDigest': 'e' * 64, 'plan': {'target': OTHER}},
+                          {'plan': {'operation': 'set-home', 'setHome': 'true', 'target': OTHER}, 'planDigest': self.D}):
+            with self.subTest(rotation=rotation_), self.assertRaisesRegex(rotation.Refused, '^home-plan-active'):
+                rotation.refuse_unbound_cluster(resource, rotation_)
+        # Its own set-home's run passes (twin), also through a Rotation.
+        rotation.refuse_unbound_cluster(resource, self.intent())
+        rotation.refuse_unbound_cluster(resource, SimpleNamespace(intent=self.intent()))
+        for other in (self.intent('e' * 64), self.intent(target=HOME)):
+            with self.subTest(other=other), self.assertRaisesRegex(rotation.Refused, 'marker-changed'):
+                rotation.refuse_unbound_cluster(resource, other)
+        # A set-home's run without its marker is refused (a local intent admits nothing).
+        with self.assertRaisesRegex(rotation.Refused, 'needs its cluster marker'):
+            rotation.refuse_unbound_cluster(self.BOUND, self.intent())
+        # And never on an unbound or connect-marked installation.
+        unbound = marked({'metadata': {'annotations': {rotation.BINDING_STATE_ANNOTATION: 'unbound'}}}, self.D, OTHER)
+        with self.assertRaisesRegex(rotation.Refused, 'only on a bound installation'):
+            rotation.refuse_unbound_cluster(unbound, self.intent())
+        with self.assertRaisesRegex(rotation.Refused, 'Invalid repository set-home marker'):
+            rotation.refuse_unbound_cluster({'metadata': {'annotations': {rotation.HOME_PLAN_ANNOTATION: 'x'}}})
+
+
+class HomeMarkerWritersTests(dbase.__dict__['unittest'].TestCase if False else unittest.TestCase):
+    """Every live writer outside install.py local refuses the home marker
+    before any effect (C4, C6: runtime-upgrade among them); install.py
+    local's WRITES commands too."""
+
+    def setUp(self):
+        import test_install_unbound_gate as gate
+        self.gate = gate
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.state = Path(self.directory.name) / 'ai-sdlc' / 'rot'
+        gate.own(self.state)
+        self.calls = []
+        environment = patch.dict(os.environ, {'XDG_STATE_HOME': self.directory.name, 'XDG_CACHE_HOME': self.directory.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def authority(self):
+        return marked(self.gate.authority(), 'd' * 64, OTHER)
+
+    def run_marked(self, args, **kwargs):
+        words = [str(a) for a in args]
+        self.calls.append(words)
+        if words[:1] == ['kubectl'] and words[words.index('get') + 1:words.index('get') + 3] == ['configmap', AUTHORITY]:
+            return SimpleNamespace(stdout=json.dumps(self.authority()), returncode=0)
+        raise AssertionError('an effect past the home marker: ' + ' '.join(words[:4]))
+
+    def patches(self, module):
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}))
+        stack.enter_context(patch.object(install, 'run', side_effect=self.run_marked))
+        if hasattr(module, 'platform'):
+            stack.enter_context(patch.object(module.platform, 'select_provider', return_value='podman'))
+        return stack
+
+    def test_each_live_writer_refuses(self):
+        import bootstrap_prepare
+        import initial_activation
+        import prepared_configuration
+        import runtime_upgrade_pause
+        writers = {
+            'runtime-upgrade': (runtime_upgrade_pause, lambda: runtime_upgrade_pause.main(['pause', '--cluster', 'rot'])),
+            'initial-runtime': (initial_activation, lambda: initial_activation.main(['activate', '--cluster', 'rot'])),
+            'prepare': (bootstrap_prepare, lambda: bootstrap_prepare.main(['--cluster', 'rot', '--images',
+                                                                           str(self.state / 'images.json')])),
+            'configure-prepared': (prepared_configuration, lambda: prepared_configuration.install_prepared(
+                SimpleNamespace(cluster='rot', images=self.state / 'images.json'), self.state,
+                {'kubectl': 'kubectl', 'helm': 'helm'}, 'podman', {})),
+        }
+        for name, (module, call) in writers.items():
+            with self.subTest(writer=name):
+                self.calls = []
+                with self.patches(module), patch.object(install, 'image_lock', return_value={}), \
+                        patch.object(bootstrap_prepare, 'Preparation', side_effect=AssertionError('an effect')), \
+                        self.assertRaisesRegex(rotation.Refused, '^home-plan-active'):
+                    call()
+                self.assertTrue(self.calls and all(AUTHORITY in c for c in self.calls), self.calls)
+
+    def test_install_local_writes_refuse(self):
+        for command in ('sandbox', 'credentials'):
+            with self.subTest(command=command):
+                calls = []
+                argv = [command, '--cluster', 'rot', '--provider', 'podman', '--repository', self.gate.PARKED, '--profile',
+                        'maintenance'] + (['--github-auth', 'gh-cli'] if command == 'credentials' else [])
+                runner = self.gate.ClusterLayerTests.cluster_runner(self.state, self.authority(), calls)
+                with patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}), \
+                        patch.object(install.shutil, 'which', return_value='/usr/bin/podman'), \
+                        patch.object(install, 'run', side_effect=runner), \
+                        self.assertRaisesRegex(rotation.Refused, '^home-plan-active'):
+                    install.main(argv)
+                # Twin: without the marker the same read passes the gate (and
+                # then reaches the next stubbed call).
+                runner = self.gate.ClusterLayerTests.cluster_runner(self.state, self.gate.authority(), [])
+                with patch.object(install, 'tools', return_value={'kind': 'kind', 'helm': 'helm', 'kubectl': 'kubectl'}), \
+                        patch.object(install.shutil, 'which', return_value='/usr/bin/podman'), \
+                        patch.object(install, 'run', side_effect=runner), \
+                        self.assertRaisesRegex(AssertionError, 'an effect past the unbound gate'):
+                    install.main(argv)
+
+
+# --- the set-home harness -------------------------------------------------------------
+
+class SetHomeHarness(HomeChainMixin, cbase.ConnectHarness):
+    """The connect harness's installation connected to OTHER (allowlisted)
+    by the real connect (built once per process), HOME the recorded
+    genesis home, and the configuration of OTHER as the new home."""
+
+    with_intake = False
+    external_review = '{"actors":["coderabbitai"],"enabled":true}'
+
+    def setUp(self):
+        super().setUp()
+        if SERVING:
+            self.restore_serving()
+        else:
+            self.allow_other()
+            self.connected()
+            SERVING.update(self.parked_snapshot())
+        self.genesis = self.seed_chain(HOME)
+        self.config = local_home(repository=OTHER, projectManifest=str(self.other_manifest))
+        self.context = dict(self.context, heartbeat=False, heartbeatTTL=60)
+
+    def restore_serving(self):
+        saved = dict(PARKED_BACKUP) if False else None  # noqa: F841 (kept simple)
+        old, new = SERVING['root'].encode(), str(self.root).encode()
+        for path in sorted(self.state.rglob('*'), reverse=True):
+            if path.is_file():
+                path.unlink()
+        for name, (directory, mode, content) in SERVING['files'].items():
+            path = self.state / name
+            if directory:
+                path.mkdir(exist_ok=True, parents=True)
+            else:
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(content.replace(old, new))
+            os.chmod(path, mode)
+        self.fake.write_text(SERVING['cluster'].replace(SERVING['root'], str(self.root)))
+
+    # --- the installer run under the set-home ------------------------------------
+
+    def install(self, document_path, token):
+        intent = rotation.read_intent(self.state)
+        if not rotation.setting_home(intent):
+            return super().install(document_path, token)
+        self.installs.append(token)
+        if self.install_failure is not None:
+            failure, self.install_failure = self.install_failure, None
+            raise failure
+        document = json.loads(Path(document_path).read_text())
+        args = SimpleNamespace(command='local', rotation_intent=token, repository=document['repository'],
+                               project_manifest=Path(document['projectManifest']), refresh_github_credential=False)
+        gate = rotation.local_gate(self.state, args)
+        # install.py's cluster gate (C4) and the barrier, before any apply.
+        rotation.refuse_unbound_cluster(self.cluster()['configmaps'][AUTHORITY], gate)
+        gate.barrier(self.reader(), 'identities')
+        self.hooks.get('identities', lambda: None)()
+        live = json.loads(self.cluster()['configmaps'][AUTHORITY]['data']['policy.json'])
+        self.assertEqual(live['repository'], document['repository'])
+        live = dict(live, freeze=gate.policy_freeze(False))
+        policy_json = self.policy_json(live)
+        gate.identities(policy_json)
+        values = copy.deepcopy(self.cluster()['release'])
+        values['authority'] = {'policyJSON': policy_json}
+        values['runtime'] = dict(values['runtime'], unbound=False)
+        if self.external_review:
+            values.setdefault('merge', {})['externalReviewJSON'] = self.external_review
+        self.tamper_values(values)
+        self.hooks.get('release', lambda: None)()
+        gate.release(values)
+        self.assertIs(values['runtime']['intakePaused'], True)
+        self.assertNotIn('externalReviewJSON', values.get('merge') or {}, 'the external review hold')
+        with tempfile.NamedTemporaryFile('w', suffix='.json', dir=self.root, delete=False) as handle:
+            json.dump(values, handle)
+        subprocess.run(base.HELM + ['upgrade', 'ai-sdlc', 'chart', '-f', handle.name], check=True, capture_output=True)
+        self.hooks.get('upgraded', lambda: None)()
+        if self.with_intake:
+            self.apply_intake(gate.intake_hold())
+        self.hooks.get('intake', lambda: None)()
+
+    def apply_intake(self, hold):
+        """vulnerability_intake_install.install with the hold, on the stubs:
+        every rendered kind created, labelled and journaled, the CronJob
+        suspended."""
+        self.assertIsNotNone(hold)
+        kinds = set_home.intake_kinds(OTHER)
+        created = {'namespace': [], 'rest': []}
+
+        def apply(cluster):
+            objects = cluster.setdefault('namespaceObjects', {})
+            if INTAKE_NS not in objects:
+                objects[INTAKE_NS] = {'metadata': {'name': INTAKE_NS, 'uid': 'ns-uid-' + hold['label'],
+                                                   'labels': {intake_install.HOME_PLAN_LABEL: hold['label']}}}
+                created['namespace'].append({'apiVersion': 'v1', 'kind': 'Namespace', 'name': INTAKE_NS,
+                                             'uid': objects[INTAKE_NS]['metadata']['uid']})
+            store = cluster.setdefault('namespaces', {}).setdefault(INTAKE_NS, {})
+            for api_version, kind in kinds:
+                if kind == 'Namespace':
+                    continue
+                name = {'CronJob': set_home.INTAKE_CRONJOB, 'ConfigMap': set_home.INTAKE_SETTINGS}.get(kind, kind.lower())
+                key = rotation_fake_kind(kind)
+                if name in store.get(key, {}):
+                    continue
+                item = {'apiVersion': api_version, 'kind': kind,
+                        'metadata': {'name': name, 'uid': kind.lower() + '-uid-' + hold['label'],
+                                     'labels': {intake_install.HOME_PLAN_LABEL: hold['label']}}}
+                if kind == 'CronJob':
+                    item['spec'] = {'suspend': True}
+                if kind == 'ConfigMap':
+                    item['data'] = {'schedule.json': json.dumps({'repository': OTHER})}
+                store.setdefault(key, {})[name] = item
+                created['rest'].append({'apiVersion': api_version, 'kind': kind, 'name': name,
+                                        'uid': item['metadata']['uid']})
+        self.update(apply)
+        hold['journal'](created['namespace'])
+        self.hooks.get('between-batches', lambda: None)()
+        hold['journal'](created['rest'])
+
+    # --- running the command ----------------------------------------------------
+
+    def run_set_home(self, **kwargs):
+        kwargs.setdefault('context', self.context)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                return set_home.set_home(self.adapter(), **kwargs)
+            finally:
+                self.outputs = getattr(self, 'outputs', '') + stdout.getvalue() + stderr.getvalue()
+
+    def planned_home(self, **kwargs):
+        return self.run_set_home(show_plan=True, **kwargs)
+
+    def homed(self, **kwargs):
+        token = self.planned_home(**kwargs)['confirm']
+        return self.run_set_home(confirm=token, **kwargs)
+
+    def closing_home(self, command, token, **kwargs):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            return getattr(set_home, command)(self.adapter(), token, dict(self.context, **kwargs))
+
+    def assert_home_refused(self, pattern, **kwargs):
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, pattern):
+            self.homed(**kwargs)
+        after = self.cluster()
+        for document in (before, after):
+            for key in ('log', 'offlineCalls', 'homeCalls'):
+                document.pop(key, None)
+        self.assertEqual(after, before, 'a refusal changed the cluster')
+        self.assertIsNone(rotation.read_intent(self.state), 'a refusal left an intent')
+
+    def crash_home(self, phase, after):
+        # identities and upgrade are one installer run (execute's identities pass).
+        phase = 'identities' if phase == 'upgrade' else phase
+        original = set_home.PHASE_FUNCTIONS[phase]
+
+        def crashing(adapter, intent, context, *rest):
+            if not after:
+                raise Crash(phase)
+            intent['completed'][phase if phase not in ('identities', 'upgrade') else 'upgrade'] = original(
+                adapter, intent, context, *rest)
+            raise Crash(phase)
+        return patch.dict(set_home.PHASE_FUNCTIONS, {phase: crashing})
+
+    def interrupted_home(self, phase, after=False, **kwargs):
+        token = self.planned_home(**kwargs)['confirm']
+        with self.crash_home(phase, after), self.assertRaises(Crash):
+            self.run_set_home(confirm=token, **kwargs)
+        return token
+
+    def assert_home_set(self, result):
+        cluster = self.cluster()
+        head = self.head()
+        self.assertEqual((head['epoch'], head['repository'], head['kind']), (2, OTHER, 'set-home'))
+        self.assertEqual((result['home'], result['previousHome'], result['epoch']), (OTHER, HOME, 2))
+        annotations = cluster['configmaps'][AUTHORITY]['metadata']['annotations']
+        self.assertFalse(set(rotation.HOME_ANNOTATIONS) & set(annotations), 'the marker is removed')
+        live = json.loads(cluster['configmaps'][AUTHORITY]['data']['policy.json'])
+        self.assertIs(live['freeze'], False)
+        self.assertIs(cluster['release']['runtime']['intakePaused'], False)
+        if self.external_review:
+            self.assertEqual(cluster['release']['merge']['externalReviewJSON'], self.external_review)
+        self.assertEqual(rotation.read_state(self.state / rotation.HOME),
+                         {'version': rotation.HOME_VERSION_V2, 'repository': OTHER, 'epoch': 2,
+                          'headDigest': head['digest']})
+        self.assertEqual([plan['state'] for plan in cluster['database']['home']['plans']], ['done'])
+        self.assertIsNone(rotation.read_intent(self.state))
+
+    def closed_records(self):
+        directory = self.state / set_home.CLOSED
+        return sorted(path.name for path in directory.glob('*.json')) if directory.is_dir() else []
+
+
+def rotation_fake_kind(kind):
+    return {'CronJob': 'cronjob', 'ConfigMap': 'configmap', 'Task': 'task', 'Pipeline': 'pipeline',
+            'NetworkPolicy': 'networkpolicy', 'ServiceAccount': 'serviceaccount', 'Role': 'role',
+            'RoleBinding': 'rolebinding'}[kind]
+
+
+PARKED_BACKUP = {}
+
+
+class SetHomeHappyPathTests(SetHomeHarness):
+    with_intake = True
+
+    def test_the_home_moves_with_every_hold_released_in_order(self):
+        order = []
+        original = rotation.apply_values
+
+        def recorded(adapter, values):
+            policy = json.loads(values['authority']['policyJSON'])
+            order.append(('apply', policy.get('freeze'), bool((values.get('merge') or {}).get('externalReviewJSON')),
+                          values['runtime'].get('intakePaused')))
+            return original(adapter, values)
+        planned = self.planned_home()['plan']
+        self.assertEqual((planned['sourceHome'], planned['target'], planned['head']['epoch']), (HOME, OTHER, 1))
+        self.assertIn('ai-sdlc-eval-', planned['revokes'])
+        with patch.object(rotation, 'apply_values', recorded):
+            result = self.homed()
+        self.assert_home_set(result)
+        # Unfreeze first, then the external review policy, then intake (I2).
+        self.assertEqual(order, [('apply', False, False, True), ('apply', False, True, True),
+                                 ('apply', False, True, False)])
+        # C5: the CronJob stays suspended; the output names B's Secrets.
+        cronjob = self.cluster()['namespaces'][INTAKE_NS]['cronjob'][set_home.INTAKE_CRONJOB]
+        self.assertIs(cronjob['spec']['suspend'], True)
+        history = rotation.read_state(self.state / rotation.HISTORY / (result['planDigest'] + '.json'))
+        self.assertEqual(rotation.record_kind(history), 'set-home')
+        self.assertTrue(history['intakeJournal'])
+        # H10/H15: the new home is built-in; HOME and its evaluation class are not.
+        self.assertEqual(rotation.home_of(self.adapter(), OTHER), OTHER)
+        self.assertFalse(rotation.built_in(HOME, OTHER), 'the old home leaves the built-in class')
+        self.assertTrue(rotation.built_in(TARGET, OTHER), 'an evaluation repository of the new home\'s owner')
+        self.assertTrue(home_chain.scoped_intake(self.state, OTHER))
+
+    def test_a_second_run_is_already_home(self):
+        self.homed()
+        with self.assertRaisesRegex(rotation.Refused, '^already-home'):
+            self.planned_home()
+
+    def test_h9_the_old_home_binding_moves_aside(self):
+        rotation.write_state(rotation.binding_path(self.state, HOME), {'version': 'x'})
+        self.homed()
+        self.assertFalse(rotation.binding_path(self.state, HOME).exists())
+        self.assertTrue((self.state / rotation.BINDINGS / 'epoch-1' / rotation.binding_path(self.state, HOME).name).exists())
+
+
+class SetHomeRefusalTests(SetHomeHarness):
+
+    def test_no_chain(self):
+        self.update(lambda c: c['database'].pop('home'))
+        (self.state / rotation.HOME).unlink()
+        self.assert_home_refused('^no-chain')
+
+    def test_already_home(self):
+        self.seed_chain(OTHER)
+        self.assert_home_refused('^already-home')
+
+    def test_evaluation_home(self):
+        with patch.object(rotation, 'evaluation', lambda target: target == OTHER):
+            self.assert_home_refused('^evaluation-home')
+
+    def test_not_allowed(self):
+        self.record(base.allowlist_document())
+        self.assert_home_refused('^not-allowed')
+
+    def test_manifest_pin(self):
+        self.allow_other('a' * 64)
+        self.assert_home_refused('^manifest-pin')
+        self.allow_other()
+        self.planned_home()
+
+    def test_configuration_repository(self):
+        self.config = local_home(repository=HOME, projectManifest=str(self.other_manifest))
+        self.assert_home_refused('^configuration-repository')
+
+    def test_home_work_and_its_twin(self):
+        self.update(lambda c: c['database']['busy'].update({HOME: {'executions': 1}}))
+        self.assert_home_refused('^home-work')
+        # --end-home-work without HOME's recorded binding cannot end it.
+        self.assert_home_refused('^home-work.*no recorded home binding', end_home_work=True)
+        self.update(lambda c: c['database']['busy'].pop(HOME))
+        self.planned_home()
+
+    def test_vulnerability_intake_installed(self):
+        self.update(lambda c: c.setdefault('namespaces', {}).setdefault(INTAKE_NS, {}).setdefault('cronjob', {}).update(
+            {set_home.INTAKE_CRONJOB: {'metadata': {'name': set_home.INTAKE_CRONJOB}}}))
+        self.assert_home_refused('^vulnerability-intake-installed')
+
+    def test_home_cache_disagrees_and_rolled_back(self):
+        good = rotation.read_state(self.state / rotation.HOME)
+        rotation.write_state(self.state / rotation.HOME, dict(good, repository=TARGET))
+        self.assert_home_refused('^home-cache-disagrees')
+        rotation.write_state(self.state / rotation.HOME, dict(good, epoch=3))
+        self.assert_home_refused('^home-rolled-back')
+        rotation.write_state(self.state / rotation.HOME, good)
+        self.planned_home()
+
+    def test_reference_installation(self):
+        import project_install
+        with patch.object(project_install, 'REFERENCES', frozenset({HOME})):
+            self.assert_home_refused('^reference-installation')
+
+    def test_not_bound_and_markers(self):
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.CONNECT_PLAN_ANNOTATION: 'c' * 64, rotation.CONNECT_TARGET_ANNOTATION: OTHER}))
+        self.assert_home_refused('^not-bound')
+        self.update(lambda c: [c['configmaps'][AUTHORITY]['metadata']['annotations'].pop(k)
+                               for k in (rotation.CONNECT_PLAN_ANNOTATION, rotation.CONNECT_TARGET_ANNOTATION)])
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.HOME_PLAN_ANNOTATION: 'e' * 64, rotation.HOME_TARGET_ANNOTATION: OTHER}))
+        self.assert_home_refused('^home-plan-active')
+
+    def test_connect_plan_active(self):
+        self.update(lambda c: c['database'].setdefault('connectPlans', []).append({'planDigest': 'c' * 64, 'state': 'active',
+                                                                    'source': OTHER, 'target': OTHER}))
+        self.assert_home_refused('^connect-plan-active')
+
+    def test_not_served(self):
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.SERVED_ANNOTATION: TARGET}))
+        self.assert_home_refused('^not-served')
+
+
+class SetHomeBarrierTests(SetHomeHarness):
+    """V1: a change injected between the layer check and the barrier's own
+    read refuses before the phase's effect; each with its no-change twin."""
+
+    def test_a_head_moved_before_the_record_refuses_home_changed(self):
+        token = self.planned_home()['confirm']
+
+        def move():
+            moved = dict(genesis(HOME), epoch=2, kind='set-home', planDigest='9' * 64,
+                         previousDigest=self.genesis['digest'], repository=TARGET)
+            moved['digest'] = home_digest(moved)
+            self.update(lambda c: c['database']['home']['revisions'].append(moved))
+        self.hooks['upgraded'] = move
+        with self.assertRaisesRegex(rotation.Refused, '^home-changed'):
+            self.run_set_home(confirm=token)
+        self.assertEqual(self.head()['repository'], TARGET, 'nothing recorded over the moved head')
+
+    def test_an_aborted_token_refuses_the_installer_run(self):
+        token = self.planned_home()['confirm']
+        self.hooks['identities'] = lambda: None
+
+        def abort():
+            self.update(lambda c: [plan.update(state='aborted') for plan in c['database']['home']['plans']])
+        self.hooks['release'] = abort
+        with self.assertRaisesRegex(rotation.Refused, 'plan-aborted'):
+            self.run_set_home(confirm=token)
+        self.assertEqual(self.head()['epoch'], 1)
+
+    def test_n4_credentials_moved_refuses(self):
+        token = self.interrupted_home('mark', after=True)
+
+        def rescope(cluster):
+            secret = cluster['secrets']['ai-sdlc-github-client']
+            document = json.loads(base.base64.b64decode(secret['data']['credential.json']).decode())
+            secret['data']['credential.json'] = base.b64(json.dumps(dict(document, repository=HOME), sort_keys=True))
+        self.update(rescope)
+        with self.assertRaisesRegex(rotation.Refused, '^credentials-moved'):
+            self.run_set_home(confirm=token, resume=True)
+
+    def test_the_marker_taken_over_refuses(self):
+        token = self.interrupted_home('mark', after=True)
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.HOME_PLAN_ANNOTATION: 'e' * 64}))
+        with self.assertRaisesRegex(rotation.Refused, 'marker-changed'):
+            self.run_set_home(confirm=token, resume=True)
+
+
+class SetHomeResumeTests(SetHomeHarness):
+    with_intake = True
+
+    def test_a_crash_at_each_phase_resumes_to_the_same_end_state(self):
+        for phase in set_home.PHASES:
+            for after in (False, True):
+                with self.subTest(phase=phase, after=after):
+                    self.setUp()
+                    token = self.interrupted_home(phase, after=after)
+                    result = self.run_set_home(confirm=token, resume=True)
+                    self.assert_home_set(result)
+
+    def test_a_crash_between_the_intake_batches_is_rolled_back_by_label(self):
+        token = self.planned_home()['confirm']
+
+        def crash():
+            raise Crash('between batches')
+        self.hooks['between-batches'] = crash
+        with self.assertRaises(Crash):
+            self.run_set_home(confirm=token)
+        self.hooks.pop('between-batches')
+        self.closing_home('rollback', token)
+        self.assertFalse(self.cluster().get('namespaces', {}).get(INTAKE_NS, {}).get('cronjob'))
+
+
+class SetHomeExitTests(SetHomeHarness):
+    """Every exit writes exactly one terminal state (I5); a second
+    invocation is a no-op refusal."""
+    with_intake = True
+
+    def test_abandon_before_and_after_mark(self):
+        for phase in ('validate', 'snapshot', 'mark'):
+            with self.subTest(phase=phase):
+                self.setUp()
+                token = self.interrupted_home(phase, after=True)
+                result = self.closing_home('abandon', token)
+                self.assertTrue(result['abandoned'])
+                self.assertEqual(len(self.closed_records()), 1)
+                plans = self.cluster()['database']['home']['plans']
+                self.assertTrue(all(plan['state'] == 'aborted' for plan in plans))
+                self.assertFalse(set(rotation.HOME_ANNOTATIONS)
+                                 & set(self.cluster()['configmaps'][AUTHORITY]['metadata']['annotations']))
+                with self.assertRaisesRegex(rotation.Refused, 'No interrupted repository set-home'):
+                    self.closing_home('abandon', token)
+                self.assertEqual(len(self.closed_records()), 1)
+
+    def test_c1_abandon_is_refused_after_end_home_work(self):
+        rotation.write_state(rotation.binding_path(self.state, HOME), self.home_binding_document())
+        # Queued generations: the old home's disconnect stops them.
+        self.update(lambda c: c['database']['busy'].update({HOME: {'outbox': 1}}))
+        with patch.object(rotation, 'home_binding', self.fake_home_binding):
+            token = self.interrupted_home('end-home-work', after=True, end_home_work=True)
+            before = self.cluster()
+            with self.assertRaisesRegex(rotation.Refused, '^use-rollback'):
+                self.closing_home('abandon', token)
+            self.assertEqual(self.cluster()['database']['home'], before['database']['home'], 'nothing written')
+            result = self.closing_home('rollback', token)
+        self.assertTrue(result['rolledBack'])
+        record = rotation.read_state(self.state / set_home.CLOSED / self.closed_records()[0])
+        self.assertEqual(record['rolledBack']['homeWorkEnded']['repository'], HOME)
+        self.assertEqual(len(self.closed_records()), 1)
+
+    def home_binding_document(self):
+        return {'version': rotation.BINDING_VERSION, 'repository': HOME}
+
+    def fake_home_binding(self, adapter, home, uid, running=False):
+        live = base.policy(HOME)
+        return None, {'authority': {'policyJSON': json.dumps(live, sort_keys=True), 'projectSHA256': live['projectSHA256']},
+                      'intake': {'configJSON': base.intake_config(HOME)}}, None
+
+    def test_rollback_after_the_upgrade_returns_the_snapshot_and_deletes_the_journaled_objects(self):
+        before = self.cluster()['release']
+        token = self.interrupted_home('upgrade', after=True)
+        self.assertTrue(self.cluster()['namespaces'][INTAKE_NS]['cronjob'])
+        result = self.closing_home('rollback', token)
+        self.assertTrue(result['rolledBack'])
+        after = self.cluster()
+        self.assertEqual(after['release'], before, 'I4: exactly the snapshot values')
+        self.assertFalse(any(after.get('namespaces', {}).get(INTAKE_NS, {}).values()), 'I4: no journaled object left')
+        self.assertNotIn(INTAKE_NS, after.get('namespaceObjects', {}), 'the namespace this run created')
+        self.assertEqual(self.head()['epoch'], 1)
+        self.assertEqual([plan['state'] for plan in after['database']['home']['plans']], ['aborted'])
+        self.assertEqual(len(self.closed_records()), 1)
+        # Every delete carried the UID precondition (the fake refuses another UID).
+        self.assertTrue(after['deletes'])
+
+    def test_c5_rollback_keeps_a_namespace_this_run_did_not_create(self):
+        self.update(lambda c: c.setdefault('namespaceObjects', {}).update(
+            {INTAKE_NS: {'metadata': {'name': INTAKE_NS, 'uid': 'pre-existing'}}}))
+        token = self.interrupted_home('upgrade', after=True)
+        self.closing_home('rollback', token)
+        self.assertIn(INTAKE_NS, self.cluster()['namespaceObjects'])
+
+    def test_c5_a_journaled_object_replaced_by_another_uid_is_never_deleted(self):
+        token = self.interrupted_home('upgrade', after=True)
+        self.update(lambda c: c['namespaces'][INTAKE_NS]['cronjob'][set_home.INTAKE_CRONJOB]['metadata'].update(
+            uid='someone-else', labels={}))
+        with self.assertRaisesRegex(rotation.Refused, 'UID precondition'):
+            self.closing_home('rollback', token)
+        self.assertIn(set_home.INTAKE_CRONJOB, self.cluster()['namespaces'][INTAKE_NS]['cronjob'])
+
+    def test_rollback_is_refused_after_the_record(self):
+        token = self.interrupted_home('record', after=True)
+        with self.assertRaisesRegex(rotation.Refused, 'plan-done'):
+            self.closing_home('rollback', token)
+        self.assert_home_set(self.run_set_home(confirm=token, resume=True))
+
+    def test_recover_finishes_a_recorded_set_home_whose_intent_is_lost(self):
+        token = self.interrupted_home('record', after=True)
+        (self.state / rotation.INTENT).unlink()
+        with self.assertRaisesRegex(rotation.Refused, 'home-cache-disagrees.*--recover'):
+            self.planned_home()
+        result = self.closing_home('recover', token)
+        self.assertTrue(result['recovered'])
+        self.assertEqual(rotation.read_state(self.state / rotation.HOME)['epoch'], 2)
+        self.assertFalse(set(rotation.HOME_ANNOTATIONS)
+                         & set(self.cluster()['configmaps'][AUTHORITY]['metadata']['annotations']))
+        self.assertEqual(len(self.closed_records()), 1)
+        with self.assertRaisesRegex(rotation.Refused, 'plan-'):
+            self.closing_home('recover', 'f' * 64)
+
+    def test_recover_refuses_an_active_plan(self):
+        token = self.interrupted_home('upgrade', after=True)
+        (self.state / rotation.INTENT).unlink()
+        with self.assertRaisesRegex(rotation.Refused, 'plan-active'):
+            self.closing_home('recover', token)
+
+
+class SetHomeClearMarkerTests(SetHomeHarness):
+    """--clear-marker: the C2 order (watch, content, deletions, abort,
+    marker), the N1 reference (the token's connection row), N2/N2a."""
+    with_intake = True
+
+    def lost_after_upgrade(self):
+        token = self.interrupted_home('upgrade', after=True)
+        (self.state / rotation.INTENT).unlink()
+        return token
+
+    def helm_rollback(self):
+        """helm rollback to the revision before the set-home's upgrades
+        (--rollback-candidates lists it binding)."""
+        candidates = set_home.rollback_candidates(self.adapter())
+        revision = [item for item in candidates['candidates'] if item['binds']][-1]['revision']
+        values = connection.revision_values(self.adapter(), revision)
+        rotation.apply_values(self.adapter(), values)
+        return candidates
+
+    def test_n2_a_lost_intent_after_the_upgrade_clears_after_helm_rollback(self):
+        token = self.lost_after_upgrade()
+        candidates = self.helm_rollback()
+        self.assertEqual(sorted(candidates['labelledKinds']), sorted(k for _, k in set_home.intake_kinds(OTHER)))
+        result = self.closing_home('clear_marker', token)
+        self.assertTrue(result['markerCleared'])
+        cluster = self.cluster()
+        self.assertEqual([plan['state'] for plan in cluster['database']['home']['plans']], ['aborted'])
+        self.assertFalse(any(cluster.get('namespaces', {}).get(INTAKE_NS, {}).values()))
+        self.assertNotIn(INTAKE_NS, cluster.get('namespaceObjects', {}))
+        self.assertFalse(set(rotation.HOME_ANNOTATIONS) & set(cluster['configmaps'][AUTHORITY]['metadata']['annotations']))
+        self.assertEqual(self.head()['epoch'], 1)
+        self.assertEqual(len(self.closed_records()), 1)
+
+    def test_n2_a_runtime_off_the_row_refuses_and_deletes_nothing(self):
+        # The held upgrade alone keeps B's served binding (freeze and the
+        # holds are not N1 content); a home-only value rendered is not.
+        token = self.lost_after_upgrade()
+        values = rotation.helm_values(self.adapter())
+        values.setdefault('merge', {})['externalReviewJSON'] = self.external_review
+        rotation.apply_values(self.adapter(), values)
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, '^runtime-not-parked'):
+            self.closing_home('clear_marker', token)
+        after = self.cluster()
+        self.assertEqual(after.get('namespaces'), before.get('namespaces'), 'nothing deleted')
+        self.assertEqual(after['database']['home']['plans'], before['database']['home']['plans'], 'C2: not aborted')
+        self.assertEqual(after['configmaps'][AUTHORITY]['metadata']['annotations'],
+                         before['configmaps'][AUTHORITY]['metadata']['annotations'], 'the marker stays')
+
+    def test_n1_each_content_check_names_its_mismatch(self):
+        token = self.lost_after_upgrade()
+        self.helm_rollback()
+        cases = {
+            'external review policy rendered': lambda v: v.setdefault('merge', {}).update(externalReviewJSON='{}'),
+            'delivery without the allowlist grant': lambda v: v.update(delivery={'enabled': True}),
+        }
+        for name, change in cases.items():
+            with self.subTest(check=name):
+                values = rotation.helm_values(self.adapter())
+                change(values)
+                rotation.apply_values(self.adapter(), values)
+                with self.assertRaisesRegex(rotation.Refused, '^runtime-not-parked.*' + name):
+                    self.closing_home('clear_marker', token)
+                self.helm_rollback()
+        with patch.object(connection, 'binding_digests', lambda adapter, p, i: {'revision': 'a' * 64,
+                                                                                'intakeDigest': 'b' * 64}):
+            with self.assertRaisesRegex(rotation.Refused, 'policy revision; intake digest'):
+                self.closing_home('clear_marker', token)
+        self.update(lambda c: c['configmaps'][AUTHORITY]['data'].update({'policy.json': json.dumps(
+            dict(json.loads(c['configmaps'][AUTHORITY]['data']['policy.json']), projectSHA256='0' * 64), sort_keys=True)}))
+        with self.assertRaisesRegex(rotation.Refused, 'project digest'):
+            self.closing_home('clear_marker', token)
+
+    def test_the_watch_counts_from_the_last_observed_change(self):
+        token = self.lost_after_upgrade()
+        self.helm_rollback()
+        ticks = []
+
+        def sleep(seconds):
+            self.advance(seconds)
+            ticks.append(seconds)
+            if len(ticks) == 1:
+                # A heartbeat lands during the watch: refused, no early clear.
+                self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+                    {rotation.HOME_HEARTBEAT_ANNOTATION: '999'}))
+        with self.assertRaisesRegex(rotation.Refused, '^home-live'):
+            self.closing_home('clear_marker', token, sleep=sleep)
+        self.assertEqual([plan['state'] for plan in self.cluster()['database']['home']['plans']], ['active'])
+
+    def test_n2_a_foreign_object_without_the_label_is_never_deleted(self):
+        token = self.lost_after_upgrade()
+        self.helm_rollback()
+        self.update(lambda c: c['namespaces'][INTAKE_NS].setdefault('configmap', {}).update(
+            {'operator-notes': {'metadata': {'name': 'operator-notes', 'uid': 'foreign'}}}))
+        self.closing_home('clear_marker', token)
+        self.assertIn('operator-notes', self.cluster()['namespaces'][INTAKE_NS]['configmap'])
+
+
+class N4Tests(SetHomeHarness):
+    """rotate, disconnect and allowlist --remove refuse while a set-home
+    holds the installation; each with its twin once it is done."""
+
+    def test_rotate_disconnect_and_allowlist_remove_refuse_while_marked(self):
+        third = 'os-santiago/third-repository'
+        self.record(base.allowlist_document(base.allowlist_entry(OTHER, self.other_sha()),
+                                            base.allowlist_entry(third, 'b' * 64)))
+        token = self.interrupted_home('mark', after=True)
+        # The local intent alone refuses every other local operation; move
+        # it aside so the cluster marker and the token are what refuse.
+        intent_path = self.state / rotation.INTENT
+        saved = intent_path.read_bytes()
+        intent_path.unlink()
+        self.config = local_home()
+        commands = {
+            'rotate': lambda: rotation.rotate(self.adapter(), TARGET, self.manifest, show_plan=True),
+            'disconnect': lambda: disconnection.disconnect(self.adapter(), show_plan=True, end_home_work=True,
+                                                           context=self.context),
+            'allowlist --remove': lambda: allowlist_command.plan(self.adapter(), 'remove', third, reason='r'),
+        }
+        for name, command in commands.items():
+            with self.subTest(command=name), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(rotation.Refused, 'home-plan-active'):
+                    command()
+        # The token alone (marker gone) refuses too.
+        self.update(lambda c: [c['configmaps'][AUTHORITY]['metadata']['annotations'].pop(k, None)
+                               for k in rotation.HOME_ANNOTATIONS])
+        with self.assertRaisesRegex(rotation.Refused, 'home-plan-active'):
+            home_chain.refuse_home_plan(self.adapter())
+        # Twin: once the set-home is done, no refusal.
+        intent_path.write_bytes(saved)
+        os.chmod(intent_path, 0o600)
+        self.config = local_home(repository=OTHER, projectManifest=str(self.other_manifest))
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.HOME_PLAN_ANNOTATION: token, rotation.HOME_TARGET_ANNOTATION: OTHER}))
+        self.run_set_home(confirm=token, resume=True)
+        home_chain.refuse_home_plan(self.adapter())
+
+    def test_a_marker_appearing_mid_rotation_refuses_its_next_pass(self):
+        ran = []
+
+        def validate(adapter, intent, context):
+            ran.append('validate')
+            # A set-home marks the installation while this rotation runs.
+            self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+                {rotation.HOME_PLAN_ANNOTATION: 'e' * 64, rotation.HOME_TARGET_ANNOTATION: OTHER}))
+            return {}
+        intent = {'planDigest': 'a' * 64, 'phase': 'validate', 'completed': {},
+                  'plan': {'phases': list(rotation.PHASES), 'target': TARGET, 'home': HOME,
+                           'source': {'repository': OTHER}}}
+        phases = {phase: (lambda *a, phase=phase: ran.append(phase) or {}) for phase in rotation.PHASES}
+        phases['validate'] = validate
+        with patch.dict(rotation.PHASE_FUNCTIONS, phases), patch.object(rotation, 'save', lambda *a: None), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(rotation.Refused, 'home-plan-active'):
+            rotation.execute(self.adapter(), intent)
+        self.assertEqual(ran, ['validate'], 'the next pass refuses before its phase')
+        # Twin: without the marker the next phase runs.
+        self.update(lambda c: [c['configmaps'][AUTHORITY]['metadata']['annotations'].pop(k)
+                               for k in (rotation.HOME_PLAN_ANNOTATION, rotation.HOME_TARGET_ANNOTATION)])
+        ran.clear()
+        intent['phase'] = 'validate'
+        phases['validate'] = lambda *a: ran.append('validate') or {}
+        with patch.dict(rotation.PHASE_FUNCTIONS, phases), patch.object(rotation, 'save', lambda *a: None), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(Exception):
+            rotation.execute(self.adapter(), intent)
+        self.assertGreater(len(ran), 1)
+
+
+class SuffixMapTests(unittest.TestCase):
+    """N5: every store suffix of the home and connect commands is a named
+    reason, never the generic refusal."""
+
+    def test_each_suffix_is_read(self):
+        for operation, suffixes in (('inspect-repository-home', rotation.HOME_SUFFIXES),
+                                    ('register-connect-plan', rotation.CONNECT_SUFFIXES)):
+            for suffix in suffixes:
+                with self.subTest(operation=operation, suffix=suffix):
+                    result = SimpleNamespace(returncode=1, stderr='2026/12/27 x denied: ' + suffix + '\n', stdout='')
+                    adapter = SimpleNamespace(helm=['helm'], provider='podman', run=None)
+                    with patch.object(rotation, 'helm_values', return_value={
+                            'image': {'repository': 'quay.io/os-santiago/ai-sdlc'},
+                            'migrator': {'digest': 'sha256:' + 'e' * 64}}), \
+                            patch.object(rotation.subprocess, 'run', return_value=result), \
+                            self.assertRaises(rotation.MigratorRefusal) as caught:
+                        rotation.migrator(adapter, operation, {'databaseURL': 'postgresql://u@127.0.0.1:1/d'})
+                    self.assertEqual(caught.exception.suffix, suffix)
+        self.assertIn('home-plan-active', rotation.CONNECT_SUFFIXES)
+        self.assertIn('connect-plan-active', rotation.HOME_SUFFIXES)
+
+
+# --- the vulnerability intake -------------------------------------------------------
+
+class IntakeTests(unittest.TestCase):
+
+    def test_n3_scoped_names_for_a_non_genesis_home_and_genesis_names_unchanged(self):
+        names = intake_install.scoped_secret_names(OTHER)
+        self.assertEqual(sorted(names), sorted(intake_install.SECRET_NAMES))
+        for base_name, scoped in names.items():
+            self.assertRegex(scoped, '^' + re.escape(base_name) + '-[0-9a-f]{16}$')
+            self.assertLessEqual(len(scoped), 63)
+        self.assertEqual(names, intake_install.scoped_secret_names(OTHER.upper().replace('/', '/')),
+                         'case-insensitive')
+        self.assertNotEqual(names, intake_install.scoped_secret_names(HOME))
+        text = intake_install.render(OTHER, intake_login='bot', api_endpoints=('10.0.0.1:6443',))
+        items = [json.loads(chunk) if chunk.strip().startswith('{') else None for chunk in text.split('---\n')]
+        self.assertTrue(items)
+        # The genesis render references the fixed names (unchanged).
+        for name in intake_install.OPERATOR_SECRETS:
+            self.assertIn('secretName: ' + name + '\n', text)
+        document = {'spec': {'volumes': [{'secret': {'secretName': 'vulnerability-intake-issues'}},
+                                         {'secret': {'secretName': 'unrelated'}}]}}
+        self.assertEqual(intake_install.scope_secrets(document, names), 1)
+        self.assertEqual(document['spec']['volumes'][0]['secret']['secretName'], names['vulnerability-intake-issues'])
+        self.assertEqual(document['spec']['volumes'][1]['secret']['secretName'], 'unrelated')
+
+    def test_n2a_the_listing_kinds_are_exactly_the_rendered_kinds(self):
+        text = intake_install.render(OTHER, intake_login='bot', api_endpoints=('10.0.0.1:6443',))
+        rendered = sorted({(json.loads(c)['apiVersion'], json.loads(c)['kind']) if c.strip().startswith('{') else
+                           (re.search(r'^apiVersion: *(\S+)$', c, re.M).group(1), re.search(r'^kind: *(\S+)$', c, re.M).group(1))
+                           for c in re.split(r'^---\s*$', text, flags=re.M) if c.strip()})
+        self.assertEqual(set_home.intake_kinds(OTHER), rendered)
+        self.assertIn(('batch/v1', 'CronJob'), rendered)
+        self.assertTrue({kind for _, kind in rendered} <= set(intake_install.PLURALS))
+
+    def test_the_result_names_the_scoped_secrets_to_create(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            names = intake_install.scoped_secret_names(OTHER)
+            intent = {'planDigest': 'a' * 64, 'completed': {'verify': {'epoch': 2, 'headDigest': 'b' * 64}},
+                      'plan': {'target': OTHER, 'sourceHome': HOME, 'clusterUID': UID,
+                               'intake': {'secrets': names}}}
+            rotation.write_state(state / rotation.INTENT, intent)
+            result = set_home.finish(SimpleNamespace(state=state), intent)
+        for name in names.values():
+            self.assertIn(name, result['intake']['next'])
+        self.assertIn(set_home.INTAKE_CRONJOB, result['intake']['next'])
+
+    def test_n3_the_installer_grants_itself_no_secret_verb_in_the_intake_namespace(self):
+        import openshift_installer_identity as identity
+        rules = identity.LOCAL_RULES.get(identity.VULNERABILITY_INTAKE_NAMESPACE, ())
+        self.assertFalse([rule for rule in rules if 'secrets' in rule[1]])
+
+    def test_the_hold_suspends_labels_and_journals_only_created_objects(self):
+        text = intake_install.render(OTHER, intake_login='bot', api_endpoints=('10.0.0.1:6443',))
+        kinds = intake_install.stream_kinds(text)
+        existing = {('ConfigMap', 'vulnerability-intake-code')}
+        live = {}
+        applied = []
+
+        def run(argv, **kwargs):
+            words = list(argv)
+            if words[1:3] == ['create', '--dry-run=client']:
+                items = []
+                for api_version, kind in kinds:
+                    name = {'Namespace': INTAKE_NS, 'CronJob': 'vulnerability-intake'}.get(kind, kind.lower())
+                    item = {'apiVersion': api_version, 'kind': kind, 'metadata': {'name': name}}
+                    if kind != 'Namespace':
+                        item['metadata']['namespace'] = INTAKE_NS
+                    if kind == 'CronJob':
+                        item['spec'] = {'suspend': True, 'jobTemplate': {'secretName': 'vulnerability-intake-issues'}}
+                    items.append(item)
+                items.append({'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': 'vulnerability-intake-code',
+                                                                                    'namespace': INTAKE_NS}})
+                return SimpleNamespace(stdout=json.dumps({'kind': 'List', 'items': items}), returncode=0)
+            if words[1] == 'get':
+                name = words[3]
+                kind = next((k for _, k in kinds if words[2].split('.')[0] in (intake_install.PLURALS[k], 'cronjob')), None)
+                if (kind, name) in existing or (kind, name) in live:
+                    return SimpleNamespace(stdout=json.dumps({'metadata': {'name': name, 'uid': 'uid-' + name}}),
+                                           returncode=0)
+                return SimpleNamespace(stdout='', returncode=0)
+            if words[1] == 'apply':
+                batch = json.loads(kwargs['input'])['items']
+                applied.append(batch)
+                for item in batch:
+                    live[(item['kind'], item['metadata']['name'])] = item
+                return SimpleNamespace(stdout='', returncode=0)
+            raise AssertionError(words)
+        journal = []
+        with patch('tekton_ci_install.require_ownership'):
+            report = intake_install.install(run, ['kubectl'], UID, OTHER, 'bot', endpoints=['10.0.0.1:6443'],
+                                            hold={'label': 'abcdef0123456789', 'journal': journal.append})
+        items = [item for batch in applied for item in batch]
+        cronjob = next(item for item in items if item['kind'] == 'CronJob')
+        self.assertIs(cronjob['spec']['suspend'], True)
+        self.assertEqual(cronjob['spec']['jobTemplate']['secretName'],
+                         intake_install.scoped_secret_names(OTHER)['vulnerability-intake-issues'])
+        code = next(item for item in items if item['metadata']['name'] == 'vulnerability-intake-code')
+        self.assertNotIn(intake_install.HOME_PLAN_LABEL, code['metadata'].get('labels', {}), 'pre-existing: not labelled')
+        self.assertEqual(len(journal), 2, 'the namespace batch, then the rest')
+        self.assertEqual([entry['kind'] for entry in journal[0]], ['Namespace'])
+        self.assertNotIn('vulnerability-intake-code', [entry['name'] for entry in journal[1]])
+        self.assertEqual(report['operatorSecrets'], [intake_install.scoped_secret_names(OTHER)[name]
+                                                     for name in intake_install.OPERATOR_SECRETS])
+
+
+if __name__ == '__main__':
+    unittest.main()

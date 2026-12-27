@@ -74,6 +74,9 @@ import project_install
 VERSION = 'ai-sdlc.repository-rotation/v1'
 BINDING_VERSION = 'ai-sdlc.repository-binding/v1'
 HOME_VERSION = 'ai-sdlc.repository-home/v1'
+# The local home cache once the database records the home (#1757 S8b,
+# install_repository_home): written only from the head read back.
+HOME_VERSION_V2 = 'ai-sdlc.repository-home/v2'
 PHASES = ('validate', 'snapshot', 'drain', 'credentials', 'identities', 'upgrade', 'disconnect', 'verify')
 # A rotation that leaves the home repository keeps it connected (the
 # installation returns to it); every other departing repository is
@@ -84,6 +87,8 @@ FROM_HOME_PHASES = tuple(phase for phase in PHASES if phase != 'disconnect')
 DISCONNECT_PHASES = ('validate', 'snapshot', 'drain', 'unbind-release', 'unbind-record', 'verify')
 # A repository connect's phases (#1757 S7, install_repository_connect).
 CONNECT_PHASES = ('validate', 'snapshot', 'mark', 'credentials', 'identities', 'upgrade', 'record', 'verify')
+# A repository set-home's phases (#1757 S8b, install_repository_set_home).
+SET_HOME_PHASES = ('validate', 'snapshot', 'mark', 'end-home-work', 'identities', 'upgrade', 'record', 'verify')
 DONE = 'done'
 NAMESPACE = 'ai-sdlc-runtime'
 RELEASE = 'ai-sdlc'
@@ -114,6 +119,15 @@ CONNECT_PLAN_ANNOTATION = 'ai-sdlc.io/connect-plan'
 CONNECT_TARGET_ANNOTATION = 'ai-sdlc.io/connect-target'
 CONNECT_HEARTBEAT_ANNOTATION = 'ai-sdlc.io/connect-heartbeat'
 CONNECT_ANNOTATIONS = (CONNECT_PLAN_ANNOTATION, CONNECT_TARGET_ANNOTATION, CONNECT_HEARTBEAT_ANNOTATION)
+# The cluster marker of a running repository set-home (#1757 S8b, design
+# v1.1 C4): its plan digest and target (the new home), and the heartbeat.
+HOME_PLAN_ANNOTATION = 'ai-sdlc.io/home-plan'
+HOME_TARGET_ANNOTATION = 'ai-sdlc.io/home-target'
+HOME_HEARTBEAT_ANNOTATION = 'ai-sdlc.io/home-heartbeat'
+HOME_ANNOTATIONS = (HOME_PLAN_ANNOTATION, HOME_TARGET_ANNOTATION, HOME_HEARTBEAT_ANNOTATION)
+# The reason class of a command refused while a set-home holds the
+# installation (design v1.2 N4).
+HOME_PLAN_ACTIVE = 'home-plan-active'
 STATUS_VERSION = 'ai-sdlc.repository-status/v1'
 # The operator allowlist (#1757): its migrator inspection and document.
 ALLOWLIST_INSPECTION_VERSION = 'ai-sdlc.repository-allowlist-inspection/v1'
@@ -238,15 +252,27 @@ def binding_name(value):
     return repository(value).replace('/', '__')
 
 
+# The evaluation suffix (#1817): the store's evaluation class
+# (store.evaluationRepository) caps it at 86 characters; this one starts
+# with a letter or digit, so every installer evaluation repository is one
+# for the store too (tested against the Go pattern).
+EVAL_SUFFIX = re.compile(r'[a-z0-9][a-z0-9_.-]{0,85}')
+
+
+def evaluation(target):
+    """Whether target (a strict lowercase OWNER/NAME) names an evaluation
+    repository: OWNER/ai-sdlc-eval-<suffix>, the suffix EVAL_SUFFIX."""
+    name = repository(target).split('/')[1]
+    return name.startswith(EVAL_PREFIX) and EVAL_SUFFIX.fullmatch(name[len(EVAL_PREFIX):]) is not None
+
+
 def built_in(target, home):
-    """The built-in default: the recorded home repository, or an evaluation
+    """The built-in default: the home repository (once recorded in the
+    database, its head: install_repository_home), or an evaluation
     repository of the home's owner (<owner>/ai-sdlc-eval-<suffix>). It is
-    not configurable: no input widens it."""
-    target, home = repository(target), repository(home)
-    owner, name = target.split('/')
-    suffix = name[len(EVAL_PREFIX):]
-    return target == home or (owner == home.split('/')[0] and name.startswith(EVAL_PREFIX)
-                              and re.fullmatch(r'[a-z0-9][a-z0-9_.-]*', suffix) is not None)
+    not configurable: no input widens it. Compared case-insensitively."""
+    target, home = repository(target.lower()), repository(home.lower())
+    return target == home or (target.split('/')[0] == home.split('/')[0] and evaluation(target))
 
 
 def allowlist_entry(allowlist, target):
@@ -355,8 +381,9 @@ def read_intent(state):
     if intent is not None:
         # The phase belongs to the intent's own operation (#1757 S6): a
         # disconnect phase in a rotation intent, or the reverse, is refused.
-        operation = 'disconnect' if disconnecting(intent) else 'connect' if connecting(intent) else 'rotation'
-        phases = DISCONNECT_PHASES if disconnecting(intent) else CONNECT_PHASES if connecting(intent) else PHASES
+        operation = operation_name(intent)
+        phases = (DISCONNECT_PHASES if disconnecting(intent) else CONNECT_PHASES if connecting(intent)
+                  else SET_HOME_PHASES if setting_home(intent) else PHASES)
         if intent.get('phase') not in phases + (DONE,):
             raise Refused('Invalid repository ' + operation + ' intent: phase ' + str(intent.get('phase'))[:40]
                           + ' is not one of its phases: ' + str(Path(state) / INTENT))
@@ -450,18 +477,43 @@ def live_binding(adapter, uid):
     return {'policyJSON': text, 'policy': policy, 'annotations': resource.get('metadata', {}).get('annotations', {})}
 
 
-def recorded_home(state):
+def home_record(state):
+    """The local home file, validated: v1 {version, repository} or v2
+    {version, repository, epoch, headDigest} (#1757 S8b), or None."""
     record = read_state(Path(state) / HOME)
     if record is None:
         return None
-    if not isinstance(record, dict) or set(record) != {'version', 'repository'} or record['version'] != HOME_VERSION:
+    valid = isinstance(record, dict) and (
+        (set(record) == {'version', 'repository'} and record.get('version') == HOME_VERSION)
+        or (set(record) == {'version', 'repository', 'epoch', 'headDigest'} and record.get('version') == HOME_VERSION_V2
+            and type(record.get('epoch')) is int and record['epoch'] >= 1 and DIGEST.fullmatch(str(record.get('headDigest')))))
+    if not valid or not isinstance(record.get('repository'), str):
         raise Refused('Invalid recorded home repository: ' + str(Path(state) / HOME))
-    return repository(record['repository'])
+    try:
+        repository(record['repository'].lower())
+    except Refused:
+        raise Refused('Invalid recorded home repository: ' + str(Path(state) / HOME)) from None
+    return record
+
+
+def recorded_home(state):
+    """The local home file's repository (lowercase), or None. Local state
+    only: a reader that decides by it goes through install_repository_home,
+    which compares it with the database's head (#1757 S8b)."""
+    record = home_record(state)
+    return None if record is None else record['repository'].lower()
 
 
 def home_of(adapter, live):
-    """The recorded home repository, or, before the first rotation, the
-    repository the installation serves when its configuration names it."""
+    """The home repository: the database's head once a home chain exists
+    (#1757 S8b, install_repository_home.resolve, which compares the local
+    cache with it); before, the recorded home repository, or, before the
+    first rotation, the repository the installation serves when its
+    configuration names it."""
+    import install_repository_home
+    resolved = install_repository_home.resolve(adapter)
+    if resolved.chain == install_repository_home.PRESENT:
+        return resolved.repository
     home = recorded_home(adapter.state)
     if home is not None:
         return home
@@ -602,6 +654,8 @@ def record_kind(record):
         return 'disconnect'
     if operation == 'connect' and connecting(record):
         return 'connect'
+    if operation == 'set-home' and setting_home(record):
+        return 'set-home'
     raise Refused('Unsupported repository operation in a rotation record: ' + str(operation)[:40])
 
 
@@ -787,6 +841,9 @@ def plan(adapter, target, manifest_path, park=False, timeout=repository_drain.DE
     refuse_unbound_cluster({'metadata': {'annotations': live['annotations']}})
     source = repository(live['policy']['repository'])
     home = home_of(adapter, source)
+    # Not while a set-home holds the installation (#1757 S8b, N4).
+    import install_repository_home
+    install_repository_home.refuse_home_plan(adapter, resource={'metadata': {'annotations': live['annotations']}})
     if restore:
         target = home
     elif target == home and source != home:
@@ -1053,11 +1110,10 @@ def phase_validate(adapter, intent, context):
     if reader is not None and reader != target:
         raise Refused('The source read credential Secret ' + SOURCE_READER + ' belongs to another repository')
     check_account(adapter, uid, target, plan_['source']['repository'])
-    recorded = recorded_home(adapter.state)
-    if recorded is None:
-        write_state(Path(adapter.state) / HOME, {'version': HOME_VERSION, 'repository': home})
-    elif recorded != home:
-        raise Refused('The recorded home repository changed since the plan')
+    # The home is still the planned one; the v1 record is written only while
+    # the database records no home, else only the v2 cache (#1757 S8b, H5).
+    import install_repository_home
+    install_repository_home.require_home(adapter, home)
     return validated_target(adapter, intent, manifest)
 
 
@@ -1173,7 +1229,7 @@ def migrator(adapter, operation, payload, container=None):
     killed client can be found by identity."""
     if operation not in ('inspect-repository-quiescence', 'record-repository-connection', 'disconnect-repository',
                          'inspect-repository-binding', 'inspect-repository-allowlist', 'record-repository-allowlist',
-                         'unbind-repository') + CONNECT_OPERATIONS + OFFLINE_OPERATIONS:
+                         'unbind-repository') + CONNECT_OPERATIONS + OFFLINE_OPERATIONS + HOME_OPERATIONS:
         raise Refused('Unsupported migrator operation')
     values = helm_values(adapter)
     image = str((values.get('image') or {}).get('repository', '')) + '@' + str((values.get('migrator') or {}).get('digest', ''))
@@ -1220,13 +1276,14 @@ def migrator(adapter, operation, payload, container=None):
             # Only the fixed suffix is read, never the rest of stderr.
             raise MigratorRefusal(next((suffix for suffix in ('not-frozen', 'not-bound', 'busy')
                                         if result.stderr.rstrip().endswith(': ' + suffix)), ''))
-        if operation in CONNECT_OPERATIONS + OFFLINE_OPERATIONS:
-            # The store's fixed refusal suffixes (#1757 S7a); only the class
-            # is read from stderr, never shown.
+        if operation in CONNECT_OPERATIONS + OFFLINE_OPERATIONS + HOME_OPERATIONS:
+            # The store's fixed refusal suffixes (#1757 S7a, S8a); only the
+            # class is read from stderr, never shown.
             ending = result.stderr.rstrip()
             if ending.endswith('unknown migrator operation'):
                 raise MigratorRefusal('unsupported')
-            raise MigratorRefusal(next((suffix for suffix in CONNECT_SUFFIXES if ending.endswith(': ' + suffix)), ''))
+            suffixes = HOME_SUFFIXES if operation in HOME_OPERATIONS else CONNECT_SUFFIXES
+            raise MigratorRefusal(next((suffix for suffix in suffixes if ending.endswith(': ' + suffix)), ''))
         # The allowlist commands' fixed refusal suffixes (#1757); only the
         # class is read from stderr, never shown.
         if operation in ('inspect-repository-allowlist', 'record-repository-allowlist'):
@@ -1256,7 +1313,15 @@ CONNECT_OPERATIONS = ('register-connect-plan', 'abort-connect-plan', 'inspect-co
                       'inspect-upgrade-migrations')
 OFFLINE_OPERATIONS = ('policy-revision', 'binding-digests', 'describe-migrations')
 CONNECT_SUFFIXES = ('not-unbound', 'other-active', 'plan-unknown', 'plan-aborted', 'plan-connected', 'plan-mismatch',
-                    'unbound-changed', 'binding', 'not-allowed', 'not-frozen-variant', 'revoked', 'maintenance-identity')
+                    'unbound-changed', 'binding', 'not-allowed', 'not-frozen-variant', 'revoked', 'maintenance-identity',
+                    HOME_PLAN_ACTIVE)
+# The home operations (#1757 S8a, migrator repository_home.go) and their
+# fixed refusal suffixes (homeRefusals), each a named reason (N5).
+HOME_OPERATIONS = ('inspect-repository-home', 'record-home-genesis', 'register-home-plan', 'abort-home-plan',
+                   'set-repository-home')
+HOME_SUFFIXES = ('chain-exists', 'home-unverified', 'no-chain', 'already-home', 'evaluation-home', 'not-served',
+                 'connect-plan-active', 'other-active', 'plan-unknown', 'plan-aborted', 'plan-done', 'plan-mismatch',
+                 'home-changed', 'not-allowed', 'revoked', 'home-work')
 
 
 def inspect_quiescence(adapter, repository_):
@@ -1644,6 +1709,15 @@ def granting_plan(state, args, rotation_):
     return None
 
 
+def current_epoch(records):
+    """The archived records since the newest finished set-home (#1757 S8b),
+    which moved the home: earlier records name the home they ran under."""
+    kinds = [record_kind(record) for record in records]
+    if 'set-home' not in kinds:
+        return records
+    return records[len(kinds) - 1 - kinds[::-1].index('set-home'):]
+
+
 def delivery_gate(state, args, rotation_=None, reader=None, uid=None, contents=None):
     """install.py local's delivery gate (#1757 S3): delivery for a repository
     other than the recorded home only under a kept allowlist grant, in a
@@ -1655,7 +1729,19 @@ def delivery_gate(state, args, rotation_=None, reader=None, uid=None, contents=N
     namespace."""
     if getattr(args, 'command', None) != 'local' or not getattr(args, 'delivery', False):
         return
+    if rotation_ is not None and getattr(rotation_, 'set_home', False):
+        # A set-home's run (#1757 S8b) installs its target as the home: the
+        # home-only options are the new home's (refuse_delivery_collisions
+        # checked the shared namespace at its plan).
+        return
     home = recorded_home(state)
+    if reader is not None:
+        # With the cluster: the database's head once a home chain exists,
+        # compared with the local cache (#1757 S8b, H2).
+        import install_repository_home
+        resolved = install_repository_home.resolve(reader)
+        if resolved.chain == install_repository_home.PRESENT:
+            home = resolved.repository
     if home is None:
         # Before the first rotation the served repository is the home; once
         # one ran, a missing home record is refused, never read as "home".
@@ -1663,7 +1749,7 @@ def delivery_gate(state, args, rotation_=None, reader=None, uid=None, contents=N
             raise AllowlistRefused(DELIVERY_NOT_GRANTED, 'The home repository record is missing although a rotation ran; '
                                    'delivery cannot be admitted until it is restored')
         return
-    if any(str(record['plan'].get('home', home)).lower() != home.lower() for record in archived(state)):
+    if any(str(record['plan'].get('home', home)).lower() != home.lower() for record in current_epoch(archived(state))):
         raise AllowlistRefused(DELIVERY_NOT_GRANTED, 'The home repository record is not the home the archived rotations '
                                'name; delivery cannot be admitted')
     if not getattr(args, 'repository', None) or repository(args.repository) == home:
@@ -1976,9 +2062,12 @@ def execute(adapter, intent, context=None):
         # repository's disconnect comes first.
         intent['phase'] = 'disconnect'
         save(adapter, intent)
+    import install_repository_home
     while intent['phase'] != DONE:
         phase = intent['phase']
         print('repository rotate: phase %d %s' % (phases.index(phase), phase), file=sys.stderr, flush=True)
+        # Every pass: not while a set-home holds the installation (N4).
+        install_repository_home.refuse_home_plan(adapter)
         if 'credentials' in intent['completed']:
             verify_credentials(adapter, intent)
         if phase in ('identities', 'upgrade'):
@@ -2178,7 +2267,11 @@ class Rotation:
         # A connect (#1757 S7) serves from unbound; its restore is a flag
         # (the parked binding, read live), not a rotation's recorded home.
         self.connect = connecting(intent)
-        self.restore = None if self.connect else plan_.get('restore')
+        # A set-home (#1757 S8b) keeps the repository and moves the home to
+        # it: its run holds every home-only component (design addendum 1,
+        # v1.1 C5) until the database records the new home.
+        self.set_home = setting_home(intent)
+        self.restore = None if self.connect or self.set_home else plan_.get('restore')
         self.reader = None
         # The allowlist entry the plan admitted the target by (#1757), with
         # the unfilled manifest digest it pins.
@@ -2215,7 +2308,7 @@ class Rotation:
         connect keeps the policy frozen through identities, upgrade and
         record whatever the profile asks; verify unfreezes it once the
         database records the connection. Otherwise requested."""
-        if self.connect and self.intent['phase'] in ('identities', 'upgrade', 'record'):
+        if (self.connect or self.set_home) and self.intent['phase'] in ('identities', 'upgrade', 'record'):
             return True
         return requested
 
@@ -2225,12 +2318,18 @@ class Rotation:
         (upgrade, from release), the cluster marker must still be this
         plan's and the database token still active. reader is install.py's
         migrator reader (state, run, kubectl, helm, provider, database). A
-        rotation's run has no barrier."""
-        if not self.connect:
+        rotation's run has no barrier. A set-home's run has the set-home's
+        (#1757 S8b): its marker, its token active, the head unchanged."""
+        if not self.connect and not self.set_home:
             return
         if reader is None:
-            raise Refused('The repository connect\'s installer run has no database reader for its barrier')
+            raise Refused('The repository ' + operation_name(self.intent) + '\'s installer run has no database reader for '
+                          'its barrier')
         self.reader = reader
+        if self.set_home:
+            import install_repository_set_home
+            install_repository_set_home.installer_barrier(reader, self.intent, phase)
+            return
         import install_repository_connect
         install_repository_connect.installer_barrier(reader, self.intent, phase)
 
@@ -2243,6 +2342,8 @@ class Rotation:
         policy = json.loads(policy_json)
         if policy.get('repository') != self.target:
             raise Refused('The configured identities do not serve the rotation target')
+        if self.set_home and policy.get('freeze') is not True:
+            raise Refused('The repository set-home\'s configured policy is not frozen; nothing was upgraded')
         if self.connect:
             if policy.get('freeze') is not True:
                 raise Refused('The repository connect\'s configured policy is not frozen; nothing was upgraded')
@@ -2257,12 +2358,53 @@ class Rotation:
         self.intent['phase'] = 'upgrade'
         write_state(self.state / INTENT, self.intent)
 
+    def hold_external_review(self, values):
+        """The external review hold (#1757 S8b, addendum 1, v1.1 decision 5):
+        the release manager's external review step has no freeze check, so
+        the set-home's run renders its policy file absent
+        (merge.externalReviewJSON unset, the documented disabled state; its
+        checksum restarts the release manager) and records the held value in
+        the intent; verify renders it again once the database records the
+        new home."""
+        merge = values.get('merge')
+        held = merge.pop('externalReviewJSON', None) if isinstance(merge, dict) else None
+        recorded = self.intent.setdefault('held', {})
+        if 'externalReviewJSON' in recorded and held is None:
+            # A resumed run: the value held before stays the one to restore.
+            held = recorded['externalReviewJSON']
+        recorded['externalReviewJSON'] = held
+        write_state(self.state / INTENT, self.intent)
+
+    def intake_hold(self):
+        """The vulnerability intake hold of a set-home's run (#1757 S8b, v1.1
+        C5, v1.2 N2), or None: the label value (the plan digest's first 16
+        characters) and the journal of the objects the run creates, each
+        recorded in the intent (kind, name, UID) before the next step, for
+        --rollback."""
+        if not self.set_home:
+            return None
+
+        def journal(entries):
+            recorded = self.intent.setdefault('intakeJournal', [])
+            for entry in entries:
+                if entry not in recorded:
+                    recorded.append(dict(entry))
+            write_state(self.state / INTENT, self.intent)
+        return {'label': self.intent['planDigest'][:16], 'journal': journal}
+
     def release(self, values):
         """The values the installer is about to upgrade the release with
         (intake paused). A restore accepts only the recorded home intake
         configuration and project manifest, byte for byte, so the project
         ConfigMap keeps its name and the intake its cursor."""
         values.setdefault('runtime', {})['intakePaused'] = True
+        if self.set_home:
+            if values['runtime'].get('unbound'):
+                raise Refused('The repository set-home\'s release values keep the runtime unbound; nothing was upgraded')
+            self.hold_external_review(values)
+            # The last barrier before the Helm upgrade (V1).
+            self.barrier(self.reader, 'upgrade')
+            return
         if self.connect:
             if values['runtime'].get('unbound'):
                 raise Refused('The repository connect\'s release values keep the runtime unbound; nothing was upgraded')
@@ -2340,13 +2482,21 @@ def connecting(intent):
             and intent['plan'].get('operation') == 'connect' and intent['plan'].get('connect') is True)
 
 
+def setting_home(intent):
+    """Whether intent is a repository set-home's (#1757 S8b): its plan
+    names the set-home operation and says setHome: true."""
+    return (isinstance(intent, dict) and isinstance(intent.get('plan'), dict)
+            and intent['plan'].get('operation') == 'set-home' and intent['plan'].get('setHome') is True)
+
+
 def operation_name(intent):
-    return 'disconnect' if disconnecting(intent) else 'connect' if connecting(intent) else 'rotation'
+    return ('disconnect' if disconnecting(intent) else 'connect' if connecting(intent)
+            else 'set-home' if setting_home(intent) else 'rotation')
 
 
 def resume_command(intent):
     return './install.sh repository ' + ('disconnect' if disconnecting(intent) else 'connect' if connecting(intent)
-                                         else 'rotate')
+                                         else 'set-home' if setting_home(intent) else 'rotate')
 
 
 # A connect's intent abandon accepts by its phases (install_repository_connect
@@ -2357,6 +2507,10 @@ CONNECT_ABANDONABLE = ('validate', 'snapshot', 'mark')
 
 def abandon_hint(intent):
     """For an intent abandon would accept (by its phases): the pointer."""
+    if setting_home(intent):
+        if intent['phase'] in CONNECT_ABANDONABLE and set(intent.get('completed', {})) <= set(EFFECT_FREE):
+            return '; or, since it changed no runtime yet, abandon it: --abandon --confirm ' + intent['planDigest']
+        return ''
     if connecting(intent):
         if intent['phase'] in CONNECT_ABANDONABLE and set(intent.get('completed', {})) <= set(EFFECT_FREE):
             return ('; or, since it changed no runtime or credential yet, abandon it: --abandon --confirm '
@@ -2499,6 +2653,46 @@ def connect_marker(resource):
     return plan_digest, target
 
 
+def home_marker(resource):
+    """The set-home marker an authority ConfigMap (kubectl JSON, or None)
+    carries: (plan digest, target), or None without one (#1757 S8b). A
+    partial or malformed marker refuses (it is never taken for no marker)."""
+    annotations = ((resource or {}).get('metadata') or {}).get('annotations') or {}
+    plan_digest, target = annotations.get(HOME_PLAN_ANNOTATION), annotations.get(HOME_TARGET_ANNOTATION)
+    if plan_digest is None and target is None:
+        return None
+    if not isinstance(plan_digest, str) or not DIGEST.fullmatch(plan_digest) or not isinstance(target, str) \
+            or not ALLOWLIST_REPOSITORY.fullmatch(target):
+        raise Refused('Invalid repository set-home marker (' + HOME_PLAN_ANNOTATION + ', ' + HOME_TARGET_ANNOTATION
+                      + ') on the authority ConfigMap')
+    return plan_digest, target
+
+
+def refuse_home_marker(resource, rotation=None):
+    """The set-home marker's gate (#1757 S8b, design v1.1 C4): while the
+    authority ConfigMap carries a home-plan marker, every installer run and
+    live writer is refused (home-plan-active), except the set-home's own
+    installer run: a set-home intent naming exactly that plan and target.
+    A set-home's run without its marker is refused too, so a local intent
+    alone (copied, hand-written, stale) admits nothing."""
+    marker = home_marker(resource)
+    intent = getattr(rotation, 'intent', rotation)
+    own = setting_home(intent) if isinstance(intent, dict) else False
+    if marker is None:
+        if own:
+            raise Refused('The repository set-home\'s installer run needs its cluster marker (' + HOME_PLAN_ANNOTATION + '='
+                          + intent['planDigest'][:16] + '...), which only ./install.sh repository set-home writes; nothing '
+                          'was changed')
+        return
+    if not own:
+        raise Refused(HOME_PLAN_ACTIVE + ': A repository set-home (plan ' + marker[0] + ', to ' + marker[1] + ') holds the '
+                      'authority ConfigMap: every other installer run and repository command is refused; finish it with '
+                      './install.sh repository set-home --resume or --recover, or clear it with --clear-marker')
+    if marker != (intent['planDigest'], intent['plan']['target']):
+        raise Refused('The cluster\'s repository set-home marker names another plan or target (plan ' + marker[0] + ', to '
+                      + marker[1] + '): this installer run is not that set-home\'s (marker-changed); nothing was changed')
+
+
 def refuse_unbound_cluster(resource, rotation=None):
     """The in-cluster layer of the unbound gate: the authority ConfigMap
     (kubectl JSON, or None before the first install) of an unbound
@@ -2509,6 +2703,14 @@ def refuse_unbound_cluster(resource, rotation=None):
     target, so a local intent alone (copied, hand-written, stale) admits
     nothing. A marker also refuses every run but its own connect's while the
     installation is bound (a connect between its last two steps)."""
+    # The set-home marker first (#1757 S8b, C4): it refuses every run but
+    # its own set-home's, and a set-home's run needs it.
+    refuse_home_marker(resource, rotation)
+    if setting_home(getattr(rotation, 'intent', rotation)):
+        if binding_state_annotation(resource) == 'unbound' or connect_marker(resource) is not None:
+            raise Refused('A repository set-home runs only on a bound installation without a connect marker; nothing '
+                          'was changed')
+        return
     marker = connect_marker(resource)
     connect = connect_rotation(rotation)
     if binding_state_annotation(resource) == 'unbound' and not connect:
@@ -2736,6 +2938,9 @@ def repository_status(adapter):
     if intake:
         report = inspect_binding(adapter, served, intake)
         result.update(connections=report['connections'], intakeCursor=report['cursor'], stranded=report['stranded'])
+    # The database's home record and the local cache's agreement (#1757 S8b).
+    import install_repository_home
+    result['homeRecord'] = install_repository_home.status(adapter)
     return result
 
 
@@ -2879,15 +3084,26 @@ USAGE = ('Usage: ./install.sh repository rotate --config LOCAL.json (--to OWNER/
          'connect --config LOCAL.json (--to OWNER/NAME --project-manifest FILE | --restore) [--plan | --confirm TOKEN '
          '[--resume]] [-- INSTALLER-ARGS], ./install.sh repository connect --config LOCAL.json (--abandon | --rollback | '
          '--recover | --clear-marker) --confirm TOKEN, ./install.sh repository connect --config LOCAL.json '
-         '--rollback-candidates, ./install.sh repository status --config '
+         '--rollback-candidates, ./install.sh repository home --config LOCAL.json --init --reason TEXT (--plan | --confirm '
+         'TOKEN), ./install.sh repository set-home --config LOCAL.json [--end-home-work] [--plan | --confirm TOKEN '
+         '[--resume]] [-- INSTALLER-ARGS], ./install.sh repository set-home --config LOCAL.json (--abandon | --rollback | '
+         '--recover | --clear-marker) --confirm TOKEN, ./install.sh repository status --config '
          'LOCAL.json, or ./install.sh repository allowlist --config LOCAL.json (--add OWNER/NAME --project-manifest FILE '
          '[--grant-delivery] | --remove OWNER/NAME) --reason TEXT (--plan | --confirm TOKEN) | --show')
 
 
 def main(argv=None):
     selected = list(sys.argv[1:] if argv is None else argv)
-    if not selected or selected[0] not in ('rotate', 'status', 'allowlist', 'disconnect', 'connect'):
+    if not selected or selected[0] not in ('rotate', 'status', 'allowlist', 'disconnect', 'connect', 'home', 'set-home'):
         raise ValueError(USAGE)
+    if selected[0] == 'home':
+        # The home chain's genesis (#1757 S8b): install_repository_home.
+        import install_repository_home
+        return install_repository_home.main(selected[1:])
+    if selected[0] == 'set-home':
+        # repository set-home (#1757 S8b): install_repository_set_home.
+        import install_repository_set_home
+        return install_repository_set_home.main(selected[1:])
     if selected[0] == 'connect':
         # repository connect (#1757 S7c): install_repository_connect.
         import install_repository_connect

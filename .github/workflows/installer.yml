@@ -17,11 +17,13 @@ jobs:
   #   2: test_install_repository_disconnect.py (about 270 s) and half the small modules
   #   3: test_install_delivery_grant.py (about 160 s), the model probe and hosted
   #      tests (about 120 s, plus their ordered rerun) and the other small modules
+  #   4: test_install_repository_connect.py (#1757 S7c)
+  #   5: test_install_repository_set_home.py (#1757 S8b)
   # A new test_install_*.py file must be added to one shard:
   # tools/check_discover_split.py (actionlint workflow) refuses a module that no
   # shard runs, or that two run, and checks the aggregate job below.
   installer-unit-1:
-    name: installer-unit (shard 1/4)
+    name: installer-unit (shard 1/5)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -43,7 +45,7 @@ jobs:
               output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
               output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
           PY
-      - name: Run the installer unit tests, shard 1/4
+      - name: Run the installer unit tests, shard 1/5
         timeout-minutes: 18
         env:
           # The installation-mode contract tests (test_install_modes_contract.py,
@@ -53,7 +55,7 @@ jobs:
         run: |
           python3 -m unittest test_install_repository_rotate -v
   installer-unit-2:
-    name: installer-unit (shard 2/4)
+    name: installer-unit (shard 2/5)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -75,7 +77,7 @@ jobs:
               output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
               output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
           PY
-      - name: Run the installer unit tests, shard 2/4
+      - name: Run the installer unit tests, shard 2/5
         timeout-minutes: 18
         env:
           # The installation-mode contract tests (test_install_modes_contract.py,
@@ -98,7 +100,7 @@ jobs:
             test_install_init_manifest \
             test_install_model_bridge -v
   installer-unit-3:
-    name: installer-unit (shard 3/4)
+    name: installer-unit (shard 3/5)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -120,7 +122,7 @@ jobs:
               output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
               output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
           PY
-      - name: Run the installer unit tests, shard 3/4
+      - name: Run the installer unit tests, shard 3/5
         timeout-minutes: 18
         env:
           # The installation-mode contract tests (test_install_modes_contract.py,
@@ -152,7 +154,7 @@ jobs:
         run: |
           python3 -m unittest test_install_model_probe.ProbeTests test_install_model_hosted.ProbeRetryTests -v
   installer-unit-4:
-    name: installer-unit (shard 4/4)
+    name: installer-unit (shard 4/5)
     runs-on: ubuntu-latest
     timeout-minutes: 33
     steps:
@@ -174,7 +176,7 @@ jobs:
               output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
               output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
           PY
-      - name: Run the installer unit tests, shard 4/4
+      - name: Run the installer unit tests, shard 4/5
         # repository connect (#1757 S7c): about 13 min locally, its own shard.
         # On hosted runners it took about 18 of 20 min on main (run
         # 51999941980) and timed out under load (#1804), so 28 min.
@@ -182,19 +184,50 @@ jobs:
         working-directory: tools
         run: |
           python3 -m unittest test_install_repository_connect -v
+  installer-unit-5:
+    name: installer-unit (shard 5/5)
+    runs-on: ubuntu-latest
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the installer unit tests, shard 5/5
+        # repository set-home and home --init (#1757 S8b): about 8 min on the
+        # agent machine, which runs the connect suite in about 13; its own shard
+        # like connect's, with the same margin.
+        timeout-minutes: 28
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_repository_set_home -v
   # The installer-unit check passes only when every shard passed. always():
   # without it a failed shard would skip this job, and a skipped job is not a
   # failure. tools/check_discover_split.py pins its needs, condition and script.
   installer-unit:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4]
+    needs: [installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4, installer-unit-5]
     if: always()
     steps:
       - name: Require every installer unit shard
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
-          SHARDS: '4'
+          SHARDS: '5'
         run: |
           set -eu
           count=0
