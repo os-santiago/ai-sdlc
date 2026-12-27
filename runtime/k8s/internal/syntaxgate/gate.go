@@ -10,8 +10,10 @@
 // The gate refuses only what the reference parser refuses. The surfaces where
 // a reference parser would still refuse a file the project's own toolchain
 // accepts are skipped, each with a named reason: a base file that already
-// failed to parse, a JSON-with-comments file, a templated YAML file, a file in
-// a fixture directory and a parser resource limit.
+// failed to parse, a JSON-with-comments file, a templated YAML file, a data
+// file in a fixture directory (and a Go file under testdata, which the Go
+// toolchain ignores) and a parser resource limit. Python files are never
+// skipped as fixtures: pytest imports them.
 package syntaxgate
 
 import (
@@ -49,10 +51,12 @@ const (
 	SkipBaseUnparseable = "base-unparseable"
 	// SkipJSONC: a file that conventionally holds JSON with comments.
 	SkipJSONC = "jsonc"
-	// SkipTemplated: a YAML file holding template directives ({{).
+	// SkipTemplated: a YAML file holding a template directive: "{{" not
+	// preceded by "$" (a GitHub Actions expression is plain YAML), or any
+	// YAML file under a Helm chart's templates directory.
 	SkipTemplated = "templated-yaml"
-	// SkipFixture: a file in a test fixture directory, which may be invalid
-	// on purpose.
+	// SkipFixture: a JSON or YAML file in a test fixture directory, or a Go
+	// file under testdata, which may be invalid on purpose.
 	SkipFixture = "fixture-path"
 	// SkipInterpreter: the Python checker could not run or answered
 	// outside its protocol, so the gate cannot tell.
@@ -158,29 +162,72 @@ func Language(p string) string {
 	return ""
 }
 
-// fixtureDirectories are directory names whose files may be invalid on
+// fixtureDirectories are directory names whose data files may be invalid on
 // purpose (parser and linter test inputs).
 var fixtureDirectories = map[string]bool{"testdata": true, "fixtures": true, "__fixtures__": true}
 
-func inFixture(p string) bool {
+// inDirectory reports whether one of p's directories (not its file name) is
+// named one of names, compared whole.
+func inDirectory(p string, names map[string]bool) bool {
 	parts := strings.Split(p, "/")
 	for _, part := range parts[:len(parts)-1] {
-		if fixtureDirectories[part] {
+		if names[part] {
 			return true
 		}
 	}
 	return false
 }
 
+// inFixture reports the files a fixture directory may hold invalid on
+// purpose: JSON and YAML data in any fixture directory, and Go files under
+// testdata (the Go toolchain never builds them). A Python file is never a
+// fixture: pytest imports a fixtures package like any other module.
+func inFixture(language, p string) bool {
+	switch language {
+	case JSON, YAML:
+		return inDirectory(p, fixtureDirectories)
+	case Go:
+		return inDirectory(p, map[string]bool{"testdata": true})
+	}
+	return false
+}
+
+// jsoncConfig names the TypeScript configuration files (tsconfig.json,
+// tsconfig.app.json, tsconfig-base.json, jsconfig.json, ...), which tsc reads as JSON with
+// comments.
+var jsoncConfig = regexp.MustCompile(`^(?:ts|js)config(?:[.-][A-Za-z0-9_]+)*\.json$`)
+
 // jsonc reports the JSON files that conventionally carry comments or
-// trailing commas (TypeScript and editor configuration).
+// trailing commas: TypeScript configuration, devcontainer and ESLint
+// configuration, and files in a .vscode directory.
 func jsonc(p string) bool {
 	base := path.Base(p)
 	switch {
-	case strings.HasPrefix(base, "tsconfig") || strings.HasPrefix(base, "jsconfig"),
+	case jsoncConfig.MatchString(base),
 		base == "devcontainer.json" || base == ".devcontainer.json" || base == ".eslintrc.json",
-		strings.HasPrefix(p, ".vscode/") || strings.Contains(p, "/.vscode/"):
+		inDirectory(p, map[string]bool{".vscode": true}):
 		return true
+	}
+	return false
+}
+
+// templated reports a YAML file holding a template directive: any file
+// under a Helm chart's templates directory, and a "{{" not preceded by "$"
+// elsewhere. A GitHub Actions expression (${{ ... }}) is a plain YAML
+// scalar and is parsed.
+func templated(p string, data []byte) bool {
+	if inDirectory(p, map[string]bool{"templates": true}) {
+		return true
+	}
+	for i := bytes.Index(data, []byte("{{")); i >= 0; {
+		if i == 0 || data[i-1] != '$' {
+			return true
+		}
+		next := bytes.Index(data[i+2:], []byte("{{"))
+		if next < 0 {
+			break
+		}
+		i += 2 + next
 	}
 	return false
 }
@@ -201,13 +248,13 @@ func Check(ctx context.Context, files []File, python PythonChecker) Report {
 		case language == "":
 			r.Skipped = append(r.Skipped, Skipped{f.Path, SkipUnsupported})
 			continue
-		case inFixture(f.Path):
+		case inFixture(language, f.Path):
 			r.Skipped = append(r.Skipped, Skipped{f.Path, SkipFixture})
 			continue
 		case language == JSON && jsonc(f.Path):
 			r.Skipped = append(r.Skipped, Skipped{f.Path, SkipJSONC})
 			continue
-		case language == YAML && bytes.Contains(f.Data, []byte("{{")):
+		case language == YAML && templated(f.Path, f.Data):
 			r.Skipped = append(r.Skipped, Skipped{f.Path, SkipTemplated})
 			continue
 		case r.Checked >= MaxFiles || len(f.Data) > MaxFileBytes || len(f.Base) > MaxFileBytes || total+len(f.Data)+len(f.Base) > MaxTotalBytes:
@@ -325,22 +372,22 @@ func parse(language, p string, data []byte) (finding *Finding, limit bool) {
 			finding, limit = nil, true
 		}
 	}()
-	var line int
-	var message string
-	switch language {
-	case Go:
-		line, message = parseGo(p, data)
-	case JSON:
-		line, message = parseJSON(data)
-	case YAML:
-		line, message = parseYAML(data)
-	default:
+	parseFile, ok := parsers[language]
+	if !ok {
 		return nil, false
 	}
+	line, message := parseFile(p, data)
 	if message == "" {
 		return nil, false
 	}
 	return &Finding{Path: p, Language: language, Line: boundLine(line), Message: Sanitize(message)}, false
+}
+
+// parsers are the in-process parsers by language; a variable only for tests.
+var parsers = map[string]func(p string, data []byte) (int, string){
+	Go:   parseGo,
+	JSON: func(_ string, data []byte) (int, string) { return parseJSON(data) },
+	YAML: func(_ string, data []byte) (int, string) { return parseYAML(data) },
 }
 
 func parseGo(p string, data []byte) (int, string) {

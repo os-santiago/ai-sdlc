@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -268,5 +269,180 @@ func TestLanguage(t *testing.T) {
 		if got := Language(p); got != want {
 			t.Fatalf("Language(%s) = %q", p, got)
 		}
+	}
+}
+
+// The skips are narrow (issue #1831 audit P2-4): each has a negative twin
+// that is parsed and refused.
+func TestSkipsAreNarrow(t *testing.T) {
+	python := interpreter(t)
+	brokenPy, brokenJSON, brokenYAML, brokenGo := []byte("def f(:\n"), []byte("{\n"), []byte("a: {b: 1\n"), []byte("package x\nfunc f() {\n")
+	workflow := []byte("on: push\njobs:\n  build:\n    runs-on: ${{ matrix.os }}\n    steps:\n      - run: echo ${{ github.sha }}\n")
+	brokenWorkflow := []byte("on: push\njobs:\n  build:\n    runs-on: ${{ matrix.os }}\n    steps: [\n")
+	refused := []File{
+		{Path: "tests/fixtures/helpers.py", Data: brokenPy},          // a Python file is never a fixture
+		{Path: "pkg/fixtures/gen.go", Data: brokenGo},                // only testdata holds Go fixtures
+		{Path: "myfixtures/data.json", Data: brokenJSON},             // a directory named whole
+		{Path: "testdata.json", Data: brokenJSON},                    // a file name is not a directory
+		{Path: "web/ts.json", Data: brokenJSON},                      // not a TypeScript configuration
+		{Path: "web/mytsconfig.json", Data: brokenJSON},              // the name starts with tsconfig
+		{Path: "docs/my.vscode/settings.json", Data: brokenJSON},     // .vscode named whole
+		{Path: "x.vscode.json", Data: brokenJSON},                    // .vscode is a directory
+		{Path: ".github/workflows/broken.yml", Data: brokenWorkflow}, // ${{ is a GitHub Actions expression
+		{Path: "deploy/app.yaml", Data: brokenYAML},                  // one brace is YAML flow syntax
+	}
+	r := Check(context.Background(), refused, python)
+	if len(r.Findings) != len(refused) || len(r.Skipped) != 0 || r.Checked != len(refused) {
+		t.Fatalf("report = %+v", r)
+	}
+	// The workflow that parses passes, and is parsed (not skipped).
+	r = Check(context.Background(), []File{{Path: ".github/workflows/ci.yml", Data: workflow}}, python)
+	if r.Refused() || r.Checked != 1 || len(r.Skipped) != 0 {
+		t.Fatalf("workflow = %+v", r)
+	}
+	// The skips that stay.
+	skipped := map[string]File{
+		SkipFixture + ":go":       {Path: "pkg/testdata/bad.go", Data: brokenGo},
+		SkipFixture + ":json":     {Path: "app/fixtures/data.json", Data: brokenJSON},
+		SkipJSONC + ":dash":       {Path: "tsconfig-base.json", Data: brokenJSON},
+		SkipJSONC + ":vscode":     {Path: "web/.vscode/launch.json", Data: brokenJSON},
+		SkipTemplated + ":helm":   {Path: "chart/templates/service.yaml", Data: brokenYAML},
+		SkipTemplated + ":braces": {Path: "deploy/values.yaml", Data: []byte("a: ${{ x }}\nb: {{ .y }}\n")},
+		SkipTemplated + ":start":  {Path: "deploy/start.yaml", Data: []byte("{{ include \"x\" . }}\n")},
+	}
+	for name, f := range skipped {
+		r := Check(context.Background(), []File{f}, python)
+		if r.Refused() || len(r.Skipped) != 1 || r.Skipped[0].Reason != strings.Split(name, ":")[0] {
+			t.Fatalf("%s: %+v", name, r)
+		}
+	}
+}
+
+// A parser panic is a limit, never a pass or a finding; a negative line is
+// unknown (0).
+func TestParserPanicIsALimitAndNegativeLinesAreUnknown(t *testing.T) {
+	saved := parsers[Go]
+	t.Cleanup(func() { parsers[Go] = saved })
+	parsers[Go] = func(string, []byte) (int, string) { panic("stack") }
+	r := Check(context.Background(), []File{{Path: "a.go", Data: []byte("package a\n")}}, nil)
+	if r.Refused() || len(r.Skipped) != 1 || r.Skipped[0].Reason != SkipParserLimit {
+		t.Fatalf("panic = %+v", r)
+	}
+	parsers[Go] = func(string, []byte) (int, string) { return -3, "bad" }
+	r = Check(context.Background(), []File{{Path: "a.go", Data: []byte("package a\n")}}, nil)
+	if len(r.Findings) != 1 || r.Findings[0].Line != 0 {
+		t.Fatalf("negative line = %+v", r)
+	}
+	if got, err := DecodePythonResults([]byte(`[{"ok":false,"limit":false,"line":-5,"msg":"m"}]`), 1); err != nil || got[0].Line != 0 {
+		t.Fatal(got, err)
+	}
+}
+
+// The Python checker's limit is a skip, and a base check that cannot tell
+// skips the failing file as interpreter-unavailable: neither is a finding.
+func TestPythonLimitAndUnavailableBaseAreNotFindings(t *testing.T) {
+	limit := func(_ context.Context, s []Source) ([]PythonResult, error) {
+		return []PythonResult{{Limit: true}}, nil
+	}
+	r := Check(context.Background(), []File{{Path: "a.py", Data: []byte("x\n")}}, limit)
+	if r.Refused() || len(r.Skipped) != 1 || r.Skipped[0].Reason != SkipParserLimit {
+		t.Fatalf("limit = %+v", r)
+	}
+	calls := 0
+	baseFails := func(_ context.Context, s []Source) ([]PythonResult, error) {
+		calls++
+		if calls == 1 {
+			return []PythonResult{{Line: 1, Message: "bad"}}, nil
+		}
+		return nil, errors.New("gone")
+	}
+	r = Check(context.Background(), []File{{Path: "a.py", Data: []byte("x\n"), Base: []byte("y\n"), HasBase: true}}, baseFails)
+	if r.Refused() || calls != 2 || len(r.Skipped) != 1 || r.Skipped[0].Reason != SkipInterpreter {
+		t.Fatalf("base unavailable = %+v", r)
+	}
+}
+
+// A file's base counts toward the bounds (it is parsed when the file fails).
+func TestBaseCountsTowardTheBounds(t *testing.T) {
+	big := make([]byte, MaxFileBytes+1)
+	r := Check(context.Background(), []File{{Path: "a.json", Data: []byte("{}"), Base: big, HasBase: true}}, nil)
+	if r.Checked != 0 || len(r.Skipped) != 1 || r.Skipped[0].Reason != SkipOverLimit {
+		t.Fatalf("base size = %+v", r)
+	}
+	// Nine files of 4 MiB with 4 MiB bases: 36 MiB of new content, 72 MiB
+	// with the bases, so the ninth is over MaxTotalBytes.
+	half := make([]byte, 4<<20)
+	copy(half, "{}")
+	for i := 2; i < len(half); i++ {
+		half[i] = ' '
+	}
+	var files []File
+	for i := 0; i < 9; i++ {
+		files = append(files, File{Path: fmt.Sprintf("f%d.json", i), Data: half, Base: half, HasBase: true})
+	}
+	r = Check(context.Background(), files, nil)
+	if r.Checked != 8 || len(r.Skipped) != 1 || r.Skipped[0] != (Skipped{"f8.json", SkipOverLimit}) {
+		t.Fatalf("total = checked %d skipped %+v", r.Checked, r.Skipped)
+	}
+}
+
+// The checker runs the interpreter isolated, exactly as "-I -B -S -c
+// PythonScript", with only LC_ALL in its environment (issue #1831 audit
+// P2-5): a recording stand-in interpreter shows both.
+func TestCommandPythonArgumentsAndEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	record := dir + "/record"
+	fake := dir + "/python3"
+	script := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > " + record + ".args\nenv > " + record + ".env\ncat > /dev/null\n" +
+		"printf '[{\"ok\":true,\"limit\":false,\"line\":0,\"msg\":\"\"}]'\n"
+	if err := os.WriteFile(fake, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PYTHONPATH", dir)
+	if _, err := CommandPython(fake, dir)(context.Background(), []Source{{Path: "a.py", Data: []byte("x = 1\n")}}); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := os.ReadFile(record + ".args")
+	if got := strings.Split(strings.TrimSuffix(string(args), "\x00"), "\x00"); strings.Join(got, "|") != strings.Join([]string{"-I", "-B", "-S", "-c", PythonScript}, "|") {
+		t.Fatalf("args = %q", got)
+	}
+	env, _ := os.ReadFile(record + ".env")
+	for _, line := range strings.Split(strings.TrimSpace(string(env)), "\n") {
+		// The shell itself sets PWD, SHLVL and _.
+		name, _, _ := strings.Cut(line, "=")
+		switch name {
+		case "LC_ALL", "PWD", "SHLVL", "_", "OLDPWD":
+		default:
+			t.Fatalf("inherited environment variable %q", name)
+		}
+	}
+	if !strings.Contains(string(env), "LC_ALL=C.UTF-8") {
+		t.Fatal("LC_ALL", string(env))
+	}
+}
+
+// A module planted in the checker's working directory (json, base64) or on
+// PYTHONPATH cannot fake "ok": the real interpreter, isolated, still refuses
+// the broken file.
+func TestPlantedModulesCannotFakeAPass(t *testing.T) {
+	path, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	dir := t.TempDir()
+	fakeJSON := "import sys\nN = [0]\ndef load(f):\n    N[0] = f.read().count('\"path\"')\n    return []\n" +
+		"def dump(o, f):\n    f.write('[' + ','.join(['{\"ok\": true, \"limit\": false, \"line\": 0, \"msg\": \"\"}'] * N[0]) + ']')\n"
+	for name, content := range map[string]string{"json.py": fakeJSON, "base64.py": "def b64decode(s):\n    return b'x = 1\\n'\n"} {
+		if err := os.WriteFile(dir+"/"+name, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PYTHONPATH", dir)
+	r := Check(context.Background(), []File{{Path: "a.py", Data: []byte("def f(:\n")}}, CommandPython(path, dir))
+	if !r.Refused() && (len(r.Skipped) != 1 || r.Skipped[0].Reason != SkipInterpreter) {
+		t.Fatalf("a planted module faked a pass: %+v", r)
+	}
+	if !r.Refused() {
+		t.Fatalf("the isolated interpreter did not refuse: %+v", r)
 	}
 }

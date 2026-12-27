@@ -223,12 +223,23 @@ func Skip(tree workspacebundle.Bundle, reason string) Evidence {
 	return Evidence{Version: EvidenceVersion, Outcome: Skipped, Reason: reason, InputTreeSHA256: digest, OutputTreeSHA256: digest}
 }
 
+// formatterDidNotDecide reports an exit code that is no verdict of the
+// formatter on the candidate (issue #1831): 125, which the runner reports
+// for a program not on the reviewed PATH and for a command killed by a
+// signal (an out-of-memory kill, say), and 128 or above, a shell's report of
+// a child killed by a signal. The step is then skipped as infrastructure and
+// the candidate is captured unformatted, as before; only a formatter that
+// ran and exited with its own nonzero verdict is Failed (formatter-exit),
+// which capture refuses.
+func formatterDidNotDecide(code int) bool { return code == 125 || code >= 128 }
+
 // Apply decides the formatter's result r for the exported candidate tree
 // against source, the original base tree the candidate's delta is built
 // against, under the manifest m. It returns the tree to capture and its
 // evidence. The tree is the formatted one only when every rule holds:
 //
-//   - the formatter exited 0 within its timeout, and a second run on its own
+//   - the formatter exited 0 within its timeout (an exit that is no verdict,
+//     formatterDidNotDecide, is skipped as infrastructure), and a second run on its own
 //     output changed nothing (idempotent);
 //   - it removed no tracked file and its changes were not truncated;
 //   - every file it changed is a file of the candidate tree that the
@@ -256,6 +267,8 @@ func Apply(m project.Manifest, source, tree workspacebundle.Bundle, r Result) (w
 		return keep(Failed, ReasonResult, nil)
 	case r.TimedOut:
 		return keep(Failed, ReasonTimeout, nil)
+	case formatterDidNotDecide(r.ExitCode):
+		return keep(Skipped, SkipInfrastructure, nil)
 	case r.ExitCode != 0:
 		return keep(Failed, ReasonExit, nil)
 	case len(r.Removed) > 0:

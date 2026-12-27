@@ -42,7 +42,7 @@ var errScopeCheck = errors.New("scope check unavailable")
 func workspaceScopeChanges(ctx context.Context, parent, baseline string) ([]project.ScopeChange, error) {
 	ctx, cancel := context.WithTimeout(ctx, scopeCheckBound)
 	defer cancel()
-	listed, err := workspaceChanges(ctx, parent, baseline, "ai-sdlc-scope-index", maxScopeCheckBytes)
+	listed, err := workspaceChanges(ctx, parent, baseline, "ai-sdlc-scope-index", maxScopeCheckBytes, changeListing{})
 	if err != nil {
 		return nil, err
 	}
@@ -60,11 +60,26 @@ type workspaceChange struct {
 	BaseBlob string
 }
 
+// changeListing selects what workspaceChanges lists and reads.
+type changeListing struct {
+	// ignored also lists the new files the ignore rules ignore (git add
+	// --force): the export of a generation without tools ships them, as
+	// it ships every file of the repository (alignExport prunes them only
+	// with tools).
+	ignored bool
+	// read, when set, names the changed paths whose content is read; any
+	// other path keeps its mode (0644 for a regular file, 0 otherwise) and
+	// no data. nil reads every changed path.
+	read func(path string) bool
+}
+
 // workspaceChanges is workspaceScopeChanges' listing with each change's
 // baseline blob id, through the private index file indexName under the
 // generation's tmp directory, reading at most limit bytes of new content.
+// A change's baseline blob id is kept only when the baseline holds a
+// regular file at its path (never a link's target or a submodule's commit).
 // Every failure is errScopeCheck: the caller cannot tell.
-func workspaceChanges(ctx context.Context, parent, baseline, indexName string, limit int) ([]workspaceChange, error) {
+func workspaceChanges(ctx context.Context, parent, baseline, indexName string, limit int, listing changeListing) ([]workspaceChange, error) {
 	if _, err := os.Lstat(filepath.Join(parent, "git", "info", "attributes")); !errors.Is(err, os.ErrNotExist) {
 		return nil, errScopeCheck
 	}
@@ -76,7 +91,11 @@ func workspaceChanges(ctx context.Context, parent, baseline, indexName string, l
 	if _, err := workspaceGit(ctx, parent, index, 0, nil, "read-tree", baseline); err != nil {
 		return nil, errScopeCheck
 	}
-	if _, err := workspaceGit(ctx, parent, index, 0, nil, "add", "-A", "--", "."); err != nil {
+	add := []string{"add", "-A", "--", "."}
+	if listing.ignored {
+		add = []string{"add", "-A", "--force", "--", "."}
+	}
+	if _, err := workspaceGit(ctx, parent, index, 0, nil, add...); err != nil {
 		return nil, errScopeCheck
 	}
 	raw, err := workspaceGit(ctx, parent, index, maxListingBytes, nil, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", baseline)
@@ -109,10 +128,24 @@ func workspaceChanges(ctx context.Context, parent, baseline, indexName string, l
 		}
 		change := workspaceChange{ScopeChange: project.ScopeChange{Path: path}}
 		if meta[0] != "000000" {
-			change.Before, change.BeforeMode, change.BaseBlob = true, gitFileMode(meta[0]), meta[2]
+			change.Before, change.BeforeMode = true, gitFileMode(meta[0])
+			if change.BeforeMode != 0 {
+				change.BaseBlob = meta[2]
+			}
 		}
 		if meta[4] == "D" {
 			change.Deleted = true
+			changes = append(changes, change)
+			continue
+		}
+		if listing.read != nil && !listing.read(path) {
+			info, err := root.Lstat(path)
+			if err != nil {
+				return nil, errScopeCheck
+			}
+			if info.Mode().IsRegular() {
+				change.Mode = 0644
+			}
 			changes = append(changes, change)
 			continue
 		}

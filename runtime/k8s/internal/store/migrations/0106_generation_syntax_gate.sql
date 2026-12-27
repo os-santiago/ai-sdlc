@@ -6,7 +6,8 @@
 -- unparseable file exits 29 (candidate.SyntaxInvalidExitCode), which is never
 -- exported, captured or verified. The worker-exit observation of that exit
 -- now keeps where the first unparseable file is: its repository path (the
--- manifest's clean path character set, at most 512 bytes) and its 1-based
+-- manifest's clean path: its character set, relative, with no empty, "."
+-- , ".." or ".git" segment, at most 512 bytes) and its 1-based
 -- line (0 when the parser named none). They come from the launcher's
 -- untrusted termination record and hold no source text, parser message or
 -- model content.
@@ -32,7 +33,8 @@
 -- console observer's column read grant; this adds no table, role or policy.
 ALTER TABLE execution_failures
     ADD COLUMN syntax_path text
-        CHECK (length(syntax_path) BETWEEN 1 AND 512 AND syntax_path ~ '^[A-Za-z0-9._@+/-]+$'),
+        CHECK (length(syntax_path) BETWEEN 1 AND 512 AND syntax_path ~ '^[A-Za-z0-9._@+/-]+$'
+            AND syntax_path !~ '(^|/)[.]{0,2}(/|$)' AND syntax_path !~* '(^|/)[.]git(/|$)'),
     ADD COLUMN syntax_line integer
         CHECK (syntax_line BETWEEN 0 AND 10000000),
     ADD CONSTRAINT execution_failures_syntax_check

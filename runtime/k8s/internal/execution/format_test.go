@@ -130,8 +130,14 @@ func TestFormatterFailureOrDisallowedChangeKeepsTheCandidate(t *testing.T) {
 		"untouched file": {&fakeFormatter{result: formattedResult(candidateformat.Change{Path: formatSourcePath, Data: []byte(formattedJava)}, candidateformat.Change{Path: "src/main/java/Other.java", Data: []byte("class Other { }\n")})}, "refused/untouched-path"},
 		"harness file":   {&fakeFormatter{result: formattedResult(candidateformat.Change{Path: "src/pom.xml", Data: []byte("<project></project>\n")})}, "refused/untouched-path"},
 		"pod failure":    {&fakeFormatter{err: errors.New("transport")}, "skipped/infrastructure"},
-		"no cache":       {&fakeFormatter{err: errFormatDependencies}, "skipped/dependencies-unavailable"},
-		"installation":   {nil, "skipped/installation"},
+		// A formatter that did not decide (issue #1831 audit): 125 is the
+		// runner's "not on the reviewed PATH" and "killed by a signal", 137
+		// a shell's report of an out-of-memory kill. Neither is a verdict
+		// on the candidate, so the capture is not refused.
+		"formatter missing or killed": {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 125, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/infrastructure"},
+		"formatter signal via shell":  {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 137, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/infrastructure"},
+		"no cache":                    {&fakeFormatter{err: errFormatDependencies}, "skipped/dependencies-unavailable"},
+		"installation":                {nil, "skipped/installation"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, raw, format, err, state := captureWithFormatter(t, tc.fake)
@@ -158,7 +164,7 @@ func TestFormatterFailureOrDisallowedChangeKeepsTheCandidate(t *testing.T) {
 // as format-failed, no candidate row is written and the request stops with
 // that reason.
 func TestFormatterExitRefusesTheCapture(t *testing.T) {
-	for _, code := range []int{1, 2, 123} {
+	for _, code := range []int{1, 2, 123, 124, 126, 127} {
 		fake := &fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: code, Removed: []string{}, Changes: []candidateformat.Change{}}}
 		f, _, _, err, _ := captureWithFormatter(t, fake)
 		if DiagnosticStage(err) != "capture-format-failed" || len(fake.requests) != 1 {

@@ -78,7 +78,7 @@ func TestWorkspaceSyntaxRefusesTheTruncatedStringReplay(t *testing.T) {
 	withPython(t)
 	f := newSyntaxFixture(t, 10)
 	f.write("src/context_peer/gateway.py", truncatedGateway)
-	r, err := workspaceSyntax(f.ctx, f.parent, f.baseline)
+	r, err := workspaceSyntax(f.ctx, f.parent, f.baseline, true)
 	if err != nil || len(r.Findings) != 1 {
 		t.Fatal(r, err)
 	}
@@ -86,7 +86,7 @@ func TestWorkspaceSyntaxRefusesTheTruncatedStringReplay(t *testing.T) {
 		t.Fatal(got)
 	}
 	f.write("src/context_peer/gateway.py", fixedGateway)
-	if r, err = workspaceSyntax(f.ctx, f.parent, f.baseline); err != nil || r.Refused() || r.Checked != 1 {
+	if r, err = workspaceSyntax(f.ctx, f.parent, f.baseline, true); err != nil || r.Refused() || r.Checked != 1 {
 		t.Fatal(r, err)
 	}
 	// The check writes nothing to the repository and leaves no index.
@@ -110,7 +110,7 @@ func TestWorkspaceSyntaxListsAsTheExportAndRecordsSkips(t *testing.T) {
 	if err := os.Symlink("cmd/main.go", filepath.Join(f.repo, "link.go")); err != nil {
 		t.Fatal(err)
 	}
-	r, err := workspaceSyntax(f.ctx, f.parent, f.baseline)
+	r, err := workspaceSyntax(f.ctx, f.parent, f.baseline, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestWorkspaceSyntaxListsAsTheExportAndRecordsSkips(t *testing.T) {
 	if err := os.Remove(filepath.Join(f.repo, "src/context_peer/gateway.py")); err != nil {
 		t.Fatal(err)
 	}
-	if r, err = workspaceSyntax(f.ctx, f.parent, f.baseline); err != nil || r.Refused() {
+	if r, err = workspaceSyntax(f.ctx, f.parent, f.baseline, true); err != nil || r.Refused() {
 		t.Fatal(r, err)
 	}
 }
@@ -146,7 +146,7 @@ func TestSyntaxGateThatCannotTellKeepsTheExit(t *testing.T) {
 	f := newSyntaxFixture(t, 10)
 	f.write("src/context_peer/gateway.py", truncatedGateway)
 	pythonInterpreter = "/nonexistent/python3"
-	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline); code != 0 || finding != nil {
+	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline, true); code != 0 || finding != nil {
 		t.Fatal(code, finding)
 	}
 	if !strings.Contains(log.String(), "stage=final outcome=passed") || !strings.Contains(log.String(), "skipReasons=interpreter-unavailable=1") ||
@@ -154,7 +154,7 @@ func TestSyntaxGateThatCannotTellKeepsTheExit(t *testing.T) {
 		t.Fatal(log.String())
 	}
 	f.write("cmd/main.go", "package main\nfunc main() {\n")
-	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline); code != SyntaxInvalidExitCode || finding == nil || finding.Path != "cmd/main.go" {
+	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline, true); code != SyntaxInvalidExitCode || finding == nil || finding.Path != "cmd/main.go" {
 		t.Fatal(code, finding)
 	}
 	f.write("cmd/main.go", syntaxBaseline["cmd/main.go"])
@@ -163,7 +163,7 @@ func TestSyntaxGateThatCannotTellKeepsTheExit(t *testing.T) {
 	}
 	f.writeState("git/info/attributes", "* -text\n")
 	log.Reset()
-	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline); code != 0 || finding != nil || !strings.Contains(log.String(), "outcome=unavailable") {
+	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline, true); code != 0 || finding != nil || !strings.Contains(log.String(), "outcome=unavailable") {
 		t.Fatal(code, finding, log.String())
 	}
 }
@@ -177,7 +177,7 @@ func TestSyntaxGateExitDecidesEveryExportedExitOnly(t *testing.T) {
 	f.write("src/context_peer/gateway.py", truncatedGateway)
 	exported := []int{0, candidate.StepBudgetExitCode, candidate.TimeBudgetExitCode, candidate.LivelockExitCode, candidate.UnbuiltFinalEditExitCode, ModelFailureExitCode}
 	for _, code := range exported {
-		got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline)
+		got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline, true)
 		if got != SyntaxInvalidExitCode || finding == nil || finding.Path != "src/context_peer/gateway.py" || finding.Line != 8 {
 			t.Fatal(code, got, finding)
 		}
@@ -187,7 +187,7 @@ func TestSyntaxGateExitDecidesEveryExportedExitOnly(t *testing.T) {
 	}
 	log.Reset()
 	for _, code := range []int{1, 124, candidate.NoChangeExitCode, 20, 21} {
-		if got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline); got != code || finding != nil {
+		if got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline, true); got != code || finding != nil {
 			t.Fatal(code, got)
 		}
 	}
@@ -197,7 +197,7 @@ func TestSyntaxGateExitDecidesEveryExportedExitOnly(t *testing.T) {
 	// Positive twin.
 	f.write("src/context_peer/gateway.py", fixedGateway)
 	for _, code := range exported {
-		if got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline); got != code || finding != nil {
+		if got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline, true); got != code || finding != nil {
 			t.Fatal(code, got, finding)
 		}
 	}
@@ -236,7 +236,7 @@ func TestSyntaxCheckFeedsTheFindingBackAndStopsWhenItParses(t *testing.T) {
 	if raw, err := os.ReadFile(f.parent + "/run/summary-syntax-0.json"); err != nil || !strings.Contains(string(raw), "10") {
 		t.Fatal("the first summary was not moved aside", err)
 	}
-	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline); code != 0 || finding != nil {
+	if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline, true); code != 0 || finding != nil {
 		t.Fatal(code, finding)
 	}
 }
@@ -257,7 +257,7 @@ func TestSyntaxCheckIsBoundedAndTheFinalGateRefuses(t *testing.T) {
 	if i := slices.Index(r.calls[1], "--max-steps"); i < 0 || r.calls[1][i+1] != "16" {
 		t.Fatal("steps", r.calls[1])
 	}
-	code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline)
+	code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline, true)
 	if code != SyntaxInvalidExitCode || finding == nil || finding.Path != "src/context_peer/gateway.py" || finding.Line != 8 {
 		t.Fatal(code, finding)
 	}
@@ -293,14 +293,197 @@ func TestSyntaxCheckStaysWithinTheBudgets(t *testing.T) {
 			t.Fatal(name, "run directory", entries)
 		}
 	}
-	// A profile without generator tools never continues.
+}
+
+// A profile without generator tools gets the same bounded repair (issue
+// #1831 audit P2-1): its slip would otherwise be a terminal syntax stop. The
+// note asks for no build_test run, and the budgets still bound it.
+func TestSyntaxCheckContinuesWithoutTools(t *testing.T) {
+	withPython(t)
 	f := newSyntaxFixture(t, 10)
 	f.write("src/context_peer/gateway.py", truncatedGateway)
 	p := buildCheckProfile()
 	p.Tools = nil
-	r := &scopeRun{f: f}
-	if syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, p, f.parent+"/run/prompt.md", time.Now(), sccRun{}, r.run, f.baseline); len(r.calls) != 0 {
-		t.Fatal("continued without tools")
+	r := &scopeRun{f: f, edit: func() { f.write("src/context_peer/gateway.py", fixedGateway) }}
+	end := syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, p, f.parent+"/run/prompt.md", time.Now(), sccRun{label: "first"}, r.run, f.baseline)
+	if len(r.calls) != 1 || end.err != nil || end.salvage {
+		t.Fatal("did not continue without tools", len(r.calls), end)
+	}
+	if i := slices.Index(r.calls[0], "--max-steps"); i < 0 || r.calls[0][i+1] != "21" {
+		t.Fatal("steps", r.calls[0])
+	}
+	if prompt := promptOf(t, r.calls[0]); strings.Contains(prompt, "build_test") || !strings.Contains(prompt, "src/context_peer/gateway.py:8 (python)") {
+		t.Fatal(prompt)
+	}
+	// Bounded: an unrepaired file gets MaxSyntaxNudges continuations.
+	g := newSyntaxFixture(t, 10)
+	g.write("src/context_peer/gateway.py", truncatedGateway)
+	spent := &scopeRun{f: g}
+	syntaxCheck(g.ctx, g.ctx, g.parent, Assignment{}, p, g.parent+"/run/prompt.md", time.Now(), sccRun{}, spent.run, g.baseline)
+	if len(spent.calls) != MaxSyntaxNudges {
+		t.Fatal(len(spent.calls))
+	}
+	// And within the steps and time.
+	h := newSyntaxFixture(t, 32-MinNudgeSteps)
+	h.write("src/context_peer/gateway.py", truncatedGateway)
+	none := &scopeRun{f: h}
+	if syntaxCheck(h.ctx, h.ctx, h.parent, Assignment{}, p, h.parent+"/run/prompt.md", time.Now(), sccRun{}, none.run, h.baseline); len(none.calls) != 0 {
+		t.Fatal("continued past the steps")
+	}
+	if syntaxCheck(h.ctx, h.ctx, h.parent, Assignment{}, p, h.parent+"/run/prompt.md", time.Now().Add(-time.Duration(SCCSeconds(p))*time.Second), sccRun{}, none.run, h.baseline); len(none.calls) != 0 {
+		t.Fatal("continued past the time")
+	}
+}
+
+func TestSyntaxNudgeBudgets(t *testing.T) {
+	if MaxSyntaxNudges != 2 {
+		t.Fatal("MaxSyntaxNudges", MaxSyntaxNudges)
+	}
+	p := buildCheckProfile()
+	plan, ok := syntaxNudge(p, 1, 10, 100*time.Second)
+	if !ok || plan.Steps != 32-10-1 || plan.Seconds != SCCSeconds(p)-100 {
+		t.Fatal(plan, ok)
+	}
+	if _, ok := syntaxNudge(p, 2, 32-2-MinNudgeSteps+1, 0); ok {
+		t.Fatal("fewer than MinNudgeSteps")
+	}
+	if _, ok := syntaxNudge(p, 2, 32-2-MinNudgeSteps, 0); !ok {
+		t.Fatal("exactly MinNudgeSteps")
+	}
+	if _, ok := syntaxNudge(p, 0, 0, 0); ok {
+		t.Fatal("no earlier run")
+	}
+	if _, ok := syntaxNudge(p, 1, -1, 0); ok {
+		t.Fatal("negative steps")
+	}
+	// Time: one model call window, plus one tool window with tools.
+	room := time.Duration(SCCSeconds(p))*time.Second - p.CallWindow() - 240*time.Second
+	if _, ok := syntaxNudge(p, 1, 0, room); !ok {
+		t.Fatal("exact room with tools")
+	}
+	if _, ok := syntaxNudge(p, 1, 0, room+time.Second); ok {
+		t.Fatal("past the room with tools")
+	}
+	p.Tools = nil
+	if _, ok := syntaxNudge(p, 1, 0, room+time.Second); !ok {
+		t.Fatal("without tools no tool window is reserved")
+	}
+	if _, ok := syntaxNudge(p, 1, 0, time.Duration(SCCSeconds(p))*time.Second-p.CallWindow()+time.Second); ok {
+		t.Fatal("past the call window")
+	}
+}
+
+// The gate lists what the export holds, in both modes (issue #1831 audit
+// P2-2): without tools the export ships an ignored new file, so the gate
+// parses it; with tools alignExport prunes it first and the gate has
+// nothing to refuse.
+func TestSyntaxGateListsIgnoredFilesAsTheExportShipsThem(t *testing.T) {
+	withPython(t)
+	for _, tools := range []bool{false, true} {
+		f := newSyntaxFixture(t, 10)
+		f.write(".gitignore", "gen/\n")
+		f.write("gen/broken.py", "def f(:\n")
+		r, err := workspaceSyntax(f.ctx, f.parent, f.baseline, !tools)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tools {
+			if r.Refused() {
+				t.Fatal("a continuation nudged on a file the export will not hold", r)
+			}
+			run := &scopeRun{f: f}
+			a := Assignment{Tools: &generatortools.Spec{}}
+			syntaxCheck(f.ctx, f.ctx, f.parent, a, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, run.run, f.baseline)
+			if len(run.calls) != 0 {
+				t.Fatal("a continuation with tools nudged on an ignored file")
+			}
+			if code := alignExport(f.ctx, f.parent, 0, f.baseline); code != 0 {
+				t.Fatal("align", code)
+			}
+			if _, err := os.Lstat(filepath.Join(f.repo, "gen/broken.py")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("not pruned", err)
+			}
+			if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline, false); code != 0 || finding != nil {
+				t.Fatal(code, finding)
+			}
+			continue
+		}
+		if len(r.Findings) != 1 || r.Findings[0].Path != "gen/broken.py" {
+			t.Fatal("the ignored file was not parsed without tools", r)
+		}
+		// The continuation lists as its mode: without tools it nudges.
+		run := &scopeRun{f: f}
+		p := buildCheckProfile()
+		p.Tools = nil
+		syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, p, f.parent+"/run/prompt.md", time.Now(), sccRun{}, run.run, f.baseline)
+		if len(run.calls) == 0 {
+			t.Fatal("no continuation for an ignored file without tools")
+		}
+		if code, finding := syntaxGateExit(f.ctx, f.parent, 0, f.baseline, true); code != SyntaxInvalidExitCode || finding == nil || finding.Path != "gen/broken.py" {
+			t.Fatal(code, finding)
+		}
+	}
+}
+
+// A base that is not a regular file has no base to decide against (issue
+// #1831 audit LOW-2): a link replaced by a broken file is a finding, never
+// a false base-unparseable skip or a gate that cannot tell.
+func TestSyntaxGateBaseOfALinkIsNoBase(t *testing.T) {
+	withPython(t)
+	// The link's target name is not Python: read as a base, it would make
+	// the file a false base-unparseable skip.
+	f := newSnapshotFixture(t, map[string]string{"t(": "x = 1\n"})
+	if err := os.Symlink("t(", filepath.Join(f.repo, "mod.py")); err != nil {
+		t.Fatal(err)
+	}
+	// Re-baseline with the link in the tree.
+	baseline, err := InitializeBaseline(f.ctx, f.parent, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(f.repo, "mod.py")); err != nil {
+		t.Fatal(err)
+	}
+	f.write("mod.py", "def f(:\n")
+	r, err := workspaceSyntax(f.ctx, f.parent, baseline, true)
+	if err != nil || len(r.Findings) != 1 || r.Findings[0].Path != "mod.py" {
+		t.Fatal(r, err)
+	}
+}
+
+// A continuation the controller's stop ended is not salvaged and leaves the
+// workspace as it is; the loop ends there.
+func TestSyntaxContinuationStoppedOnRequestIsNotSalvaged(t *testing.T) {
+	withPython(t)
+	failed := exec.Command("/bin/sh", "-c", "exit 1").Run()
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	r := &scopeRun{f: f, end: sccRun{err: failed, byStop: true}, edit: func() { f.write("src/Half.py", "def") }}
+	end := syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{label: "first"}, r.run, f.baseline)
+	if len(r.calls) != 1 || end.salvage || end.err == nil {
+		t.Fatal(len(r.calls), end)
+	}
+	if _, err := os.Lstat(filepath.Join(f.repo, "src/Half.py")); err != nil {
+		t.Fatal("a stopped continuation was restored", err)
+	}
+	// A salvaged continuation ends the loop too: one call, never a second.
+	g := newSyntaxFixture(t, 10)
+	g.write("src/context_peer/gateway.py", truncatedGateway)
+	salvaged := &scopeRun{f: g, end: sccRun{err: failed}}
+	if end := syntaxCheck(g.ctx, g.ctx, g.parent, Assignment{}, buildCheckProfile(), g.parent+"/run/prompt.md", time.Now(), sccRun{}, salvaged.run, g.baseline); len(salvaged.calls) != 1 || !end.salvage {
+		t.Fatal(len(salvaged.calls), end)
+	}
+}
+
+// The log line names the first finding only when its path is clean.
+func TestSyntaxLogLineOmitsAnUncleanFirstPath(t *testing.T) {
+	r := syntaxgate.Report{Checked: 1, Findings: []syntaxgate.Finding{{Path: "bad path.py", Line: 2}}}
+	if line := syntaxLogLine("final", r, nil); strings.Contains(line, "first=") || strings.Contains(line, "bad path") {
+		t.Fatal(line)
+	}
+	r.Findings[0].Path = "ok.py"
+	if line := syntaxLogLine("final", r, nil); !strings.Contains(line, " first=ok.py:2") {
+		t.Fatal(line)
 	}
 }
 
@@ -328,7 +511,7 @@ func TestSyntaxCheckContinuationEnds(t *testing.T) {
 	if code := launcherExit(Assignment{}, buildCheckProfile(), end, false, time.Second, time.Second); code != UnbuiltFinalEditExitCode {
 		t.Fatal("exit", code)
 	}
-	if code, _ := syntaxGateExit(f.ctx, f.parent, UnbuiltFinalEditExitCode, f.baseline); code != SyntaxInvalidExitCode {
+	if code, _ := syntaxGateExit(f.ctx, f.parent, UnbuiltFinalEditExitCode, f.baseline, true); code != SyntaxInvalidExitCode {
 		t.Fatal("final", code)
 	}
 	g := newSyntaxFixture(t, 10)
@@ -359,10 +542,17 @@ func TestSyntaxCheckNoteIsBoundedAndSanitized(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		findings = append(findings, syntaxgate.Finding{Path: "f" + strconv.Itoa(i) + ".py", Language: "python", Line: i, Message: "line\nbreak\x1b"})
 	}
-	note := SyntaxCheckNote(findings)
-	if strings.Contains(note, "bad path.py") || !strings.Contains(note, "  - and 3 more not listed here") || strings.Contains(note, "\x1b") ||
-		!strings.Contains(note, "  - f1.py:1 (python): line break\n") || !strings.Contains(note, "  - f0.py (python)") {
+	findings = append([]syntaxgate.Finding{{Path: strings.Repeat("a", 513) + ".py", Language: "python", Line: 1, Message: "m"}}, findings...)
+	note := SyntaxCheckNote(findings, true)
+	// An unclean path is listed escaped (LOW-3), a path over 512 bytes is
+	// counted, and the control byte never reaches the prompt.
+	if !strings.Contains(note, "  - \"bad path.py\":1 (python): m\n") || strings.Contains(note, strings.Repeat("a", 513)) ||
+		!strings.Contains(note, "  - and 4 more not listed here") || strings.Contains(note, "\x1b") ||
+		!strings.Contains(note, "  - f1.py:1 (python): line break\n") || !strings.Contains(note, "  - f0.py (python)") || !strings.Contains(note, "run build_test") {
 		t.Fatal(note)
+	}
+	if got := SyntaxCheckNote([]syntaxgate.Finding{{Path: "a\x1bb.py", Language: "python", Message: "m"}}, false); !strings.Contains(got, `  - "a\x1bb.py" (python)`) || strings.Contains(got, "\x1b") || strings.Contains(got, "build_test") {
+		t.Fatal(got)
 	}
 }
 
@@ -394,5 +584,47 @@ func TestRunWiresTheSyntaxGateAfterTheFinalEdit(t *testing.T) {
 	}
 	if strings.Join(order, ",") != "buildChecked,syntaxChecked,writeSCCTermination,launcherExit,alignExport,syntaxGateExit,writeSCCTermination" {
 		t.Fatal(order)
+	}
+	// The final gate lists the ignored files exactly when the export holds
+	// them: without tools (alignExport prunes them only with tools).
+	raw, err := os.ReadFile("launch_linux.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "syntaxGateExit(ctx, WorkspaceDirectory, code, baseline, !ToolsEnabled(p, a.Tools))") {
+		t.Fatal("the final gate's ignored listing is not tied to the tools mode")
+	}
+}
+
+// The Python checker runs in a fresh private directory under the
+// generation's tmp (never the shared tmp itself, where the generator could
+// have left a module), removed afterwards; a recording stand-in
+// interpreter shows where it ran.
+func TestSyntaxPythonRunsInAFreshPrivateDirectory(t *testing.T) {
+	withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", fixedGateway)
+	record := filepath.Join(t.TempDir(), "pwd")
+	fake := filepath.Join(t.TempDir(), "python3")
+	script := "#!/bin/sh\npwd > " + record + "\nls -A >> " + record + "\ncat > /dev/null\nprintf '[{\"ok\":true,\"limit\":false,\"line\":0,\"msg\":\"\"}]'\n"
+	if err := os.WriteFile(fake, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.writeState("tmp/json.py", "planted\n")
+	pythonInterpreter = fake
+	if r, err := workspaceSyntax(f.ctx, f.parent, f.baseline, true); err != nil || r.Refused() || r.Checked != 1 {
+		t.Fatal(r, err)
+	}
+	raw, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	dir := lines[0]
+	if filepath.Dir(dir) != filepath.Join(f.parent, "tmp") || !strings.HasPrefix(filepath.Base(dir), "ai-sdlc-syntax-python-") || len(lines) != 1 {
+		t.Fatal("the checker did not run in a fresh empty directory:", lines)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the private directory was left behind", err)
 	}
 }

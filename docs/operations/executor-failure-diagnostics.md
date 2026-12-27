@@ -630,20 +630,39 @@ through `go/parser`, JSON through `encoding/json` and YAML through `yaml.v3`
 (every document of a stream; aliases are not expanded). No model is called
 and nothing is fetched. Every other file is skipped with a recorded reason:
 `unsupported-language`, `base-unparseable` (the file's base version already
-failed to parse), `jsonc` (`tsconfig*.json`, `jsconfig*.json`, `.vscode/`,
-`devcontainer.json`, `.eslintrc.json`), `templated-yaml` (contains `{{`),
-`fixture-path` (under `testdata/`, `fixtures/` or `__fixtures__/`),
-`not-regular-file`, `parser-limit`, `over-limit` and
-`interpreter-unavailable`.
+failed to parse; a base that is not a regular file, such as a link, counts
+as no base), `jsonc` (TypeScript configuration such as `tsconfig.json`,
+`tsconfig.app.json` or `jsconfig.json`, a file in a `.vscode` directory,
+`devcontainer.json`, `.eslintrc.json`), `templated-yaml` (a YAML file under a
+`templates` directory, or one containing `{{` not preceded by `$`: a GitHub
+Actions `${{ ... }}` expression is parsed as plain YAML), `fixture-path` (a
+JSON or YAML file in a `testdata/`, `fixtures/` or `__fixtures__/`
+directory, or a Go file under `testdata/`; a Python file is never skipped
+as a fixture), `not-regular-file`, `parser-limit`, `over-limit` and
+`interpreter-unavailable`. The Python checker runs in a fresh private
+directory with an empty environment (apart from `LC_ALL`); isolated mode
+keeps a module planted in the repository or on `PYTHONPATH` out of it.
+
+The gate lists the files the export holds. A generation without generator
+tools exports every file of the repository, including new files its ignore
+rules ignore, so the gate lists those too. With tools, `alignExport` removes
+such files before the final gate, and the continuation does not nudge on
+them.
 
 The gate runs twice:
 
 - **After a clean SCC exit**, once the scope and build checks are done. If a
   changed file does not parse and the generation's step and time budgets
-  allow, SCC runs again on the same workspace. Its prompt is the original
+  allow, SCC runs again on the same workspace. This holds with or without
+  generator tools: the continuation needs three steps after one model call
+  per earlier run, and time for one model call window (plus one tool window
+  when the profile offers tools) before SCC's time budget ends. Its prompt is the original
   prompt plus a fixed note (`## Syntax check (ai-sdlc)`). The note names each
   file, its line, its language and the parser's message, sanitized to
-  printable ASCII and at most 200 bytes. The launcher does this at most twice
+  printable ASCII and at most 200 bytes. A path that is not a clean
+  repository path (for example one with a space) is listed Go-quoted with
+  non-ASCII and control bytes escaped. The note asks for a `build_test` run
+  only when the generation offers tools. The launcher does this at most twice
   (`MaxSyntaxNudges`). The continuation works like a build-check
   continuation: the finished candidate is snapshotted first, and a
   continuation that fails or is cut is restored and salvaged.
@@ -1304,7 +1323,7 @@ changed nothing net, which stops as `repair-no-change`.
 | `prepared-input` | `capture-prepared-input` | A prepared input did not decode: the original source, the assignment, the repair's starting tree or its review items. An assignment refused only because its expiry or its external review round's deadline passed is `claim-lapsed` (or `timeout`/`canceled` when the capture's context ended first), never `prepared-input`. | `stopped-safely` |
 | `lifecycle` | `capture-lifecycle` | The lifecycle could not capture at all: a concurrent capture held it, or it had already stopped or captured. The claim is not stopped again. | `stopped-safely` |
 | `internal` | `capture-internal` | The capture panicked. | `stopped-safely` |
-| `format-failed` | `capture-format-failed` | The manifest's formatter (the [format step](project-manifest-installation.md)) exited nonzero on the exported candidate, typically because it cannot parse a changed file (issue #1831, migration 0106). A formatter timeout or an invalid runner result is not this refusal: the candidate is captured unformatted, as before. | `failed` |
+| `format-failed` | `capture-format-failed` | The manifest's formatter (the [format step](project-manifest-installation.md)) exited nonzero on the exported candidate, typically because it cannot parse a changed file (issue #1831, migration 0106). A formatter timeout, an invalid runner result, or an exit that is no verdict (125 for a formatter not on the reviewed `PATH` or killed by a signal, 128 or above) is not this refusal: the candidate is captured unformatted, as before. | `failed` |
 
 Like `uncertain` before it, every reason is terminal for the attempt. It
 grants no candidate, retry, claim renewal or release, and only the claim

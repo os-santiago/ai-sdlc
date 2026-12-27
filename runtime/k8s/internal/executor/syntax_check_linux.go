@@ -33,16 +33,24 @@ var errSyntaxCheck = errors.New("syntax check unavailable")
 var gitObjectID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 // workspaceSyntax runs the syntax gate over the workspace's changes against
-// the baseline commit baseline, listed exactly as the scope check lists them
-// (workspaceChanges: the paths the export holds once alignExport pruned the
-// ignored ones). Deleted paths have nothing to parse; a changed path that is
-// not a regular file is skipped (not-regular-file). The base version of a
-// file is read, by its baseline blob id, only for a file that fails, so the
-// gate can skip a file that already failed to parse at the base.
-func workspaceSyntax(ctx context.Context, parent, baseline string) (syntaxgate.Report, error) {
+// the baseline commit baseline, listed as the export holds them
+// (workspaceChanges). With ignored, the new files the ignore rules ignore
+// are listed too: a generation without tools exports them (alignExport
+// prunes them only with tools), so the gate must parse them. With tools the
+// final gate runs after alignExport removed them, and a continuation does
+// not nudge on a file the export will not hold. Only the content of a file
+// in a language the gate parses is read. Deleted paths have nothing to
+// parse; a changed path that is not a regular file is skipped
+// (not-regular-file). The base version of a file is read, by its baseline
+// blob id, only for a file that fails, so the gate can skip a file that
+// already failed to parse at the base; a base that is not a regular file
+// has no blob id, and the file is decided without a base. The Python
+// checker runs in a fresh private directory, removed afterwards.
+func workspaceSyntax(ctx context.Context, parent, baseline string, ignored bool) (syntaxgate.Report, error) {
 	ctx, cancel := context.WithTimeout(ctx, syntaxCheckBound)
 	defer cancel()
-	changes, err := workspaceChanges(ctx, parent, baseline, "ai-sdlc-syntax-index", syntaxgate.MaxTotalBytes)
+	listing := changeListing{ignored: ignored, read: func(path string) bool { return syntaxgate.Language(path) != "" }}
+	changes, err := workspaceChanges(ctx, parent, baseline, "ai-sdlc-syntax-index", syntaxgate.MaxTotalBytes, listing)
 	if err != nil {
 		return syntaxgate.Report{}, errSyntaxCheck
 	}
@@ -62,7 +70,12 @@ func workspaceSyntax(ctx context.Context, parent, baseline string) (syntaxgate.R
 			blobs[c.Path] = c.BaseBlob
 		}
 	}
-	python := syntaxgate.CommandPython(pythonInterpreter, filepath.Join(parent, "tmp"))
+	scratch, err := os.MkdirTemp(filepath.Join(parent, "tmp"), "ai-sdlc-syntax-python-")
+	if err != nil {
+		return syntaxgate.Report{}, errSyntaxCheck
+	}
+	defer os.RemoveAll(scratch)
+	python := syntaxgate.CommandPython(pythonInterpreter, scratch)
 	report := syntaxgate.Check(ctx, files, python)
 	if report.Refused() {
 		// Read the base of each failing file that has one, and decide those
@@ -108,8 +121,34 @@ func syntaxChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop en
 	return syntaxCheck(ctx, runCtx, WorkspaceDirectory, a, p, prompt, started, end, run, baseline)
 }
 
+// syntaxNudge decides whether a syntax gate continuation may start, and with
+// which budget. usedSteps are the steps the earlier runs reported, runs how
+// many ran, and elapsed the time since the first run started. Unlike the
+// build check's buildNudge it needs no generator tools: a generation without
+// tools gets the same bounded repair (issue #1831), since its slip would
+// otherwise end as a terminal syntax stop. A continuation needs
+// MinNudgeSteps after one model call per earlier run's final answer, and
+// time for one model call window (and one tool window when the profile
+// offers tools) before SCC's own time budget ends. MaxSyntaxNudges bounds
+// how many start.
+func syntaxNudge(p Profile, runs, usedSteps int, elapsed time.Duration) (nudgePlan, bool) {
+	if usedSteps < 0 || runs < 1 {
+		return nudgePlan{}, false
+	}
+	steps := p.MaxSteps - usedSteps - runs
+	seconds := SCCSeconds(p) - int((elapsed+time.Second-1)/time.Second)
+	need := p.CallWindow()
+	if p.Tools != nil {
+		need += time.Duration(p.Tools.Seconds) * time.Second
+	}
+	if steps < MinNudgeSteps || time.Duration(seconds)*time.Second < need {
+		return nudgePlan{}, false
+	}
+	return nudgePlan{Steps: steps, Seconds: seconds}, true
+}
+
 // syntaxCheck is the syntax gate's continuation loop on the workspace under
-// parent. While a changed file does not parse and buildNudge allows, run
+// parent. While a changed file does not parse and syntaxNudge allows, run
 // starts SCC once more with the original prompt and SyntaxCheckNote, its
 // summary of the earlier run moved aside, after the finished candidate is
 // kept as a snapshot, at most MaxSyntaxNudges times. It returns the last
@@ -119,8 +158,9 @@ func syntaxChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop en
 // A continuation that ends cleanly is checked again against the build
 // record, so an edit it left unbuilt keeps the unbuilt-final-edit label.
 func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, run func(args []string) sccRun, baseline string) sccRun {
+	ignored := !ToolsEnabled(p, a.Tools)
 	for n := 0; n < MaxSyntaxNudges; n++ {
-		report, err := workspaceSyntax(runCtx, parent, baseline)
+		report, err := workspaceSyntax(runCtx, parent, baseline, ignored)
 		_, _ = io.WriteString(syntaxLog, syntaxLogLine("continue", report, err))
 		if err != nil || !report.Refused() {
 			return end
@@ -129,18 +169,16 @@ func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Pro
 		if !readable {
 			return end
 		}
-		// Fixing syntax needs no build_test call, so the tool calls spent do
-		// not decide (0); the steps and time do.
-		if _, fits := buildNudge(p, 0, runs, steps, 0, time.Since(started)); !fits {
+		if _, fits := syntaxNudge(p, runs, steps, time.Since(started)); !fits {
 			return end
 		}
 		original, err := os.ReadFile(prompt)
 		continued := fmt.Sprintf("%s/run/prompt-syntax-check-%d.md", parent, n+1)
-		if err != nil || os.WriteFile(continued, append(original, SyntaxCheckNote(report.Findings)...), 0600) != nil {
+		if err != nil || os.WriteFile(continued, append(original, SyntaxCheckNote(report.Findings, ToolsEnabled(p, a.Tools))...), 0600) != nil {
 			return end
 		}
 		finished, err := snapshotWorkspace(runCtx, parent, baseline)
-		plan, fits := buildNudge(p, 0, runs, steps, 0, time.Since(started))
+		plan, fits := syntaxNudge(p, runs, steps, time.Since(started))
 		if err != nil || !fits || os.Rename(SummaryFile(parent), fmt.Sprintf("%s/run/summary-syntax-%d.json", parent, n)) != nil {
 			return end
 		}
@@ -212,12 +250,14 @@ func generationSteps(parent string) (steps, runs int, ok bool) {
 // generation: for an exit the controller would export (exportedLauncherExit)
 // whose candidate holds a changed file that does not parse, it returns
 // SyntaxInvalidExitCode and that file's location; any other exit, a
-// candidate that parses and a gate that cannot tell keep code.
-func syntaxGateExit(ctx context.Context, parent string, code int, baseline string) (int, *syntaxgate.Finding) {
+// candidate that parses and a gate that cannot tell keep code. ignored
+// lists the ignored new files too (workspaceSyntax), for a generation
+// without tools, whose export holds them.
+func syntaxGateExit(ctx context.Context, parent string, code int, baseline string, ignored bool) (int, *syntaxgate.Finding) {
 	if !exportedLauncherExit(code) {
 		return code, nil
 	}
-	report, err := workspaceSyntax(ctx, parent, baseline)
+	report, err := workspaceSyntax(ctx, parent, baseline, ignored)
 	_, _ = io.WriteString(syntaxLog, syntaxLogLine("final", report, err))
 	if err != nil || !report.Refused() {
 		return code, nil

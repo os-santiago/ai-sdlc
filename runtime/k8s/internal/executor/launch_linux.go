@@ -376,7 +376,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	// first such file and line for the operator.
 	if p.Version == ProfileVersion {
 		var finding *syntaxgate.Finding
-		if code, finding = syntaxGateExit(ctx, WorkspaceDirectory, code, baseline); finding != nil {
+		if code, finding = syntaxGateExit(ctx, WorkspaceDirectory, code, baseline, !ToolsEnabled(p, a.Tools)); finding != nil {
 			if ValidSyntaxLocation(finding.Path, finding.Line) {
 				termination.SyntaxPath, termination.SyntaxLine = finding.Path, finding.Line
 			}

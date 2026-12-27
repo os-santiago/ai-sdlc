@@ -983,15 +983,24 @@ The worker's capture line names the outcome, for example
 candidate was formatting is refused as `repair-no-change`.
 
 The step calls no model. It stops a run in one case only: a formatter that
-exits nonzero refused the candidate's tree, and the capture is refused as
-`capture-format-failed` (issue #1831). It is not captured unformatted and
-handed to verification unnoticed. A changed file that does not parse is
+ran and exited with its own nonzero verdict refused the candidate's tree,
+and the capture is refused as `capture-format-failed` (issue #1831). It is
+not captured unformatted and handed to verification unnoticed. An exit that
+is no verdict on the candidate is `skipped/infrastructure`, and the
+candidate is captured unformatted as before: 125, which the runner reports
+for a formatter not on the reviewed `PATH` and for one killed by a signal
+(an out-of-memory kill, say), and 128 or above, a shell's report of a
+signal. A changed file that does not parse is
 normally caught earlier, by the launcher's
 [syntax gate](executor-failure-diagnostics.md#syntax-invalid-exit-29), which
 feeds it back to the generation. A formatter that fails on files the
 candidate did not touch (for example an intentionally invalid fixture) stops
-every candidate in the same way. Scope the formatter with `format.paths`, or
-fix its configuration. It needs both formatter
+every candidate in the same way. **Upgrade note:** before this change such a
+formatter was recorded as `failed/formatter-exit` and the candidate went on
+unformatted; now every candidate of that repository stops as
+`capture-format-failed`. Before upgrading, run the manifest's format command
+on the base branch: it must exit 0. Scope the formatter with `format.paths`,
+or fix its configuration. It needs both formatter
 timeouts, two minutes and its 25-second cleanup bound of the attempt's
 claim before capture; a generation that used its whole budget is captured
 unformatted (`skipped/time`). The pod and its ConfigMap are deleted before

@@ -110,18 +110,36 @@ func TestStoredSyntaxLocationIsBounded(t *testing.T) {
 		t.Fatal("a refused location wrote a row")
 	}
 	for name, values := range map[string][3]any{
-		"another exit": {28, "a.py", 1},
-		"path only":    {29, "a.py", nil},
-		"line only":    {29, nil, 1},
-		"space":        {29, "a b.py", 1},
-		"too long":     {29, strings.Repeat("a", 513), 1},
-		"line bound":   {29, "a.py", 10000001},
+		"another exit":  {28, "a.py", 1},
+		"path only":     {29, "a.py", nil},
+		"line only":     {29, nil, 1},
+		"space":         {29, "a b.py", 1},
+		"too long":      {29, strings.Repeat("a", 513), 1},
+		"line bound":    {29, "a.py", 10000001},
+		"parent":        {29, "../a.py", 1},
+		"inner parent":  {29, "src/../a.py", 1},
+		"absolute":      {29, "/a.py", 1},
+		"dot segment":   {29, "src/./a.py", 1},
+		"empty segment": {29, "src//a.py", 1},
+		"trailing":      {29, "src/", 1},
+		"dot":           {29, ".", 1},
+		"git":           {29, "src/.GIT/config", 1},
 	} {
 		if _, err := f.Admin.Pool.Exec(`INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,syntax_path,syntax_line) VALUES($1,$2,$3,$4,$5,$6)`,
 			l.durable.Claim.ID, pod, container, values[0], values[1], values[2]); err == nil || !strings.Contains(err.Error(), "23514") {
 			// 23514: check_violation. Any other error (a malformed check)
 			// would refuse valid rows too.
 			t.Fatal("database admitted, or refused for another reason:", name, err)
+		}
+	}
+	// Positive twins of the segment rules: dots inside a name are clean.
+	for _, path := range []string{".github/workflows/ci.yaml", "a..b/c.py", "src/.gitignore.json"} {
+		if _, err := f.Admin.Pool.Exec(`INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,syntax_path,syntax_line) VALUES($1,$2,$3,29,$4,1)`,
+			l.durable.Claim.ID, pod, container, path); err != nil {
+			t.Fatal("clean path refused:", path, err)
+		}
+		if _, err := f.Admin.Pool.Exec(`DELETE FROM execution_failures`); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if err := f.db.RecordExecutionFailureSyntax(ctx, l.durable, pod, container, candidate.SyntaxInvalidExitCode, valid); err != nil {

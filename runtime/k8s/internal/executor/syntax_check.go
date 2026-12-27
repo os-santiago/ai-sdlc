@@ -24,7 +24,8 @@ import (
 //
 //   - after a clean SCC exit, once the scope and build checks are done: while
 //     a changed file does not parse and the generation's step and time
-//     budgets allow (buildNudge, sized as the build check's continuations),
+//     budgets allow (syntaxNudge, sized as the build check's continuations
+//     but offered with or without generator tools),
 //     SCC runs again on the same workspace with the original prompt and a
 //     fixed note naming each file, line and parser message (SyntaxCheckNote),
 //     at most MaxSyntaxNudges times. The continuation is the build check's:
@@ -56,12 +57,33 @@ const MaxSyntaxNudges = 2
 // maxSyntaxNoteFindings bounds the findings one note lists.
 const maxSyntaxNoteFindings = 10
 
+// maxNotePathBytes bounds a path the note lists; a longer one is counted,
+// not listed.
+const maxNotePathBytes = 512
+
+// notePath is how the note names a finding's path: as is when it is a clean
+// repository path (project.CleanPath), otherwise Go-quoted with every
+// non-ASCII or control byte escaped (a name with a space, say), so the
+// generator can still find the file and no raw control text reaches the
+// prompt. false when the path is too long to list.
+func notePath(path string) (string, bool) {
+	if len(path) > maxNotePathBytes {
+		return "", false
+	}
+	if project.CleanPath(path) == nil {
+		return path, true
+	}
+	return strconv.QuoteToASCII(path), true
+}
+
 // SyntaxCheckNote is the fixed, installation-authored note a syntax gate
 // continuation's prompt ends with. Its only repository text is each
-// finding's path (listed only when it is a clean repository path,
-// project.CleanPath) and the parser's message, already sanitized to
-// printable ASCII and bounded (syntaxgate.Sanitize); the line is an integer.
-func SyntaxCheckNote(findings []syntaxgate.Finding) string {
+// finding's path (notePath: as is when clean, escaped otherwise) and the
+// parser's message, already sanitized to printable ASCII and bounded
+// (syntaxgate.Sanitize); the line is an integer. tools says whether the
+// generation offers generator tools: only then does the note ask for a
+// build_test run.
+func SyntaxCheckNote(findings []syntaxgate.Finding, tools bool) string {
 	var out strings.Builder
 	out.WriteString("\n\n## Syntax check (ai-sdlc)\n\n" +
 		"An earlier session of this generation already changed this workspace and finished, but these changed " +
@@ -69,12 +91,13 @@ func SyntaxCheckNote(findings []syntaxgate.Finding) string {
 		"would fail on them before running any test:\n\n")
 	listed, unlisted := 0, 0
 	for _, f := range findings {
-		if listed >= maxSyntaxNoteFindings || project.CleanPath(f.Path) != nil {
+		path, ok := notePath(f.Path)
+		if listed >= maxSyntaxNoteFindings || !ok {
 			unlisted++
 			continue
 		}
 		listed++
-		location := f.Path
+		location := path
 		if f.Line > 0 {
 			location += ":" + strconv.Itoa(f.Line)
 		}
@@ -85,8 +108,11 @@ func SyntaxCheckNote(findings []syntaxgate.Finding) string {
 	}
 	out.WriteString("\nKeep the existing changes; do not start the task over. Open each file at the line named, and fix " +
 		"the syntax with a targeted edit: complete a truncated line or string, close what is left open, restore " +
-		"the indentation. Do not delete the file or the code to make it parse. If you changed code, run build_test " +
-		"on its module. Then finish with a short summary.\n")
+		"the indentation. Do not delete the file or the code to make it parse. ")
+	if tools {
+		out.WriteString("If you changed code, run build_test on its module. ")
+	}
+	out.WriteString("Then finish with a short summary.\n")
 	return out.String()
 }
 
