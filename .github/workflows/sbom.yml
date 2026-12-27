@@ -15,14 +15,16 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Checksum-pinned Syft with a bounded retry of transient download
+      # failures (issue #1824); the pin lives in tools/ci_install_syft.py.
+      - name: Install the checksum-pinned Syft
+        timeout-minutes: 7  # above the installer's 240 s deadline plus socket timeouts
+        run: python3 tools/ci_install_syft.py
       - name: Generate CycloneDX SBOM of the current Go runtime
-        uses: anchore/sbom-action@fffec3d851af758d56fee099cf3fbf8aa8779843 # v0.24.3
-        with:
-          path: runtime/k8s
-          format: cyclonedx-json
-          output-file: ${{ runner.temp }}/ai-sdlc-sbom.cdx.json
-          upload-artifact: false
-          upload-release-assets: false
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: 'false'
+          SBOM_PATH: ${{ runner.temp }}/ai-sdlc-sbom.cdx.json
+        run: syft scan dir:runtime/k8s -o "cyclonedx-json=$SBOM_PATH"
       - name: Require CycloneDX with the Go dependency inventory
         env:
           SBOM_PATH: ${{ runner.temp }}/ai-sdlc-sbom.cdx.json
