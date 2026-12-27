@@ -497,6 +497,13 @@ def status(adapter):
         record = 'unreadable'
     result = {'chain': report['chain'], 'activePlan': (report.get('active') or {}).get('planDigest')}
     if report['chain'] == NONE:
+        if isinstance(record, dict) and record['version'] == rotation.HOME_VERSION_V2:
+            # A v2 cache is evidence of an earlier chain: the database was
+            # restored (resolve and genesis_plan refuse it), never "init".
+            result.update(cache=ROLLED_BACK, cacheEpoch=record['epoch'],
+                          warning='The local home record is at epoch ' + str(record['epoch']) + ' but the database '
+                          'records no home (a restored database backup?); see ' + MANUAL)
+            return result
         result['warning'] = 'No home chain yet: record it with ./install.sh repository home --init'
         return result
     result.update(repository=head_repository(report), epoch=report['head']['epoch'], headDigest=report['head']['digest'])

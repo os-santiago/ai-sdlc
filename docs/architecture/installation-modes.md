@@ -1502,10 +1502,11 @@ Exits, each writing exactly one terminal record under `repository-set-homes-clos
   created: a Namespace deletion cascades to everything in it, an operator's own Secrets included, and no
   precondition guards its contents. The result and the closed record name it (`namespaceKept`) with the manual
   command, for the operator to run once it holds nothing of theirs;
-- `--recover --confirm TOKEN`: a recorded set-home whose intent is lost is finished forward;
+- `--recover --confirm TOKEN`: a recorded set-home whose intent is lost is finished forward, and its history
+  record written when absent (a finished set-home keeps its full record);
 - `--clear-marker --confirm TOKEN`: a stale marker with no local intent. It watches the heartbeat, requires the
   runtime parked on the token's connection row (policy revision, project digest, intake digest, no external
-  review policy, no delivery without the allowlist grant; N1), deletes only labelled intake objects of the
+  review policy, the intake not paused, no delivery without the allowlist grant; N1), deletes only labelled intake objects of the
   rendered kinds (N2, N2a), keeps and reports the namespace as `--rollback` does, aborts the plan and removes
   the marker last (C2). `--rollback-candidates` lists the
   Helm revisions that bind, read-only.

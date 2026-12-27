@@ -1143,6 +1143,10 @@ def parked_on_row(adapter, uid, row, target):
     values = rotation.helm_values(adapter)
     if (values.get('merge') or {}).get('externalReviewJSON'):
         found.append('external review policy rendered')
+    if (values.get('runtime') or {}).get('intakePaused'):
+        # The set-home's intake hold: clearing the marker would leave the
+        # intake stopped with nothing left to resume it.
+        found.append('intake paused')
     if (values.get('delivery') or {}).get('enabled'):
         entry = rotation.allowlist_entry(rotation.read_allowlist(adapter, uid), target)
         if entry is None or entry.get('delivery') is None:
@@ -1242,12 +1246,15 @@ def recover(adapter, confirm, context=None):
         # The history records the move too, as finish does: its readers
         # (current_epoch, the delivery gate) count earlier records only up
         # to the newest set-home.
+        # Only when absent: a recover after the set-home finished never
+        # replaces its full record (journal, steps, snapshot reference).
         history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
-        rotation.write_state(history / (confirm + '.json'), {
-            'version': rotation.VERSION, 'planDigest': confirm, 'phase': rotation.DONE, 'recovered': True,
-            'finishedAt': rotation.utc_now(), 'completed': {'verify': result},
-            'plan': {'operation': OPERATION, 'setHome': True, 'home': target, 'target': target,
-                     'sourceHome': record['sourceHome'].lower(), 'clusterUID': uid}})
+        if not (history / (confirm + '.json')).exists():
+            rotation.write_state(history / (confirm + '.json'), {
+                'version': rotation.VERSION, 'planDigest': confirm, 'phase': rotation.DONE, 'recovered': True,
+                'finishedAt': rotation.utc_now(), 'completed': {'verify': result},
+                'plan': {'operation': OPERATION, 'setHome': True, 'home': target, 'target': target,
+                         'sourceHome': record['sourceHome'].lower(), 'clusterUID': uid}})
         rotation.write_served(adapter.state, target, confirm, uid)
         path, at = archive(adapter, 'recovered', {'planDigest': confirm, 'plan': {
             'operation': OPERATION, 'setHome': True, 'sourceHome': record['sourceHome'], 'target': target},
@@ -1291,6 +1298,8 @@ def rollback_candidates(adapter):
                 reasons.append('unreadable policy or intake')
         if (values.get('merge') or {}).get('externalReviewJSON'):
             reasons.append('external review policy rendered')
+        if (values.get('runtime') or {}).get('intakePaused'):
+            reasons.append('intake paused')
         candidates.append({'revision': revision, 'status': status, 'binds': not reasons, 'differs': reasons})
     kinds = intake_kinds(record['target'].lower())
     return {'version': CANDIDATES_VERSION, 'planDigest': record['planDigest'], 'label': 'ai-sdlc.io/home-plan='

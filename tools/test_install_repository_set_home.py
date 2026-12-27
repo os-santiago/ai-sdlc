@@ -211,6 +211,16 @@ class HomeReaderTests(HomeChainMixin, dbase.DisconnectHarness):
                                                           'epoch': 1, 'headDigest': 'a' * 64})
         with self.assertRaisesRegex(rotation.Refused, '^home-rolled-back'):
             home_chain.resolve(self.adapter())
+        # Status reports it (CodeRabbit on #1820), never "run home --init",
+        # and changes nothing.
+        before = (self.state / rotation.HOME).read_bytes()
+        status = home_chain.status(self.adapter())
+        self.assertEqual((status['chain'], status['cache'], status['cacheEpoch']), (home_chain.NONE, home_chain.ROLLED_BACK, 1))
+        self.assertNotIn('--init', status['warning'])
+        self.assertEqual((self.state / rotation.HOME).read_bytes(), before)
+        # A v1 record (no earlier chain) keeps the init advice.
+        rotation.write_state(self.state / rotation.HOME, {'version': rotation.HOME_VERSION, 'repository': HOME})
+        self.assertIn('--init', home_chain.status(self.adapter())['warning'])
 
     def test_h5_require_home_writes_v1_only_without_a_chain(self):
         (self.state / rotation.HOME).unlink()
@@ -1204,6 +1214,17 @@ class SetHomeExitTests(SetHomeHarness):
         with self.assertRaisesRegex(rotation.Refused, 'plan-'):
             self.closing_home('recover', 'f' * 64)
 
+    def test_recover_after_the_set_home_finished_keeps_its_history_record(self):
+        # CodeRabbit on #1820: a recover of a finished set-home never
+        # replaces its full history record with the recovered one.
+        result = self.run_set_home(confirm=self.planned_home()['confirm'])
+        path = self.state / rotation.HISTORY / (result['planDigest'] + '.json')
+        before = path.read_bytes()
+        self.assertIn('intakeJournal', rotation.read_state(path))
+        recovered = self.closing_home('recover', result['planDigest'])
+        self.assertTrue(recovered['recovered'])
+        self.assertEqual(path.read_bytes(), before)
+
     def test_recover_refuses_an_active_plan(self):
         token = self.interrupted_home('upgrade', after=True)
         (self.state / rotation.INTENT).unlink()
@@ -1255,8 +1276,8 @@ class SetHomeClearMarkerTests(SetHomeHarness):
         self.assertEqual(result['namespaceKept']['name'], INTAKE_NS)
 
     def test_n2_a_runtime_off_the_row_refuses_and_deletes_nothing(self):
-        # The held upgrade alone keeps B's served binding (freeze and the
-        # holds are not N1 content); a home-only value rendered is not.
+        # A home-only value rendered is off B's served binding (freeze is
+        # not N1 content).
         token = self.lost_after_upgrade()
         values = rotation.helm_values(self.adapter())
         values.setdefault('merge', {})['externalReviewJSON'] = self.external_review
@@ -1270,12 +1291,31 @@ class SetHomeClearMarkerTests(SetHomeHarness):
         self.assertEqual(after['configmaps'][AUTHORITY]['metadata']['annotations'],
                          before['configmaps'][AUTHORITY]['metadata']['annotations'], 'the marker stays')
 
+    def test_n1_the_held_upgrade_alone_is_not_parked_while_intake_is_paused(self):
+        # The held upgrade keeps B's binding digests but pauses the intake:
+        # clearing would leave it stopped. Its revision is never listed as
+        # binding; the helm rollback to one that is clears.
+        token = self.lost_after_upgrade()
+        self.assertIs(rotation.helm_values(self.adapter())['runtime']['intakePaused'], True)
+        with self.assertRaisesRegex(rotation.Refused, '^runtime-not-parked.*intake paused'):
+            self.closing_home('clear_marker', token)
+        candidates = set_home.rollback_candidates(self.adapter())['candidates']
+        for item in candidates:
+            values = connection.revision_values(self.adapter(), item['revision'])
+            if (values.get('runtime') or {}).get('intakePaused'):
+                self.assertFalse(item['binds'])
+                self.assertIn('intake paused', item['differs'])
+        self.helm_rollback()
+        self.assertTrue(self.closing_home('clear_marker', token)['markerCleared'])
+
     def test_n1_each_content_check_names_its_mismatch(self):
         token = self.lost_after_upgrade()
         self.helm_rollback()
         cases = {
             'external review policy rendered': lambda v: v.setdefault('merge', {}).update(externalReviewJSON='{}'),
             'delivery without the allowlist grant': lambda v: v.update(delivery={'enabled': True}),
+            # CodeRabbit on #1820: the set-home's intake hold still on.
+            'intake paused': lambda v: v.setdefault('runtime', {}).update(intakePaused=True),
         }
         for name, change in cases.items():
             with self.subTest(check=name):
