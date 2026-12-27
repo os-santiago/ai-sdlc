@@ -615,7 +615,10 @@ PROBE_FINISHED_202 = upstream_policy.FINISHED_202_OPENAI | {'length'}
 
 def _finished(choice):
     """Whether a buffered 202 answer's first choice names a final reason."""
-    return isinstance(choice, dict) and choice.get('finish_reason') in PROBE_FINISHED_202
+    reason = choice.get('finish_reason') if isinstance(choice, dict) else None
+    # Only a string can be a reason: a list or object must not reach the
+    # set lookup, where it would raise and kill the probe's worker.
+    return isinstance(reason, str) and reason in PROBE_FINISHED_202
 
 
 def _json_answer(body, accepted=False):

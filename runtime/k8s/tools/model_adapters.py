@@ -772,6 +772,8 @@ class _Call:
         # an earlier attempt's answer.
         self.upstream_status = None
         self.upstream_streamed = False
+        # The completion events that answer's stream delivered (``_Stream``).
+        self.upstream_events = 0
         # The payload whose compaction ``compacted`` counts, and the ids of
         # its tool result holders compacted so far.
         self.fitted = None
@@ -1428,7 +1430,7 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None):
     installation's private CA context (``upstream_tls_context``), or ``None``
     for the system trust store."""
     if seen is not None:
-        seen.upstream_status, seen.upstream_streamed = None, False
+        seen.upstream_status, seen.upstream_streamed, seen.upstream_events = None, False, 0
     raw = payload if isinstance(payload, bytes) else encode_payload(payload)
     if len(raw) > MAX_UPSTREAM_REQUEST_BYTES:
         raise UpstreamRequestTooLarge()
@@ -1518,6 +1520,10 @@ class _Stream:
             except Exception:
                 self.rewrite = None
         self.finish, self.usage, self.done, self.size = None, None, False, 0
+        # The completion events dispatched, mirrored on ``seen`` (a
+        # ``_Call``) when given, so a stream that fails still tells
+        # whether it had delivered any (``Adapter._accepted_failure``).
+        self.events, self.seen = 0, None
         self.data, self.data_size = [], 0  # the current event's data lines
 
     def keep(self, channel, text):
@@ -1570,6 +1576,9 @@ class _Stream:
             self.chunk(chunk)
         except (AttributeError, TypeError):
             raise _Stop(ValueError("invalid completion")) from None
+        self.events += 1
+        if self.seen is not None:
+            self.seen.upstream_events = self.events
 
     def chunk(self, chunk):
         if not isinstance(chunk, dict):
@@ -1678,7 +1687,7 @@ class _Stream:
         return answer
 
 
-def _read_completion(response, deadline, rewrite=None):
+def _read_completion(response, deadline, rewrite=None, seen=None):
     """An SSE stream is assembled while it is guarded; any other answer (a
     server that ignored ``stream``) is read as the bounded JSON body."""
     media = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -1688,14 +1697,16 @@ def _read_completion(response, deadline, rewrite=None):
             return json.loads(body)
         except (ValueError, RecursionError):
             raise _Stop(ValueError("invalid completion")) from None
-    return _Stream(DegenerateGuard(), rewrite).read(response, deadline)
+    stream = _Stream(DegenerateGuard(), rewrite)
+    stream.seen = seen
+    return stream.read(response, deadline)
 
 
 def post_completion(url, payload, headers, seconds, rewrite=None, context=None, seen=None):
     """POST once and return the answer in the non-streaming shape, streamed
     and guarded when the upstream streams (see ``_exchange``)."""
     answer = _exchange(url, payload, headers, seconds,
-                       lambda response, deadline: _read_completion(response, deadline, rewrite), context, seen)
+                       lambda response, deadline: _read_completion(response, deadline, rewrite, seen), context, seen)
     if seen is not None:
         seen.upstream_streamed = isinstance(answer, _Stream)
     return answer.answer() if isinstance(answer, _Stream) else answer
@@ -1796,6 +1807,9 @@ class Adapter:
         try:
             while True:
                 call.rewrite = guard if retried is None else None
+                # Only this attempt's own posts may name an accepted answer
+                # in a failure (``_accepted_failure``).
+                call.upstream_status, call.upstream_events = None, 0
                 try:
                     completion = self.backend(request, messages, tools, names, tokens,
                                               max(call.deadline - time.monotonic(), 0.001))
@@ -1804,9 +1818,10 @@ class Adapter:
                     request, retried = guard.retries[refused.refusal], refused.refusal.kind
                     messages, tools, names, tokens = validate_request(request)
                     continue
-                except Exception:
+                except Exception as failure:
+                    failure = self._accepted_failure(failure, call)
                     if kept is None:
-                        raise
+                        raise failure
                     (completion, refusal), retry = kept, None  # fail open: no worse than without the guard
                 else:
                     try:
@@ -1820,7 +1835,6 @@ class Adapter:
                 kept, request, retried = (completion, refusal), retry, refusal.kind
                 messages, tools, names, tokens = validate_request(request)
         except Exception as error:
-            error = self._accepted_failure(error, call)
             error.degenerate_retries = call.degenerate_retries
             error.rewrite_retries, error.copy_retries = int(retried == "rewrite"), int(retried == "copy")
             error.delete_retries = int(retried == "delete")
@@ -1842,19 +1856,24 @@ class Adapter:
 
     @staticmethod
     def _accepted_failure(error, call):
-        """``error`` with the status of an answer that was accepted before it
-        failed (``answered_status``, for the call's event only: the retry and
-        pacing policy read ``upstream_status``, which stays unset). A 202
-        whose answer then failed as a backend failure (empty, cut off, or a
-        stream without a final reason) is refused as ``upstream status``
-        instead, so it is never retried as a connection failure: a 202 may
-        come from an asynchronous provider whose body is a job, not an
-        answer, and posting again would start the generation again. A 200
-        keeps its retry."""
+        """A failure of one ``backend`` attempt (``complete`` resets the
+        call's status before each, so an error after it, such as a refused
+        retry request, is never named) with the status of an answer that
+        was accepted before it failed (``answered_status``, for the call's
+        event only: the retry and pacing policy read ``upstream_status``,
+        which stays unset). A 202 that failed as a backend failure before it
+        delivered any stream event (an empty body, an empty stream, or a
+        buffered answer cut off) is refused as ``upstream status`` instead,
+        so it is never retried as a connection failure: such a 202 may come
+        from an asynchronous provider whose body is a job, and posting
+        again would start the generation again. A 202 stream that had
+        delivered at least one event and then dropped is retried exactly
+        like the same 200 stream (audit of #1830)."""
         status = call.upstream_status
         if status is None or getattr(error, "upstream_status", None) is not None:
             return error
-        if status == ACCEPTED_STATUS and str(error).startswith("completion backend failed"):
+        if (status == ACCEPTED_STATUS and not call.upstream_events
+                and str(error).startswith("completion backend failed")):
             error = RuntimeError("upstream status: incomplete 202 answer")
         try:
             error.answered_status = status
@@ -1878,7 +1897,7 @@ class Adapter:
         ``FINISHED_202_ANTHROPIC``): it may be a job still running (audit of
         #1830). The ``truncated`` reason passes only where truncation does
         (the startup benchmark's probes)."""
-        if reason in final or (reason == truncated and self.truncation_ok):
+        if isinstance(reason, str) and (reason in final or (reason == truncated and self.truncation_ok)):
             return
         raise ValueError("invalid completion: unfinished 202 answer")
 

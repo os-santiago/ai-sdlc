@@ -91,10 +91,44 @@ class OpenAIStatusTests(UpstreamCase):
                 self.assertEqual(outcomes[0], outcomes[1])
                 self.assertTrue(outcomes[1].startswith(message), outcomes[1])
 
-    def test_an_empty_or_cut_off_202_stream_is_refused_while_200_keeps_its_class(self):
-        """Audit P2 of #1830: on 202 it is ``upstream status`` (never
-        transient); on 200 it stays a transient backend failure."""
-        for payload in (b"", stream(chunk(role="assistant", content="Reading"))):
+    def test_a_202_stream_cut_off_after_content_keeps_the_200_class(self):
+        """Delta audit of #1830 (coordinator decision): a 202 stream that
+        delivered events and then dropped is retried like 200; the 202 stays
+        visible for the event."""
+        payload = stream(chunk(role="assistant", content="Hello"), chunk(content=" world"))
+        for status in (200, 202):
+            FakeUpstream.reply = (status, payload, SSE)
+            with self.assertRaises(RuntimeError) as caught:
+                self.adapter().complete(REQUEST)
+            error = caught.exception
+            self.assertEqual(str(error), "completion backend failed")
+            self.assertTrue(upstream_policy.transient(error))
+            self.assertEqual((error.answered_status, getattr(error, "upstream_status", None)), (status, None))
+
+    def test_a_202_stream_without_a_final_reason_set_is_accepted_but_not_a_buffered_one(self):
+        """The final-reason set binds only buffered 202 answers (a stream
+        needs a reason, any reason)."""
+        FakeUpstream.reply = (202, stream(chunk(role="assistant", content="Hi"), chunk(finish="content_filter")), SSE)
+        self.assertEqual(self.adapter().complete(REQUEST).upstream_status, 202)
+        FakeUpstream.reply = (202, {"choices": [{"index": 0, "finish_reason": "content_filter",
+                                                 "message": {"role": "assistant", "content": "Hi"}}]}, {})
+        with self.assertRaises(ValueError):
+            self.adapter().complete(REQUEST)
+
+    def test_a_reason_that_is_not_a_string_is_invalid_not_a_crash(self):
+        for reason in (["stop"], {"a": 1}, 1, True):
+            with self.subTest(reason=reason):
+                FakeUpstream.reply = (202, {"choices": [{"index": 0, "finish_reason": reason,
+                                                         "message": {"role": "assistant", "content": "Hi"}}]}, {})
+                with self.assertRaises(ValueError) as caught:
+                    self.adapter().complete(REQUEST)
+                self.assertEqual(upstream_policy.failure_class(caught.exception), "invalid")
+
+    def test_an_empty_or_eventless_202_is_refused_while_200_keeps_its_class(self):
+        """Audit P2 of #1830: a 202 that delivered no stream event is
+        ``upstream status`` (never transient); on 200 it stays a transient
+        backend failure."""
+        for payload in (b"", b": ping\n\n", stream(done=True)):
             FakeUpstream.reply = (200, payload, SSE)
             with self.assertRaises(RuntimeError) as caught:
                 self.adapter().complete(REQUEST)
@@ -186,7 +220,7 @@ class AnthropicStatusTests(UpstreamCase):
         self.assertEqual((str(caught.exception), caught.exception.upstream_status), ("upstream status", 204))
 
     def test_a_202_needs_a_final_stop_reason(self):
-        for reason in (None, "pause_turn", "refusal", "max_tokens"):
+        for reason in (None, "pause_turn", "refusal", "max_tokens", ["end_turn"], {"a": 1}):
             with self.subTest(reason=reason):
                 FakeUpstream.reply = (202, dict(self.answer(), stop_reason=reason), {})
                 with self.assertRaises(ValueError):
@@ -275,6 +309,22 @@ class GatewayStatusTests(UpstreamCase):
         self.assertNotIn("retried", event)
         self.assertNotIn("retryStop", event)
 
+    def test_a_202_stream_cut_off_after_content_is_retried_like_200(self):
+        url = self.gateway()
+        payload = stream(chunk(role="assistant", content="Hello"), chunk(content=" world"))
+        hits = {}
+        for upstream in (200, 202):
+            FakeUpstream.seen = []
+            FakeUpstream.reply = (upstream, payload, SSE)
+            status, events = self.post(url)
+            hits[upstream] = len(FakeUpstream.seen)
+            [event] = events
+            self.assertEqual(status, 502)
+            self.assertEqual((event["outcome"], event["reason"], event["upstreamStatus"]), ("failed", "backend", upstream))
+            self.assertGreaterEqual(event["retried"], 1)
+        self.assertGreater(hits[202], 1)
+        self.assertEqual(hits[202], hits[200])
+
     def test_an_empty_200_stream_keeps_its_transient_retry(self):
         url = self.gateway()
         FakeUpstream.seen = []
@@ -285,6 +335,37 @@ class GatewayStatusTests(UpstreamCase):
         [event] = events
         self.assertEqual((event["outcome"], event["reason"], event["upstreamStatus"]), ("failed", "backend", 200))
         self.assertGreaterEqual(event["retried"], 1)
+
+
+class ScopedFailureTests(unittest.TestCase):
+    """Delta audit LOW-4 of #1830: only a failure of the attempt that
+    received an answer names its status; an error after it does not."""
+
+    def test_a_refused_retry_request_after_an_accepted_answer_names_no_status(self):
+        class Accepted(adapters.Adapter):
+            def backend(self, request, messages, tools, names, tokens, seconds):
+                self._call.upstream_status = 202
+                return adapters.Completion({"role": "assistant", "content": "x"}, upstream_status=202)
+
+        class Refusal:
+            kind = "rewrite"
+
+        class Guard:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def refused(self, message):
+                return Refusal()
+
+            def retry(self, refusal):
+                return {"messages": []}  # a retry request validate_request refuses
+
+        request = dict(REQUEST, tools=REQUEST["tools"] + [
+            {"type": "function", "function": {"name": "write_file", "description": "Write a file",
+             "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}])
+        with unittest.mock.patch.object(adapters, "RewriteGuard", Guard), self.assertRaises(ValueError) as caught:
+            Accepted(seconds=30).complete(request)
+        self.assertFalse(hasattr(caught.exception, "answered_status"))
 
 
 class SlowBody(BaseHTTPRequestHandler):

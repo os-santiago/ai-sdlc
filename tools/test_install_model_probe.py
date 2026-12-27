@@ -34,6 +34,8 @@ class Stub(BaseHTTPRequestHandler):
     # Set when a dripping test ends, so its handler thread stops instead of
     # sleeping on for 40 s into the tests that run after it (#1708).
     drip_done, drip_finished = threading.Event(), threading.Event()
+    # Releases the held-back body of /stream-slow-body-206 (#1830).
+    slow_release = threading.Event()
 
     def log_message(self, *args):
         pass
@@ -52,6 +54,24 @@ class Stub(BaseHTTPRequestHandler):
                 'tool_calls': [{'id': 'call_1', 'type': 'function',
                                 'function': {'name': 'read_file', 'arguments': '{}'}}]},
                 'finish_reason': None if json_202.group(1) == 'unfinished' else 'tool_calls'}]}).encode())
+        reason_202 = re.fullmatch(r'/reason-202-(content_filter|list|dict)/v1/chat/completions', self.path)
+        if reason_202:
+            reason = {'content_filter': 'content_filter', 'list': ['stop'], 'dict': {'a': 1}}[reason_202.group(1)]
+            return self.reply(202, json.dumps({'choices': [{'message': {'role': 'assistant', 'content': 'O'},
+                                                            'finish_reason': reason}]}).encode())
+        if self.path == '/stream-slow-body-206/v1/chat/completions' and body.get('stream'):
+            # The streamed request: a 206 status line at once, its body only
+            # when the test ends (or after 2 s).
+            try:
+                self.send_response(206)
+                self.send_header('Content-Length', '19')
+                self.end_headers()
+                self.wfile.flush()
+                Stub.slow_release.wait(2)
+                self.wfile.write(b'Service Unavailable')
+            except OSError:
+                pass
+            return
         if self.path == '/unfinished-202/v1/chat/completions':
             return self.reply(202, json.dumps({'id': 'job', 'status': 'in_progress', 'choices': [
                 {'message': {'role': 'assistant', 'content': 'O'}, 'finish_reason': None}]}).encode())
@@ -336,6 +356,25 @@ class ProbeTests(unittest.TestCase):
         self.assertIn('finish_reason', result['message'])
         result = probe.probe(self.upstream('/json-finished-202'))
         self.assertEqual((result['status'], result['httpStatus']), ('reachable', 202))
+
+    def test_a_202_reason_outside_the_final_set_is_invalid_response_never_a_timeout(self):
+        for name in ('content_filter', 'list', 'dict'):
+            with self.subTest(reason=name):
+                Stub.seen = []
+                result = probe.probe(self.upstream('/reason-202-%s' % name))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'invalid-response', 202))
+                self.assertNotIn('attempts', result)
+                self.assertEqual(len(Stub.seen), 1)
+
+    def test_the_second_request_is_refused_from_its_status_line(self):
+        Stub.slow_release.clear()
+        self.addCleanup(Stub.slow_release.set)
+        started = time.monotonic()
+        result = probe.probe(self.upstream('/stream-slow-body-206'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'http-status', 206))
+        self.assertLess(time.monotonic() - started, 1.5)
 
     def test_a_refused_status_is_decided_before_its_body_is_read(self):
         # LOW-3 of the #1830 audit: the slow body arrives 2 s after the

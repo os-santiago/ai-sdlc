@@ -1296,11 +1296,13 @@ or `tool_calls`; for the Messages API `stop_reason` `end_turn`, `tool_use` or
 `pause_turn` or `refusal` fails as `invalid`, and a truncation (`length`,
 `max_tokens`) as `truncated`, except in the startup benchmark, which
 truncates on purpose. A buffered 200 answer keeps the earlier rule: only a
-truncation is refused. An empty or cut-off 202 (no final reason in a
-stream, or a connection that ends mid-answer) fails as `upstream-status`
-and is not retried, because posting again could start an asynchronous
-generation again; the same failure on 200 is still retried as a transient
-`backend` failure. Any other status, for example 201, 204, 205 or 206, is
+truncation is refused. A 202 that ends before it delivered any stream
+event (an empty body, an empty stream, or a buffered answer cut off) fails
+as `upstream-status` and is not retried, because posting again could start
+an asynchronous generation again. A 202 stream that had delivered at least
+one event and then dropped, with no final reason, is retried exactly like
+the same 200 stream (a transient `backend` failure); its event still names
+`upstreamStatus: 202`. Any other status, for example 201, 204, 205 or 206, is
 refused from its status line, before its body is read, as
 `reason: upstream-status`, with its `upstreamStatus`, and is never retried.
 A call whose answer was accepted and then failed names that answer's status
