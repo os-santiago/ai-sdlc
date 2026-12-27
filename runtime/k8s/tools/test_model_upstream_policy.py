@@ -216,5 +216,162 @@ class SharedPolicyTests(unittest.TestCase):
         sleep.assert_called_once_with(5)
 
 
+
+class Headers:
+    """``get_all`` over a list of (name, value) pairs, like an HTTP message."""
+
+    def __init__(self, *pairs):
+        self.pairs = pairs
+
+    def get_all(self, name, default=None):
+        values = [value for key, value in self.pairs if key.lower() == name.lower()]
+        return values or default
+
+
+class RateLimitResetTests(UpstreamCase):
+    """The rate-limit reset hint (issue #1816): a bounded number or nothing."""
+
+    def test_plain_seconds_and_durations_are_read_rounded_up(self):
+        for value, seconds in (("0", 0), ("7", 7), ("600", 600), ("1s", 1), ("1.5s", 2), ("250ms", 1), ("6m0s", 360),
+                               ("1m", 60), ("10m", 600), ("007", 7)):
+            self.assertEqual(upstream_policy.rate_limit_reset(Headers(("x-ratelimit-reset", value))), seconds, value)
+
+    def test_malformed_negative_epoch_or_repeated_hints_are_ignored(self):
+        for value in ("", " ", "-5", "1e3", "abc", "1767225600", "601", "11m", "1h", "1d", "1.5", "s", "ms", "1,5s",
+                      "\u0661s", "1.2345s", "1000ms0"):
+            self.assertIsNone(upstream_policy.rate_limit_reset(Headers(("x-ratelimit-reset", value))), value)
+        self.assertIsNone(upstream_policy.rate_limit_reset(Headers(("x-ratelimit-reset", "3"), ("x-ratelimit-reset", "4"))))
+        self.assertIsNone(upstream_policy.rate_limit_reset(None))
+        self.assertIsNone(upstream_policy.rate_limit_reset(object()))
+        # A negative or malformed Retry-After reads as absent too.
+        for value in ("-1", "1.5", "Wed, 21 Oct 2026 07:28:00 GMT", ""):
+            self.assertIsNone(upstream_policy.retry_after(Headers(("Retry-After", value))), value)
+
+    def test_the_largest_well_formed_hint_wins(self):
+        headers = Headers(("x-ratelimit-reset-requests", "250ms"), ("x-ratelimit-reset-tokens", "12s"),
+                          ("x-ratelimit-reset", "1767225600"))
+        self.assertEqual(upstream_policy.rate_limit_reset(headers), 12)
+
+    def test_the_adapter_records_the_hint_beside_retry_after_and_never_the_text(self):
+        FakeUpstream.reply = (429, {"error": {"message": "paced by admission"}}, {"x-ratelimit-reset-tokens": "6m0s"})
+        adapter = adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "hosted-model", 5)
+        with self.assertRaises(RuntimeError) as failed:
+            adapter.complete(REQUEST)
+        error = failed.exception
+        self.assertEqual((error.upstream_status, error.retry_after, error.reset_after), (429, None, 360))
+        self.assertNotIn("paced", str(error))
+        # A soft target: it lengthens the wait up to the ladder's top step and
+        # never becomes the least wait.
+        with unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=3.0):
+            self.assertEqual(upstream_policy.retry_pause(error, 0),
+                             (upstream_policy.TRANSIENT_RETRY_PAUSE_SECONDS, upstream_policy.RESET_HINT_MAX_SECONDS))
+
+
+class PacedRetryPolicyTests(unittest.TestCase):
+    """``call_with_retries(paced=True)`` (issue #1816) with an injected clock
+    and sleeper: nothing really waits."""
+
+    def setUp(self):
+        self.now, self.waits = [100.0], []
+        for patcher in (unittest.mock.patch.object(upstream_policy.time, "monotonic", lambda: self.now[0]),
+                        unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        self.waits.append(seconds)
+        self.now[0] += seconds
+
+    @staticmethod
+    def busy(status=429, after=1):
+        error = RuntimeError("completion backend failed")
+        error.upstream_status, error.retry_after = status, after
+        return error
+
+    def failing(self, *errors, then=None):
+        """A call that raises ``errors`` in turn, then returns ``then``; with
+        no ``then`` its last error repeats forever."""
+        errors = list(errors)
+
+        def call(budget):
+            self.now[0] += 0.5
+            if errors:
+                raise errors.pop(0) if len(errors) > 1 or then is not None else errors[0]
+            return then
+        return call
+
+    def test_more_than_five_429s_then_an_answer_succeed_within_budget(self):
+        call = self.failing(*[self.busy()] * 8, then="ok")
+        result, attempts = upstream_policy.call_with_retries(call, 300, window=60, paced=True, sleep=self.sleep)
+        self.assertEqual((result, attempts.retries, attempts.stop, attempts.paced), ("ok", 8, None, True))
+        self.assertEqual(self.waits, [2, 5, 10, 20, 30, 30, 30, 30])
+
+    def test_without_paced_the_window_still_bounds_429s(self):
+        # The startup benchmark and the installer probe keep #1634's window.
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(self.failing(self.busy()), 300, window=60, sleep=self.sleep)
+        self.assertEqual(self.waits, [2, 5, 10, 20, 23])
+        self.assertEqual((failed.exception.attempts.stop, failed.exception.attempts.paced), (upstream_policy.STOP_WINDOW, False))
+
+    def test_the_retry_cap_still_bounds_a_paced_call(self):
+        call = self.failing(self.busy())
+        with unittest.mock.patch.object(upstream_policy, "TRANSIENT_RETRIES", 3), self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep)
+        self.assertEqual((failed.exception.attempts.retries, failed.exception.attempts.stop), (3, upstream_policy.STOP_RETRY_CAP))
+
+    def test_the_budget_stop_is_named_and_never_overruns(self):
+        start = self.now[0]
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(self.failing(self.busy()), 120, paced=True, sleep=self.sleep,
+                                              last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+        self.assertEqual(failed.exception.attempts.stop, upstream_policy.STOP_BUDGET_PACED)
+        self.assertLessEqual(self.now[0], start + 120)
+        # Without the last chance the margin is the full minimum.
+        self.now[0], self.waits = 100.0, []
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(self.failing(self.busy()), 120, paced=True, sleep=self.sleep)
+        self.assertLessEqual(self.now[0] - 100.0, 120 - upstream_policy.TRANSIENT_RETRY_MIN_SECONDS + 0.5)
+        self.assertEqual(failed.exception.attempts.stop, upstream_policy.STOP_BUDGET_PACED)
+
+    def test_cancellation_before_or_during_a_wait_stops_retrying(self):
+        import threading
+        cancelled = threading.Event()
+        calls = []
+
+        def call(budget):
+            calls.append(budget)
+            raise self.busy()
+
+        def sleep(seconds):
+            self.sleep(seconds)
+            cancelled.set()  # the caller leaves during the first wait
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 300, paced=True, cancelled=cancelled, sleep=sleep)
+        self.assertEqual((len(calls), self.waits, failed.exception.attempts.stop), (1, [2], upstream_policy.STOP_CANCELLED))
+        self.assertEqual(failed.exception.attempts.waited, 2)
+        # Already cancelled: no wait at all.
+        calls.clear()
+        self.waits = []
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 300, paced=True, cancelled=cancelled, sleep=self.sleep)
+        self.assertEqual((len(calls), self.waits, failed.exception.attempts.stop), (1, [], upstream_policy.STOP_CANCELLED))
+
+    def test_the_real_wait_is_the_cancellation_event(self):
+        import threading
+        cancelled = threading.Event()
+        threading.Timer(0.2, cancelled.set).start()
+        began = time.perf_counter()
+        attempts = upstream_policy.Attempts()
+        result = upstream_policy.wait_for_retry(self.busy(after=60), 0, self.now[0] + 300, attempts=attempts,
+                                                window=600, paced=True, cancelled=cancelled)
+        self.assertLess(time.perf_counter() - began, 10)
+        self.assertEqual((result[0], attempts.stop), (None, upstream_policy.STOP_CANCELLED))
+
+    def test_a_non_transient_failure_names_no_stop(self):
+        attempts = upstream_policy.Attempts()
+        self.assertIsNone(upstream_policy.wait_for_retry(self.busy(401), 0, self.now[0] + 300, attempts=attempts,
+                                                         paced=True, sleep=self.sleep))
+        self.assertEqual((attempts.stop, self.waits), (None, []))
+
 if __name__ == "__main__":
     unittest.main()

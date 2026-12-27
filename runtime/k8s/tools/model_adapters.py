@@ -75,7 +75,8 @@ from codexcli_openai_wrapper import (MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_
 # Retry-After is read once, by the shared upstream policy (also the startup
 # benchmark's and the installer probe's); its names stay importable here.
 from upstream_policy import (COMPLETIONS_SUFFIX, MESSAGES_SUFFIX, RETRY_AFTER_DIGITS,  # noqa: F401
-                             RETRY_AFTER_MAX, RETRY_AFTER_TOO_LONG, SAMPLING_PARAMETERS, endpoint_path, retry_after)
+                             RETRY_AFTER_MAX, RETRY_AFTER_TOO_LONG, SAMPLING_PARAMETERS, endpoint_path, rate_limit_reset,
+                             retry_after)
 
 # The worker/verifier broker allows the gateway timeout + 30 s (bounded at 600).
 UPSTREAM_SECONDS_MAX = 570
@@ -1436,6 +1437,8 @@ def _exchange(url, payload, headers, seconds, read, context=None):
         error = RuntimeError("completion backend failed")
         error.upstream_status = failure.code if type(failure.code) is int else 0
         error.retry_after = retry_after(failure.headers)
+        # A soft target for the wait, clamped by the caller (issue #1816).
+        error.reset_after = rate_limit_reset(failure.headers)
         failure.close()
         raise error from None
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, http.client.HTTPException, AttributeError):

@@ -53,6 +53,17 @@ answered with HTTP 502 and ``X-AI-SDLC-Model-Failure: upstream-rate-limited``,
 so the broker names the stop ``model-provider-rate-limited`` instead of a
 generic provider failure.
 
+A call the upstream is pacing (issue #1816: it answered 429) is not bounded
+by that window: it is retried, on the same jittered ladder with the upstream's
+``Retry-After`` as a lower bound (an ``x-ratelimit-reset`` hint only lengthens
+the planned wait, clamped like it), while the call's own budget holds the wait and the response margin.
+A 502 or other HTTP failure that follows the pacing is retried the same way;
+one without prior pacing, and any connection-level failure, keeps the window.
+A paced call that runs out of budget is answered like a final 429, and its
+event names the stop (``"retryStop": "budget-exhausted-while-paced"``; the
+other names are in ``upstream_policy.RETRY_STOPS``). A caller that disconnects
+ends the wait at once and no further attempt is made.
+
 Every upstream body is bounded by the upstream's request limit (issue #1015):
 the installation's optional ``AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES``,
 never above ``MAX_UPSTREAM_REQUEST_BYTES``. The adapter compacts earlier tool
@@ -92,9 +103,10 @@ from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, FAILURE_CLASSES,  #
                              TRANSIENT_BACKOFF_JITTER, TRANSIENT_BACKOFF_SECONDS, TRANSIENT_CLASSES,
                              TRANSIENT_RETRIES, TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
                              TRANSIENT_RETRY_MIN_SECONDS, TRANSIENT_RETRY_PAUSE_SECONDS,
-                             TRANSIENT_RETRY_WINDOW_SECONDS, TRANSIENT_STATUSES, backoff_seconds,
-                             call_with_retries, failure_class, retry_pause, retry_window, transient,
-                             wait_for_retry)
+                             TRANSIENT_RETRY_WINDOW_SECONDS, TRANSIENT_STATUSES, RESET_HINT_MAX_SECONDS,
+                             RETRY_AFTER_TOO_LONG, RETRY_STOPS, STOP_BUDGET, STOP_BUDGET_PACED, STOP_CANCELLED,
+                             STOP_RETRY_CAP, STOP_WINDOW, backoff_seconds, call_with_retries, failure_class, retry_pause, retry_window,
+                             transient, wait_for_retry)
 
 ATTEMPTS = 5
 # Short randomized backoff: contention between gateways sharing one upstream
@@ -143,7 +155,7 @@ WATCH_THREAD = "model-call-caller-watch"
 def log_call(outcome, started, seconds, reason=None, prompt=None, completion=None, estimated=None, recounted=0,
              degenerate_retries=0, withheld=0, rewrite_retries=0, rewrite_passed=0, copy_retries=0, copy_passed=0,
              delete_retries=0, delete_passed=0, retried_reason=None, request_bytes=None, compacted=0, size_retries=0,
-             upstream_status=None, retried_status=None, retries=0, retry_wait=None):
+             upstream_status=None, retried_status=None, retries=0, retry_wait=None, retry_stop=None):
     """One bounded event per completion: outcome, duration, the call budget,
     token counts, how many edit_file patches had their hunk counts repaired,
     when the degenerate-output guard fired, how many retries it spent
@@ -160,7 +172,9 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     (``retriedReason``) and, when it was an upstream HTTP status, that status
     (``retriedStatus``); a failed call answered by the upstream with an HTTP
     error records the status (``upstreamStatus``: 401, 403, 429, ...), so an
-    operator can tell a refused credential from a rate limit. Never request or
+    operator can tell a refused credential from a rate limit. A transient
+    failure that was not retried names why (``retryStop``, one of
+    ``RETRY_STOPS``; issue #1816). Never request or
     response content, tool names or paths.
     The outcome is ``ok``, ``failed`` (the upstream call failed or a bound
     refused its answer), ``refused`` (the gateway refused the request before
@@ -194,6 +208,8 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
             event["retriedStatus"] = retried_status
     if type(retry_wait) in (int, float) and 0 < retry_wait <= 3600:
         event["retryWaitSeconds"] = round(retry_wait, 1)
+    if outcome == "failed" and retry_stop in RETRY_STOPS:
+        event["retryStop"] = retry_stop
     if outcome == "failed" and type(upstream_status) is int and 100 <= upstream_status <= 599:
         event["upstreamStatus"] = upstream_status
     if type(request_bytes) is int and 0 < request_bytes <= 64 * 1024 * 1024:
@@ -363,8 +379,14 @@ class GatewayHandler(Handler):
             raise
         self.forwarded = True
         event = CallEvent()
-        finished = watch_caller(self.connection, lambda: event.emit(
-            lambda: log_call("abandoned", started, seconds, reason="caller-disconnected", withheld=withheld)))
+        # Set when the caller leaves: a wait between attempts ends at once and
+        # no further attempt is made (issue #1816).
+        cancelled = threading.Event()
+
+        def abandoned():
+            cancelled.set()
+            event.emit(lambda: log_call("abandoned", started, seconds, reason="caller-disconnected", withheld=withheld))
+        finished = watch_caller(self.connection, abandoned)
         try:
             try:
                 # The same logical call: one broker request, one response and
@@ -372,19 +394,23 @@ class GatewayHandler(Handler):
                 completion, attempts = call_with_retries(
                     lambda budget: self.server.adapter.complete(request, budget), seconds,
                     getattr(self.server.adapter, "honors_deadline", False), started=started,
-                    window=self.server.retry_window, last_chance=TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+                    window=self.server.retry_window, last_chance=TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
+                    paced=True, cancelled=cancelled, sleep=self.server.retry_sleep)
                 failures, waited = attempts.failures, attempts.waited
             except Exception as error:
                 spent = getattr(error, "attempts", None)
                 failures, waited = (spent.failures, spent.waited) if spent is not None else ([], 0.0)
+                stop = getattr(spent, "stop", None)
                 event.emit(lambda: log_call("failed", started, seconds, reason=failure_class(error),
                                             degenerate_retries=_retries(failures, error, "degenerate_retries"), withheld=withheld,
                                             rewrite_retries=_retries(failures, error, "rewrite_retries"),
                                             copy_retries=_retries(failures, error, "copy_retries"),
                                             delete_retries=_retries(failures, error, "delete_retries"),
-                                            upstream_status=getattr(error, "upstream_status", None),
+                                            upstream_status=getattr(error, "upstream_status", None), retry_stop=stop,
                                             **self._retried(failures, waited), **_sizes(failures, error)))
-                if rate_limited(error):
+                # A final 429, or a paced call whose budget ran out (whatever
+                # HTTP failure came last), is the provider's rate limit.
+                if rate_limited(error) or stop == STOP_BUDGET_PACED:
                     raise UpstreamRateLimited() from error
                 raise
             event.emit(lambda: log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens,
@@ -482,6 +508,9 @@ class GatewayServer(ThreadingMixIn, HTTPServer):
         self.call_window = call_window
         # The installation's retry window (upstream_policy.retry_window).
         self.retry_window = retry_window
+        # The wait between attempts of a forwarded call: None waits on the
+        # call's cancellation event (issue #1816); tests inject a sleeper.
+        self.retry_sleep = None
         self.profile = None
         # The last startup benchmark failure, for the termination message.
         self.benchmark_failure = None

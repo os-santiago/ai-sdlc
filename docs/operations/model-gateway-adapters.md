@@ -647,7 +647,8 @@ again, inside the same call, when all of these hold:
   not the attempts: the last wait is cut to what is left of it, and the call
   fails once less than 1 s is left. `TRANSIENT_RETRIES` (32) only bounds the
   count as a safety net; the window ends a call first (about 6 retries at
-  the default).
+  the default). **A paced call is not bounded by the window** (issue #1816):
+  see [paced calls](#paced-calls-retry-by-budget).
 - **Enough of the budget remains.** At least 30 s
   (`TRANSIENT_RETRY_MIN_SECONDS`) of the call's `budgetSeconds` must remain
   after the wait. The budget is the per-call `seconds` (the broker's
@@ -682,10 +683,56 @@ again, inside the same call, when all of these hold:
   understates the wait it needs. A `Retry-After` longer than what is left of
   the window or the budget is not waited, and the call fails at once (one
   past the 600 s parsing bound is still read, as `RETRY_AFTER_TOO_LONG`, so
-  it is refused rather than retried after a backoff). At the default window
-  a paced provider is retried after about 2, 5, 10, 20 and 23 s.
+  it is refused rather than retried after a backoff). An unpaced failure at
+  the default window is retried after about 2, 5, 10, 20 and 23 s. An
+  `x-ratelimit-reset`, `x-ratelimit-reset-tokens` or
+  `x-ratelimit-reset-requests` hint (plain seconds or a duration such as
+  `1.5s`, `6m0s` or `250ms`; the largest well-formed one) only lengthens
+  the planned wait, up to the ladder's 30 s top step
+  (`RESET_HINT_MAX_SECONDS`), and is then cut like any other wait. It never
+  refuses a retry by itself, because a reset hint says when a limit is full
+  again, often long after the next request would be admitted. A hint that is
+  malformed, sent twice, or longer than 600 s (an epoch timestamp, for
+  example) is ignored.
 - **The adapter keeps to its deadline.** The `agent-cli` adapter runs on its
   own fixed timeout, so it is never retried.
+
+### Paced calls: retry by budget
+
+A token-volume-paced provider (issue #1816) can hold one call for longer than
+the retry window. With the window as the bound, a 300 s call ran 5×`429`,
+then got a `502` at about 198 s and stopped with about 100 s of its budget
+unused. That happened twice in one generation. The gateway's real calls,
+generation and review alike, therefore treat a call as **paced** once the
+upstream answers it with `429`. From then on, every failure the upstream
+answers with a transient HTTP status (`429`, and a `502`, `503`, `504` or
+`529` that follows the pacing) is retried while the **call's budget** lasts,
+instead of the window:
+
+- The waits follow the same jittered ladder (2, 5, 10, 20, then 30 s),
+  and a `Retry-After` is still a lower bound. A 300 s call makes at most
+  about a dozen attempts, and `TRANSIENT_RETRIES` still caps the count.
+- **Hard ceiling.** Each wait is clamped so the response keeps its margin:
+  30 s after the wait, or 10 s for the one last-chance retry. A wait
+  that cannot be at least its `Retry-After` within that ceiling is never
+  slept: the call stops at once. A paced call never waits past its deadline,
+  and the deadline comes from the broker's call budget, so neither the
+  broker's call nor the run's generation budget is ever exceeded.
+- A `502` (or other transient status) with **no** `429` before it in the
+  same call is not pacing, and it keeps the window. So does a
+  connection-level failure, even inside a paced call: an outage keeps
+  today's bound and is never named a rate limit (#1495 tells an unreachable
+  provider apart).
+- A paced call that runs out of budget is answered like a final `429`: HTTP
+  502 with `X-AI-SDLC-Model-Failure: upstream-rate-limited`, so the stop
+  reads `model-provider-rate-limited`. Its event names the stop as
+  `"retryStop": "budget-exhausted-while-paced"`.
+- **Cancellation.** When the broker disconnects (its own deadline or a
+  cancellation), the wait in progress ends at once and no further attempt is
+  sent upstream. The call's one event is `abandoned`, as before.
+
+The startup benchmark and the installer's probe do not use paced mode. They
+keep the window exactly as before.
 
 The policy lives in one module, `runtime/k8s/tools/upstream_policy.py`
 (`call_with_retries`), shared by three callers (#1604):
@@ -750,12 +797,25 @@ retry once within an attempt.
 The call's one `model-call` event records the retries spent as
 `"retried": N`, the seconds measured waiting between attempts as `"retryWaitSeconds"`,
 and the first failed attempt's class in `"retriedReason"` (always `backend`
-today); its `reason`, on a failure, is the last attempt's:
+today); its `reason`, on a failure, is the last attempt's. A failed call whose
+last failure was transient but was not retried also names why, as
+`"retryStop"` (issue #1816), with one of these values:
+
+| `retryStop` | Meaning |
+|---|---|
+| `budget-exhausted-while-paced` | The upstream was pacing the call (it answered `429`), and the budget left cannot hold the next wait plus the response margin. This includes a `Retry-After` that does not fit. |
+| `budget-exhausted` | An unpaced call: the next wait would leave less than the minimum. |
+| `window-exhausted` | An unpaced call, or a connection failure in a paced call: the retry window is spent. |
+| `retry-cap` | `TRANSIENT_RETRIES` attempts were spent. |
+| `cancelled` | The caller disconnected during the call. |
+
+The examples:
 
 ```json
 {"event": "model-call", "outcome": "ok", "seconds": 78.1, "budgetSeconds": 250, "promptTokens": 9180, "completionTokens": 104, "estimated": false, "retried": 1, "retriedReason": "backend", "retryWaitSeconds": 2.1}
 {"event": "model-call", "outcome": "ok", "seconds": 49.6, "budgetSeconds": 250, "promptTokens": 9180, "completionTokens": 104, "estimated": false, "retried": 4, "retriedReason": "backend", "retryWaitSeconds": 37.9}
-{"event": "model-call", "outcome": "failed", "seconds": 68.0, "budgetSeconds": 250, "reason": "backend", "retried": 5, "retriedReason": "backend", "retryWaitSeconds": 67.4}
+{"event": "model-call", "outcome": "failed", "seconds": 68.0, "budgetSeconds": 250, "reason": "backend", "retried": 5, "retriedReason": "backend", "retryWaitSeconds": 67.4, "retryStop": "window-exhausted"}
+{"event": "model-call", "outcome": "failed", "seconds": 268.4, "budgetSeconds": 300, "reason": "backend", "retried": 11, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 241.9, "upstreamStatus": 429, "retryStop": "budget-exhausted-while-paced"}
 ```
 
 ## Upstream request limits
@@ -1180,7 +1240,7 @@ event also carries `"toolsWithheld": N` when the request offered tools outside
 the allowlist (absent otherwise).
 
 A call attempted again after a transient upstream failure carries
-`"retried": N` (the retries spent, 1 to 5), `"retriedReason"` and
+`"retried": N` (the retries spent, at most `TRANSIENT_RETRIES`), `"retriedReason"` and
 `"retryWaitSeconds"`, on success and on failure (see
 [Transient upstream failures](#transient-upstream-failures)); all are absent
 otherwise. A wait that overran and left too little budget for its retry is
