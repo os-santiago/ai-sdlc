@@ -12,6 +12,7 @@ DAILY_RELEASE_UPDATE_GOLDEN=1 and review the diff.
 """
 import contextlib
 import copy
+import datetime
 import html.parser
 import io
 import json
@@ -50,7 +51,7 @@ LEAKS = {
     'certificate': ('-----BEGIN CERTIFICATE-----', 'private-key'),
     'kubeconfig': ('client-key-data is set', 'kubeconfig-data'),
     'password-assignment': ('password=hunter2', 'credential-assignment'),
-    'token-assignment': ('token: abc', 'credential-assignment'),
+    'token-assignment': ('token: abc123def', 'credential-assignment'),
     'bearer': ('Authorization header Bearer abcdef123456', 'auth-header'),
     'url': ('see https://example.org/x', 'url'),
     'url-no-tld': ('ftp://files', 'url'),
@@ -61,7 +62,7 @@ LEAKS = {
     'ipv6-full': ('2001:db8:85a3:0:0:8a2e:370:7334', 'ipv6'),
     'hostname': ('mirror.internal', 'hostname'),
     'fqdn': ('registry.example.com', 'hostname'),
-    'localhost': ('localhost:8080', 'hostname'),
+    'localhost': ('localhost:8080', 'localhost'),
     'cluster-domain': ('apps.cluster-abc12.sandbox', 'cluster-domain'),
     'api-domain': ('api.ocp.lab', 'cluster-domain'),
     'svc': ('gateway.ai-sdlc.svc', 'hostname'),
@@ -70,6 +71,25 @@ LEAKS = {
     'macos-home': ('/Users/someone', 'home-path'),
     'tilde': ('read ~/kubeconfig', 'home-path'),
     'windows-home': ('C:\\Users\\someone', 'home-path'),
+    'var-home': ('mounted at /var/home/someone/x', 'home-path'),
+    'gitlab-token': ('glpat-' + 'abcdefghij0123456789', 'token-prefix'),
+    'slack-token': ('xoxb-' + '0123456789-abcdefghij', 'token-prefix'),
+    'hf-token': ('hf_' + 'AbCdEfGhIjKlMnOpQrSt', 'token-prefix'),
+    'tld-fr': ('push to depot.exemple.fr', 'hostname'),
+    'tld-ca': ('mirror.lab.ca', 'hostname'),
+    'tld-br': ('repo.empresa.br', 'hostname'),
+    'tld-eu': ('cache.vendor.eu', 'hostname'),
+    'tld-edu': ('git.university.edu', 'hostname'),
+    'tld-gov': ('portal.agency.gov', 'hostname'),
+    'tld-priv': ('build.office.priv', 'hostname'),
+    'fullwidth-dot': ('mirror\uff0einternal', 'hostname'),
+    'ideographic-dot': ('mirror\u3002corp', 'hostname'),
+    'fullwidth-ip': ('\uff11\uff10.0.0.1', 'ipv4'),
+    'arabic-indic-ip': ('\u0661\u0660.\u0668\u0669.0.\u0661\u0660\u0669', 'ipv4'),
+    'public-ip-no-version-context': ('host at 1.25.5.1 today', 'ipv4'),
+    'private-ip-in-version-context': ('bump the pin to 10.89.0.109', 'ipv4'),
+    'url-public-userinfo': ('https://user@github.com/x', 'url'),
+    'url-private-host': ('see https://wiki.office.priv/page', 'url'),
     'opaque-mixed': ('Zm9vYmFyQmF6UXV4MTIzNDU2Nzg5MA', 'opaque-string'),
     'opaque-alnum': ('a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8', 'opaque-string'),
 }
@@ -84,6 +104,18 @@ BENIGN = [
     'Upgrading from v0.2.0-beta.1 needs no migration.',
     'The commit 64768e2aaaf96a49b302037664407d4a0910e508 was validated.',
     'Bring your own model endpoint (OpenAI Chat Completions).',
+    # The audit's false positives (P2-3).
+    'Mirror images from quay.io and registry.redhat.io.',
+    'Bump golang to 1.25.5.1 and helm to v3.19.0.1.',
+    'Basic authentication is not supported.',
+    'Patch the apps.v1.Deployment rollout strategy.',
+    'No secret: is stored in the evidence.',
+    'The token: v1 format is unchanged.',
+    'Bearer tokens are rotated by the operator.',
+    'Modules from k8s.io, golang.org and cel.dev; see https://github.com/os-santiago/ai-sdlc/issues/1.',
+    'route.openshift.io and tekton.dev/v1 objects',
+    'release-notes.md, get.sh, daily_release.py and go.mod',
+    'the octets 300.1.2.3 and 01.2.3.4 are not addresses',
 ]
 
 
@@ -164,6 +196,9 @@ class Case(unittest.TestCase):
         self.previous = 'v0.2.0-beta.1'
         self.candidate = self.head
         self.main_ref = 'refs/remotes/origin/main'
+        clock = mock.patch.object(dr, 'today', return_value=datetime.date(2026, 12, 27))
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -227,9 +262,10 @@ class AcceptanceTest(Case):
         self.assertIn(dr.DEFAULT_UPGRADE[0].replace('.', '.', 1), notes.replace('\\', ''))
 
     def test_upgrade_from_another_revision_names_its_commit(self):
-        self.evidence['install']['from_revision'] = 'ab' * 20
+        origin = git(self.repo, 'rev-parse', 'main~3')
+        self.evidence['install']['from_revision'] = origin
         notes, _ = self.assert_accepted()
-        self.assertIn('upgrade from abababababab: pass', notes)
+        self.assertIn('upgrade from %s: pass' % origin[:12], notes)
 
     def test_fresh_install_needs_no_origin(self):
         # Positive twin of evidence-upgrade-without-origin.
@@ -265,7 +301,7 @@ class AcceptanceTest(Case):
         self.assert_accepted()
 
     def test_benign_free_text_is_accepted(self):
-        self.context['limitations'] = BENIGN
+        self.context['limitations'], self.context['highlights'] = BENIGN[:12], BENIGN[12:]
         notes, _ = self.assert_accepted()
         self.assertIn('Model tokens are counted per call', notes)
 
@@ -709,6 +745,245 @@ class RenderingTest(Case):
         rows = dr.deck_changes(items)
         self.assertEqual(rows[0], ('Features', 29, ['feat: item 1 (#1)'], 28))
         self.assertEqual(len(rows[1][2][0]), dr.DECK_TITLE_CHARS + len(' (ffffffffffff)'))
+
+
+
+LEAKY_SUBJECT = ('fix: allow 192.0.2.10 for /home/alice and ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2'
+                 + ' see https://evil.example/login (#15)')
+
+
+class AuditRoundOneTest(Case):
+    """Guards added for the independent audit at 3f59abe6."""
+
+    def _extend_main(self, subject, when='2026-12-26T16:00:00Z', body=None, branch='extra'):
+        git(self.repo, 'checkout', '-q', '-b', branch, self.head)
+        try:
+            sha = commit(self.repo, subject, when, body)
+        finally:
+            git(self.repo, 'checkout', '-q', 'main')
+        self.addCleanup(git, self.repo, 'branch', '-q', '-D', branch)
+        ref = 'refs/remotes/origin/' + branch
+        git(self.repo, 'update-ref', ref, sha)
+        self.addCleanup(git, self.repo, 'update-ref', '-d', ref)
+        self.main_ref = ref
+        self._retarget(sha)
+        return sha
+
+    def _retarget(self, sha):
+        self.candidate = sha
+        self.evidence['revision'] = sha
+        for run in self.checks['check_runs']:
+            run['head_sha'] = sha
+
+    # P1-1: commit subjects go through the refusal list.
+    def test_leaky_subject_is_refused_without_echo(self):
+        sha = self._extend_main(LEAKY_SUBJECT)
+        stderr = self.assert_refused('history-sensitive')
+        for leak in ('192.0.2.10', '/home/alice', 'ghp_', 'evil.example', 'https://'):
+            self.assertNotIn(leak, stderr)
+        self.assertIn(sha[:12], stderr)
+        for rule in ('home-path', 'hostname', 'ipv4', 'token-prefix', 'url'):
+            self.assertIn(rule, stderr)
+
+    def test_title_override_publishes_the_release(self):
+        # Positive twin: the same history with a replacement title.
+        sha = self._extend_main(LEAKY_SUBJECT)
+        self.context['title_overrides'] = {sha: 'fix: allow the documented test range'}
+        notes, deck = self.assert_accepted()
+        self.assertIn('- fix: allow the documented test range (#15)', notes)
+        self.assertIn(sha, notes)  # the release commit, in the header
+        for text in (notes, deck):
+            self.assertNotIn('192.0.2.10', text)
+            self.assertNotIn('/home/alice', text)
+
+    def test_leaky_override_is_refused(self):
+        sha = self._extend_main(LEAKY_SUBJECT)
+        self.context['title_overrides'] = {sha: 'see mirror.internal'}
+        self.assert_refused('context-sensitive')
+        self.context['title_overrides'] = {'main': 'x'}
+        self.assert_refused('context-schema')
+
+    def test_leaky_merge_body_line_is_refused(self):
+        git(self.repo, 'checkout', '-q', '-b', 'leaky-topic', self.head)
+        commit(self.repo, 'topic', '2026-12-26T16:00:00Z')
+        git(self.repo, 'checkout', '-q', '-b', 'leaky-main', self.head)
+        git(self.repo, 'merge', '-q', '--no-ff', 'leaky-topic', '-m', 'Merge pull request #16 from someone/topic',
+            '-m', 'Point the cache at 10.1.2.3', env={'GIT_AUTHOR_DATE': '2026-12-26T17:00:00Z',
+                                                    'GIT_COMMITTER_DATE': '2026-12-26T17:00:00Z'})
+        sha = git(self.repo, 'rev-parse', 'HEAD')
+        git(self.repo, 'checkout', '-q', 'main')
+        for branch in ('leaky-topic', 'leaky-main'):
+            self.addCleanup(git, self.repo, 'branch', '-q', '-D', branch)
+        git(self.repo, 'update-ref', 'refs/remotes/origin/leaky', sha)
+        self.addCleanup(git, self.repo, 'update-ref', '-d', 'refs/remotes/origin/leaky')
+        self.main_ref = 'refs/remotes/origin/leaky'
+        self._retarget(sha)
+        stderr = self.assert_refused('history-sensitive')
+        self.assertNotIn('10.1.2.3', stderr)
+
+    # L5: bidi and separators are neutralized in titles, refused in context.
+    def test_bidi_and_separators_in_titles_are_neutralized(self):
+        for char in ('\u2028', '\u2029', '\u202a', '\u202e', '\u2066', '\u2069', '\x1b', '\x7f'):
+            with self.subTest(char=repr(char)):
+                self.setUp()
+                self._extend_main('fix: safe%stext (#17)' % char, branch='bidi')
+                notes, deck = self.assert_accepted()
+                self.assertIn('fix: safe text (#17)', notes)
+                self.assertIn('fix: safe text (#17)', deck)
+                self.assertNotIn(char, notes + deck)
+                self.doCleanups()
+
+    def test_bidi_and_separators_in_context_are_refused(self):
+        for char in ('\u2028', '\u2029', '\u202a', '\u202e', '\u2066', '\u2069'):
+            with self.subTest(char=repr(char)):
+                self.context['highlights'] = ['Plain %s text.' % char]
+                self.assert_refused('context-schema')
+
+    # P2-1, L1, L2: check runs.
+    def _set(self, name, **fields):
+        run = next(run for run in self.checks['check_runs'] if run['name'] == name)
+        run.update(fields)
+
+    def test_skipped_or_neutral_image_and_sign_runs_are_red(self):
+        for name in ('images (worker)', 'sign (worker)'):
+            for conclusion in ('skipped', 'neutral'):
+                with self.subTest(name=name, conclusion=conclusion):
+                    self.setUp()
+                    self._set(name, conclusion=conclusion)
+                    stderr = self.assert_refused('checks-red')
+                    self.assertIn(name, stderr)
+
+    def test_all_skipped_listing_is_refused(self):
+        runs = [run for run in self.checks['check_runs'] if not run['name'].startswith(('images', 'sign'))]
+        for run in runs:
+            run['conclusion'] = 'skipped'
+        self.checks = {'total_count': len(runs), 'check_runs': runs}
+        self.assert_refused('checks-empty')
+        runs[0]['conclusion'] = 'success'  # positive twin: past the guard, to the image rule
+        self.assert_refused('checks-no-images')
+
+    def test_image_runs_must_come_from_github_actions(self):
+        for app in ({'slug': 'other-app'}, {}, None, 'github-actions'):
+            with self.subTest(app=app):
+                self.setUp()
+                self._set('sign (orchestrator)', app=app)
+                self.assert_refused('checks-red')
+        self.setUp()
+        self._set('lint', app={'slug': 'other-app'})  # other runs may come from any app, still green
+        self.assert_accepted()
+
+    def test_duplicate_or_missing_run_ids(self):
+        self.checks['check_runs'][1]['id'] = self.checks['check_runs'][0]['id']
+        self.assert_refused('checks-unreadable')
+        for run_id in (None, '1001', True):
+            with self.subTest(run_id=run_id):
+                self.setUp()
+                self.checks['check_runs'][1]['id'] = run_id
+                self.assert_refused('checks-unreadable')
+
+    def test_more_runs_than_the_total(self):
+        self.checks['total_count'] -= 1
+        self.assert_refused('checks-incomplete')
+
+    # L3: tags.
+    def _tag(self, name, ref):
+        git(self.repo, 'tag', name, ref)
+        self.addCleanup(git, self.repo, 'tag', '-d', name)
+
+    def test_version_must_beat_every_existing_tag(self):
+        self._tag('v0.2.0-beta.7', self.tag_commit)  # an older commit, a newer number
+        stderr = self.assert_refused('version-not-newer')
+        self.assertIn('v0.2.0-beta.7', stderr)
+        self.version = 'v0.2.0-beta.8'
+        self.assert_refused('previous-not-latest')  # beta.7 is now the newest tag on the history
+
+    def test_candidate_already_released_under_another_tag(self):
+        self._tag('v0.1.9', self.head)
+        self.assert_refused('git-already-released')
+
+    def test_previous_must_be_the_newest_tag_on_the_history(self):
+        self._tag('v0.2.0-beta.3', 'main~1')
+        self.version = 'v0.2.0-beta.4'
+        stderr = self.assert_refused('previous-not-latest')
+        self.assertIn('v0.2.0-beta.3', stderr)
+        self.previous = 'v0.2.0-beta.3'  # positive twin
+        self.evidence['install']['from_revision'] = git(self.repo, 'rev-parse', 'main~1')
+        self.assert_accepted()
+
+    def test_reproduction_after_a_later_release(self):
+        git(self.repo, 'checkout', '-q', '-b', 'later', self.head)
+        try:
+            later = commit(self.repo, 'feat: later work (#20)', '2026-12-28T10:00:00Z')
+        finally:
+            git(self.repo, 'checkout', '-q', 'main')
+        self.addCleanup(git, self.repo, 'branch', '-q', '-D', 'later')
+        git(self.repo, 'update-ref', 'refs/remotes/origin/later', later)
+        self.addCleanup(git, self.repo, 'update-ref', '-d', 'refs/remotes/origin/later')
+        self.main_ref = 'refs/remotes/origin/later'
+        self._tag('v0.2.0-beta.3', later)
+        self.assert_refused('version-not-newer')  # a new release must beat beta.3
+        self._tag('v0.2.0-beta.2', self.head)  # published: reproduce it
+        notes, _ = self.assert_accepted()
+        self.assertEqual(notes, (FIXTURES / 'expected' / dr.NOTES_NAME).read_text(encoding='utf-8'))
+
+    def test_unrelated_and_non_release_tags_are_ignored(self):
+        self._tag('security-log-signatures', self.head)
+        self._tag('vnext', self.head)
+        self.assert_accepted()
+
+    # L4: dates and the upgrade origin.
+    def test_evidence_in_the_future(self):
+        self.evidence['date'] = '2026-12-29'
+        self.assert_refused('evidence-in-future')
+        self.evidence['date'] = '2026-12-28'  # one day of skew is allowed
+        self.assert_accepted()
+
+    def test_upgrade_origin_must_be_an_earlier_commit_of_the_candidate(self):
+        for origin, why in (('ab' * 20, 'unknown'), (self.head, 'the candidate')):
+            with self.subTest(why=why):
+                self.evidence['install']['from_revision'] = origin
+                self.assert_refused('evidence-upgrade-origin')
+        git(self.repo, 'checkout', '-q', '-b', 'side', self.tag_commit)
+        try:
+            side = commit(self.repo, 'side work', '2026-12-21T10:00:00Z')
+        finally:
+            git(self.repo, 'checkout', '-q', 'main')
+        self.addCleanup(git, self.repo, 'branch', '-q', '-D', 'side')
+        self.evidence['install']['from_revision'] = side
+        stderr = self.assert_refused('evidence-upgrade-origin')
+        self.assertIn('not an ancestor', stderr)
+
+    # L7: the committer date decides, not the author date.
+    def test_committer_date_not_author_date(self):
+        git(self.repo, 'checkout', '-q', '-b', 'late', self.head)
+        try:
+            git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'late commit (#18)',
+                env={'GIT_AUTHOR_DATE': '2026-12-20T10:00:00Z', 'GIT_COMMITTER_DATE': '2026-12-28T10:00:00Z'})
+            sha = git(self.repo, 'rev-parse', 'HEAD')
+        finally:
+            git(self.repo, 'checkout', '-q', 'main')
+        self.addCleanup(git, self.repo, 'branch', '-q', '-D', 'late')
+        git(self.repo, 'update-ref', 'refs/remotes/origin/late', sha)
+        self.addCleanup(git, self.repo, 'update-ref', '-d', 'refs/remotes/origin/late')
+        self.main_ref = 'refs/remotes/origin/late'
+        self._retarget(sha)
+        self.evidence['date'] = '2026-12-27'  # after the author date, before the committer date
+        self.assert_refused('evidence-predates-candidate')
+        self.evidence['date'] = '2026-12-28'
+        self.assert_accepted()
+
+    # L8: the pull request number is the last (#N) only.
+    def test_pull_request_suffix_anchoring(self):
+        sha = self._extend_main('fix: follow-up of (#1714) (#1719)')
+        notes, _ = self.assert_accepted()
+        self.assertIn('- fix: follow-up of (#1714) (#1719)\n', notes)
+        self.assertNotIn('(#1714) (#1719) (%s)' % sha[:12], notes)
+        for subject, number, title in (('a (#1) (#2)', 2, 'a (#1)'), ('a (#1)x', None, 'a (#1)x'),
+                                       ('a (#0)', None, 'a (#0)'), ('a(#12)  ', 12, 'a')):
+            with self.subTest(subject=subject):
+                match = dr.PR_SUFFIX.search(subject)
+                self.assertEqual(int(match.group(1)) if match else None, number)
+                self.assertEqual(subject[:match.start()] if match else subject, title)
 
 
 class DeterminismTest(Case):

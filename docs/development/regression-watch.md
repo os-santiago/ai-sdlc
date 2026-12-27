@@ -184,7 +184,10 @@ python3 tools/evaluation/trend.py analyze docs/evidence/regression \
   four consecutive weekly runs show no R1, R2 or R3 regression.
 - **Release gates.** The exit criteria in the
   [release plan](../releases/release-plan.md#exit-criteria) still apply in full.
-  This agreement adds three conditions to every release:
+  This agreement adds three conditions to every stage promotion (Beta,
+  Release Candidate, General Availability). Daily pre-releases are not stage
+  promotions: their gate is in the
+  [daily pre-release runbook](../operations/daily-release.md):
   - four consecutive weekly runs with no R1, R2 or R3 regression, the last one
     on the release revision;
   - no open P0 or P1 defect;

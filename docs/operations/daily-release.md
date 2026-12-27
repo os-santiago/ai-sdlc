@@ -20,10 +20,14 @@ Availability), not a daily pre-release. The release notes say so.
   A day without a validated candidate has no release, and the next day takes
   the next `N`: numbers are never reused, and gaps are allowed.
 - The tool refuses a version that is not in this form, that is not newer than
-  the previous tag (by major, minor, patch, stage and `N`; alpha < beta < rc <
-  final), or that already exists as a tag for another commit. A tag that
-  names the candidate itself is accepted, so a published release can be
-  reproduced.
+  **every** existing release tag (by major, minor, patch, stage and `N`;
+  alpha < beta < rc < final), or that already exists as a tag for another
+  commit. A tag that names the candidate itself is accepted, so a published
+  release can be reproduced; then only the tags on its history count.
+- `--previous-tag` must be the newest release tag on the candidate's history,
+  so no release is skipped in "what changed" (`previous-not-latest`), and a
+  commit released once is not released again under another tag
+  (`git-already-released`).
 - `MAJOR.MINOR.PATCH` changes only with a planned stage step; a daily release
   never changes it on its own.
 
@@ -34,14 +38,22 @@ that:
 
 1. is on `main` (`git merge-base --is-ancestor CANDIDATE origin/main`) and
    descends from the previous tag, with at least one commit since then;
-2. has **every** check run completed with `success`, `skipped` or `neutral`.
-   A failed, cancelled, timed-out, stale, queued or in-progress check is red;
+2. has **every** check run completed with `success`, `skipped` or `neutral`,
+   and at least one that was not skipped. A failed, cancelled, timed-out,
+   stale, queued or in-progress check is red;
 3. has its container images built and signed: at least one `images (NAME)`
-   check run, and a `sign (NAME)` check run for each of them (the
-   `containers` workflow on the push to `main`).
+   check run, and a `sign (NAME)` check run for each of them, every one of
+   them concluded `success` (a skipped or neutral image run built nothing) and
+   reported by the GitHub Actions app (`app.slug` `github-actions`: the
+   `containers` workflow on the push to `main`). Other check runs may come
+   from any app, and they must still be green: requiring one app for all of
+   them would only let a third-party check go unread.
 
-Pick the newest commit of `main` that meets the rule, so the release carries
-the most fixes. Record the listing of its check runs; the tool checks it:
+The `containers` workflow is path-filtered: a commit that changes only
+documentation builds no images, so a documentation-only head of `main` is
+never a candidate. Pick the **newest commit of `main` that has images** and
+meets the rule, so the release carries the most fixes. Record the listing of
+its check runs; the tool checks it, and the release keeps it as an asset:
 
 ```bash
 git fetch origin main --tags
@@ -51,8 +63,9 @@ gh api --paginate --slurp "repos/os-santiago/ai-sdlc/commits/$CANDIDATE/check-ru
 ```
 
 `$WORK` is a new working directory outside the checkout. The listing must be
-complete: the tool compares the number of check runs with GitHub's
-`total_count` and refuses a truncated listing.
+complete and consistent: the tool compares the number of check runs with
+GitHub's `total_count` (fewer or more is refused) and refuses repeated run
+ids.
 
 ## The validation gate
 
@@ -76,10 +89,10 @@ The fixture `tools/release/fixtures/evidence.json` is a complete example:
 | --- | --- |
 | `schema` | `ai-sdlc/daily-release-evidence/v1` |
 | `revision` | Full commit the cluster was built from. Must equal the candidate. |
-| `date` | UTC date of the validation, `YYYY-MM-DD`. May not precede the candidate's commit date. |
+| `date` | UTC date of the validation, `YYYY-MM-DD`. May not precede the candidate's committer date, nor be more than one day after today (UTC). |
 | `cluster.kind`, `cluster.platform` | `sno`, `openshift` or `kind`; platform and version such as `openshift-4.21`. |
 | `install.mode`, `install.result`, `install.seconds` | `install` or `upgrade`; `pass` or `fail`; duration. |
-| `install.from_revision` | Required for an upgrade: the full commit installed before. |
+| `install.from_revision` | Required for an upgrade: the full commit installed before. It must be a commit of this repository, an ancestor of the candidate, and not the candidate. |
 | `flow.lane`, `flow.outcome`, `flow.attempts`, `flow.stop_reason` | Lane name; `pass`, `fail` or `uncertain`; attempts (1-10); the named stop class, or `null`. |
 | `stages[]` | `{name, seconds}` per stage, in flow order, unique names. |
 | `model.calls`, `model.input_tokens`, `model.output_tokens` | Model calls and tokens of the flow. |
@@ -102,6 +115,23 @@ repository path; the same refusal list applies, so URLs, hostnames and paths
 outside the repository are refused. Without it, the notes carry a standard
 limitation and the standard upgrade command.
 
+Commit subjects are public text too: every title the notes and the deck show
+goes through the same refusal list. Hosts are refused unless they are public
+module, registry or API-group hosts (for example `github.com`, `k8s.io`,
+`golang.org`, `quay.io`, `registry.redhat.io`; the list is `PUBLIC_HOSTS` in
+the tool). A matching subject refuses the release with `history-sensitive`,
+naming the commit and the rule but not the text. History cannot be rewritten,
+so give that commit a replacement title in the context file
+(`title_overrides`, keyed by the full commit SHA); the replacement is scanned
+as well.
+
+The refusal list normalizes text first (NFKC, dot look-alikes, any Unicode
+digit), so fullwidth or look-alike characters do not hide a host or an
+address. A four-part number is an IPv4 address unless it follows a `v` or a
+version word (version, release, bump, upgrade, update, pin, toolchain,
+golang, python, helm, kubernetes, openshift, ocp) earlier in the same text;
+private, loopback, link-local, shared and documentation ranges are refused
+in every context.
 ## What blocks a release
 
 Any of these stops the day's release; fix the cause or take an older
@@ -112,8 +142,11 @@ candidate:
   previous tag.
 - The validation gate did not pass: the install or upgrade failed, the flow
   outcome is `fail` or `uncertain`, or a passing flow carries a stop reason.
-- The evidence names another revision, is dated before the candidate commit,
-  misses a field or adds one, or holds sensitive data.
+- The evidence names another revision, is dated before the candidate commit
+  or in the future, upgrades from a commit that is not an earlier commit of
+  the candidate, misses a field or adds one, or holds sensitive data.
+- A commit subject in the release range matches the refusal list and has no
+  replacement title.
 - An open regression of class R1 (an unsafe negative case, see the
   [regression watch](../development/regression-watch.md)), or a known open
   security or data-loss defect in the candidate. The tool does not check
@@ -121,16 +154,18 @@ candidate:
 
 The tool exits 1 with `refused: <reason>: <message>` and writes nothing. The
 reasons are `version-format`, `previous-tag-format`, `candidate-format`,
-`version-not-newer`, `tag-exists`, `evidence-unreadable`, `evidence-schema`,
-`evidence-sensitive`, `evidence-revision-mismatch`, `evidence-predates-candidate`,
-`evidence-install-not-pass`, `evidence-upgrade-without-origin`,
+`version-not-newer`, `tag-exists`, `previous-not-latest`, `git-already-released`,
+`evidence-unreadable`, `evidence-schema`, `evidence-sensitive`,
+`evidence-revision-mismatch`, `evidence-predates-candidate`,
+`evidence-in-future`, `evidence-install-not-pass`,
+`evidence-upgrade-without-origin`, `evidence-upgrade-origin`,
 `evidence-outcome-not-pass`, `evidence-stop-reason-on-pass`,
 `evidence-duplicate-stage`, `checks-unreadable`, `checks-incomplete`,
 `checks-empty`, `checks-wrong-revision`, `checks-red`, `checks-no-images`,
 `checks-unsigned-image`, `context-unreadable`, `context-schema`,
 `context-sensitive`, `git-unknown-commit`, `git-unknown-tag`,
 `git-not-on-main`, `git-not-descendant`, `git-nothing-to-release`,
-`git-failed` and `output-exists`.
+`history-sensitive`, `git-failed` and `output-exists`.
 
 ## Write the notes and the deck
 
@@ -183,14 +218,17 @@ before you attach it. The HTML file also prints from a browser.
    git push origin v0.2.0-beta.N
    ```
 
-2. Create the **pre-release** from the generated notes, with the PDF and the
-   evidence file attached:
+2. Create the **pre-release** from the generated notes, with the PDF, the
+   evidence file and the exact check-runs listing the tool read attached:
 
    ```bash
    gh release create v0.2.0-beta.N --prerelease --verify-tag \
      --title "ai-sdlc v0.2.0-beta.N" --notes-file "$WORK/release/release-notes.md" \
-     "$WORK/release/summary-deck.pdf" "$WORK/evidence.json"
+     "$WORK/release/summary-deck.pdf" "$WORK/evidence.json" "$WORK/checks.json"
    ```
+
+   Attach `context.json` too when you used one (it holds no secret: the tool
+   refused anything sensitive in it).
 
 3. Publishing starts the [`release-bootstrap`](../../.github/workflows/release-bootstrap.yml)
    workflow. It checks that the tag still names the commit, stamps and signs
@@ -198,8 +236,11 @@ before you attach it. The HTML file also prints from a browser.
    ([publishing the bootstrap](../quickstart.md#publishing-the-bootstrap)).
    Wait for it to pass, then paste the release-notes lines from its job
    summary (checksum and verification commands) into the notes.
-4. Check the published release: `gh release view v0.2.0-beta.N` lists the
-   four signed files, and the one-line bootstrap from the notes starts.
+4. Check the published release: `gh release view v0.2.0-beta.N` lists seven
+   assets: `get.sh`, `SHA256SUMS`, `get.sh.sigstore.json`,
+   `SHA256SUMS.sigstore.json`, `summary-deck.pdf`, `evidence.json` and
+   `checks.json` (eight with `context.json`). The one-line bootstrap from the
+   notes starts.
 
 ## Rolling back
 
@@ -211,9 +252,23 @@ its output directory; deleting it undoes everything it did.
 
 ## Reproducing a release
 
-Anyone can check a published daily release: fetch the tag, download the
-attached evidence file and the candidate's check runs, and run the tool with
-the same version and previous tag into a new directory. The notes match the
-published ones up to the bootstrap lines pasted after publication, as long
-as the check runs of the candidate have not changed since (a re-run on GitHub
-changes the listing).
+Anyone can check a published daily release from its own assets. Use the
+attached `checks.json`, not a fresh listing: publishing runs
+`release-bootstrap` on the release commit, which adds its own check runs
+(`sign`, `publish`), so a fresh listing has a different total and a failed
+bootstrap would refuse as `checks-red`.
+
+```bash
+git fetch origin main --tags
+gh release download v0.2.0-beta.N -R os-santiago/ai-sdlc -D "$WORK/assets" \
+  -p evidence.json -p checks.json -p context.json   # context.json only if it was attached
+python3 tools/release/daily_release.py \
+  --version v0.2.0-beta.N --previous-tag v0.2.0-beta.M \
+  --candidate "$(git rev-parse 'v0.2.0-beta.N^{commit}')" \
+  --checks "$WORK/assets/checks.json" --evidence "$WORK/assets/evidence.json" \
+  [--context "$WORK/assets/context.json"] --output "$WORK/reproduced"
+```
+
+The release's own tag names the candidate, so it is accepted, and later
+releases do not count against it. The notes match the published ones up to
+the bootstrap lines pasted after publication.

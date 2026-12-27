@@ -11,26 +11,32 @@ Runbook: docs/operations/daily-release.md.
 
 It refuses, before writing anything, when:
 
-* the version is not ``vX.Y.Z-beta.N``, is not newer than the previous tag,
-  or already exists as a tag for another commit; the candidate is not a full
-  commit SHA;
+* the version is not ``vX.Y.Z-beta.N``, is not newer than every release tag,
+  or already exists as a tag for another commit; the previous tag is not the
+  newest release tag on the candidate's history; the candidate is already
+  released under another tag or is not a full commit SHA;
 * the validation evidence (spec/daily-release-evidence.schema.json) is not
-  strict JSON (at most 1 MiB and 16 levels deep), has a field the schema does not declare or misses a required
-  one, names another revision, is dated before the candidate commit, or does
-  not record a pass for both the installation and the flow;
-* the evidence or the context holds anything on the refusal list
-  (``SENSITIVE``): credentials, tokens, IP addresses, hostnames, URLs,
-  cluster domains, e-mail addresses or absolute home paths. The message names
-  the field and the rule, never the value;
-* the check-runs listing is for another commit, is truncated, holds a check
-  that is not completed with success, skipped or neutral, or shows no signed
-  container image build;
+  strict JSON (at most 1 MiB and 16 levels deep), has a field the schema does
+  not declare or misses a required one, names another revision, is dated
+  before the candidate commit or in the future, upgrades from a commit that is
+  not an earlier commit of the candidate, or does not record a pass for both
+  the installation and the flow;
+* the evidence, the context or any commit subject the outputs show matches
+  the refusal list (``sensitive_rules``): credentials, tokens, IP addresses,
+  non-public hostnames, URLs, cluster domains, e-mail addresses or absolute
+  home paths, after NFKC normalization. The message names the field or the
+  commit and the rule, never the value;
+* the check-runs listing is for another commit, is incomplete or repeats a run
+  id, holds a check that is not completed with success, skipped or neutral,
+  holds only skipped checks, or shows no image build and signature concluded
+  success by GitHub Actions;
 * the candidate is not on the main ref, does not descend from the previous
   tag, or adds no commit.
 
 Otherwise it writes OUTPUT_DIR/release-notes.md and OUTPUT_DIR/summary-deck.html.
 The output depends only on the inputs and the git objects: no clock, locale or
-environment value reaches it. OUTPUT_DIR must not exist; it is built in a
+environment value reaches it (the clock only refuses evidence dated in the
+future). OUTPUT_DIR must not exist; it is built in a
 temporary sibling and renamed into place, so a refusal or a crash never leaves
 a partial output.
 
@@ -49,6 +55,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -71,16 +78,50 @@ PREVIOUS = re.compile(r'v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]
                       r'(?:-(alpha|beta|rc)\.([1-9][0-9]{0,3}))?')
 STAGE_RANK = {'alpha': 0, 'beta': 1, 'rc': 2, None: 3}
 OK_CONCLUSIONS = {'success', 'skipped', 'neutral'}
+ACTIONS_APP = 'github-actions'
 IMAGE_CHECK = re.compile(r'images \(([^()]+)\)')
 SIGN_CHECK = re.compile(r'sign \(([^()]+)\)')
 
 # -- refusal list ---------------------------------------------------------------
 
-_TLDS = ('com|net|org|io|dev|app|ai|cloud|co|us|uk|de|cl|es|info|biz|xyz|site|tech|me|tv|local|localdomain|'
-         'internal|intranet|lan|corp|home|svc|cluster|example|test|invalid|arpa|nip|sslip')
+# Hosts that may be named in public text (commit subjects, context): public
+# module, registry and API-group hosts and their subdomains. Anything else
+# with a hostname shape is refused.
+PUBLIC_HOSTS = (
+    'github.com', 'githubusercontent.com', 'ghcr.io', 'k8s.io', 'kubernetes.io', 'golang.org', 'go.dev', 'gopkg.in',
+    'cel.dev', 'quay.io', 'redhat.io', 'redhat.com', 'docker.io', 'docker.com', 'gcr.io', 'pkg.dev', 'npmjs.com',
+    'npmjs.org', 'pypi.org', 'maven.org', 'apache.org', 'sigstore.dev', 'tekton.dev', 'openshift.io', 'coreos.com',
+    'cncf.io', 'opencontainers.org', 'json-schema.org', 'knative.dev', 'cert-manager.io', 'prometheus.io',
+    'kubevirt.io', 'istio.io', 'helm.sh', 'patternfly.org', 'nodejs.org', 'python.org', 'gnu.org', 'mozilla.org',
+    'w3.org', 'ietf.org', 'slsa.dev', 'spdx.org', 'cyclonedx.org', 'osv.dev', 'nvd.nist.gov',
+)
+# Final labels that are file extensions, not top-level domains, even when a
+# country code shares the spelling (release.py, get.sh, README.md).
+FILE_EXTENSIONS = frozenset(
+    'md sh py go js ts tsx jsx rs rb pl pm kt cs ps1 json yaml yml toml txt mod sum lock cfg ini xml sql html htm '
+    'css scss svg png jpg jpeg gif pdf pptx docx gz xz tgz zip tar log conf j2 tpl tmpl out env csv tsv c h cc cpp '
+    'hpp java class jar war so a o bin exe sig pem crt key pub asc diff patch proto bzl bazel star mk spec rpm deb '
+    'wasm map lua vim el ipynb dockerfile containerfile service timer socket target repo list'.split())
+# Generic and infrastructure top-level labels; every two-letter label is a
+# country code (assigned or reserved) and counts too.
+GENERIC_TLDS = frozenset(
+    'com net org edu gov mil int info biz name pro aero coop museum mobi asia tel travel jobs cat xxx arpa dev app '
+    'cloud tech site online store xyz top club shop blog page live email host network systems services solutions '
+    'company digital social space website fun icu vip link click world today news media agency studio design global '
+    'life art zone tools codes software computer engineering lab academy center group team works gmbh ltd inc llc '
+    'corp internal local localdomain lan intranet home priv private test example invalid localhost svc cluster nip '
+    'sslip onion'.split())
 _LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
-# (rule name, pattern). Matched case-insensitively against every key and
-# string value of the evidence and the context. Order does not matter.
+HOSTNAME = re.compile(r'(?<![a-z0-9.-])((?:' + _LABEL + r'\.)+([a-z][a-z0-9-]{1,62}))(?![a-z0-9-])', re.I)
+URL = re.compile(r'(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://([^/\s?#"\'<>]*)', re.I)
+DOTTED_QUAD = re.compile(r'(?<![0-9.])([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(?![0-9])')
+# A dotted quad is a version, not an address, after a "v" or when a version
+# word comes earlier in the same text; private, loopback, link-local, shared
+# and documentation ranges are refused regardless.
+VERSION_WORDS = re.compile(r'\b(?:versions?|releases?|bump(?:s|ed)?|upgrade[sd]?|update[sd]?|toolchain|golang|'
+                           r'python|helm|kubernetes|openshift|ocp|pin(?:s|ned)?)\b', re.I)
+# (rule name, pattern) for the rules that need no further judgment. Matched
+# case-insensitively on the NFKC-normalized text.
 SENSITIVE = (
     ('private-key', re.compile(r'-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)', re.I)),
     ('kubeconfig-data', re.compile(r'(?:client-key|client-certificate|certificate-authority)-data', re.I)),
@@ -88,18 +129,24 @@ SENSITIVE = (
                                 r'|\bsk-[A-Za-z0-9_-]{16,}|\bxox[abprs]-[\w-]{10,}|\bAKIA[0-9A-Z]{16}'
                                 r'|\bsha256~[\w-]{16,}|\bhf_[A-Za-z0-9]{16,})')),
     ('jwt', re.compile(r'\beyJ[\w-]{6,}\.[\w-]{6,}\.', re.I)),
+    # A keyword assigned a value that looks like one: at least six characters,
+    # with a digit or symbol ("password=hunter2"), so prose ("No secret: is
+    # stored") passes.
     ('credential-assignment', re.compile(r'\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key'
-                                         r'|authorization|credentials?)\b\s*[:=]', re.I)),
-    ('auth-header', re.compile(r'\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}', re.I)),
-    ('url', re.compile(r'(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://', re.I)),
+                                         r'|client[_-]?secret)\b\s*[:=]\s*["\']?'
+                                         r'(?=[^\s"\',;]{6,})[^\s"\',;]*[0-9_+/=.-]', re.I)),
+    # A scheme followed by a credential-shaped token: twelve or more token
+    # characters that are not all lower-case letters ("Basic authentication"
+    # and "Bearer tokens" pass).
+    ('auth-header', re.compile(r'\b(?i:bearer|basic)\s+(?![a-z]+\b)[A-Za-z0-9._~+/=-]{12,}')),
     ('email', re.compile(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@' + _LABEL + r'(?:\.' + _LABEL + r')+', re.I)),
-    ('ipv4', re.compile(r'(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])')),
     ('ipv6', re.compile(r'(?<![0-9a-z:])(?:[0-9a-f]{0,4}:){1,7}:(?:[0-9a-f]{0,4}:?){0,7}(?![0-9a-z])'
                         r'|(?<![0-9a-z:])(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}(?![0-9a-z:])', re.I)),
-    ('hostname', re.compile(r'(?<![a-z0-9.-])(?:' + _LABEL + r'\.)+(?:' + _TLDS + r')(?![a-z0-9-])|\blocalhost\b',
-                            re.I)),
+    ('localhost', re.compile(r'\blocalhost\b', re.I)),
+    # OpenShift route prefixes followed by at least two more labels, except a
+    # Kubernetes API version (apps.v1.Deployment).
     ('cluster-domain', re.compile(r'\b(?:apps|api|api-int|oauth-openshift|console-openshift-console)\.'
-                                  + _LABEL + r'\.', re.I)),
+                                  r'(?!v[0-9]+(?:alpha[0-9]*|beta[0-9]*)?\.)' + _LABEL + r'\.' + _LABEL, re.I)),
     ('home-path', re.compile(r'(?:/home/|/var/home/|/Users/|~/|\\Users\\)|(?<![\w.-])/root(?![\w.-])', re.I)),
 )
 # Opaque secrets: a long run mixing upper case, lower case and digits (base64,
@@ -108,6 +155,26 @@ SENSITIVE = (
 OPAQUE_MIXED = re.compile(r'[A-Za-z0-9+/=_]{24,}')
 OPAQUE_ALNUM = re.compile(r'[A-Za-z0-9]{32,}')
 PLAIN_DIGEST = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+# Dot look-alikes NFKC leaves alone (ideographic and halfwidth full stops, one
+# dot leader, small full stop).
+DOT_LIKE = str.maketrans({'。': '.', '｡': '.', '․': '.', '﹒': '.'})
+# Every pattern starts only at the beginning of a run (a lookbehind), so a scan
+# is linear in the text; longer strings are refused unscanned all the same.
+MAX_SCANNED_CHARS = 4096
+
+
+def normalize(text):
+    """NFKC (fullwidth letters, digits and dots become ASCII), dot look-alikes
+    as '.', and every Unicode decimal digit as its ASCII digit, so look-alikes
+    cannot slip an address or a host past the ASCII rules."""
+    text = unicodedata.normalize('NFKC', text).translate(DOT_LIKE)
+    return ''.join(str(unicodedata.decimal(char)) if not char.isascii() and unicodedata.decimal(char, None) is not None
+                   else char for char in text)
+
+
+def public_host(host):
+    host = host.lower().rstrip('.')
+    return any(host == allowed or host.endswith('.' + allowed) for allowed in PUBLIC_HOSTS)
 
 
 def _ipv6_like(text):
@@ -117,15 +184,58 @@ def _ipv6_like(text):
     return '::' in text or re.search('[a-f]', text, re.I) is not None or text.count(':') >= 7
 
 
-# Every pattern starts only at the beginning of a run (a lookbehind), so a scan
-# is linear in the text; longer strings are refused unscanned all the same.
-MAX_SCANNED_CHARS = 4096
+def _restricted(octets):
+    """Private, loopback, link-local, shared, documentation, unspecified and
+    multicast ranges: the addresses that name someone's infrastructure."""
+    a, b, c = octets[0], octets[1], octets[2]
+    return (a in (0, 10, 127) or a >= 224 or (a == 100 and 64 <= b <= 127) or (a == 169 and b == 254)
+            or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168) or (a, b, c) in ((192, 0, 2), (198, 51, 100),
+                                                                                       (203, 0, 113), (192, 0, 0))
+            or (a == 198 and b in (18, 19)))
+
+
+def _ipv4(text):
+    word = VERSION_WORDS.search(text)
+    first_word = word.start() if word else len(text)
+    for match in DOTTED_QUAD.finditer(text):
+        parts = match.groups()
+        if any(len(part) > 1 and part.startswith('0') for part in parts):
+            continue
+        octets = [int(part) for part in parts]
+        if max(octets) > 255:
+            continue
+        version = text[match.start() - 1:match.start()] in ('v', 'V') or first_word < match.start()
+        if _restricted(octets) or not version:
+            return True
+    return False
+
+
+def _hostname(text):
+    for match in HOSTNAME.finditer(text):
+        host, last = match.group(1), match.group(2).lower()
+        if last in FILE_EXTENSIONS or public_host(host):
+            continue
+        if len(last) == 2 and last.isalpha() or last in GENERIC_TLDS:
+            return True
+    return False
+
+
+def _url(text):
+    """A URL whose host is not a public one (a URL with no host, such as
+    file:///, is refused too)."""
+    for match in URL.finditer(text):
+        authority = match.group(1).rsplit('@', 1)[-1]
+        host = authority.rsplit(':', 1)[0] if authority.count(':') == 1 else authority
+        if '@' in match.group(1) or not public_host(host):
+            return True
+    return False
 
 
 def sensitive_rules(text):
     """The names of the refusal-list rules that text matches, sorted."""
     if len(text) > MAX_SCANNED_CHARS:
         return ['oversize-string']
+    text = normalize(text)
     found = set()
     for name, pattern in SENSITIVE:
         for match in pattern.finditer(text):
@@ -133,6 +243,9 @@ def sensitive_rules(text):
                 continue
             found.add(name)
             break
+    for name, check in (('ipv4', _ipv4), ('hostname', _hostname), ('url', _url)):
+        if check(text):
+            found.add(name)
     for match in OPAQUE_MIXED.finditer(text):
         word = match.group(0)
         if re.search('[A-Z]', word) and re.search('[a-z]', word) and re.search('[0-9]', word):
@@ -311,7 +424,19 @@ def check_evidence(evidence, candidate, schema):
         raise Refusal('evidence-schema', '$.date: not a calendar date') from None
 
 
+EVIDENCE_SKEW_DAYS = 1
+
+
+def today():
+    """The current UTC date: only used to refuse evidence dated in the
+    future, never written to the output."""
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
 def check_evidence_date(evidence, commit_date):
+    latest = (today() + datetime.timedelta(days=EVIDENCE_SKEW_DAYS)).isoformat()
+    if evidence['date'] > latest:
+        raise Refusal('evidence-in-future', 'the evidence is dated %s, after %s' % (evidence['date'], latest))
     if evidence['date'] < commit_date:
         raise Refusal('evidence-predates-candidate', 'the evidence is dated %s, before the candidate commit (%s)'
                       % (evidence['date'], commit_date))
@@ -336,21 +461,36 @@ def check_runs(listing, candidate):
                       ' fetch every page (gh api --paginate --slurp)' % len(runs))
     if not runs:
         raise Refusal('checks-empty', 'the candidate has no check runs')
-    red, names = [], []
+    red, ids, built, signed = [], set(), set(), set()
     for run in runs:
         if not isinstance(run, dict) or not isinstance(run.get('name'), str):
             raise Refusal('checks-unreadable', 'a check run has no name')
+        run_id = run.get('id')
+        if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id in ids:
+            raise Refusal('checks-unreadable', 'check run ids must be unique integers (%r)' % run['name'])
+        ids.add(run_id)
         if run.get('head_sha') != candidate:
             raise Refusal('checks-wrong-revision', 'check run %r is not for the candidate' % run['name'])
-        names.append(run['name'])
         if run.get('status') != 'completed' or run.get('conclusion') not in OK_CONCLUSIONS:
             red.append(run['name'])
+            continue
+        image, sign = IMAGE_CHECK.fullmatch(run['name']), SIGN_CHECK.fullmatch(run['name'])
+        if image or sign:
+            # The image build and its signature are what the release rests
+            # on: a skipped or neutral one built nothing, and only the
+            # repository's own GitHub Actions workflows may report them.
+            app = run.get('app')
+            if run.get('conclusion') != 'success' or not isinstance(app, dict) or app.get('slug') != ACTIONS_APP:
+                red.append(run['name'])
+                continue
+            (built if image else signed).add((image or sign).group(1))
     if red:
         raise Refusal('checks-red', 'not green: ' + ', '.join(sorted(red)))
-    images = sorted({m.group(1) for m in map(IMAGE_CHECK.fullmatch, names) if m})
-    signed = {m.group(1) for m in map(SIGN_CHECK.fullmatch, names) if m}
+    if all(run.get('conclusion') == 'skipped' for run in runs):
+        raise Refusal('checks-empty', 'every check run was skipped')
+    images = sorted(built)
     if not images:
-        raise Refusal('checks-no-images', 'no "images (...)" check run: the container images were not built')
+        raise Refusal('checks-no-images', 'no successful "images (...)" check run: the container images were not built')
     unsigned = [image for image in images if image not in signed]
     if unsigned:
         raise Refusal('checks-unsigned-image', 'built but not signed: ' + ', '.join(unsigned))
@@ -405,9 +545,59 @@ def check_history(repo, version, previous, candidate, main_ref):
         raise Refusal('git-nothing-to-release', 'the candidate is the commit of %s' % previous)
     if git(repo, 'merge-base', '--is-ancestor', previous_commit, candidate, check=False).returncode != 0:
         raise Refusal('git-not-descendant', 'the candidate does not descend from %s' % previous)
+    check_tags(repo, version, previous, candidate)
     stamp = git(repo, 'show', '-s', '--format=%ct', candidate).stdout.decode('ascii').strip()
     commit_date = datetime.datetime.fromtimestamp(int(stamp), datetime.timezone.utc).date().isoformat()
     return previous_commit, commit_date
+
+
+def release_tags(repo):
+    """{tag: commit} for every tag of the release form (vX.Y.Z[-stage.N])."""
+    output = git(repo, 'for-each-ref', '--format=%(refname:strip=2)%00%(objectname)%00%(*objectname)',
+                 'refs/tags/v*').stdout.decode('utf-8', 'replace')
+    tags = {}
+    for line in output.splitlines():
+        name, target, peeled = (line.split('\x00') + ['', ''])[:3]
+        if PREVIOUS.fullmatch(name):
+            tags[name] = peeled or target
+    return tags
+
+
+def check_tags(repo, version, previous, candidate):
+    """The new version is newer than every release tag; the candidate is not
+    released under another tag; the previous tag is the newest release tag on
+    the candidate's history (so no release is skipped in the notes)."""
+    every = release_tags(repo)
+    # Reproducing a published release: its own tag names the candidate, and
+    # later releases may exist, so only the tags on its history count.
+    reproducing = every.get(version) == candidate
+    tags = {name: commit for name, commit in every.items() if name != version}
+    already = sorted(name for name, commit in tags.items() if commit == candidate)
+    if already:
+        raise Refusal('git-already-released', 'the candidate is already released as %s' % ', '.join(already))
+    behind = [name for name, commit in tags.items()
+              if git(repo, 'merge-base', '--is-ancestor', commit, candidate, check=False).returncode == 0]
+    newest = max(behind if reproducing else tags, key=version_key)
+    if version_key(version, VERSION) <= version_key(newest):
+        raise Refusal('version-not-newer', '%s is not newer than the existing tag %s' % (version, newest))
+    latest = max(behind, key=version_key)
+    if latest != previous:
+        raise Refusal('previous-not-latest', 'the newest release tag before the candidate is %s, not %s'
+                      % (latest, previous))
+
+
+def check_upgrade_origin(repo, evidence, candidate):
+    """An upgrade starts from a known commit on the candidate's history."""
+    install = evidence['install']
+    if install['mode'] != 'upgrade':
+        return
+    origin = install['from_revision']
+    if origin == candidate:
+        raise Refusal('evidence-upgrade-origin', 'an upgrade cannot start from the candidate itself')
+    if _commit(repo, origin) != origin:
+        raise Refusal('evidence-upgrade-origin', 'install.from_revision is not a commit in this repository')
+    if git(repo, 'merge-base', '--is-ancestor', origin, candidate, check=False).returncode != 0:
+        raise Refusal('evidence-upgrade-origin', 'install.from_revision is not an ancestor of the candidate')
 
 
 PR_SUFFIX = re.compile(r'\s*\(#([1-9][0-9]{0,6})\)\s*$')
@@ -438,13 +628,19 @@ def classify(title):
     return 'other'
 
 
-def changes(repo, previous_commit, candidate):
+def changes(repo, previous_commit, candidate, overrides=None):
     """First-parent commits in previous..candidate, newest first, as dicts with
-    sha, number (PR number or None), title and group."""
+    sha, number (PR number or None), title and group.
+
+    Every rendered title goes through the refusal list: a commit subject (or
+    merge body line) naming a host, address, path or credential refuses the
+    release, naming the commit and the rule, never the text. overrides maps a
+    full commit SHA to a replacement title from the context file, for a
+    subject that cannot be published as it stands."""
     output = git(repo, 'log', '--first-parent', '--no-color', '--format=%H%x00%s%x00%b%x00',
                  '%s..%s' % (previous_commit, candidate)).stdout.decode('utf-8', 'replace')
     fields = output.split('\x00')
-    items = []
+    items, leaks = [], []
     for index in range(0, len(fields) - 2, 3):
         sha, subject, body = fields[index].strip(), fields[index + 1], fields[index + 2]
         if not SHA.fullmatch(sha):
@@ -458,8 +654,14 @@ def changes(repo, previous_commit, candidate):
             suffix = PR_SUFFIX.search(subject)
             if suffix:
                 number, title = int(suffix.group(1)), subject[:suffix.start()]
-        title = CONTROL.sub(' ', title).strip()[:300] or '(no subject)'
+        title = CONTROL.sub(' ', (overrides or {}).get(sha, title)).strip()[:300] or '(no subject)'
+        rules = sensitive_rules(title)
+        if rules:
+            leaks.append('%s [%s]' % (sha[:12], ', '.join(rules)))
         items.append({'sha': sha, 'number': number, 'title': title, 'group': classify(title)})
+    if leaks:
+        raise Refusal('history-sensitive', 'commit subjects match the refusal list (give each a title_overrides '
+                      'entry in the context file): ' + ', '.join(leaks))
     if not items:
         raise Refusal('git-nothing-to-release', 'no commit between the previous tag and the candidate')
     return items
@@ -703,10 +905,11 @@ def build(args):
     previous_commit, commit_date = check_history(args.repo, args.version, args.previous_tag, args.candidate,
                                                  args.main_ref)
     check_evidence_date(evidence, commit_date)
+    check_upgrade_origin(args.repo, evidence, args.candidate)
     release = {'version': args.version, 'previous': args.previous_tag, 'previous_commit': previous_commit,
                'candidate': args.candidate, 'evidence': evidence, 'context': context,
                'check_count': check_count, 'images': images,
-               'changes': changes(args.repo, previous_commit, args.candidate)}
+               'changes': changes(args.repo, previous_commit, args.candidate, context.get('title_overrides'))}
     return {NOTES_NAME: render_notes(release), DECK_NAME: render_deck(release)}
 
 
