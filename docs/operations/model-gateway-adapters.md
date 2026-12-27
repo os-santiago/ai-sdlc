@@ -132,9 +132,11 @@ timed out, 25 minutes later. Three read-only checks now name it as
    (202: some OpenAI-compatible providers answer a complete completion with it,
    [#1829](https://github.com/os-santiago/ai-sdlc/issues/1829)); any other
    status, 204 and 206 included, is `http-status`, decided from the status
-   line before any body is read. A buffered 202 answer must also name a final
-   `finish_reason` (`stop`, `tool_calls`, or `length`, since both probe
-   requests are the benchmark's own truncated ones), else it is
+   line before any body is read. A buffered 202 answer must also be an
+   assistant message with a final `finish_reason`: `stop` or `tool_calls`,
+   and `length` on the first request only (the benchmark's one-token latency
+   call; its tool call is not truncated). A streamed 202 must name a final
+   `finish_reason` other than `length`. Anything else is
    `invalid-response`. A reachable result reports the second request's
    status as `httpStatus`.
    Anything else refuses the installation, for example:
@@ -1296,10 +1298,13 @@ or `tool_calls`; for the Messages API `stop_reason` `end_turn`, `tool_use` or
 `pause_turn` or `refusal` fails as `invalid`, and a truncation (`length`,
 `max_tokens`) as `truncated`, except in the startup benchmark, which
 truncates on purpose. A buffered 200 answer keeps the earlier rule: only a
-truncation is refused. A 202 that ends before it delivered any stream
-event (an empty body, an empty stream, or a buffered answer cut off) fails
-as `upstream-status` and is not retried, because posting again could start
-an asynchronous generation again. A 202 stream that had delivered at least
+truncation is refused. An empty or malformed buffered 202 body (no JSON,
+JSON cut off mid-document, or no `choices`) fails as `invalid`, like the
+same 200 body. A 202 whose transfer fails before it delivered any stream
+event (an empty stream, a stream of keep-alive comments only, or a buffered
+body interrupted by the connection) fails as `upstream-status`. Neither is
+retried, because posting again could start an asynchronous generation
+again. A 202 stream that had delivered at least
 one event and then dropped, with no final reason, is retried exactly like
 the same 200 stream (a transient `backend` failure); its event still names
 `upstreamStatus: 202`. Any other status, for example 201, 204, 205 or 206, is

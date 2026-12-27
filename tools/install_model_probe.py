@@ -513,7 +513,10 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
     answer a complete completion with it; issue #1829) and any other status
     is http-status, refused from its status line before any body is read;
     httpStatus reports the real one. A buffered 202 answer must also name a
-    final finish_reason (PROBE_FINISHED_202), else it is invalid-response.
+    final finish_reason and be an assistant message (FIRST_FINISHED_202 on
+    the first request, SHAPE_FINISHED_202 on the second), and a 202 stream
+    must name a final finish_reason other than length, else it is
+    invalid-response.
     A reachable result's httpStatus is the second request's (the one shaped
     like the gateway's calls); the first request's status is checked by the
     same rule but not reported. Never raises for an upstream failure."""
@@ -551,9 +554,9 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
         answer = None
     if not isinstance(answer, dict) or not isinstance(answer.get('choices'), list) or not answer['choices']:
         return _result('unavailable', 'invalid-response', measured(), httpStatus=status, **spent.fields())
-    if status == upstream_policy.ACCEPTED_STATUS and not _finished(answer['choices'][0]):
+    if status == upstream_policy.ACCEPTED_STATUS and not _finished(answer['choices'][0], FIRST_FINISHED_202):
         return _result('unavailable', 'invalid-response', measured(), httpStatus=status,
-                       message='the 202 answer named no final finish_reason', **spent.fields())
+                       message=UNFINISHED_202, **spent.fields())
     # Reachable: the second request is the gateway's first benchmark call, in
     # the window the first request left (#1306).
     return _shape(upstream, headers, credential, deadline, opener, measured, spent)
@@ -579,7 +582,13 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
             return response.status, None, None
         media = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
         if media == 'text/event-stream':
-            return (response.status,) + _read_stream(response, credential)
+            names, problem, finish = _read_stream(response, credential)
+            # As the gateway reads a stream: a final reason, never a
+            # truncation (the benchmark's tool call is not truncated).
+            if (response.status == upstream_policy.ACCEPTED_STATUS and problem is None
+                    and (not isinstance(finish, str) or finish == 'length')):
+                problem = 'the 202 stream named no final finish_reason'
+            return response.status, names, problem
         return (response.status,) + _json_answer(response.read(BODY_LIMIT + 1),
                                                  response.status == upstream_policy.ACCEPTED_STATUS)
     try:
@@ -606,19 +615,29 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
     return _result('reachable', None, elapsed, httpStatus=status, **spent.fields())
 
 
-# A buffered 202 answer must name a final reason, as in the gateway
-# (upstream_policy.FINISHED_202_OPENAI). Both probe requests are the startup
-# benchmark's own, which the gateway runs with truncation allowed, so
-# "length" passes here too: the first request asks for one token.
-PROBE_FINISHED_202 = upstream_policy.FINISHED_202_OPENAI | {'length'}
+# A buffered 202 answer must be an assistant message with a final reason,
+# as in the gateway (upstream_policy.FINISHED_202_OPENAI). The first request
+# is the benchmark's latency probe, which asks for one token and which the
+# gateway runs with truncation allowed, so "length" passes there; the
+# second is the benchmark's tool call, which the gateway runs without it.
+FIRST_FINISHED_202 = upstream_policy.FINISHED_202_OPENAI | {'length'}
+SHAPE_FINISHED_202 = upstream_policy.FINISHED_202_OPENAI
+UNFINISHED_202 = 'the 202 answer was not a finished assistant message (role, finish_reason)'
 
 
-def _finished(choice):
-    """Whether a buffered 202 answer's first choice names a final reason."""
-    reason = choice.get('finish_reason') if isinstance(choice, dict) else None
+def _finished(choice, final):
+    """Whether a buffered 202 answer's first choice is an assistant
+    message (its role absent or "assistant", as the adapter reads it) whose
+    finish_reason is in ``final``."""
+    if not isinstance(choice, dict):
+        return False
+    message = choice.get('message')
+    if not isinstance(message, dict) or message.get('role', 'assistant') != 'assistant':
+        return False
+    reason = choice.get('finish_reason')
     # Only a string can be a reason: a list or object must not reach the
     # set lookup, where it would raise and kill the probe's worker.
-    return isinstance(reason, str) and reason in PROBE_FINISHED_202
+    return isinstance(reason, str) and reason in final
 
 
 def _json_answer(body, accepted=False):
@@ -634,8 +653,8 @@ def _json_answer(body, accepted=False):
     choices = answer.get('choices') if isinstance(answer, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None, 'the answer was not a Chat Completions JSON object'
-    if accepted and not _finished(choices[0]):
-        return None, 'the 202 answer named no final finish_reason'
+    if accepted and not _finished(choices[0], SHAPE_FINISHED_202):
+        return None, UNFINISHED_202
     calls = (choices[0].get('message') or {}).get('tool_calls')
     names = {}
     if isinstance(calls, list) and calls and isinstance(calls[0], dict):
@@ -647,17 +666,19 @@ def _json_answer(body, accepted=False):
 
 def _read_stream(response, credential):
     """One bounded SSE answer read to ``data: [DONE]`` or close:
-    (names, problem). names maps each streamed tool-call index to the name its
+    (names, problem, finish). finish is the last non-null finish_reason a
+    choice named (None when none did). names maps each streamed tool-call index to the name its
     deltas assembled; problem is the sanitized message of an in-stream error
     event, or a fixed line when an event is not a completion chunk or the
     stream passed STREAM_LIMIT, else None. As SSE defines and the gateway
     reads it (_Stream.line/dispatch), an event's ``data:`` lines accumulate
     until a blank line dispatches them."""
     names, problem, buffer, total, done, data = {}, None, b'', 0, False, []
+    finish = None
 
     def dispatch():
         """The accumulated data: lines of one event, joined with a line feed."""
-        nonlocal problem, done
+        nonlocal problem, done, finish
         if not data:
             return
         payload = b'\n'.join(data)
@@ -681,6 +702,8 @@ def _read_stream(response, credential):
         if not isinstance(choices, list):
             return
         for choice in choices:
+            if isinstance(choice, dict) and choice.get('finish_reason') is not None:
+                finish = choice['finish_reason']
             calls = (choice.get('delta') or {}).get('tool_calls') if isinstance(choice, dict) else None
             for call in calls or []:
                 if not isinstance(call, dict):
@@ -721,7 +744,7 @@ def _read_stream(response, credential):
         if buffer:
             feed(buffer)
         dispatch()  # close ends the last line and event
-    return names, problem
+    return names, problem, finish
 
 
 _FQDN = re.compile(r'(?=.{4,253}\Z)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]([-a-z0-9]{0,61}[a-z0-9])?\Z')

@@ -46,14 +46,37 @@ class Stub(BaseHTTPRequestHandler):
         Stub.counts[self.path] = count = Stub.counts.get(self.path, 0) + 1
         if self.path == '/slow/v1/chat/completions':
             time.sleep(3)
-        json_202 = re.fullmatch(r'/json-(unfinished|finished)-202/v1/chat/completions', self.path)
+        json_202 = re.fullmatch(r'/json-(unfinished|finished|user|length)-202/v1/chat/completions', self.path)
         if json_202 and body.get('stream'):
             # The streamed request answered by a buffered 202 JSON proposing
-            # read_file, its finish_reason null (a running job) or final.
-            return self.reply(202, json.dumps({'choices': [{'message': {'role': 'assistant', 'content': '',
+            # read_file: finish_reason null (a running job), final, final but
+            # from the user role, or a truncation.
+            kind = json_202.group(1)
+            return self.reply(202, json.dumps({'choices': [{'message': {
+                'role': 'user' if kind == 'user' else 'assistant', 'content': '',
                 'tool_calls': [{'id': 'call_1', 'type': 'function',
                                 'function': {'name': 'read_file', 'arguments': '{}'}}]},
-                'finish_reason': None if json_202.group(1) == 'unfinished' else 'tool_calls'}]}).encode())
+                'finish_reason': {'unfinished': None, 'length': 'length'}.get(kind, 'tool_calls')}]}).encode())
+        stream_202 = re.fullmatch(r'/stream-(unfinished|length)-202/v1/chat/completions', self.path)
+        if stream_202 and body.get('stream'):
+            # A 202 stream proposing read_file that ends without a final
+            # reason, or with a truncation (#1830).
+            event = {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_1',
+                     'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}}]},
+                     'finish_reason': None if stream_202.group(1) == 'unfinished' else 'length'}]}
+            data = b'data: ' + json.dumps(event).encode() + b'\n\ndata: [DONE]\n\n'
+            try:
+                self.send_response(202)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                pass
+            return
+        if self.path == '/role-202/v1/chat/completions':
+            return self.reply(202, json.dumps({'choices': [{'message': {'role': 'user', 'content': 'O'},
+                                                            'finish_reason': 'stop'}]}).encode())
         reason_202 = re.fullmatch(r'/reason-202-(content_filter|list|dict)/v1/chat/completions', self.path)
         if reason_202:
             reason = {'content_filter': 'content_filter', 'list': ['stop'], 'dict': {'a': 1}}[reason_202.group(1)]
@@ -375,6 +398,18 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
                          ('unavailable', 'http-status', 206))
         self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_a_202_must_be_a_finished_assistant_answer_as_the_gateway_reads_it(self):
+        # CodeRabbit threads on #1830: role, per-request truncation, streams.
+        for path, requests in (('/role-202', 1), ('/json-user-202', 2), ('/json-length-202', 2),
+                               ('/stream-unfinished-202', 2), ('/stream-length-202', 2)):
+            with self.subTest(path=path):
+                Stub.seen = []
+                result = probe.probe(self.upstream(path))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'invalid-response', 202))
+                self.assertIn('finish_reason', result['message'])
+                self.assertEqual(len(Stub.seen), requests)
 
     def test_a_refused_status_is_decided_before_its_body_is_read(self):
         # LOW-3 of the #1830 audit: the slow body arrives 2 s after the

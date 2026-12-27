@@ -1862,8 +1862,10 @@ class Adapter:
         was accepted before it failed (``answered_status``, for the call's
         event only: the retry and pacing policy read ``upstream_status``,
         which stays unset). A 202 that failed as a backend failure before it
-        delivered any stream event (an empty body, an empty stream, or a
-        buffered answer cut off) is refused as ``upstream status`` instead,
+        delivered any stream event (an empty stream, a stream of comments
+        only, or a buffered body interrupted by the connection; an empty or
+        malformed buffered body is already ``invalid``) is refused as
+        ``upstream status`` instead,
         so it is never retried as a connection failure: such a 202 may come
         from an asynchronous provider whose body is a job, and posting
         again would start the generation again. A 202 stream that had
