@@ -1022,8 +1022,8 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
 - **What keeps running:** the plan's `residual` lists what a dropped option leaves installed. For example, the
   vulnerability intake keeps filing issues in the home repository, and they wait for the return home. External
   review and delivery are chart-rendered, so the upgrade removes them.
-- **Tests:** `tools/test_install_repository_rotate.py` runs every phase against stubbed kubectl, helm, podman and
-  gh. It covers each refusal, the happy path, A→B→A and B→C→A restores, a crash and resume at each phase of a
+- **Tests:** `tools/test_install_repository_rotate.py` (with `tools/test_install_repository_restore.py` for the
+  restores) runs every phase against stubbed kubectl, helm, podman and gh. It covers each refusal, the happy path, A→B→A and B→C→A restores, a crash and resume at each phase of a
   rotation and of a restore, a canary sentinel that never reaches an output, argument or state file, and the plan's
   determinism. The migrator's two commands run against a real database in
   `runtime/k8s/components/migrator/cmd/repository_disconnect_test.go`; the live A→B→A run is #1645.
@@ -1136,7 +1136,7 @@ which only `repository allowlist` changes, one recorded revision at a time.
 - **Tests:** real-database tests are in `runtime/k8s/internal/store/repository_allowlist_test.go` (including the
   TRUNCATE guards read on a freshly migrated database, before any fixture) and
   `runtime/k8s/components/migrator/cmd/repository_allowlist_test.go`. The upgrade fence admits a source
-  without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_rotate.py` covers the command
+  without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_allowlist.py` covers the command
   (`AllowlistCommandTests`), the rotation's consumption, refusals and resume (`AllowlistRotationTests`), parity of
   the front doors and the installer identity.
 

@@ -789,7 +789,7 @@ class SetHomeHappyPathTests(SetHomeHarness):
         self.assertEqual(rotation.home_of(self.adapter(), OTHER), OTHER)
         self.assertFalse(rotation.built_in(HOME, OTHER), 'the old home leaves the built-in class')
         self.assertTrue(rotation.built_in(TARGET, OTHER), 'an evaluation repository of the new home\'s owner')
-        self.assertTrue(home_chain.scoped_intake(self.state, OTHER))
+        self.assertTrue(home_chain.scoped_intake(self.adapter(), OTHER))
 
     def test_n3_the_head_decides_the_scoped_intake_names_without_the_cache(self):
         # A plain run with --vulnerability-intake after the set-home: the
