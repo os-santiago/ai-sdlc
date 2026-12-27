@@ -363,11 +363,11 @@ func formatRuns(ctx context.Context, v project.Verification, tree workspacebundl
 		return candidateformat.Result{}, runnerFailure(repositorytests.RunnerFailureTreeMismatch, "imported tree does not match")
 	}
 	runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: scratch, ReapAll: os.Getpid() == 1}
-	code, timedOut, err := runner.Format(ctx)
+	code, timedOut, cause, err := runner.Format(ctx)
 	if err != nil {
 		return candidateformat.Result{}, runnerFailureWrap(repositorytests.RunnerFailureFormatError, err)
 	}
-	result := candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: code, TimedOut: timedOut, Removed: []string{}, Changes: []candidateformat.Change{}}
+	result := candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: code, TimedOut: timedOut, Removed: []string{}, Changes: []candidateformat.Change{}, Cause: formatCause(cause)}
 	if code != 0 || timedOut {
 		return result, nil
 	}
@@ -388,13 +388,24 @@ func formatRuns(ctx context.Context, v project.Verification, tree workspacebundl
 	if err != nil {
 		return candidateformat.Result{}, runnerFailure(repositorytests.RunnerFailureFormatCopy, "format copy failed")
 	}
-	code, timedOut, err = second.Format(ctx)
+	code, timedOut, _, err = second.Format(ctx)
 	if err != nil {
 		return candidateformat.Result{}, runnerFailureWrap(repositorytests.RunnerFailureFormatError, err)
 	}
 	changes, removed, truncated := candidateformat.Collect(second.Workspace, secondRoot, formatted)
 	result.Idempotent = code == 0 && !timedOut && len(changes) == 0 && len(removed) == 0 && !truncated
 	return result, nil
+}
+
+// formatCause maps the runner's observation to the result's cause.
+func formatCause(cause string) string {
+	switch cause {
+	case repositorytests.FormatCauseUnavailable:
+		return candidateformat.CauseUnavailable
+	case repositorytests.FormatCauseSignal:
+		return candidateformat.CauseSignal
+	}
+	return ""
 }
 
 // runFlags reads the optional arguments after the five positional ones:

@@ -164,7 +164,9 @@ func syntaxNudge(p Profile, runs, usedSteps int, elapsed time.Duration) (nudgePl
 // continuation that fails on its own, or that the run's own time cuts, gets
 // the finished candidate restored and is salvaged, as the build check's.
 // A continuation that ends cleanly is checked again against the build
-// record, so an edit it left unbuilt keeps the unbuilt-final-edit label.
+// record, on the whole candidate: an edit left unbuilt keeps (or gets) the
+// unbuilt-final-edit label, and a candidate whose every changed module was
+// built after its last edit loses an earlier one.
 func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, run func(args []string) sccRun, baseline string) sccRun {
 	for n := 0; n < MaxSyntaxNudges; n++ {
 		report, err := workspaceSyntax(runCtx, parent, baseline)
@@ -189,7 +191,6 @@ func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Pro
 		if err != nil || !fits || os.Rename(SummaryFile(parent), fmt.Sprintf("%s/run/summary-syntax-%d.json", parent, n)) != nil {
 			return end
 		}
-		unbuilt := end.unbuilt
 		end = run(continuationArgumentsAt(p, parent, continued, plan))
 		if end.byCallBudget && !end.byStop {
 			return end
@@ -210,7 +211,11 @@ func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Pro
 			}
 			end.err = nil
 		}
-		end.unbuilt = unbuilt || syntaxContinuationUnbuilt(runCtx, parent, a, baseline)
+		// The build check of the whole candidate as the continuation left
+		// it, not of the continuation's own edits: a continuation that
+		// built every changed module clears an earlier unbuilt label, and
+		// one that cannot be read keeps it (syntaxContinuationUnbuilt).
+		end.unbuilt = syntaxContinuationUnbuilt(runCtx, parent, a, baseline)
 	}
 	return end
 }

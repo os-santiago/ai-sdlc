@@ -724,15 +724,22 @@ func generationEnded(code *int) string {
 // syntaxAttributes are a stored syntax gate location's event attributes
 // (issue #1831): the file's base name, only when it is a flow-event value
 // (the value pattern admits no "/", so the directory is left to the worker
-// log line and the database row), and the line, only when it is positive.
+// log line and the database row), prefixed "file:" when only its first
+// character is refused (a name starting with "_" or "."), and the line,
+// only when it is positive.
 // Both are omitted for a row without a location or with an invalid one.
 func syntaxAttributes(path string, line int) (file, lineAttribute string) {
 	location := store.SyntaxLocation{Path: path, Line: line}
 	if path == "" || !location.Valid() {
 		return "", ""
 	}
-	if base := pathpkg.Base(path); flowevent.IsValue(base) {
+	// A base name the value pattern refuses only for its first character
+	// (__init__.py, .eslintrc.json) is shown as "file:<name>".
+	switch base := pathpkg.Base(path); {
+	case flowevent.IsValue(base):
 		file = base
+	case flowevent.IsValue("file:" + base):
+		file = "file:" + base
 	}
 	if line > 0 {
 		lineAttribute = strconv.Itoa(line)

@@ -25,6 +25,9 @@ func TestFlowConsoleNamesTheGenerationSyntaxStop(t *testing.T) {
 	}{
 		"location":      {candidate.SyntaxInvalidExitCode, "src/context_peer/gateway.py", 1397, "generation-syntax", "gateway.py", "1397", flowevent.KindFailed},
 		"line unknown":  {candidate.SyntaxInvalidExitCode, "pkg/m.py", 0, "generation-syntax", "m.py", "", flowevent.KindFailed},
+		"underscore":    {candidate.SyntaxInvalidExitCode, "pkg/__init__.py", 2, "generation-syntax", "file:__init__.py", "2", flowevent.KindFailed},
+		"dot file":      {candidate.SyntaxInvalidExitCode, ".eslintrc.json", 1, "generation-syntax", "file:.eslintrc.json", "1", flowevent.KindFailed},
+		"module":        {candidate.SyntaxInvalidExitCode, "module.py", 4, "generation-syntax", "module.py", "4", flowevent.KindFailed},
 		"older journal": {candidate.SyntaxInvalidExitCode, "", 0, "generation-syntax", "", "", flowevent.KindFailed},
 		"invalid path":  {candidate.SyntaxInvalidExitCode, "../x.py", 3, "generation-syntax", "", "", flowevent.KindFailed},
 		"other exit":    {candidate.UnbuiltFinalEditExitCode, "src/a.py", 3, "worker-exit-28", "", "", flowevent.KindStoppedSafely},

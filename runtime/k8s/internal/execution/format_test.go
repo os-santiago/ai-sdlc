@@ -131,13 +131,12 @@ func TestFormatterFailureOrDisallowedChangeKeepsTheCandidate(t *testing.T) {
 		"untouched file": {&fakeFormatter{result: formattedResult(candidateformat.Change{Path: formatSourcePath, Data: []byte(formattedJava)}, candidateformat.Change{Path: "src/main/java/Other.java", Data: []byte("class Other { }\n")})}, "refused/untouched-path"},
 		"harness file":   {&fakeFormatter{result: formattedResult(candidateformat.Change{Path: "src/pom.xml", Data: []byte("<project></project>\n")})}, "refused/untouched-path"},
 		"pod failure":    {&fakeFormatter{err: errors.New("transport")}, "skipped/infrastructure"},
-		// A formatter that did not decide (issue #1831 audits): 125 is the
-		// runner's "could not start" or "killed by a signal", 137 a shell's
-		// report of an out-of-memory kill, 126 and 127 "cannot execute" and
-		// "not found" (the runner's not-on-PATH is 127). None is a verdict
-		// on the candidate, so the capture is not refused.
-		"formatter killed":           {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 125, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/infrastructure"},
-		"formatter not found":        {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 127, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/formatter-unavailable"},
+		// A formatter that did not decide (issue #1831 audits): the runner's
+		// own observation (a signal, a program not found) or a shell
+		// wrapper's conventions (137, 126, 127). None is a verdict on the
+		// candidate, so the capture is not refused.
+		"formatter killed":           {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 125, Cause: candidateformat.CauseSignal, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/infrastructure"},
+		"formatter not found":        {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 127, Cause: candidateformat.CauseUnavailable, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/formatter-unavailable"},
 		"formatter cannot execute":   {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 126, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/formatter-unavailable"},
 		"formatter signal via shell": {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 137, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/infrastructure"},
 		"no cache":                   {&fakeFormatter{err: errFormatDependencies}, "skipped/dependencies-unavailable"},
@@ -175,7 +174,8 @@ func TestFormatterFailureOrDisallowedChangeKeepsTheCandidate(t *testing.T) {
 // as format-failed, no candidate row is written and the request stops with
 // that reason.
 func TestFormatterExitRefusesTheCapture(t *testing.T) {
-	for _, code := range []int{1, 2, 123, 124} {
+	// 125 and 200 exited by the formatter itself are verdicts too.
+	for _, code := range []int{1, 2, 123, 124, 125, 200} {
 		fake := &fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: code, Removed: []string{}, Changes: []candidateformat.Change{}}}
 		f, _, _, err, _ := captureWithFormatter(t, fake)
 		if DiagnosticStage(err) != "capture-format-failed" || len(fake.requests) != 1 {

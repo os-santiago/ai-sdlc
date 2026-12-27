@@ -447,3 +447,18 @@ func TestPlantedModulesCannotFakeAPass(t *testing.T) {
 		t.Fatalf("the isolated interpreter did not refuse: %+v", r)
 	}
 }
+
+// An empty Python source (an empty __init__.py base, which arrives as nil)
+// is compiled as an empty string, never sent as null: a file whose empty
+// base parses keeps its finding instead of becoming interpreter-unavailable.
+func TestEmptyPythonSourceIsCompiled(t *testing.T) {
+	python := interpreter(t)
+	results, err := python(context.Background(), []Source{{Path: "pkg/__init__.py", Data: nil}, {Path: "b.py", Data: []byte{}}})
+	if err != nil || len(results) != 2 || !results[0].OK || !results[1].OK {
+		t.Fatal(results, err)
+	}
+	r := Check(context.Background(), []File{{Path: "pkg/__init__.py", Data: []byte("def f(:\n"), Base: nil, HasBase: true}}, python)
+	if len(r.Findings) != 1 || r.Findings[0].Path != "pkg/__init__.py" || len(r.Skipped) != 0 {
+		t.Fatalf("report = %+v", r)
+	}
+}

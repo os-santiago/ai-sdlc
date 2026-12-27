@@ -52,7 +52,14 @@ func CommandPython(interpreter, dir string) PythonChecker {
 		}
 		items := make([]item, len(sources))
 		for i, s := range sources {
-			items[i] = item{s.Path, s.Data}
+			// An empty source (an empty __init__.py, an empty base blob)
+			// may arrive as nil, which JSON encodes as null; the checker
+			// must see an empty string and compile it.
+			data := s.Data
+			if data == nil {
+				data = []byte{}
+			}
+			items[i] = item{s.Path, data}
 		}
 		input, err := json.Marshal(items)
 		if err != nil {

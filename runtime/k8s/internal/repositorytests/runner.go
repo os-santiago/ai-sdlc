@@ -230,22 +230,37 @@ func (r Runner) Analyze(ctx context.Context) ([]int, error) {
 // signal (issue #1831), so the format step can name either.
 const FormatNotFoundExitCode = 127
 
+// Format causes: why a formatter produced no verdict of its own (issue
+// #1831). They come from the runner's own observation of the process, never
+// from the exit code alone, so a formatter that exits 125 or 200 by itself
+// is still a verdict.
+const (
+	// FormatCauseUnavailable: the program is not on the reviewed PATH, or
+	// could not be started (nothing ran).
+	FormatCauseUnavailable = "unavailable"
+	// FormatCauseSignal: the process did not exit; a signal killed it (an
+	// out-of-memory kill, say).
+	FormatCauseSignal = "signal"
+)
+
 // Format executes the manifest's formatter (project.Format) once in the
 // workspace with the format timeout and returns its exit code: 124 for a
 // timeout, FormatNotFoundExitCode (127) for a program not on the reviewed
 // PATH, 125 for a command that could not start or was killed by a signal.
-// Its output is discarded, and a failing formatter is a result, not an error
-// (issue #1512).
-func (r Runner) Format(ctx context.Context) (code int, timedOut bool, err error) {
+// cause names the runner's observation behind a code that is no verdict of
+// the formatter (FormatCauseUnavailable or FormatCauseSignal), "" for a
+// process that exited by itself or timed out. Its output is discarded, and
+// a failing formatter is a result, not an error (issue #1512).
+func (r Runner) Format(ctx context.Context) (code int, timedOut bool, cause string, err error) {
 	f := r.Verification.Format
 	if f == nil || len(f.Command) == 0 {
-		return 0, false, refuse(RunnerFailureSetup)
+		return 0, false, "", refuse(RunnerFailureSetup)
 	}
-	code, found, timedOut, err := r.execute(ctx, f.Command, time.Duration(f.TimeoutSeconds)*time.Second, nil)
+	code, found, cause, timedOut, err := r.executeObserved(ctx, f.Command, time.Duration(f.TimeoutSeconds)*time.Second, nil)
 	if err == nil && !found {
-		return FormatNotFoundExitCode, false, nil
+		return FormatNotFoundExitCode, false, FormatCauseUnavailable, nil
 	}
-	return code, timedOut, err
+	return code, timedOut, cause, err
 }
 
 // lookup resolves a bare program name with the reviewed PATH, never the
@@ -274,21 +289,30 @@ func (r Runner) searchPath() []string {
 // command that exited 124 by itself. With output, the command's stdout and
 // stderr go to it (one pipe, read by this process); otherwise to /dev/null.
 func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duration, output *outputTail) (code int, found, timedOut bool, err error) {
+	code, found, _, timedOut, err = r.executeObserved(ctx, argv, timeout, output)
+	return code, found, timedOut, err
+}
+
+// executeObserved is execute that also names the cause of a 125 the runner
+// itself produced: FormatCauseUnavailable for a command that could not be
+// started, FormatCauseSignal for one a signal killed; "" otherwise (an exit
+// of the command's own, a timeout, a refusal).
+func (r Runner) executeObserved(ctx context.Context, argv []string, timeout time.Duration, output *outputTail) (code int, found bool, cause string, timedOut bool, err error) {
 	v := r.Verification
 	if len(argv) == 0 || !filepath.IsAbs(r.Workspace) || !filepath.IsAbs(r.Scratch) {
-		return 0, false, false, refuse(RunnerFailureSetup)
+		return 0, false, "", false, refuse(RunnerFailureSetup)
 	}
 	dir := r.Workspace
 	if v.WorkingDir != "" {
 		if project.CleanPath(v.WorkingDir) != nil || noSymlinks(r.Workspace, v.WorkingDir) != nil {
-			return 0, false, false, refuse(RunnerFailureWorkingDir)
+			return 0, false, "", false, refuse(RunnerFailureWorkingDir)
 		}
 		dir = filepath.Join(r.Workspace, filepath.FromSlash(v.WorkingDir))
 	}
 	program := argv[0]
 	if !strings.Contains(program, "/") {
 		if program = r.lookup(argv[0]); program == "" {
-			return 125, false, false, nil
+			return 125, false, FormatCauseUnavailable, false, nil
 		}
 	}
 	parent := ctx
@@ -323,10 +347,10 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 	err = cmd.Run()
 	if r.ReapAll && reapAll(5*time.Second) != nil {
 		// Something the repository started survived: its result is untrusted.
-		return 0, true, false, refuse(RunnerFailureLeftoverProcess)
+		return 0, true, "", false, refuse(RunnerFailureLeftoverProcess)
 	}
 	if err == nil {
-		return 0, true, false, nil
+		return 0, true, "", false, nil
 	}
 	// The process's own status decides, not the output pipe or the clock: a
 	// leftover process that held the pipe past WaitDelay (exec.ErrWaitDelay),
@@ -334,14 +358,18 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 	// command that had already exited. A command the timeout killed did not
 	// exit (it was signalled) and is a timeout.
 	if state := cmd.ProcessState; state != nil && state.Exited() && state.ExitCode() >= 0 && state.ExitCode() <= 255 {
-		return state.ExitCode(), true, false, nil
+		return state.ExitCode(), true, "", false, nil
 	}
 	if ctx.Err() != nil {
 		// Timed out. Only this runner's own deadline is a timeout of the
 		// command; a cancelled parent (the runner being stopped) is not.
-		return 124, true, errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil, nil
+		return 124, true, "", errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil, nil
 	}
-	return 125, true, false, nil // could not run, or killed by a signal
+	// Could not run (the process never started), or killed by a signal.
+	if cmd.ProcessState == nil {
+		return 125, true, FormatCauseUnavailable, false, nil
+	}
+	return 125, true, FormatCauseSignal, false, nil
 }
 
 // noSymlinks reports whether every component of rel under root exists and

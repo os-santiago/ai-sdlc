@@ -129,7 +129,21 @@ type Result struct {
 	// Truncated: the changes exceeded MaxChanges, MaxFileBytes or
 	// MaxChangedBytes and are not all listed.
 	Truncated bool `json:"truncated"`
+	// Cause is the runner's own observation behind an exit code that is no
+	// verdict of the formatter (issue #1831): CauseUnavailable (not on the
+	// reviewed PATH, or not started) or CauseSignal (killed by a signal);
+	// empty for a formatter that exited by itself or timed out. It decides,
+	// not the exit code: a formatter that exits 125 or 200 by itself is a
+	// verdict.
+	Cause string `json:"cause,omitempty"`
 }
+
+// Result causes (repositorytests.FormatCauseUnavailable and
+// FormatCauseSignal).
+const (
+	CauseUnavailable = "unavailable"
+	CauseSignal      = "signal"
+)
 
 // Encode is the result's one line (without the newline).
 func (r Result) Encode() []byte {
@@ -142,7 +156,7 @@ func ParseResult(raw []byte) (Result, error) {
 	var r Result
 	if len(raw) == 0 || len(raw) > MaxResultBytes || authority.DecodeStrict(raw, &r) != nil || r.Version != ResultVersion ||
 		r.Removed == nil || r.Changes == nil || len(r.Removed) > MaxChanges || len(r.Changes) > MaxChanges ||
-		r.ExitCode < 0 || r.ExitCode > 255 {
+		r.ExitCode < 0 || r.ExitCode > 255 || (r.Cause != "" && r.Cause != CauseUnavailable && r.Cause != CauseSignal) {
 		return Result{}, ErrResult
 	}
 	seen := map[string]bool{}
@@ -227,23 +241,29 @@ func Skip(tree workspacebundle.Bundle, reason string) Evidence {
 	return Evidence{Version: EvidenceVersion, Outcome: Skipped, Reason: reason, InputTreeSHA256: digest, OutputTreeSHA256: digest}
 }
 
-// formatterSkip names an exit code that is no verdict of the formatter on
-// the candidate (issue #1831), or "" for a verdict. 126 and 127 are a
-// program that cannot execute or was not found (the runner reports 127 for
-// a program not on the reviewed PATH; a shell wrapper reports both):
-// formatter-unavailable. 125 is a command the runner could not start or
-// that a signal killed (an out-of-memory kill, say), and 128 or above a
-// shell's report of a child killed by a signal: infrastructure. The step is
-// then skipped and the candidate is captured unformatted, as before; only
-// a formatter that ran and exited with its own nonzero verdict is Failed
-// (formatter-exit), which capture refuses. A timeout wrapper inside the
-// manifest command exits 124 on its own expiry, which is such a verdict:
-// bound the formatter with format.timeoutSeconds instead.
-func formatterSkip(code int) string {
+// formatterSkip names a result that is no verdict of the formatter on the
+// candidate (issue #1831), or "" for a verdict. The runner's own
+// observation decides first (Result.Cause): a program not on the reviewed
+// PATH or not started is formatter-unavailable, a process a signal killed
+// (an out-of-memory kill, say) is infrastructure. Of the codes a command
+// exits with by itself, only a shell wrapper's conventions are no verdict:
+// 126 and 127 ("cannot execute", "not found") are formatter-unavailable,
+// and 129 to 192 (128 plus a signal number, a child killed by a signal) are
+// infrastructure. Any other exit, 125 or 200 included, is the formatter's
+// verdict. The step is then skipped and the candidate is captured
+// unformatted, as before; only a verdict is Failed (formatter-exit), which
+// capture refuses. A timeout wrapper inside the manifest command exits 124
+// on its own expiry, which is such a verdict: bound the formatter with
+// format.timeoutSeconds instead.
+func formatterSkip(r Result) string {
 	switch {
-	case code == 126 || code == 127:
+	case r.Cause == CauseUnavailable:
 		return SkipFormatterUnavailable
-	case code == 125 || code >= 128:
+	case r.Cause == CauseSignal:
+		return SkipInfrastructure
+	case r.ExitCode == 126 || r.ExitCode == 127:
+		return SkipFormatterUnavailable
+	case r.ExitCode >= 129 && r.ExitCode <= 192:
 		return SkipInfrastructure
 	}
 	return ""
@@ -283,8 +303,8 @@ func Apply(m project.Manifest, source, tree workspacebundle.Bundle, r Result) (w
 		return keep(Failed, ReasonResult, nil)
 	case r.TimedOut:
 		return keep(Failed, ReasonTimeout, nil)
-	case formatterSkip(r.ExitCode) != "":
-		return keep(Skipped, formatterSkip(r.ExitCode), nil)
+	case formatterSkip(r) != "":
+		return keep(Skipped, formatterSkip(r), nil)
 	case r.ExitCode != 0:
 		return keep(Failed, ReasonExit, nil)
 	case len(r.Removed) > 0:

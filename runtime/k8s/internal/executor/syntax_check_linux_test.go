@@ -685,3 +685,26 @@ func TestSyntaxListingOverLimitIsOnlyTheBudget(t *testing.T) {
 		t.Fatal("a vanished file was skipped as over-limit")
 	}
 }
+
+// A clean continuation recomputes the build check on the whole candidate:
+// an earlier unbuilt label (the build check's nudges spent) is cleared when
+// no declared module is left unbuilt, and kept when one is.
+func TestSyntaxContinuationRecomputesTheUnbuiltLabel(t *testing.T) {
+	withPython(t)
+	for name, c := range map[string]struct {
+		target string
+		want   bool
+	}{
+		"no module left unbuilt": {"docs", false},
+		"a module left unbuilt":  {"src", true},
+	} {
+		f := newSyntaxFixture(t, 10)
+		f.write("src/context_peer/gateway.py", truncatedGateway)
+		r := &scopeRun{f: f, edit: func() { f.write("src/context_peer/gateway.py", fixedGateway) }}
+		a := Assignment{Tools: &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{c.target}}}}}
+		end := syntaxCheck(f.ctx, f.ctx, f.parent, a, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{unbuilt: true}, r.run, f.baseline)
+		if len(r.calls) != 1 || end.unbuilt != c.want {
+			t.Fatal(name, len(r.calls), end.unbuilt)
+		}
+	}
+}

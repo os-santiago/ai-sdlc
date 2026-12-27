@@ -684,7 +684,9 @@ field. It is accepted only as a clean repository path with a bounded line,
 and it is kept with the observation (`execution_failures.syntax_path` and
 `syntax_line`, migration 0106). The flow console's `execution/stop` event is
 `failed` with diagnostic `generation-syntax` and the attributes `syntaxFile`
-(the base name, since a flow-event value cannot hold `/`) and `syntaxLine`.
+(the base name, since a flow-event value cannot hold `/`; a name starting
+with `_` or `.`, such as `__init__.py`, is shown as `file:__init__.py`) and
+`syntaxLine`.
 Each gate run also writes one line to the launcher's stderr, which is the
 executor container's log:
 `ai-sdlc syntax gate: stage=<continue|final> outcome=<passed|refused|unavailable> checked=N findings=N skipped=N first=<path>:<line> skipReasons=... skippedFiles=...`.
@@ -1328,7 +1330,7 @@ changed nothing net, which stops as `repair-no-change`.
 | `prepared-input` | `capture-prepared-input` | A prepared input did not decode: the original source, the assignment, the repair's starting tree or its review items. An assignment refused only because its expiry or its external review round's deadline passed is `claim-lapsed` (or `timeout`/`canceled` when the capture's context ended first), never `prepared-input`. | `stopped-safely` |
 | `lifecycle` | `capture-lifecycle` | The lifecycle could not capture at all: a concurrent capture held it, or it had already stopped or captured. The claim is not stopped again. | `stopped-safely` |
 | `internal` | `capture-internal` | The capture panicked. | `stopped-safely` |
-| `format-failed` | `capture-format-failed` | The manifest's formatter (the [format step](project-manifest-installation.md)) exited nonzero on the exported candidate, typically because it cannot parse a changed file (issue #1831, migration 0106). A formatter timeout, an invalid runner result, or an exit that is no verdict (126 and 127, `skipped/formatter-unavailable`; 125 and 128 or above, `skipped/infrastructure`) is not this refusal: the candidate is captured unformatted, as before. | `failed` |
+| `format-failed` | `capture-format-failed` | The manifest's formatter (the [format step](project-manifest-installation.md)) exited nonzero on the exported candidate, typically because it cannot parse a changed file (issue #1831, migration 0106). A formatter timeout, an invalid runner result, or a result that is no verdict (a formatter the runner could not find or start, or a shell's 126/127: `skipped/formatter-unavailable`; a formatter a signal killed, or a shell's 129 to 192: `skipped/infrastructure`) is not this refusal: the candidate is captured unformatted, as before. | `failed` |
 
 Like `uncertain` before it, every reason is terminal for the attempt. It
 grants no candidate, retry, claim renewal or release, and only the claim

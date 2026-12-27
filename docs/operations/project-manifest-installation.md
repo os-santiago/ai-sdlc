@@ -987,14 +987,18 @@ ran and exited with its own nonzero verdict refused the candidate's tree,
 and the capture is refused as `capture-format-failed` (issue #1831). It is
 not captured unformatted and handed to verification unnoticed. An exit that
 is no verdict on the candidate skips the step, and the candidate is captured
-unformatted as before:
+unformatted as before. The runner's own observation decides first, not the
+exit code alone:
 
-- `skipped/formatter-unavailable`: 127, which the runner reports for a
-  formatter not on the reviewed `PATH` (and a shell wrapper for "not
-  found"), and 126, a shell's "cannot execute";
-- `skipped/infrastructure`: 125, a formatter the runner could not start or
-  that a signal killed (an out-of-memory kill, say), and 128 or above, a
-  shell's report of a signal.
+- `skipped/formatter-unavailable`: the runner found no such program on the
+  reviewed `PATH` (exit 127) or could not start it, or a shell wrapper
+  exited 127 ("not found") or 126 ("cannot execute");
+- `skipped/infrastructure`: the runner saw a signal kill the formatter (an
+  out-of-memory kill, say), or a shell wrapper exited 129 to 192 (128 plus
+  a signal number).
+
+Any other exit is the formatter's verdict, including 125, 128 or 200
+exited by the command itself.
 
 Exit 124 is a timeout only when the step's own `timeoutSeconds` expired. A
 `timeout` wrapper inside the format command exits 124 on its own expiry,
@@ -1011,8 +1015,12 @@ every candidate in the same way. **Upgrade note:** before this change such a
 formatter was recorded as `failed/formatter-exit` and the candidate went on
 unformatted; now every candidate of that repository stops as
 `capture-format-failed`. Before upgrading, run the manifest's format command
-on the base branch: it must exit 0. Scope the formatter with `format.paths`,
-or fix its configuration. It needs both formatter
+on the base branch: it must exit 0. `format.paths` does not help here: it
+only limits which of the formatter's changes capture accepts, and the
+formatter's exit is decided before those paths are checked. Exclude the
+offending files in `verification.format.command` itself (for example
+`ruff format --exclude tests/fixtures`) or in the formatter's own
+configuration (`extend-exclude` in `ruff.toml`), or fix them. It needs both formatter
 timeouts, two minutes and its 25-second cleanup bound of the attempt's
 claim before capture; a generation that used its whole budget is captured
 unformatted (`skipped/time`). The pod and its ConfigMap are deleted before
