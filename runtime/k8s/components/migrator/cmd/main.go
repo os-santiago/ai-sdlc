@@ -102,6 +102,21 @@ func run() error {
 			return bindingDigests(os.Stdin, os.Stdout)
 		}
 		return policyRevision(os.Stdin, os.Stdout)
+	case "inspect-repository-home", "record-home-genesis", "register-home-plan", "abort-home-plan", "set-repository-home":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository home arguments")
+		}
+		switch os.Args[1] {
+		case "inspect-repository-home":
+			return inspectRepositoryHome(os.Stdin, os.Stdout)
+		case "record-home-genesis":
+			return recordHomeGenesis(os.Stdin, os.Stdout)
+		case "register-home-plan":
+			return registerHomePlan(os.Stdin, os.Stdout)
+		case "abort-home-plan":
+			return abortHomePlan(os.Stdin, os.Stdout)
+		}
+		return setRepositoryHome(os.Stdin, os.Stdout)
 	case "inspect-repository-binding":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected repository binding arguments")

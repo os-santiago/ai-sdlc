@@ -22,7 +22,7 @@ import (
 // suffix of the store's named refusal (": not-unbound", ": other-active",
 // ": plan-unknown", ": plan-aborted", ": plan-connected",
 // ": plan-mismatch", ": unbound-changed", ": binding", ": not-allowed",
-// ": revoked"),
+// ": revoked", ": home-plan-active"),
 // and connect-repository adds ": not-frozen-variant" for a policy pair that
 // is not one policy frozen and unfrozen.
 
@@ -84,6 +84,7 @@ var connectRefusals = map[error]string{
 	store.ErrConnectBinding:            "binding",
 	store.ErrConnectNotAllowed:         "not-allowed",
 	store.ErrConnectRevoked:            "revoked",
+	store.ErrConnectPlanHomeActive:     "home-plan-active",
 }
 
 // connectRefusal maps a store refusal to denied plus its fixed suffix, or

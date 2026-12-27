@@ -52,6 +52,9 @@ var (
 	// ErrConnectPlanUnboundChanged: the newest connected-or-unbound record
 	// is no longer the unbound record the plan started from.
 	ErrConnectPlanUnboundChanged = errors.New("repository connect plan refused: unbound-changed")
+	// ErrConnectPlanHomeActive: a repository set-home plan is active
+	// (#1757 S8a, design v1.1 C6): no connect plan is registered meanwhile.
+	ErrConnectPlanHomeActive = errors.New("repository connect plan refused: home-plan-active")
 	// ErrConnectBinding: the binding does not match the plan (another
 	// target, or for a restore not the parked binding).
 	ErrConnectBinding = errors.New("repository connect plan refused: binding")
@@ -68,15 +71,15 @@ var (
 // evaluationRepository is the built-in evaluation class's name
 // (OWNER/ai-sdlc-eval-*, install_repository_rotate.EVAL_PREFIX): the only
 // non-restore target ConnectRepository admits without an allowlist entry,
-// and only once the installation served it. The store does not know the
-// home repository (the installer records it locally), so the owner is not
-// checked here and a home target needs an allowlist entry unless it is the
-// parked repository being restored.
+// and only once the installation served it. Its owner must be the home
+// chain head's owner once a chain exists (migration 0105, #1757 S8a);
+// before the genesis the owner is not checked here. A home target needs an
+// allowlist entry unless it is the parked repository being restored.
 var evaluationRepository = regexp.MustCompile(`(?i)^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/ai-sdlc-eval-[A-Za-z0-9._-]{0,86}$`)
 
 var connectPlanErrors = []error{ErrConnectPlanNotUnbound, ErrConnectPlanOtherActive, ErrConnectPlanUnknown, ErrConnectPlanAborted,
 	ErrConnectPlanConnected, ErrConnectPlanMismatch, ErrConnectPlanUnboundChanged, ErrConnectBinding, ErrConnectNotAllowed,
-	ErrConnectRevoked, ErrRepositoryMaintenanceIdentity}
+	ErrConnectRevoked, ErrConnectPlanHomeActive, ErrRepositoryMaintenanceIdentity}
 
 // connectPlanError keeps a named refusal and folds every other error into
 // ErrConnectPlan.
@@ -228,6 +231,12 @@ func (db *DB) RegisterConnectPlan(ctx context.Context, p ConnectPlan) (ConnectPl
 		}
 		if active {
 			return ErrConnectPlanOtherActive
+		}
+		if home, err := activeHomePlan(ctx, tx); err != nil || home {
+			if err != nil {
+				return ErrConnectPlan
+			}
+			return ErrConnectPlanHomeActive
 		}
 		out, err = scanConnectPlan(tx.QueryRowContext(ctx, `INSERT INTO public.repository_connect_plans(plan_digest,source,target,restore,unbound_connection_id,state,actor,reason)
  VALUES ($1,$2,$3,$4,$5::uuid,'active',$6,$7) RETURNING `+connectPlanColumns,
@@ -481,7 +490,8 @@ func (db *DB) ConnectRepository(ctx context.Context, r ConnectRequest) (ConnectR
 // removal is sticky: ErrConnectRevoked); then the parked repository
 // restored (its binding was checked against the unbound record), or a
 // built-in evaluation repository the installation served before (a
-// connected record naming it, case-insensitively). Anything else is
+// connected record naming it, case-insensitively), of the home chain head's
+// owner once a chain exists (#1757 S8a). Anything else is
 // ErrConnectNotAllowed.
 func admitWithoutEntry(ctx context.Context, tx *sql.Tx, allowlist RepositoryAllowlistInspection, plan ConnectPlanRecord, repository string) error {
 	if allowlist.everListed(repository) {
@@ -491,6 +501,16 @@ func admitWithoutEntry(ctx context.Context, tx *sql.Tx, allowlist RepositoryAllo
 		return nil
 	}
 	if !evaluationRepository.MatchString(repository) {
+		return ErrConnectNotAllowed
+	}
+	// Once a home chain exists (#1757 S8a), the built-in evaluation class is
+	// the head's owner's only: a re-home revokes the old owner's at once.
+	// A broken home chain refuses.
+	owner, err := homeOwner(ctx, tx)
+	if err != nil {
+		return ErrConnectNotAllowed
+	}
+	if owner != "" && !strings.EqualFold(strings.SplitN(repository, "/", 2)[0], owner) {
 		return ErrConnectNotAllowed
 	}
 	var served bool
