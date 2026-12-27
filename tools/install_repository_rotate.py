@@ -1612,10 +1612,21 @@ def delivered_manifests(adapter, uid, home, previous=()):
                 # Another (recreated) cluster's: its production does not
                 # run here, as a served record of another cluster is stale.
                 continue
+            # Its content is the one a rotation recorded (the snapshot's
+            # digest; the move keeps the bytes), and its manifest is the
+            # one the binding digests: an edited file is never read.
+            sha = digest(moved)
+            if text_digest(moved['project']['manifestJSON']) != moved['project']['manifestSHA256'] or not any(
+                    record_kind(record) == 'rotation'
+                    and str(record['plan'].get('source', {}).get('repository', '')).lower()
+                    == str(moved['repository']).lower()
+                    and (record.get('completed') or {}).get('snapshot', {}).get('sha256') == sha
+                    for record in strict_history(adapter.state)):
+                raise ValueError('not the binding a rotation recorded')
             found.append((str(moved['repository']).lower(), json.loads(moved['project']['manifestJSON'])))
         except (Refused, KeyError, TypeError, ValueError, OSError):
-            raise AllowlistRefused(DELIVERY_COLLISION, 'An earlier home\'s binding (' + name + ') cannot be read to '
-                                   'check delivery collisions') from None
+            raise AllowlistRefused(DELIVERY_COLLISION, 'An earlier home\'s binding (' + name + ') cannot be read or is '
+                                   'not the one a rotation recorded, to check delivery collisions') from None
     for record in strict_history(adapter.state):
         plan_ = record['plan']
         if not isinstance(plan_.get('deliveryGrant'), dict) or plan_['deliveryGrant'].get('state') != 'kept':

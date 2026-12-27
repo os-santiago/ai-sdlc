@@ -1469,7 +1469,8 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
         manifest = {'repository': HOME, 'delivery': {'modules': [{'name': 'villains', 'deployment': 'villains',
                                                                   'nodePort': 30080}]}}
         binding = {'version': rotation.BINDING_VERSION, 'repository': HOME, 'clusterUID': UID,
-                   'project': {'manifestJSON': json.dumps(manifest)}}
+                   'project': {'manifestJSON': json.dumps(manifest),
+                               'manifestSHA256': rotation.text_digest(json.dumps(manifest))}}
         installed = {'project': {'manifestJSON': json.dumps({'repository': OTHER})}}
         clash = {'repository': OTHER, 'delivery': {'modules': [{'name': 'villains', 'deployment': 'other',
                                                                 'nodePort': 30081}]}}
@@ -1500,7 +1501,7 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
             rotation.write_state(self.state / rotation.HISTORY / ('b' * 64 + '.json'), {
                 'version': rotation.VERSION, 'planDigest': 'b' * 64, 'phase': rotation.DONE,
                 'finishedAt': '2026-12-01T00:00:00Z', 'plan': {'source': {'repository': HOME}, 'target': OTHER},
-                'completed': {'snapshot': {'path': str(path), 'sha256': 'c' * 64}}})
+                'completed': {'snapshot': {'path': str(path), 'sha256': rotation.digest(binding)}}})
             with self.assertRaisesRegex(rotation.AllowlistRefused, 'previous home ' + HOME + ' is missing'):
                 names(HOME)
             moved = self.state / rotation.BINDINGS / 'epoch-2' / path.name
@@ -1513,8 +1514,13 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
             # run here.
             rotation.write_state(moved, dict(binding, clusterUID='another-cluster'))
             self.assertEqual(names(), [OTHER.lower()])
+            # CodeRabbit on #1820: a readable but edited moved binding (its
+            # manifest emptied, with or without its digest) is not the one a
+            # rotation recorded: refused, never read as no modules.
+            emptied = dict(binding['project'], manifestJSON='{}')
             for broken in ({'version': 'x'}, dict(binding, version='x'), dict(binding, clusterUID=''),
-                           dict(binding, project={})):
+                           dict(binding, project={}), dict(binding, project=emptied),
+                           dict(binding, project=dict(emptied, manifestSHA256=rotation.text_digest('{}')))):
                 rotation.write_state(moved, broken)
                 with self.assertRaisesRegex(rotation.AllowlistRefused, 'epoch-2/' + path.name + '.*delivery-collision'):
                     names()
@@ -1655,7 +1661,7 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
         # the plan's optionsDigest: the resume hashes the files again first.
         token = self.interrupted_home('identities')
         with patch.object(home_chain, 'home_options_digest', return_value='0' * 64), \
-                self.assertRaisesRegex(rotation.Refused, 'or a file they name\) changed since the plan'):
+                self.assertRaisesRegex(rotation.Refused, r'or a file they name\) changed since the plan'):
             self.unchanged_by(lambda: self.run_set_home(confirm=token, resume=True))
         self.assert_home_set(self.run_set_home(confirm=token, resume=True))
 
