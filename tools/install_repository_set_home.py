@@ -826,13 +826,19 @@ def expect_layers(adapter, intent, phase, closing=False):
     absent only from its step 4 on). closing (the done intent's local
     close only) admits a later disconnect's or connect's annotations: the
     set-home finished, and the close leaves their served record alone
-    (still_served)."""
+    (still_served). So does verify from its step 4 once the marker is gone
+    (a crash between its removal and the save of step 5): what is left
+    changes nothing a later operation owns."""
     expected = EXPECTATIONS[phase]
     resource = authority(adapter)
-    if not (closing and phase == rotation.DONE) and (
+    marker = rotation.home_marker(resource)
+    # Finished on the cluster: the done intent's close, or verify from its
+    # step 4 with the marker already removed (only the local close is left).
+    finished = (closing and phase == rotation.DONE) or (
+        phase == 'verify' and intent.get('verifyStep', 0) >= 4 and marker is None)
+    if not finished and (
             rotation.binding_state_annotation(resource) is not None or rotation.connect_marker(resource) is not None):
         raise SetHomeRefused(LAYERS_DISAGREE, 'The authority ConfigMap records an unbound installation or a connect')
-    marker = rotation.home_marker(resource)
     seen = 'absent' if marker is None else 'plan' if marker == (intent['planDigest'], intent['plan']['target']) else 'other'
     admitted = expected['marker']
     if phase == 'verify' and intent.get('verifyStep', 0) < 4:
@@ -917,6 +923,20 @@ def execute(adapter, intent, context=None):
         raise Refused('Cluster identity changed since the plan')
     expect_layers(adapter, intent, rotation.DONE, closing=True)
     return finish(adapter, intent, still_served(adapter, intent['plan']['connection']['id']))
+
+
+def served_since(history, confirm, digest):
+    """Whether the served record's plan digest is this set-home's, or that
+    of an operation archived done after this set-home's history record (a
+    later local rotation rewrote it). Anything else is not finished."""
+    if digest == confirm:
+        return True
+    if not isinstance(digest, str) or not rotation.DIGEST.fullmatch(digest):
+        return False
+    own, later = rotation.read_state(history / (confirm + '.json')), rotation.read_state(history / (digest + '.json'))
+    return (isinstance(own, dict) and isinstance(later, dict) and later.get('planDigest') == digest
+            and later.get('phase') == rotation.DONE and isinstance(later.get('finishedAt'), str)
+            and isinstance(own.get('finishedAt'), str) and later['finishedAt'] > own['finishedAt'])
 
 
 def still_served(adapter, connection_id):
@@ -1264,8 +1284,10 @@ def recover(adapter, confirm, context=None):
             raise SetHomeRefused(NOT_SERVED, 'The database\'s newest connection record is no longer the one this set-home '
                                  'recorded (a later connect or disconnect); nothing was changed')
         # Already finished: the marker gone, the cache at the head, the
-        # history and this plan's served record written. A repeat writes
-        # nothing; a recover stopped before its served record completes it.
+        # history and this plan's served record written (or a later local
+        # operation's, archived done after it: a rotation away and back
+        # writes no connection row). A repeat writes nothing; a recover
+        # stopped before its served record completes it.
         cached = home_chain.cache(adapter.state)
         head = report['head']
         history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
@@ -1273,7 +1295,7 @@ def recover(adapter, confirm, context=None):
             cached['epoch'], cached['headDigest'], cached['repository'].lower()) == (head['epoch'], head['digest'], target)
         local = rotation.served_record(adapter.state)
         if verified and (history / (confirm + '.json')).exists() and local is not None and local['state'] == 'bound' \
-                and local['repository'].lower() == target and local['planDigest'] == confirm:
+                and local['repository'].lower() == target and served_since(history, confirm, local['planDigest']):
             return {'version': rotation.VERSION, 'recovered': False, 'already': True, 'planDigest': confirm,
                     'home': target, 'epoch': head['epoch']}
         # The home-only options the head recorded (the external review

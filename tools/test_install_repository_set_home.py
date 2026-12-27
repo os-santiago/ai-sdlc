@@ -1489,15 +1489,34 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
                 with self.assertRaisesRegex(rotation.AllowlistRefused, 'module villains that ' + HOME.lower()):
                     rotation.refuse_delivery_collisions(self.adapter(), UID, clash, OTHER, OTHER, (HOME,))
                 rotation.refuse_delivery_collisions(self.adapter(), UID, distinct, OTHER, OTHER, (HOME,))
-            rotation.binding_path(self.state, HOME).unlink()
-            moved = self.state / rotation.BINDINGS / 'epoch-1' / 'moved.json'
+            # Present but not the one a rotation recorded: refused, never
+            # read unverified.
+            with self.assertRaisesRegex(rotation.Refused, 'does not match the rotation that recorded it'):
+                names(HOME)
+            path = rotation.binding_path(self.state, HOME)
+            path.unlink()
+            # Missing, while an archived rotation recorded it and no set-home
+            # moved it aside: refused, never skipped.
+            rotation.write_state(self.state / rotation.HISTORY / ('b' * 64 + '.json'), {
+                'version': rotation.VERSION, 'planDigest': 'b' * 64, 'phase': rotation.DONE,
+                'finishedAt': '2026-12-01T00:00:00Z', 'plan': {'source': {'repository': HOME}, 'target': OTHER},
+                'completed': {'snapshot': {'path': str(path), 'sha256': 'c' * 64}}})
+            with self.assertRaisesRegex(rotation.AllowlistRefused, 'previous home ' + HOME + ' is missing'):
+                names(HOME)
+            moved = self.state / rotation.BINDINGS / 'epoch-2' / path.name
             rotation.write_state(moved, binding)
+            self.assertEqual(names(HOME), [OTHER.lower(), HOME.lower()])
             self.assertEqual(names(), [OTHER.lower(), HOME.lower()])
             with self.assertRaisesRegex(rotation.AllowlistRefused, 'module villains'):
                 rotation.refuse_delivery_collisions(self.adapter(), UID, clash, OTHER, OTHER)
-            for broken in ({'version': 'x'}, dict(binding, clusterUID='other'), dict(binding, project={})):
+            # Another (recreated) cluster's binding: its production does not
+            # run here.
+            rotation.write_state(moved, dict(binding, clusterUID='another-cluster'))
+            self.assertEqual(names(), [OTHER.lower()])
+            for broken in ({'version': 'x'}, dict(binding, version='x'), dict(binding, clusterUID=''),
+                           dict(binding, project={})):
                 rotation.write_state(moved, broken)
-                with self.assertRaisesRegex(rotation.AllowlistRefused, 'epoch-1/moved.json.*delivery-collision'):
+                with self.assertRaisesRegex(rotation.AllowlistRefused, 'epoch-2/' + path.name + '.*delivery-collision'):
                     names()
 
     def test_a_delivering_set_home_checks_the_home_it_leaves(self):
@@ -1509,6 +1528,88 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
             self.planned_home()
         check.assert_called_once()
         self.assertEqual([left.lower() for left in check.call_args.args[5]], [HOME.lower()])
+
+    def test_a_crash_after_the_marker_removal_then_a_later_disconnect_still_closes(self):
+        # Delta re-audit of #1820 (P2): verify's step 4 saved, the marker
+        # removed, the process gone before step 5; another workstation then
+        # disconnects or connects. The resume closes the set-home (nothing
+        # left changes what that operation owns) and leaves its served
+        # record; with the marker still present it refuses as before.
+        for annotation in (rotation.BINDING_STATE_ANNOTATION, rotation.CONNECT_PLAN_ANNOTATION):
+            with self.subTest(annotation=annotation):
+                self.setUp()
+                token = self.planned_home()['confirm']
+                original = set_home.remove_marker
+
+                def removed_then_crash(adapter, plan_digest):
+                    original(adapter, plan_digest)
+                    raise Crash('after the marker removal')
+                with patch.object(set_home, 'remove_marker', removed_then_crash), self.assertRaises(Crash):
+                    self.run_set_home(confirm=token)
+                self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 4)
+                served = (self.state / rotation.SERVED).read_bytes()
+                values = ({annotation: 'unbound'} if annotation == rotation.BINDING_STATE_ANNOTATION
+                          else {annotation: 'f' * 64, rotation.CONNECT_TARGET_ANNOTATION: OTHER})
+                self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(values))
+                result = self.run_set_home(confirm=token, resume=True)
+                self.assertIn('servedUntouched', result)
+                self.assertEqual((self.state / rotation.SERVED).read_bytes(), served)
+                self.assertIsNone(rotation.read_intent(self.state))
+                self.assertTrue((self.state / rotation.HISTORY / (token + '.json')).exists())
+
+    def test_a_later_disconnect_before_the_marker_removal_still_refuses_the_resume(self):
+        token = self.planned_home()['confirm']
+        with patch.object(set_home, 'remove_marker', side_effect=Crash('before the marker removal')), \
+                self.assertRaises(Crash):
+            self.run_set_home(confirm=token)
+        self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 4)
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.BINDING_STATE_ANNOTATION: 'unbound'}))
+        with self.assertRaisesRegex(rotation.Refused, '^layers-disagree'):
+            self.unchanged_by(lambda: self.run_set_home(confirm=token, resume=True))
+
+    def test_recover_after_a_later_rotation_rewrote_the_served_record_writes_nothing(self):
+        # Delta re-audit of #1820 (LOW-1): a rotation home -> C -> home after
+        # the set-home writes no connection row but rewrites the served
+        # record with its own digest; a recover of the finished set-home is
+        # already finished. A served digest that no later done record
+        # explains is not.
+        result = self.run_set_home(confirm=self.planned_home()['confirm'])
+        token = result['planDigest']
+        own = rotation.read_state(self.state / rotation.HISTORY / (token + '.json'))
+        later = 'a' * 64
+        rotation.write_served(self.state, OTHER, later, UID)
+        rotation.write_state(self.state / rotation.HISTORY / (later + '.json'), {
+            'version': rotation.VERSION, 'planDigest': later, 'phase': rotation.DONE,
+            'finishedAt': own['finishedAt'] + 'z', 'plan': {'source': {'repository': OTHER}, 'target': OTHER}})
+        again = self.unchanged_by(lambda: self.closing_home('recover', token))
+        self.assertTrue(again['already'])
+        for finished in ('', None):
+            with self.subTest(finished=finished):
+                record = rotation.read_state(self.state / rotation.HISTORY / (later + '.json'))
+                record['finishedAt'] = own['finishedAt'] if finished == '' else None
+                rotation.write_state(self.state / rotation.HISTORY / (later + '.json'), record)
+                self.assertFalse(set_home.served_since(self.state / rotation.HISTORY, token, later))
+        self.assertTrue(set_home.served_since(self.state / rotation.HISTORY, token, token))
+        self.assertFalse(set_home.served_since(self.state / rotation.HISTORY, token, 'd' * 64))
+
+    def test_recover_rewrites_a_served_record_of_another_repository(self):
+        # Delta re-audit of #1820 (X24): this plan's digest on a served
+        # record of another repository is not finished.
+        result = self.run_set_home(confirm=self.planned_home()['confirm'])
+        token = result['planDigest']
+        rotation.write_served(self.state, HOME, token, UID)
+        again = self.closing_home('recover', token)
+        self.assertTrue(again['recovered'])
+        self.assertEqual(rotation.served_record(self.state)['repository'].lower(), OTHER.lower())
+
+    def test_recover_refuses_once_a_connect_marker_holds_the_installation(self):
+        # Delta re-audit of #1820 (X4): a connect marker alone refuses.
+        result = self.run_set_home(confirm=self.planned_home()['confirm'])
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.CONNECT_PLAN_ANNOTATION: 'f' * 64, rotation.CONNECT_TARGET_ANNOTATION: OTHER}))
+        with self.assertRaisesRegex(rotation.Refused, '^not-bound'):
+            self.unchanged_by(lambda: self.closing_home('recover', result['planDigest']))
 
     def test_recover_completes_a_lost_local_close_without_runtime_changes(self):
         # CodeRabbit on #1820: verify finished (marker gone, cache at the

@@ -1567,10 +1567,12 @@ def delivered_manifests(adapter, uid, home, previous=()):
     binding of each previous home a set-home leaves (when one was recorded:
     a genesis home that never rotated away has none), every earlier home's
     binding a set-home moved to BINDINGS/epoch-<e>/ (#1757 S8b: those
-    homes' production keeps running too) and the validated manifest of
-    every finished rotation that kept a delivery grant (its Deployments keep
-    running after it rotated away; an abandoned one, archived apart,
-    installed nothing). A record that cannot be verified is refused: the
+    homes' production keeps running too; one of another, recreated
+    cluster is skipped, its production does not run here; a previous
+    home's binding a rotation recorded and nobody moved aside, missing,
+    is refused) and the validated manifest of every finished rotation
+    that kept a delivery grant (its Deployments keep running after it
+    rotated away; an abandoned one, archived apart, installed nothing). A record that cannot be verified is refused: the
     set is never silently smaller."""
     found = []
     installed = (helm_values(adapter).get('project') or {}).get('manifestJSON', '')
@@ -1585,18 +1587,35 @@ def delivered_manifests(adapter, uid, home, previous=()):
         _, binding, _ = home_binding(adapter, home, uid, running=True)
         found.append((home.lower(), json.loads(binding['project']['manifestJSON'])))
     for left in previous:
-        if left.lower() not in (installed_repository, home.lower()) and binding_path(adapter.state, left).exists():
+        if left.lower() in (installed_repository, home.lower()):
+            continue
+        path = binding_path(adapter.state, left)
+        if path.exists():
             _, binding, _ = home_binding(adapter, left, uid, running=True)
             found.append((left.lower(), json.loads(binding['project']['manifestJSON'])))
+        elif not any((Path(adapter.state) / BINDINGS).glob('epoch-*/' + path.name)) and any(
+                record_kind(record) == 'rotation' and record['plan'].get('source', {}).get('repository') == left
+                and (record.get('completed') or {}).get('snapshot', {}).get('path') == str(path)
+                for record in strict_history(adapter.state)):
+            # Recorded, and not moved aside by a set-home (the epoch loop
+            # below reads a moved one): lost.
+            raise AllowlistRefused(DELIVERY_COLLISION, 'The binding a rotation recorded for the previous home ' + left
+                                   + ' is missing; its production cannot be checked for delivery collisions')
     for path in sorted((Path(adapter.state) / BINDINGS).glob('epoch-*/*.json')):
+        name = path.parent.name + '/' + path.name
         try:
             moved = read_state(path)
-            if not isinstance(moved, dict) or moved.get('version') != BINDING_VERSION or moved.get('clusterUID') != uid:
-                raise ValueError('not a binding of this cluster')
+            if not isinstance(moved, dict) or moved.get('version') != BINDING_VERSION \
+                    or not isinstance(moved.get('clusterUID'), str) or not moved['clusterUID']:
+                raise ValueError('not a binding')
+            if moved['clusterUID'] != uid:
+                # Another (recreated) cluster's: its production does not
+                # run here, as a served record of another cluster is stale.
+                continue
             found.append((str(moved['repository']).lower(), json.loads(moved['project']['manifestJSON'])))
         except (Refused, KeyError, TypeError, ValueError, OSError):
-            raise AllowlistRefused(DELIVERY_COLLISION, 'An earlier home\'s binding (' + path.parent.name + '/' + path.name
-                                   + ') cannot be read to check delivery collisions') from None
+            raise AllowlistRefused(DELIVERY_COLLISION, 'An earlier home\'s binding (' + name + ') cannot be read to '
+                                   'check delivery collisions') from None
     for record in strict_history(adapter.state):
         plan_ = record['plan']
         if not isinstance(plan_.get('deliveryGrant'), dict) or plan_['deliveryGrant'].get('state') != 'kept':
