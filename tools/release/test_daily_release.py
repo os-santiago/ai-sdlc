@@ -88,6 +88,9 @@ LEAKS = {
     'arabic-indic-ip': ('\u0661\u0660.\u0668\u0669.0.\u0661\u0660\u0669', 'ipv4'),
     'public-ip-no-version-context': ('host at 1.25.5.1 today', 'ipv4'),
     'private-ip-in-version-context': ('bump the pin to 10.89.0.109', 'ipv4'),
+    'srv-path': ('installed under /srv/ai/install.sh', 'local-path'),
+    'tmp-path': ('logs in /tmp/run-1', 'local-path'),
+    'etc-path': ('edit /etc/hosts', 'local-path'),
     'public-host-lookalike': ('pull from evilgithub.com/x', 'hostname'),
     'url-public-userinfo': ('https://user@github.com/x', 'url'),
     'url-private-host': ('see https://wiki.office.priv/page', 'url'),
@@ -113,6 +116,7 @@ BENIGN = [
     'No secret: is stored in the evidence.',
     'The token: v1 format is unchanged.',
     'Tag v1.2.3.4 names a build.',
+    'Read and/or write tools/release/fixtures and spec/README.md.',
     'Bearer tokens are rotated by the operator.',
     'Modules from k8s.io, golang.org and cel.dev; see https://github.com/os-santiago/ai-sdlc/issues/1.',
     'route.openshift.io and tekton.dev/v1 objects',
@@ -122,7 +126,8 @@ BENIGN = [
 
 
 def git(repo, *args, env=None):
-    environment = dict(os.environ, **GIT_ENV, **(env or {}))
+    environment = {key: value for key, value in os.environ.items() if key not in dr.GIT_LOCATION_VARIABLES}
+    environment.update(GIT_ENV, **(env or {}))
     return subprocess.run(['git', '-C', str(repo), '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', *args],
                           check=True, capture_output=True, text=True, env=environment).stdout.strip()
 
@@ -244,7 +249,7 @@ class Case(unittest.TestCase):
     def assert_accepted(self, argv=None):
         code, stdout, stderr = self.run_main(argv)
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(sorted(os.listdir(self.output)), [dr.NOTES_NAME, dr.DECK_NAME])
+        self.assertEqual(sorted(os.listdir(self.output)), sorted([dr.NOTES_NAME, dr.DECK_NAME, dr.CHECKS_NAME]))
         entries = os.listdir(self.out_parent)
         self.assertIn(self.output.name, entries)
         self.assertEqual([name for name in entries if name.startswith('.')], [])  # no staging left
@@ -993,10 +998,90 @@ class AuditRoundOneTest(Case):
                 self.assertEqual(subject[:match.start()] if match else subject, title)
 
 
+class CodeRabbitRoundTest(Case):
+    """Fixes for the CodeRabbit review of 08fe3853."""
+
+    def test_shallow_clone_is_refused(self):
+        shallow = self.dir / 'shallow'
+        git(self.dir, 'clone', '-q', '--depth=1', '--no-local', 'file://' + str(self.repo), str(shallow))
+        argv = self.argv()
+        argv[argv.index('--repo') + 1] = str(shallow)
+        argv[argv.index('--main-ref') + 1] = 'refs/remotes/origin/main'
+        stderr = self.assert_refused('git-shallow', argv)
+        self.assertIn('--unshallow', stderr)
+
+    def test_integral_numbers_are_integers(self):
+        for literal in ('734.0', '7.34e2'):
+            with self.subTest(literal=literal):
+                self.setUp()
+                text = json.dumps(self.evidence).replace('"seconds": 734', '"seconds": ' + literal)
+                self.assertIn(literal, text)
+                argv = self.argv()
+                argv[argv.index('--evidence') + 1] = str(self.write('integral.json', text))
+                notes, _ = self.assert_accepted(argv)
+                self.assertIn('pass in 734 s', notes)
+        self.assertIsInstance(dr._finite_float('1.5'), float)
+
+    def test_malformed_status_or_conclusion(self):
+        for field, value in (('conclusion', ['success']), ('conclusion', 1), ('status', None), ('status', ['completed'])):
+            with self.subTest(field=field, value=value):
+                self.setUp()
+                self.checks['check_runs'][0][field] = value
+                self.assert_refused('checks-unreadable')
+
+    def test_inherited_git_location_variables_are_ignored(self):
+        other = self.dir / 'other'
+        other.mkdir()
+        git(other, 'init', '-q', '-b', 'main')
+        commit(other, 'unrelated', '2026-12-20T10:00:00Z')
+        with mock.patch.dict(os.environ, {'GIT_DIR': str(other / '.git'), 'GIT_WORK_TREE': str(other)}):
+            notes, _ = self.assert_accepted()
+        self.assertEqual(notes, (FIXTURES / 'expected' / dr.NOTES_NAME).read_text(encoding='utf-8'))
+
+    def test_reproduction_with_a_later_version_on_an_earlier_commit(self):
+        for name, ref in (('v0.2.0-beta.3', 'main~1'), ('v0.2.0-beta.2', self.head)):
+            git(self.repo, 'tag', name, ref)
+            self.addCleanup(git, self.repo, 'tag', '-d', name)
+        notes, _ = self.assert_accepted()
+        self.assertEqual(notes, (FIXTURES / 'expected' / dr.NOTES_NAME).read_text(encoding='utf-8'))
+
+    def test_lone_surrogates_are_refused(self):
+        argv = self.argv()
+        text = json.dumps(self.context).replace('"highlights": [', '"highlights": ["bad \\ud800 escape", ', 1)
+        argv[argv.index('--context') + 1] = str(self.write('surrogate.json', text))
+        self.assert_refused('context-unreadable', argv)
+        argv = self.argv()
+        text = json.dumps(self.evidence)[:-1] + ', "\\udfff": 1}'
+        argv[argv.index('--evidence') + 1] = str(self.write('surrogate-key.json', text))
+        self.assert_refused('evidence-unreadable', argv)
+
+    def test_published_checks_listing_is_reduced(self):
+        run = self.checks['check_runs'][0]
+        run.update(output={'title': 'x', 'summary': 'pushed to mirror.internal'}, node_id='CR_kwDOAbC123xyzQwE',
+                   details_url='https://ci.office.priv/run/1')
+        self.assert_accepted()
+        published = (self.output / dr.CHECKS_NAME).read_text(encoding='utf-8')
+        for gone in ('mirror.internal', 'office.priv', 'node_id', 'summary', 'details_url'):
+            self.assertNotIn(gone, published)
+        # The published listing reproduces the same release.
+        first = (self.output / dr.NOTES_NAME).read_text(encoding='utf-8')
+        self.output = self.out_parent / 'reproduced'
+        argv = self.argv()
+        argv[argv.index('--checks') + 1] = str(self.out_parent / 'release' / dr.CHECKS_NAME)
+        notes, _ = self.assert_accepted(argv)
+        self.assertEqual(notes, first)
+
+    def test_leaky_check_name_is_refused(self):
+        self.checks['check_runs'][0]['name'] = 'lint on 10.1.2.3'
+        stderr = self.assert_refused('checks-sensitive')
+        self.assertNotIn('10.1.2.3', stderr)
+
+
 class DeterminismTest(Case):
     def test_golden_files(self):
         notes, deck = self.assert_accepted()
-        golden = {dr.NOTES_NAME: notes, dr.DECK_NAME: deck}
+        golden = {dr.NOTES_NAME: notes, dr.DECK_NAME: deck,
+                  dr.CHECKS_NAME: (self.output / dr.CHECKS_NAME).read_text(encoding='utf-8')}
         for name, text in golden.items():
             path = FIXTURES / 'expected' / name
             if os.environ.get('DAILY_RELEASE_UPDATE_GOLDEN') == '1':

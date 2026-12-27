@@ -56,6 +56,8 @@ meets the rule, so the release carries the most fixes. Record the listing of
 its check runs; the tool checks it, and the release keeps it as an asset:
 
 ```bash
+# A shallow clone cannot prove ancestry; the tool refuses one (git-shallow).
+if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch --unshallow origin || exit 1; fi
 git fetch origin main --tags
 CANDIDATE=$(git rev-parse origin/main)   # or an older green commit of main
 gh api --paginate --slurp "repos/os-santiago/ai-sdlc/commits/$CANDIDATE/check-runs?per_page=100" \
@@ -65,7 +67,10 @@ gh api --paginate --slurp "repos/os-santiago/ai-sdlc/commits/$CANDIDATE/check-ru
 `$WORK` is a new working directory outside the checkout. The listing must be
 complete and consistent: the tool compares the number of check runs with
 GitHub's `total_count` (fewer or more is refused) and refuses repeated run
-ids.
+ids. This raw listing is never published: the tool writes a reduced copy
+(`checks.json` in its output: id, name, commit, status, conclusion and app
+slug of each run, with every check name scanned), and that copy is the asset
+to attach and to reproduce from.
 
 ## The validation gate
 
@@ -111,8 +116,10 @@ in an optional context file
 ([`spec/daily-release-context.schema.json`](../../spec/daily-release-context.schema.json),
 example `tools/release/fixtures/context.json`). Each entry is one plain
 sentence or short paragraph. Refer to issues as `#N` and to documents by
-repository path; the same refusal list applies, so URLs, hostnames and paths
-outside the repository are refused. Without it, the notes carry a standard
+repository path; the same refusal list applies, so URLs, hostnames, home
+paths (`/home/`, `/Users/`, `~/`, `/root`) and absolute paths under system
+roots (`/srv`, `/opt`, `/var`, `/etc`, `/tmp`, `/mnt`, `/data`, `/usr`, `/run`,
+and similar) are refused. Without it, the notes carry a standard
 limitation and the standard upgrade command.
 
 Commit subjects are public text too: every title the notes and the deck show
@@ -169,7 +176,8 @@ reasons are `version-format`, `previous-tag-format`, `candidate-format`,
 `checks-unsigned-image`, `context-unreadable`, `context-schema`,
 `context-sensitive`, `git-unknown-commit`, `git-unknown-tag`,
 `git-not-on-main`, `git-not-descendant`, `git-nothing-to-release`,
-`history-sensitive`, `git-failed` and `output-exists`.
+`history-sensitive`, `checks-sensitive`, `git-shallow`, `git-failed` and
+`output-exists`.
 
 ## Write the notes and the deck
 
@@ -184,6 +192,8 @@ python3 tools/release/daily_release.py \
 It reads only local files and the local git objects (fetch `main` and the
 tags first) and writes a new directory with:
 
+- `checks.json`: the check-runs listing reduced to the fields the tool read
+  (no summaries, URLs or node ids), the file to publish;
 - `release-notes.md`: the header, highlights, the validation summary and
   stage timings, every first-parent commit since the previous tag grouped by
   kind (Conventional Commit type; the pull request number is taken from the
@@ -228,8 +238,10 @@ before you attach it. The HTML file also prints from a browser.
    ```bash
    gh release create v0.2.0-beta.N --prerelease --verify-tag \
      --title "ai-sdlc v0.2.0-beta.N" --notes-file "$WORK/release/release-notes.md" \
-     "$WORK/release/summary-deck.pdf" "$WORK/evidence.json" "$WORK/checks.json"
+     "$WORK/release/summary-deck.pdf" "$WORK/evidence.json" "$WORK/release/checks.json"
    ```
+
+   Attach the reduced `$WORK/release/checks.json`, never the raw API listing.
 
    Attach `context.json` too when you used one (it holds no secret: the tool
    refused anything sensitive in it). It is **required** when it holds
@@ -264,16 +276,26 @@ attached `checks.json`, not a fresh listing: publishing runs
 bootstrap would refuse as `checks-red`.
 
 ```bash
+if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch --unshallow origin || exit 1; fi
 git fetch origin main --tags
-gh release download v0.2.0-beta.N -R os-santiago/ai-sdlc -D "$WORK/assets" \
-  -p evidence.json -p checks.json -p context.json   # context.json only if it was attached
+gh release download v0.2.0-beta.N -R os-santiago/ai-sdlc -D "$WORK/assets" -p evidence.json -p checks.json
+gh release download v0.2.0-beta.N -R os-santiago/ai-sdlc -D "$WORK/assets" -p context.json   # only if attached
+CANDIDATE=$(git rev-parse 'v0.2.0-beta.N^{commit}')
+
+# Without a context file:
 python3 tools/release/daily_release.py \
-  --version v0.2.0-beta.N --previous-tag v0.2.0-beta.M \
-  --candidate "$(git rev-parse 'v0.2.0-beta.N^{commit}')" \
+  --version v0.2.0-beta.N --previous-tag v0.2.0-beta.M --candidate "$CANDIDATE" \
   --checks "$WORK/assets/checks.json" --evidence "$WORK/assets/evidence.json" \
-  [--context "$WORK/assets/context.json"] --output "$WORK/reproduced"
+  --output "$WORK/reproduced"
+
+# With the attached context file:
+python3 tools/release/daily_release.py \
+  --version v0.2.0-beta.N --previous-tag v0.2.0-beta.M --candidate "$CANDIDATE" \
+  --checks "$WORK/assets/checks.json" --evidence "$WORK/assets/evidence.json" \
+  --context "$WORK/assets/context.json" --output "$WORK/reproduced"
 ```
 
 The release's own tag names the candidate, so it is accepted, and later
-releases do not count against it. The notes match the published ones up to
+releases do not count against it, including a later version tagged on an
+earlier commit. The notes match the published ones up to
 the bootstrap lines pasted after publication.

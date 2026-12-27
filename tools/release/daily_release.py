@@ -33,7 +33,9 @@ It refuses, before writing anything, when:
 * the candidate is not on the main ref, does not descend from the previous
   tag, or adds no commit.
 
-Otherwise it writes OUTPUT_DIR/release-notes.md and OUTPUT_DIR/summary-deck.html.
+Otherwise it writes OUTPUT_DIR/release-notes.md, OUTPUT_DIR/summary-deck.html and
+OUTPUT_DIR/checks.json (the check-runs listing reduced to the fields it read,
+which is the one to publish and to reproduce from).
 The output depends only on the inputs and the git objects: no clock, locale or
 environment value reaches it (the clock only refuses evidence dated in the
 future). OUTPUT_DIR must not exist; it is built in a
@@ -67,6 +69,7 @@ EVIDENCE_SCHEMA = ROOT / 'spec' / 'daily-release-evidence.schema.json'
 CONTEXT_SCHEMA = ROOT / 'spec' / 'daily-release-context.schema.json'
 NOTES_NAME = 'release-notes.md'
 DECK_NAME = 'summary-deck.html'
+CHECKS_NAME = 'checks.json'
 MAX_INPUT_BYTES = 1 << 20
 # Deeper input is refused before any recursive walk (the scan, the validator);
 # the deepest valid document nests four levels.
@@ -147,6 +150,10 @@ SENSITIVE = (
     # Kubernetes API version (apps.v1.Deployment).
     ('cluster-domain', re.compile(r'\b(?:apps|api|api-int|oauth-openshift|console-openshift-console)\.'
                                   r'(?!v[0-9]+(?:alpha[0-9]*|beta[0-9]*)?\.)' + _LABEL + r'\.' + _LABEL, re.I)),
+    # Absolute paths under the usual system roots (repository paths are
+    # relative, so these only name someone's machine).
+    ('local-path', re.compile(r'(?<![A-Za-z0-9_.~:/-])/(?:srv|opt|var|etc|tmp|mnt|data|usr|run|media|private|proc'
+                              r'|sys|dev|workspace|builds?)(?:/|\b)')),
     ('home-path', re.compile(r'(?:/home/|/Users/|~/|\\Users\\)|(?<![\w.-])/root(?![\w.-])', re.I)),
 )
 # Opaque secrets: a long run mixing upper case, lower case and digits (base64,
@@ -297,10 +304,12 @@ def _no_constant(name):
 
 
 def _finite_float(text):
+    """A finite number; an integral one (734.0, 7.34e2) is the integer, as
+    JSON Schema and the evaluation kit's reader (kit._number) count it."""
     value = float(text)
     if not math.isfinite(value):
         raise ValueError('non-finite number')
-    return value
+    return int(value) if value.is_integer() else value
 
 
 def read_json(path, what):
@@ -321,7 +330,31 @@ def read_json(path, what):
         raise Refusal(code, 'the %s file is not strict JSON (%s)' % (what, type(error).__name__)) from None
     if _depth(value) > MAX_DEPTH:
         raise Refusal(code, 'the %s file nests deeper than %d levels' % (what, MAX_DEPTH))
+    if not _encodable(value):
+        raise Refusal(code, 'the %s file holds a string that is not valid Unicode (a lone surrogate escape)' % what)
     return value
+
+
+def _encodable(value):
+    """Every key and string encodes as UTF-8 (json accepts a lone \\ud800
+    escape, which would only fail when the output is written)."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        texts = []
+        if isinstance(item, dict):
+            texts, children = list(item), list(item.values())
+        elif isinstance(item, list):
+            children = item
+        else:
+            texts, children = ([item] if isinstance(item, str) else []), []
+        for text in texts:
+            try:
+                text.encode('utf-8')
+            except UnicodeEncodeError:
+                return False
+        stack.extend(children)
+    return True
 
 
 def _depth(value):
@@ -471,6 +504,8 @@ def check_runs(listing, candidate):
         ids.add(run_id)
         if run.get('head_sha') != candidate:
             raise Refusal('checks-wrong-revision', 'check run %r is not for the candidate' % run['name'])
+        if not isinstance(run.get('status'), str) or not isinstance(run.get('conclusion'), (str, type(None))):
+            raise Refusal('checks-unreadable', 'check run %r has a malformed status or conclusion' % run['name'])
         if run.get('status') != 'completed' or run.get('conclusion') not in OK_CONCLUSIONS:
             red.append(run['name'])
             continue
@@ -497,6 +532,26 @@ def check_runs(listing, candidate):
     return len(runs), images
 
 
+def reduced_checks(listing):
+    """The check-runs listing as published with the release: only the fields
+    this tool reads (no summaries, URLs, node ids or app details), runs
+    ordered by id, one page. Reproduction reads it like the original. A check
+    name that matches the refusal list refuses the release."""
+    pages = list(listing) if isinstance(listing, list) else [listing]
+    runs = sorted((run for page in pages for run in page['check_runs']), key=lambda run: run['id'])
+    leaks = ['%d [%s]' % (run['id'], ', '.join(sensitive_rules(run['name']))) for run in runs
+             if sensitive_rules(run['name'])]
+    if leaks:
+        raise Refusal('checks-sensitive', 'check run names match the refusal list: ' + ', '.join(leaks))
+    reduced = [{'id': run['id'], 'name': run['name'], 'head_sha': run['head_sha'], 'status': run['status'],
+                'conclusion': run['conclusion'],
+                'app': {'slug': run['app']['slug']} if isinstance(run.get('app'), dict)
+                and isinstance(run['app'].get('slug'), str) else None}
+               for run in runs]
+    return json.dumps({'total_count': len(reduced), 'check_runs': reduced}, indent=2, sort_keys=True,
+                      ensure_ascii=True) + '\n'
+
+
 def check_context(context, schema):
     if not isinstance(context, _Concatenated):
         findings = scan(context)
@@ -508,8 +563,16 @@ def check_context(context, schema):
 
 # -- git ----------------------------------------------------------------------------
 
+# Inherited variables that would make git read another repository than --repo.
+GIT_LOCATION_VARIABLES = frozenset((
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+    'GIT_REPLACE_REF_BASE', 'GIT_NO_REPLACE_OBJECTS', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE'))
+
+
 def git(repo, *args, check=True):
-    environment = dict(os.environ, LC_ALL='C', GIT_TERMINAL_PROMPT='0', GIT_PAGER='cat', TZ='UTC')
+    environment = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARIABLES}
+    environment.update(LC_ALL='C', GIT_TERMINAL_PROMPT='0', GIT_PAGER='cat', TZ='UTC')
     result = subprocess.run(['git', '-C', str(repo), '-c', 'log.showSignature=false', '-c', 'core.quotepath=off',
                              '-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'log.mailmap=false', *args],
                             capture_output=True, stdin=subprocess.DEVNULL, env=environment, check=False)
@@ -526,6 +589,10 @@ def _commit(repo, ref):
 
 def check_history(repo, version, previous, candidate, main_ref):
     """Return (previous tag commit, candidate committer UTC date)."""
+    shallow = git(repo, 'rev-parse', '--is-shallow-repository', check=False).stdout.decode('ascii', 'replace').strip()
+    if shallow != 'false':
+        raise Refusal('git-shallow', 'the repository is a shallow clone, so ancestry cannot be checked '
+                      '(git fetch --unshallow origin)')
     if _commit(repo, candidate) != candidate:
         raise Refusal('git-unknown-commit', 'the candidate is not a commit in this repository (fetch main)')
     previous_commit = _commit(repo, 'refs/tags/' + previous)
@@ -577,6 +644,10 @@ def check_tags(repo, version, previous, candidate):
         raise Refusal('git-already-released', 'the candidate is already released as %s' % ', '.join(already))
     behind = [name for name, commit in tags.items()
               if git(repo, 'merge-base', '--is-ancestor', commit, candidate, check=False).returncode == 0]
+    if reproducing:
+        # A later version tagged on an earlier commit was published after
+        # this release; it does not count against reproducing it.
+        behind = [name for name in behind if version_key(name) < version_key(version, VERSION)]
     newest = max(behind if reproducing else tags, key=version_key)
     if version_key(version, VERSION) <= version_key(newest):
         raise Refusal('version-not-newer', '%s is not newer than the existing tag %s' % (version, newest))
@@ -907,7 +978,9 @@ def build(args):
     check_arguments(args.version, args.previous_tag, args.candidate)
     evidence = read_json(args.evidence, 'evidence')
     check_evidence(evidence, args.candidate, _load_schema(EVIDENCE_SCHEMA))
-    check_count, images = check_runs(read_json(args.checks, 'checks'), args.candidate)
+    listing = read_json(args.checks, 'checks')
+    check_count, images = check_runs(listing, args.candidate)
+    checks_text = reduced_checks(listing)
     context = {}
     if args.context:
         context = read_json(args.context, 'context')
@@ -920,7 +993,7 @@ def build(args):
                'candidate': args.candidate, 'evidence': evidence, 'context': context,
                'check_count': check_count, 'images': images,
                'changes': changes(args.repo, previous_commit, args.candidate, context.get('title_overrides'))}
-    return {NOTES_NAME: render_notes(release), DECK_NAME: render_deck(release)}
+    return {NOTES_NAME: render_notes(release), DECK_NAME: render_deck(release), CHECKS_NAME: checks_text}
 
 
 def parse_args(argv):
