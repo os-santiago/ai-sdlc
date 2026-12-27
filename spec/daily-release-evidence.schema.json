@@ -7,7 +7,7 @@
   "additionalProperties": false,
   "required": ["schema", "revision", "date", "cluster", "install", "flow", "stages", "model"],
   "properties": {
-    "schema": {"const": "ai-sdlc.io/daily-release-evidence/v1"},
+    "schema": {"const": "ai-sdlc/daily-release-evidence/v1"},
     "revision": {"description": "Full commit of main the cluster was built from. Must equal the release candidate.", "$ref": "#/$defs/commit"},
     "date": {"description": "UTC date the validation ran (YYYY-MM-DD). It may not precede the candidate's commit date.", "type": "string", "pattern": "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"},
     "cluster": {

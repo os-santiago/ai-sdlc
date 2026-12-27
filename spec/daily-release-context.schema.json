@@ -7,7 +7,7 @@
   "additionalProperties": false,
   "required": ["schema"],
   "properties": {
-    "schema": {"const": "ai-sdlc.io/daily-release-context/v1"},
+    "schema": {"const": "ai-sdlc/daily-release-context/v1"},
     "highlights": {"$ref": "#/$defs/entries"},
     "limitations": {"$ref": "#/$defs/entries"},
     "upgrade": {"$ref": "#/$defs/entries"}
