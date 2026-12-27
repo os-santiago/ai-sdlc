@@ -1609,6 +1609,13 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual(self.waits(), [2, 5, 10, 20, 23])
         self.assertEqual(event["retryStop"], model_gateway.STOP_WINDOW)
         self.assertNotIn("upstreamStatus", event)
+        # On a short call the budget ends it first: an unpaced budget stop,
+        # still no rate limit.
+        self.sleep.reset_mock()
+        self.script(*([(0, self.busy(1))] + [(0, backend_failure())] * 40))
+        status, header, event = self.post_with_headers("45")
+        self.assertEqual((status, header, self.waits()), (502, None, [2, 5, 10]))
+        self.assertEqual(event["retryStop"], model_gateway.STOP_BUDGET)
 
     def test_a_malformed_or_huge_pacing_hint_is_clamped_or_refused(self):
         """A malformed Retry-After reads as absent (the ladder); one that
