@@ -258,9 +258,9 @@ def with_tokens(objects, sim_generation='g1', trigger_generation='g1'):
     objects = dict(objects)
     gen = inst.TOKEN_GENERATION_LABEL
     if sim_generation is not None:
-        objects[('secret', 'lightwell-sim', inst.SIM_SECRET)] = owned('lightwell-sim', **{gen: sim_generation})
+        objects[('secret', 'lightwell-sim', inst.SIM_SECRET.name)] = owned('lightwell-sim', **{gen: sim_generation})
     if trigger_generation is not None:
-        objects[('secret', 'ai-sdlc-runtime', inst.TRIGGER_SECRET)] = owned('trigger', **{gen: trigger_generation})
+        objects[('secret', 'ai-sdlc-runtime', inst.TRIGGER_SECRET.name)] = owned('trigger', **{gen: trigger_generation})
     return objects
 
 
@@ -394,7 +394,7 @@ class InstallerTests(unittest.TestCase):
         for foreign in (('namespace', None, 'ortelius'), ('namespace', None, 'lightwell-sim'),
                         ('configmap', 'ai-sdlc-runtime', 'remediation-trigger-config'),
                         ('cronjob', 'ai-sdlc-runtime', 'remediation-trigger'),
-                        ('secret', 'ai-sdlc-runtime', inst.TRIGGER_SECRET),
+                        ('secret', 'ai-sdlc-runtime', inst.TRIGGER_SECRET.name),
                         ('secret', 'ortelius', 'arangodb'), ('statefulset', 'ortelius', 'arangodb')):
             for labels in ({}, {inst.OWNER_LABEL: 'another-tool'}):
                 with self.subTest(foreign=foreign, labels=labels):
@@ -427,10 +427,10 @@ class InstallerTests(unittest.TestCase):
             self.assertIn(('namespace', None, namespace), remaining)
             self.assertIn('retain namespace ' + namespace, stdout)
         retained = {k for k in remaining if k[0] == 'secret' and k[1] == 'ortelius' and k[2] != 'after'}
-        self.assertEqual(retained, {('secret', 'ortelius', n) for n in inst.ORTELIUS_SECRETS})
+        self.assertEqual(retained, {('secret', 'ortelius', ref.name) for ref in inst.ORTELIUS_SECRETS})
         gone = installed - remaining
         self.assertIn(('statefulset', 'ortelius', 'arangodb'), gone)
-        self.assertIn(('secret', 'lightwell-sim', inst.SIM_SECRET), gone)
+        self.assertIn(('secret', 'lightwell-sim', inst.SIM_SECRET.name), gone)
         self.assertIn(('configmap', 'ai-sdlc-runtime', 'remediation-trigger-params'), gone)
         self.assertNotIn(('delete', 'namespace'), [a[:2] for a, _ in fake.calls])
         # A later apply finds an initialized stack with its credentials and data, and reuses them.
@@ -476,7 +476,7 @@ class InstallerTests(unittest.TestCase):
                             self.assertIn('kubectl -n ortelius delete pvc %s' % inst.ARANGO_PVC, stdout)
                             self.assertEqual(
                                 {k for k in fake.objects if k[0] == 'secret' and k[1] == 'ortelius'},
-                                {('secret', 'ortelius', n) for n in inst.ORTELIUS_SECRETS})
+                                {('secret', 'ortelius', ref.name) for ref in inst.ORTELIUS_SECRETS})
 
     def test_delete_data_flag_is_rejected_as_unknown(self):
         for command in ('uninstall', 'apply', 'plan'):
@@ -963,8 +963,8 @@ class InstallerTests(unittest.TestCase):
             objects = dict(TRIGGER_SECRETS)
             for job in ('ortelius-db-init', 'ortelius-admin-rotate'):
                 objects[('job', 'ortelius', job)] = owned('ortelius')
-            for secret in inst.ORTELIUS_SECRETS:  # the credentials of the initialized stack those Jobs imply
-                objects[('secret', 'ortelius', secret)] = dict(owned('ortelius', **{inst.RETAIN_LABEL: 'true'}),
+            for ref in inst.ORTELIUS_SECRETS:  # the credentials of the initialized stack those Jobs imply
+                objects[('secret', 'ortelius', ref.name)] = dict(owned('ortelius', **{inst.RETAIN_LABEL: 'true'}),
                                                                keys={'arangosh.conf'})
             return Rejecting(objects, openshift_answers())
 
