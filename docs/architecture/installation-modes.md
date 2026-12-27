@@ -1495,8 +1495,8 @@ refused `home-plan-active` (C4); rotate, disconnect and `allowlist --remove` ref
 every execute pass, as does a connect plan, and the store excludes connect and set-home plans both ways (N4, C6).
 A done intent whose local close was lost is closed on resume even after a later disconnect or connect (its
 binding-state annotation or connect marker is admitted then), and so is a verify resumed from its step 4 once the
-marker is already removed: that resume requires only the token done and the head the local cache recorded at
-step 4, so a later connect and set-home from another workstation (the head moved on) cannot strand the intent;
+marker is already removed: that resume requires only the token done at its epoch and the head the local cache
+recorded at step 4, so a later connect and set-home from another workstation (the head moved on) cannot strand the intent;
 the served record is written only while this
 set-home's connection row is still the newest and bound (`servedUntouched` otherwise).
 
@@ -1519,7 +1519,8 @@ Exits, each writing exactly one terminal record under `repository-set-homes-clos
   record written when absent. Only while the installation is bound and the database's newest connection record is
   the one the set-home recorded (a later disconnect or connect is refused, nothing changed), with the home-only
   options the head recorded; a finished set-home (marker gone, cache at the head, its history record present, and
-  the served record its own or that of a rotation archived done that was planned under this home and ends on it,
+  the served record this cluster's, and its own or that of a rotation archived done on this cluster that was planned
+  under this home and ends on it,
   such as a rotation away and back; ordered causally, never by the second-resolution `finishedAt`) is reported
   and nothing is written, a recover that writes the history record after such a rotation keeps its served record
   (`servedUntouched`), and one whose local close was lost (or a recover

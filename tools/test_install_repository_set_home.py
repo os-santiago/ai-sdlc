@@ -1568,7 +1568,7 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
         with self.assertRaisesRegex(rotation.Refused, '^layers-disagree'):
             self.unchanged_by(lambda: self.run_set_home(confirm=token, resume=True))
 
-    def later_rotation(self, token, **plan):
+    def later_rotation(self, token, served_uid=UID, **plan):
         """A rotation archived done after the set-home, planned under its
         home (OTHER) and ending there, its served record written (a
         rotation away and back writes no connection row)."""
@@ -1579,8 +1579,9 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
             # The same second as the set-home's (or earlier: a recover
             # writes its history record later): the order is not by clock.
             'finishedAt': own.get('finishedAt', '2026-12-01T00:00:00Z'),
-            'plan': dict({'source': {'repository': 'os-santiago/c'}, 'home': OTHER, 'target': OTHER}, **plan)})
-        rotation.write_served(self.state, OTHER, later, UID)
+            'plan': dict({'source': {'repository': 'os-santiago/c'}, 'home': OTHER, 'target': OTHER, 'clusterUID': UID},
+                         **plan)})
+        rotation.write_served(self.state, OTHER, later, served_uid)
         return later
 
     def test_recover_after_a_later_rotation_rewrote_the_served_record_writes_nothing(self):
@@ -1595,18 +1596,19 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
         again = self.unchanged_by(lambda: self.closing_home('recover', token))
         self.assertTrue(again['already'])
         history = self.state / rotation.HISTORY
-        self.assertTrue(set_home.served_since(history, token, token, OTHER.lower()))
-        self.assertTrue(set_home.served_since(history, token, later, OTHER.lower()))
-        self.assertFalse(set_home.served_since(history, token, 'd' * 64, OTHER.lower()))
+        self.assertTrue(set_home.served_since(history, token, token, OTHER.lower(), UID))
+        self.assertTrue(set_home.served_since(history, token, later, OTHER.lower(), UID))
+        self.assertFalse(set_home.served_since(history, token, 'd' * 64, OTHER.lower(), UID))
         for name, change in (('planned under the old home', {'home': HOME}), ('ends elsewhere', {'target': HOME}),
-                             ('not a rotation', {'operation': 'connect'})):
+                             ('not a rotation', {'operation': 'connect'}),
+                             ('of another cluster', {'clusterUID': 'old-cluster-uid'})):
             with self.subTest(name):
                 self.later_rotation(token, **change)
-                self.assertFalse(set_home.served_since(history, token, later, OTHER.lower()))
+                self.assertFalse(set_home.served_since(history, token, later, OTHER.lower(), UID))
         self.later_rotation(token)
         record = rotation.read_state(history / (later + '.json'))
         rotation.write_state(history / (later + '.json'), dict(record, phase='verify'))
-        self.assertFalse(set_home.served_since(history, token, later, OTHER.lower()))
+        self.assertFalse(set_home.served_since(history, token, later, OTHER.lower(), UID))
 
     def test_recover_after_the_intent_was_lost_keeps_a_later_rotations_served_record(self):
         # Delta re-audit of #1820 (LOW-B): verify finished on the cluster,
@@ -1622,6 +1624,29 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
         self.assertEqual(rotation.served_record(self.state)['planDigest'], later)
         self.assertTrue((self.state / rotation.HISTORY / (token + '.json')).exists())
         self.assertTrue(self.unchanged_by(lambda: self.closing_home('recover', token))['already'])
+
+    def test_recover_never_keeps_or_accepts_a_recreated_clusters_served_record(self):
+        # Third delta re-audit of #1820 (LOW-E): state kept from a recreated
+        # cluster (its served record and a matching rotation record) is
+        # stale: recover rewrites this cluster's served record, in the keep
+        # path (history absent) and in the already path (history present).
+        for history_kept in (False, True):
+            for foreign in ('record', 'rotation'):
+                with self.subTest(history_kept=history_kept, foreign=foreign):
+                    self.setUp()
+                    token = self.run_set_home(confirm=self.planned_home()['confirm'])['planDigest']
+                    if not history_kept:
+                        (self.state / rotation.HISTORY / (token + '.json')).unlink()
+                    if foreign == 'record':
+                        self.later_rotation(token, served_uid='old-cluster-uid', clusterUID='old-cluster-uid')
+                    else:
+                        self.later_rotation(token, clusterUID='old-cluster-uid')
+                    result = self.closing_home('recover', token)
+                    self.assertTrue(result['recovered'])
+                    self.assertNotIn('servedUntouched', result)
+                    served = rotation.served_record(self.state)
+                    self.assertEqual((served['planDigest'], served['clusterUID']), (token, UID))
+                    self.assertEqual(rotation.served_repository(self.state).lower(), OTHER.lower())
 
     def test_a_crash_after_the_marker_removal_then_a_later_set_home_elsewhere_still_closes(self):
         # Delta re-audit of #1820 (LOW-A): verify's step 4 saved, the marker
@@ -1661,6 +1686,11 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
                              ('token', dict(state, planDigest='e' * 64))):
             with self.subTest(name), self.assertRaisesRegex(rotation.Refused, '^layers-disagree'):
                 set_home.closed_on_cluster(self.adapter(), change)
+        # The plan row's epoch too (the cache alone could be rewritten).
+        self.update(lambda c: [plan.update(homeEpoch=plan['homeEpoch'] + 1)
+                               for plan in c['database']['home']['plans'] if plan['planDigest'] == token])
+        with self.assertRaisesRegex(rotation.Refused, '^layers-disagree.*at its epoch'):
+            set_home.closed_on_cluster(self.adapter(), state)
 
     def later_set_home(self):
         def later(cluster):
