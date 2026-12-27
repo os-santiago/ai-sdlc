@@ -662,6 +662,12 @@ def phase_install(adapter, intent, context):
     document = rotation.read_state(validated['variantPath'])
     if rotation.digest(document) != validated['variantSHA256']:
         raise Refused('The set-home variant document changed')
+    # The installer reads the files the home-only options name (the intake
+    # policy) again; a run resumed after validate must apply the content
+    # record will register (optionsDigest), so they are hashed again here.
+    if home_chain.home_options_digest(adapter.options) != intent['plan']['optionsDigest']:
+        raise Refused('The configuration\'s home-only options (or a file they name) changed since the plan; restore '
+                      'them, or roll the set-home back')
     adapter.install(Path(validated['variantPath']), intent['planDigest'])
     current = rotation.read_intent(adapter.state)
     if current is None or current['planDigest'] != intent['planDigest'] or 'identities' not in current['completed']:

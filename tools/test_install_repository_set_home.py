@@ -1648,6 +1648,17 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
                     self.assertEqual((served['planDigest'], served['clusterUID']), (token, UID))
                     self.assertEqual(rotation.served_repository(self.state).lower(), OTHER.lower())
 
+    def test_a_resumed_installer_run_refuses_changed_home_option_files(self):
+        # CodeRabbit on #1820: after validate, an edited intake policy file
+        # changes neither the configuration nor the variant document, but
+        # the installer would apply its new content while record registers
+        # the plan's optionsDigest: the resume hashes the files again first.
+        token = self.interrupted_home('identities')
+        with patch.object(home_chain, 'home_options_digest', return_value='0' * 64), \
+                self.assertRaisesRegex(rotation.Refused, 'or a file they name\) changed since the plan'):
+            self.unchanged_by(lambda: self.run_set_home(confirm=token, resume=True))
+        self.assert_home_set(self.run_set_home(confirm=token, resume=True))
+
     def test_a_crash_after_the_marker_removal_then_a_later_set_home_elsewhere_still_closes(self):
         # Delta re-audit of #1820 (LOW-A): verify's step 4 saved, the marker
         # removed, the process gone; another workstation then connects and
