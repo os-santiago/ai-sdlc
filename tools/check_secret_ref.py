@@ -22,18 +22,25 @@ Allowed uses of the name ``SecretRef`` (as ``SecretRef`` or as an attribute
 
 Findings: a call with a variable, an expression, an f-string, keyword or
 unpacked arguments; an alias (``R = SecretRef``, ``import ... as``); a
-subclass; ``object.__new__(SecretRef)``; rebinding the name; ``from
+subclass; assigning, deleting or ``setattr``-ing an attribute of the
+secret_ref module (``secret_ref.DECLARED = ...``, ``m._derive = ...`` for
+``import secret_ref as m``) or of a class reached through an instance
+(``type(ref).name = property(...)``, ``ref.__class__.x = ...``); ``object.__new__(SecretRef)``; rebinding the name; ``from
 secret_ref import *``; the string ``'SecretRef'`` (``getattr(module,
 'SecretRef')``, also when written as adjacent literals); and a file that
 cannot be read or parsed.
 
 Named residuals, not seen by this check: reaching the class through an
 instance (``ref.__class__(v)``, ``type(ref)(v)``, ``object.__new__(type(ref))``
-with ``object.__setattr__``), and through ``importlib``, ``vars()``,
-``globals()`` or a module ``__dict__``. They are harmless by construction:
-whatever they pass, the constructor refuses a name outside DECLARED, and
-``name`` refuses stored parts that do not validate, so no route yields an
-arbitrary string (tools/test_secret_ref.py exercises each route).
+with ``object.__setattr__``) and through ``importlib``, ``vars()``,
+``globals()`` or a module ``__dict__``. These construction routes are harmless
+by construction: whatever they pass, the constructor refuses a name outside
+DECLARED, and ``name`` refuses stored parts that do not validate, so they
+yield no arbitrary string (tools/test_secret_ref.py exercises each route).
+Monkeypatching that this check does not see is NOT harmless and is left to
+review: the module reached through a plain alias (``m = secret_ref``),
+``sys.modules``, ``vars(secret_ref)`` or ``secret_ref.__dict__``, and a class
+reached through a variable (``cls = type(ref); cls.name = ...``).
 
 Standard library only. Exit status 1 lists every finding.
 """
@@ -86,6 +93,49 @@ def docstrings(tree):
     return found
 
 
+def module_aliases(tree):
+    """The names a file binds to the secret_ref module."""
+    aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split('.')[-1] == MODULE:
+                    aliases.add(alias.asname or alias.name.split('.')[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == MODULE:
+                    aliases.add(alias.asname or alias.name)
+    return aliases
+
+
+def patched_object(node, aliases):
+    """Whether node is the secret_ref module or a class reached through an
+    instance (type(x), x.__class__), whose attributes must not be assigned."""
+    return ((isinstance(node, ast.Name) and node.id in aliases)
+            or (isinstance(node, ast.Attribute) and node.attr in (MODULE, '__class__'))
+            or (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'type'
+                and len(node.args) == 1))
+
+
+def assigned_targets(node):
+    if isinstance(node, (ast.Assign, ast.Delete)):
+        targets = list(node.targets)
+    elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+        targets = [node.target]
+    else:
+        return []
+    flat = []
+    while targets:
+        target = targets.pop()
+        if isinstance(target, (ast.Tuple, ast.List)):
+            targets.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            targets.append(target.value)
+        else:
+            flat.append(target)
+    return flat
+
+
 def check_source(text, label):
     """The findings of one file's text, as 'label:line: reason' strings."""
     try:
@@ -121,6 +171,14 @@ def check_source(text, label):
             for alias in node.names:
                 if alias.asname == NAME:
                     findings.append((node.lineno, 'a module imported as SecretRef'))
+    aliases = module_aliases(tree)
+    for node in ast.walk(tree):
+        for target in assigned_targets(node):
+            if isinstance(target, ast.Attribute) and patched_object(target.value, aliases):
+                findings.append((node.lineno, 'secret_ref or a SecretRef class attribute reassigned (monkeypatch)'))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('setattr', 'delattr')
+                and node.args and patched_object(node.args[0], aliases)):
+            findings.append((node.lineno, 'setattr/delattr on secret_ref or a SecretRef class (monkeypatch)'))
     skip = docstrings(tree)
     for node in ast.walk(tree):
         if is_reference(node) and id(node) not in allowed:

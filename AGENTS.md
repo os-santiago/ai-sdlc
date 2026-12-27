@@ -109,13 +109,17 @@ product-code change after the audit needs a delta re-audit.
   enough, never log, store or hash a value, and send generated values to the
   API server on stdin only.
 - **Carry Secret names as `SecretRef`** (`tools/secret_ref.py`): add the name
-  to its reviewed `DECLARED` list, construct it from a string literal
+  to its reviewed `DECLARED` list (only a literal Kubernetes Secret object
+  name, used at its call sites only as a Secret name in kubectl/API calls,
+  messages and plans, never as or next to a value; the owning module is named
+  in a comment; the change is reviewed), construct it from a string literal
   (`SecretRef('lightwell-sim-token')`) or derive it with `.scoped(repository)`,
   and render `ref.name`. At run time a SecretRef only ever yields a declared
   name or its scoped form, however it was built. `tools/check_secret_ref.py`
   (actionlint job) also refuses non-literal construction in shipped code; its
-  named residuals (reaching the class through an instance, `importlib`,
-  `vars()`) are listed in its docstring. Do not put a value in any object to
+  named residuals are listed in its docstring. Never monkeypatch
+  `secret_ref` (its `DECLARED`, `_derive` or the class's `name`) outside
+  tests. Do not put a value in any object to
   hide it from a scanner: CodeQL still tracks a value stored into an attribute.
 - **Triage a CodeQL alert with evidence.** Download the analysis SARIF
   (`gh api -H 'Accept: application/sarif+json'

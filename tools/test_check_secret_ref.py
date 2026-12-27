@@ -69,6 +69,33 @@ class CheckSourceTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertTrue(findings(source + '\n'), source)
 
+    def test_monkeypatching_secret_ref_is_a_finding(self):
+        cases = {
+            'import secret_ref\nsecret_ref.DECLARED = frozenset({"x"})': 'module attribute',
+            'import secret_ref as m\nm._derive = lambda b, r: b': 'module alias attribute',
+            'from tools import secret_ref\nsecret_ref.DECLARED |= {"x"}': 'augmented assignment',
+            'import tools.secret_ref\ntools.secret_ref.DECLARED = None': 'dotted module',
+            'import secret_ref\ndel secret_ref._derive': 'delete',
+            'import secret_ref\na, secret_ref.MAX_NAME = 1, 2': 'tuple target',
+            'import secret_ref\nsetattr(secret_ref, "DECLARED", None)': 'setattr on the module',
+            'type(ref).name = property(lambda self: "x")': 'class through type()',
+            'ref.__class__.name = property(lambda self: "x")': 'class through __class__',
+            'delattr(type(ref), "name")': 'delattr on a class through type()',
+        }
+        for source, label in cases.items():
+            with self.subTest(label):
+                self.assertTrue(any('monkeypatch' in finding for finding in findings(source + '\n')), source)
+
+    def test_ordinary_attribute_writes_are_not_findings(self):
+        self.assertEqual(findings('''
+            import secret_ref
+            holder.name = 'x'
+            other.DECLARED = 1
+            print(secret_ref.DECLARED, type(ref).__name__)
+            setattr(holder, 'name', 'x')
+            kind = type(ref)
+        '''), [])
+
     def test_an_unparseable_file_is_a_finding(self):
         self.assertEqual(findings('SecretRef(\n'), ['x.py:1: unreadable: SyntaxError'])
 

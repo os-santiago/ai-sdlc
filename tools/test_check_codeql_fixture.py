@@ -5,6 +5,7 @@ The real run (CLI, database, queries) is the 'SecretRef CodeQL fixture' step of 
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import textwrap
@@ -45,14 +46,57 @@ class ExpectationTests(unittest.TestCase):
         self.assertEqual(set().union(*expected.values()), set(fixture.QUERIES.values()))
         self.assertTrue(residual)
         self.assertTrue(all(path.exists() for path in fixture.SUPPORT))
-        # A residual marker tolerates a missing alert, so it is only for a value offered to a SecretRef (closed at
-        # run time); turning a real-value case into a residual one fails here.
-        lines = {path.name: path.read_text().splitlines() for path in fixture.FIXTURE.glob('*.py')}
-        for name, number in residual:
-            with self.subTest(line=number):
-                text = lines[name][number - 1]
-                self.assertTrue(any(route in text for route in ('SecretRef(', 'SIM_SECRET', "'Secret' 'Ref'",
-                                                                'ref.name')), text)
+        self.assertEqual(fixture.case_findings(sorted(fixture.FIXTURE.glob('*.py'))), [])
+
+    def case_findings_after(self, old, new):
+        text = (fixture.FIXTURE / 'cases.py').read_text()
+        self.assertEqual(text.count(old), 1, old)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, 'cases.py')
+            path.write_text(text.replace(old, new))
+            return fixture.case_findings([path])
+
+    def test_weakening_the_fixture_is_a_finding(self):
+        expect = '# codeql-expect: %s' % LOG
+        cases = {
+            'expect case turned residual': (
+                "admin_password))  " + expect, "admin_password))  # codeql-residual: %s" % LOG,
+                ['real_value_next_to_a_secret_ref_is_reported: pinned codeql-expect case is missing',
+                 'real_value_next_to_a_secret_ref_is_reported: codeql-residual marker on a case that is not pinned '
+                 'as residual']),
+            'expect case deleted': (
+                "    print('the password is %s' % password)  " + expect + "\n", "",
+                ['real_password_is_reported: pinned codeql-expect case is missing']),
+            'expect marker dropped': (
+                "    print('the value is %s' % holder.name)  " + expect, "    print('the value is %s' % holder.name)",
+                ['real_value_stored_in_another_object_is_reported: pinned codeql-expect case is missing']),
+            'expect rule changed': (
+                "        output.write(password)  # codeql-expect: py/clear-text-storage-sensitive-data",
+                "        output.write(password)  # codeql-expect: %s" % LOG,
+                ["real_value_stored_is_reported: codeql-expect rules ['%s'], pinned "
+                 "['py/clear-text-storage-sensitive-data']" % LOG]),
+            'residual marker on a Secret-name line': (
+                "        steps.append('keep Secret %s/%s' % (NAMESPACE, name))",
+                "        steps.append('keep Secret %s/%s' % (NAMESPACE, name))  # codeql-residual: " + LOG,
+                ['secret_names_through_secret_ref: codeql-residual marker on a case that is not pinned as '
+                 'residual']),
+            'residual case deleted': (
+                "    print('the Secret is %s' % type(SIM_SECRET)(password).name)  # codeql-residual: " + LOG,
+                "    print('the Secret is %s' % type(SIM_SECRET)(password).name)",
+                ['value_through_type_of_an_instance: pinned codeql-residual case is missing']),
+            'second marker in a case': (
+                "    password = getpass.getpass()\n    print('the password is %s'",
+                "    password = getpass.getpass()  " + expect + "\n    print('the password is %s'",
+                ['second codeql-expect marker in real_password_is_reported']),
+            'marker outside a case function': (
+                "NAMESPACE = 'example'", "NAMESPACE = 'example'  " + expect,
+                ['codeql-expect marker outside a case function']),
+        }
+        for label, (old, new, wanted) in cases.items():
+            with self.subTest(label):
+                # Line numbers move with the edit; the finding names the case.
+                self.assertEqual([re.sub(r'^cases\.py:\d+: ', '', finding)
+                                  for finding in self.case_findings_after(old, new)], wanted)
 
     def test_the_analysis_excludes_exactly_the_files_the_check_reads(self):
         config = (fixture.ROOT / '.github' / 'codeql' / 'codeql-config.yml').read_text()
@@ -169,6 +213,18 @@ class MainTests(unittest.TestCase):
         status, output, _ = self.run_main(self.committed() + [('cases.py', 1, LOG)])
         self.assertEqual(status, 1)
         self.assertIn('cases.py:1: unexpected', output)
+
+    def test_main_fails_when_an_expect_case_is_downgraded_to_residual(self):
+        # The SARIF still reports the line, so only the case pins can catch this (B19).
+        text = (fixture.FIXTURE / 'cases.py').read_text()
+        old = "admin_password))  # codeql-expect: " + LOG
+        self.assertEqual(text.count(old), 1)
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, 'cases.py').write_text(text.replace(old, "admin_password))  # codeql-residual: " + LOG))
+            with mock.patch.object(fixture, 'FIXTURE', Path(root)):
+                status, output, _ = self.run_main(self.committed())
+        self.assertEqual(status, 1)
+        self.assertIn('real_value_next_to_a_secret_ref_is_reported: pinned codeql-expect case is missing', output)
 
     def test_main_fails_on_unreadable_sarif_and_a_failing_analysis(self):
         status, output, _ = self.run_main([], raw='{not json')

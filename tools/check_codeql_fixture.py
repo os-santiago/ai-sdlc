@@ -17,7 +17,9 @@ the same CLI and query packs it just analysed the repository with:
    must get exactly those rule IDs; a line ending in
    ``# codeql-residual: <rule>[, <rule>]`` may get any of those rule IDs or
    none (a route CodeQL is known not to see, closed by a run-time check
-   instead; listed in the output), and every other line none.
+   instead; listed in the output), and every other line none;
+5. the markers themselves match EXPECT_CASES and RESIDUAL_CASES, by
+   enclosing function, so no case can be deleted or downgraded unnoticed.
 
 Fails closed: a SARIF file that cannot be read, has no run, a result
 without a file and line, a query from QUERIES that did not run, or a query
@@ -26,6 +28,7 @@ pass) is a finding. Standard library only; the CodeQL CLI is the only
 external tool. Exit status 1 lists every finding.
 """
 import argparse
+import ast
 import json
 from pathlib import Path
 import re
@@ -45,6 +48,28 @@ QUERIES = {
 }
 MARKER = re.compile(r'#\s*codeql-(expect|residual):\s*(.*?)\s*$')
 RULE = re.compile(r'[a-z]+/[a-z0-9-]+')
+LOG = 'py/clear-text-logging-sensitive-data'
+# The fixture's cases, pinned by function: each codeql-expect case and its rule
+# IDs, and the only functions where a codeql-residual marker is allowed (values
+# offered to a SecretRef by routes CodeQL does not see, closed at run time).
+# Deleting a case, adding one, changing its rule or turning an expect case
+# into a residual one is a finding, so the fixture cannot be weakened quietly.
+EXPECT_CASES = {
+    'plain_string_name_is_the_false_positive': {LOG},
+    'real_password_is_reported': {LOG},
+    'real_value_next_to_a_secret_ref_is_reported': {LOG},
+    'real_secret_from_the_environment_is_reported': {LOG},
+    'real_value_stored_in_another_object_is_reported': {LOG},
+    'real_value_stored_is_reported': {'py/clear-text-storage-sensitive-data'},
+    'real_password_weakly_hashed_is_reported': {'py/weak-sensitive-data-hashing'},
+}
+RESIDUAL_CASES = {
+    'value_through_the_constructor': {LOG},
+    'value_through_an_instance_class': {LOG},
+    'value_through_type_of_an_instance': {LOG},
+    'value_through_object_new': {LOG},
+    'value_through_a_string_lookup': {LOG},
+}
 
 
 def expectations(files):
@@ -61,6 +86,44 @@ def expectations(files):
                 continue
             (expected if match.group(1) == 'expect' else residual)[(path.name, number)] = frozenset(rules)
     return expected, residual, findings
+
+
+def case_findings(files):
+    """Findings comparing the fixture's markers, by enclosing top-level
+    function, with EXPECT_CASES and RESIDUAL_CASES: exactly one marker line
+    per pinned case, of the pinned kind and rules, and no marker elsewhere."""
+    seen, findings = {'expect': {}, 'residual': {}}, []
+    for path in files:
+        text = path.read_text(encoding='utf-8')
+        lines = text.splitlines()
+        owner = {}
+        for node in ast.parse(text).body:
+            if isinstance(node, ast.FunctionDef):
+                for number in range(node.lineno, node.end_lineno + 1):
+                    owner[number] = node.name
+        for number, line in enumerate(lines, 1):
+            match = MARKER.search(line)
+            if not match:
+                continue
+            kind, function = match.group(1), owner.get(number)
+            rules = frozenset(rule.strip() for rule in match.group(2).split(','))
+            if function is None:
+                findings.append('%s:%d: codeql-%s marker outside a case function' % (path.name, number, kind))
+            elif function in seen[kind]:
+                findings.append('%s:%d: second codeql-%s marker in %s' % (path.name, number, kind, function))
+            else:
+                seen[kind][function] = rules
+    for kind, pinned in (('expect', EXPECT_CASES), ('residual', RESIDUAL_CASES)):
+        found = seen[kind]
+        for function in sorted(set(pinned) | set(found)):
+            if function not in found:
+                findings.append('%s: pinned codeql-%s case is missing' % (function, kind))
+            elif function not in pinned:
+                findings.append('%s: codeql-%s marker on a case that is not pinned as %s' % (function, kind, kind))
+            elif found[function] != pinned[function]:
+                findings.append('%s: codeql-%s rules %s, pinned %s' % (function, kind, sorted(found[function]),
+                                                                       sorted(pinned[function])))
+    return findings
 
 
 def actual_results(sarif):
@@ -130,6 +193,7 @@ def main(argv=None):
             print('codeql: %s' % error)
             return 1
         expected, residual, findings = expectations(files)
+        findings += case_findings(files)
         try:
             sarif = json.loads(output.read_text(encoding='utf-8'))
         except (OSError, ValueError) as error:

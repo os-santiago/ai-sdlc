@@ -130,10 +130,14 @@ What the repository does instead:
   name or raises. It cannot be subclassed. `tools/test_secret_ref.py`
   exercises each route.
 - `tools/check_secret_ref.py` (actionlint job) parses every shipped Python
-  file and refuses any construction other than one string literal. Its named
-  residuals are reaching the class through an instance and reflection
-  (`importlib`, `vars()`, a module `__dict__`). The runtime closure makes
-  them harmless.
+  file. It refuses any construction other than one string literal, and any
+  assignment, deletion or `setattr` on the secret_ref module or on a class
+  reached through an instance (monkeypatching `DECLARED`, `_derive` or
+  `name`). Its named residuals fall into two groups:
+  - Construction through an instance or reflection: harmless, because the
+    runtime closure refuses whatever they pass.
+  - Monkeypatching through a plain alias, `sys.modules`, `vars()` or a class
+    held in a variable: not harmless; review covers it.
 - `tools/check_codeql_fixture.py` runs `.github/codeql/fixtures/secret-ref/`
   in the codeql (python) job, with the same CLI and query packs as the
   analysis. Each line marked `codeql-expect` must be reported: real passwords
@@ -143,11 +147,11 @@ What the repository does instead:
   `codeql-residual` may or may not be reported: these are routes CodeQL does
   not see, each closed at run time as above. Every other line must not be
   reported. A CodeQL upgrade that changes either half fails the job.
-- Enforcement: both steps fail their job and are pinned by
-  `tools/test_check_secret_ref_wiring.py` (no step removal, `if:`,
-  `continue-on-error` or `|| true`). Neither `codeql (python)` nor
-  `actionlint / lint` is a required check today; whether to require them is
-  pending an owner decision.
+- Enforcement: `codeql (python)` and `actionlint / lint` are required checks
+  on main, and the fixture and lint steps fail their jobs.
+  `tools/test_check_secret_ref_wiring.py` pins both steps (no step removal,
+  `if:`, `continue-on-error` or `|| true`). Review of those jobs covers its
+  named residual: an earlier step that changes what the pinned step runs.
 - Go has no equivalent here. The alert-24 source is a rule label that flows by
   string concatenation, and no type changes that without reshaping code to
   avoid the query.

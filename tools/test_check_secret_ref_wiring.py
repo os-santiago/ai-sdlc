@@ -1,9 +1,13 @@
 """The #1827 gates stay wired into CI: unconditional, failing the job, on every pull request.
 
-Neither `codeql (python)` nor `actionlint / lint` is a required check (required-check status is pending an owner
-decision), so a workflow edit that deletes a step, adds `continue-on-error`, `|| true` or an `if:` would silently
-disarm them. This test pins the two steps exactly and the job and trigger properties they depend on. It runs in the
+`codeql (python)` (the fixture step) and `actionlint / lint` (the SecretRef lint step) are required checks on main.
+A required job still passes if a workflow edit deletes its step or adds `continue-on-error`, `|| true` or an `if:`,
+so this test pins the two steps exactly and the job and trigger properties they depend on. It runs in the
 actionlint lint job (after PyYAML is installed there) and in tools/pre_audit_check.py.
+
+Named residual: an earlier step of the same job can still change what the pinned step runs, for example by writing
+a shim directory to GITHUB_PATH or by overwriting tools/check_codeql_fixture.py or tools/check_secret_ref.py before
+the step runs. This test does not model that; review of changes to these required jobs covers it.
 """
 from pathlib import Path
 import unittest
