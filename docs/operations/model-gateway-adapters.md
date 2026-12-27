@@ -691,14 +691,16 @@ again, inside the same call, when all of these hold:
   the planned wait, up to the ladder's 30 s top step
   (`RESET_HINT_MAX_SECONDS`), and only as far as the window and the budget
   still allow. It never decides whether to retry: a retry that fits without
-  the hint is made, with the wait lengthened to the room left. When the
-  plain wait would leave a full retry (at least 30 s), the hint never cuts
-  that to a last-chance retry. The reason is
+  the hint is made, with the wait lengthened to the room left less 1 s of
+  slack (`HINT_SLACK_SECONDS`, so a slightly overslept wait keeps its
+  retry). When the plain wait would leave a full retry (at least 30 s), the
+  hint never cuts that to a last-chance retry. The reason is
   that a reset hint says when a limit is full again, often long after the
   next request would be admitted. Only the gateway's real calls read it; the
   startup benchmark and the installer probe ignore it. A hint that is
   malformed, sent twice, or longer than 600 s (an epoch timestamp, for
-  example) is ignored, and leading zeros are allowed.
+  example) is ignored. Leading zeros are allowed in both forms (`0030`,
+  `0030s`).
 - **The adapter keeps to its deadline.** The `agent-cli` adapter runs on its
   own fixed timeout, so it is never retried.
 

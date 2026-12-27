@@ -153,7 +153,16 @@ RESET_HINT_MAX_SECONDS = TRANSIENT_BACKOFF_SECONDS[-1]
 # #1650 last chance). An attempt that still had most of the budget timed out
 # on its own (a slow or hung model) and stays a ``deadline``.
 PACED_DEADLINE_SHARE = 0.5
-_RESET_DURATION = re.compile(r"(?:(\d{1,3})m)?(?:(\d{1,3}(?:\.\d{1,3})?)(s|ms))?")
+# The slack a reset hint leaves below each bound it is clamped to, so a wait
+# that oversleeps a little never loses a retry, or a full retry, that the
+# plain wait would have kept (CodeRabbit on #1818).
+HINT_SLACK_SECONDS = 1
+# The last attempt's own guard counters and body size fields, carried onto
+# the earlier failure raised in its place (``call_with_retries``), so the
+# call's event still reports them.
+_ATTEMPT_COUNTERS = ("degenerate_retries", "rewrite_retries", "copy_retries", "delete_retries", "size_retries")
+_ATTEMPT_SIZES = ("request_bytes", "tool_results_compacted")
+_RESET_DURATION = re.compile(r"(?:(0*\d{1,3})m)?(?:(0*\d{1,3}(?:\.\d{1,3})?)(s|ms))?")
 
 # Why a transient failure was not retried (issue #1816), the event's
 # ``retryStop``. A paced call (an upstream 429 seen, ``paced=True``) whose
@@ -414,7 +423,7 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     def soft_room(plain):
         # The hint never turns what would be a full retry (at least
         # min_seconds left after the plain wait) into a last-chance one.
-        return left - min_seconds if left - plain >= min_seconds else room
+        return (left - min_seconds if left - plain >= min_seconds else room) - HINT_SLACK_SECONDS
     if by_budget and window > 0:
         # The hard ceiling: never wait into the margin the response needs.
         wait = min(wait, room)
@@ -456,6 +465,25 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     if remaining < min_seconds:
         attempts.last_chance = True
     return remaining, max(0.0, woke - slept)
+
+
+def _carry_attempt_fields(cause, error):
+    """Copies the last attempt's guard counters (the larger value) and body
+    size fields from ``error`` onto ``cause``, the earlier failure raised in
+    its place, so the call's event keeps reporting them."""
+    for name in _ATTEMPT_COUNTERS:
+        value = getattr(error, name, 0)
+        if type(value) is int and value > (getattr(cause, name, 0) if type(getattr(cause, name, 0)) is int else 0):
+            try:
+                setattr(cause, name, value)
+            except AttributeError:
+                pass
+    for name in _ATTEMPT_SIZES:
+        if getattr(error, name, None) is not None:
+            try:
+                setattr(cause, name, getattr(error, name))
+            except AttributeError:
+                pass
 
 
 class Attempts:
@@ -531,6 +559,7 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
                 # out on its own and is raised as itself, like any other
                 # failure that is a real answer.
                 cause = attempts.failures[-1]
+                _carry_attempt_fields(cause, error)
                 attempts.stop = (STOP_BUDGET_PACED if attempts.paced and getattr(cause, "upstream_status", None) is not None
                                  else STOP_BUDGET)
                 try:

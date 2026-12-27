@@ -242,7 +242,8 @@ class RateLimitResetTests(UpstreamCase):
 
     def test_plain_seconds_and_durations_are_read_rounded_up(self):
         for value, seconds in (("0", 0), ("7", 7), ("600", 600), ("1s", 1), ("1.5s", 2), ("250ms", 1), ("6m0s", 360),
-                               ("1m", 60), ("10m", 600), ("007", 7), ("0007", 7), ("0600", 600), ("0000", 0)):
+                               ("1m", 60), ("10m", 600), ("007", 7), ("0007", 7), ("0600", 600), ("0000", 0),
+                               ("0030s", 30), ("00010m", 600), ("0001.5s", 2), ("0250ms", 1)):
             self.assertEqual(upstream_policy.rate_limit_reset(Headers(("x-ratelimit-reset", value))), seconds, value)
 
     def test_malformed_negative_epoch_or_repeated_hints_are_ignored(self):
@@ -431,7 +432,7 @@ class PacedRetryPolicyTests(unittest.TestCase):
         result = upstream_policy.wait_for_retry(error, 0, self.now[0] + 25, attempts=attempts, window=60, paced=True,
                                                 sleep=self.sleep, last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
         self.assertIsNotNone(result[0])
-        self.assertEqual((self.waits, attempts.stop), ([15], None))
+        self.assertEqual((self.waits, attempts.stop), ([14], None))
         # Inside a short window, the window bounds the hint too.
         self.waits, attempts = [], upstream_policy.Attempts()
         upstream_policy.wait_for_retry(error, 0, self.now[0] + 300, attempts=attempts, window=8, paced=True, sleep=self.sleep)
@@ -489,7 +490,48 @@ class PacedRetryPolicyTests(unittest.TestCase):
         attempts = upstream_policy.Attempts()
         result = upstream_policy.wait_for_retry(error, 0, self.now[0] + 45, attempts=attempts, window=60, paced=True,
                                                 sleep=self.sleep, last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
-        self.assertEqual((self.waits, result[0], attempts.last_chance), ([15], 30, False))
+        # 15 s less the 1 s slack (HINT_SLACK_SECONDS).
+        self.assertEqual((self.waits, result[0], attempts.last_chance), ([14], 31, False))
+
+    def test_a_hint_lengthened_wait_that_oversleeps_keeps_its_retry(self):
+        """CodeRabbit on #1818: with a clock that runs on during the wait (a
+        0.5 s oversleep), a hint-lengthened wait still keeps the retry, and
+        the full retry, that the plain wait would have kept."""
+        def oversleep(seconds):
+            self.waits.append(seconds)
+            self.now[0] += seconds + 0.5
+        for left, hint, status, last_chance in ((25, 30, 503, True), (45, 30, 429, False)):
+            self.now[0], self.waits = 100.0, []
+            error = self.busy(status, after=None if status == 503 else 1)
+            error.reset_after = hint
+            attempts = upstream_policy.Attempts()
+            result = upstream_policy.wait_for_retry(error, 0, self.now[0] + left, attempts=attempts, window=60,
+                                                    paced=True, sleep=oversleep,
+                                                    last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+            self.assertIsNotNone(result[0], left)
+            self.assertEqual((attempts.stop, attempts.last_chance), (None, last_chance), left)
+
+    def test_an_earlier_failure_raised_for_a_deadline_keeps_the_attempt_counters(self):
+        """CodeRabbit on #1818: the deadline attempt's guard counters and
+        body sizes survive when the 429 before it is raised in its place."""
+        self.now[0], self.waits = 100.0, []
+        late = self.busy()
+        late.copy_retries = 1  # an earlier attempt's counter is never lowered
+        deadline = RuntimeError("completion deadline exceeded")
+        deadline.degenerate_retries, deadline.rewrite_retries, deadline.size_retries = 1, 1, 1
+        deadline.request_bytes, deadline.tool_results_compacted = 4096, 2
+        errors = [late, deadline]
+
+        def call(budget):
+            self.now[0] += 160 if errors[0] is late else budget
+            raise errors.pop(0)
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep, window=60)
+        raised = failed.exception
+        self.assertIs(raised, late)
+        self.assertEqual((raised.degenerate_retries, raised.rewrite_retries, raised.size_retries, raised.request_bytes,
+                          raised.tool_results_compacted), (1, 1, 1, 4096, 2))
+        self.assertEqual(raised.copy_retries, 1)
 
     def test_a_non_transient_failure_names_no_stop(self):
         attempts = upstream_policy.Attempts()

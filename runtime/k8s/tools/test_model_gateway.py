@@ -1689,7 +1689,8 @@ class TransientRetryTests(unittest.TestCase):
         error.reset_after = 30
         self.script((250 - model_gateway.TRANSIENT_RETRY_LAST_CHANCE_SECONDS - 12, error), (0, None))
         got, _, _ = self.post_with_headers()
-        self.assertEqual((got, self.waits()), (200, [12]))
+        # 12 s less the 1 s slack (HINT_SLACK_SECONDS).
+        self.assertEqual((got, self.waits()), (200, [11]))
 
     def test_a_caller_that_leaves_stops_the_waits(self):
         """Issue #1816: the wait between attempts ends as soon as the caller
