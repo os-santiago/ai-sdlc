@@ -123,6 +123,16 @@ class OpenAIStatusTests(UpstreamCase):
                 with self.assertRaises(ValueError) as caught:
                     self.adapter().complete(REQUEST)
                 self.assertEqual(upstream_policy.failure_class(caught.exception), "invalid")
+            with self.subTest(reason=reason, streamed=True):
+                # Review of #1830: a 202 stream needs a string reason too.
+                FakeUpstream.reply = (202, stream(chunk(role="assistant", content="Hi"), chunk(finish=reason)), SSE)
+                with self.assertRaises(ValueError) as caught:
+                    self.adapter().complete(REQUEST)
+                self.assertEqual(upstream_policy.failure_class(caught.exception), "invalid")
+                self.assertEqual(caught.exception.answered_status, 202)
+        # Residual: a 200 stream keeps its earlier rule (any non-null reason).
+        FakeUpstream.reply = (200, stream(chunk(role="assistant", content="Hi"), chunk(finish=["stop"])), SSE)
+        self.assertEqual(self.adapter().complete(REQUEST).upstream_status, 200)
 
     def test_an_empty_or_eventless_202_is_refused_while_200_keeps_its_class(self):
         """Audit P2 of #1830: a 202 that delivered no stream event is

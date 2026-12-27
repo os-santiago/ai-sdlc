@@ -515,7 +515,8 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
     httpStatus reports the real one. A buffered 202 answer must also name a
     final finish_reason and be an assistant message (FIRST_FINISHED_202 on
     the first request, SHAPE_FINISHED_202 on the second), and a 202 stream
-    must name a final finish_reason other than length, else it is
+    must name a final finish_reason other than length and hold one
+    assistant choice per event (_read_stream), else it is
     invalid-response.
     A reachable result's httpStatus is the second request's (the one shaped
     like the gateway's calls); the first request's status is checked by the
@@ -582,10 +583,11 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
             return response.status, None, None
         media = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
         if media == 'text/event-stream':
-            names, problem, finish = _read_stream(response, credential)
+            accepted = response.status == upstream_policy.ACCEPTED_STATUS
+            names, problem, finish = _read_stream(response, credential, accepted)
             # As the gateway reads a stream: a final reason, never a
             # truncation (the benchmark's tool call is not truncated).
-            if (response.status == upstream_policy.ACCEPTED_STATUS and problem is None
+            if (accepted and problem is None
                     and (not isinstance(finish, str) or finish == 'length')):
                 problem = 'the 202 stream named no final finish_reason'
             return response.status, names, problem
@@ -664,7 +666,26 @@ def _json_answer(body, accepted=False):
     return names, None
 
 
-def _read_stream(response, credential):
+SHAPE_202_STREAM = 'the 202 stream was not one assistant choice (role, index) as the gateway reads it'
+
+
+def _one_assistant_choice(choices):
+    """Whether one stream event's choices are as the gateway accepts them:
+    a list of at most one choice, index 0 (or absent), whose delta is an
+    object without a role other than "assistant" (or null). An empty list
+    (a usage-only event) passes."""
+    if not isinstance(choices, list) or len(choices) > 1:
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict) or choice.get('index', 0) != 0:
+            return False
+        delta = choice.get('delta') or {}
+        if not isinstance(delta, dict) or delta.get('role', 'assistant') not in ('assistant', None):
+            return False
+    return True
+
+
+def _read_stream(response, credential, accepted=False):
     """One bounded SSE answer read to ``data: [DONE]`` or close:
     (names, problem, finish). finish is the last non-null finish_reason a
     choice named (None when none did). names maps each streamed tool-call index to the name its
@@ -672,7 +693,11 @@ def _read_stream(response, credential):
     event, or a fixed line when an event is not a completion chunk or the
     stream passed STREAM_LIMIT, else None. As SSE defines and the gateway
     reads it (_Stream.line/dispatch), an event's ``data:`` lines accumulate
-    until a blank line dispatches them."""
+    until a blank line dispatches them. When ``accepted`` (a 202 answer),
+    each event must also hold at most one choice, index 0, whose delta is an
+    assistant one (role absent, null or "assistant"), as the gateway reads
+    every chunk (_Stream.chunk); else problem is SHAPE_202_STREAM. A 200
+    stream keeps the earlier, lenient reading."""
     names, problem, buffer, total, done, data = {}, None, b'', 0, False, []
     finish = None
 
@@ -699,6 +724,8 @@ def _read_stream(response, credential):
             problem = problem or upstream_message(payload, credential)
             return
         choices = event.get('choices') or []
+        if accepted and not _one_assistant_choice(choices):
+            problem = problem or SHAPE_202_STREAM
         if not isinstance(choices, list):
             return
         for choice in choices:

@@ -136,7 +136,9 @@ timed out, 25 minutes later. Three read-only checks now name it as
    assistant message with a final `finish_reason`: `stop` or `tool_calls`,
    and `length` on the first request only (the benchmark's one-token latency
    call; its tool call is not truncated). A streamed 202 must name a final
-   `finish_reason` other than `length`. Anything else is
+   `finish_reason` other than `length`, and each of its events must hold at
+   most one choice, index 0, with an assistant delta, as the gateway reads
+   every chunk. Anything else is
    `invalid-response`. A reachable result reports the second request's
    status as `httpStatus`.
    Anything else refuses the installation, for example:
@@ -1290,7 +1292,7 @@ completion with it
 ([#1829](https://github.com/os-santiago/ai-sdlc/issues/1829)). Only those two
 statuses are read as a completion, and both pass the same validation of the
 body (a JSON answer with exactly one assistant choice, or a stream that ends
-with a finish reason). A buffered (non-streamed) 202 answer must also name a
+with a finish reason; on a 202 stream that reason must be a string). A buffered (non-streamed) 202 answer must also name a
 final reason, because a 202 from an asynchronous provider can carry a job
 that is still running: for OpenAI-compatible answers `finish_reason` `stop`
 or `tool_calls`; for the Messages API `stop_reason` `end_turn`, `tool_use` or

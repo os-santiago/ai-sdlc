@@ -1962,8 +1962,14 @@ class OpenAIAdapter(Adapter):
                     continue
                 raise
             completion = self.parse(answer, messages, names)
-            if call.upstream_status == ACCEPTED_STATUS and not call.upstream_streamed:
-                self.finished(answer["choices"][0].get("finish_reason"), FINISHED_202_OPENAI, "length")
+            if call.upstream_status == ACCEPTED_STATUS:
+                reason = answer["choices"][0].get("finish_reason")
+                if not call.upstream_streamed:
+                    self.finished(reason, FINISHED_202_OPENAI, "length")
+                elif not isinstance(reason, str):
+                    # A 202 stream needs a reason, any reason, but a string:
+                    # a list or object is no reason (review of #1830).
+                    raise ValueError("invalid completion: unfinished 202 answer")
             completion.upstream_status = call.upstream_status  # this answer's own (see _Call)
             return completion
 

@@ -74,6 +74,28 @@ class Stub(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        shape = re.fullmatch(r'/stream-(user|index|two)-(200|202)/v1/chat/completions', self.path)
+        if shape and body.get('stream'):
+            # A stream proposing read_file with a final reason, but whose
+            # chunk the gateway refuses: a user delta, a choice of index 1,
+            # or two choices in one event, both index 0 (review of #1830).
+            def choice(index=0, role='assistant'):
+                return {'index': index, 'delta': {'role': role, 'tool_calls': [{'index': 0, 'id': 'call_1',
+                        'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}}]},
+                        'finish_reason': 'tool_calls'}
+            choices = {'user': [choice(role='user')], 'index': [choice(index=1)],
+                       'two': [choice(), choice()]}[shape.group(1)]
+            events = [{'choices': choices}, {'choices': [], 'usage': {'prompt_tokens': 1, 'completion_tokens': 1}}]
+            data = b''.join(b'data: ' + json.dumps(e).encode() + b'\n\n' for e in events) + b'data: [DONE]\n\n'
+            try:
+                self.send_response(int(shape.group(2)))
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                pass
+            return
         if self.path == '/no-role-202/v1/chat/completions':
             # Both answers buffered 202 JSON whose message names no role,
             # which the gateway reads as an assistant message (#1830).
@@ -438,6 +460,26 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual((result['status'], result.get('errorClass'), result['httpStatus']),
                          ('reachable', None, 200))
         self.assertEqual(len(Stub.seen), 2)
+
+    def test_a_202_stream_must_be_one_assistant_choice_as_the_gateway_reads_it(self):
+        # Review of #1830: the gateway refuses these chunks (_Stream.chunk);
+        # the probe refuses them on 202. A usage-only event (no choices)
+        # passes, as in every other stream here.
+        for kind in ('user', 'index', 'two'):
+            with self.subTest(kind=kind, status=202):
+                Stub.seen = []
+                result = probe.probe(self.upstream('/stream-%s-202' % kind))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'invalid-response', 202))
+                self.assertEqual(result['message'], probe.SHAPE_202_STREAM)
+                self.assertEqual(len(Stub.seen), 2)
+            with self.subTest(kind=kind, status=200):
+                # Residual: a 200 stream keeps the earlier, lenient reading
+                # (two choices whose calls share index 0 assemble one name
+                # that is not read_file, as before).
+                result = probe.probe(self.upstream('/stream-%s-200' % kind))
+                expected = ('unavailable', 'tool-calls-unsupported') if kind == 'two' else ('reachable', None)
+                self.assertEqual((result['status'], result.get('errorClass'), result['httpStatus']), expected + (200,))
 
     def test_a_refused_status_is_decided_before_its_body_is_read(self):
         # LOW-3 of the #1830 audit: the slow body arrives 2 s after the
