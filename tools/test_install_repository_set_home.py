@@ -1426,6 +1426,90 @@ class SetHomeRecoverBoundTests(SetHomeHarness):
         self.assertNotIn('servedUntouched', result)
         self.assertEqual(rotation.read_state(self.state / rotation.SERVED)['planDigest'], token)
 
+    def test_a_done_intent_closes_after_a_later_disconnect_or_connect(self):
+        # CodeRabbit on #1820: the done intent's close admits a later
+        # operation's binding-state annotation or connect marker (it would
+        # otherwise stay on disk forever) and leaves the served record.
+        for annotation in (rotation.BINDING_STATE_ANNOTATION, rotation.CONNECT_PLAN_ANNOTATION):
+            with self.subTest(annotation=annotation):
+                self.setUp()
+                token = self.planned_home()['confirm']
+                with patch.object(set_home, 'finish', side_effect=Crash('before the close')), self.assertRaises(Crash):
+                    self.run_set_home(confirm=token)
+                served = (self.state / rotation.SERVED).read_bytes()
+                values = ({annotation: 'unbound'} if annotation == rotation.BINDING_STATE_ANNOTATION
+                          else {annotation: 'f' * 64, rotation.CONNECT_TARGET_ANNOTATION: OTHER})
+                self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(values))
+                result = self.run_set_home(confirm=token, resume=True)
+                self.assertIn('servedUntouched', result)
+                self.assertEqual((self.state / rotation.SERVED).read_bytes(), served)
+                self.assertIsNone(rotation.read_intent(self.state))
+
+    def test_recover_retried_after_a_crash_before_the_served_record_writes_it(self):
+        # CodeRabbit on #1820: recover wrote the history record, then the
+        # process stopped before the served record; the retry completes it
+        # instead of answering already.
+        token = self.interrupted_home('record', after=True)
+        (self.state / rotation.INTENT).unlink()
+        with patch.object(rotation, 'write_served', side_effect=Crash('before the served record')), \
+                self.assertRaises(Crash):
+            self.closing_home('recover', token)
+        self.assertTrue((self.state / rotation.HISTORY / (token + '.json')).exists())
+        self.assertNotEqual((rotation.served_record(self.state) or {}).get('planDigest'), token)
+        again = self.closing_home('recover', token)
+        self.assertTrue(again['recovered'])
+        self.assertEqual(rotation.served_record(self.state)['planDigest'], token)
+
+    def test_the_collision_inventory_keeps_the_previous_and_moved_home_bindings(self):
+        # CodeRabbit on #1820: a set-home installs B and makes it the home,
+        # so neither the installed manifest nor the home binding names the
+        # old home A; A's binding (when a rotation recorded one) and every
+        # binding a set-home moved to BINDINGS/epoch-<e>/ stay in the
+        # inventory. A genesis home without a binding needs none.
+        manifest = {'repository': HOME, 'delivery': {'modules': [{'name': 'villains', 'deployment': 'villains',
+                                                                  'nodePort': 30080}]}}
+        binding = {'version': rotation.BINDING_VERSION, 'repository': HOME, 'clusterUID': UID,
+                   'project': {'manifestJSON': json.dumps(manifest)}}
+        installed = {'project': {'manifestJSON': json.dumps({'repository': OTHER})}}
+        clash = {'repository': OTHER, 'delivery': {'modules': [{'name': 'villains', 'deployment': 'other',
+                                                                'nodePort': 30081}]}}
+        distinct = {'repository': OTHER, 'delivery': {'modules': [{'name': 'heroes', 'deployment': 'heroes',
+                                                                   'nodePort': 30082}]}}
+
+        def names(*previous):
+            return [name for name, _ in rotation.delivered_manifests(self.adapter(), UID, OTHER, previous)]
+
+        with patch.object(rotation, 'helm_values', return_value=installed):
+            self.assertEqual(names(HOME), [OTHER.lower()])
+            rotation.write_state(rotation.binding_path(self.state, HOME), binding)
+            with patch.object(rotation, 'home_binding', return_value=(None, binding, None)) as read:
+                self.assertEqual(names(HOME), [OTHER.lower(), HOME.lower()])
+                self.assertEqual(read.call_args.args[1], HOME)
+                self.assertEqual(names(), [OTHER.lower()])
+                with self.assertRaisesRegex(rotation.AllowlistRefused, 'module villains that ' + HOME.lower()):
+                    rotation.refuse_delivery_collisions(self.adapter(), UID, clash, OTHER, OTHER, (HOME,))
+                rotation.refuse_delivery_collisions(self.adapter(), UID, distinct, OTHER, OTHER, (HOME,))
+            rotation.binding_path(self.state, HOME).unlink()
+            moved = self.state / rotation.BINDINGS / 'epoch-1' / 'moved.json'
+            rotation.write_state(moved, binding)
+            self.assertEqual(names(), [OTHER.lower(), HOME.lower()])
+            with self.assertRaisesRegex(rotation.AllowlistRefused, 'module villains'):
+                rotation.refuse_delivery_collisions(self.adapter(), UID, clash, OTHER, OTHER)
+            for broken in ({'version': 'x'}, dict(binding, clusterUID='other'), dict(binding, project={})):
+                rotation.write_state(moved, broken)
+                with self.assertRaisesRegex(rotation.AllowlistRefused, 'epoch-1/moved.json.*delivery-collision'):
+                    names()
+
+    def test_a_delivering_set_home_checks_the_home_it_leaves(self):
+        # CodeRabbit on #1820: the plan's collision check names the home it
+        # leaves, whose production keeps running.
+        with patch.object(rotation.install_rotation, 'DELIVERY_FLAGS', ('--repository',)), \
+                patch.object(rotation, 'refuse_delivery_scope'), \
+                patch.object(rotation, 'refuse_delivery_collisions') as check:
+            self.planned_home()
+        check.assert_called_once()
+        self.assertEqual([left.lower() for left in check.call_args.args[5]], [HOME.lower()])
+
     def test_recover_completes_a_lost_local_close_without_runtime_changes(self):
         # CodeRabbit on #1820: verify finished (marker gone, cache at the
         # head) but the local close did not: recover writes the history

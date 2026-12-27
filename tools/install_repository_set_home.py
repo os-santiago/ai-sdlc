@@ -500,7 +500,10 @@ def plan(adapter, end_home_work=False):
     delivered = any(variant.options.get(flag) not in (None, False) for flag in rotation.install_rotation.DELIVERY_FLAGS)
     if delivered:
         rotation.refuse_delivery_scope(adapter.platform, variant.options, manifest, live['policy'].get('environment'))
-        rotation.refuse_delivery_collisions(adapter, uid, manifest, target, target)
+        # The home it leaves keeps its production too (its binding, when a
+        # rotation recorded one): B is installed and becomes the home, so
+        # neither the installed manifest nor the home binding names A's.
+        rotation.refuse_delivery_collisions(adapter, uid, manifest, target, target, (source_home,))
     rotation.require_immutable_kept(adapter, variant.options)
     pin_runtime = connection.render_pin(adapter, {'restore': False})
     path = str(manifest_path(adapter.state, target))
@@ -817,13 +820,17 @@ EXPECTATIONS = {
 }
 
 
-def expect_layers(adapter, intent, phase):
+def expect_layers(adapter, intent, phase, closing=False):
     """The resume check: bound (no binding-state, no connect marker), the
     marker and the token as the phase expects (verify admits the marker
-    absent only from its step 5 on)."""
+    absent only from its step 4 on). closing (the done intent's local
+    close only) admits a later disconnect's or connect's annotations: the
+    set-home finished, and the close leaves their served record alone
+    (still_served)."""
     expected = EXPECTATIONS[phase]
     resource = authority(adapter)
-    if rotation.binding_state_annotation(resource) is not None or rotation.connect_marker(resource) is not None:
+    if not (closing and phase == rotation.DONE) and (
+            rotation.binding_state_annotation(resource) is not None or rotation.connect_marker(resource) is not None):
         raise SetHomeRefused(LAYERS_DISAGREE, 'The authority ConfigMap records an unbound installation or a connect')
     marker = rotation.home_marker(resource)
     seen = 'absent' if marker is None else 'plan' if marker == (intent['planDigest'], intent['plan']['target']) else 'other'
@@ -908,7 +915,7 @@ def execute(adapter, intent, context=None):
             heartbeat.stop()
     if rotation.cluster_uid(adapter) != intent['plan']['clusterUID']:
         raise Refused('Cluster identity changed since the plan')
-    expect_layers(adapter, intent, rotation.DONE)
+    expect_layers(adapter, intent, rotation.DONE, closing=True)
     return finish(adapter, intent, still_served(adapter, intent['plan']['connection']['id']))
 
 
@@ -1256,14 +1263,17 @@ def recover(adapter, confirm, context=None):
         if served.get('state') != 'connected' or served.get('id') != record['connectionID']:
             raise SetHomeRefused(NOT_SERVED, 'The database\'s newest connection record is no longer the one this set-home '
                                  'recorded (a later connect or disconnect); nothing was changed')
-        # Already finished: the marker gone and the cache at the head. A
-        # repeat writes nothing.
+        # Already finished: the marker gone, the cache at the head, the
+        # history and this plan's served record written. A repeat writes
+        # nothing; a recover stopped before its served record completes it.
         cached = home_chain.cache(adapter.state)
         head = report['head']
         history = rotation.private_dir(Path(adapter.state) / rotation.HISTORY)
         verified = marker is None and cached is not None and cached['version'] == rotation.HOME_VERSION_V2 and (
             cached['epoch'], cached['headDigest'], cached['repository'].lower()) == (head['epoch'], head['digest'], target)
-        if verified and (history / (confirm + '.json')).exists():
+        local = rotation.served_record(adapter.state)
+        if verified and (history / (confirm + '.json')).exists() and local is not None and local['state'] == 'bound' \
+                and local['repository'].lower() == target and local['planDigest'] == confirm:
             return {'version': rotation.VERSION, 'recovered': False, 'already': True, 'planDigest': confirm,
                     'home': target, 'epoch': head['epoch']}
         # The home-only options the head recorded (the external review

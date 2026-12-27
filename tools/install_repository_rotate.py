@@ -1560,14 +1560,18 @@ def delivery_modules(manifest):
     return names, deployments, ports
 
 
-def delivered_manifests(adapter, uid, home):
+def delivered_manifests(adapter, uid, home, previous=()):
     """(repository, manifest) of every repository whose production may run
     in the shared environment namespace: the installed manifest, the
-    recorded home binding's (when home is not installed) and the validated
-    manifest of every finished rotation that kept a delivery grant (its
-    Deployments keep running after it rotated away; an abandoned one,
-    archived apart, installed nothing). A record that cannot
-    be verified is refused: the set is never silently smaller."""
+    recorded home binding's (when home is not installed), the recorded
+    binding of each previous home a set-home leaves (when one was recorded:
+    a genesis home that never rotated away has none), every earlier home's
+    binding a set-home moved to BINDINGS/epoch-<e>/ (#1757 S8b: those
+    homes' production keeps running too) and the validated manifest of
+    every finished rotation that kept a delivery grant (its Deployments keep
+    running after it rotated away; an abandoned one, archived apart,
+    installed nothing). A record that cannot be verified is refused: the
+    set is never silently smaller."""
     found = []
     installed = (helm_values(adapter).get('project') or {}).get('manifestJSON', '')
     try:
@@ -1580,6 +1584,19 @@ def delivered_manifests(adapter, uid, home):
     if installed_repository != home.lower():
         _, binding, _ = home_binding(adapter, home, uid, running=True)
         found.append((home.lower(), json.loads(binding['project']['manifestJSON'])))
+    for left in previous:
+        if left.lower() not in (installed_repository, home.lower()) and binding_path(adapter.state, left).exists():
+            _, binding, _ = home_binding(adapter, left, uid, running=True)
+            found.append((left.lower(), json.loads(binding['project']['manifestJSON'])))
+    for path in sorted((Path(adapter.state) / BINDINGS).glob('epoch-*/*.json')):
+        try:
+            moved = read_state(path)
+            if not isinstance(moved, dict) or moved.get('version') != BINDING_VERSION or moved.get('clusterUID') != uid:
+                raise ValueError('not a binding of this cluster')
+            found.append((str(moved['repository']).lower(), json.loads(moved['project']['manifestJSON'])))
+        except (Refused, KeyError, TypeError, ValueError, OSError):
+            raise AllowlistRefused(DELIVERY_COLLISION, 'An earlier home\'s binding (' + path.parent.name + '/' + path.name
+                                   + ') cannot be read to check delivery collisions') from None
     for record in strict_history(adapter.state):
         plan_ = record['plan']
         if not isinstance(plan_.get('deliveryGrant'), dict) or plan_['deliveryGrant'].get('state') != 'kept':
@@ -1639,7 +1656,7 @@ def refuse_delivery_scope(platform, options, manifest, environment):
                                'options its grant keeps: ' + str(error)) from None
 
 
-def refuse_delivery_collisions(adapter, uid, manifest, target, home):
+def refuse_delivery_collisions(adapter, uid, manifest, target, home, previous=()):
     """A non-home target that delivers shares the environment namespace with
     every production delivered there (delivered_manifests, its own earlier
     deliveries excepted): its modules must name no module (image
@@ -1647,7 +1664,7 @@ def refuse_delivery_collisions(adapter, uid, manifest, target, home):
     push over another repository's image, roll another repository's
     production Deployment to its own image, or collide on a node port."""
     names, deployments, ports = delivery_modules(manifest)
-    for name, other in delivered_manifests(adapter, uid, home):
+    for name, other in delivered_manifests(adapter, uid, home, previous):
         if name == target.lower():
             continue
         taken_names, taken_deployments, taken_ports = delivery_modules(other)

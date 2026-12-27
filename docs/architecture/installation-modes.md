@@ -1169,6 +1169,7 @@ which only `repository allowlist` changes, one recorded revision at a time.
   uses:
   - the installed (departing) manifest;
   - the recorded home binding's manifest;
+  - each earlier home's binding a set-home left (its recorded binding, and the bindings moved to `bindings/epoch-<n>/`, §6.13);
   - the validated manifest of every finished rotation that kept a grant (A to B granted, B to home, home to C: B's
     production still runs), its digest verified. Phase 0 writes each validated manifest to a path named by its
     digest, so a later rotation to the same target never overwrites an earlier one.
@@ -1492,6 +1493,14 @@ cache, move the old home's binding to `bindings/epoch-<n>/`, then remove the mar
 While the marker is present, every installer run and live writer except this set-home's own installer run is
 refused `home-plan-active` (C4); rotate, disconnect and `allowlist --remove` refuse it at plan, at validate and on
 every execute pass, as does a connect plan, and the store excludes connect and set-home plans both ways (N4, C6).
+A done intent whose local close was lost is closed on resume even after a later disconnect or connect (its
+binding-state annotation or connect marker is admitted then); the served record is written only while this
+set-home's connection row is still the newest and bound (`servedUntouched` otherwise).
+
+A delivering set-home checks delivery collisions (§6.9, shared namespace) against the home it leaves too: its
+recorded binding (when a rotation recorded one) and every earlier home's binding moved to
+`bindings/epoch-<n>/`, an unreadable one refused `delivery-collision`, because those homes' production keeps
+running.
 
 Exits, each writing exactly one terminal record under `repository-set-homes-closed/`:
 - `--abandon --confirm TOKEN`: before any runtime change; refused `use-rollback` once the old home's work was
@@ -1505,8 +1514,9 @@ Exits, each writing exactly one terminal record under `repository-set-homes-clos
 - `--recover --confirm TOKEN`: a recorded set-home whose intent is lost is finished forward, and its history
   record written when absent. Only while the installation is bound and the database's newest connection record is
   the one the set-home recorded (a later disconnect or connect is refused, nothing changed), with the home-only
-  options the head recorded; a finished set-home (marker gone, cache at the head, its history record present) is
-  reported and nothing is written, and one whose local close was lost gets that close without any runtime change;
+  options the head recorded; a finished set-home (marker gone, cache at the head, its history record and its own
+  served record present) is reported and nothing is written, and one whose local close was lost (or a recover
+  stopped before its served record) gets that close without any runtime change;
 - `--clear-marker --confirm TOKEN`: a stale marker with no local intent. It watches the heartbeat, requires the
   runtime parked on the token's connection row (policy revision, project digest, intake digest, no external
   review policy, the intake not paused, no delivery without the allowlist grant; N1), deletes only labelled intake objects of the
