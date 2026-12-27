@@ -15,8 +15,9 @@ CI now runs this script instead, the way it installs cosign
   timeout); a body shorter than its Content-Length (a server that closes
   early returns short data without an error). There are at most ATTEMPTS
   attempts, BACKOFF seconds apart, all within DEADLINE seconds in total
-  (each socket operation within TIMEOUT, so a trickling body cannot hold an
-  attempt open). Any other failure (404, 401, ...) fails at once. The final
+  (each attempt runs in a worker thread that is abandoned at the deadline,
+  so connect, TLS, headers, redirects and a trickling body are all bounded;
+  each socket operation also has TIMEOUT). Any other failure (404, 401, ...) fails at once. The final
   error names the cause, including a passed deadline.
 * The archive's SHA-256 is checked before anything is extracted. Only the
   ``syft`` member is read, and its SHA-256 is checked as well. Nothing is
@@ -48,6 +49,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -138,7 +140,36 @@ def _read_body(response, url, clock, deadline):
     return b''.join(chunks)
 
 
-def fetch(url, opener=_open, sleep=time.sleep, log=None, clock=time.monotonic):
+def _attempt(opener, request, timeout, url, clock, deadline):
+    with opener(request, timeout) as response:
+        return _read_body(response, url, clock, deadline)
+
+
+def _within(call, seconds):
+    """call() in a worker thread, abandoned after seconds: the deadline then
+    also bounds connect, TLS, the status line, headers and redirects, where
+    no socket timeout bounds the total (a header trickle resets it on every
+    byte). The abandoned daemon thread holds only its own socket; the step
+    fails right after."""
+    outcome = {}
+
+    def target():
+        try:
+            outcome['value'] = call()
+        except BaseException as error:  # handed back to the caller below
+            outcome['error'] = error
+
+    worker = threading.Thread(target=target, name='syft-download', daemon=True)
+    worker.start()
+    worker.join(max(0.0, seconds))
+    if worker.is_alive():
+        raise _DeadlinePassed()
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome['value']
+
+
+def fetch(url, opener=_open, sleep=time.sleep, log=None, clock=time.monotonic, within=_within):
     """The bytes at url, retrying transient failures within ATTEMPTS and DEADLINE."""
     log = log or (lambda message: print(message, file=sys.stderr, flush=True))
     if not url.startswith('https://'):
@@ -151,8 +182,8 @@ def fetch(url, opener=_open, sleep=time.sleep, log=None, clock=time.monotonic):
                                % (url, DEADLINE, attempt))
         try:
             request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
-            with opener(request, min(TIMEOUT, remaining)) as response:
-                return _read_body(response, url, clock, deadline)
+            return within(lambda: _attempt(opener, request, min(TIMEOUT, remaining), url, clock, deadline),
+                          remaining)
         except _DeadlinePassed:
             raise InstallError('downloading %s passed the %d s total deadline during attempt %d'
                                % (url, DEADLINE, attempt)) from None

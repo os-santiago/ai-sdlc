@@ -325,6 +325,107 @@ class InstallOrderTests(Fixture):
         self.assertTrue(any('PyYAML is not installed' in f[2] for f in found), found)
 
 
+class ConditionRound2Tests(Fixture):
+    """Audit round 2: a conditional install is credited only for an identical
+    if: in the allowlisted grammar, and a syft step never runs after a failed
+    or skipped install, or runs another binary."""
+
+    INSTALL_IF = '      - if: %s\n        run: python3 tools/ci_install_syft.py\n'
+    SCAN_IF = '      - if: %s\n        run: syft scan .\n'
+
+    def test_c01_c02_a_status_function_on_the_syft_step_is_refused(self):
+        for condition in ('always()', 'failure()', "${{ always() }}", 'cancelled()', 'success()'):
+            with self.subTest(condition=condition):
+                self.assertFinding(workflow([INSTALL, self.SCAN_IF % condition]), 'may not use always, failure')
+
+    def test_c03_c13_c04_status_logic_shared_by_both_steps_is_refused(self):
+        for condition in ('success() || true', "success() || github.event_name != ''", '"!success()"',
+                          "always() && github.ref == 'refs/heads/main'"):
+            with self.subTest(condition=condition):
+                found = self.findings(workflow([self.INSTALL_IF % condition, self.SCAN_IF % condition]))
+                self.assertTrue(any('not credited' in f[2] for f in found), found)
+                self.assertTrue(any('may not use always, failure' in f[2] for f in found), found)
+
+    def test_c05_per_step_github_fields_are_not_credited(self):
+        for condition in ("github.action != 'inst'", "github.path == 'x'", "github.env != ''",
+                          "github.action_path == ''",
+                          "github.run_attempt == '1'"):
+            with self.subTest(condition=condition):
+                self.assertFinding(workflow([self.INSTALL_IF % condition, self.SCAN_IF % condition]), 'not credited')
+
+    def test_the_grammar_allowlist(self):
+        accepted = ("github.event_name == 'push' && github.ref == 'refs/heads/main'",
+                    "${{ github.event_name == 'push' }}", "startsWith(github.ref, 'refs/tags/')",
+                    "!(github.event_name == 'pull_request')", "matrix.component != 'a' || inputs.mode == 'b'",
+                    "'push' == github.event_name", "contains(github.event.pull_request.title, 'sbom')",
+                    "vars.SBOM == 'on' && endsWith(github.head_ref, '-sbom')", "github.repository == 'o/r'")
+        refused = ('success()', "steps.a.outcome == 'success'", "env.X == 'y'", "needs.a.result == 'success'",
+                   "hashFiles('x') != ''", "format('{0}', github.ref) == 'x'", 'github.ref', "'a' == 'b'",
+                   'github.ref == github.sha', "github.event['x'] == 'y'", 'true', "github.ref == 'a' &&",
+                   "(github.ref == 'a'", "github.ref == 'a')", "startsWith('a', 'b')", "github.ref = 'a'",
+                   "github.ref == \"a\"", "github.ref == 'a' ; x", '', None, 1, "toJSON(github.event) != ''",
+                   "github.ref == 'a' || always()", "runner.os == 'Linux'", "strategy.job-index == '0'",
+                   "format(github.ref, 'x')", "fromJSON(github.event.x, 'y')")
+        for condition in accepted:
+            with self.subTest(accepted=condition):
+                self.assertTrue(lint._stable_condition(condition))
+        for condition in refused:
+            with self.subTest(refused=condition):
+                self.assertFalse(lint._stable_condition(condition))
+
+    def test_the_images_job_condition_is_the_positive_twin(self):
+        condition = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        self.assertClean(workflow([self.INSTALL_IF % condition, self.SCAN_IF % condition]))
+        # A syft step's own if: is free when the install has none (implicit success()).
+        self.assertClean(workflow([INSTALL, self.SCAN_IF % "steps.build.outputs.digest != ''"]))
+
+    def test_c15_c16_a_different_binary_is_refused(self):
+        for step in ('      - env:\n          PATH: /opt/bin\n        run: syft scan .\n',
+                     '      - env:\n          LD_PRELOAD: /x.so\n        run: syft scan .\n',
+                     '      - run: /usr/local/bin/syft scan .\n',
+                     '      - run: ./syft scan .\n',
+                     '      - run: |\n          "$HOME/bin/syft" scan .\n',
+                     '      - run: PATH=/opt/bin:$PATH syft scan .\n',
+                     '      - run: |\n          export PATH=/opt/bin:$PATH\n          syft scan .\n'):
+            with self.subTest(step=step):
+                self.assertFinding(workflow([INSTALL, step]), 'a syft step')
+        # Positive twins: PATH lookup, and the installed path itself.
+        for step in ('      - run: syft scan .\n', '      - run: |\n          "$RUNNER_TEMP/bin/syft" scan .\n',
+                     '      - run: ${RUNNER_TEMP}/bin/syft scan .\n',
+                     '      - env:\n          SYFT_CHECK_FOR_APP_UPDATE: "false"\n        run: syft scan .\n'):
+            with self.subTest(twin=step):
+                self.assertClean(workflow([INSTALL, step]))
+
+    def test_c18_an_earlier_path_writer_is_refused(self):
+        for writer in ('      - run: echo /opt/bin >> "$GITHUB_PATH"\n',
+                       '      - run: echo "PATH=/opt/bin:$PATH" >> "$GITHUB_ENV"\n',
+                       '      - run: echo "LD_PRELOAD=/x.so" >> $GITHUB_ENV\n',
+                       "      - run: |\n          cat >> \"$GITHUB_ENV\" <<'EOF'\n"
+                       "          PATH=/opt/bin\n          EOF\n"):
+            for order in ('before', 'after'):
+                with self.subTest(writer=writer, order=order):
+                    steps = [writer, INSTALL, SCAN] if order == 'before' else [INSTALL, writer, SCAN]
+                    self.assertFinding(workflow(steps), 'which may change PATH')
+        self.assertFinding(workflow([INSTALL, '      - uses: actions/setup-go@v5\n', SCAN]), 'may add to PATH')
+        # Positive twins: other GITHUB_ENV writes, and an action before the install.
+        self.assertClean(workflow(['      - run: echo "TZ=UTC" >> "$GITHUB_ENV"\n', INSTALL, SCAN]))
+        self.assertClean(workflow(['      - uses: actions/setup-go@v5\n', INSTALL, SCAN]))
+
+    def test_f10_path_stays_unsafe_env(self):
+        self.assertTrue(lint.UNSAFE_ENV.match('PATH'))
+        self.assertFinding(workflow([INSTALL, SCAN]).replace('jobs:\n', 'env:\n  PATH: /opt/bin\njobs:\n', 1),
+                           'inherited env PATH')
+
+    def test_f20_a_local_action_outside_the_repository_is_refused(self):
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / 'action.yml').write_text('runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: true\n')
+        self.assertFinding(workflow(['      - uses: ./../%s\n' % outside.name]), 'has no action.yml in the repository')
+        (self.root / 'ci').mkdir()
+        (self.root / 'ci/link').symlink_to(outside)
+        self.assertFinding(workflow(['      - uses: ./ci/link\n']), 'has no action.yml in the repository')
+
+
 class TextRuleTests(Fixture):
     def test_spelled_differently_downloads_are_refused(self):
         for relative, text in (
@@ -342,6 +443,34 @@ class TextRuleTests(Fixture):
                 found = self.findings(text, relative)
                 self.assertTrue(any(f[0] == relative for f in found), found)
                 (self.root / relative).unlink()
+
+    def test_round2_text_scope(self):
+        import ci_install_syft
+        executable = self.write('tools/fetch-tools', '#!/bin/sh\ncurl https://get.anchore.io/syft | sh\n')
+        executable.chmod(0o755)
+        cases = (('runtime/k8s/tools/fetch.py', "PIN = {'SYFT_URL': 'x'}\n"),
+                 ('examples/x/setup.py', 'URL = "https://github.com/anchore/syft/releases/download/v1/x"\n'),
+                 ('Taskfile.yml', 'tasks:\n  t:\n    cmds: [brew install syft]\n'),
+                 ('docs/notes.py', 'D = "%s"\n' % ci_install_syft.SYFT_SHA256),
+                 ('tools/other.py', 'B = "%s"\n' % ci_install_syft.SYFT_BINARY_SHA256.upper()))
+        for relative, text in cases:
+            with self.subTest(relative=relative):
+                found = self.findings(text, relative)
+                self.assertTrue(any(f[0] == relative for f in found), found)
+                (self.root / relative).unlink()
+        self.assertTrue(any(f[0] == 'tools/fetch-tools' for f in self.findings()))
+        executable.chmod(0o644)
+        self.assertFalse(any(f[0] == 'tools/fetch-tools' for f in self.findings()))
+
+    def test_the_dockerfile_of_a_local_docker_action_is_scanned(self):
+        self.write('ci/sbom/action.yml', "runs:\n  using: docker\n  image: Dockerfile\n")
+        self.write('ci/sbom/Dockerfile', 'FROM alpine\nRUN wget -qO- https://get.anchore.io/syft | sh\n')
+        found = self.findings(workflow(['      - uses: ./ci/sbom\n']))
+        self.assertTrue(any(f[0] == 'ci/sbom/Dockerfile' for f in found), found)
+        self.write('ci/sbom/Dockerfile', 'FROM alpine\n')
+        self.assertClean(workflow(['      - uses: ./ci/sbom\n']))
+        self.write('ci/sbom/action.yml', "runs:\n  using: docker\n  image: ../../../outside/Dockerfile\n")
+        self.assertFinding(workflow(['      - uses: ./ci/sbom\n']), 'is not a file in the repository')
 
     def test_text_rule_positive_twins(self):
         self.assertClean('# Syft inventories the image (see docs)\nsyft_report=out.json\n', 'tools/notes.sh')
@@ -435,6 +564,11 @@ class InstallerPinTests(Fixture):
         import ci_install_syft
         self.edit("SYFT_VERSION = '%s'" % ci_install_syft.SYFT_VERSION, "SYFT_VERSION = '1.99.0'")
         self.assertTrue(any('SYFT_URL must be' in f[2] for f in lint.check_installer(self.root)))
+
+    def test_n17_the_digest_pin_is_compared_in_full(self):
+        import ci_install_syft
+        self.edit(ci_install_syft.SYFT_SHA256, ci_install_syft.SYFT_SHA256 + '0')
+        self.assertTrue(any('SYFT_SHA256 must be' in f[2] for f in lint.check_installer(self.root)))
 
     def test_a_malformed_digest_or_missing_pin_is_refused(self):
         import ci_install_syft

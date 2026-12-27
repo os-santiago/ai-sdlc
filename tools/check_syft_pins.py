@@ -36,11 +36,26 @@ GitHub reads them.
    - inherits no workflow or job ``env`` that changes how Python or the shell
      starts (``PYTHON*``, ``PATH``, ``BASH_ENV``, ``ENV``, ``LD_*``,
      ``GITHUB_PATH``, ``RUNNER_TEMP``);
-   - has either no ``if:``, or the same ``if:`` as the syft step, where that
-     expression reads only ``github``, ``matrix``, ``inputs``, ``vars`` and
-     ``strategy`` and calls no status function other than ``success()``.
-     Such a condition has the same value at both steps, and a failed install
-     skips the syft step.
+   - has either no ``if:``, or the same ``if:`` as the syft step in a small
+     allowlisted grammar. The grammar allows string-literal comparisons
+     (``==``, ``!=``) and ``startsWith``/``endsWith``/``contains`` over
+     run-constant fields (``github.event_name``, ``ref``, ``ref_name``,
+     ``base_ref``, ``head_ref``, ``repository``, ``workflow``, ``job``,
+     ``sha``, ``github.event.*``, ``matrix.*``, ``inputs.*``, ``vars.*``),
+     joined with ``&&``, ``||``, ``!`` and parentheses. Anything else is not
+     credited: ``success()``, ``steps.*``, ``env.*``, ``needs.*``, other
+     functions, other ``github.*`` fields.
+
+   The syft step itself:
+   - has no ``always``, ``failure``, ``cancelled`` or ``success`` in its
+     ``if:`` (outside string literals), whether or not the install has an
+     ``if:``, so a failed or skipped install skips it (implicit success());
+   - runs ``syft`` from ``PATH`` or as ``$RUNNER_TEMP/bin/syft``, never another
+     path, and assigns no ``PATH`` and sets no ``PATH``/loader variable in
+     ``env:``;
+   - follows no step in the same job that writes ``GITHUB_PATH``, or
+     ``PATH``/``LD_*`` to ``GITHUB_ENV``, and no action step between the
+     credited install and it (an action may add to ``PATH``).
 
    The installer's ``GITHUB_PATH`` entry reaches only later steps, so a
    ``syft`` in the installer's own step is not covered. Without these rules,
@@ -48,8 +63,10 @@ GitHub reads them.
    from the runner image.
 
 Text rules. They apply to the files above and also, repository-wide, to every
-``*.sh``, ``Makefile``, ``*.mk`` and ``tools/**/*.py`` file other than the
-installer, this check and their two test files. Comments count.
+``*.sh``, ``*.py``, ``Makefile``, ``*.mk`` and Taskfile, to executable
+extensionless scripts under .github and tools, and to the Dockerfile of every
+local docker action. The installer, this check and their two test files are
+exempt. Comments count.
 
 4. No Syft download outside the installer:
    - a ``github.com/<owner>/syft`` or ``raw.githubusercontent.com/<owner>/syft``
@@ -58,8 +75,9 @@ installer, this check and their two test files. Comments count.
    - a ``syft_<anything>_<os>_`` asset name;
    - a package-manager install of syft (``brew``, ``apt``, ``snap``, ``apk``,
      ``dnf``, ``yum``, ``choco``, ``scoop``, ``nix``, ``go``, ``pip``, ...).
-5. No ``SYFT_VERSION``, ``SYFT_URL`` or ``SYFT_*SHA256`` assignment (a second
-   pin) in Python outside the installer.
+5. No second pin: no ``SYFT_VERSION``, ``SYFT_URL`` or ``SYFT_*SHA256`` name
+   (an assignment, a dict key, an env name) and no copy of either installer
+   digest outside the installer.
 6. An ``anchore/syft`` container image carries an ``@sha256:`` digest.
 
 The installer's own pin is checked as well: SYFT_URL is the linux amd64
@@ -101,15 +119,29 @@ SYFT_DOWNLOAD = re.compile(
     r'|syft_[^\s/\'"]*_(?:linux|darwin|windows|freebsd|netbsd|openbsd)_'
     r'|\b(?:brew|apt|apt-get|aptitude|snap|apk|yum|dnf|zypper|pacman|choco|scoop|port|nix-env|nix|pkg|pip3?|pipx|go)'
     r'\b[^\n;|&]*?(?:\binstall\b|\badd\b|\s-S\b)[^\n;|&]*?(?<![\w./-])syft(?![\w-])', re.I)
-SECOND_PIN = re.compile(r'^\s*SYFT_(?:VERSION|URL|\w*SHA256)\s*[:=]', re.M)
+SECOND_PIN = re.compile(r'\bSYFT_(?:VERSION|URL|\w*SHA256)\b')
 SYFT_IMAGE = re.compile(r'(?<![\w./-])(?:[\w.-]+\.[a-z]{2,}(?::\d+)?/)?anchore/syft(?![\w/-])([:@][\w.:@-]*)?', re.I)
 DIGEST = re.compile(r'@sha256:[0-9a-f]{64}$')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 INSTALL_KEYS = {'name', 'id', 'run', 'if', 'timeout-minutes', 'shell'}
 POSIX_SHELLS = {'bash', 'sh'}
 UNSAFE_ENV = re.compile(r'^(?:PYTHON\w*|PATH|BASH_ENV|ENV|LD_\w+|GITHUB_PATH|RUNNER_TEMP)$')
-STABLE_CONTEXTS = ('github.', 'matrix.', 'inputs.', 'vars.', 'strategy.')
-STABLE_FUNCTIONS = {'startsWith', 'endsWith', 'contains', 'format', 'success', 'fromJSON', 'toJSON', 'join'}
+# The if: grammar an install step may share with its syft step: fields whose
+# value is fixed for the whole run, string literals, three pure functions,
+# ==, !=, &&, || and ! (audit round 2). Anything else is not credited.
+STABLE_FIELDS = {'github.event_name', 'github.ref', 'github.ref_name', 'github.base_ref', 'github.head_ref',
+                 'github.repository', 'github.workflow', 'github.job', 'github.sha'}
+STABLE_FIELD_PREFIXES = ('github.event.', 'matrix.', 'inputs.', 'vars.')
+STABLE_FUNCTIONS = {'startsWith', 'endsWith', 'contains'}
+CONDITION_TOKEN = re.compile(r"\s*(?:(?P<string>'(?:[^']|'')*')|(?P<op>==|!=|&&|\|\||!|\(|\)|,)"
+                             r"|(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*))")
+# A status function or word in a syft step's if: can run it after the install failed.
+STATUS_WORD = re.compile(r'\b(?:always|failure|cancelled|success)\b', re.I)
+# The only path spelling of the installed binary a syft step may use.
+INSTALLED_PATHS = {'$RUNNER_TEMP/bin/syft', '${RUNNER_TEMP}/bin/syft'}
+SYFT_PATH = re.compile(r'[^\s;&|()<>\'"`]*/syft(?![\w-])', re.I)
+PATH_ASSIGNMENT = re.compile(r'(?<![\w$])PATH=')
+PATH_WRITE = re.compile(r'GITHUB_PATH|GITHUB_ENV[\s\S]*\b(?:PATH|LD_\w+)\b|\b(?:PATH|LD_\w+)\b[\s\S]*GITHUB_ENV')
 
 
 if yaml is not None:
@@ -148,16 +180,20 @@ def _line_of(text, offset):
     return text.count('\n', 0, offset) + 1
 
 
-def text_findings(relative, text, python=False):
-    """Rules 4 to 6 over raw text."""
+def text_findings(relative, text, digests=()):
+    """Rules 4 to 6 over raw text. digests: the installer's two SHA-256 pins,
+    refused anywhere else as a second copy of the pin."""
     findings = []
     for match in SYFT_DOWNLOAD.finditer(text):
         findings.append((relative, _line_of(text, match.start()), 'Syft download %r outside %s: the installer holds '
                          'the only, checksum-pinned Syft URL' % (match.group(0)[:80], INSTALLER)))
-    if python:
-        for match in SECOND_PIN.finditer(text):
-            findings.append((relative, _line_of(text, match.start()), 'a second Syft pin %r; the only pin is %s'
-                             % (match.group(0).strip(), INSTALLER)))
+    for match in SECOND_PIN.finditer(text):
+        findings.append((relative, _line_of(text, match.start()), 'a second Syft pin %r; the only pin is %s'
+                         % (match.group(0), INSTALLER)))
+    for digest in digests:
+        for match in re.finditer(re.escape(digest), text, re.I):
+            findings.append((relative, _line_of(text, match.start()), 'a copy of the Syft pin digest %s...; the only '
+                             'pin is %s' % (digest[:12], INSTALLER)))
     for match in SYFT_IMAGE.finditer(text):
         if not DIGEST.search(match.group(0)):
             findings.append((relative, _line_of(text, match.start()), 'Syft image %s must be pinned by @sha256 digest'
@@ -225,27 +261,119 @@ def _run_defaults(holder):
     return run if isinstance(run, dict) else {}
 
 
+def _tokens(text):
+    """The condition's tokens as (kind, text), or None when any text is unknown."""
+    tokens, index = [], 0
+    while index < len(text):
+        if text[index:].strip() == '':
+            break
+        match = CONDITION_TOKEN.match(text, index)
+        if not match or match.end() == index:
+            return None
+        kind = match.lastgroup
+        tokens.append((kind, match.group(kind)))
+        index = match.end()
+    return tokens
+
+
+def _stable_field(name):
+    return name in STABLE_FIELDS or name.startswith(STABLE_FIELD_PREFIXES) and not name.endswith('.')
+
+
 def _stable_condition(expression):
-    """Whether an if: has the same value at every step of a job and is false
-    after a failed step (implicit success()). An allowlist that fails closed."""
-    if isinstance(expression, bool):
-        return True
+    """Whether an install's if: is in the allowlisted grammar: comparisons of
+    run-constant fields with string literals, startsWith/endsWith/contains
+    over them, &&, || and ! with parentheses. A recursive-descent parse that
+    refuses anything else (success(), steps.*, env.*, needs.*, other
+    functions, other github.* fields)."""
     if not isinstance(expression, str):
         return False
     text = expression.strip()
     if text.startswith('${{') and text.endswith('}}'):
         text = text[3:-2]
-    text = re.sub(r"'(?:[^']|'')*'", "''", text)
-    if '${{' in text or '}}' in text:
+    tokens = _tokens(text)
+    if not tokens:
         return False
-    for match in re.finditer(r'[A-Za-z_][\w.*-]*(\s*\()?', text):
-        word, call = match.group(0).rstrip('( \t'), bool(match.group(1))
-        if call:
-            if word not in STABLE_FUNCTIONS:
-                return False
-        elif word not in ('true', 'false', 'null') and not word.startswith(STABLE_CONTEXTS):
-            return False
-    return True
+    position = [0]
+
+    def peek():
+        return tokens[position[0]] if position[0] < len(tokens) else (None, None)
+
+    def take(kind, value=None):
+        token = peek()
+        if token[0] != kind or (value is not None and token[1] != value):
+            raise ValueError(token)
+        position[0] += 1
+        return token[1]
+
+    def operand():
+        kind, value = peek()
+        if kind == 'string':
+            position[0] += 1
+            return 'string'
+        if kind == 'name' and _stable_field(value):
+            position[0] += 1
+            return 'field'
+        raise ValueError(value)
+
+    def primary():
+        kind, value = peek()
+        if (kind, value) == ('op', '('):
+            position[0] += 1
+            disjunction()
+            take('op', ')')
+            return
+        if kind == 'name' and value in STABLE_FUNCTIONS and position[0] + 1 < len(tokens) \
+                and tokens[position[0] + 1] == ('op', '('):
+            position[0] += 2
+            kinds = {operand()}
+            take('op', ',')
+            kinds.add(operand())
+            take('op', ')')
+            if 'field' not in kinds:
+                raise ValueError(value)
+            return
+        kinds = {operand()}
+        take('op', peek()[1] if peek()[1] in ('==', '!=') else '==')
+        kinds.add(operand())
+        if kinds != {'field', 'string'}:
+            raise ValueError('a comparison needs a field and a string literal')
+
+    def unary():
+        if peek() == ('op', '!'):
+            position[0] += 1
+            unary()
+            return
+        primary()
+
+    def conjunction():
+        unary()
+        while peek() == ('op', '&&'):
+            position[0] += 1
+            unary()
+
+    def disjunction():
+        conjunction()
+        while peek() == ('op', '||'):
+            position[0] += 1
+            conjunction()
+
+    try:
+        disjunction()
+    except ValueError:
+        return False
+    return position[0] == len(tokens)
+
+
+def _status_condition(expression):
+    """Whether a syft step's if: can hold after a failed or skipped install:
+    a status function or word (string literals aside), or a value that is
+    neither text nor a boolean."""
+    if expression is None or isinstance(expression, bool):
+        return False
+    if not isinstance(expression, str):
+        return True
+    return bool(STATUS_WORD.search(re.sub(r"'(?:[^']|'')*'", "''", expression)))
 
 
 def _normalized_condition(expression):
@@ -275,11 +403,12 @@ def _install_problems(step, job, doc, composite):
             continue
         problems.extend('inherited env %s' % key for key in (env or {}) if UNSAFE_ENV.match(str(key)))
     if 'if' in step and not _stable_condition(step['if']):
-        problems.append('an if: that may change between steps or hold after a failure')
+        problems.append('an if: outside the allowlisted grammar (fixed github, matrix, inputs and vars fields '
+                        'compared with string literals)')
     return problems
 
 
-def structure_findings(relative, doc, lines, local_actions):
+def structure_findings(relative, doc, lines, local_actions, dockerfiles=None):
     findings = []
 
     def report(path, message):
@@ -291,6 +420,11 @@ def structure_findings(relative, doc, lines, local_actions):
             report((), 'mentions Syft but is not a workflow or action mapping')
         return findings
     step_lists = _step_lists(doc)
+    runs = doc.get('runs')
+    if isinstance(runs, dict) and runs.get('using') == 'docker' and dockerfiles is not None:
+        image = runs.get('image')
+        if isinstance(image, str) and not image.startswith('docker://'):
+            dockerfiles.add(image)
     for path, is_key, value in _strings(doc):
         if is_key:
             if MENTION.search(value):
@@ -307,6 +441,8 @@ def structure_findings(relative, doc, lines, local_actions):
                    'step run script' % '.'.join(map(str, path)))
     for label, prefix, holder in step_lists:
         installs = []  # the normalized if: of each credited install so far
+        path_writer = None  # an earlier step that may change PATH
+        uses_since_install = None  # an action step after the last credited install
         for index, step in enumerate(holder['steps']):
             path = prefix + (index,)
             where = '%s step %d' % (label, index + 1)
@@ -316,6 +452,8 @@ def structure_findings(relative, doc, lines, local_actions):
                 continue
             run = step.get('run')
             if not isinstance(run, str):
+                if 'uses' in step and installs:
+                    uses_since_install = where
                 continue
             script = ci_text.strip_shell_comments(run)
             is_install = script.strip() == INSTALL_SCRIPT
@@ -328,22 +466,41 @@ def structure_findings(relative, doc, lines, local_actions):
                     report(path, '%s: the Syft install step is not credited: %s' % (where, '; '.join(problems)))
                 else:
                     installs.append(_normalized_condition(step.get('if')))
+                    uses_since_install = None
                 continue
             if SYFT_WORD.search(script):
                 condition = _normalized_condition(step.get('if'))
                 if not any(earlier is None or earlier == condition for earlier in installs):
                     report(path, '%s runs syft without an earlier credited step running %s (with no if:, or the '
-                           'same stable if:)' % (where, INSTALL_SCRIPT))
+                           'same allowlisted if:)' % (where, INSTALL_SCRIPT))
+                if _status_condition(step.get('if')):
+                    report(path, '%s: a syft step\'s if: may not use always, failure, cancelled or success: it '
+                           'could run after the install failed or was skipped' % where)
+                env = step.get('env')
+                if env is not None and (not isinstance(env, dict)
+                                        or any(UNSAFE_ENV.match(str(key)) for key in env)):
+                    report(path, '%s: a syft step may not set PATH or a loader variable in env:' % where)
+                others = sorted({word for word in SYFT_PATH.findall(script) if word not in INSTALLED_PATHS})
+                if others or PATH_ASSIGNMENT.search(script):
+                    report(path, '%s: a syft step must run syft from PATH or $RUNNER_TEMP/bin/syft (found %s)'
+                           % (where, ', '.join(others) or 'a PATH assignment'))
+                if path_writer is not None:
+                    report(path, '%s runs syft after %s, which may change PATH' % (where, path_writer))
+                if uses_since_install is not None:
+                    report(path, '%s runs syft after the action at %s, which may add to PATH after the install'
+                           % (where, uses_since_install))
+            if PATH_WRITE.search(script):
+                path_writer = where
     return findings
 
 
-def check_structural(path, root, local_actions):
+def check_structural(path, root, local_actions, dockerfiles=None, digests=()):
     relative = path.relative_to(root).as_posix()
     findings = []
     text = _read(path, relative, findings)
     if text is None:
         return findings
-    findings.extend(text_findings(relative, text))
+    findings.extend(text_findings(relative, text, digests))
     if yaml is None:
         return findings + [(relative, 1, 'PyYAML is not installed; this check cannot read workflows without it')]
     try:
@@ -353,7 +510,16 @@ def check_structural(path, root, local_actions):
         mark = getattr(error, 'problem_mark', None) or getattr(error, 'context_mark', None)
         return findings + [(relative, mark.line + 1 if mark else 1, 'not readable YAML (%s); this check cannot verify '
                             'it' % str(error).splitlines()[0][:120])]
-    return findings + structure_findings(relative, doc, lines, local_actions)
+    return findings + structure_findings(relative, doc, lines, local_actions, dockerfiles)
+
+
+def pin_digests(root):
+    """The installer's two digest literals (refused anywhere else)."""
+    path = root / INSTALLER
+    if not path.is_file():
+        return ()
+    values = re.findall(r"^SYFT_(?:BINARY_)?SHA256 = '([0-9a-f]{64})'$", path.read_text(), re.M)
+    return tuple(values)
 
 
 def check_installer(root):
@@ -384,7 +550,12 @@ def structural_files(root):
     return [path for path in files if path.is_file()]
 
 
+TASKFILE = re.compile(r'^[Tt]askfile(?:\.dist)?\.ya?ml$')
+
+
 def text_files(root):
+    """Scripts, make and task files, Python anywhere, and executable
+    extensionless scripts under .github and tools."""
     found = []
     for directory, subdirs, names in os.walk(root):
         subdirs[:] = sorted(name for name in subdirs if name not in SKIP_DIRS)
@@ -392,10 +563,10 @@ def text_files(root):
         for name in sorted(names):
             path = base / name
             relative = path.relative_to(root).as_posix()
-            if relative in TEXT_EXEMPT:
+            if relative in TEXT_EXEMPT or path.is_symlink() or not path.is_file():
                 continue
-            if name.endswith('.sh') or name == 'Makefile' or name.endswith('.mk') or (
-                    relative.startswith('tools/') and name.endswith('.py')):
+            script = ('.' not in name and relative.startswith(('.github/', 'tools/')) and os.access(path, os.X_OK))
+            if (name.endswith(('.sh', '.mk', '.py')) or name == 'Makefile' or TASKFILE.match(name) or script):
                 found.append(path)
     return found
 
@@ -413,28 +584,41 @@ def _local_action_files(root, reference):
 def check(root):
     root = Path(root)
     findings = check_installer(root)
-    queue, seen = list(structural_files(root)), set()
+    digests = pin_digests(root)
+    queue, seen, docker_files = list(structural_files(root)), set(), set()
     while queue:
         path = queue.pop(0)
         if path.resolve() in seen:
             continue
         seen.add(path.resolve())
-        local_actions = set()
-        findings.extend(check_structural(path, root, local_actions))
+        local_actions, dockerfiles = set(), set()
+        findings.extend(check_structural(path, root, local_actions, dockerfiles, digests))
+        relative = path.relative_to(root).as_posix()
         for reference in sorted(local_actions):
             files = _local_action_files(root, reference)
             if files is None:
-                findings.append((path.relative_to(root).as_posix(), 1, 'local action %s has no action.yml in the '
-                                 'repository, so this check cannot read it' % reference))
+                findings.append((relative, 1, 'local action %s has no action.yml in the repository, so this check '
+                                 'cannot read it' % reference))
                 continue
             queue.extend(file for file in files if file.resolve() not in seen)
-    for path in text_files(root):
-        if path.resolve() in seen:
+        for image in sorted(dockerfiles):
+            dockerfile = (path.parent / image).resolve()
+            if not dockerfile.is_file() or not dockerfile.is_relative_to(root.resolve()):
+                findings.append((relative, 1, 'docker action image %s is not a file in the repository, so this check '
+                                 'cannot read it' % image))
+                continue
+            docker_files.add(dockerfile)
+    for path in text_files(root) + sorted(docker_files):
+        path = path.resolve()
+        if path in seen:
             continue
-        relative = path.relative_to(root).as_posix()
+        seen.add(path)
+        relative = path.relative_to(root.resolve()).as_posix()
+        if relative in TEXT_EXEMPT:
+            continue
         text = _read(path, relative, findings)
         if text is not None:
-            findings.extend(text_findings(relative, text, python=path.suffix == '.py'))
+            findings.extend(text_findings(relative, text, digests))
     return sorted(set(findings))
 
 

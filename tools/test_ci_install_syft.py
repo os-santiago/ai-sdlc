@@ -11,9 +11,11 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.error
+import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_install_syft as syft  # noqa: E402
@@ -414,6 +416,66 @@ class RealHttpClientTests(unittest.TestCase):
     def test_the_complete_body_is_returned(self):
         response = self.serve(b'HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n', b'a' * 5000)
         self.assertEqual(syft._read_body(response, 'https://example.invalid/x', lambda: 0.0, 1.0), b'a' * 5000)
+
+
+class WholeRequestDeadlineTests(unittest.TestCase):
+    """Audit round 2: the deadline bounds connect, TLS, headers and redirects
+    too, not only the body. Real threads, failure-bound waits only."""
+
+    def test_a_request_that_never_answers_is_abandoned_at_the_deadline(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def opener(request, timeout):
+            release.wait(10)  # failure-bound: the deadline must end the attempt first
+            return Response(b'late')
+
+        started = time.monotonic()
+        with mock.patch.object(syft, 'DEADLINE', 0.3), \
+                self.assertRaisesRegex(syft.InstallError, 'total deadline during attempt 1'):
+            syft.fetch(syft.SYFT_URL, opener=opener, sleep=lambda _: None, log=lambda _: None)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_header_trickle_from_a_loopback_server_is_abandoned_at_the_deadline(self):
+        stop = threading.Event()
+        server = socket.socket()
+        server.bind(('127.0.0.1', 0))
+        server.listen(1)
+        self.addCleanup(server.close)
+
+        def trickle():
+            connection, _ = server.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(b'HTTP/1.1 200 OK\r\n')
+                for _ in range(200):  # one header byte per 50 ms for 10 s
+                    if stop.wait(0.05):
+                        return
+                    try:
+                        connection.sendall(b'X')
+                    except OSError:
+                        return
+
+        thread = threading.Thread(target=trickle, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(stop.set)
+        port = server.getsockname()[1]
+        url = 'http://127.0.0.1:%d/' % port
+        opener = lambda request, timeout: urllib.request.urlopen(url, timeout=timeout)  # noqa: E731
+        started = time.monotonic()
+        with mock.patch.object(syft, 'DEADLINE', 0.5), \
+                self.assertRaisesRegex(syft.InstallError, 'total deadline during attempt 1'):
+            syft.fetch(syft.SYFT_URL, opener=opener, sleep=lambda _: None, log=lambda _: None)
+        # The socket timeout (0.5 s) never fires: each byte resets it.
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_within_returns_or_reraises_the_attempt_outcome(self):
+        self.assertEqual(syft._within(lambda: b'ok', 5), b'ok')
+        with self.assertRaises(urllib.error.URLError):
+            syft._within(lambda: (_ for _ in ()).throw(urllib.error.URLError('x')), 5)
+        with self.assertRaisesRegex(syft.InstallError, 'non-HTTPS'):
+            syft._within(lambda: (_ for _ in ()).throw(syft.InstallError('refused a redirect to a non-HTTPS URL')), 5)
 
 
 if __name__ == '__main__':
