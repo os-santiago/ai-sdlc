@@ -101,6 +101,7 @@ HOME_LIVE = 'home-live'
 CREDENTIALS_MOVED = 'credentials-moved'
 RUNTIME_NOT_PARKED = 'runtime-not-parked'
 USE_ROLLBACK = 'use-rollback'
+UNVERIFIED_BINDING = 'unverified-home-binding'
 MANUAL = home_chain.MANUAL
 
 
@@ -502,7 +503,15 @@ def plan(adapter, end_home_work=False):
         rotation.refuse_delivery_scope(adapter.platform, variant.options, manifest, live['policy'].get('environment'))
         # The home it leaves keeps its production too (its binding, when a
         # rotation recorded one): B is installed and becomes the home, so
-        # neither the installed manifest nor the home binding names A's.
+        # neither the installed manifest nor the home binding names A's. A
+        # binding file no finished rotation recorded cannot be checked.
+        stale = unverified_binding(adapter, source_home, uid)
+        if stale is not None:
+            raise SetHomeRefused(UNVERIFIED_BINDING, 'The binding file of the home ' + source_home + ' (' + stale
+                                 + ') was not recorded by a finished rotation (a rotation abandoned after its snapshot '
+                                 'leaves it), so its production cannot be checked for delivery collisions; check it '
+                                 'and move it out of the state directory (installation-modes.md 6.13), or set the '
+                                 'home without delivery')
         rotation.refuse_delivery_collisions(adapter, uid, manifest, target, target, (source_home,))
     rotation.require_immutable_kept(adapter, variant.options)
     pin_runtime = connection.render_pin(adapter, {'restore': False})
@@ -723,6 +732,20 @@ def require_done(adapter, plan_digest, target, epoch):
     return report
 
 
+def unverified_binding(adapter, home, uid):
+    """The path of home's binding file when it exists but home_binding does
+    not verify it (written by a rotation abandoned after its snapshot, or
+    edited), else None."""
+    source = rotation.binding_path(adapter.state, home)
+    if not source.exists():
+        return None
+    try:
+        rotation.home_binding(adapter, home, uid)
+    except Refused:
+        return str(source)
+    return None
+
+
 def closed_on_cluster(adapter, state):
     """Verify from its step 4 with the marker removed: the token is done at
     the epoch it recorded (homeEpoch), and this plan's head is the one the cache recorded at step 4 (epoch and
@@ -740,15 +763,20 @@ def closed_on_cluster(adapter, state):
     return {'head': {'epoch': cached['epoch'], 'digest': cached['headDigest']}}
 
 
-def move_bindings(state, home, epoch):
+def move_bindings(adapter, home, epoch, uid):
     """The old home's binding (a rotation recorded it when it left the
     home) moves to BINDINGS/epoch-<e>/ (copy, verify, unlink; idempotent):
-    the old home is never restored as the home again (H9)."""
+    the old home is never restored as the home again (H9). Only a binding
+    home_binding verifies (a finished rotation recorded it) moves: one a
+    rotation abandoned after its snapshot left is not trusted, so it stays
+    where it is (unverified_binding names it), and the collision inventory
+    never meets it under BINDINGS/epoch-<e>/."""
+    state = adapter.state
     source = rotation.binding_path(state, home)
     target = Path(state) / rotation.BINDINGS / ('epoch-%d' % epoch) / source.name
-    document = rotation.read_state(source)
-    if document is None:
+    if not source.exists() or unverified_binding(adapter, home, uid) is not None:
         return None
+    document = rotation.read_state(source)
     rotation.write_state(target, document)
     if rotation.digest(rotation.read_state(target)) != rotation.digest(document):
         raise Refused('The old home\'s binding could not be moved aside')
@@ -801,8 +829,7 @@ def verify_steps(adapter, state, context, save=None, heartbeat=None):
     if step < 4:
         report = require_done(adapter, state['planDigest'], state['target'], state.get('epoch'))
         home_chain.write_cache(adapter.state, report)
-        moved = move_bindings(adapter.state, state['sourceHome'], report['head']['epoch'] - 1)
-        state['moved'] = moved
+        move_bindings(adapter, state['sourceHome'], report['head']['epoch'] - 1, state['clusterUID'])
         step = 4
         save and save(step)
     if step < 5:
@@ -1020,6 +1047,11 @@ def finish(adapter, intent, served=True):
     if not served:
         result['servedUntouched'] = ('a later operation changed the served connection: the local served record is '
                                      'left as it is')
+    stale = unverified_binding(adapter, intent['plan']['sourceHome'], intent['plan']['clusterUID'])
+    if stale is not None:
+        result['bindingNotMoved'] = {'path': stale, 'reason': UNVERIFIED_BINDING, 'next': (
+            'no finished rotation recorded this binding of the old home (an abandoned rotation leaves it), so it was '
+            'not moved aside: check it and move it out of the state directory (installation-modes.md 6.13)')}
     return result
 
 

@@ -1488,7 +1488,8 @@ end-home-work (only with `--end-home-work`: the old home's work is ended by the 
 irreversible), identities and upgrade (the installer run with the policy frozen, intake paused, the external
 review policy held back, and the vulnerability intake CronJob suspended), record (`set-repository-home`: the
 next epoch, forward only), and verify (unfreeze, restore the external review policy, resume intake, write the
-cache, move the old home's binding to `bindings/epoch-<n>/`, then remove the marker last).
+cache, move the old home's binding to `bindings/epoch-<n>/` when a finished rotation recorded it, then remove the marker
+last).
 
 While the marker is present, every installer run and live writer except this set-home's own installer run is
 refused `home-plan-active` (C4); rotate, disconnect and `allowlist --remove` refuse it at plan, at validate and on
@@ -1505,6 +1506,16 @@ recorded binding (when a rotation recorded one) and every earlier home's binding
 `bindings/epoch-<n>/`, an unreadable one refused `delivery-collision`, because those homes' production keeps
 running. A moved binding of another (recreated) cluster is skipped, as a served record of another cluster is; a
 previous home's binding that an archived rotation recorded, missing and not moved aside, is refused.
+
+**An old home's binding no finished rotation recorded (operator path).** A rotation abandoned after its snapshot
+leaves the home's binding file in place, and its record goes to the abandoned archive, not the history. Verify
+moves only a binding that a finished rotation recorded (`home_binding` verifies it). It leaves any other binding
+where it is and names it in the result (`bindingNotMoved`), so the file never reaches `bindings/epoch-<n>/`, where
+it would refuse every later delivering rotation. A delivering set-home in that state refuses
+`unverified-home-binding` before any effect. The operator checks the file (`repository-bindings/<owner>__<name>.json` in the
+state directory: which repository, which modules) and moves it out of the state directory. Its production, if
+any still runs, is then the operator's to keep free of collisions. After that the set-home (or the delivering
+plan) proceeds.
 
 Exits, each writing exactly one terminal record under `repository-set-homes-closed/`:
 - `--abandon --confirm TOKEN`: before any runtime change; refused `use-rollback` once the old home's work was

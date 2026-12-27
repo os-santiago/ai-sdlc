@@ -857,10 +857,47 @@ class SetHomeHappyPathTests(SetHomeHarness):
             self.planned_home()
 
     def test_h9_the_old_home_binding_moves_aside(self):
-        rotation.write_state(rotation.binding_path(self.state, HOME), {'version': 'x'})
-        self.homed()
+        # Only a binding a finished rotation recorded (home_binding verifies
+        # it) moves.
+        rotation.write_state(rotation.binding_path(self.state, HOME), {'version': rotation.BINDING_VERSION})
+        with patch.object(rotation, 'home_binding', return_value=(None, {}, None)) as verified:
+            result = self.homed()
+        self.assertEqual(verified.call_args.args[1:3], (HOME, UID))
         self.assertFalse(rotation.binding_path(self.state, HOME).exists())
         self.assertTrue((self.state / rotation.BINDINGS / 'epoch-1' / rotation.binding_path(self.state, HOME).name).exists())
+        self.assertNotIn('bindingNotMoved', result)
+
+    def test_an_unverified_old_home_binding_stays_and_is_reported(self):
+        # Fifth delta re-audit of #1820 (LOW-F): a rotation abandoned after
+        # its snapshot leaves the home's binding file (its record goes to
+        # the abandoned archive, never the history). The set-home does not
+        # move it under BINDINGS/epoch-<e>/, where it would refuse every
+        # later delivering rotation; it names it for the operator.
+        path = rotation.binding_path(self.state, HOME)
+        rotation.write_state(path, {'version': rotation.BINDING_VERSION, 'repository': HOME, 'clusterUID': UID})
+        before = path.read_bytes()
+        result = self.homed()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list((self.state / rotation.BINDINGS).glob('epoch-*/*.json')), [])
+        self.assertEqual(result['bindingNotMoved']['path'], str(path))
+        self.assertEqual(result['bindingNotMoved']['reason'], set_home.UNVERIFIED_BINDING)
+        installed = {'project': {'manifestJSON': json.dumps({'repository': OTHER})}}
+        with patch.object(rotation, 'helm_values', return_value=installed):
+            self.assertEqual([name for name, _ in rotation.delivered_manifests(self.adapter(), UID, OTHER)],
+                             [OTHER.lower()])
+
+    def test_a_delivering_set_home_refuses_an_unverified_old_home_binding(self):
+        # LOW-F: the same state refuses a delivering set-home by name, with
+        # the operator path, instead of the generic binding refusal.
+        rotation.write_state(rotation.binding_path(self.state, HOME), {'version': rotation.BINDING_VERSION})
+        with patch.object(rotation.install_rotation, 'DELIVERY_FLAGS', ('--repository',)), \
+                patch.object(rotation, 'refuse_delivery_scope'), \
+                self.assertRaisesRegex(rotation.Refused, '^unverified-home-binding.*6.13'):
+            self.planned_home()
+        with patch.object(rotation.install_rotation, 'DELIVERY_FLAGS', ('--repository',)), \
+                patch.object(rotation, 'refuse_delivery_scope'), \
+                patch.object(rotation, 'home_binding', return_value=(None, {'project': {'manifestJSON': '{}'}}, None)):
+            self.planned_home()
 
 
 class SetHomeRefusalTests(SetHomeHarness):
@@ -2107,9 +2144,12 @@ class IntakeTests(unittest.TestCase):
                 applied.append(batch)
                 for item in batch:
                     live[(item['kind'], item['metadata']['name'])] = item
-                return SimpleNamespace(stdout=json.dumps({'kind': 'List', 'items': [
-                    dict(item, metadata=dict(item['metadata'], uid='applied-' + item['metadata']['name']))
-                    for item in batch]}), returncode=0)
+                answered = [dict(item, metadata=dict(item['metadata'], uid='applied-' + item['metadata']['name']))
+                            for item in batch]
+                # kubectl answers a one-object batch (the Namespace's) with
+                # the bare object, a larger one with a List.
+                return SimpleNamespace(stdout=json.dumps(answered[0] if len(answered) == 1 else
+                                                         {'kind': 'List', 'items': answered}), returncode=0)
             raise AssertionError(words)
         journal = []
         with patch('tekton_ci_install.require_ownership'):
@@ -2128,6 +2168,8 @@ class IntakeTests(unittest.TestCase):
         # CodeRabbit on #1820: the journal holds the UIDs the apply answered,
         # never a later read's (an operator's replacement in between).
         self.assertTrue(all(entry['uid'] == 'applied-' + entry['name'] for batch in journal for entry in batch))
+        self.assertEqual(journal[0], [{'apiVersion': 'v1', 'kind': 'Namespace', 'name': INTAKE_NS,
+                                       'uid': 'applied-' + INTAKE_NS}], 'the single-object answer')
         self.assertEqual(report['operatorSecrets'], [intake_install.scoped_secret_names(OTHER)[name]
                                                      for name in intake_install.OPERATOR_SECRETS])
 
