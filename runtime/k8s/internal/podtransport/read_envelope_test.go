@@ -21,6 +21,12 @@ import (
 // clock behind the controller's would.
 func readPrinted(t *testing.T, tool bool, raw func(attempt, pod string) []byte) error {
 	t.Helper()
+	return readPrintedAfter(t, tool, 0, raw)
+}
+
+// readPrintedAfter is readPrinted whose helper answers only after delay.
+func readPrintedAfter(t *testing.T, tool bool, delay time.Duration, raw func(attempt, pod string) []byte) error {
+	t.Helper()
 	binding, pod, reply := bindingFixture(t)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/exec") {
@@ -32,6 +38,7 @@ func readPrinted(t *testing.T, tool bool, raw func(attempt, pod string) []byte) 
 			return
 		}
 		defer conn.Close()
+		time.Sleep(delay)
 		_ = conn.WriteMessage(websocket.BinaryMessage, append([]byte{protocol.StreamStdOut}, raw(reply.Attempt, reply.PodUID)...))
 		_ = conn.WriteMessage(websocket.BinaryMessage, append([]byte{protocol.StreamErr}, `{"status":"Success"}`...))
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
@@ -130,6 +137,23 @@ func TestExpiredReadKeepsBoundedTiming(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "fixture-model") || strings.Contains(err.Error(), "22222222") {
 		t.Fatal("read failure text carries envelope content")
+	}
+}
+
+// The read time covers the whole exchange: a helper that answers after 400 ms
+// is timed from before the exchange, never from after it, so a window that
+// ended during the read is not mistaken for a pod clock behind.
+func TestExpiredReadTimesTheWholeExchange(t *testing.T) {
+	err := readPrintedAfter(t, false, 400*time.Millisecond, printed(func(e *modelmailbox.Envelope) { e.ExpiresAt = time.Now().UnixMilli() }))
+	var expiry interface {
+		ExpiryObservation() (passed, read time.Duration, ok bool)
+	}
+	if !errors.As(err, &expiry) {
+		t.Fatalf("no expiry observation: %v", err)
+	}
+	passed, read, ok := expiry.ExpiryObservation()
+	if !ok || read < 400*time.Millisecond || passed > read {
+		t.Fatalf("passed %s read %s ok %v: the read must cover the exchange", passed, read, ok)
 	}
 }
 
