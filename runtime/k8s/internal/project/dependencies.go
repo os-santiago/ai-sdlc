@@ -81,27 +81,66 @@ var ErrReactorSelection = fmt.Errorf("%w: verification.command or an analysis co
 // mavenPrograms are the Maven launchers a command may name, by base name.
 var mavenPrograms = map[string]bool{"mvn": true, "mvnw": true, "mvnd": true, "mvn.cmd": true, "mvnw.cmd": true}
 
-// reactorSelectionError names the option that made a manifest refused.
-func reactorSelectionError(option string) error {
-	return fmt.Errorf("%w (found %q)", ErrReactorSelection, option)
+// reactorSelectionError names the option that made a manifest refused by its
+// fixed name (-pl, --projects, -rf or --resume-from), never by the word
+// itself: an attached value (--projects=<value>) is manifest content, which
+// may carry a secret, and the installer prints the refusal (issue #1839).
+func reactorSelectionError(word string) error {
+	return fmt.Errorf("%w (found %q)", ErrReactorSelection, selectionOption(word))
 }
 
-// unreadableCommand names a program the check cannot read. With a dependency
-// cache the check fails closed on it: the program might be Maven, or be given
-// a selection. It is an ErrReactorSelection (so callers pass it through), but
-// its message does not claim a selection was found.
-type unreadableCommand struct{ word string }
+// selectionOption is the fixed name of a reactor selection word
+// (reactorSelection): its dashes and option name without any =value.
+func selectionOption(word string) string {
+	dashes := "-"
+	if strings.HasPrefix(word, "--") {
+		dashes = "--"
+	}
+	name, _, _ := strings.Cut(strings.TrimLeft(word, "-"), "=")
+	switch name {
+	case "pl", "projects", "rf", "resume-from":
+		return dashes + name
+	}
+	return "a reactor selection option"
+}
+
+// unreadableCommand names, by a fixed kind, a program the check cannot read.
+// With a dependency cache the check fails closed on it: the program might be
+// Maven, or be given a selection. It is an ErrReactorSelection (so callers
+// pass it through), but its message does not claim a selection was found.
+// The word itself is never named: it is manifest content (issue #1839).
+type unreadableCommand struct{ kind string }
 
 func (e unreadableCommand) Error() string {
 	return fmt.Sprintf("%v: verification.command or an analysis command runs a program the Maven reactor-selection check cannot read "+
-		"(found %q: a shell expansion, a command substitution, env -S, xargs or shells nested more than %d deep), "+
+		"(found %s; the check cannot read a shell expansion, a command substitution, env -S, xargs or shells nested more than %d deep), "+
 		"and with verification.dependencies a program that might run Maven with -pl/--projects or -rf/--resume-from is refused; "+
-		"name the program literally, with its arguments as separate words", ErrManifest, e.word, maxShellDepth)
+		"name the program literally, with its arguments as separate words", ErrManifest, e.kind, maxShellDepth)
 }
 
 func (e unreadableCommand) Unwrap() error { return ErrReactorSelection }
 
-func unreadableCommandError(word string) error { return unreadableCommand{word} }
+func unreadableCommandError(word string) error { return unreadableCommand{unreadableKind(word)} }
+
+// unreadableKind classifies an unreadable word into a fixed description. Only
+// a program name from the reviewed argumentInjectors or shellPrograms sets is
+// named literally.
+func unreadableKind(word string) string {
+	base := path.Base(word)
+	switch {
+	case strings.Contains(word, "$(") || strings.Contains(word, "`"):
+		return "a command substitution"
+	case strings.Contains(word, "$"):
+		return "a shell expansion"
+	case argumentInjectors[base]:
+		return "a program that adds arguments (" + base + ")"
+	case shellPrograms[base] || base == "eval":
+		return fmt.Sprintf("shells nested more than %d deep (%s)", maxShellDepth, base)
+	case strings.HasPrefix(word, "-"):
+		return "an env -S (--split-string) option"
+	}
+	return "an unreadable word"
+}
 
 // selectsReactorProjects returns the first reactor selection the verification
 // or analysis commands give Maven, or "": an option among the words after a
@@ -563,17 +602,28 @@ func reactorSelection(word string) bool {
 }
 
 func (d Dependencies) validate() error {
-	if validCachePath(d.CachePath) != nil || len(d.KeyGlobs) == 0 || len(d.KeyGlobs) > MaxDependencyKeyGlobs {
-		return ErrManifest
+	if err := validCachePath(d.CachePath); err != nil {
+		return asField("verification.dependencies.cachePath", err)
 	}
-	if d.OverlayPath != "" && (validCachePath(d.OverlayPath) != nil || d.OverlayPath == d.CachePath ||
-		strings.HasPrefix(d.OverlayPath, d.CachePath+"/") || strings.HasPrefix(d.CachePath, d.OverlayPath+"/")) {
-		return ErrManifest
+	if len(d.KeyGlobs) == 0 || len(d.KeyGlobs) > MaxDependencyKeyGlobs {
+		return sizeErr("verification.dependencies.keyGlobs", len(d.KeyGlobs), 1, MaxDependencyKeyGlobs)
+	}
+	if d.OverlayPath != "" {
+		if err := validCachePath(d.OverlayPath); err != nil {
+			return asField("verification.dependencies.overlayPath", err)
+		}
+		if d.OverlayPath == d.CachePath || strings.HasPrefix(d.OverlayPath, d.CachePath+"/") || strings.HasPrefix(d.CachePath, d.OverlayPath+"/") {
+			return invalid("verification.dependencies.overlayPath", "is, contains or lies under cachePath")
+		}
 	}
 	seen := map[string]bool{}
-	for _, g := range d.KeyGlobs {
-		if validGlob(g) != nil || seen[g] {
-			return ErrManifest
+	for i, g := range d.KeyGlobs {
+		field := fmt.Sprintf("verification.dependencies.keyGlobs[%d]", i)
+		if err := validGlob(g); err != nil {
+			return asField(field, err)
+		}
+		if seen[g] {
+			return invalid(field, "repeats an earlier pattern")
 		}
 		seen[g] = true
 	}
@@ -583,14 +633,17 @@ func (d Dependencies) validate() error {
 // validCachePath accepts an absolute, clean path of at most 16 components in
 // the conservative character set, outside the excluded directories.
 func validCachePath(p string) error {
-	if ValidateToolchainRoot(p) != nil || strings.Count(p, "/") > maxDependencyCachePathComponents {
-		return ErrManifest
+	if err := ValidateToolchainRoot(p); err != nil {
+		return err
+	}
+	if strings.Count(p, "/") > maxDependencyCachePathComponents {
+		return invalid("path", "has more than %d components", maxDependencyCachePathComponents)
 	}
 	for _, excluded := range dependencyExcluded {
 		// The cache may not hide an excluded directory either: /usr would
 		// shadow /usr/bin and /usr/lib.
 		if p == excluded || strings.HasPrefix(p, excluded+"/") || strings.HasPrefix(excluded, p+"/") {
-			return ErrManifest
+			return invalid("path", "is, contains or lies under %s", excluded)
 		}
 	}
 	return nil

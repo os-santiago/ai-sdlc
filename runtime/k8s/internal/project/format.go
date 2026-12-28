@@ -1,5 +1,7 @@
 package project
 
+import "fmt"
+
 // Format declares an optional deterministic formatter (for example
 // `mvn -B -o spotless:apply`) that the runtime runs on a candidate tree after
 // generation and before verification, so a formatting-only deviation never
@@ -37,30 +39,43 @@ const (
 )
 
 func (f Format) validate(workingDir string) error {
-	if !ValidCommand(f.Command, workingDir) || f.TimeoutSeconds < MinFormatTimeoutSeconds ||
-		f.TimeoutSeconds > MaxFormatTimeoutSeconds || len(f.Paths) > MaxFormatPaths {
-		return ErrManifest
+	// verification.validate refuses an unclean workingDir first.
+	if workingDir != "" && cleanPath(workingDir) != nil {
+		return asField("verification.workingDir", cleanPath(workingDir))
+	}
+	if err := commandProblem("verification.format.command", f.Command); err != nil {
+		return err
+	}
+	if f.TimeoutSeconds < MinFormatTimeoutSeconds || f.TimeoutSeconds > MaxFormatTimeoutSeconds {
+		return outside("verification.format.timeoutSeconds", f.TimeoutSeconds, MinFormatTimeoutSeconds, MaxFormatTimeoutSeconds)
+	}
+	if len(f.Paths) > MaxFormatPaths {
+		return sizeErr("verification.format.paths", len(f.Paths), 0, MaxFormatPaths)
 	}
 	seen := map[string]bool{}
-	for _, g := range f.Paths {
-		if validGlob(g) != nil || seen[g] {
-			return ErrManifest
+	for i, g := range f.Paths {
+		field := fmt.Sprintf("verification.format.paths[%d]", i)
+		if err := validGlob(g); err != nil {
+			return asField(field, err)
+		}
+		if seen[g] {
+			return invalid(field, "repeats an earlier pattern")
 		}
 		seen[g] = true
 	}
 	return nil
 }
 
-// validFormatScope reports whether every format path pattern lies within a
-// publication allow pattern and outside every deny pattern, so the section
+// formatScopeProblem refuses a format path pattern that does not lie within a
+// publication allow pattern or that a deny pattern overlaps, so the section
 // can never name a file publication would refuse.
-func (f Format) validFormatScope(p Publication) bool {
-	for _, g := range f.Paths {
+func (f Format) formatScopeProblem(p Publication) error {
+	for i, g := range f.Paths {
 		if !p.allowsGlob(g) || p.deniesGlob(g) {
-			return false
+			return invalid(fmt.Sprintf("verification.format.paths[%d]", i), "is not within one publication.allow pattern, or a deny pattern covers it")
 		}
 	}
-	return true
+	return nil
 }
 
 // MatchesFormatPath reports whether a formatter may change the path by the
