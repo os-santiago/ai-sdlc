@@ -192,15 +192,16 @@ func TestStopFeedbackReportsTerminalRequestChangesReviews(t *testing.T) {
 
 // Issue #1650: a review that stopped without a verdict is a terminal stop
 // (one review run per verified candidate) that the release manager reports
-// as review-stopped once it settled: uncertain, expired, at its step budget
-// or at its model provider (migration 0093), whose model call stop the
+// as review-stopped once it settled: uncertain, expired, at its step budget,
+// at its model provider (migration 0093) or at a model answer the response
+// policy refused (migration 0109, issue #1856), whose model call stop the
 // outcome read returns so the comment can name the provider. A withdrawn
 // authority, an unsettled stop and one whose cleanup is pending are not
 // reported.
 func TestStopFeedbackReportsReviewsStoppedWithoutAVerdict(t *testing.T) {
 	f := newStopFixture(t)
 	ctx := context.Background()
-	for issue := 60; issue <= 68; issue++ {
+	for issue := 60; issue <= 88; issue++ {
 		f.issue(issue, 1, true)
 	}
 	reviewed := func(issue int, reason, cleanup string, minutes float64) string {
@@ -213,11 +214,11 @@ func TestStopFeedbackReportsReviewsStoppedWithoutAVerdict(t *testing.T) {
 	for i, reason := range ReviewStoppedReasons {
 		stopped[reason] = reviewed(60+i, reason, "complete", 10)
 	}
-	if len(ReviewStoppedReasons) != 7 {
+	if len(ReviewStoppedReasons) != 27 {
 		t.Fatal("review stopped reasons", ReviewStoppedReasons)
 	}
-	unsettled := reviewed(67, "model-provider-rate-limited", "complete", 1)
-	pending := reviewed(68, "model-provider", "pending", 10)
+	unsettled := reviewed(87, "model-provider-rate-limited", "complete", 1)
+	pending := reviewed(88, "model-provider", "pending", 10)
 	cs := f.candidates()
 	for reason, item := range stopped {
 		got, ok := candidateFor(cs, item)
