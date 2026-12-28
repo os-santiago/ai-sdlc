@@ -251,7 +251,7 @@ var modelStopCauses = map[string]string{
 		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the worker's model gateway.",
 	"provider-request-too-large": "Cause: the model provider could not take one of this attempt's model call requests, even with earlier tool results shortened (`model-provider-request-too-large`). " +
 		"Splitting the issue into smaller issues may help; the installation's operator can check the provider's request limit.",
-	"answer-truncated": "Cause: the model's answers kept exceeding the per-answer output token limit, so they were cut off, and the attempt stopped after its bounded retries (`model-answer-truncated`). " +
+	"answer-truncated": "Cause: a model answer exceeded the per-answer output token limit and was cut off, and no further retry was available: the attempt's bounded retries were spent or could not be confirmed (`model-answer-truncated`). " +
 		"Smaller, more focused issues may help; the installation's operator can check the generator's answer token limit or choose a model that makes smaller edits.",
 }
 

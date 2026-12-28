@@ -675,8 +675,8 @@ func TestSenderNamesTheModelProviderAsAGenerationStopsCause(t *testing.T) {
 		"too-large":    {outcome: store.StopFeedbackOutcome{ModelStop: "provider-request-too-large"}, want: "`model-provider-request-too-large`"},
 		// Issue #1747: a call the provider never saw is not blamed on it.
 		"gateway": {outcome: store.StopFeedbackOutcome{ModelStop: "gateway"}, want: "Cause: a model call did not reach the model provider: the installation's model gateway refused it before forwarding it, or could not be reached (`model-gateway`)."},
-		// Issue #1846: answers cut at the token limit past the bounded retries.
-		"answer-truncated": {outcome: store.StopFeedbackOutcome{ModelStop: "answer-truncated"}, want: "the attempt stopped after its bounded retries (`model-answer-truncated`)."},
+		// Issue #1846: an answer cut at the token limit with no retry available.
+		"answer-truncated": {outcome: store.StopFeedbackOutcome{ModelStop: "answer-truncated"}, want: "no further retry was available: the attempt's bounded retries were spent or could not be confirmed (`model-answer-truncated`)."},
 		"deadline":         {outcome: store.StopFeedbackOutcome{ModelStop: "deadline"}},
 		"unknown":          {outcome: store.StopFeedbackOutcome{ModelStop: "provider-exploded"}},
 		"none":             {},
