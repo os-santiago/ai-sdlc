@@ -124,6 +124,11 @@ class ProjectManifestInstallTests(unittest.TestCase):
         reason = project_install.refusal_reason('other\n' + long_line + '\ntrailing noise')
         self.assertEqual(len(reason), project_install.REFUSAL_LIMIT + 3)
         self.assertTrue(reason.endswith('...'))
+        exact = 'invalid project manifest: ' + 'y' * (project_install.REFUSAL_LIMIT - len('invalid project manifest: '))
+        self.assertEqual(project_install.refusal_reason(exact), exact)
+        self.assertEqual(project_install.refusal_reason(exact + 'z'), exact + '...')
+        self.assertEqual(project_install.refusal_reason('2026/12/27 10:00:00 a reference repository uses its built-in manifest'),
+                         'a reference repository uses its built-in manifest')
         # The last refusal wins.
         self.assertEqual(project_install.refusal_reason('invalid project manifest: a b\ninvalid project manifest: c d'),
                          'invalid project manifest: c d')

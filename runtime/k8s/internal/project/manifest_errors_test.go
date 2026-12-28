@@ -254,3 +254,114 @@ func TestReservedEnvNamesAndRecipeCountAreNamed(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A secret placed in each string field of every section is refused without
+// being quoted. TestRefusalsFormatNoManifestString guards the branches no
+// manifest can reach.
+func TestNoSectionRefusalEchoesItsValue(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("W", 36)
+	cases := map[string]func(*Manifest){
+		"version":           func(m *Manifest) { m.Version = secret },
+		"repository":        func(m *Manifest) { m.Repository = secret },
+		"base branch":       func(m *Manifest) { m.BaseBranch = secret + ".lock" },
+		"junit path":        func(m *Manifest) { m.Verification.Result.JUnitPath = "../" + secret },
+		"harness glob":      func(m *Manifest) { m.Verification.HarnessGlobs = []string{"[" + secret + "]"} },
+		"deny glob":         func(m *Manifest) { m.Publication.Deny = []string{"a/**" + secret} },
+		"out of scope":      func(m *Manifest) { m.Publication.OutOfScopeModules = []string{"../" + secret} },
+		"out of scope glob": func(m *Manifest) { m.Publication.OutOfScopeModules = []string{secret + "*"} },
+		"identity name": func(m *Manifest) {
+			m.Publication.CommitIdentity = &CommitIdentity{Name: "<" + secret + ">", Email: "a@b.org"}
+		},
+		"identity email": func(m *Manifest) { m.Publication.CommitIdentity = &CommitIdentity{Name: "bot", Email: secret} },
+		"recipe name":    func(m *Manifest) { m.Recipes = []Recipe{{Name: secret, Marker: "none"}} },
+		"toolchain path": func(m *Manifest) {
+			m.Generation = &Generation{Toolchain: &Toolchain{Root: "/opt/go", Path: []string{"../" + secret}}}
+		},
+		"toolchain root": func(m *Manifest) {
+			m.Generation = &Generation{Toolchain: &Toolchain{Root: "/opt/" + secret + "/../x", Path: []string{"bin"}}}
+		},
+		"analysis command": func(m *Manifest) {
+			m.Verification.Analysis = &Analysis{Commands: [][]string{{secret + "\x00"}}, TimeoutSeconds: 60}
+		},
+		"format command": func(m *Manifest) {
+			m.Verification.Format = &Format{Command: []string{secret + "\x00"}, TimeoutSeconds: 60}
+		},
+		"format path": func(m *Manifest) {
+			m.Verification.Format = &Format{Command: []string{"fmt"}, Paths: []string{"../" + secret}, TimeoutSeconds: 60}
+		},
+		"format scope": func(m *Manifest) {
+			m.Verification.Format = &Format{Command: []string{"fmt"}, Paths: []string{secret + "/**"}, TimeoutSeconds: 60}
+		},
+		"dependencies cache": func(m *Manifest) {
+			m.Verification.Dependencies = &Dependencies{CachePath: "/tmp/" + secret, KeyGlobs: []string{"pom.xml"}}
+		},
+		"dependencies glob": func(m *Manifest) {
+			m.Verification.Dependencies = &Dependencies{CachePath: "/deps", KeyGlobs: []string{"../" + secret}}
+		},
+		"service name":  func(m *Manifest) { s := postgresService(); s.Name = secret; m.Verification.Services = []Service{s} },
+		"service image": func(m *Manifest) { s := postgresService(); s.Image = secret; m.Verification.Services = []Service{s} },
+		"service path": func(m *Manifest) {
+			s := postgresService()
+			s.WritablePaths = []string{"/proc/" + secret}
+			m.Verification.Services = []Service{s}
+		},
+		"service env name": func(m *Manifest) {
+			s := postgresService()
+			s.Env = map[string]string{"LD_" + secret: "x"}
+			m.Verification.Services = []Service{s}
+		},
+	}
+	sectionCases := map[string]func(*Manifest){
+		"tekton module key": func(m *Manifest) { m.Tekton.Modules["../"+secret] = TektonModule{Services: []string{"none"}} },
+		"tekton maven arg": func(m *Manifest) {
+			m.Tekton.Modules["rest-villains"] = TektonModule{Services: []string{"none"}, MavenArgs: []string{"-s" + secret}}
+		},
+		"tekton service":      func(m *Manifest) { m.Tekton.Modules["rest-villains"] = TektonModule{Services: []string{secret}} },
+		"tekton npm":          func(m *Manifest) { m.Tekton.NpmDirectories = []string{"../" + secret} },
+		"tekton tool":         func(m *Manifest) { m.Tekton.Tools[0].Name = secret },
+		"tekton target":       func(m *Manifest) { m.Tekton.Pre[0].Target = secret },
+		"tekton pipeline":     func(m *Manifest) { m.Tekton.Pre[0].Pipeline = secret },
+		"delivery namespace":  func(m *Manifest) { m.Delivery.Namespace = secret },
+		"delivery registry":   func(m *Manifest) { m.Delivery.Registry = secret },
+		"delivery base image": func(m *Manifest) { m.Delivery.BaseImage = secret },
+		"module name":         func(m *Manifest) { m.Delivery.Modules[0].Name = secret },
+		"module deployment":   func(m *Manifest) { m.Delivery.Modules[0].Deployment = secret },
+		"module container":    func(m *Manifest) { m.Delivery.Modules[0].Container = secret },
+		"module path":         func(m *Manifest) { m.Delivery.Modules[0].Path = "../" + secret },
+		"module glob":         func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"../" + secret} },
+		"module glob scope":   func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{secret + "/**"} },
+		"smoke path":          func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/q?" + secret} },
+	}
+	check := func(name string, m Manifest) {
+		err := refusal(t, m)
+		if !errors.Is(err, ErrManifest) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "WWWW") {
+			t.Errorf("%s: %q", name, err)
+		}
+	}
+	for name, mutate := range cases {
+		m := generic()
+		mutate(&m)
+		check(name, m)
+	}
+	for name, mutate := range sectionCases {
+		m := withDelivery()
+		mutate(&m)
+		check(name, m)
+	}
+}
+
+func TestServiceEnvRefusalsAreDeterministicAndDenyIsNamed(t *testing.T) {
+	s := postgresService()
+	s.Env = map[string]string{"ZED": "$x", "ALPHA": "$x", "MIDDLE": "$x"}
+	m := withServices(s)
+	for range 32 {
+		if err := refusal(t, m); !strings.HasPrefix(err.Error(), "invalid project manifest: verification.services[0].env.ALPHA must be") {
+			t.Fatalf("got %q", err)
+		}
+	}
+	m = generic()
+	m.Publication.Deny = []string{"go.mod", "a/**/**"}
+	if err := refusal(t, m); err.Error() != "invalid project manifest: publication.deny[1] uses ** other than as a whole segment, or repeats it" {
+		t.Fatal(err)
+	}
+}

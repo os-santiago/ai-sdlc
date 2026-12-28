@@ -247,7 +247,10 @@ func invocationProblem(field string, run TektonInvocation, target func(pipeline,
 		return invalid(field+".pipeline", "must be %s or %s (%s is an operator step)", TektonMavenBuildTest, TektonNpmLockUpdate, TektonMavenDependencies)
 	}
 	if !target(run.Pipeline, run.Target) {
-		return invalid(field+".target", "is not a declared %s target of the pipeline", TektonTargetKind(run.Pipeline))
+		if TektonTargetKind(run.Pipeline) == "npm" {
+			return invalid(field+".target", "is not a declared tekton.npmDirectories entry")
+		}
+		return invalid(field+".target", "is not a declared tekton.modules key")
 	}
 	return nil
 }
