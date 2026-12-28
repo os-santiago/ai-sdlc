@@ -786,8 +786,9 @@ class GatewayTests(unittest.TestCase):
             def failing(request, seconds=None, probe=False):
                 raise ValueError("truncated completion with secret-fixture text")
             self.adapter.complete = failing
-            # The response mapping is unchanged: ValueError 400, others 502.
-            self.assertEqual(self.call("/v1/chat/completions", REQUEST)[0], 400)
+            # A truncation is answered 502 and named for the broker (#1846);
+            # its event still reads failed/truncated. Others are unchanged.
+            self.assertEqual(self.call("/v1/chat/completions", REQUEST)[0], 502)
             def deadline(request, seconds=None, probe=False):
                 raise RuntimeError("completion deadline exceeded")
             self.adapter.complete = deadline
@@ -1941,7 +1942,7 @@ class TransientRetryTests(unittest.TestCase):
 
     def test_policy_and_contract_failures_are_never_retried(self):
         for failure, status in ((ValueError("invalid completion"), 400), (ValueError("invalid proposed tool"), 400),
-                                (ValueError("truncated completion"), 400), (adapters.DegenerateCompletion(1), 400),
+                                (ValueError("truncated completion"), 502), (adapters.DegenerateCompletion(1), 400),
                                 (ValueError("completion response exceeded bound"), 400),
                                 (RuntimeError("completion deadline exceeded"), 502), (RuntimeError("upstream status"), 502),
                                 (RuntimeError("model upstream unavailable"), 502), (RuntimeError("anything else"), 502),
@@ -1954,6 +1955,25 @@ class TransientRetryTests(unittest.TestCase):
             got, _, event = self.post()
             self.assertEqual((got, event["outcome"], len(self.attempts)), (status, "failed", 1), failure)
             self.assertNotIn("retried", event)
+        self.sleep.assert_not_called()
+
+    def test_a_truncated_answer_is_named_for_the_broker_and_never_retried(self):
+        """Issue #1846: an answer cut at the token limit is not retried (the
+        same request would be cut again); it is answered 502 with the
+        answer-truncated failure header, never with upstream text, and its
+        one event stays failed/truncated. No other failure carries it."""
+        self.attempts.clear()
+        self.script((5, ValueError("truncated completion secret-fixture")), (5, None))
+        status, header, event = self.post_with_headers()
+        self.assertEqual((status, header), (502, [model_gateway.ANSWER_TRUNCATED_FAILURE]))
+        self.assertEqual((event["outcome"], event["reason"], len(self.attempts)), ("failed", "truncated", 1))
+        self.assertNotIn("retried", event)
+        for failure in (ValueError("invalid completion"), adapters.DegenerateCompletion(1),
+                        RuntimeError("completion deadline exceeded"), backend_failure(500)):
+            self.script((5, failure), (5, None))
+            status, header, event = self.post_with_headers()
+            self.assertNotEqual(header, [model_gateway.ANSWER_TRUNCATED_FAILURE], failure)
+            self.assertNotEqual(event["reason"], "truncated", failure)
         self.sleep.assert_not_called()
 
     def test_a_refused_request_is_not_retried(self):

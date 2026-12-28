@@ -366,7 +366,10 @@ tooltips and the *Definitions* panel).
   provider kept answering HTTP 429 past the gateway's retry window,
   `model-provider`, `model-provider-request-too-large`, `model-gateway` (a
   call the model gateway refused before forwarding it, or never received;
-  migration 0096, issue #1747) or `model-deadline`;
+  migration 0096, issue #1747), `model-answer-truncated` (a model answer was cut
+  at the answer token limit and no truncated turn was available: the
+  generation's were spent, or their count could not be read; migration 0107,
+  issue #1846) or `model-deadline`;
   an observation without one (an older worker, or a role provisioned before
   the column grant) keeps `worker-exit-27`. When the stop
   recorded its operator-only [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)

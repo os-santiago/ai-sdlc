@@ -319,6 +319,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fail(502, "withheld_tool_proposal")
 				return
 			}
+			if response.Status == http.StatusOK && Digest(response.Payload) == TruncatedTurnDigest {
+				// The model's answer was cut at its token limit and the broker
+				// handed a bounded truncated turn instead (issue #1846).
+				log.Printf("model response truncated turn sequence=%d", request.Sequence)
+			}
 			if committed {
 				if response.Status != http.StatusOK {
 					abort("status_after_commit")
