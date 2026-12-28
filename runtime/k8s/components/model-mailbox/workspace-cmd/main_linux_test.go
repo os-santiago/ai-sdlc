@@ -256,6 +256,7 @@ func TestFixedExplorationTraceHelperWritesOnlyTheTraceAndRepeats(t *testing.T) {
 {"type":"tool_result","iteration":%d,"name":"read_file","success":true,"result_bytes":2048}
 `
 	audit := fmt.Sprintf(read, 1, 1) + fmt.Sprintf(read, 2, 2) + `{"type":"tool_result","iteration":3,"name":"edit_file","success":false,"error":"old_string not found in src/Private.java"}
+{"type":"guard","iteration":4,"guard":"exploration","action":"stop","turns":8,"reads":2}
 `
 	if e := os.WriteFile(filepath.Join(parent, "run", "audit.jsonl"), []byte(audit), 0600); e != nil {
 		t.Fatal(e)
@@ -267,7 +268,7 @@ func TestFixedExplorationTraceHelperWritesOnlyTheTraceAndRepeats(t *testing.T) {
 	}
 	args := []string{"exploration-trace", "--pod-uid", uid, "--source-sha", strings.Repeat("a", 40)}
 	var result bytes.Buffer
-	if e := run(args, nil, &result, uidPath, parent); e != nil || result.String() != "3:rk12rk12ef00~1" {
+	if e := run(args, nil, &result, uidPath, parent); e != nil || result.String() != "3:rk12rk12ef00~1~1" {
 		t.Fatal("exploration trace", result.String(), e)
 	}
 	if strings.Contains(result.String(), "abcdef") || strings.Contains(result.String(), "Private") {

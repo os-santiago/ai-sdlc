@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gorilla/websocket"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	core "k8s.io/api/core/v1"
 )
 
@@ -128,7 +129,7 @@ func TestNoChangeTraceExportBindsTerminationAndFixedHelper(t *testing.T) {
 // worker exited, with its fixed command, and only the steptrace exploration
 // form is accepted.
 func TestExplorationTraceExportBindsTerminationAndFixedHelper(t *testing.T) {
-	for _, kind := range []string{"valid", "still-running", "plain-trace", "no-change-form", "too-many-repeats", "content", "oversized", "helper-exit"} {
+	for _, kind := range []string{"valid", "still-running", "plain-trace", "no-change-form", "previous-form", "bad-flag", "too-many-repeats", "content", "oversized", "helper-exit", "helper-exit-with-output"} {
 		t.Run(kind, func(t *testing.T) {
 			b, pod, _ := workspaceBinding(t)
 			session, calls := workspaceSession(t, b, pod, func(p *core.Pod, n int32) {
@@ -140,18 +141,27 @@ func TestExplorationTraceExportBindsTerminationAndFixedHelper(t *testing.T) {
 				if !reflect.DeepEqual(r.URL.Query()["command"], expected) || r.URL.Query().Get("stdin") != "" {
 					t.Error("unbound exploration trace helper")
 				}
-				out := []byte("2:rk12rk12~1")
+				out := []byte("2:rk12rk12~1~1")
 				switch kind {
 				case "plain-trace":
 					out = []byte("2:rk12rk12")
 				case "no-change-form":
 					out = []byte("2:rk12rk12;0")
+				case "previous-form":
+					out = []byte("2:rk12rk12~1")
+				case "bad-flag":
+					out = []byte("2:rk12rk12~1~2")
 				case "too-many-repeats":
-					out = []byte("2:rk12rk12~3")
+					out = []byte("2:rk12rk12~3~0")
 				case "content":
-					out = []byte("2:rk12rk12~abcdefabcdef")
+					out = []byte("2:rk12rk12~abcdefabcdef~0")
 				case "oversized":
-					out = []byte("64:" + strings.Repeat("rk00", 64) + "~1" + strings.Repeat("0", 10))
+					out = []byte("64:" + strings.Repeat("rk00", 64) + "~1~1" + strings.Repeat("0", 10))
+				case "helper-exit-with-output":
+					// A valid answer followed by a nonzero exit is void (G8).
+					conn.WriteMessage(websocket.BinaryMessage, append([]byte{1}, []byte("2:rk12rk12~1~1")...))
+					conn.WriteMessage(websocket.BinaryMessage, append([]byte{3}, []byte(`{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"1"}]}}`)...))
+					return
 				case "helper-exit":
 					conn.WriteMessage(websocket.BinaryMessage, append([]byte{3}, []byte(`{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"1"}]}}`)...))
 					return
@@ -162,7 +172,7 @@ func TestExplorationTraceExportBindsTerminationAndFixedHelper(t *testing.T) {
 			if (kind == "valid") != (err == nil) {
 				t.Fatalf("unexpected exploration trace result %v", err)
 			}
-			if kind == "valid" && (trace.Total != 2 || len(trace.Steps) != 2 || trace.RepeatReads != 1) {
+			if kind == "valid" && (trace.Total != 2 || len(trace.Steps) != 2 || trace.RepeatReads != 1 || !trace.GuardStop) {
 				t.Fatal("exploration trace changed", trace)
 			}
 			expected := int32(1)
@@ -177,5 +187,9 @@ func TestExplorationTraceExportBindsTerminationAndFixedHelper(t *testing.T) {
 	var session *Session
 	if _, err := session.ExportExplorationTrace(context.Background()); err == nil {
 		t.Fatal("nil session traced")
+	}
+	// A review session has no trace (G7): refused before any exchange.
+	if _, err := (&Session{reviewProfile: &executor.Profile{}}).ExportExplorationTrace(context.Background()); err == nil {
+		t.Fatal("review session traced")
 	}
 }

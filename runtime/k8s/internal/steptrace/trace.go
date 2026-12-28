@@ -115,11 +115,18 @@ func (s Step) Changed() bool { return s.Class == ClassEdit && s.OK }
 // whose call has no valid digest is never a repeat. Like Refused, it is set
 // by Parse and carried only by its own form (EncodeExploration); every other
 // form leaves it out, so it is zero after Decode.
+//
+// GuardStop reports that the log holds SCC's content-free exploration guard
+// stop event ({"type":"guard","guard":"exploration","action":"stop"}, issue
+// #1845): SCC ended the run on its exploration budget, not on a tool
+// livelock, which share exit 23. Like RepeatReads it is carried only by the
+// exploration form.
 type Trace struct {
 	Total       int
 	Steps       []Step
 	Refused     int
 	RepeatReads int
+	GuardStop   bool
 }
 
 // Bucket maps a byte count to its size bucket: 0 for none, 1 below 1 KiB,
@@ -176,6 +183,9 @@ type auditEvent struct {
 	// (refusedResult); neither is kept.
 	Phase string `json:"phase"`
 	Error string `json:"error"`
+	// Guard and Action are read only from a "guard" event (GuardStop).
+	Guard  string `json:"guard"`
+	Action string `json:"action"`
 }
 
 // accessDenied is the fixed prefix of SCC's path policy refusals
@@ -241,7 +251,17 @@ var digestPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
 // successful read_file steps so far (at most MaxSteps).
 func (t *Trace) add(line []byte, pending map[string][]call, seen map[string]bool) {
 	var e auditEvent
-	if len(line) == 0 || json.Unmarshal(line, &e) != nil || e.Name == "" || len(e.Name) > 128 {
+	if len(line) == 0 || json.Unmarshal(line, &e) != nil {
+		return
+	}
+	// SCC's guard event names no tool (src/core/agent/audit.ts guard()).
+	if e.Type == "guard" {
+		if e.Guard == "exploration" && e.Action == "stop" {
+			t.GuardStop = true
+		}
+		return
+	}
+	if e.Name == "" || len(e.Name) > 128 {
 		return
 	}
 	key := string(e.Iteration) + "\x00" + e.Name
@@ -418,22 +438,31 @@ func (t Trace) tracedReads() int {
 }
 
 // EncodeExploration is the trace's exploration form (issue #1845),
-// "<trace>~<repeatReads>": the wire form Encode writes and the repeat read
-// count. At most 5+4*MaxSteps+3 bytes.
+// "<trace>~<repeatReads>~<guardStop>": the wire form Encode writes, the
+// repeat read count and 1 when the guard stop event was logged, else 0. At
+// most 5+4*MaxSteps+5 bytes.
 func (t Trace) EncodeExploration() (string, error) {
 	encoded, err := t.Encode()
 	if err != nil || t.RepeatReads < 0 || t.RepeatReads > t.tracedReads() {
 		return "", ErrInvalid
 	}
-	return encoded + "~" + strconv.Itoa(t.RepeatReads), nil
+	stop := "0"
+	if t.GuardStop {
+		stop = "1"
+	}
+	return encoded + "~" + strconv.Itoa(t.RepeatReads) + "~" + stop, nil
 }
 
 // DecodeExploration accepts exactly the form EncodeExploration writes: a
-// trace Decode accepts and a repeat read count no larger than its traced
-// successful reads.
+// trace Decode accepts, a repeat read count no larger than its traced
+// successful reads, and a guard stop flag 0 or 1.
 func DecodeExploration(raw string) (Trace, error) {
-	encoded, repeats, ok := strings.Cut(raw, "~")
-	if !ok || !refusedPattern.MatchString(repeats) {
+	encoded, rest, ok := strings.Cut(raw, "~")
+	if !ok {
+		return Trace{}, ErrInvalid
+	}
+	repeats, stop, ok := strings.Cut(rest, "~")
+	if !ok || !refusedPattern.MatchString(repeats) || (stop != "0" && stop != "1") {
 		return Trace{}, ErrInvalid
 	}
 	t, err := Decode(encoded)
@@ -441,6 +470,7 @@ func DecodeExploration(raw string) (Trace, error) {
 		return Trace{}, ErrInvalid
 	}
 	t.RepeatReads, _ = strconv.Atoi(repeats)
+	t.GuardStop = stop == "1"
 	if t.RepeatReads > t.tracedReads() {
 		return Trace{}, ErrInvalid
 	}
@@ -451,13 +481,14 @@ func DecodeExploration(raw string) (Trace, error) {
 // search, query) of an exploration-only trace (Counts.Exploration).
 const MinExplorationReads = 12
 
-// Exploration reports an exploration-only trace (issue #1845): no edit or
+// Exploration reports an exploration-only trace (issue #1845): every step
+// traced (a step past MaxSteps could be an edit no count shows), no edit or
 // write step at all, at least MinExplorationReads read-class steps, and
-// read-class steps at least half of the traced steps. It is a deterministic
-// reading of the counts, for the operator's diagnostic only.
+// read-class steps at least half of the steps. It is a deterministic reading
+// of the counts, for the operator's diagnostic only.
 func (c Counts) Exploration() bool {
 	reads := c.Class[ClassRead] + c.Class[ClassList] + c.Class[ClassSearch] + c.Class[ClassQuery]
-	return c.Class[ClassEdit] == 0 && reads >= MinExplorationReads && 2*reads >= c.Traced()
+	return c.Traced() == c.Steps && c.Class[ClassEdit] == 0 && reads >= MinExplorationReads && 2*reads >= c.Traced()
 }
 
 // UnknownTestFiles marks a record whose candidate's test files could not be

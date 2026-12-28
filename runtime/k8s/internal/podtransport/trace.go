@@ -65,7 +65,8 @@ func (s *Session) ExportNoChangeTrace(ctx context.Context) (steptrace.Trace, err
 // ExportExplorationTrace reads the exploration form of the generation's step
 // trace (steptrace.EncodeExploration, issue #1845) through the fixed helper,
 // after the original worker exited: the same content-free trace as
-// ExportTrace plus the count of repeated identical reads. It is untrusted
+// ExportTrace plus the count of repeated identical reads and whether SCC
+// logged its exploration guard stop. It is untrusted
 // evaluation data for the operator's exploration diagnostic only: a failure
 // (for example a helper of an earlier release, which refuses the operation)
 // only leaves that diagnostic without the count, and the trace grants and
@@ -82,7 +83,7 @@ func (s *Session) ExportExplorationTrace(ctx context.Context) (steptrace.Trace, 
 	}
 	raw, code, err := s.exchangeFixed(ctx, helperOperation{
 		command:     []string{"/workspace-transfer", "exploration-trace", "--pod-uid", s.identity.PodUID, "--source-sha", s.sourceSHA},
-		outputLimit: 8 + 4*steptrace.MaxSteps + 3, frames: 64, timeout: 5 * time.Second,
+		outputLimit: 8 + 4*steptrace.MaxSteps + 5, frames: 64, timeout: 5 * time.Second,
 	}, nil)
 	if err != nil || code != 0 {
 		return steptrace.Trace{}, ErrTransport

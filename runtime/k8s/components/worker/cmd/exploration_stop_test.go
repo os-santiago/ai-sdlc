@@ -21,6 +21,10 @@ func TestCandidateStoppedNamesAnExplorationBudget(t *testing.T) {
 	if !strings.Contains(unknown, " noProgress=exploration-budget") || strings.Contains(unknown, "rereads=") {
 		t.Fatal(unknown)
 	}
+	// A known count of zero stays on the line (G6).
+	if zero := candidateStopped(execution.ExplorationStopForTest(25, "n60.r43.l2.s5.q0.e0t0.b0.h10.o0.x0", 0)); !strings.Contains(zero, " noProgress=exploration-budget rereads=0") {
+		t.Fatal(zero)
+	}
 	if other := candidateStopped(execution.WorkerExitStopForTest(25, true, executor.SCCTermination{Label: "exit:22"})); strings.Contains(other, "noProgress=") {
 		t.Fatal(other)
 	}

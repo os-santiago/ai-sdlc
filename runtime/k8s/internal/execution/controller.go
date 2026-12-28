@@ -40,10 +40,9 @@ type workerFailure struct {
 	// stage names a worker exit with a known meaning; empty is the generic
 	// worker-exit stage.
 	stage string
-	// exploration marks a step-budget or livelock run that left no change
-	// and whose trace is exploration-only (steptrace.Counts.Exploration,
-	// issue #1845); rereads is its repeated identical read count, -1 when
-	// it could not be read. For the log line only: the stage stays
+	// exploration marks an unchanged exploration-budget stop
+	// (ExplorationBudgetStop, issue #1845); rereads is its repeated
+	// identical read count, -1 when it could not be read. For the log line only: the stage stays
 	// worker-exit and nothing decides on either.
 	exploration bool
 	rereads     int
@@ -775,8 +774,17 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		if trace != nil {
 			counts := steptrace.Record{Trace: *trace, TestFiles: 0}.Counts()
 			failure.trace = counts.Attribute()
-			if ended != candidate.UnbuiltFinalEditExitCode && counts.Exploration() {
-				failure.exploration, failure.rereads = true, explorationRereads(ctx, end, reserve)
+			switch {
+			case ended == candidate.StepBudgetExitCode && counts.Exploration():
+				// The step budget ran out while the run only explored.
+				failure.exploration = true
+				failure.rereads, _ = explorationDetail(ctx, end, reserve)
+			case ended == candidate.LivelockExitCode:
+				// SCC's exit 23 is a tool livelock or its exploration guard:
+				// only the guard's own stop event names it.
+				if rereads, stopped := explorationDetail(ctx, end, reserve); stopped {
+					failure.exploration, failure.rereads = true, rereads
+				}
 			}
 		}
 		return record, failure
@@ -808,28 +816,30 @@ type explorationTracer interface {
 	ExplorationTrace(context.Context) (steptrace.Trace, bool)
 }
 
-// explorationRereads is the repeated identical read count of an
-// exploration-only generation, read through the exploration helper within
-// reserve, or -1 when it cannot be read (no room, an earlier helper, an
-// invalid answer). Best effort and for the log line only.
-func explorationRereads(ctx context.Context, end generationEnd, reserve time.Time) int {
+// explorationDetail reads the exploration form of the generation's trace
+// through the exploration helper within reserve: the repeated identical read
+// count (-1 when it cannot be read: no room, an earlier helper, an invalid
+// answer) and whether SCC logged its exploration guard stop (false then).
+// Best effort and for the log line only.
+func explorationDetail(ctx context.Context, end generationEnd, reserve time.Time) (rereads int, guardStop bool) {
 	tracer, ok := end.(explorationTracer)
 	if !ok || time.Until(reserve) <= time.Second {
-		return -1
+		return -1, false
 	}
 	ctx, cancel := context.WithDeadline(ctx, reserve)
 	defer cancel()
 	trace, ok := tracer.ExplorationTrace(ctx)
 	if !ok {
-		return -1
+		return -1, false
 	}
-	return trace.RepeatReads
+	return trace.RepeatReads, trace.GuardStop
 }
 
-// ExplorationBudgetStop is the name the worker log gives a step-budget or
-// livelock run that left no change after an exploration-only trace (issue
-// #1845): the generation spent its budget reading. The stage stays
-// worker-exit.
+// ExplorationBudgetStop is the name the worker log gives a run that left no
+// change and spent its budget reading (issue #1845): a step-budget run (25)
+// with an exploration-only trace, or an SCC exit 23 whose audit log holds the
+// exploration guard's stop event (a tool livelock, also 23, is never named).
+// The stage stays worker-exit.
 const ExplorationBudgetStop = "exploration-budget"
 
 // GenerationExplorationDiagnostic reports an exploration-budget stop (issue

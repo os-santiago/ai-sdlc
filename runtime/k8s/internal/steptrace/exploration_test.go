@@ -41,7 +41,7 @@ func TestParseCountsRepeatedIdenticalReads(t *testing.T) {
 		t.Fatal("repeat reads", trace.Total, trace.RepeatReads, err)
 	}
 	encoded, err := trace.EncodeExploration()
-	if err != nil || !strings.HasSuffix(encoded, "~3") {
+	if err != nil || !strings.HasSuffix(encoded, "~3~0") {
 		t.Fatal("exploration form", encoded, err)
 	}
 	for _, leaked := range []string{"aaaa", "bbbb", "cccc", "AAAA", "sha"} {
@@ -99,12 +99,12 @@ func TestParseCountsRepeatsOnlyInTracedSteps(t *testing.T) {
 // The exploration form is exactly "<trace>~<repeatReads>", with no more
 // repeats than traced successful reads.
 func TestExplorationFormIsBounded(t *testing.T) {
-	for _, raw := range []string{"2:rk12rk12~0", "2:rk12rk12~2", "0:~0", "1:ek11~0", "2:rk12rf00~1"} {
+	for _, raw := range []string{"2:rk12rk12~0~0", "2:rk12rk12~2~1", "0:~0~0", "1:ek11~0~1", "2:rk12rf00~1~0"} {
 		if _, err := DecodeExploration(raw); err != nil {
 			t.Fatal("valid exploration form refused", raw, err)
 		}
 	}
-	for _, raw := range []string{"2:rk12rk12", "2:rk12rk12~3", "2:rk12rf00~2", "1:sk11~1", "2:rk12rk12~01", "2:rk12rk12~-1", "2:rk12rk12~1~1", "2:rk12~0", "2:rk12rk12~x", "2:rk12rk12~ 1", "2:rk12rk12;0", "2:rk12rk12~100"} {
+	for _, raw := range []string{"2:rk12rk12", "2:rk12rk12~1", "2:rk12rk12~3~0", "2:rk12rf00~2~0", "1:sk11~1~0", "2:rk12rk12~01~0", "2:rk12rk12~-1~0", "2:rk12rk12~1~2", "2:rk12rk12~1~", "2:rk12rk12~1~1~1", "2:rk12rk12~1~01", "2:rk12~0~0", "2:rk12rk12~x~0", "2:rk12rk12~ 1~0", "2:rk12rk12;0", "2:rk12rk12~100~0"} {
 		if _, err := DecodeExploration(raw); err == nil {
 			t.Fatal("invalid exploration form accepted", raw)
 		}
@@ -135,7 +135,7 @@ func TestExplorationReadsTheCounts(t *testing.T) {
 		"n25.r12.l0.s0.q0.e0t0.b0.h13.o0.x0":  false, // less than half
 		"n60.r43.l2.s5.q0.e1t0.b0.h9.o0.x1":   false, // an edit attempt, even failed
 		"n60.r20.l0.s0.q0.e0t0.b20.h20.o0.x0": false, // mostly building and shell
-		"n80.r64.l0.s0.q0.e0t-.b0.h0.o0.x0":   true,  // cut at 64 traced steps
+		"n80.r64.l0.s0.q0.e0t-.b0.h0.o0.x0":   false, // cut at 64 traced steps: an untraced edit could hide (G3)
 	} {
 		c, ok := ParseAttribute(raw)
 		if !ok {
@@ -144,5 +144,55 @@ func TestExplorationReadsTheCounts(t *testing.T) {
 		if got := c.Exploration(); got != want {
 			t.Fatal(raw, got)
 		}
+	}
+}
+
+// Issue #1845 audit P2: SCC's exploration guard stop event (no tool name)
+// sets GuardStop; its steer event, another guard or a forged name does not,
+// and none of them is a step.
+func TestParseReadsOnlyTheExplorationGuardStop(t *testing.T) {
+	steer := `{"type":"guard","iteration":6,"guard":"exploration","action":"steer","turns":6,"reads":6}
+`
+	stop := `{"type":"guard","iteration":8,"guard":"exploration","action":"stop","turns":8,"reads":8}
+`
+	for log, want := range map[string]bool{
+		readCall(1, "aaaaaaaaaaaa", true) + steer:                                                                 false,
+		readCall(1, "aaaaaaaaaaaa", true) + steer + stop:                                                          true,
+		readCall(1, "aaaaaaaaaaaa", true) + `{"type":"guard","guard":"other","action":"stop"}` + "\n":             false,
+		readCall(1, "aaaaaaaaaaaa", true) + `{"type":"tool_result","guard":"exploration","action":"stop"}` + "\n": false,
+	} {
+		trace, err := Parse(strings.NewReader(log))
+		if err != nil || trace.GuardStop != want || trace.Total != 1 {
+			t.Fatal(log, trace.GuardStop, trace.Total, err)
+		}
+		encoded, err := trace.EncodeExploration()
+		flag := "~0"
+		if want {
+			flag = "~1"
+		}
+		if err != nil || !strings.HasSuffix(encoded, flag) {
+			t.Fatal("exploration form", encoded, err)
+		}
+		if decoded, err := DecodeExploration(encoded); err != nil || decoded.GuardStop != want {
+			t.Fatal("round trip", encoded, err)
+		}
+		if plain, _ := trace.Encode(); strings.Contains(plain, "~") {
+			t.Fatal("trace form carries the flag", plain)
+		}
+	}
+}
+
+// Calls are paired with results by iteration and tool name: a result of
+// iteration 2 never takes the digest of iteration 1's unanswered call (G1).
+// SCC's audit log carries no call id, so this key is the finest available.
+func TestParsePairsDigestsByIteration(t *testing.T) {
+	log := `{"type":"tool_call","iteration":1,"name":"read_file","args_digest":{"sha256":"aaaaaaaaaaaa","bytes":30}}
+{"type":"tool_call","iteration":2,"name":"read_file","args_digest":{"sha256":"bbbbbbbbbbbb","bytes":30}}
+{"type":"tool_result","iteration":2,"name":"read_file","success":true,"result_bytes":10}
+` + readCall(3, "bbbbbbbbbbbb", true)
+	// Iteration 2's result is b, so reading b again in iteration 3 repeats it.
+	trace, err := Parse(strings.NewReader(log))
+	if err != nil || trace.RepeatReads != 1 {
+		t.Fatal("iteration key", trace.RepeatReads, err)
 	}
 }
