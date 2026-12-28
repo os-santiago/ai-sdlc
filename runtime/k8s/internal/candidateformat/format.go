@@ -113,7 +113,9 @@ type Change struct {
 // Result is the runner's single bounded result line. The formatter runs
 // once on the imported tree and, when it exits 0, once more on a fresh copy
 // of its own output: Idempotent reports that the second run exited 0 and
-// changed no tracked file. Changes and Removed compare the first run's
+// changed no tracked file; a second run that exits nonzero or times out
+// reports its own ExitCode, TimedOut and Cause instead, so it is decided as a
+// first run's failure would be. Changes and Removed compare the first run's
 // output with the imported tree, tracked files only (build output the
 // formatter writes next to the sources is ignored).
 type Result struct {

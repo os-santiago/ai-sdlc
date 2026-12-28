@@ -462,3 +462,32 @@ func TestEmptyPythonSourceIsCompiled(t *testing.T) {
 		t.Fatalf("report = %+v", r)
 	}
 }
+
+// A message longer than the checker's whole answer bound (a duplicate
+// argument named by a 175,000-character identifier, escaped six bytes a
+// character, or a 1 MiB ASCII one) is bounded before it is written, so the
+// answer stays within maxPythonOutput and every other file is still decided
+// (PR #1833 review).
+func TestLongPythonMessagesNeverLoseTheAnswer(t *testing.T) {
+	python := interpreter(t)
+	wide := strings.Repeat("α", 175000)
+	long := strings.Repeat("a", 1<<20)
+	files := []File{
+		{Path: "a.py", Data: []byte("def f(" + wide + "," + wide + "): pass\n")},
+		{Path: "b.py", Data: []byte("def f(" + long + "," + long + "): pass\n")},
+		{Path: "c.py", Data: []byte("def f(:\n")},
+	}
+	r := Check(context.Background(), files, python)
+	if len(r.Skipped) != 0 || len(r.Findings) != 3 {
+		t.Fatal("the answer was lost", r.Skipped, len(r.Findings))
+	}
+	for _, f := range r.Findings[:2] {
+		if !strings.HasPrefix(f.Message, "duplicate argument") || len(f.Message) > MaxMessageBytes {
+			t.Fatal(f.Path, len(f.Message), f.Message[:min(len(f.Message), 80)])
+		}
+	}
+	// The script's bound is the finding's: Sanitize keeps no more.
+	if !strings.Contains(PythonScript, fmt.Sprintf("[:%d]", MaxMessageBytes)) {
+		t.Fatal("the checker's message bound is not MaxMessageBytes")
+	}
+}

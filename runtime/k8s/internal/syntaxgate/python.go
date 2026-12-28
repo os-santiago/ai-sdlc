@@ -14,19 +14,25 @@ import (
 // bytecode file, imports nothing from the repository and runs none of the
 // compiled code. Full compilation (not only the AST) also reports the
 // SyntaxErrors the compiler raises after parsing ('return' outside a
-// function, a misplaced nonlocal), which pytest collection raises too.
+// function, a misplaced nonlocal), which pytest collection raises too. Each
+// message is bounded before it is written, as Sanitize would keep it
+// (printable ASCII and whitespace, its first MaxMessageBytes characters), so
+// one long message (a 175,000-character identifier) never pushes the answer
+// past maxPythonOutput and loses every other file's result.
 const PythonScript = `import base64, json, sys
+def bounded(m):
+    return "".join(c for c in m if " " <= c <= "~" or c in "\t\n\r")[:200]
 out = []
 for item in json.load(sys.stdin):
     try:
         compile(base64.b64decode(item["data"]), item["path"], "exec", dont_inherit=True)
         out.append({"ok": True, "limit": False, "line": 0, "msg": ""})
     except SyntaxError as e:
-        out.append({"ok": False, "limit": False, "line": int(e.lineno or 0), "msg": str(e.msg)})
+        out.append({"ok": False, "limit": False, "line": int(e.lineno or 0), "msg": bounded(str(e.msg))})
     except (RecursionError, MemoryError):
         out.append({"ok": False, "limit": True, "line": 0, "msg": ""})
     except (ValueError, UnicodeError) as e:
-        out.append({"ok": False, "limit": False, "line": 0, "msg": type(e).__name__ + ": " + str(e)})
+        out.append({"ok": False, "limit": False, "line": 0, "msg": bounded(type(e).__name__ + ": " + str(e))})
 json.dump(out, sys.stdout)
 `
 
@@ -34,7 +40,8 @@ json.dump(out, sys.stdout)
 const PythonBound = 30 * time.Second
 
 // maxPythonOutput bounds the checker's answer: MaxFiles results with
-// bounded messages fit well within it.
+// bounded messages (PythonScript's bounded: at most 200 ASCII characters,
+// each at most two bytes escaped) fit well within it.
 const maxPythonOutput = 1 << 20
 
 // CommandPython is the Python checker that runs interpreter (an absolute

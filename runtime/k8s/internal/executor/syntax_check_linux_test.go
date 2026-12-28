@@ -340,35 +340,40 @@ func TestSyntaxNudgeBudgets(t *testing.T) {
 		t.Fatal("MaxSyntaxNudges", MaxSyntaxNudges)
 	}
 	p := buildCheckProfile()
-	plan, ok := syntaxNudge(p, 1, 10, 100*time.Second)
+	plan, ok := syntaxNudge(p, true, 1, 10, 100*time.Second)
 	if !ok || plan.Steps != 32-10-1 || plan.Seconds != SCCSeconds(p)-100 {
 		t.Fatal(plan, ok)
 	}
-	if _, ok := syntaxNudge(p, 2, 32-2-MinNudgeSteps+1, 0); ok {
+	if _, ok := syntaxNudge(p, true, 2, 32-2-MinNudgeSteps+1, 0); ok {
 		t.Fatal("fewer than MinNudgeSteps")
 	}
-	if _, ok := syntaxNudge(p, 2, 32-2-MinNudgeSteps, 0); !ok {
+	if _, ok := syntaxNudge(p, true, 2, 32-2-MinNudgeSteps, 0); !ok {
 		t.Fatal("exactly MinNudgeSteps")
 	}
-	if _, ok := syntaxNudge(p, 0, 0, 0); ok {
+	if _, ok := syntaxNudge(p, true, 0, 0, 0); ok {
 		t.Fatal("no earlier run")
 	}
-	if _, ok := syntaxNudge(p, 1, -1, 0); ok {
+	if _, ok := syntaxNudge(p, true, 1, -1, 0); ok {
 		t.Fatal("negative steps")
 	}
 	// Time: one model call window, plus one tool window with tools.
 	room := time.Duration(SCCSeconds(p))*time.Second - p.CallWindow() - 240*time.Second
-	if _, ok := syntaxNudge(p, 1, 0, room); !ok {
+	if _, ok := syntaxNudge(p, true, 1, 0, room); !ok {
 		t.Fatal("exact room with tools")
 	}
-	if _, ok := syntaxNudge(p, 1, 0, room+time.Second); ok {
+	if _, ok := syntaxNudge(p, true, 1, 0, room+time.Second); ok {
 		t.Fatal("past the room with tools")
 	}
+	// Tools the generation does not offer (ToolsEnabled false: the
+	// manifest declares none) reserve no tool window (PR #1833 review).
+	if _, ok := syntaxNudge(p, false, 1, 0, room+time.Second); !ok {
+		t.Fatal("tools not enabled for the generation reserved a tool window")
+	}
 	p.Tools = nil
-	if _, ok := syntaxNudge(p, 1, 0, room+time.Second); !ok {
+	if _, ok := syntaxNudge(p, true, 1, 0, room+time.Second); !ok {
 		t.Fatal("without tools no tool window is reserved")
 	}
-	if _, ok := syntaxNudge(p, 1, 0, time.Duration(SCCSeconds(p))*time.Second-p.CallWindow()+time.Second); ok {
+	if _, ok := syntaxNudge(p, true, 1, 0, time.Duration(SCCSeconds(p))*time.Second-p.CallWindow()+time.Second); ok {
 		t.Fatal("past the call window")
 	}
 }
@@ -706,5 +711,131 @@ func TestSyntaxContinuationRecomputesTheUnbuiltLabel(t *testing.T) {
 		if len(r.calls) != 1 || end.unbuilt != c.want {
 			t.Fatal(name, len(r.calls), end.unbuilt)
 		}
+	}
+}
+
+// A profile with tools and a manifest without them is a generation without
+// tools (ToolsEnabled): its continuation reserves no tool window, so it
+// starts where only one model call window is left (PR #1833 review).
+func TestSyntaxCheckReservesNoToolWindowWithoutManifestTools(t *testing.T) {
+	withPython(t)
+	p := buildCheckProfile()
+	// Past the room with a tool window, within the room without one.
+	elapsed := time.Duration(SCCSeconds(p))*time.Second - p.CallWindow() - 100*time.Second
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	r := &scopeRun{f: f, edit: func() { f.write("src/context_peer/gateway.py", fixedGateway) }}
+	end := syntaxCheck(f.ctx, f.ctx, f.parent, Assignment{}, p, f.parent+"/run/prompt.md", time.Now().Add(-elapsed), sccRun{}, r.run, f.baseline)
+	if len(r.calls) != 1 || end.err != nil || end.salvage {
+		t.Fatal("no continuation without manifest tools", len(r.calls), end)
+	}
+	// Its twin with tools enabled reserves the tool window and does not
+	// start.
+	g := newSyntaxFixture(t, 10)
+	g.write("src/context_peer/gateway.py", truncatedGateway)
+	none := &scopeRun{f: g}
+	a := Assignment{Tools: &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"docs"}}}}}
+	if syntaxCheck(g.ctx, g.ctx, g.parent, a, p, g.parent+"/run/prompt.md", time.Now().Add(-elapsed), sccRun{}, none.run, g.baseline); len(none.calls) != 0 {
+		t.Fatal("continued without room for the tool window")
+	}
+}
+
+// A profile without tools never offered build_test, so a manifest's
+// declared build_test cannot leave the continuation's candidate unbuilt
+// (PR #1833 review): Run skips buildChecked for it, and so does the
+// continuation's recompute.
+func TestSyntaxContinuationWithoutProfileToolsIsNeverUnbuilt(t *testing.T) {
+	withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	r := &scopeRun{f: f, edit: func() { f.write("src/context_peer/gateway.py", fixedGateway) }}
+	p := buildCheckProfile()
+	p.Tools = nil
+	a := Assignment{Tools: &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"src"}}}}}
+	end := syntaxCheck(f.ctx, f.ctx, f.parent, a, p, f.parent+"/run/prompt.md", time.Now(), sccRun{}, r.run, f.baseline)
+	if len(r.calls) != 1 || end.unbuilt {
+		t.Fatal(len(r.calls), end)
+	}
+}
+
+// A clean continuation that edited a declared module and ran a passing
+// build_test on the result clears an earlier unbuilt label (mutant
+// unbuilt-sticky).
+func TestSyntaxContinuationThatBuiltClearsTheUnbuiltLabel(t *testing.T) {
+	withPython(t)
+	f := newSyntaxFixture(t, 10)
+	f.write("src/context_peer/gateway.py", truncatedGateway)
+	a := Assignment{Tools: &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"src"}}}}}
+	r := &scopeRun{f: f, edit: func() {
+		f.write("src/context_peer/gateway.py", fixedGateway)
+		diff, err := generatortools.GitCandidate("/usr/bin/git", f.parent+"/git", f.parent+"/repository", f.parent+"/tmp", f.baseline)(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := generatortools.AppendBuildRecord(generatortools.BuildRecordFile(f.parent), generatortools.BuildRecord{Target: "src", Status: 200, Passed: true, Sections: generatortools.SectionDigests(diff)}); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	end := syntaxCheck(f.ctx, f.ctx, f.parent, a, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{unbuilt: true}, r.run, f.baseline)
+	if len(r.calls) != 1 || end.unbuilt {
+		t.Fatal("a built continuation kept the unbuilt label", len(r.calls), end.unbuilt)
+	}
+}
+
+// The bases count toward the gate's bounds when failing files are decided
+// again; a base that no longer fits with the others never drops a finding
+// (PR #1833 review). Seven changed Go files whose 8 MiB bases already fail,
+// and an eighth whose 8 MiB base parses and whose new content does not:
+// the content fits the first pass (8 MiB), the contents and bases together
+// (72 MiB) do not fit one MaxTotalBytes run.
+func TestWorkspaceSyntaxKeepsAFindingPastTheBaseBound(t *testing.T) {
+	pad := strings.Repeat("a", syntaxgate.MaxFileBytes-1024)
+	baseline := map[string]string{}
+	for i := 1; i <= 8; i++ {
+		base := "package x\n// " + pad + "\nfunc (\n"
+		if i == 8 {
+			base = "package x\n// " + pad + "\n"
+		}
+		baseline["pkg/f"+strconv.Itoa(i)+".go"] = base
+	}
+	f := newSnapshotFixture(t, baseline)
+	data := "package x\n// " + strings.Repeat("b", 1<<20) + "\nfunc (\n"
+	for i := 1; i <= 8; i++ {
+		f.write("pkg/f"+strconv.Itoa(i)+".go", data)
+	}
+	r, err := workspaceSyntax(f.ctx, f.parent, f.baseline)
+	if err != nil || len(r.Findings) != 1 || r.Findings[0].Path != "pkg/f8.go" {
+		t.Fatal("the new error was lost", r.Findings, r.Skipped, err)
+	}
+	for _, s := range r.Skipped {
+		if s.Reason != syntaxgate.SkipBaseUnparseable {
+			t.Fatal("skip", s)
+		}
+	}
+	if len(r.Skipped) != 7 {
+		t.Fatal(r.Skipped)
+	}
+}
+
+func TestBaseBatchesFitTheBound(t *testing.T) {
+	file := func(data, base int) syntaxgate.File {
+		return syntaxgate.File{Data: make([]byte, data), Base: make([]byte, base)}
+	}
+	half := syntaxgate.MaxTotalBytes / 2
+	batches := baseBatches([]syntaxgate.File{file(half, 0), file(0, half), file(1, 0), file(syntaxgate.MaxFileBytes, syntaxgate.MaxFileBytes)})
+	if len(batches) != 2 || len(batches[0]) != 2 || len(batches[1]) != 2 {
+		t.Fatal(len(batches))
+	}
+	for _, b := range batches {
+		total := 0
+		for _, f := range b {
+			total += len(f.Data) + len(f.Base)
+		}
+		if total > syntaxgate.MaxTotalBytes {
+			t.Fatal("batch over the bound", total)
+		}
+	}
+	if baseBatches(nil) != nil {
+		t.Fatal("empty")
 	}
 }

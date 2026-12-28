@@ -8,6 +8,8 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidateformat"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 func formatSettings(script string) project.Verification {
@@ -87,5 +89,54 @@ func TestFormatEntrypointRequiresAFormatterAndTheMarker(t *testing.T) {
 	p.ready(t)
 	if err := formatCandidate(context.Background(), p.args(), &bytes.Buffer{}, p.parent, p.uidPath); failureCode(err) != "usage" {
 		t.Fatal("extra argument accepted", err)
+	}
+}
+
+// The second run's own end is the result (PR #1833 review): a formatter that
+// changes the candidate and then refuses its own output is a failed
+// formatter (capture refuses it as format-failed), and a second run killed
+// by a signal is infrastructure, never a formatter that is not idempotent.
+func TestFormatSecondRunFailureIsTheResult(t *testing.T) {
+	const second = "grep -q 'module y' go.mod && "
+	const first = "sed -i 's/module x/module y/' go.mod"
+	r := runFormat(t, second+"exit 4; "+first)
+	if r.ExitCode != 4 || r.TimedOut || r.Cause != "" || r.Idempotent {
+		t.Fatalf("second-run verdict %+v", r)
+	}
+	if got := applyOutcome(t, r); got != candidateformat.Failed+"/"+candidateformat.ReasonExit {
+		t.Fatal("second-run verdict decided as", got)
+	}
+	r = runFormat(t, second+"kill -9 $$; "+first)
+	if r.Cause != candidateformat.CauseSignal || r.Idempotent {
+		t.Fatalf("second-run signal %+v", r)
+	}
+	if got := applyOutcome(t, r); got != candidateformat.Skipped+"/"+candidateformat.SkipInfrastructure {
+		t.Fatal("second-run signal decided as", got)
+	}
+}
+
+// applyOutcome is the controller's decision on r for a candidate whose
+// go.mod the generation changed.
+func applyOutcome(t *testing.T, r candidateformat.Result) string {
+	t.Helper()
+	m := project.Manifest{Verification: &project.Verification{Format: &project.Format{Command: []string{"true"}, TimeoutSeconds: 10}}}
+	source := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: []workspacebundle.File{{Path: "go.mod", Mode: 0644, Data: []byte("module w\n")}}}
+	tree := source
+	tree.Files = []workspacebundle.File{{Path: "go.mod", Mode: 0644, Data: []byte("module x\n")}}
+	_, e := candidateformat.Apply(m, source, tree, r)
+	return e.Outcome + "/" + e.Reason
+}
+
+// formatCause maps each runner observation to its own result cause.
+func TestFormatCauseMapsEachObservation(t *testing.T) {
+	for in, want := range map[string]string{
+		repositorytests.FormatCauseUnavailable: candidateformat.CauseUnavailable,
+		repositorytests.FormatCauseSignal:      candidateformat.CauseSignal,
+		"":                                     "",
+		"other":                                "",
+	} {
+		if got := formatCause(in); got != want {
+			t.Fatalf("formatCause(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

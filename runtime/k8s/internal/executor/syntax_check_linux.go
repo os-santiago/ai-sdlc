@@ -112,13 +112,42 @@ func workspaceSyntax(ctx context.Context, parent, baseline string) (syntaxgate.R
 				}
 			}
 		}
-		decided := syntaxgate.Check(ctx, again, python)
-		report.Findings = append(kept, decided.Findings...)
-		report.Skipped = append(report.Skipped, decided.Skipped...)
+		// The bases count toward the gate's bounds, so the failing files
+		// are decided again in batches that each fit them: a base that
+		// does not fit with the others never turns a file that already
+		// failed into an over-limit skip (PR #1833 review).
+		report.Findings = kept
+		for _, batch := range baseBatches(again) {
+			decided := syntaxgate.Check(ctx, batch, python)
+			report.Findings = append(report.Findings, decided.Findings...)
+			report.Skipped = append(report.Skipped, decided.Skipped...)
+		}
 	}
 	report.Skipped = append(report.Skipped, unread...)
 	report.Sort()
 	return report, nil
+}
+
+// baseBatches splits files, in order, into batches whose content and base
+// content together fit syntaxgate.MaxTotalBytes. Every file fits alone: its
+// content and its base are each within syntaxgate.MaxFileBytes.
+func baseBatches(files []syntaxgate.File) [][]syntaxgate.File {
+	var batches [][]syntaxgate.File
+	var batch []syntaxgate.File
+	total := 0
+	for _, f := range files {
+		size := len(f.Data) + len(f.Base)
+		if len(batch) > 0 && total+size > syntaxgate.MaxTotalBytes {
+			batches = append(batches, batch)
+			batch, total = nil, 0
+		}
+		batch = append(batch, f)
+		total += size
+	}
+	if len(batch) > 0 {
+		batches = append(batches, batch)
+	}
+	return batches
 }
 
 // syntaxChecked runs the syntax gate's continuations after a clean SCC exit
@@ -136,17 +165,17 @@ func syntaxChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop en
 // tools gets the same bounded repair (issue #1831), since its slip would
 // otherwise end as a terminal syntax stop. A continuation needs
 // MinNudgeSteps after one model call per earlier run's final answer, and
-// time for one model call window (and one tool window when the profile
-// offers tools) before SCC's own time budget ends. MaxSyntaxNudges bounds
-// how many start.
-func syntaxNudge(p Profile, runs, usedSteps int, elapsed time.Duration) (nudgePlan, bool) {
+// time for one model call window (and one tool window when the generation
+// offers tools, tools: ToolsEnabled) before SCC's own time budget ends.
+// MaxSyntaxNudges bounds how many start.
+func syntaxNudge(p Profile, tools bool, runs, usedSteps int, elapsed time.Duration) (nudgePlan, bool) {
 	if usedSteps < 0 || runs < 1 {
 		return nudgePlan{}, false
 	}
 	steps := p.MaxSteps - usedSteps - runs
 	seconds := SCCSeconds(p) - int((elapsed+time.Second-1)/time.Second)
 	need := p.CallWindow()
-	if p.Tools != nil {
+	if tools && p.Tools != nil {
 		need += time.Duration(p.Tools.Seconds) * time.Second
 	}
 	if steps < MinNudgeSteps || time.Duration(seconds)*time.Second < need {
@@ -168,6 +197,7 @@ func syntaxNudge(p Profile, runs, usedSteps int, elapsed time.Duration) (nudgePl
 // unbuilt-final-edit label, and a candidate whose every changed module was
 // built after its last edit loses an earlier one.
 func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, run func(args []string) sccRun, baseline string) sccRun {
+	tools := ToolsEnabled(p, a.Tools)
 	for n := 0; n < MaxSyntaxNudges; n++ {
 		report, err := workspaceSyntax(runCtx, parent, baseline)
 		_, _ = io.WriteString(syntaxLog, syntaxLogLine("continue", report, err))
@@ -178,16 +208,16 @@ func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Pro
 		if !readable {
 			return end
 		}
-		if _, fits := syntaxNudge(p, runs, steps, time.Since(started)); !fits {
+		if _, fits := syntaxNudge(p, tools, runs, steps, time.Since(started)); !fits {
 			return end
 		}
 		original, err := os.ReadFile(prompt)
 		continued := fmt.Sprintf("%s/run/prompt-syntax-check-%d.md", parent, n+1)
-		if err != nil || os.WriteFile(continued, append(original, SyntaxCheckNote(report.Findings, ToolsEnabled(p, a.Tools))...), 0600) != nil {
+		if err != nil || os.WriteFile(continued, append(original, SyntaxCheckNote(report.Findings, tools)...), 0600) != nil {
 			return end
 		}
 		finished, err := snapshotWorkspace(runCtx, parent, baseline)
-		plan, fits := syntaxNudge(p, runs, steps, time.Since(started))
+		plan, fits := syntaxNudge(p, tools, runs, steps, time.Since(started))
 		if err != nil || !fits || os.Rename(SummaryFile(parent), fmt.Sprintf("%s/run/summary-syntax-%d.json", parent, n)) != nil {
 			return end
 		}
@@ -215,7 +245,7 @@ func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Pro
 		// it, not of the continuation's own edits: a continuation that
 		// built every changed module clears an earlier unbuilt label, and
 		// one that cannot be read keeps it (syntaxContinuationUnbuilt).
-		end.unbuilt = syntaxContinuationUnbuilt(runCtx, parent, a, baseline)
+		end.unbuilt = syntaxContinuationUnbuilt(runCtx, parent, a, p, baseline)
 	}
 	return end
 }
@@ -223,9 +253,11 @@ func syntaxCheck(ctx, runCtx context.Context, parent string, a Assignment, p Pro
 // syntaxContinuationUnbuilt is the build check of the candidate a clean
 // syntax continuation left (unbuiltModules): true when a declared module
 // changed after its last passing build_test run, or when the check cannot
-// read the candidate.
-func syntaxContinuationUnbuilt(ctx context.Context, parent string, a Assignment, baseline string) bool {
-	if a.Tools == nil {
+// read the candidate. A generation without tools (ToolsEnabled: the profile
+// or the manifest offers none) had no build_test to run, so, as Run skips
+// buildChecked for it, nothing is unbuilt.
+func syntaxContinuationUnbuilt(ctx context.Context, parent string, a Assignment, p Profile, baseline string) bool {
+	if !ToolsEnabled(p, a.Tools) {
 		return false
 	}
 	diff := generatortools.GitCandidate("/usr/bin/git", parent+"/git", parent+"/repository", parent+"/tmp", baseline)
