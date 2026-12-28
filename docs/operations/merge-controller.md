@@ -612,9 +612,11 @@ append-only hash chain whose epoch 1 is the genesis and each later epoch one
 connect plan. Its operations, each run as the maintenance identity:
 
 > **Warning.** `record-home-genesis`, `register-home-plan`, `abort-home-plan`
-> and `set-repository-home` are installer-internal until `repository home
-> --init` and `repository set-home` ship (#1757 S8b): run them by hand only
-> under a documented recovery procedure. The genesis is permanent: once
+> and `set-repository-home` are installer-internal: use `./install.sh
+> repository home --init` and `./install.sh repository set-home`
+> (installation-modes.md §6.13), which hold the runtime, mark the cluster and
+> keep the local cache in step. Run them by hand only under a documented
+> recovery procedure. The genesis is permanent: once
 > recorded, every other genesis is refused `: chain-exists` for the life of
 > the database, and only a `repository set-home` moves the home. A built-in
 > evaluation repository (`OWNER/ai-sdlc-eval-*`) is refused at the genesis

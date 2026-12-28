@@ -218,6 +218,9 @@ def plan(adapter, park=False, timeout=repository_drain.DEFAULT_TIMEOUT_SECONDS, 
                       'part), so its unbind could not be recorded')
     source = rotation.repository(served)
     home = rotation.home_of(adapter, source)
+    # Not while a set-home holds the installation (#1757 S8b, N4).
+    import install_repository_home
+    install_repository_home.refuse_home_plan(adapter, resource={'metadata': {'annotations': live['annotations']}})
     if source == home and not end_home_work:
         raise Refused('The installation serves its home repository ' + home + ': disconnecting it ends the home '
                       'repository\'s work; confirm that with --end-home-work')
@@ -249,18 +252,19 @@ def phase_validate(adapter, intent, context):
     live = rotation.live_binding(adapter, uid)
     if live['policy'].get('repository') != source or rotation.text_digest(live['policyJSON']) != plan_['source']['policySHA256']:
         raise Refused('The installed authority policy changed since the plan')
-    recorded = rotation.recorded_home(adapter.state)
-    if recorded not in (None, plan_['home']):
+    import install_repository_home
+    resolved = install_repository_home.resolve(adapter)
+    if resolved.repository not in (None, plan_['home'].lower()):
         raise Refused('The recorded home repository changed since the plan')
     refuse_vulnerability_intake(adapter, source)
     if account_of(adapter, uid, source) != plan_['account']:
         raise Refused('The installed GitHub credentials changed since the plan')
     refuse_unless_bound(adapter, source, intake_config(adapter))
-    if recorded is None:
-        # As a rotation's validate does: from here on a rotation ran, so the
-        # home must be recorded (home_of, a later connect --restore).
-        rotation.write_state(Path(adapter.state) / rotation.HOME, {'version': rotation.HOME_VERSION,
-                                                                    'repository': plan_['home']})
+    # As a rotation's validate does: from here on a rotation ran, so the
+    # home must be recorded (home_of, a later connect --restore): the v1
+    # record while the database records no home, else only the v2 cache
+    # from its head (#1757 S8b, H5).
+    install_repository_home.require_home(adapter, plan_['home'])
     return {'policySHA256': plan_['source']['policySHA256']}
 
 
@@ -607,6 +611,9 @@ def execute(adapter, intent, context=None):
         print('repository disconnect: phase %d %s' % (PHASES.index(phase), phase), file=sys.stderr, flush=True)
         if rotation.cluster_uid(adapter) != intent['plan']['clusterUID']:
             raise Refused('Cluster identity changed since the plan')
+        # Every pass: not while a set-home holds the installation (#1757 S8b, N4).
+        import install_repository_home
+        install_repository_home.refuse_home_plan(adapter)
         state = binding_state(adapter)
         if phase in BOUND_PHASES and state == 'unbound':
             raise Refused('The installation was unbound since the plan (' + rotation.BINDING_STATE_ANNOTATION + '=unbound); '
