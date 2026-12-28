@@ -68,6 +68,17 @@ event names the stop (``"retryStop": "budget-exhausted-while-paced"``; the
 other names are in ``upstream_policy.RETRY_STOPS``). A caller that disconnects
 ends the wait at once and no further attempt is made.
 
+Paced 429 waits share the call's deadline with the answer (issue #1849). A
+paced call whose last attempt runs into the deadline after waits of at least
+``upstream_policy.paced_wait_material`` is answered like a final 429 too; its
+event keeps ``reason: deadline`` and names ``"retryStop":
+"deadline-after-pacing"``. Once the gateway has seen enough successful calls
+(``upstream_policy.AnswerLatency``), a paced retry whose budget left after the
+wait cannot hold the typical answer is not made: the call stops at once as
+``"retryStop": "answer-unfit-while-paced"``, answered the same way, instead of
+timing out on that attempt. Every forwarded call's event, ``ok``, ``failed``
+or ``abandoned``, carries the retry fields when the call retried or waited.
+
 Every upstream body is bounded by the upstream's request limit (issue #1015):
 the installation's optional ``AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES``,
 never above ``MAX_UPSTREAM_REQUEST_BYTES``. The adapter compacts earlier tool
@@ -108,9 +119,10 @@ from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, COMPLETION_STATUSES
                              TRANSIENT_RETRIES, TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
                              TRANSIENT_RETRY_MIN_SECONDS, TRANSIENT_RETRY_PAUSE_SECONDS,
                              TRANSIENT_RETRY_WINDOW_SECONDS, TRANSIENT_STATUSES, RESET_HINT_MAX_SECONDS,
-                             RETRY_AFTER_TOO_LONG, RETRY_STOPS, STOP_BUDGET, STOP_BUDGET_PACED, STOP_CANCELLED,
-                             STOP_RETRY_CAP, STOP_WINDOW, backoff_seconds, call_with_retries, failure_class, retry_pause, retry_window,
-                             transient, wait_for_retry)
+                             PACED_STOPS, RETRY_AFTER_TOO_LONG, RETRY_STOPS, STOP_ANSWER_UNFIT, STOP_BUDGET,
+                             STOP_BUDGET_PACED, STOP_CANCELLED, STOP_DEADLINE_PACED, STOP_RETRY_CAP, STOP_WINDOW,
+                             AnswerLatency, Attempts, backoff_seconds, call_with_retries, failure_class, retry_pause,
+                             retry_window, transient, wait_for_retry)
 
 ATTEMPTS = 5
 # Short randomized backoff: contention between gateways sharing one upstream
@@ -417,11 +429,17 @@ class GatewayHandler(Handler):
         # Set when the caller leaves: a wait between attempts ends at once and
         # no further attempt is made (issue #1816).
         cancelled = threading.Event()
+        # The call's live retry state: every event of the call, also one
+        # logged while a wait runs (abandoned), reads its retry fields here
+        # (issue #1849).
+        progress = Attempts()
 
         def abandoned():
             # Log first, then wake the wait: the woken handler's own
             # ``failed`` event is then always the one dropped.
-            event.emit(lambda: log_call("abandoned", started, seconds, reason="caller-disconnected", withheld=withheld))
+            event.emit(lambda: log_call("abandoned", started, seconds, reason="caller-disconnected", withheld=withheld,
+                                        **self._retried(list(progress.failures),
+                                                        progress.waited_until(time.monotonic()))))
             cancelled.set()
         finished = watch_caller(self.connection, abandoned)
         try:
@@ -432,12 +450,13 @@ class GatewayHandler(Handler):
                     lambda budget: self.server.adapter.complete(request, budget), seconds,
                     getattr(self.server.adapter, "honors_deadline", False), started=started,
                     window=self.server.retry_window, last_chance=TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
-                    paced=True, cancelled=cancelled, sleep=self.server.retry_sleep)
+                    paced=True, cancelled=cancelled, sleep=self.server.retry_sleep, attempts=progress,
+                    typical=self.server.answers.typical())
                 failures, waited = attempts.failures, attempts.waited
             except Exception as error:
-                spent = getattr(error, "attempts", None)
-                failures, waited = (spent.failures, spent.waited) if spent is not None else ([], 0.0)
-                stop = getattr(spent, "stop", None)
+                # The call's own Attempts, whatever the error carries (an
+                # error that refuses attributes still reports its retries).
+                failures, waited, stop = list(progress.failures), progress.waited, progress.stop
                 event.emit(lambda: log_call("failed", started, seconds, reason=failure_class(error),
                                             degenerate_retries=_retries(failures, error, "degenerate_retries"), withheld=withheld,
                                             rewrite_retries=_retries(failures, error, "rewrite_retries"),
@@ -445,9 +464,11 @@ class GatewayHandler(Handler):
                                             delete_retries=_retries(failures, error, "delete_retries"),
                                             upstream_status=_status(error), retry_stop=stop,
                                             **self._retried(failures, waited), **_sizes(failures, error)))
-                # A final 429, or a paced call whose budget ran out (whatever
-                # HTTP failure came last), is the provider's rate limit.
-                if rate_limited(error) or stop == STOP_BUDGET_PACED:
+                # A final 429, a paced call whose budget ran out (whatever
+                # HTTP failure came last), a deadline after material paced
+                # waits or a paced retry with no room for a typical answer
+                # (issue #1849) is the provider's rate limit.
+                if rate_limited(error) or stop in PACED_STOPS:
                     raise UpstreamRateLimited() from error
                 # A cut answer is named for the broker (issue #1846); its
                 # event above still reads failed/truncated.
@@ -466,6 +487,9 @@ class GatewayHandler(Handler):
                                         delete_passed=getattr(completion, "delete_passed", 0),
                                         upstream_status=getattr(completion, "upstream_status", None),
                                         **self._retried(failures, waited), **_sizes(failures, completion)))
+            # Only the answering attempt of a successful call is an answer
+            # latency (issue #1849): never a wait or a failed attempt.
+            self.server.answers.record(attempts.seconds)
             return completion.message
         finally:
             finished.set()
@@ -558,6 +582,9 @@ class GatewayServer(ThreadingMixIn, HTTPServer):
         # The wait between attempts of a forwarded call: None waits on the
         # call's cancellation event (issue #1816); tests inject a sleeper.
         self.retry_sleep = None
+        # The recent answer latencies of this gateway's successful calls
+        # (issue #1849), for the typical-answer floor of paced retries.
+        self.answers = AnswerLatency()
         self.profile = None
         # The last startup benchmark failure, for the termination message.
         self.benchmark_failure = None

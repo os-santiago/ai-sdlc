@@ -24,14 +24,20 @@ identically, whatever the installation mode (issues #1603, #1604):
   latency measurement never absorbs it. A caller that passes ``paced=True``
   (the gateway's real calls, issue #1816) keeps retrying a call the upstream
   is pacing (it answered 429) while the call's own budget lasts, not only its
-  retry window, and every refused retry names why (``RETRY_STOPS``).
+  retry window, and every refused retry names why (``RETRY_STOPS``). Such a
+  caller may also pass the typical answer latency it observed (``typical``,
+  ``AnswerLatency``; issue #1849): a paced retry is then refused, by name,
+  once the budget left cannot hold that answer, and a deadline that paced
+  waits made likely is named so (``PACED_STOPS``).
 
 Standard library only: the installer imports it from a repository checkout
 and the gateway image copies it beside the gateway.
 """
+import collections
 import os
 import random
 import re
+import threading
 import time
 
 # --- Endpoint path -----------------------------------------------------------
@@ -179,6 +185,17 @@ RESET_HINT_MAX_SECONDS = TRANSIENT_BACKOFF_SECONDS[-1]
 # #1650 last chance). An attempt that still had most of the budget timed out
 # on its own (a slow or hung model) and stays a ``deadline``.
 PACED_DEADLINE_SHARE = 0.5
+# A paced call's attempt that runs into the deadline with more than that
+# share left is still named by the pacing (issue #1849, ``STOP_DEADLINE_PACED``)
+# when the waits between its attempts took a material part of the budget: at
+# least PACED_WAIT_MATERIAL_SHARE of it and never under
+# TRANSIENT_RETRY_MIN_SECONDS (the policy's own "too little for a real turn").
+# Daily-release run 6 (#1849): 429 waits of 42-77 s per call on a 300 s
+# budget, then a 200 answer that ran out the rest; the slowest answer of an
+# earlier run on the same key class took 251.9 s, so waits of that size are
+# what pushes such an answer past the deadline. A wait under the threshold
+# (a 2 s first 429 wait) leaves a slow answer the model's own deadline.
+PACED_WAIT_MATERIAL_SHARE = 0.1
 # The slack a reset hint leaves below each bound it is clamped to, so a wait
 # that oversleeps a little never loses a retry, or a full retry, that the
 # plain wait would have kept (CodeRabbit on #1818).
@@ -201,7 +218,31 @@ STOP_BUDGET = "budget-exhausted"
 STOP_WINDOW = "window-exhausted"
 STOP_RETRY_CAP = "retry-cap"
 STOP_CANCELLED = "cancelled"
-RETRY_STOPS = (STOP_BUDGET_PACED, STOP_BUDGET, STOP_WINDOW, STOP_RETRY_CAP, STOP_CANCELLED)
+# Issue #1849. STOP_DEADLINE_PACED: a paced call whose last attempt ran into
+# the deadline after material paced waits (``paced_wait_material``); the
+# event keeps the attempt's own ``reason: deadline``. STOP_ANSWER_UNFIT: a
+# paced retry refused because the budget left after its wait is under the
+# typical answer latency (``answer_floor``), named at once instead of
+# timing out later.
+STOP_DEADLINE_PACED = "deadline-after-pacing"
+STOP_ANSWER_UNFIT = "answer-unfit-while-paced"
+RETRY_STOPS = (STOP_BUDGET_PACED, STOP_BUDGET, STOP_WINDOW, STOP_RETRY_CAP, STOP_CANCELLED, STOP_DEADLINE_PACED,
+               STOP_ANSWER_UNFIT)
+# The stops that name the provider's rate limit: the gateway answers them
+# like a final 429 (``upstream-rate-limited``).
+PACED_STOPS = (STOP_BUDGET_PACED, STOP_DEADLINE_PACED, STOP_ANSWER_UNFIT)
+
+# The typical answer latency (issue #1849): the lower median of the last
+# ANSWER_SAMPLES answering attempts of successful calls, once at least
+# ANSWER_SAMPLES_MIN are known. The median ignores the slow tail (a 251.9 s
+# answer among ~10 s ones), so the floor it sets refuses only a retry that
+# more answers than not would not fit; the lower one of an even count errs
+# toward retrying. It is never above PACED_DEADLINE_SHARE of the call's
+# budget (``answer_floor``): a paced attempt left under that share is named
+# by the pacing anyway (#1818), so the floor only names it sooner.
+ANSWER_SAMPLES = 16
+ANSWER_SAMPLES_MIN = 5
+ANSWER_SECONDS_MAX = 3600
 
 # Failure messages raised by the adapters, mapped to bounded log classes.
 # Anything else is logged as "other"; no message text or content is logged.
@@ -384,9 +425,48 @@ def reset_extension(error):
     return min(reset, RESET_HINT_MAX_SECONDS)
 
 
+def paced_wait_material(waited, seconds):
+    """Whether ``waited`` seconds of paced waits are a material part of a
+    call of ``seconds`` (``PACED_WAIT_MATERIAL_SHARE``, at least
+    ``TRANSIENT_RETRY_MIN_SECONDS``; inclusive)."""
+    return waited >= max(TRANSIENT_RETRY_MIN_SECONDS, PACED_WAIT_MATERIAL_SHARE * seconds)
+
+
+def answer_floor(typical, seconds):
+    """The least budget a paced retry must keep for its answer: ``typical``
+    (``AnswerLatency.typical``) capped at ``PACED_DEADLINE_SHARE`` of the
+    call's ``seconds``, or None without a usable typical latency."""
+    if type(typical) not in (int, float) or not 0 < typical <= ANSWER_SECONDS_MAX:
+        return None
+    return min(float(typical), PACED_DEADLINE_SHARE * seconds)
+
+
+class AnswerLatency:
+    """The recent answer latencies of one gateway's successful calls (issue
+    #1849): bounded (``ANSWER_SAMPLES``) and safe across handler threads."""
+
+    def __init__(self, size=ANSWER_SAMPLES):
+        self._lock = threading.Lock()
+        self._samples = collections.deque(maxlen=size)
+
+    def record(self, seconds):
+        """Keeps one answering attempt's duration; anything else is ignored."""
+        if type(seconds) in (int, float) and 0 < seconds <= ANSWER_SECONDS_MAX:
+            with self._lock:
+                self._samples.append(float(seconds))
+
+    def typical(self):
+        """The lower median of the samples, or None under ``ANSWER_SAMPLES_MIN``."""
+        with self._lock:
+            samples = sorted(self._samples)
+        if len(samples) < ANSWER_SAMPLES_MIN:
+            return None
+        return samples[(len(samples) - 1) // 2]
+
+
 def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
                    is_transient=transient, pause=retry_pause, attempts=None, window=None, last_chance=None,
-                   paced=False, cancelled=None, sleep=None):
+                   paced=False, cancelled=None, sleep=None, answer=None):
     """``(budget, waited)`` for retry number ``retry`` (0 for the first) of a
     transient failure, after a wait (``waited`` is the time it really took);
     the budget ends at ``deadline`` (a ``time.monotonic`` value) and is
@@ -422,7 +502,11 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     stops retrying. Every refusal to retry a transient failure of a caller
     that keeps to its deadline records its name in ``attempts.stop``
     (``RETRY_STOPS``); a caller that does not (``honors_deadline`` false) is
-    never retried and records none."""
+    never retried and records none.
+
+    With ``answer`` (``answer_floor``, issue #1849), a retry that the budget
+    bounds (a paced HTTP failure) must also leave that many seconds after its
+    wait; one refused only by it stops as ``STOP_ANSWER_UNFIT``."""
     if not honors_deadline or not is_transient(error):
         return None
     status = getattr(error, "upstream_status", None)
@@ -462,12 +546,19 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
         # The hint never turns what would be a full retry (at least
         # min_seconds left after the plain wait) into a last-chance one.
         return (left - min_seconds if left - plain >= min_seconds else room) - HINT_SLACK_SECONDS
+    # The typical answer's floor (issue #1849), only on a retry the budget
+    # bounds; never below the plain floor.
+    need = max(floor, answer) if by_budget and answer is not None else floor
     if by_budget and window > 0:
         # The hard ceiling: never wait into the margin the response needs.
-        wait = min(wait, room)
-        wait = max(wait, min(soft, soft_room(wait)))
+        plain = wait
+        wait = min(wait, left - need)
+        # A reset hint never lengthens a wait into the answer's floor either.
+        wait = max(wait, min(soft, soft_room(wait), left - need - HINT_SLACK_SECONDS))
         if wait < least:
-            return stop(budget_stop)
+            # Named by the answer floor only when the plain floor would
+            # have retried.
+            return stop(STOP_ANSWER_UNFIT if need > floor and min(plain, room) >= least else budget_stop)
     else:
         spent = attempts.waited if attempts is not None else 0.0
         wait = min(wait, window - spent)
@@ -499,6 +590,9 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     remaining = deadline - woke
     if remaining < floor:
         stop(budget_stop)
+        return None, max(0.0, woke - slept)
+    if remaining < need:
+        stop(STOP_ANSWER_UNFIT)
         return None, max(0.0, woke - slept)
     if remaining < min_seconds:
         attempts.last_chance = True
@@ -553,7 +647,7 @@ class Attempts:
 
 def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
                       is_transient=transient, pause=retry_pause, started=None, attempts=None, window=None,
-                      last_chance=None, paced=False, cancelled=None, sleep=None):
+                      last_chance=None, paced=False, cancelled=None, sleep=None, typical=None):
     """``call(budget)`` within ``seconds``, attempted again after each
     transient failure as ``wait_for_retry`` decides, while the retry
     ``window`` (default: the installation's ``retry_window``) lasts. Returns ``(result,
@@ -575,7 +669,14 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
 
     ``paced``, ``cancelled`` and ``sleep`` are ``wait_for_retry``'s (issue
     #1816): the gateway's real calls retry a paced upstream by their budget
-    and stop waiting when their caller leaves."""
+    and stop waiting when their caller leaves.
+
+    ``typical`` (issue #1849, the gateway's ``AnswerLatency.typical``) keeps
+    ``answer_floor`` of the budget for each paced retry's answer. A paced
+    call's last attempt that runs into the deadline after material paced
+    waits (``paced_wait_material``), and that the rules above did not name,
+    is raised as itself with ``attempts.stop`` ``STOP_DEADLINE_PACED``."""
+    answer = answer_floor(typical, seconds)
     deadline = (time.monotonic() if started is None else started) + seconds
     window = _configured_window() if window is None else window
     attempts, budget = attempts if attempts is not None else Attempts(), seconds
@@ -606,10 +707,18 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
                     pass
                 raise cause from error
             retry = wait_for_retry(error, attempts.retries, deadline, honors_deadline, min_seconds, is_transient,
-                                   pause, attempts, window, last_chance, paced, cancelled, sleep)
+                                   pause, attempts, window, last_chance, paced, cancelled, sleep, answer)
             if retry is not None:
                 budget, _ = retry
             if retry is None or budget is None:
+                if (attempts.failures and attempts.paced and failure_class(error) == "deadline"
+                        and getattr(attempts.failures[-1], "upstream_status", None) is not None
+                        and paced_wait_material(attempts.waited, seconds)):
+                    # Issue #1849: the waits, not the model alone, took the
+                    # time this answer needed. Only after an HTTP failure,
+                    # like the rule above: a connection failure is never a
+                    # rate limit (#1495).
+                    attempts.stop = STOP_DEADLINE_PACED
                 try:
                     error.attempts = attempts
                 except AttributeError:

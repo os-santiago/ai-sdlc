@@ -592,5 +592,177 @@ class PacedRetryPolicyTests(unittest.TestCase):
                                                          paced=True, sleep=self.sleep))
         self.assertEqual((attempts.stop, self.waits), (None, []))
 
+    # --- Issue #1849: deadline after material paced waits; typical answer floor ---
+
+    def deadline_after(self, *before):
+        """``call_with_retries`` on a 300 s paced call whose attempts raise
+        ``before`` and then a deadline that runs out the rest; the raised
+        error."""
+        steps = list(before)
+
+        def call(budget):
+            if steps:
+                self.now[0] += 0.5
+                raise steps.pop(0)
+            self.now[0] += budget
+            raise RuntimeError("completion deadline exceeded")
+        self.now[0], self.waits = 100.0, []
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep, window=60,
+                                              last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+        return failed.exception
+
+    def test_a_deadline_after_material_paced_waits_is_named_deadline_after_pacing(self):
+        """A 429 whose Retry-After makes the wait exactly the threshold
+        (max(30 s, 10 % of 300 s) = 30 s, inclusive), then an attempt that
+        runs out its 269.5 s: over half the budget, so #1818's rule does not
+        claim it, but the waits are material. The deadline is raised as
+        itself and named; one second less of waiting leaves it unnamed."""
+        raised = self.deadline_after(self.busy(after=30))
+        self.assertEqual(self.waits, [30])
+        self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop),
+                         ("deadline", upstream_policy.STOP_DEADLINE_PACED))
+        self.assertEqual((raised.attempts.retries, raised.attempts.waited), (1, 30))
+        raised = self.deadline_after(self.busy(after=29))
+        self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop), ("deadline", None))
+        # Waits spread over several 429s count together: 2+5+10+20 = 37 s.
+        raised = self.deadline_after(*[self.busy()] * 4)
+        self.assertEqual((self.waits, raised.attempts.stop), ([2, 5, 10, 20], upstream_policy.STOP_DEADLINE_PACED))
+
+    def test_no_pacing_or_a_connection_failure_last_never_names_the_deadline(self):
+        # Unpaced 502s with the same waits: the model's own deadline.
+        raised = self.deadline_after(self.busy(502, after=30))
+        self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop), ("deadline", None))
+        # A 429, then a connection failure right before the deadline (#1495).
+        raised = self.deadline_after(self.busy(after=30), upstream_policy_failure())
+        self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop), ("deadline", None))
+        # Without paced=True (benchmark, installer probe): never named.
+        steps = [self.busy(after=30)]
+
+        def call(budget):
+            if steps:
+                raise steps.pop(0)
+            self.now[0] += budget
+            raise RuntimeError("completion deadline exceeded")
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 300, sleep=self.sleep, window=60)
+        self.assertIsNone(failed.exception.attempts.stop)
+
+    def test_only_a_deadline_is_named_after_material_waits(self):
+        """A truncated or refused last answer after the same waits keeps its
+        own class and no paced stop."""
+        for last in (RuntimeError("truncated completion"), RuntimeError("invalid completion")):
+            steps = [self.busy(after=30), last]
+
+            def call(budget):
+                self.now[0] += 0.5
+                raise steps.pop(0)
+            with self.assertRaises(RuntimeError) as failed:
+                upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep, window=60)
+            self.assertIs(failed.exception, last)
+            self.assertIsNone(failed.exception.attempts.stop)
+
+    def test_paced_wait_material_bounds(self):
+        material = upstream_policy.paced_wait_material
+        self.assertEqual([material(29.9, 300), material(30, 300), material(59.9, 600), material(60, 600),
+                          material(29.9, 45), material(30, 45)], [False, True, False, True, False, True])
+
+    def test_the_typical_answer_is_a_bounded_lower_median(self):
+        latency = upstream_policy.AnswerLatency()
+        for value in (10, 40, 20, 30):
+            latency.record(value)
+        self.assertIsNone(latency.typical())  # under ANSWER_SAMPLES_MIN
+        latency.record(50)
+        self.assertEqual(latency.typical(), 30)
+        latency.record(60)
+        self.assertEqual(latency.typical(), 30)  # the lower of 30 and 40
+        for value in (0, -1, True, 3601, "9", None, float("nan")):
+            latency.record(value)
+        self.assertEqual(latency.typical(), 30)
+        # Only the last ANSWER_SAMPLES are kept.
+        for _ in range(upstream_policy.ANSWER_SAMPLES):
+            latency.record(200)
+        self.assertEqual(latency.typical(), 200)
+        floor = upstream_policy.answer_floor
+        self.assertEqual([floor(None, 300), floor(0, 300), floor(True, 300), floor(100, 300), floor(200, 300),
+                          floor(100.5, 300)], [None, None, None, 100.0, 150.0, 100.5])
+
+    def test_a_paced_retry_with_no_room_for_a_typical_answer_stops_named(self):
+        """With a typical answer of 80 s, a 429 at 100 s left is retried
+        while the wait leaves at least 80 s; at 81 s left the 1 s least wait
+        does not fit, and the stop names the answer floor (the plain 30 s
+        floor would have retried). Where the plain floor refuses too, the
+        stop stays budget-exhausted-while-paced."""
+        def wait(left, error, answer=80, window=60):
+            self.now[0], self.waits = 100.0, []
+            attempts = upstream_policy.Attempts()
+            result = upstream_policy.wait_for_retry(error, 0, self.now[0] + left, attempts=attempts, window=window,
+                                                    paced=True, sleep=self.sleep, answer=answer)
+            return result, attempts.stop
+        result, stop = wait(100, self.busy())
+        self.assertEqual((result, stop, self.waits), ((98, 2), None, [2]))
+        # The wait is clamped to keep the answer floor (1 s least fits).
+        result, stop = wait(81.5, self.busy())
+        self.assertEqual((result, stop, self.waits), ((80, 1.5), None, [1.5]))
+        result, stop = wait(80.5, self.busy())
+        self.assertEqual((result, stop, self.waits), (None, upstream_policy.STOP_ANSWER_UNFIT, []))
+        result, stop = wait(30.5, self.busy())
+        self.assertEqual((result, stop), (None, upstream_policy.STOP_BUDGET_PACED))
+        # Without a typical answer: the plain floor, as before.
+        result, stop = wait(80.5, self.busy(), answer=None)
+        self.assertEqual((result, stop, self.waits), ((78.5, 2), None, [2]))
+        # An unpaced failure (connection, or a 502 before any 429) keeps the
+        # window and ignores the answer floor.
+        result, stop = wait(80.5, upstream_policy_failure())
+        self.assertEqual((result, stop), ((78.5, 2), None))
+        result, stop = wait(80.5, self.busy(502))
+        self.assertEqual((result, stop), ((78.5, 2), None))
+
+    def test_a_reset_hint_never_waits_into_the_answer_floor(self):
+        error = self.busy()
+        error.reset_after = 30
+        self.now[0], self.waits = 100.0, []
+        attempts = upstream_policy.Attempts()
+        result = upstream_policy.wait_for_retry(error, 0, self.now[0] + 100, attempts=attempts, window=60, paced=True,
+                                                sleep=self.sleep, answer=80)
+        # 100 s left, 80 s kept, less the 1 s hint slack.
+        self.assertEqual((self.waits, result, attempts.stop), ([19], (81, 19), None))
+
+    def test_an_oversleep_into_the_answer_floor_stops_named(self):
+        self.now[0], self.waits = 100.0, []
+        attempts = upstream_policy.Attempts()
+        result = upstream_policy.wait_for_retry(self.busy(), 0, self.now[0] + 100, attempts=attempts, window=60,
+                                                paced=True, sleep=lambda s: self.sleep(s + 30), answer=80)
+        self.assertEqual((result, attempts.stop), ((None, 32), upstream_policy.STOP_ANSWER_UNFIT))
+
+    def test_call_with_retries_caps_the_typical_answer_at_half_the_budget(self):
+        """A typical answer of 500 s on a 300 s call keeps 150 s: a 429 at
+        140 s is retried (2 s wait, 158 s left), one at 150 s is not."""
+        for cost, retried in ((140, True), (150, False)):
+            self.now[0], self.waits = 100.0, []
+            steps = [(cost, self.busy())]
+
+            def call(budget):
+                if steps:
+                    spent, error = steps.pop(0)
+                    self.now[0] += spent
+                    raise error
+                return "ok"
+            if retried:
+                result, attempts = upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep, window=60,
+                                                                     typical=500)
+                self.assertEqual((result, self.waits), ("ok", [2]))
+            else:
+                with self.assertRaises(RuntimeError) as failed:
+                    upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep, window=60, typical=500)
+                self.assertEqual((failed.exception.attempts.stop, self.waits), (upstream_policy.STOP_ANSWER_UNFIT, []))
+
+
+def upstream_policy_failure():
+    """A connection-level failure: no HTTP status."""
+    return RuntimeError("completion backend failed")
+
+
+
 if __name__ == "__main__":
     unittest.main()
