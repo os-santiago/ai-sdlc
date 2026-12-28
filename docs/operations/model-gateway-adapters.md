@@ -921,8 +921,15 @@ one attempt may wait for the upstream's **response headers**:
   stall has no HTTP status, so it never marks a call paced and never names
   a rate limit.
 - **Once per call.** The attempt after a stall is never capped. It keeps the
-  whole rest of the budget, so a model that hangs on every attempt is
-  waited for exactly as before.
+  whole rest of the budget. A model that hangs on every attempt therefore
+  costs one cap and one wait (45 s plus about 2 s on a hosted reviewer)
+  before its second attempt is waited for to the deadline, as every
+  attempt was before.
+- **A received status always wins.** When the headers arrive in the same
+  instant as the cap fires, an HTTP error status (for example a `502`) is
+  reported as that status, and a `202` is refused as an incomplete `202`
+  answer (never retried, like any accepted `202` without events, #1830).
+  Only a `200` whose body the cap already cut is retried as a stall.
 - **Same request.** An attempt with no headers has produced no answer.
   Chat Completions are stateless on the provider side, and the adapters
   never run tools, so posting the same body again is the same as the
@@ -931,7 +938,9 @@ one attempt may wait for the upstream's **response headers**:
 An abandoned attempt counts in `"retried"`. When it was the first failed
 attempt, `"retriedReason"` is `stall`. The event also carries `"stalled": 1`
 and the cap that applied (`"stallCapSeconds"`) on every outcome: `ok`,
-`failed` and `abandoned`. The startup benchmark event carries
+`failed` and `abandoned`, also when the stalled attempt is the call's
+last failure (its retry was refused, for example because the caller left).
+The startup benchmark event carries
 `"stallCap": "derived"` on a gateway with the cap.
 
 ```json

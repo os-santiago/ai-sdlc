@@ -914,6 +914,40 @@ class StallCapPolicyTests(unittest.TestCase):
         self.assertIsNone(admitted())
         self.assertIsNone(upstream_policy.stall_admitted(45, 100.0, 400.0, None, 60))
 
+    def test_a_stall_counts_toward_the_one_per_call_bound_wherever_it_is(self):
+        """Audit N7: a stall, then a fast backend failure, then an attempt
+        that must not be capped again although the last failure is no stall."""
+        caps = []
+
+        def call(budget, stall):
+            cap = stall(self.now[0])
+            caps.append(cap)
+            if len(caps) == 1:
+                self.now[0] += cap
+                raise self.stalled(cap)
+            if len(caps) == 2:
+                self.now[0] += 0.5
+                raise RuntimeError("completion backend failed")
+            return "ok"
+        result, attempts = upstream_policy.call_with_retries(call, 300, paced=True, window=60, sleep=self.sleep,
+                                                             stall_cap=45)
+        self.assertEqual(result, "ok")
+        self.assertEqual(caps, [45, None, None])
+        self.assertEqual([upstream_policy.failure_class(f) for f in attempts.failures], ["stall", "backend"])
+
+    def test_admission_counts_the_waits_already_spent_in_the_window(self):
+        """Audit N9: the retry window left is the window minus the waits
+        already spent; with 59.5 s of a 60 s window spent the shortest pause
+        no longer fits, and with 50 s spent the longest wait is cut to 10 s."""
+        attempts = upstream_policy.Attempts()
+        attempts.failures = [RuntimeError("completion backend failed")] * 2
+        attempts.waited = 59.5
+        self.assertIsNone(upstream_policy.stall_admitted(45, 100.0, 400.0, attempts, 60))
+        attempts.waited = 50
+        # 10 x 1.25 = 12.5 s would need 88.5 s; cut to the 10 s left, 86 s.
+        self.assertEqual(upstream_policy.stall_admitted(45, 100.0, 186.0, attempts, 60), 45)
+        self.assertIsNone(upstream_policy.stall_admitted(45, 100.0, 185.9, attempts, 60))
+
     def test_a_stall_is_a_transient_failure_named_stall_and_never_paced(self):
         error = self.stalled(45)
         self.assertEqual(upstream_policy.failure_class(error), "stall")

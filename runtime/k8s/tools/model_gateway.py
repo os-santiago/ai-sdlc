@@ -491,7 +491,7 @@ class GatewayHandler(Handler):
                                             copy_retries=_retries(failures, error, "copy_retries"),
                                             delete_retries=_retries(failures, error, "delete_retries"),
                                             upstream_status=_status(error), retry_stop=stop,
-                                            **self._retried(failures, waited), **_sizes(failures, error)))
+                                            **self._retried(failures, waited, error), **_sizes(failures, error)))
                 # A final 429, a paced call whose budget ran out (whatever
                 # HTTP failure came last) or a deadline its paced waits
                 # caused (issue #1849) is the provider's rate limit.
@@ -540,17 +540,20 @@ class GatewayHandler(Handler):
         return stall_cap(profile, size)
 
     @staticmethod
-    def _retried(failures, waited):
+    def _retried(failures, waited, last=None):
         """The transient retry fields of one call's event: how many retries,
         the seconds waited between attempts (also a last wait whose retry the
         remaining budget then refused), the first failed attempt's class
         and upstream status, and an attempt the stall cap abandoned (issue
-        #1857) with its cap."""
+        #1857) with its cap, among ``failures`` or as the call's ``last``
+        error (a stall whose retry was refused)."""
+        stalls = [failure for failure in list(failures) + ([last] if last is not None else [])
+                  if failure_class(failure) == "stall"]
         if not failures:
-            return {"retry_wait": waited} if waited > 0 else {}
-        fields = {"retries": len(failures), "retry_wait": waited, "retried_reason": failure_class(failures[0]),
-                  "retried_status": getattr(failures[0], "upstream_status", None)}
-        stalls = [failure for failure in failures if failure_class(failure) == "stall"]
+            fields = {"retry_wait": waited} if waited > 0 else {}
+        else:
+            fields = {"retries": len(failures), "retry_wait": waited, "retried_reason": failure_class(failures[0]),
+                      "retried_status": getattr(failures[0], "upstream_status", None)}
         if stalls:
             fields["stalled"], fields["stall_cap_seconds"] = len(stalls), getattr(stalls[0], "stall_seconds", None)
         return fields

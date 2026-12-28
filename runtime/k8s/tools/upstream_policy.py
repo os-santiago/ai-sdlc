@@ -252,8 +252,8 @@ PACED_STOPS = (STOP_BUDGET_PACED, STOP_DEADLINE_PACED)
 # An attempt is capped only when the retry after it is certain to be
 # admitted with at least TRANSIENT_RETRY_MIN_SECONDS (``stall_admitted``),
 # and at most STALL_RETRIES times per call: a call's last attempt keeps its
-# whole budget, and a model that hangs on every attempt is waited for as
-# before.
+# whole budget, and a model that hangs on every attempt costs one cap and
+# one wait more than before, then is waited for to the deadline.
 STALL_FLOOR_SECONDS = 45
 STALL_SAFETY = 3
 STALL_BYTES_PER_TOKEN = 2

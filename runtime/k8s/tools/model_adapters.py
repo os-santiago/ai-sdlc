@@ -1505,6 +1505,13 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None, sta
     try:
         with opener.open(call, timeout=seconds) as response:
             if not deadline.headers():
+                # The cap fired as the headers arrived. A 202 may be an
+                # asynchronous job: never posted again (#1830), so it is
+                # refused like an accepted 202 without events.
+                if response.status == ACCEPTED_STATUS:
+                    if seen is not None:
+                        seen.upstream_status = response.status
+                    raise RuntimeError("upstream status: incomplete 202 answer")
                 raise _stall_error(stall)
             if type(response.status) is not int or response.status not in COMPLETION_STATUSES:
                 refused = RuntimeError("upstream status")

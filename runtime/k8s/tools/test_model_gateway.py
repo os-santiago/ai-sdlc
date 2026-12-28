@@ -1,8 +1,10 @@
 """Model adapters, startup benchmark and gateway keep one loopback contract."""
 import contextlib
+import http.client
 import io
 import json
 import os
+import socket
 import tempfile
 import time
 import threading
@@ -2789,6 +2791,74 @@ class StallCapAdapterTests(StallCase):
             adapter.complete(REQUEST, 20)
         self.assertFalse(adapter.streams_reliably)
 
+    def fire_stall_as_headers_arrive(self):
+        """A deterministic race (audit N18, LOW-1): the stall cap fires right
+        after the response headers were parsed and before the adapter
+        disarms it. The patches are undone at cleanup."""
+        made = []
+
+        class Recorded(adapters._Deadline):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made.append(self)
+        begin = http.client.HTTPResponse.begin
+
+        def racing(response):
+            begin(response)
+            made[-1].fire_stall()
+        for patcher in (unittest.mock.patch.object(adapters, "_Deadline", Recorded),
+                        unittest.mock.patch.object(http.client.HTTPResponse, "begin", racing)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return made
+
+    def test_an_http_status_that_arrives_as_the_cap_fires_is_reported_as_that_status(self):
+        made = self.fire_stall_as_headers_arrive()
+        StallUpstream.script = [("hang", 0, 502)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertTrue(made[-1].stalled.is_set())  # the race really happened
+        self.assertEqual((model_gateway.failure_class(failed.exception), getattr(failed.exception, "upstream_status", None)),
+                         ("backend", 502))
+
+    def test_a_202_that_arrives_as_the_cap_fires_is_never_retried_as_a_stall(self):
+        """LOW-1: a 202 may be an asynchronous job (#1830): refused as an
+        incomplete 202, not transient; a 200 in the same race is a stall."""
+        made = self.fire_stall_as_headers_arrive()
+
+        class Accepted(StallUpstream):
+            def send_response(self, code, message=None):
+                super().send_response(202, message)
+        self.server.RequestHandlerClass = Accepted
+        StallUpstream.script = [("stream", 0, answer_stream(), 0)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertTrue(made[-1].stalled.is_set())
+        self.assertEqual((model_gateway.failure_class(failed.exception), getattr(failed.exception, "answered_status", None)),
+                         ("upstream-status", 202))
+        self.assertFalse(upstream_policy.transient(failed.exception))
+        self.server.RequestHandlerClass = StallUpstream
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "stall")
+
+    def test_a_socket_connected_after_the_cap_fired_is_closed(self):
+        """Audit N3: a connection that completes after the cap fired is shut
+        down as soon as it is tracked."""
+        deadline = adapters._Deadline(10, 5)
+        self.addCleanup(deadline.cancel)
+        deadline.fire_stall()
+        ours, peer = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(peer.close)
+        peer.settimeout(1)
+        deadline.track(ours)
+        try:
+            data = peer.recv(1)
+        except TimeoutError:
+            self.fail("the socket tracked after the stall stayed open")
+        self.assertEqual(data, b"")
+
     def test_the_headers_and_the_stall_timer_decide_once(self):
         deadline = adapters._Deadline(10, 5)
         self.assertTrue(deadline.headers())
@@ -2876,7 +2946,7 @@ class StallCapGatewayTests(StallCase):
         url = self.gateway(streams=2)
         StallUpstream.script = [("hang", 2), ("stream", 0, answer_stream(), 0)]
         status, _, events = self.post(url)
-        self.assertEqual((status, events[0]["retriedReason"], events[0]["retriedStatus"]), (200, "backend", 502))
+        self.assertEqual((status, events[0].get("retriedReason"), events[0].get("retriedStatus")), (200, "backend", 502))
 
     def test_no_cap_when_the_budget_cannot_hold_a_full_retry_after_it(self):
         """1 s cap + 2.5 s longest wait + 30 s + 1 s = 34.5 s: a 35 s call is
@@ -2884,7 +2954,7 @@ class StallCapGatewayTests(StallCase):
         url = self.gateway()
         StallUpstream.script = [("hang", 2), ("stream", 0, answer_stream(), 0)]
         status, _, events = self.post(url, "33")
-        self.assertEqual((status, events[0]["retriedReason"], events[0]["retriedStatus"]), (200, "backend", 502))
+        self.assertEqual((status, events[0].get("retriedReason"), events[0].get("retriedStatus")), (200, "backend", 502))
         StallUpstream.seen = []
         status, _, events = self.post(url, "35")
         self.assertEqual((status, events[0]["retriedReason"], events[0].get("stalled")), (200, "stall", 1))
@@ -2915,6 +2985,33 @@ class StallCapGatewayTests(StallCase):
                           for e in events], [("abandoned", 1, "stall", 1, 1)])
         self.assertEqual(len(StallUpstream.seen), 1)
 
+    def test_a_stall_after_another_failure_is_still_named_on_the_event(self):
+        """Audit N14: the stall is not the first failure (a fast 502 came
+        first), and the event still names it with its cap."""
+        url = self.gateway()
+        StallUpstream.script = [("hang", 0, 502), ("hang", 4), ("stream", 0, answer_stream(), 0)]
+        status, _, events = self.post(url)
+        self.assertEqual(status, 200)
+        self.assertEqual({key: events[0].get(key) for key in ("retried", "retriedReason", "retriedStatus", "stalled",
+                                                               "stallCapSeconds")},
+                         {"retried": 2, "retriedReason": "backend", "retriedStatus": 502, "stalled": 1,
+                          "stallCapSeconds": 1})
+
+    def test_a_stall_whose_retry_is_refused_is_named_on_the_failed_event(self):
+        """LOW-2: the stall is the call's last error (its retry window is
+        spent before the wait), and the failed event still names it."""
+        url = self.gateway()
+        self.server_under_test.retry_window = 0.5
+        StallUpstream.script = [("hang", 4)]
+        with unittest.mock.patch.object(upstream_policy, "stall_admitted",
+                                        lambda cap, *args, **kwargs: cap):
+            status, _, events = self.post(url)
+        self.assertEqual(status, 502)
+        self.assertEqual({key: events[0].get(key) for key in ("outcome", "reason", "retried", "retryStop", "stalled",
+                                                               "stallCapSeconds")},
+                         {"outcome": "failed", "reason": "stall", "retried": None, "retryStop": "window-exhausted",
+                          "stalled": 1, "stallCapSeconds": 1})
+
     def test_a_failed_call_after_a_stall_still_names_it(self):
         url = self.gateway()
         # The retry is refused by the upstream (400: never retried).
@@ -2932,7 +3029,8 @@ class StallCapConfigurationTests(unittest.TestCase):
         self.assertFalse(model_gateway.stall_cap_enabled({}))
         self.assertFalse(model_gateway.stall_cap_enabled({model_gateway.STALL_CAP_ENV: ""}))
         self.assertTrue(model_gateway.stall_cap_enabled({model_gateway.STALL_CAP_ENV: "derived"}))
-        for bad in ("45", "true", "Derived", "derived ", "0"):
+        # Whitespace is no value: refused like any other text, never "off".
+        for bad in ("45", "true", "Derived", "derived ", "0", " ", "\t", "\n"):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError) as refused:
                 model_gateway.stall_cap_enabled({model_gateway.STALL_CAP_ENV: bad})
             self.assertEqual(str(refused.exception), "model stall cap invalid")
@@ -2943,7 +3041,12 @@ class StallCapConfigurationTests(unittest.TestCase):
         fields = model_gateway.GatewayHandler._retried([stall], 2.0)
         self.assertEqual((fields["retried_reason"], fields["stalled"], fields["stall_cap_seconds"]), ("stall", 1, 45))
         self.assertNotIn("stalled", model_gateway.GatewayHandler._retried([backend_failure(502)], 2.0))
-        for stalled, cap, shown in ((1, 45, True), (0, 45, False), (2, 45, False), (1, None, False), (1, 0, False),
+        # Not the first failure (audit N14), or the call's last error (LOW-2).
+        fields = model_gateway.GatewayHandler._retried([backend_failure(429), stall], 2.0)
+        self.assertEqual((fields["retried_reason"], fields["stalled"], fields["stall_cap_seconds"]), ("backend", 1, 45))
+        fields = model_gateway.GatewayHandler._retried([], 0.0, stall)
+        self.assertEqual((fields.get("retries"), fields["stalled"], fields["stall_cap_seconds"]), (None, 1, 45))
+        for stalled, cap, shown in ((1, 45, True), (1, 1, True), (1, 3600, True), (0, 45, False), (2, 45, False), (1, None, False), (1, 0, False),
                                     (1, 3601, False), (1, 45.5, False), (True, 45, False)):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
