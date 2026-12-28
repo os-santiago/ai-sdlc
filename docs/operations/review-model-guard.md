@@ -386,11 +386,18 @@ never the answer:
 | `forced-request` | The forced verdict request could not be built |
 | `observation-encoding` | The accepted answer's observation could not be encoded |
 
-Only the `verdict-*` rules and `fenced-verdict-tool-final` are format
-refusals, so only they can be [re-asked](#format-re-ask-opt-in). When a
-re-ask was sent, the reason names the rule that refused the re-asked answer.
-A last turn without a verdict is not one of these stops: it stops as
-`review-budget-exhausted` ([step budget](#step-budget-forced-verdict)).
+The format refusals are the six verdict format rules (`verdict-length`,
+`verdict-control-character`, `verdict-fence`, `verdict-marker-count`,
+`verdict-html` and `verdict-last-line`) and `fenced-verdict-tool-final`.
+Only they can be [re-asked](#format-re-ask-opt-in), together with a
+well-formed tool proposal on the last turn; `verdict-on-first-turn` and every
+other rule are never re-asked. When a re-ask was sent, the reason names the
+rule that refused the re-asked answer. A well-formed tool proposal on the
+last turn that is not re-asked is not one of these stops: it stops as
+`review-budget-exhausted` ([step budget](#step-budget-forced-verdict)). Text
+without a valid verdict on the last turn (or on the forced verdict turn)
+breaks a verdict format rule, so without a re-ask it stops as that
+`response-policy-verdict-*` reason.
 
 The verifier's stop line keeps its stage and adds the rules:
 `independent review stopped safely: model-response-policy refusal=tool-arguments`,

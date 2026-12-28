@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -192,16 +193,15 @@ func TestStopFeedbackReportsTerminalRequestChangesReviews(t *testing.T) {
 
 // Issue #1650: a review that stopped without a verdict is a terminal stop
 // (one review run per verified candidate) that the release manager reports
-// as review-stopped once it settled: uncertain, expired, at its step budget,
-// at its model provider (migration 0093) or at a model answer the response
-// policy refused (migration 0109, issue #1856), whose model call stop the
+// as review-stopped once it settled: uncertain, expired, at its step budget
+// or at its model provider (migration 0093), whose model call stop the
 // outcome read returns so the comment can name the provider. A withdrawn
 // authority, an unsettled stop and one whose cleanup is pending are not
 // reported.
 func TestStopFeedbackReportsReviewsStoppedWithoutAVerdict(t *testing.T) {
 	f := newStopFixture(t)
 	ctx := context.Background()
-	for issue := 60; issue <= 88; issue++ {
+	for issue := 60; issue <= 68; issue++ {
 		f.issue(issue, 1, true)
 	}
 	reviewed := func(issue int, reason, cleanup string, minutes float64) string {
@@ -211,14 +211,16 @@ func TestStopFeedbackReportsReviewsStoppedWithoutAVerdict(t *testing.T) {
 		return item
 	}
 	stopped := map[string]string{}
-	for i, reason := range ReviewStoppedReasons {
+	for i, reason := range ReviewStoppedReasons[:7] {
 		stopped[reason] = reviewed(60+i, reason, "complete", 10)
 	}
-	if len(ReviewStoppedReasons) != 27 {
+	// The response-policy stops (issue #1856) follow the first seven;
+	// TestStopFeedbackReportsResponsePolicyReviewStops covers them.
+	if len(ReviewStoppedReasons) != 27 || !slices.Equal(ReviewStoppedReasons[7:], ReviewResponsePolicyReasons) {
 		t.Fatal("review stopped reasons", ReviewStoppedReasons)
 	}
-	unsettled := reviewed(87, "model-provider-rate-limited", "complete", 1)
-	pending := reviewed(88, "model-provider", "pending", 10)
+	unsettled := reviewed(67, "model-provider-rate-limited", "complete", 1)
+	pending := reviewed(68, "model-provider", "pending", 10)
 	cs := f.candidates()
 	for reason, item := range stopped {
 		got, ok := candidateFor(cs, item)
@@ -262,6 +264,48 @@ func TestStopFeedbackReportsReviewsStoppedWithoutAVerdict(t *testing.T) {
 		_, err := f.admin.Pool.Exec(`UPDATE review_runs SET reason=$1 WHERE work_item_uuid=$2`, reason, stopped["uncertain"])
 		if (err == nil) != ok {
 			t.Error("reason", reason, err)
+		}
+	}
+}
+
+// Issue #1856: a review stopped at a model answer the response policy
+// refused (response-policy-<rule>, migration 0109) is reported as
+// review-stopped once it settled, with no model call stop to name, like
+// uncertain. One stopped review takes each reason in turn, so the fixture
+// stays two work items (the shared test database's recovery reads are
+// bounded batches).
+func TestStopFeedbackReportsResponsePolicyReviewStops(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	for issue := 60; issue <= 61; issue++ {
+		f.issue(issue, 1, true)
+	}
+	reviewed := func(issue int, reason string, minutes float64) string {
+		item := f.workItem(issue, "running")
+		candidate := f.execution(item, 1, "candidate-captured", 0, minutes+20)
+		f.review(item, candidate, reason, "complete", minutes)
+		return item
+	}
+	item := reviewed(60, ReviewResponsePolicyReasons[0], 10)
+	unsettled := reviewed(61, ReviewResponsePolicyReasons[0], 1)
+	for _, reason := range ReviewResponsePolicyReasons {
+		for _, stopped := range []string{item, unsettled} {
+			if _, err := f.admin.Pool.Exec(`UPDATE review_runs SET reason=$1 WHERE work_item_uuid=$2`, reason, stopped); err != nil {
+				t.Fatal(reason, err)
+			}
+		}
+		cs := f.candidates()
+		got, ok := candidateFor(cs, item)
+		if !ok || got.Stage != StopStageReview || got.ReviewReason != reason {
+			t.Fatalf("%s: %+v %v", reason, got, ok)
+		}
+		fb := StopFeedback{Repository: got.Repository, IssueNumber: got.IssueNumber, WorkItem: got.WorkItem, Attempt: got.Attempt,
+			IntakeGeneration: got.IntakeGeneration, Stage: StopStageReview, Stop: ReviewStoppedStop, StoppedAt: got.StoppedAt}
+		if out, err := f.sender.ReadStopFeedbackOutcome(ctx, fb); err != nil || out != (StopFeedbackOutcome{}) {
+			t.Fatal(reason, "outcome", out, err)
+		}
+		if _, ok := candidateFor(cs, unsettled); ok {
+			t.Error(reason, "unsettled stop reported")
 		}
 	}
 }
