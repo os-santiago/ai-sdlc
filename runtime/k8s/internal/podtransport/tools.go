@@ -26,7 +26,7 @@ func (s *Session) ReadToolRequest(ctx context.Context) (modelmailbox.Envelope, e
 	if err := s.requestWorkerActive(ctx); err != nil {
 		return modelmailbox.Envelope{}, readFailure("before-observation", err)
 	}
-	started := time.Now()
+	started := readNow()
 	raw, code, err := s.exchangeFixed(ctx, helperOperation{
 		command:     []string{"/model-mailbox", "read-tool", "--attempt", s.identity.Attempt, "--pod-uid", s.identity.PodUID},
 		outputLimit: toolReadOutputLimit, frames: 4096, timeout: 15 * time.Second,

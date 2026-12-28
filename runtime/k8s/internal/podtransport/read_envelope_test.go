@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,11 +22,11 @@ import (
 // clock behind the controller's would.
 func readPrinted(t *testing.T, tool bool, raw func(attempt, pod string) []byte) error {
 	t.Helper()
-	return readPrintedAfter(t, tool, 0, raw)
+	return readPrintedWhile(t, tool, func() {}, raw)
 }
 
-// readPrintedAfter is readPrinted whose helper answers only after delay.
-func readPrintedAfter(t *testing.T, tool bool, delay time.Duration, raw func(attempt, pod string) []byte) error {
+// readPrintedWhile is readPrinted whose helper runs during before answering.
+func readPrintedWhile(t *testing.T, tool bool, during func(), raw func(attempt, pod string) []byte) error {
 	t.Helper()
 	binding, pod, reply := bindingFixture(t)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -38,7 +39,7 @@ func readPrintedAfter(t *testing.T, tool bool, delay time.Duration, raw func(att
 			return
 		}
 		defer conn.Close()
-		time.Sleep(delay)
+		during()
 		_ = conn.WriteMessage(websocket.BinaryMessage, append([]byte{protocol.StreamStdOut}, raw(reply.Attempt, reply.PodUID)...))
 		_ = conn.WriteMessage(websocket.BinaryMessage, append([]byte{protocol.StreamErr}, `{"status":"Success"}`...))
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
@@ -140,11 +141,19 @@ func TestExpiredReadKeepsBoundedTiming(t *testing.T) {
 	}
 }
 
-// The read time covers the whole exchange: a helper that answers after 400 ms
-// is timed from before the exchange, never from after it, so a window that
-// ended during the read is not mistaken for a pod clock behind.
+// The read time covers the whole exchange: the read clock is advanced 400 ms
+// while the helper runs, so a read timed from before the exchange sees it and
+// one timed from after it would not, which would mistake a window that ended
+// during the read for a pod clock behind. No real-clock wait.
 func TestExpiredReadTimesTheWholeExchange(t *testing.T) {
-	err := readPrintedAfter(t, false, 400*time.Millisecond, printed(func(e *modelmailbox.Envelope) { e.ExpiresAt = time.Now().UnixMilli() }))
+	var elapsed atomic.Int64
+	base := time.Now()
+	previous := readNow
+	readNow = func() time.Time { return base.Add(time.Duration(elapsed.Load())) }
+	t.Cleanup(func() { readNow = previous })
+	expires := base.Add(-time.Second).UnixMilli()
+	err := readPrintedWhile(t, false, func() { elapsed.Add(int64(400 * time.Millisecond)) },
+		printed(func(e *modelmailbox.Envelope) { e.ExpiresAt = expires }))
 	var expiry interface {
 		ExpiryObservation() (passed, read time.Duration, ok bool)
 	}
@@ -152,7 +161,7 @@ func TestExpiredReadTimesTheWholeExchange(t *testing.T) {
 		t.Fatalf("no expiry observation: %v", err)
 	}
 	passed, read, ok := expiry.ExpiryObservation()
-	if !ok || read < 400*time.Millisecond || passed > read {
+	if !ok || read != 400*time.Millisecond || passed < 1400*time.Millisecond || passed > 1401*time.Millisecond {
 		t.Fatalf("passed %s read %s ok %v: the read must cover the exchange", passed, read, ok)
 	}
 }

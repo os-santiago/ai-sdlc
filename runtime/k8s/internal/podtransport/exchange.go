@@ -295,7 +295,7 @@ func (s *Session) ReadRequest(ctx context.Context) (modelmailbox.Envelope, error
 	if err := s.requestWorkerActive(ctx); err != nil {
 		return modelmailbox.Envelope{}, readFailure("before-observation", err)
 	}
-	readStarted := time.Now()
+	readStarted := readNow()
 	raw, code, err := s.readExchange(ctx)
 	if err != nil {
 		return modelmailbox.Envelope{}, readFailure(transportStep(err), err)
@@ -493,11 +493,15 @@ func envelopeFailure(err error, e modelmailbox.Envelope, started time.Time) erro
 		failure.step += "-" + rule
 	}
 	if rule == modelmailbox.RuleExpired {
-		now := time.Now()
+		now := readNow()
 		failure.expiry = &expiryObservation{passed: now.Sub(time.UnixMilli(e.ExpiresAt)), read: now.Sub(started)}
 	}
 	return failure
 }
+
+// readNow is the clock that times an expired read (ExpiryObservation);
+// tests replace it. Validation itself always uses the real clock.
+var readNow = time.Now
 
 // expiryObservation times an expired envelope on the controller's clock:
 // passed is how long before the refusal its window ended, read how long the
