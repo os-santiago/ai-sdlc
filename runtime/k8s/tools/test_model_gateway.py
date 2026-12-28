@@ -1636,13 +1636,21 @@ class TransientRetryTests(unittest.TestCase):
             raise self.answered_deadline()
         self.adapter.complete = complete
 
-    def test_a_deadline_after_material_paced_waits_is_named_rate_limited(self):
+    def seed(self, seconds, count=5):
+        """``count`` successful answers of ``seconds`` in the gateway's
+        recent-answer history."""
+        for _ in range(count):
+            self.server.answers.record(seconds)
+
+    def test_a_deadline_the_paced_waits_caused_is_named_rate_limited(self):
         """Issue #1849, daily-release run 6: 429s paced for 67 s of a 300 s
         call, then a 200 answer that runs out the remaining 230.5 s (over
-        half the budget, so #1818's rule does not claim it). The call is
-        answered like a final 429 (the broker then stops as
-        model-provider-rate-limited), and its failed event keeps the
-        attempt's own reason and status beside every retry field."""
+        half the budget, so #1818's rule does not claim it). Recent answers
+        took up to 280 s: one would not fit 230.5 s but would with the 67 s
+        given back. The call is answered like a final 429 (the broker then
+        stops as model-provider-rate-limited), and its failed event keeps
+        the attempt's own reason and status beside every retry field."""
+        self.seed(280)
         self.script_to_deadline(*[self.busy(1)] * 5)
         status, header, event = self.post_with_headers("300")
         self.assertEqual((status, header), (502, [model_gateway.RATE_LIMITED_FAILURE]))
@@ -1652,9 +1660,9 @@ class TransientRetryTests(unittest.TestCase):
                          {"outcome": "failed", "reason": "deadline", "upstreamStatus": 200, "retried": 5,
                           "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 67,
                           "retryStop": model_gateway.STOP_DEADLINE_PACED})
-        # At exactly the threshold (30 s of 300 s) still named; one second
-        # under it, the model's own deadline: no header, yet the failed
-        # event still reports the retry fields.
+        # At exactly the material threshold (30 s of 300 s) still named; one
+        # second under it, the model's own deadline: no header, yet the
+        # failed event still reports the retry fields.
         self.attempts.clear()
         self.sleep.reset_mock()
         self.script_to_deadline(self.busy(30))
@@ -1668,9 +1676,27 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual((event["retried"], event["retriedStatus"], event["retryWaitSeconds"]), (1, 429, 29))
         self.assertNotIn("retryStop", event)
 
+    def test_a_hung_model_after_a_paced_storm_stays_model_provider(self):
+        """Audit P2 on #1851, the twin: the same 67 s storm, but recent
+        answers took at most 20 s, so an attempt on 230.5 s that times out
+        is the model's own (hung), answered without the rate-limit header
+        (model-provider / deadline). With no history at all, the same."""
+        for history in (20, None):
+            self.attempts.clear()
+            self.sleep.reset_mock()
+            self.server.answers = model_gateway.AnswerLatency()
+            if history is not None:
+                self.seed(history)
+            self.script_to_deadline(*[self.busy(1)] * 5)
+            status, header, event = self.post_with_headers("300")
+            self.assertEqual((status, header, event["reason"], event["retried"], event["retryWaitSeconds"]),
+                             (502, None, "deadline", 5, 67), history)
+            self.assertNotIn("retryStop", event)
+
     def test_a_deadline_after_unpaced_or_connection_failures_is_not_named(self):
         """#1495: the same waits after unpaced 502s, or a connection failure
         right before the deadline, stay the model provider's deadline."""
+        self.seed(280)
         for before in ((backend_failure(502),) * 4, (self.busy(30), backend_failure())):
             self.attempts.clear()
             self.sleep.reset_mock()
@@ -1681,6 +1707,7 @@ class TransientRetryTests(unittest.TestCase):
             self.assertNotIn("retryStop", event)
 
     def test_a_truncated_answer_after_material_paced_waits_stays_truncated(self):
+        self.seed(280)
         self.advance_on_sleep()
         self.script((0.5, self.busy(30)), (5, RuntimeError("truncated completion")))
         status, header, event = self.post_with_headers("300")
@@ -1688,56 +1715,39 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual((event["retried"], event["retryWaitSeconds"]), (1, 30))
         self.assertNotIn("retryStop", event)
 
-    def test_a_paced_retry_with_no_room_for_a_typical_answer_stops_at_once(self):
-        """Issue #1849: after five successful calls answering in 100 s, a
-        429 at 150 s of a 250 s call leaves 100 s, all of it the typical
-        answer's floor: the retry is not made, and the call is answered at
-        once like a final 429 instead of timing out 100 s later. Failed
-        calls never feed the history, and the same 429 with no history is
-        retried."""
+    def test_the_history_takes_answering_attempts_only_and_never_refuses_a_retry(self):
+        """Audit P1 on #1851: with a history of 100 s answers, a 429 at
+        150 s of a 250 s call is still retried, and the 5 s answer after it
+        succeeds. Failed calls never feed the history; the answering
+        attempt's 5 s does, not the 157 s of the whole call."""
         self.advance_on_sleep()
         for _ in range(5):
             self.script((0.5, self.busy(1)), (150, RuntimeError("completion deadline exceeded")))
             self.post_with_headers()
-        self.assertIsNone(self.server.answers.typical())
-        self.sleep.reset_mock()
-        self.script((150, self.busy(1)), (5, None))
-        status, header, _ = self.post_with_headers()
-        self.assertEqual((status, self.waits()), (200, [2]))
-        # The answering attempt's 5 s, not the 157 s of the whole call.
-        self.assertEqual(list(self.server.answers._samples), [5.0])
-        self.assertIsNone(self.server.answers.typical())  # 1 sample of 5
-        for _ in range(4):
-            self.script((100, None))
-            self.post_with_headers()
-        # The answering attempt only: 5 s, then four of 100 s.
-        self.assertEqual(self.server.answers.typical(), 100)
+        self.assertEqual(list(self.server.answers._samples), [])
+        self.seed(100, 4)
         self.sleep.reset_mock()
         self.attempts.clear()
         self.script((150, self.busy(1)), (5, None))
         status, header, event = self.post_with_headers()
-        self.assertEqual((status, header), (502, [model_gateway.RATE_LIMITED_FAILURE]))
-        self.assertEqual((len(self.attempts), self.waits()), (1, []))
-        self.assertEqual((event["reason"], event["upstreamStatus"], event["retryStop"]),
-                         ("backend", 429, model_gateway.STOP_ANSWER_UNFIT))
-        # An unpaced 502 at the same point keeps the window and is retried.
-        self.sleep.reset_mock()
-        self.script((150, backend_failure(502)), (5, None))
-        status, _, _ = self.post_with_headers()
-        self.assertEqual((status, self.waits()), (200, [2]))
+        self.assertEqual((status, header, self.waits(), len(self.attempts)), (200, None, [2], 2))
+        self.assertEqual((event["outcome"], event["retried"]), ("ok", 1))
+        self.assertEqual(list(self.server.answers._samples), [100.0] * 4 + [5.0])
 
-    def test_an_abandoned_call_reports_the_retries_it_spent(self):
-        """Issue #1849: a call the broker gives up on during a paced wait is
-        logged ``abandoned`` with its retries so far, so a 429 storm reads
-        as such there too."""
+    def abandon_during_wait(self, *steps, advance=0):
+        """Posts a call scripted with ``steps`` whose caller leaves during
+        the first wait of at least 50 s; the clock moves ``advance`` seconds
+        into that wait before the caller leaves. The events."""
         import contextlib, io
+
         def sleeper(seconds):
             if seconds < 50:
                 self.now[0] += seconds
             else:
+                self.now[0] += advance
                 threading.Event().wait(1.5)  # the caller leaves meanwhile
         self.server.retry_sleep = sleeper
-        self.script((0, self.busy(1)), (0, self.busy(100)), (0, None))
+        self.script(*steps)
         out = io.StringIO()
         request = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(REQUEST).encode(),
                                          headers={"Authorization": "Bearer " + TOKEN, model_gateway.CALL_SECONDS_HEADER: "250"})
@@ -1746,11 +1756,35 @@ class TransientRetryTests(unittest.TestCase):
                 urllib.request.urlopen(request, timeout=0.5)
             self.assertTrue(self.server.model_slot.acquire(timeout=10), "the wait was not cancelled")
             self.server.model_slot.release()
-        events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+        return [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+
+    def test_an_abandoned_call_reports_the_retries_it_spent(self):
+        """Issue #1849: a call the broker gives up on during a paced wait is
+        logged ``abandoned`` with its retries, counting the one it was
+        waiting for (audit LOW on #1851: also during the first wait), and
+        the waits so far including the one in progress (audit M26)."""
+        events = self.abandon_during_wait((0, self.busy(1)), (0, self.busy(100)), (0, None), advance=7)
         self.assertEqual([(e["outcome"], e.get("retried"), e.get("retriedReason"), e.get("retriedStatus"),
                            e.get("retryWaitSeconds")) for e in events],
-                         [("abandoned", 1, "backend", 429, 2)])
+                         [("abandoned", 2, "backend", 429, 9)])
         self.assertEqual(len(self.attempts), 2)
+        self.attempts.clear()
+        events = self.abandon_during_wait((0, self.busy(100)), (0, None))
+        self.assertEqual([(e["outcome"], e.get("retried"), e.get("retriedStatus")) for e in events],
+                         [("abandoned", 1, 429)])
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_an_error_that_refuses_attributes_still_reports_its_retries(self):
+        """Audit M27 on #1851: the failed event reads the call's own
+        Attempts, not an attribute on the error."""
+        class Frozen(RuntimeError):
+            def __setattr__(self, name, value):
+                raise AttributeError(name)
+        self.advance_on_sleep()
+        self.script((0, self.busy(1)), (5, Frozen("invalid completion")))
+        status, header, event = self.post_with_headers()
+        self.assertEqual((status, event["outcome"], event["reason"], event["retried"], event["retriedStatus"],
+                          event["retryWaitSeconds"]), (502, "failed", "invalid", 1, 429, 2))
 
     def test_a_call_abandoned_before_its_answer_never_feeds_the_history(self):
         """CodeRabbit on #1851: the caller leaves, then the upstream answers.
@@ -1916,9 +1950,8 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual([e.get("retryStop") for e in events], [None, None, model_gateway.STOP_CANCELLED])
         self.assertEqual(set(model_gateway.RETRY_STOPS), {"budget-exhausted-while-paced", "budget-exhausted",
                                                          "window-exhausted", "retry-cap", "cancelled",
-                                                         "deadline-after-pacing", "answer-unfit-while-paced"})
-        self.assertEqual(set(model_gateway.PACED_STOPS), {"budget-exhausted-while-paced", "deadline-after-pacing",
-                                                         "answer-unfit-while-paced"})
+                                                         "deadline-after-pacing"})
+        self.assertEqual(set(model_gateway.PACED_STOPS), {"budget-exhausted-while-paced", "deadline-after-pacing"})
 
     def test_the_installation_retry_window_bounds_the_waits(self):
         self.advance_on_sleep()
