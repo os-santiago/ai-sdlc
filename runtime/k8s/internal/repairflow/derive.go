@@ -142,7 +142,7 @@ func Effect(load Loader) delivery.Effect {
 		child := original
 		child.Attempt = 2
 		child.Repair = &c.Reference
-		child.ExpiresAt = execution.RepairExpiry(time.Now(), in.Runtime.Profile.MaxSeconds, execution.StartSecondsFor(c.Repository, in.Policy.ProjectSHA256))
+		child.ExpiresAt = execution.RepairExpiry(time.Now(), in.Runtime.Profile.MaxSeconds, execution.StartSecondsFor(c.Repository, in.Policy.ProjectSHA256), execution.VerificationSecondsFor(c.Repository, in.Policy.ProjectSHA256))
 		allowance.ExpiresAt = time.UnixMilli(child.ExpiresAt)
 		payload, _ := json.Marshal(child)
 		if e = store.InsertRepairReservation(ctx, tx, c.WorkItemID, c.Reference.ParentReviewID, original.ID(), parent.Record.AllocationID, child.ID(), store.NewID(), authority.Digest(raw), payload, allowance); e != nil {

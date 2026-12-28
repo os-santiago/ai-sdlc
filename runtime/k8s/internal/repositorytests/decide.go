@@ -114,11 +114,19 @@ const (
 	VerificationOutOfMemory = project.VerificationOutOfMemory
 )
 
+// VerificationWindow is the reason of a verification stopped because the
+// signed command's window ended while its runs were going (issue #1852). No
+// decision reaches it: the verifier names the stop with it. It is an
+// infrastructure outcome like VerificationTimeout: no refusal, failure
+// record or repair.
+const VerificationWindow = project.VerificationWindow
+
 // InfrastructureReason reports whether a non-pass decision reason is an
 // infrastructure outcome rather than a refusal of the candidate: the
 // verifier then stops safely without recording a refusal.
 func InfrastructureReason(reason string) bool {
-	return reason == CandidateDependenciesUnavailable || reason == VerificationTimeout || reason == VerificationOutOfMemory
+	return reason == CandidateDependenciesUnavailable || reason == VerificationTimeout || reason == VerificationOutOfMemory ||
+		reason == VerificationWindow
 }
 
 // DependencyMaintenance is the reason of a decision that passed by the

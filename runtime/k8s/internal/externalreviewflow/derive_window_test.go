@@ -21,7 +21,7 @@ func TestChildExpiry(t *testing.T) {
 	plain := tools
 	plain.Tools = nil
 	spec := &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"m"}}}}
-	full := execution.RepairExpiry(now, 900, 0)
+	full := execution.RepairExpiry(now, 900, 0, 0)
 	at := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
 	// The claim's 260 s overhead (readiness, launcher start and the capture
 	// margin) plus 420 s for one 240 s run and the 180 s reserve.
@@ -44,7 +44,7 @@ func TestChildExpiry(t *testing.T) {
 		{"no repository tools short", tools, nil, at(time.Second), at(time.Second), true},
 		{"no repository tools ended", tools, nil, at(0), 0, false},
 	} {
-		got, ok := childExpiry(now, c.deadline, c.profile, c.tools, 0)
+		got, ok := childExpiry(now, c.deadline, c.profile, c.tools, 0, 0)
 		if got != c.want || ok != c.ok {
 			t.Fatal(c.name, got, ok, c.want, c.ok)
 		}

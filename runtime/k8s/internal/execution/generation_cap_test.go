@@ -29,7 +29,7 @@ func TestRepairChildWindowAtTheGenerationMaximum(t *testing.T) {
 		if lifetime >= MaxRepairWindow || lifetime >= time.Hour {
 			t.Fatal("child window cut or beyond the verifier bound", start, lifetime)
 		}
-		expires := RepairExpiry(now, executor.MaxGenerationSeconds, start)
+		expires := RepairExpiry(now, executor.MaxGenerationSeconds, start, 0)
 		if time.UnixMilli(expires).Sub(now) != lifetime {
 			t.Fatal("child window", start)
 		}

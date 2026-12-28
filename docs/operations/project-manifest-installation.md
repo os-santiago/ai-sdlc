@@ -551,6 +551,14 @@ start and completion times) before relying on the margin. A run the
 runner's timeout kills stops the verification as `verification-timeout`, an
 infrastructure stop that spends no repair
 ([verification repair](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
+The whole budget has to fit the verification's window. Since issue #1852
+the execution command's window adds the candidate run pod's deadline (600 s
+of pulls, import wait and margin, plus `repeat` x `timeoutSeconds`, the
+longest service readiness and the analysis) to the generation lifetime. The
+window is capped at 55 minutes, and the verification command lasts at most
+30 minutes. `timeoutSeconds` 600 with `repeat` 2 (1,800 s) fits at the
+default generation budget. A larger budget, such as `repeat` 3, cannot be
+guaranteed: its runs stop as `verification-window` when the window ends.
 Under Kata the packaged application of an `@QuarkusIntegrationTest` can
 take longer to report its start than Quarkus waits by default
 (`quarkus.test.wait-time`, 60 seconds). The test then errors with

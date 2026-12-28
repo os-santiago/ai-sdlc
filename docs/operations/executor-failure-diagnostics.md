@@ -1597,6 +1597,22 @@ limit, check the change before raising it
 ([killed runs](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
 A container the runtime itself OOM-killed (the runner too) is the
 different `tests-observe-container tests:oom-killed` stop above.
+`verification-window` (issue #1852) means the runs were still going when
+the signed verification command's window was about to end: the verifier
+stops them 60 seconds before the command's expiry, so the stop record
+names the cause while the request is still live. It is not the manifest's
+run budget, which is `runs-deadline`. Since #1852 the orchestrator adds the
+verification budget, the candidate run pod's deadline (600 s of pulls,
+import wait and margin, plus the longest service readiness, `repeat` x
+`timeoutSeconds` and the analysis, at most 1,800 s), to the execution
+command's window, which is capped at 55 minutes. The verification command
+gets what is left of that window at the hand-off, at most 30 minutes. The
+stop therefore means the generation and hand-off used more of the window
+than the budget assumes, or the budget is larger than the 30-minute
+verification command lifetime (for example `timeoutSeconds` 600 with
+`repeat` 3). Lower `timeoutSeconds` or `repeat`, or retry. The stop is not
+a refusal and is not repaired. Before #1852 the same stop read
+`runs-context`, which still names a verifier shutdown during the runs.
 `already-satisfied` (issue #1100) means the candidate changed only test
 files and its new tests already pass on the base code: the requested
 behaviour appears to exist already. No diagnostic lines follow (every run

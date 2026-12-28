@@ -108,6 +108,51 @@ func (e DecisionError) Infrastructure() bool { return repositorytests.Infrastruc
 // The operator log names the outcome without the "refused-" prefix.
 func (e DecisionError) AlreadySatisfied() bool { return e.Reason == repositorytests.AlreadySatisfied }
 
+// verificationWindowStage names the stop of runs that were still going when
+// the signed verification command's window was about to end (issue #1852):
+// the window, not the manifest's run budget (runs-deadline), bounded them.
+const verificationWindowStage = repositorytests.VerificationWindow
+
+// verificationWindowStopMargin is the time the runs keep before the
+// command's expiry: the deferred stop first removes the pods (bounded at
+// 30 s) and then records the stop (3 s), and a stop record names its
+// decision only while the request is live (expires_at), so the margin covers
+// both, one poll tick and the clock difference between the verifier and the
+// database.
+const verificationWindowStopMargin = 60 * time.Second
+
+// windowStop is the verification-window stop: an infrastructure outcome
+// (DecisionError.Infrastructure), so the deferred stop records it as
+// uncertain with its decision, never as a refusal, a failure record or a
+// repair.
+func windowStop() error { return DecisionError{Reason: repositorytests.VerificationWindow} }
+
+// runsBound is the stop, with its stage, of the runs' wait at now, or none:
+// runs-deadline once the longest run pod's deadline (the manifest's run
+// budget) has passed, else verification-window from the window's end on
+// (the command's expiry less verificationWindowStopMargin).
+func runsBound(now, deadline, window time.Time) (string, error) {
+	switch {
+	case now.After(deadline):
+		return "runs-deadline", ControllerError{"runs-deadline"}
+	case !now.Before(window):
+		return verificationWindowStage, windowStop()
+	}
+	return "", nil
+}
+
+// runsContextStop names the end of the runs' wait on its context: ctx is the
+// run-phase context, bounded by the command's expiry, and parent the
+// caller's. When ctx's own deadline ended it and the caller had not, the
+// window bounded the runs (verification-window); a caller's cancellation or
+// deadline (a shutdown) stays runs-context.
+func runsContextStop(parent, ctx context.Context) (string, error) {
+	if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return verificationWindowStage, windowStop()
+	}
+	return "runs-context", ControllerError{"runs-context"}
+}
+
 // SecretRefusal is the reason of a candidate that adds a credential.
 const SecretRefusal = "candidate-secret"
 
@@ -515,6 +560,10 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		// candidate-import-transfer-timeout). The stop itself is unchanged,
 		// and the stage is kept for a failed cleanup's diagnostic.
 		imported, finished := map[string]bool{}, map[string]bool{}
+		// The runs stop verificationWindowStopMargin before the command's
+		// expiry, named verification-window (issue #1852), so the stop
+		// record that names it is written while the request is still live.
+		window := time.UnixMilli(c.ExpiresAt).Add(-verificationWindowStopMargin)
 		// noWaitUntilImported is the fence limit for this loop: until every
 		// run is imported, a fence never waits for fresh evidence (it stops at
 		// once, as before), because a ready runner waits only
@@ -527,9 +576,9 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			return time.Time{}
 		}
 		for len(finished) < len(testRuns) {
-			if time.Now().After(deadline) {
-				stage = "runs-deadline"
-				return proof, ControllerError{stage}
+			if next, e := runsBound(time.Now(), deadline, window); e != nil {
+				stage = next
+				return proof, e
 			}
 			if renewBy(noWaitUntilImported()) != nil {
 				stage = "runs-renew"
@@ -582,8 +631,9 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 			select {
 			case <-ctx.Done():
-				stage = "runs-context"
-				return proof, ControllerError{stage}
+				next, e := runsContextStop(parent, ctx)
+				stage = next
+				return proof, e
 			case <-time.After(time.Second):
 			}
 		}
