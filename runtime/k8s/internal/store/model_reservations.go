@@ -461,6 +461,23 @@ func (db *DB) FinishModelCall(ctx context.Context, r ModelCallRef, status int, r
 	return d, nil
 }
 
+// CountModelResponses counts one allocation's calls completed with exactly
+// this response digest (any later state keeps the count: a completed call is
+// never reopened). The broker counts a generation's truncated turns with it
+// (modelmailbox.TruncatedTurnDigest, issue #1846), from the durable ledger
+// rather than its own memory, so a controller restart never resets the
+// count. It reads only bounded metadata, never a response.
+func (db *DB) CountModelResponses(ctx context.Context, allocation, responseSHA256 string) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if !modelUUID.MatchString(allocation) || !modelDigest.MatchString(responseSHA256) {
+		return 0, errModelPolicy
+	}
+	var n int
+	err := db.Pool.QueryRowContext(ctx, `SELECT count(*) FROM model_calls WHERE allocation_id=$1 AND response_sha256=$2`, allocation, responseSHA256).Scan(&n)
+	return n, err
+}
+
 // StopModelCall is the explicit uncertain-outcome/recovery path. It never
 // refunds reservations. A terminal call is never reopened by recovery.
 func (db *DB) StopModelCall(ctx context.Context, r ModelCallRef) (ModelDecision, error) {
