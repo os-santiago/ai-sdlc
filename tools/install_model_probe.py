@@ -508,7 +508,19 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
     the upstream's sanitized message), streaming-unsupported,
     tool-calls-unsupported, parameter-unsupported, timeout,
     connection-refused, name-resolution, tls, connection-failed or
-    invalid-response. Never raises for an upstream failure."""
+    invalid-response. As in the gateway, an answer is accepted only with a status
+    in upstream_policy.COMPLETION_STATUSES (200, or 202 from providers that
+    answer a complete completion with it; issue #1829) and any other status
+    is http-status, refused from its status line before any body is read;
+    httpStatus reports the real one. A buffered 202 answer must also name a
+    final finish_reason and be an assistant message (FIRST_FINISHED_202 on
+    the first request, SHAPE_FINISHED_202 on the second), and a 202 stream
+    must name a final finish_reason other than length and hold one
+    assistant choice per event (_read_stream), else it is
+    invalid-response.
+    A reachable result's httpStatus is the second request's (the one shaped
+    like the gateway's calls); the first request's status is checked by the
+    same rule but not reported. Never raises for an upstream failure."""
     headers = {'Content-Type': 'application/json'}
     if credential:
         headers['Authorization'] = 'Bearer ' + credential
@@ -523,6 +535,9 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
         return max(clock() - started - spent.waited, 0.0)
 
     def read(response):
+        # The status first: a body is read only under an accepted status.
+        if response.status not in upstream_policy.COMPLETION_STATUSES:
+            return response.status, b''
         return response.status, response.read(BODY_LIMIT + 1)
     try:
         status, body = _exchange(opener, request, upstream, deadline, read, spent)
@@ -532,7 +547,7 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
         return _result('unavailable', _connection_class(error), measured(), **spent.fields())
     except Exception:  # never let the worker thread die into a false timeout
         return _result('unavailable', 'invalid-response', measured(), **spent.fields())
-    if status != 200:
+    if status not in upstream_policy.COMPLETION_STATUSES:
         return _result('unavailable', 'http-status', measured(), httpStatus=status, **spent.fields())
     try:
         answer = json.loads(body[:BODY_LIMIT])
@@ -540,6 +555,9 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
         answer = None
     if not isinstance(answer, dict) or not isinstance(answer.get('choices'), list) or not answer['choices']:
         return _result('unavailable', 'invalid-response', measured(), httpStatus=status, **spent.fields())
+    if status == upstream_policy.ACCEPTED_STATUS and not _finished(answer['choices'][0], FIRST_FINISHED_202):
+        return _result('unavailable', 'invalid-response', measured(), httpStatus=status,
+                       message=UNFINISHED_202, **spent.fields())
     # Reachable: the second request is the gateway's first benchmark call, in
     # the window the first request left (#1306).
     return _shape(upstream, headers, credential, deadline, opener, measured, spent)
@@ -548,10 +566,10 @@ def _probe(upstream, credential, limit, opener, clock, spent=None):
 def _shape(upstream, headers, credential, deadline, opener, measured, spent):
     """The probe's second request: the benchmark's tool call streamed
     (shape_request), read inside the window the reachability request left
-    (until deadline). A non-SSE 200 is read as bounded JSON, the same
+    (until deadline). A non-SSE 200 or 202 is read as bounded JSON, the same
     fallback the gateway applies (model_adapters._read_completion). Same
     result contract as _probe: a refusal is classified by _refusal like the
-    first request's, and a 200 whose first proposed tool call is not
+    first request's, and a 200 or 202 whose first proposed tool call is not
     read_file (as the benchmark requires) is tool-calls-unsupported."""
     request = urllib.request.Request(upstream['url'],
                                      data=json.dumps(shape_request(upstream['model'],
@@ -560,10 +578,21 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
                                      method='POST', headers=headers)
 
     def read(response):
+        # The status first: a body is read only under an accepted status.
+        if response.status not in upstream_policy.COMPLETION_STATUSES:
+            return response.status, None, None
         media = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
         if media == 'text/event-stream':
-            return (response.status,) + _read_stream(response, credential)
-        return (response.status,) + _json_answer(response.read(BODY_LIMIT + 1))
+            accepted = response.status == upstream_policy.ACCEPTED_STATUS
+            names, problem, finish = _read_stream(response, credential, accepted)
+            # As the gateway reads a stream: a final reason, never a
+            # truncation (the benchmark's tool call is not truncated).
+            if (accepted and problem is None
+                    and (not isinstance(finish, str) or finish == 'length')):
+                problem = 'the 202 stream named no final finish_reason'
+            return response.status, names, problem
+        return (response.status,) + _json_answer(response.read(BODY_LIMIT + 1),
+                                                 response.status == upstream_policy.ACCEPTED_STATUS)
     try:
         status, names, problem = _exchange(opener, request, upstream, max(deadline, time.monotonic() + 1), read,
                                            spent)
@@ -574,7 +603,7 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
     except Exception:  # never let the worker thread die into a false timeout
         return _result('unavailable', 'invalid-response', measured(), **spent.fields())
     elapsed = measured()
-    if status != 200:
+    if status not in upstream_policy.COMPLETION_STATUSES:
         return _result('unavailable', 'http-status', elapsed, httpStatus=status, **spent.fields())
     if problem is not None:
         return _result('unavailable', 'invalid-response', elapsed, httpStatus=status, message=problem,
@@ -588,8 +617,33 @@ def _shape(upstream, headers, credential, deadline, opener, measured, spent):
     return _result('reachable', None, elapsed, httpStatus=status, **spent.fields())
 
 
-def _json_answer(body):
-    """A 200 answer that is not SSE, parsed the way the gateway reads a server
+# A buffered 202 answer must be an assistant message with a final reason,
+# as in the gateway (upstream_policy.FINISHED_202_OPENAI). The first request
+# is the benchmark's latency probe, which asks for one token and which the
+# gateway runs with truncation allowed, so "length" passes there; the
+# second is the benchmark's tool call, which the gateway runs without it.
+FIRST_FINISHED_202 = upstream_policy.FINISHED_202_OPENAI | {'length'}
+SHAPE_FINISHED_202 = upstream_policy.FINISHED_202_OPENAI
+UNFINISHED_202 = 'the 202 answer was not a finished assistant message (role, finish_reason)'
+
+
+def _finished(choice, final):
+    """Whether a buffered 202 answer's first choice is an assistant
+    message (its role absent or "assistant", as the adapter reads it) whose
+    finish_reason is in ``final``."""
+    if not isinstance(choice, dict):
+        return False
+    message = choice.get('message')
+    if not isinstance(message, dict) or message.get('role', 'assistant') != 'assistant':
+        return False
+    reason = choice.get('finish_reason')
+    # Only a string can be a reason: a list or object must not reach the
+    # set lookup, where it would raise and kill the probe's worker.
+    return isinstance(reason, str) and reason in final
+
+
+def _json_answer(body, accepted=False):
+    """A 200 or 202 answer that is not SSE, parsed the way the gateway reads a server
     that ignored ``stream`` (model_adapters._read_completion): (names,
     problem) where names is {0: the name of the first tool call
     choices[0].message proposed} and problem a fixed line when the body is not
@@ -601,6 +655,8 @@ def _json_answer(body):
     choices = answer.get('choices') if isinstance(answer, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None, 'the answer was not a Chat Completions JSON object'
+    if accepted and not _finished(choices[0], SHAPE_FINISHED_202):
+        return None, UNFINISHED_202
     calls = (choices[0].get('message') or {}).get('tool_calls')
     names = {}
     if isinstance(calls, list) and calls and isinstance(calls[0], dict):
@@ -610,19 +666,44 @@ def _json_answer(body):
     return names, None
 
 
-def _read_stream(response, credential):
+SHAPE_202_STREAM = 'the 202 stream was not one assistant choice (role, index) as the gateway reads it'
+
+
+def _one_assistant_choice(choices):
+    """Whether one stream event's choices are as the gateway accepts them:
+    a list of at most one choice, index 0 (or absent), whose delta is an
+    object without a role other than "assistant" (or null). An empty list
+    (a usage-only event) passes."""
+    if not isinstance(choices, list) or len(choices) > 1:
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict) or choice.get('index', 0) != 0:
+            return False
+        delta = choice.get('delta') or {}
+        if not isinstance(delta, dict) or delta.get('role', 'assistant') not in ('assistant', None):
+            return False
+    return True
+
+
+def _read_stream(response, credential, accepted=False):
     """One bounded SSE answer read to ``data: [DONE]`` or close:
-    (names, problem). names maps each streamed tool-call index to the name its
+    (names, problem, finish). finish is the last non-null finish_reason a
+    choice named (None when none did). names maps each streamed tool-call index to the name its
     deltas assembled; problem is the sanitized message of an in-stream error
     event, or a fixed line when an event is not a completion chunk or the
     stream passed STREAM_LIMIT, else None. As SSE defines and the gateway
     reads it (_Stream.line/dispatch), an event's ``data:`` lines accumulate
-    until a blank line dispatches them."""
+    until a blank line dispatches them. When ``accepted`` (a 202 answer),
+    each event must also hold at most one choice, index 0, whose delta is an
+    assistant one (role absent, null or "assistant"), as the gateway reads
+    every chunk (_Stream.chunk); else problem is SHAPE_202_STREAM. A 200
+    stream keeps the earlier, lenient reading."""
     names, problem, buffer, total, done, data = {}, None, b'', 0, False, []
+    finish = None
 
     def dispatch():
         """The accumulated data: lines of one event, joined with a line feed."""
-        nonlocal problem, done
+        nonlocal problem, done, finish
         if not data:
             return
         payload = b'\n'.join(data)
@@ -643,9 +724,13 @@ def _read_stream(response, credential):
             problem = problem or upstream_message(payload, credential)
             return
         choices = event.get('choices') or []
+        if accepted and not _one_assistant_choice(choices):
+            problem = problem or SHAPE_202_STREAM
         if not isinstance(choices, list):
             return
         for choice in choices:
+            if isinstance(choice, dict) and choice.get('finish_reason') is not None:
+                finish = choice['finish_reason']
             calls = (choice.get('delta') or {}).get('tool_calls') if isinstance(choice, dict) else None
             for call in calls or []:
                 if not isinstance(call, dict):
@@ -686,7 +771,7 @@ def _read_stream(response, credential):
         if buffer:
             feed(buffer)
         dispatch()  # close ends the last line and event
-    return names, problem
+    return names, problem, finish
 
 
 _FQDN = re.compile(r'(?=.{4,253}\Z)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]([-a-z0-9]{0,61}[a-z0-9])?\Z')

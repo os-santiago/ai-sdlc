@@ -128,7 +128,19 @@ timed out, 25 minutes later. Three read-only checks now name it as
 
    Like the gateway, the probe
    uses no proxy and follows no redirect. HTTPS is verified against the host's
-   system trust store. Only an HTTP 200 answer with a `choices` list passes.
+   system trust store. Only an HTTP 200 or 202 answer with a `choices` list passes
+   (202: some OpenAI-compatible providers answer a complete completion with it,
+   [#1829](https://github.com/os-santiago/ai-sdlc/issues/1829)); any other
+   status, 204 and 206 included, is `http-status`, decided from the status
+   line before any body is read. A buffered 202 answer must also be an
+   assistant message with a final `finish_reason`: `stop` or `tool_calls`,
+   and `length` on the first request only (the benchmark's one-token latency
+   call; its tool call is not truncated). A streamed 202 must name a final
+   `finish_reason` other than `length`, and each of its events must hold at
+   most one choice, index 0, with an assistant delta, as the gateway reads
+   every chunk. Anything else is
+   `invalid-response`. A reachable result reports the second request's
+   status as `httpStatus`.
    Anything else refuses the installation, for example:
 
    ```text
@@ -1272,11 +1284,45 @@ A failed call whose last attempt the upstream answered with an HTTP error
 carries that status as `"upstreamStatus"` (for example 401 for a refused
 credential, 403 for a key without access to the model, 404 for an unknown
 model, 429 for a rate limit). `reason` stays `backend`, so the status is what
-separates a credential problem from a busy provider:
+separates a credential problem from a busy provider.
+
+A call that succeeded carries the status that answered it as
+`"upstreamStatus"` too: 200, or 202 from a provider that answers a complete
+completion with it
+([#1829](https://github.com/os-santiago/ai-sdlc/issues/1829)). Only those two
+statuses are read as a completion, and both pass the same validation of the
+body (a JSON answer with exactly one assistant choice, or a stream that ends
+with a finish reason; on a 202 stream that reason must be a string). A buffered (non-streamed) 202 answer must also name a
+final reason, because a 202 from an asynchronous provider can carry a job
+that is still running: for OpenAI-compatible answers `finish_reason` `stop`
+or `tool_calls`; for the Messages API `stop_reason` `end_turn`, `tool_use` or
+`stop_sequence`. A null reason, `content_filter`, `function_call`,
+`pause_turn` or `refusal` fails as `invalid`, and a truncation (`length`,
+`max_tokens`) as `truncated`, except in the startup benchmark, which
+truncates on purpose. A buffered 200 answer keeps the earlier rule: only a
+truncation is refused. An empty or malformed buffered 202 body (no JSON,
+JSON cut off mid-document, or no `choices`) fails as `invalid`, like the
+same 200 body. A 202 whose transfer fails before it delivered any stream
+event (an empty stream, a stream of keep-alive comments only, a stream
+whose first event is an error chunk, a stream that sends only `[DONE]`, or a
+buffered body interrupted by the connection) fails as `upstream-status`: an
+error chunk or `[DONE]` is not a completion event, and the count restarts
+with each post, so a retry inside one call (after a degenerate answer, for
+example) is judged by its own events only. Neither is
+retried, because posting again could start an asynchronous generation
+again. A 202 stream that had delivered at least
+one event and then dropped, with no final reason, is retried exactly like
+the same 200 stream (a transient `backend` failure); its event still names
+`upstreamStatus: 202`. Any other status, for example 201, 204, 205 or 206, is
+refused from its status line, before its body is read, as
+`reason: upstream-status`, with its `upstreamStatus`, and is never retried.
+A call whose answer was accepted and then failed names that answer's status
+(200 or 202) as `upstreamStatus` too. The broker always receives the
+gateway's own 200 for a successful call.
 
 ```json
 {"event": "model-call", "outcome": "failed", "seconds": 0.1, "budgetSeconds": 300, "reason": "backend", "requestBytes": 4543, "upstreamStatus": 401}
-{"event": "model-call", "outcome": "ok", "seconds": 2.3, "budgetSeconds": 300, "promptTokens": 1135, "completionTokens": 8, "estimated": false, "retried": 1, "retriedReason": "backend", "retryWaitSeconds": 3.4, "retriedStatus": 429, "requestBytes": 4543}
+{"event": "model-call", "outcome": "ok", "seconds": 2.3, "budgetSeconds": 300, "promptTokens": 1135, "completionTokens": 8, "estimated": false, "retried": 1, "retriedReason": "backend", "retryWaitSeconds": 3.4, "retriedStatus": 429, "upstreamStatus": 202, "requestBytes": 4543}
 ```
 
 Every call that sent an upstream body carries its size in `"requestBytes"`.
