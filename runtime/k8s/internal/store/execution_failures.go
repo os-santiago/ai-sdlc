@@ -80,8 +80,10 @@ func (db *DB) RecordExecutionFailureDiagnosed(ctx context.Context, l Lifecycle, 
 // "deadline" a call whose deadline left no time to dispatch it; "gateway"
 // (migration 0096, issue #1747) a call the worker's model gateway refused
 // before forwarding it, or whose request never reached the gateway, which
-// the model provider never saw.
-var ModelStops = []string{"provider", "provider-request-too-large", "provider-rate-limited", "deadline", "gateway"}
+// the model provider never saw; "answer-truncated" (migration 0107, issue
+// #1846) a model answer cut at its token limit once the generation had
+// spent its truncated turns (modelbroker.MaxTruncatedTurns).
+var ModelStops = []string{"provider", "provider-request-too-large", "provider-rate-limited", "deadline", "gateway", "answer-truncated"}
 
 // RecordExecutionFailureModelStop is RecordExecutionFailure that also names
 // the model call stop (ModelStops) after which the controller stopped the

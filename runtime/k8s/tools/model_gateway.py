@@ -51,7 +51,11 @@ own response bounds. The call's one event records it (``"retried": N``,
 still fails with an upstream 429 once its window or budget is spent is
 answered with HTTP 502 and ``X-AI-SDLC-Model-Failure: upstream-rate-limited``,
 so the broker names the stop ``model-provider-rate-limited`` instead of a
-generic provider failure.
+generic provider failure. An answer the upstream cut at its token limit
+(``finish_reason: length``, a truncation; issue #1846) is never retried here,
+because the same request would be cut again: it is answered with HTTP 502 and
+``X-AI-SDLC-Model-Failure: answer-truncated``, so the broker can hand the
+engine a bounded recoverable turn instead of stopping the generation.
 
 A call the upstream is pacing (issue #1816: it answered 429) is not bounded
 by that window: it is retried, on the same jittered ladder with the upstream's
@@ -135,9 +139,13 @@ CALL_SECONDS_HEADER = "X-AI-SDLC-Call-Seconds"
 # beside the benchmark's derived admission timeout (``timeoutSeconds``).
 CALL_WINDOW_ENV = "AI_SDLC_MODEL_CALL_WINDOW_SECONDS"
 # The header that names why a failed call failed, for the broker
-# (modelbroker.ModelFailureHeader); only RATE_LIMITED_FAILURE is ever sent.
+# (modelbroker.ModelFailureHeader): RATE_LIMITED_FAILURE or
+# ANSWER_TRUNCATED_FAILURE on a forwarded call's 502, REFUSED_FAILURE below.
 MODEL_FAILURE_HEADER = "X-AI-SDLC-Model-Failure"
 RATE_LIMITED_FAILURE = "upstream-rate-limited"
+# The header value of a forwarded call whose answer the upstream cut at its
+# token limit (issue #1846; modelbroker.AnswerTruncatedFailure).
+ANSWER_TRUNCATED_FAILURE = "answer-truncated"
 # The header value of a call the gateway refused before forwarding it to the
 # upstream (issue #1747): any status, so the broker never names the model
 # provider for a call the provider never saw.
@@ -275,6 +283,17 @@ class UpstreamRateLimited(RuntimeError):
 
     def __init__(self):
         super().__init__("completion backend failed: upstream rate limited")
+
+
+class AnswerTruncated(RuntimeError):
+    """A forwarded call whose answer the upstream cut at its token limit (the
+    ``truncated`` failure class, issue #1846). Never retried: the same request
+    would be cut again. Answered with HTTP 502 and the
+    ``MODEL_FAILURE_HEADER`` (``ANSWER_TRUNCATED_FAILURE``), never with
+    upstream text; the partial answer is discarded."""
+
+    def __init__(self):
+        super().__init__("completion backend failed: answer truncated")
 
 
 def rate_limited(error):
@@ -430,6 +449,10 @@ class GatewayHandler(Handler):
                 # HTTP failure came last), is the provider's rate limit.
                 if rate_limited(error) or stop == STOP_BUDGET_PACED:
                     raise UpstreamRateLimited() from error
+                # A cut answer is named for the broker (issue #1846); its
+                # event above still reads failed/truncated.
+                if failure_class(error) == "truncated":
+                    raise AnswerTruncated() from error
                 raise
             event.emit(lambda: log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens,
                                         estimated=completion.estimated,
@@ -467,8 +490,13 @@ class GatewayHandler(Handler):
 
     def failure_headers(self, error):
         """The broker's failure header for a forwarded call that still failed
-        with an upstream 429 (``UpstreamRateLimited``); none otherwise."""
-        return {MODEL_FAILURE_HEADER: RATE_LIMITED_FAILURE} if isinstance(error, UpstreamRateLimited) else {}
+        with an upstream 429 (``UpstreamRateLimited``) or whose answer was cut
+        at its token limit (``AnswerTruncated``); none otherwise."""
+        if isinstance(error, UpstreamRateLimited):
+            return {MODEL_FAILURE_HEADER: RATE_LIMITED_FAILURE}
+        if isinstance(error, AnswerTruncated):
+            return {MODEL_FAILURE_HEADER: ANSWER_TRUNCATED_FAILURE}
+        return {}
 
     def call_seconds(self, profile):
         """The benchmarked timeout admits the model; each real call may run up

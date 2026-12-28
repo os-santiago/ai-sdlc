@@ -65,6 +65,22 @@ type Envelope struct {
 
 func Digest(body []byte) string { sum := sha256.Sum256(body); return hex.EncodeToString(sum[:]) }
 
+// truncatedTurn is the fixed completion the broker hands the engine, in place
+// of a model answer the upstream cut at its token limit (issue #1846): an
+// empty assistant message whose finish_reason names the cut ("length", the
+// OpenAI-compatible name), with no content and no tool call, so no partial
+// answer (half of a write_file argument) ever reaches the engine. The model
+// gateway composes every answer it forwards itself (its own id and creation
+// time), so no forwarded answer has these bytes: the ledger counts a
+// generation's truncated turns by their digest (TruncatedTurnDigest).
+const truncatedTurn = `{"id":"ai-sdlc-answer-truncated","object":"chat.completion","model":"ai-sdlc","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"length"}]}`
+
+// TruncatedTurn returns a fresh copy of the truncated turn's bytes.
+func TruncatedTurn() []byte { return []byte(truncatedTurn) }
+
+// TruncatedTurnDigest is Digest(TruncatedTurn()).
+var TruncatedTurnDigest = Digest([]byte(truncatedTurn))
+
 func (e Envelope) Validate(id Identity, kind string) error {
 	switch {
 	case e.Version != Version || e.Kind != kind:

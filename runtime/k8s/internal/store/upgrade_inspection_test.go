@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 104)
+	db, name, source := upgradeFenceFixture(t, 105)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0106_generation_syntax_gate.sql" {
+	if last != "0107_model_stop_answer_truncated.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -317,9 +317,11 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regprocedure('public.repository_home_revision_chain()') IS NOT NULL
  AND to_regprocedure('public.repository_connect_plan_home_exclusion()') IS NOT NULL
  AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='repository_connect_plan_home_exclusion')
- AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_failures' AND column_name IN ('syntax_path','syntax_line'))
- AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_failures_syntax_check')
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_requests_stop_reason_check') NOT LIKE '%capture-format-failed%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND (SELECT count(*) FROM information_schema.columns WHERE table_name='execution_failures' AND column_name IN ('syntax_path','syntax_line')) = 2
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_failures_syntax_check')
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_requests_stop_reason_check') LIKE '%capture-format-failed%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_failures_model_stop_check') LIKE '%gateway%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_failures_model_stop_check') NOT LIKE '%answer-truncated%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

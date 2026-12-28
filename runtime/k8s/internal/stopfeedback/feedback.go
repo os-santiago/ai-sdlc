@@ -239,7 +239,8 @@ func Render(row store.StopFeedback, outcome store.StopFeedbackOutcome) (string, 
 // fixed words (store.ModelStops, issues #1634 and #1650): the model
 // provider for each stop the provider caused, and the installation's model
 // gateway for a call the provider never saw ("gateway", issue #1747; a
-// generation stop only). A "deadline" stop (the call's own time left no room
+// generation stop only), and the model's answers cut at the token limit
+// ("answer-truncated", issue #1846; a generation stop only). A "deadline" stop (the call's own time left no room
 // to dispatch it) is not named.
 var modelStopCauses = map[string]string{
 	"provider-rate-limited": "Cause: the model provider rate-limited this attempt's model calls (HTTP 429) until the model gateway's retries or the call's time ran out (`model-provider-rate-limited`). " +
@@ -250,6 +251,8 @@ var modelStopCauses = map[string]string{
 		"No change to the issue is needed: retry later; if it stops again, ask the installation's operator to check the worker's model gateway.",
 	"provider-request-too-large": "Cause: the model provider could not take one of this attempt's model call requests, even with earlier tool results shortened (`model-provider-request-too-large`). " +
 		"Splitting the issue into smaller issues may help; the installation's operator can check the provider's request limit.",
+	"answer-truncated": "Cause: the model's answers kept exceeding the per-answer output token limit, so they were cut off, and the attempt stopped after its bounded retries (`model-answer-truncated`). " +
+		"Smaller, more focused issues may help; the installation's operator can check the generator's answer token limit or choose a model that makes smaller edits.",
 }
 
 // ModelStopLine renders a generation or review stop's model call stop as one

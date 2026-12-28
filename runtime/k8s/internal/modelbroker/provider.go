@@ -40,6 +40,14 @@ var ErrUpstreamRequestTooLarge = fmt.Errorf("%w: upstream request too large", Er
 // nothing was answered (issue #1634). It is an ErrProvider.
 var ErrUpstreamRateLimited = fmt.Errorf("%w: upstream rate limited", ErrProvider)
 
+// ErrAnswerTruncated is the gateway's 502 that names an answer the upstream
+// cut at its token limit (ModelFailureHeader AnswerTruncatedFailure; issue
+// #1846): finish_reason "length" (or "max_tokens"). The gateway discarded the
+// partial answer and never retries it, since the same request would be cut
+// again. It is an ErrProvider, so callers that do not name it (the review
+// dispatch) read it as before.
+var ErrAnswerTruncated = fmt.Errorf("%w: model answer truncated", ErrProvider)
+
 // ErrGatewayRefused is a gateway answer that names a refusal before the
 // call was forwarded (ModelFailureHeader GatewayRefusedFailure on any
 // failed status: unauthenticated, still benchmarking, busy, a malformed
@@ -59,13 +67,16 @@ var ErrGatewayRefused = fmt.Errorf("%w: model gateway refused the call", ErrProv
 var ErrGatewayUnreached = fmt.Errorf("%w: model gateway not reached", ErrProvider)
 
 // ModelFailureHeader names why the loopback gateway failed a call; only
-// RateLimitedFailure on a 502 and GatewayRefusedFailure on any failed status
-// are read. Any other value, a repeated header or another status is a
+// RateLimitedFailure and AnswerTruncatedFailure on a 502 and
+// GatewayRefusedFailure on any failed status are read. Any other value, a repeated header or another status is a
 // generic provider failure.
 const ModelFailureHeader = "X-AI-SDLC-Model-Failure"
 
 // RateLimitedFailure is the ModelFailureHeader value of ErrUpstreamRateLimited.
 const RateLimitedFailure = "upstream-rate-limited"
+
+// AnswerTruncatedFailure is the ModelFailureHeader value of ErrAnswerTruncated.
+const AnswerTruncatedFailure = "answer-truncated"
 
 // GatewayRefusedFailure is the ModelFailureHeader value of ErrGatewayRefused.
 const GatewayRefusedFailure = "gateway-refused"
@@ -245,8 +256,13 @@ func (p *Provider) call(ctx context.Context, request []byte, responseLimit int) 
 		return nil, metrics.ModelRequestTooLarge, ErrUpstreamRequestTooLarge
 	}
 	if response.StatusCode != http.StatusOK {
-		if values := response.Header.Values(ModelFailureHeader); response.StatusCode == http.StatusBadGateway && len(values) == 1 && values[0] == RateLimitedFailure {
-			return nil, statusClass(response.StatusCode), ErrUpstreamRateLimited
+		if values := response.Header.Values(ModelFailureHeader); response.StatusCode == http.StatusBadGateway && len(values) == 1 {
+			switch values[0] {
+			case RateLimitedFailure:
+				return nil, statusClass(response.StatusCode), ErrUpstreamRateLimited
+			case AnswerTruncatedFailure:
+				return nil, statusClass(response.StatusCode), ErrAnswerTruncated
+			}
 		}
 		return nil, statusClass(response.StatusCode), ErrProvider
 	}
