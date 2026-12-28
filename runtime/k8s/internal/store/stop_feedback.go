@@ -42,12 +42,13 @@ var stopFeedbackStops = map[string]string{
 
 // ReviewStoppedStop is the review stop of a review that ended without a
 // verdict (issue #1650): uncertain, expired, at its step budget
-// (ReviewBudgetExhausted) or at its model provider (ReviewModelStopReasons);
+// (ReviewBudgetExhausted), at its model provider (ReviewModelStopReasons) or
+// at a model answer the response policy refused (ReviewResponsePolicyReasons);
 // never a withdrawn authority (revoked).
 const ReviewStoppedStop = "review-stopped"
 
 // ReviewStoppedReasons are the review stop reasons of ReviewStoppedStop.
-var ReviewStoppedReasons = append([]string{"uncertain", "expired", ReviewBudgetExhausted}, ReviewModelStopReasons...)
+var ReviewStoppedReasons = append(append([]string{"uncertain", "expired", ReviewBudgetExhausted}, ReviewModelStopReasons...), ReviewResponsePolicyReasons...)
 
 // ReviewChangesRequestedStop is the review stop of a terminal request for
 // changes (issue #1504): the review asked for changes and no review repair
