@@ -70,10 +70,11 @@ func TestParsePairsDigestsFirstInFirstOut(t *testing.T) {
 	log := `{"type":"tool_call","iteration":1,"name":"read_file","args_digest":{"sha256":"aaaaaaaaaaaa","bytes":30}}
 {"type":"tool_call","iteration":1,"name":"read_file","args_digest":{"sha256":"bbbbbbbbbbbb","bytes":30}}
 {"type":"tool_result","iteration":1,"name":"read_file","success":true,"result_bytes":10}
-{"type":"tool_result","iteration":1,"name":"read_file","success":true,"result_bytes":10}
-` + readCall(2, "bbbbbbbbbbbb", true) + readCall(3, "aaaaaaaaaaaa", true)
+{"type":"tool_result","iteration":1,"name":"read_file","success":false}
+` + readCall(2, "aaaaaaaaaaaa", true)
+	// Only the first call (a) succeeded, so reading a again is a repeat.
 	trace, err := Parse(strings.NewReader(log))
-	if err != nil || trace.RepeatReads != 2 {
+	if err != nil || trace.RepeatReads != 1 {
 		t.Fatal("paired digests", trace.RepeatReads, err)
 	}
 }
