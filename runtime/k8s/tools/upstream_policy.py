@@ -24,14 +24,19 @@ identically, whatever the installation mode (issues #1603, #1604):
   latency measurement never absorbs it. A caller that passes ``paced=True``
   (the gateway's real calls, issue #1816) keeps retrying a call the upstream
   is pacing (it answered 429) while the call's own budget lasts, not only its
-  retry window, and every refused retry names why (``RETRY_STOPS``).
+  retry window, and every refused retry names why (``RETRY_STOPS``). Such a
+  caller may also pass the slowest answer it recently observed
+  (``recent_max``, ``AnswerLatency``; issue #1849), so that a deadline the
+  paced waits caused is named so (``PACED_STOPS``).
 
 Standard library only: the installer imports it from a repository checkout
 and the gateway image copies it beside the gateway.
 """
+import collections
 import os
 import random
 import re
+import threading
 import time
 
 # --- Endpoint path -----------------------------------------------------------
@@ -179,6 +184,19 @@ RESET_HINT_MAX_SECONDS = TRANSIENT_BACKOFF_SECONDS[-1]
 # #1650 last chance). An attempt that still had most of the budget timed out
 # on its own (a slow or hung model) and stays a ``deadline``.
 PACED_DEADLINE_SHARE = 0.5
+# A paced call's attempt that runs into the deadline with more than that
+# share left is still named by the pacing (issue #1849, ``STOP_DEADLINE_PACED``)
+# only when the paced waits caused it (``paced_deadline_caused``): they took
+# a material part of the budget (at least PACED_WAIT_MATERIAL_SHARE of it and
+# never under TRANSIENT_RETRY_MIN_SECONDS), AND the gateway's slowest recent
+# answer did not fit the attempt's budget but would have fit it with the
+# waits given back. An attempt whose budget already exceeded every recent
+# answer timed out on its own (a hung or unusually slow model) and stays a
+# ``deadline``, as does any deadline before the gateway has a history.
+# Daily-release run 6 (#1849): 429 waits of 42-77 s per call on a 300 s
+# budget; the slowest answer of an earlier run on the same key class took
+# 251.9 s, so waits of that size are what pushes such an answer past it.
+PACED_WAIT_MATERIAL_SHARE = 0.1
 # The slack a reset hint leaves below each bound it is clamped to, so a wait
 # that oversleeps a little never loses a retry, or a full retry, that the
 # plain wait would have kept (CodeRabbit on #1818).
@@ -201,7 +219,25 @@ STOP_BUDGET = "budget-exhausted"
 STOP_WINDOW = "window-exhausted"
 STOP_RETRY_CAP = "retry-cap"
 STOP_CANCELLED = "cancelled"
-RETRY_STOPS = (STOP_BUDGET_PACED, STOP_BUDGET, STOP_WINDOW, STOP_RETRY_CAP, STOP_CANCELLED)
+# Issue #1849. STOP_DEADLINE_PACED: a paced call whose last attempt ran into
+# the deadline because of its paced waits (``paced_deadline_caused``); the
+# event keeps the attempt's own ``reason: deadline``. It only names a
+# failure: no retry is ever refused for it (the broker's
+# provider-rate-limited stop is terminal).
+STOP_DEADLINE_PACED = "deadline-after-pacing"
+RETRY_STOPS = (STOP_BUDGET_PACED, STOP_BUDGET, STOP_WINDOW, STOP_RETRY_CAP, STOP_CANCELLED, STOP_DEADLINE_PACED)
+# The stops that name the provider's rate limit: the gateway answers them
+# like a final 429 (``upstream-rate-limited``).
+PACED_STOPS = (STOP_BUDGET_PACED, STOP_DEADLINE_PACED)
+
+# The recent answer latencies (issue #1849): the last ANSWER_SAMPLES
+# answering attempts of successful calls; their maximum is used once at
+# least ANSWER_SAMPLES_MIN are known (``AnswerLatency.recent_max``). The
+# maximum, not a median: naming a deadline the provider's needs evidence that
+# an answer the model really gave would have fit without the waits.
+ANSWER_SAMPLES = 16
+ANSWER_SAMPLES_MIN = 5
+ANSWER_SECONDS_MAX = 3600
 
 # Failure messages raised by the adapters, mapped to bounded log classes.
 # Anything else is logged as "other"; no message text or content is logged.
@@ -384,6 +420,48 @@ def reset_extension(error):
     return min(reset, RESET_HINT_MAX_SECONDS)
 
 
+def paced_wait_material(waited, seconds):
+    """Whether ``waited`` seconds of paced waits are a material part of a
+    call of ``seconds`` (``PACED_WAIT_MATERIAL_SHARE``, at least
+    ``TRANSIENT_RETRY_MIN_SECONDS``; inclusive)."""
+    return waited >= max(TRANSIENT_RETRY_MIN_SECONDS, PACED_WAIT_MATERIAL_SHARE * seconds)
+
+
+def paced_deadline_caused(paced_waited, budget, seconds, recent_max):
+    """Whether a paced call's last attempt, given ``budget`` seconds of a
+    call of ``seconds`` after ``paced_waited`` seconds of paced waits, ran
+    into the deadline because of those waits: they are material
+    (``paced_wait_material``) and the slowest recent answer (``recent_max``,
+    ``AnswerLatency.recent_max``) did not fit ``budget`` but fits
+    ``budget + paced_waited``. Without a usable ``recent_max``, never."""
+    if type(recent_max) not in (int, float) or not 0 < recent_max <= ANSWER_SECONDS_MAX:
+        return False
+    return paced_wait_material(paced_waited, seconds) and budget < recent_max <= budget + paced_waited
+
+
+class AnswerLatency:
+    """The recent answer latencies of one gateway's successful calls (issue
+    #1849): bounded (``ANSWER_SAMPLES``) and safe across handler threads."""
+
+    def __init__(self, size=ANSWER_SAMPLES):
+        self._lock = threading.Lock()
+        self._samples = collections.deque(maxlen=size)
+
+    def record(self, seconds):
+        """Keeps one answering attempt's duration; anything else is ignored."""
+        if type(seconds) in (int, float) and 0 < seconds <= ANSWER_SECONDS_MAX:
+            with self._lock:
+                self._samples.append(float(seconds))
+
+    def recent_max(self):
+        """The slowest kept sample, or None under ``ANSWER_SAMPLES_MIN``."""
+        with self._lock:
+            samples = list(self._samples)
+        if len(samples) < ANSWER_SAMPLES_MIN:
+            return None
+        return max(samples)
+
+
 def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
                    is_transient=transient, pause=retry_pause, attempts=None, window=None, last_chance=None,
                    paced=False, cancelled=None, sleep=None):
@@ -478,7 +556,7 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
         wait = max(wait, min(soft, soft_room(wait), window - spent))
     slept = time.monotonic()
     if attempts is not None:
-        attempts.waiting_since = slept
+        attempts.begin_wait(slept, error)
     interrupted = False
     try:
         if sleep is not None:
@@ -491,8 +569,7 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     finally:
         woke = time.monotonic()
         if attempts is not None:
-            attempts.waited += max(0.0, woke - slept)
-            attempts.waiting_since = None
+            attempts.end_wait(max(0.0, woke - slept))
     if interrupted:
         stop(STOP_CANCELLED)
         return None, max(0.0, woke - slept)
@@ -537,14 +614,68 @@ class Attempts:
 
     def __init__(self):
         self.failures, self.waited, self.seconds, self.waiting_since = [], 0.0, 0.0, None
+        # The waits spent while the call was paced (issue #1849): only these
+        # count toward ``paced_wait_material``, never a wait after an unpaced
+        # 502 or a connection failure before the first 429.
+        self.paced_waited = 0.0
+        # A wait's end and a reader on another thread (the gateway's caller
+        # watch, ``waited_until``) see ``waited`` and ``waiting_since`` change
+        # together, so a finished wait is never counted twice or not at all.
+        self._lock = threading.Lock()
+        # The failure whose retry wait was admitted (``begin_wait``), until
+        # the retry is made (``commit``) or refused (``release``): a reader
+        # on another thread (``snapshot``) counts it, so a call abandoned
+        # during its first wait still reports the 429 it was waiting out. A
+        # failure refused before any wait is never held (CodeRabbit on #1851).
+        self.pending = None
         self.last_chance = False
         self.paced = False
         self.stop = None
 
+    def commit(self, error):
+        """``error``'s retry is made: it joins ``failures`` and nothing is
+        held any more."""
+        with self._lock:
+            self.failures.append(error)
+            self.pending = None
+
+    def release(self):
+        """The held failure is not retried."""
+        with self._lock:
+            self.pending = None
+
+    def snapshot(self, now):
+        """``(failures, waited)`` as one consistent reading for a reader on
+        another thread: the failed attempts so far, with a held one, and
+        ``waited_until(now)``."""
+        with self._lock:
+            failures = list(self.failures) + ([self.pending] if self.pending is not None else [])
+            waited, since = self.waited, self.waiting_since
+        return failures, waited + (max(0.0, now - since) if since is not None else 0.0)
+
+    def begin_wait(self, now, error=None):
+        """Marks a wait in progress from ``now``, admitted for the retry of
+        ``error`` (held until ``commit`` or ``release``)."""
+        with self._lock:
+            self.waiting_since = now
+            if error is not None:
+                self.pending = error
+
+    def end_wait(self, seconds):
+        """Adds a finished wait of ``seconds`` (also to ``paced_waited`` when
+        the call is paced) and clears the wait in progress, atomically."""
+        with self._lock:
+            self.waited += seconds
+            if self.paced:
+                self.paced_waited += seconds
+            self.waiting_since = None
+
     def waited_until(self, now):
-        """``waited`` plus the part of a wait in progress elapsed by ``now``."""
-        since = self.waiting_since
-        return self.waited + (max(0.0, now - since) if since is not None else 0.0)
+        """``waited`` plus the part of a wait in progress elapsed by ``now``,
+        read under the same lock as ``end_wait``."""
+        with self._lock:
+            waited, since = self.waited, self.waiting_since
+        return waited + (max(0.0, now - since) if since is not None else 0.0)
 
     @property
     def retries(self):
@@ -553,7 +684,7 @@ class Attempts:
 
 def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
                       is_transient=transient, pause=retry_pause, started=None, attempts=None, window=None,
-                      last_chance=None, paced=False, cancelled=None, sleep=None):
+                      last_chance=None, paced=False, cancelled=None, sleep=None, recent_max=None):
     """``call(budget)`` within ``seconds``, attempted again after each
     transient failure as ``wait_for_retry`` decides, while the retry
     ``window`` (default: the installation's ``retry_window``) lasts. Returns ``(result,
@@ -575,7 +706,13 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
 
     ``paced``, ``cancelled`` and ``sleep`` are ``wait_for_retry``'s (issue
     #1816): the gateway's real calls retry a paced upstream by their budget
-    and stop waiting when their caller leaves."""
+    and stop waiting when their caller leaves.
+
+    ``recent_max`` (issue #1849, the gateway's ``AnswerLatency.recent_max``)
+    only names a failure, never refuses a retry: a paced call's last attempt
+    that runs into the deadline because of its paced waits
+    (``paced_deadline_caused``), and that the rules above did not name, is
+    raised as itself with ``attempts.stop`` ``STOP_DEADLINE_PACED``."""
     deadline = (time.monotonic() if started is None else started) + seconds
     window = _configured_window() if window is None else window
     attempts, budget = attempts if attempts is not None else Attempts(), seconds
@@ -608,14 +745,24 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
             retry = wait_for_retry(error, attempts.retries, deadline, honors_deadline, min_seconds, is_transient,
                                    pause, attempts, window, last_chance, paced, cancelled, sleep)
             if retry is not None:
-                budget, _ = retry
-            if retry is None or budget is None:
+                retried_budget, _ = retry
+            if retry is None or retried_budget is None:
+                attempts.release()
+                if (attempts.failures and attempts.paced and failure_class(error) == "deadline"
+                        and getattr(attempts.failures[-1], "upstream_status", None) is not None
+                        and paced_deadline_caused(attempts.paced_waited, budget, seconds, recent_max)):
+                    # Issue #1849: the waits, not the model alone, took the
+                    # time this answer needed. Only after an HTTP failure,
+                    # like the rule above: a connection failure is never a
+                    # rate limit (#1495).
+                    attempts.stop = STOP_DEADLINE_PACED
                 try:
                     error.attempts = attempts
                 except AttributeError:
                     pass
                 raise
-            attempts.failures.append(error)
+            attempts.commit(error)
+            budget = retried_budget
             continue
         attempts.seconds = time.monotonic() - attempt
         return result, attempts
