@@ -1010,6 +1010,14 @@ const (
 	VerificationOutOfMemory = "verification-out-of-memory"
 )
 
+// VerificationWindow is the infrastructure decision of a verification whose
+// runs were still going when the signed verification command's window was
+// about to end (issue #1852): the window, not the manifest's run budget
+// (runs-deadline), bounded them. Like VerificationTimeout, the verifier stops
+// it as uncertain, never as a refusal; since schema 108 its stop record
+// names it, so the store and the flow console know it too.
+const VerificationWindow = "verification-window"
+
 // Allows reports whether a publication may change the repository path.
 // Paths must be clean, relative and slash-separated; deny patterns (including
 // the always-denied repository automation) win over allow patterns.

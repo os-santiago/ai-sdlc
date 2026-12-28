@@ -1597,6 +1597,30 @@ limit, check the change before raising it
 ([killed runs](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
 A container the runtime itself OOM-killed (the runner too) is the
 different `tests-observe-container tests:oom-killed` stop above.
+`verification-window` (issue #1852) means the runs were still going when
+the signed verification command's window was about to end: the verifier
+stops them 60 seconds before the command's expiry, so the stop record
+names the cause while the request is still live. It is not the manifest's
+run budget, which is `runs-deadline`. Since #1852 the orchestrator adds the
+verification budget, the candidate run pod's deadline (600 s of pulls,
+import wait and margin, plus the longest service readiness, `repeat` x
+`timeoutSeconds` and the analysis, at most 1,800 s), to the execution
+command's window, which is capped at 55 minutes. The verification command
+gets what is left of that window at the hand-off, at most 30 minutes. The
+runs start after the source fetch, the dependency cache and overlay, and the
+pod creates, so only `repeat` x `timeoutSeconds` <= 1,140 s minus that
+preparation is guaranteed. 600 x 2 fits only when the image pulls and the
+import wait are fast
+([budget](project-manifest-installation.md)). The stop therefore means the
+runs, with their pulls, needed more than the remaining window: a large
+budget (600 x 2 with slow pulls, or 600 x 3), a slow preparation, or a
+generation and hand-off that used more of the execution window than the
+budget assumes. The window is checked between the runs' steps and bounds
+every evidence wait in them. A status read or an import that is already in
+flight when the window ends can still outlive the margin; it then stops
+under its own stage, as a plain uncertain stop. Lower `timeoutSeconds` or `repeat`, or retry. The stop is not
+a refusal and is not repaired. Before #1852 the same stop read
+`runs-context`, which still names a verifier shutdown during the runs.
 `already-satisfied` (issue #1100) means the candidate changed only test
 files and its new tests already pass on the base code: the requested
 behaviour appears to exist already. No diagnostic lines follow (every run
