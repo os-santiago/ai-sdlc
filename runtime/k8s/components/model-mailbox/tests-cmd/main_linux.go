@@ -353,8 +353,10 @@ func formatCandidate(ctx context.Context, args []string, out io.Writer, parent, 
 
 // formatRuns runs the formatter on workspace (an import of tree) and, when it
 // changed tracked files, once more on a fresh copy of its output under
-// scratch, and returns the result. A second run that exits nonzero or times
-// out reports its own exit code, timeout and cause.
+// scratch, and returns the result. A second run that times out or that the
+// runner observed (a signal, a program not started) reports its own exit
+// code, timeout and cause; one that exits nonzero by itself is not
+// idempotent.
 func formatRuns(ctx context.Context, v project.Verification, tree workspacebundle.Bundle, workspace, scratch string) (candidateformat.Result, error) {
 	// The workspace directory's identity is fixed before any repository
 	// code runs; a formatter that replaces it is never read
@@ -393,13 +395,19 @@ func formatRuns(ctx context.Context, v project.Verification, tree workspacebundl
 	if err != nil {
 		return candidateformat.Result{}, runnerFailureWrap(repositorytests.RunnerFailureFormatError, err)
 	}
-	if code != 0 || timedOut {
-		// The second run's own end is the result (issue #1831): a verdict
-		// on its own output is a failed formatter, which capture refuses,
-		// and a timeout or a runner observation (a signal, a program not
-		// started) keeps its own treatment instead of reading as a
-		// formatter that is not idempotent.
+	switch {
+	case timedOut || cause != "":
+		// A timeout or a runner observation (a signal, a program not
+		// started) keeps its own treatment, as for a first run, instead of
+		// reading as a formatter that is not idempotent.
 		result.ExitCode, result.TimedOut, result.Cause = code, timedOut, formatCause(cause)
+		return result, nil
+	case code != 0:
+		// A verdict of the second run judges the formatter's own output,
+		// not the candidate the first run accepted: an unstable formatter
+		// is not idempotent, and the candidate is captured unformatted,
+		// never refused as format-failed (PR #1833 delta re-audit P2).
+		result.Idempotent = false
 		return result, nil
 	}
 	changes, removed, truncated := candidateformat.Collect(second.Workspace, secondRoot, formatted)

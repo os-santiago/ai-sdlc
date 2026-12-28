@@ -92,18 +92,20 @@ func TestFormatEntrypointRequiresAFormatterAndTheMarker(t *testing.T) {
 	}
 }
 
-// The second run's own end is the result (PR #1833 review): a formatter that
-// changes the candidate and then refuses its own output is a failed
-// formatter (capture refuses it as format-failed), and a second run killed
-// by a signal is infrastructure, never a formatter that is not idempotent.
+// A second run judges the formatter's own output, not the candidate (PR
+// #1833 review and delta re-audit P2): its own nonzero exit is a formatter
+// that is not idempotent (the candidate is captured unformatted, never
+// refused as format-failed); a second run killed by a signal is
+// infrastructure; a second run that times out is a formatter timeout, never
+// an exit code the controller would refuse.
 func TestFormatSecondRunFailureIsTheResult(t *testing.T) {
 	const second = "grep -q 'module y' go.mod && "
 	const first = "sed -i 's/module x/module y/' go.mod"
-	r := runFormat(t, second+"exit 4; "+first)
-	if r.ExitCode != 4 || r.TimedOut || r.Cause != "" || r.Idempotent {
+	r := runFormat(t, second+"exit 1; "+first)
+	if r.ExitCode != 0 || r.TimedOut || r.Cause != "" || r.Idempotent || len(r.Changes) != 1 {
 		t.Fatalf("second-run verdict %+v", r)
 	}
-	if got := applyOutcome(t, r); got != candidateformat.Failed+"/"+candidateformat.ReasonExit {
+	if got := applyOutcome(t, r); got != candidateformat.Refused+"/"+candidateformat.ReasonNotIdempotent {
 		t.Fatal("second-run verdict decided as", got)
 	}
 	r = runFormat(t, second+"kill -9 $$; "+first)
@@ -112,6 +114,13 @@ func TestFormatSecondRunFailureIsTheResult(t *testing.T) {
 	}
 	if got := applyOutcome(t, r); got != candidateformat.Skipped+"/"+candidateformat.SkipInfrastructure {
 		t.Fatal("second-run signal decided as", got)
+	}
+	r = runFormat(t, second+"exec sleep 60; "+first)
+	if !r.TimedOut || r.Idempotent {
+		t.Fatalf("second-run timeout %+v", r)
+	}
+	if got := applyOutcome(t, r); got != candidateformat.Failed+"/"+candidateformat.ReasonTimeout {
+		t.Fatal("second-run timeout decided as", got)
 	}
 }
 

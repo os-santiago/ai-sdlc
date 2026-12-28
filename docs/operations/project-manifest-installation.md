@@ -957,10 +957,11 @@ attempt (issue #1512):
    `ai-sdlc-verifiers` (`format-<id>`): the runner imports the tree, runs the
    formatter once and, when it changed tracked files, once more on a fresh
    copy of its output, and writes one bounded result line with the changed
-   files. A second run that exits nonzero or times out reports its own exit,
-   timeout and cause, decided as a first run's would be (a verdict on its own
-   output is `failed/formatter-exit`). Build output the formatter writes is
-   never read.
+   files. A second run that times out, or that a signal killed or that never
+   started, reports its own timeout or cause, decided as a first run's would
+   be; a second run that exits nonzero by itself judged only the formatter's
+   own output, so it is `refused/not-idempotent` and the candidate is
+   captured unformatted. Build output the formatter writes is never read.
 3. Capture keeps the formatted tree only when all of these hold: the
    formatter exited 0 within its timeout; the second run changed nothing
    (idempotent); no tracked file was removed; every changed file is one the
