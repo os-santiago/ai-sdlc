@@ -170,3 +170,87 @@ func TestSentinelRefusalsKeepTheirIdentity(t *testing.T) {
 		t.Fatal("service budget sentinel lost", err)
 	}
 }
+
+// No refusal ParseManifest can return quotes manifest content: not a field
+// error, and not the reviewed sentinels and their wrapped forms
+// (ErrReactorSelection with its found option, the unreadable-command error,
+// ErrGenerationEnv, ErrGenerationLength, ErrServiceBudget).
+func TestNoParseRefusalEchoesManifestContent(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("Y", 36)
+	commands := map[string][]string{
+		"attached selection value": {"mvn", "-o", "--projects=" + secret, "test"},
+		"single-dash attached":     {"mvn", "-o", "-pl=" + secret, "test"},
+		"resume from value":        {"mvn", "-o", "--resume-from=:" + secret, "test"},
+		"assignment word":          {"env", "MAVEN_ARGS=--projects=" + secret, "mvn", "-o", "test"},
+		"expansion program":        {"${TOKEN:-" + secret + "}", "test"},
+		"command substitution":     {"sh", "-c", "$(echo " + secret + ") test"},
+		"backquote":                {"sh", "-c", "`" + secret + "` test"},
+		"env split string":         {"env", "--split-string=mvn -o -pl " + secret},
+		"env -S cluster":           {"env", "-iS" + secret},
+		"xargs path":               {"/opt/" + secret + "/xargs", "mvn"},
+	}
+	for name, command := range commands {
+		m := withDependencies()
+		m.Verification.Command = command
+		_, err := ParseManifest(m.Canonical())
+		if !errors.Is(err, ErrReactorSelection) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "YYYY") {
+			t.Errorf("%s: %v", name, err)
+		}
+		// The same word in an analysis command.
+		m = withDependencies()
+		m.Verification.Analysis = &Analysis{Commands: [][]string{command}, TimeoutSeconds: 60}
+		_, err = ParseManifest(m.Canonical())
+		if !errors.Is(err, ErrReactorSelection) || strings.Contains(err.Error(), secret) {
+			t.Errorf("%s (analysis): %v", name, err)
+		}
+	}
+	m := withDependencies()
+	m.Verification.Env = map[string]string{"MAVEN_ARGS": "-o --projects=" + secret}
+	if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrReactorSelection) || strings.Contains(err.Error(), secret) {
+		t.Error("manifest MAVEN_ARGS:", err)
+	}
+	m = withToolchain()
+	m.Verification.Env = map[string]string{"GOFLAGS": "-modfile=/scratch/" + secret}
+	if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrGenerationEnv) || strings.Contains(err.Error(), secret) {
+		t.Error("generation env:", err)
+	}
+	m = withServices(postgresService())
+	m.Verification.Services[0].Env["POSTGRES_PASSWORD"] = secret
+	m.Verification.Repeat, m.Verification.TimeoutSeconds = 3, 600
+	if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrServiceBudget) || strings.Contains(err.Error(), secret) {
+		t.Error("service budget:", err)
+	}
+}
+
+func TestReactorRefusalsNameOnlyFixedWords(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("X", 36)
+	for word, want := range map[string]string{"-pl": "-pl", "--pl=" + secret: "--pl", "--projects=" + secret: "--projects",
+		"-rf=:" + secret: "-rf", "--resume-from": "--resume-from"} {
+		if got := selectionOption(word); got != want {
+			t.Errorf("selectionOption(%q) = %q, want %q", word, got, want)
+		}
+	}
+	for word, want := range map[string]string{
+		"$(" + secret + ")": "a command substitution", "`" + secret: "a command substitution", "$" + secret: "a shell expansion",
+		"/opt/" + secret + "/xargs": "a program that adds arguments (xargs)", "/opt/" + secret + "/bash": "shells nested more than 4 deep (bash)",
+		"-S" + secret: "an env -S (--split-string) option", secret: "an unreadable word"} {
+		if got := unreadableKind(word); got != want {
+			t.Errorf("unreadableKind(%q) = %q, want %q", word, got, want)
+		}
+	}
+}
+
+func TestReservedEnvNamesAndRecipeCountAreNamed(t *testing.T) {
+	m := generic()
+	m.Verification.Env = map[string]string{"LD_PRELOAD": "/opt/x.so"}
+	if err := refusal(t, m); err.Error() != "invalid project manifest: verification.env.LD_PRELOAD is reserved (HOME, TMPDIR, CI, LC_ALL, TZ and LD_* cannot be set)" {
+		t.Fatal(err)
+	}
+	m = generic()
+	for i := range 9 {
+		m.Recipes = append(m.Recipes, Recipe{Name: "oracle" + string(rune('a'+i)) + "/v1", Marker: "none"})
+	}
+	if err := refusal(t, m); err.Error() != "invalid project manifest: recipes has 9 entries; it needs 0..8" {
+		t.Fatal(err)
+	}
+}

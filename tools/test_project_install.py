@@ -98,6 +98,7 @@ class ProjectManifestInstallTests(unittest.TestCase):
             self._refused(stderr)
         self.assertEqual(str(caught.exception), 'The pinned migrator refused the project manifest: '
                          'invalid project manifest: verification.timeoutSeconds 1200 is outside 30..600')
+        self.assertIs(caught.exception.__suppress_context__, True)
         self.assertIsNone(caught.exception.__cause__)
         # The fixed refusals of the migrator are shown too.
         with self.assertRaises(ValueError) as caught:
