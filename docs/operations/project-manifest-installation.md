@@ -957,7 +957,11 @@ attempt (issue #1512):
    `ai-sdlc-verifiers` (`format-<id>`): the runner imports the tree, runs the
    formatter once and, when it changed tracked files, once more on a fresh
    copy of its output, and writes one bounded result line with the changed
-   files. Build output the formatter writes is never read.
+   files. A second run that times out, or that a signal killed or that never
+   started, reports its own timeout or cause, decided as a first run's would
+   be; a second run that exits nonzero by itself judged only the formatter's
+   own output, so it is `refused/not-idempotent` and the candidate is
+   captured unformatted. Build output the formatter writes is never read.
 3. Capture keeps the formatted tree only when all of these hold: the
    formatter exited 0 within its timeout; the second run changed nothing
    (idempotent); no tracked file was removed; every changed file is one the
@@ -979,10 +983,48 @@ The worker's capture line names the outcome, for example
 `untouched-path`, `outside-paths`, `harness`, `publication-scope`,
 `publication-limits`, `reverts-candidate`) and `skipped` (`installation`,
 `time`, `dependencies-unavailable`, `external-review`, `infrastructure`,
-`candidate-invalid`). A repair whose only difference from the refused
+`candidate-invalid`, `formatter-unavailable`). A repair whose only difference from the refused
 candidate was formatting is refused as `repair-no-change`.
 
-The step never stops a run and calls no model. It needs both formatter
+The step calls no model. It stops a run in one case only: a formatter that
+ran and exited with its own nonzero verdict refused the candidate's tree,
+and the capture is refused as `capture-format-failed` (issue #1831). It is
+not captured unformatted and handed to verification unnoticed. An exit that
+is no verdict on the candidate skips the step, and the candidate is captured
+unformatted as before. The runner's own observation decides first, not the
+exit code alone:
+
+- `skipped/formatter-unavailable`: the runner found no such program on the
+  reviewed `PATH` (exit 127) or could not start it, or a shell wrapper
+  exited 127 ("not found") or 126 ("cannot execute");
+- `skipped/infrastructure`: the runner saw a signal kill the formatter (an
+  out-of-memory kill, say), or a shell wrapper exited 129 to 192 (128 plus
+  a signal number).
+
+Any other exit is the formatter's verdict, including 125, 128 or 200
+exited by the command itself.
+
+Exit 124 is a timeout only when the step's own `timeoutSeconds` expired. A
+`timeout` wrapper inside the format command exits 124 on its own expiry,
+which is the command's verdict and refuses the capture: bound the formatter
+with `timeoutSeconds` instead. Each outcome is counted in
+[`ai_sdlc_candidate_format_total`](metrics.md#candidate-format), so a
+formatter that cannot run on any candidate shows there (and in the worker's
+capture line) rather than passing silently. A changed file that does not parse is
+normally caught earlier, by the launcher's
+[syntax gate](executor-failure-diagnostics.md#syntax-invalid-exit-29), which
+feeds it back to the generation. A formatter that fails on files the
+candidate did not touch (for example an intentionally invalid fixture) stops
+every candidate in the same way. **Upgrade note:** before this change such a
+formatter was recorded as `failed/formatter-exit` and the candidate went on
+unformatted; now every candidate of that repository stops as
+`capture-format-failed`. Before upgrading, run the manifest's format command
+on the base branch: it must exit 0. `format.paths` does not help here: it
+only limits which of the formatter's changes capture accepts, and the
+formatter's exit is decided before those paths are checked. Exclude the
+offending files in `verification.format.command` itself (for example
+`ruff format --exclude tests/fixtures`) or in the formatter's own
+configuration (`extend-exclude` in `ruff.toml`), or fix them. It needs both formatter
 timeouts, two minutes and its 25-second cleanup bound of the attempt's
 claim before capture; a generation that used its whole budget is captured
 unformatted (`skipped/time`). The pod and its ConfigMap are deleted before

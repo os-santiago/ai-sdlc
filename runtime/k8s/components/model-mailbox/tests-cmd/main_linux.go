@@ -353,7 +353,10 @@ func formatCandidate(ctx context.Context, args []string, out io.Writer, parent, 
 
 // formatRuns runs the formatter on workspace (an import of tree) and, when it
 // changed tracked files, once more on a fresh copy of its output under
-// scratch, and returns the result.
+// scratch, and returns the result. A second run that times out or that the
+// runner observed (a signal, a program not started) reports its own exit
+// code, timeout and cause; one that exits nonzero by itself is not
+// idempotent.
 func formatRuns(ctx context.Context, v project.Verification, tree workspacebundle.Bundle, workspace, scratch string) (candidateformat.Result, error) {
 	// The workspace directory's identity is fixed before any repository
 	// code runs; a formatter that replaces it is never read
@@ -363,11 +366,11 @@ func formatRuns(ctx context.Context, v project.Verification, tree workspacebundl
 		return candidateformat.Result{}, runnerFailure(repositorytests.RunnerFailureTreeMismatch, "imported tree does not match")
 	}
 	runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: scratch, ReapAll: os.Getpid() == 1}
-	code, timedOut, err := runner.Format(ctx)
+	code, timedOut, cause, err := runner.Format(ctx)
 	if err != nil {
 		return candidateformat.Result{}, runnerFailureWrap(repositorytests.RunnerFailureFormatError, err)
 	}
-	result := candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: code, TimedOut: timedOut, Removed: []string{}, Changes: []candidateformat.Change{}}
+	result := candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: code, TimedOut: timedOut, Removed: []string{}, Changes: []candidateformat.Change{}, Cause: formatCause(cause)}
 	if code != 0 || timedOut {
 		return result, nil
 	}
@@ -388,13 +391,39 @@ func formatRuns(ctx context.Context, v project.Verification, tree workspacebundl
 	if err != nil {
 		return candidateformat.Result{}, runnerFailure(repositorytests.RunnerFailureFormatCopy, "format copy failed")
 	}
-	code, timedOut, err = second.Format(ctx)
+	code, timedOut, cause, err = second.Format(ctx)
 	if err != nil {
 		return candidateformat.Result{}, runnerFailureWrap(repositorytests.RunnerFailureFormatError, err)
 	}
+	switch {
+	case timedOut || cause != "":
+		// A timeout or a runner observation (a signal, a program not
+		// started) keeps its own treatment, as for a first run, instead of
+		// reading as a formatter that is not idempotent.
+		result.ExitCode, result.TimedOut, result.Cause = code, timedOut, formatCause(cause)
+		return result, nil
+	case code != 0:
+		// A verdict of the second run judges the formatter's own output,
+		// not the candidate the first run accepted: an unstable formatter
+		// is not idempotent, and the candidate is captured unformatted,
+		// never refused as format-failed (PR #1833 delta re-audit P2).
+		result.Idempotent = false
+		return result, nil
+	}
 	changes, removed, truncated := candidateformat.Collect(second.Workspace, secondRoot, formatted)
-	result.Idempotent = code == 0 && !timedOut && len(changes) == 0 && len(removed) == 0 && !truncated
+	result.Idempotent = len(changes) == 0 && len(removed) == 0 && !truncated
 	return result, nil
+}
+
+// formatCause maps the runner's observation to the result's cause.
+func formatCause(cause string) string {
+	switch cause {
+	case repositorytests.FormatCauseUnavailable:
+		return candidateformat.CauseUnavailable
+	case repositorytests.FormatCauseSignal:
+		return candidateformat.CauseSignal
+	}
+	return ""
 }
 
 // runFlags reads the optional arguments after the five positional ones:

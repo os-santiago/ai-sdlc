@@ -132,6 +132,9 @@ var (
 		OneOf("reason", IntakeAuthorizationUnavailableReasons...))
 	intakeAuthorizationUnavailableIssues = Default.NewGauge("ai_sdlc_intake_authorization_unavailable_issues",
 		"Issues whose authorization was unavailable in at least 5 intake scans in a row (in memory: a restart resets it); each keeps its hold and its open dependency disposition until a scan reads it.")
+	candidateFormats = Default.NewCounter("ai_sdlc_candidate_format_total",
+		"Format step outcomes at candidate capture, by outcome and reason (docs/operations/metrics.md#candidate-format): skipped/infrastructure and skipped/formatter-unavailable mean the manifest's formatter could not run, so candidates reach verification unformatted.",
+		OneOf("outcome", CandidateFormatOutcomes...), OneOf("reason", CandidateFormatReasons...))
 	intakeReadinessInherited = Default.NewCounter("ai_sdlc_intake_readiness_inherited_total",
 		"Eligible issue revisions the intake recorded on an earlier base revision's recent ready result while their own base revision was checked for the first time (readiness-inherited, docs/operations/repository-readiness.md).")
 )
@@ -297,6 +300,24 @@ func Stop(component, loop, stage string) { stops.Inc(component, loop, stage) }
 func ModelCall(role, outcome string, elapsed time.Duration) {
 	modelCalls.Inc(role, outcome)
 	modelCallSeconds.Observe(elapsed.Seconds(), role, outcome)
+}
+
+// CandidateFormatOutcomes and CandidateFormatReasons are the closed label
+// sets of the format step's evidence at capture (candidateformat outcomes
+// and reasons; "none" for an outcome without a reason).
+var CandidateFormatOutcomes = []string{"applied", "unchanged", "failed", "refused", "skipped"}
+var CandidateFormatReasons = []string{"none", "formatter-exit", "formatter-timeout", "result-invalid", "not-idempotent", "removed-file", "truncated",
+	"unknown-path", "untouched-path", "outside-paths", "harness", "publication-scope", "publication-limits", "reverts-candidate", "installation", "time",
+	"dependencies-unavailable", "external-review", "infrastructure", "candidate-invalid", "formatter-unavailable"}
+
+// CandidateFormat counts one format step outcome at capture. An empty
+// reason is "none"; values outside the closed sets are recorded as
+// "other".
+func CandidateFormat(outcome, reason string) {
+	if reason == "" {
+		reason = "none"
+	}
+	candidateFormats.Inc(outcome, reason)
 }
 
 // AlreadySatisfiedReviewOutcomes is the closed label set of the independent

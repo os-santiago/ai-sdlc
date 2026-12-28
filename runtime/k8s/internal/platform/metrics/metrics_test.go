@@ -217,14 +217,17 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 	// An unknown reason is dropped, not recorded (and never folded to "other").
 	MergeWaiting(map[string]int{"review-threads-unresolved": 3, "forge said: blocked by @someone": 1}, 2)
 	MergeParked(map[string]int{"closed": 1, "reopened by someone": 4})
+	CandidateFormat("skipped", "infrastructure")
+	CandidateFormat("applied", "")
+	CandidateFormat("skipped", "pod said: OOMKilled")
 	allowed := map[string]map[string]bool{
 		"component": set(append(Components, Other)...),
 		"loop":      set(append(Loops, Other)...),
 		"role":      set(append(ModelRoles, Other)...),
-		"outcome":   set(append(append(append(append(ModelOutcomes, DeliveryOutcomes...), ReconciliationOutcomes...), MergeReconciliationOutcomes...), Other)...),
+		"outcome":   set(append(append(append(append(append(ModelOutcomes, DeliveryOutcomes...), ReconciliationOutcomes...), MergeReconciliationOutcomes...), CandidateFormatOutcomes...), Other)...),
 		"effect":    set(append(ReconciliationEffects, Other)...),
 		"journal":   set(append(QuarantineJournals, Other)...),
-		"reason":    set(append(append(MergeWaitReasons, MergeParkReasons...), Other)...),
+		"reason":    set(append(append(append(MergeWaitReasons, MergeParkReasons...), CandidateFormatReasons...), Other)...),
 		"state":     set(append(CIFailureRepairStates, Other)...),
 		"stage":     nil, // bounded by the diagnostic functions and the charset
 	}
@@ -291,6 +294,15 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 	}
 	if v, _ := Default.Sample("ai_sdlc_merge_unresolved_review_threads"); v != 2 {
 		t.Fatal("unresolved thread count not recorded", v)
+	}
+	if v, _ := Default.Sample("ai_sdlc_candidate_format_total", "skipped", "infrastructure"); v != 1 {
+		t.Fatal("format skip not counted", v)
+	}
+	if v, _ := Default.Sample("ai_sdlc_candidate_format_total", "applied", "none"); v != 1 {
+		t.Fatal("format outcome without a reason not counted as none", v)
+	}
+	if v, _ := Default.Sample("ai_sdlc_candidate_format_total", "skipped", Other); v != 1 {
+		t.Fatal("free-form format reason not folded", v)
 	}
 	ForgetQuarantined("merge")
 	if _, ok := Default.Sample("ai_sdlc_quarantined", "merge"); ok {

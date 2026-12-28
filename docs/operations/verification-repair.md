@@ -965,9 +965,11 @@ neither the tool's candidate nor the build check. The export used to read
 every file of the repository, so such a file reached verification, review and
 publication although no `build_test` run and no build check ever saw it.
 
-With generator tools offered, the launcher therefore aligns the export with
-`GitCandidate` before every exit the controller exports (0, 23, 25, 26, 27
-and 28): it removes each file the candidate's ignore rules ignore that is not
+The launcher therefore aligns the export with `GitCandidate` before every
+exit the controller exports (0, 23, 25, 26, 27 and 28). Since issue #1831 it
+does so with or without generator tools, because the
+[syntax gate](executor-failure-diagnostics.md#syntax-invalid-exit-29) lists
+the candidate with the same ignore rules: it removes each file the candidate's ignore rules ignore that is not
 in the baseline commit, and each directory left empty by a removal. The
 exported candidate then holds exactly the files `GitCandidate` stages:
 

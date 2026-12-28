@@ -99,7 +99,7 @@ from socketserver import ThreadingMixIn
 from codexcli_openai_wrapper import REFUSAL_REASONS, Handler, narrow_tools, tool_allowlist
 from model_adapters import adapter_from_environ
 from model_benchmark import BenchmarkFailed, benchmark
-from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, FAILURE_CLASSES,  # noqa: F401
+from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, COMPLETION_STATUSES, FAILURE_CLASSES,  # noqa: F401
                              TRANSIENT_BACKOFF_JITTER, TRANSIENT_BACKOFF_SECONDS, TRANSIENT_CLASSES,
                              TRANSIENT_RETRIES, TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
                              TRANSIENT_RETRY_MIN_SECONDS, TRANSIENT_RETRY_PAUSE_SECONDS,
@@ -172,7 +172,11 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     (``retriedReason``) and, when it was an upstream HTTP status, that status
     (``retriedStatus``); a failed call answered by the upstream with an HTTP
     error records the status (``upstreamStatus``: 401, 403, 429, ...), so an
-    operator can tell a refused credential from a rate limit. A transient
+    operator can tell a refused credential from a rate limit, and a failed
+    call whose answer was accepted and then failed (empty, cut off or outside
+    the contract) records that answer's status (200 or 202); a successful
+    call records the status that answered it (``upstreamStatus``: 200 or
+    202, issue #1829), so a provider answering 202 stays visible. A transient
     failure that was not retried names why (``retryStop``, one of
     ``RETRY_STOPS``; issue #1816). Never request or
     response content, tool names or paths.
@@ -212,6 +216,8 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
         event["retryStop"] = retry_stop
     if outcome == "failed" and type(upstream_status) is int and 100 <= upstream_status <= 599:
         event["upstreamStatus"] = upstream_status
+    elif outcome == "ok" and type(upstream_status) is int and upstream_status in COMPLETION_STATUSES:
+        event["upstreamStatus"] = upstream_status
     if type(request_bytes) is int and 0 < request_bytes <= 64 * 1024 * 1024:
         event["requestBytes"] = request_bytes
     if type(compacted) is int and 0 < compacted <= 256:
@@ -240,6 +246,15 @@ def _retries(failures, outcome, name):
     attempts before a transient retry (``failures``) and the last one."""
     values = [getattr(attempt, name, 0) for attempt in list(failures) + [outcome]]
     return max(value if type(value) is int else 0 for value in values)
+
+
+def _status(error):
+    """The upstream status a failed call's event names: the HTTP error that
+    refused it (``upstream_status``), else the accepted status (200 or 202)
+    of an answer that failed after it was received (``answered_status``,
+    which the retry policy never reads; audit of #1830)."""
+    status = getattr(error, "upstream_status", None)
+    return status if status is not None else getattr(error, "answered_status", None)
 
 
 def _sizes(failures, outcome):
@@ -409,7 +424,7 @@ class GatewayHandler(Handler):
                                             rewrite_retries=_retries(failures, error, "rewrite_retries"),
                                             copy_retries=_retries(failures, error, "copy_retries"),
                                             delete_retries=_retries(failures, error, "delete_retries"),
-                                            upstream_status=getattr(error, "upstream_status", None), retry_stop=stop,
+                                            upstream_status=_status(error), retry_stop=stop,
                                             **self._retried(failures, waited), **_sizes(failures, error)))
                 # A final 429, or a paced call whose budget ran out (whatever
                 # HTTP failure came last), is the provider's rate limit.
@@ -426,6 +441,7 @@ class GatewayHandler(Handler):
                                         copy_passed=getattr(completion, "copy_passed", 0),
                                         delete_retries=_retries(failures, completion, "delete_retries"),
                                         delete_passed=getattr(completion, "delete_passed", 0),
+                                        upstream_status=getattr(completion, "upstream_status", None),
                                         **self._retried(failures, waited), **_sizes(failures, completion)))
             return completion.message
         finally:
