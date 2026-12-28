@@ -2732,7 +2732,10 @@ class StallCapAdapterTests(StallCase):
                                                                        choices=False)), sse_event(b"[DONE]")]
         StallUpstream.script = [("stream", 0, pieces, 0.15)]
         started = time.monotonic()
-        result = self.adapter().complete(REQUEST, 20, stall=lambda now: 0.5)
+        try:
+            result = self.adapter().complete(REQUEST, 20, stall=lambda now: 0.5)
+        except RuntimeError as error:
+            self.fail("a streaming answer was cut as %s" % model_gateway.failure_class(error))
         self.assertGreater(time.monotonic() - started, 1.0)
         self.assertEqual((result.message["content"].strip(), result.completion_tokens), (" ".join(["word"] * 8), 1872))
         self.assertEqual(StallUpstream.cut, [])
