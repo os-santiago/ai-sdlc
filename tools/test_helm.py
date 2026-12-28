@@ -691,10 +691,15 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(env(docs, 'ai-sdlc-worker')['AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD'], 'true')
         self.assertEqual(env(docs, 'ai-sdlc-verifier')['AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD'], 'false')
         self.assertEqual(rendered.stdout.count('AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD'), 2)
+        # The stall cap (issue #1857): only the review gateway, fixed.
+        self.assertEqual(env(docs, 'ai-sdlc-verifier')['AI_SDLC_MODEL_STALL_CAP'], 'derived')
+        self.assertNotIn('AI_SDLC_MODEL_STALL_CAP', env(docs, 'ai-sdlc-worker'))
+        self.assertEqual(rendered.stdout.count('AI_SDLC_MODEL_STALL_CAP'), 1)
         # The agent-cli gateway (codex_gateway.py) has no adapters: nothing renders.
         cli, _ = self.sandbox_docs({'review': review})
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertNotIn('AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD', cli.stdout)
+        self.assertNotIn('AI_SDLC_MODEL_STALL_CAP', cli.stdout)
 
     def test_the_upstream_request_limit_renders_only_when_declared(self):
         # #1015: an optional declaration reaches both gateways; without it no

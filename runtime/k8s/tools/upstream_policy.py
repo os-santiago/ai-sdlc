@@ -27,12 +27,17 @@ identically, whatever the installation mode (issues #1603, #1604):
   retry window, and every refused retry names why (``RETRY_STOPS``). Such a
   caller may also pass the slowest answer it recently observed
   (``recent_max``, ``AnswerLatency``; issue #1849), so that a deadline the
-  paced waits caused is named so (``PACED_STOPS``).
+  paced waits caused is named so (``PACED_STOPS``). A caller that passes a
+  ``stall_cap`` (the review gateway's real calls, issue #1857) lets one
+  streamed attempt that has received no response headers within that many
+  seconds be abandoned and retried, only when the retry is certain to be
+  admitted with a full budget (``stall_admitted``).
 
 Standard library only: the installer imports it from a repository checkout
 and the gateway image copies it beside the gateway.
 """
 import collections
+import math
 import os
 import random
 import re
@@ -230,6 +235,34 @@ RETRY_STOPS = (STOP_BUDGET_PACED, STOP_BUDGET, STOP_WINDOW, STOP_RETRY_CAP, STOP
 # like a final 429 (``upstream-rate-limited``).
 PACED_STOPS = (STOP_BUDGET_PACED, STOP_DEADLINE_PACED)
 
+# The per-attempt stall cap (issue #1857). Run 8: a review call of about
+# 160 s lost about 136 s to one attempt that produced nothing until the
+# provider's own gateway answered 502, and the retry then answered in a few
+# seconds. A caller that passes a ``stall_cap`` (only the review gateway, and
+# only on a streamed upstream) has an attempt that received no response
+# headers within it abandoned as STALL_FAILURE and retried. The cap measures
+# only the time to the response headers of a streamed request, never the
+# answer: a long streamed answer is not cut. It is derived from the gateway's
+# benchmark profile and the request's size (``stall_cap``), never configured:
+#   cap = max(STALL_FLOOR_SECONDS,
+#             ceil(STALL_SAFETY * (latencySeconds
+#                  + max(planning promptTokens, requestBytes / STALL_BYTES_PER_TOKEN) / promptTokensPerSecond)))
+# STALL_BYTES_PER_TOKEN is a low estimate of bytes per token (JSON-escaped
+# code runs about 3-4), so the prompt is overestimated and the cap with it.
+# An attempt is capped only when the retry after it is certain to be
+# admitted with at least TRANSIENT_RETRY_MIN_SECONDS (``stall_admitted``),
+# and at most STALL_RETRIES times per call: a call's last attempt keeps its
+# whole budget, and a model that hangs on every attempt is waited for as
+# before.
+STALL_FLOOR_SECONDS = 45
+STALL_SAFETY = 3
+STALL_BYTES_PER_TOKEN = 2
+STALL_RETRIES = 1
+# The slack kept beside the retry's minimum budget, for the time between the
+# admission check and the stall timer, and between the timer and the wait.
+STALL_SLACK_SECONDS = 1
+STALL_FAILURE = "upstream stall: no response headers"
+
 # The recent answer latencies (issue #1849): the last ANSWER_SAMPLES
 # answering attempts of successful calls; their maximum is used once at
 # least ANSWER_SAMPLES_MIN are known (``AnswerLatency.recent_max``). The
@@ -243,6 +276,7 @@ ANSWER_SECONDS_MAX = 3600
 # Anything else is logged as "other"; no message text or content is logged.
 FAILURE_CLASSES = (
     ("upstream request too large", "upstream-request-too-large"),
+    (STALL_FAILURE, "stall"),
     ("truncated completion", "truncated"),
     ("degenerate completion", "degenerate"),
     ("completion deadline exceeded", "deadline"),
@@ -252,8 +286,9 @@ FAILURE_CLASSES = (
     ("model upstream unavailable", "unavailable"),
     ("invalid", "invalid"),
 )
-# The failure classes a retry may follow; only "backend" today.
-TRANSIENT_CLASSES = ("backend",)
+# The failure classes a retry may follow: "backend", and "stall" (issue
+# #1857), which only an attempt under a ``stall_cap`` can raise.
+TRANSIENT_CLASSES = ("backend", "stall")
 
 
 def retry_after(headers):
@@ -460,6 +495,55 @@ class AnswerLatency:
         if len(samples) < ANSWER_SAMPLES_MIN:
             return None
         return max(samples)
+
+
+def stall_cap(profile, request_bytes):
+    """The per-attempt stall cap in whole seconds for a request of
+    ``request_bytes`` (issue #1857), from the gateway's benchmark ``profile``
+    (basis ``throughput``: ``latencySeconds``, ``promptTokensPerSecond`` and
+    the planning ``promptTokens``); None when either is missing or out of
+    bounds, so no cap applies. See STALL_FLOOR_SECONDS for the formula."""
+    if not isinstance(profile, dict) or profile.get("basis") != "throughput":
+        return None
+    latency, rate = profile.get("latencySeconds"), profile.get("promptTokensPerSecond")
+    planning = profile.get("planning")
+    planned = planning.get("promptTokens") if isinstance(planning, dict) else None
+    if (type(latency) not in (int, float) or not 0 <= latency <= ANSWER_SECONDS_MAX
+            or type(rate) not in (int, float) or not 0 < rate <= 1e9 or math.isnan(rate)
+            or type(planned) is not int or not 0 < planned <= 10_000_000
+            or type(request_bytes) is not int or not 0 < request_bytes <= 64 * 1024 * 1024):
+        return None
+    tokens = max(planned, request_bytes / STALL_BYTES_PER_TOKEN)
+    return max(STALL_FLOOR_SECONDS, math.ceil(STALL_SAFETY * (latency + tokens / rate)))
+
+
+def stall_admitted(cap, now, deadline, attempts, window, min_seconds=TRANSIENT_RETRY_MIN_SECONDS):
+    """``cap`` when an upstream post starting at ``now`` may be abandoned
+    after ``cap`` seconds without response headers (issue #1857), else None.
+    Only when the retry after it is certain to be admitted by
+    ``wait_for_retry`` with a full budget: no earlier stall in this call
+    (``STALL_RETRIES``), under ``TRANSIENT_RETRIES``, the last-chance retry
+    (#1650) not spent, at least the shortest pause left in the retry
+    ``window``, and at least ``min_seconds`` plus STALL_SLACK_SECONDS left
+    after the cap and the longest wait the retry could plan (its backoff step
+    at the top of its jitter, cut to the window left). A stall has no HTTP
+    status, so that wait is never the paced one."""
+    if type(cap) not in (int, float) or cap <= 0 or attempts is None:
+        return None
+    failures = attempts.failures
+    if sum(1 for failure in failures if failure_class(failure) == "stall") >= STALL_RETRIES:
+        return None
+    retry = len(failures)
+    if retry >= TRANSIENT_RETRIES or attempts.last_chance:
+        return None
+    window_left = window - attempts.waited
+    if window_left < TRANSIENT_RETRY_PAUSE_SECONDS:
+        return None
+    step = TRANSIENT_BACKOFF_SECONDS[min(retry, len(TRANSIENT_BACKOFF_SECONDS) - 1)]
+    longest = min(step * (1 + TRANSIENT_BACKOFF_JITTER), window_left)
+    if deadline - (now + cap) - longest < min_seconds + STALL_SLACK_SECONDS:
+        return None
+    return cap
 
 
 def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
@@ -684,7 +768,7 @@ class Attempts:
 
 def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT_RETRY_MIN_SECONDS,
                       is_transient=transient, pause=retry_pause, started=None, attempts=None, window=None,
-                      last_chance=None, paced=False, cancelled=None, sleep=None, recent_max=None):
+                      last_chance=None, paced=False, cancelled=None, sleep=None, recent_max=None, stall_cap=None):
     """``call(budget)`` within ``seconds``, attempted again after each
     transient failure as ``wait_for_retry`` decides, while the retry
     ``window`` (default: the installation's ``retry_window``) lasts. Returns ``(result,
@@ -712,14 +796,24 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
     only names a failure, never refuses a retry: a paced call's last attempt
     that runs into the deadline because of its paced waits
     (``paced_deadline_caused``), and that the rules above did not name, is
-    raised as itself with ``attempts.stop`` ``STOP_DEADLINE_PACED``."""
+    raised as itself with ``attempts.stop`` ``STOP_DEADLINE_PACED``.
+
+    ``stall_cap`` (issue #1857, the review gateway's ``stall_cap``) calls
+    ``call(budget, stall)`` instead, where ``stall(now)`` is
+    ``stall_admitted`` for this call: the cap for an upstream post starting
+    at ``now``, or None. A post abandoned by it fails as STALL_FAILURE, a
+    transient failure without an HTTP status that the unchanged
+    ``wait_for_retry`` then retries."""
     deadline = (time.monotonic() if started is None else started) + seconds
     window = _configured_window() if window is None else window
     attempts, budget = attempts if attempts is not None else Attempts(), seconds
+
+    def stall(now):
+        return stall_admitted(stall_cap, now, deadline, attempts, window, min_seconds)
     while True:
         attempt = time.monotonic()
         try:
-            result = call(budget)
+            result = call(budget) if stall_cap is None else call(budget, stall)
         except Exception as error:
             attempts.seconds = time.monotonic() - attempt
             if (attempts.failures and failure_class(error) == "deadline"

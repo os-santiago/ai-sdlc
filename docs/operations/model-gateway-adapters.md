@@ -880,6 +880,64 @@ The examples:
 {"event": "model-call", "outcome": "failed", "seconds": 300.0, "budgetSeconds": 300, "reason": "deadline", "retried": 5, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 67.0, "upstreamStatus": 200, "retryStop": "deadline-after-pacing"}
 ```
 
+### Stalled review attempts (stall cap)
+
+In run 8 of the daily-release validation (issue #1857), each independent
+review lost about 136 s of its roughly 160 s budget to one upstream attempt
+that sent nothing until the provider's own gateway answered `502`. The retry
+then answered in a few seconds. The review gateway therefore caps how long
+one attempt may wait for the upstream's **response headers**:
+
+- **Only the review gateway.** The chart renders
+  `AI_SDLC_MODEL_STALL_CAP=derived` on the verifier's gateway only. It is a
+  fixed constant, not a values setting. Any other value stops the gateway at
+  startup with `model stall cap invalid`. Without it (the generation
+  gateway, or an older chart) nothing changes. The generation gateway had no
+  stalls in the same run, and its 300 s budget already absorbs one.
+- **Only the time to the headers of a streamed request.** The `openai`
+  adapter asks for `stream: true`, so an upstream that streams sends its
+  headers before the answer. Once the headers arrive, the cap is disarmed,
+  so a slow or long answer that is streaming is never cut. The cap applies
+  only after at least three answers from this upstream, all of them SSE
+  streams. One buffered answer (a server that ignored `stream`, or a
+  buffered `202`) turns it off until the gateway restarts. The `anthropic`
+  adapter (buffered) and the agent CLI never use it.
+- **Derived, never configured.** From the startup benchmark's profile (basis
+  `throughput`) and the request's size in bytes:
+  `cap = max(45, ceil(3 × (latencySeconds + max(planning promptTokens, requestBytes / 2) / promptTokensPerSecond)))`.
+  Two bytes per token is deliberately low, so the prompt, and with it the
+  cap, is overestimated. A hosted reviewer gets the 45 s floor. A slow local
+  model with a large prompt gets a cap too long to fit (see the next point),
+  so in practice it gets no cap.
+- **Inside the budget and the existing retry rules.** An attempt is capped
+  only if, when it starts, the retry that would follow is certain to be
+  admitted with a full budget. After the cap and the longest wait that
+  retry could plan (its backoff step × 1.25, cut to the retry window left),
+  at least 31 s must remain: the 30 s minimum plus 1 s of slack. On the first
+  attempt of a call that means at least 45 + 2.5 + 31 = 78.5 s. The retry
+  window must still hold the 1 s minimum pause, the last-chance retry
+  (#1650) must not have been used, and `TRANSIENT_RETRIES` must not be
+  reached. The retry itself goes through the unchanged window rules. A
+  stall has no HTTP status, so it never marks a call paced and never names
+  a rate limit.
+- **Once per call.** The attempt after a stall is never capped. It keeps the
+  whole rest of the budget, so a model that hangs on every attempt is
+  waited for exactly as before.
+- **Same request.** An attempt with no headers has produced no answer.
+  Chat Completions are stateless on the provider side, and the adapters
+  never run tools, so posting the same body again is the same as the
+  existing retry after a dropped connection.
+
+An abandoned attempt counts in `"retried"`. When it was the first failed
+attempt, `"retriedReason"` is `stall`. The event also carries `"stalled": 1`
+and the cap that applied (`"stallCapSeconds"`) on every outcome: `ok`,
+`failed` and `abandoned`. The startup benchmark event carries
+`"stallCap": "derived"` on a gateway with the cap.
+
+```json
+{"event": "model-call", "outcome": "ok", "seconds": 51.3, "budgetSeconds": 160, "promptTokens": 21400, "completionTokens": 310, "estimated": false, "retried": 1, "retriedReason": "stall", "stalled": 1, "stallCapSeconds": 45, "retryWaitSeconds": 2.1}
+```
+
 ## Upstream request limits
 
 Issue #1015. The mailbox bounds every model request at 128 KiB

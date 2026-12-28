@@ -830,6 +830,184 @@ def upstream_policy_failure():
     return RuntimeError("completion backend failed")
 
 
+class StallCapPolicyTests(unittest.TestCase):
+    """The per-attempt stall cap (issue #1857): its derivation, its admission
+    and ``call_with_retries(stall_cap=...)`` with an injected clock."""
+    PROFILE = {"basis": "throughput", "latencySeconds": 1.5, "promptTokensPerSecond": 2000.0,
+               "planning": {"promptTokens": 16384, "completionTokens": 1024}}
+
+    def setUp(self):
+        self.now, self.waits = [100.0], []
+        for patcher in (unittest.mock.patch.object(upstream_policy.time, "monotonic", lambda: self.now[0]),
+                        unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        self.waits.append(seconds)
+        self.now[0] += seconds
+
+    def profile(self, **changes):
+        profile = dict(self.PROFILE, **changes)
+        return profile
+
+    @staticmethod
+    def stalled(cap):
+        error = RuntimeError(upstream_policy.STALL_FAILURE)
+        error.stall_seconds = cap
+        return error
+
+    def test_the_cap_is_derived_from_the_profile_and_the_request_never_under_the_floor(self):
+        # A hosted reviewer: 3 x (1.5 + 16384 / 2000) = 29.1 s, under the floor.
+        self.assertEqual(upstream_policy.stall_cap(self.profile(), 10_000), upstream_policy.STALL_FLOOR_SECONDS)
+        # A large request counts at 2 bytes per token: 3 x (1.5 + 200000 / 2000) = 304.5 s.
+        self.assertEqual(upstream_policy.stall_cap(self.profile(), 400_000), 305)
+        # The floor, inclusive: exactly 45 s stays 45, a hair more rounds up.
+        exact = self.profile(latencySeconds=0, planning={"promptTokens": 30000})
+        self.assertEqual(upstream_policy.stall_cap(exact, 1), 45)
+        self.assertEqual(upstream_policy.stall_cap(dict(exact, planning={"promptTokens": 30002}), 1), 46)
+        # The request overrides the planning envelope only when it is larger.
+        self.assertEqual(upstream_policy.stall_cap(exact, 60000), 45)
+        self.assertEqual(upstream_policy.stall_cap(exact, 60004), 46)
+
+    def test_no_cap_without_a_usable_profile_or_request_size(self):
+        for profile in (None, {}, self.profile(basis="tool-call-latency"), self.profile(latencySeconds=None),
+                        self.profile(latencySeconds=-1), self.profile(latencySeconds=True),
+                        self.profile(promptTokensPerSecond=0), self.profile(promptTokensPerSecond=float("nan")),
+                        self.profile(promptTokensPerSecond="2000"), self.profile(planning=None),
+                        self.profile(planning={"promptTokens": 0})):
+            with self.subTest(profile=profile):
+                self.assertIsNone(upstream_policy.stall_cap(profile, 10_000))
+        for size in (None, 0, -1, True, 1.5, 64 * 1024 * 1024 + 1):
+            with self.subTest(size=size):
+                self.assertIsNone(upstream_policy.stall_cap(self.profile(), size))
+
+    def test_admission_needs_a_full_retry_after_the_cap_and_the_longest_wait(self):
+        """First retry: the longest wait is 2 s x 1.25 = 2.5 s, so 45 + 2.5 +
+        30 + 1 = 78.5 s must be left; at 78.4 s the attempt is not capped."""
+        attempts = upstream_policy.Attempts()
+        admitted = lambda left, window=60: upstream_policy.stall_admitted(45, 100.0, 100.0 + left, attempts, window)
+        self.assertEqual(admitted(78.5), 45)
+        self.assertIsNone(admitted(78.4))
+        # The wait is cut to the window left, which must hold the shortest pause.
+        self.assertEqual(admitted(77.0, window=1), 45)
+        self.assertIsNone(admitted(76.9, window=1))
+        self.assertIsNone(admitted(500, window=0.9))
+        self.assertIsNone(admitted(500, window=0))
+        # A later retry plans a longer wait: after two failures, 10 x 1.25.
+        attempts.failures = [RuntimeError("completion backend failed")] * 2
+        self.assertEqual(admitted(88.5), 45)
+        self.assertIsNone(admitted(88.4))
+
+    def test_admission_refuses_a_second_stall_the_last_chance_the_retry_cap_and_no_cap(self):
+        attempts = upstream_policy.Attempts()
+        admitted = lambda cap=45: upstream_policy.stall_admitted(cap, 100.0, 400.0, attempts, 60)
+        self.assertEqual(admitted(), 45)
+        for cap in (None, 0, -1, "45"):
+            self.assertIsNone(admitted(cap))
+        attempts.failures = [self.stalled(45)]
+        self.assertIsNone(admitted())
+        attempts.failures, attempts.last_chance = [], True
+        self.assertIsNone(admitted())
+        attempts.last_chance = False
+        attempts.failures = [RuntimeError("completion backend failed")] * upstream_policy.TRANSIENT_RETRIES
+        self.assertIsNone(admitted())
+        self.assertIsNone(upstream_policy.stall_admitted(45, 100.0, 400.0, None, 60))
+
+    def test_a_stall_is_a_transient_failure_named_stall_and_never_paced(self):
+        error = self.stalled(45)
+        self.assertEqual(upstream_policy.failure_class(error), "stall")
+        self.assertTrue(upstream_policy.transient(error))
+        attempts = upstream_policy.Attempts()
+        retry = upstream_policy.wait_for_retry(error, 0, self.now[0] + 100, attempts=attempts, window=60, paced=True,
+                                               sleep=self.sleep)
+        self.assertEqual((retry, attempts.paced, attempts.stop), ((98.0, 2.0), False, None))
+
+    def test_a_stalled_attempt_is_abandoned_and_retried_inside_the_budget(self):
+        """Run 8's shape on a 160 s review call: the first attempt would hang
+        136 s and then get a 502. With the cap it is abandoned at 45 s, the
+        retry gets the whole rest of the budget and no cap of its own."""
+        seen = []
+
+        def call(budget, stall):
+            cap = stall(self.now[0])
+            seen.append((round(budget, 1), cap))
+            if len(seen) == 1:
+                self.now[0] += cap
+                raise self.stalled(cap)
+            self.now[0] += 3
+            return "ok"
+        result, attempts = upstream_policy.call_with_retries(call, 160, paced=True, window=60, sleep=self.sleep,
+                                                             last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
+                                                             stall_cap=45)
+        self.assertEqual(result, "ok")
+        self.assertEqual(seen, [(160, 45), (113.0, None)])
+        self.assertEqual(self.waits, [2])
+        self.assertEqual(([upstream_policy.failure_class(f) for f in attempts.failures], attempts.stop, attempts.paced),
+                         (["stall"], None, False))
+        self.assertLessEqual(self.now[0], 100.0 + 160)
+
+    def test_without_a_cap_the_call_is_unchanged(self):
+        calls = []
+
+        def call(budget):
+            calls.append(budget)
+            return "ok"
+        self.assertEqual(upstream_policy.call_with_retries(call, 160, paced=True, sleep=self.sleep)[0], "ok")
+        self.assertEqual(calls, [160])
+
+    def test_a_call_too_short_for_a_retry_after_the_cap_is_never_capped(self):
+        caps = []
+
+        def call(budget, stall):
+            caps.append(stall(self.now[0]))
+            return "ok"
+        upstream_policy.call_with_retries(call, 78, paced=True, window=60, sleep=self.sleep, stall_cap=45)
+        upstream_policy.call_with_retries(call, 79, paced=True, window=60, sleep=self.sleep, stall_cap=45)
+        self.assertEqual(caps, [None, 45])
+
+    def test_a_retry_after_a_stall_that_fails_is_raised_as_itself(self):
+        """The retry after a stall is not capped; if it then runs into the
+        deadline, the deadline is raised (a stall has no HTTP status, so no
+        #1650 or #1818 rule names the earlier failure)."""
+        def call(budget, stall):
+            cap = stall(self.now[0])
+            if cap is not None:
+                self.now[0] += cap
+                raise self.stalled(cap)
+            self.now[0] += budget
+            raise RuntimeError("completion deadline exceeded")
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 160, paced=True, window=60, sleep=self.sleep,
+                                              last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS, stall_cap=45)
+        self.assertEqual(upstream_policy.failure_class(failed.exception), "deadline")
+        self.assertEqual((failed.exception.attempts.retries, failed.exception.attempts.stop), (1, None))
+        self.assertLessEqual(self.now[0], 100.0 + 160)
+
+    def test_after_paced_429s_a_stall_keeps_the_window_rules_and_the_pacing(self):
+        busy = RuntimeError("completion backend failed")
+        busy.upstream_status, busy.retry_after = 429, 1
+        steps = [busy]
+
+        def call(budget, stall):
+            if steps:
+                self.now[0] += 0.5
+                raise steps.pop(0)
+            cap = stall(self.now[0])
+            if cap is not None:
+                self.now[0] += cap
+                raise self.stalled(cap)
+            return "ok"
+        result, attempts = upstream_policy.call_with_retries(call, 160, paced=True, window=60, sleep=self.sleep,
+                                                             stall_cap=45)
+        self.assertEqual(result, "ok")
+        self.assertEqual([upstream_policy.failure_class(f) for f in attempts.failures], ["backend", "stall"])
+        # The 429's wait (Retry-After 1 s is only a lower bound: the first
+        # ladder step, 2 s), then the stall's on the window ladder: 5 s.
+        self.assertEqual(self.waits, [2, 5])
+        self.assertTrue(attempts.paced)
+        self.assertEqual(attempts.paced_waited, sum(self.waits))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,9 +76,13 @@ from codexcli_openai_wrapper import (MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_
 # benchmark's and the installer probe's); its names stay importable here.
 from upstream_policy import (ACCEPTED_STATUS, COMPLETION_STATUSES, COMPLETIONS_SUFFIX, FINISHED_202_ANTHROPIC,
                              FINISHED_202_OPENAI, MESSAGES_SUFFIX, RETRY_AFTER_DIGITS,  # noqa: F401
-                             RETRY_AFTER_MAX, RETRY_AFTER_TOO_LONG, SAMPLING_PARAMETERS, endpoint_path, rate_limit_reset,
-                             retry_after)
+                             RETRY_AFTER_MAX, RETRY_AFTER_TOO_LONG, SAMPLING_PARAMETERS, STALL_FAILURE, endpoint_path,
+                             rate_limit_reset, retry_after)
 
+# The accepted answers, all SSE streams, an adapter must have seen before a
+# stall cap may apply to it (issue #1857, ``Adapter.streams_reliably``); the
+# startup benchmark alone gives six.
+STREAM_EVIDENCE = 3
 # The worker/verifier broker allows the gateway timeout + 30 s (bounded at 600).
 UPSTREAM_SECONDS_MAX = 570
 # The startup benchmark derives timeouts of at least 30 s.
@@ -774,6 +778,11 @@ class _Call:
         self.upstream_streamed = False
         # The completion events that answer's stream delivered (``_Stream``).
         self.upstream_events = 0
+        # The caller's stall admission (issue #1857,
+        # ``upstream_policy.stall_admitted`` bound to its call): ``stall(now)``
+        # is the cap in seconds for a streamed post starting at ``now``, or
+        # None. None for every call that passes no cap.
+        self.stall = None
         # The payload whose compaction ``compacted`` counts, and the ids of
         # its tool result holders compacted so far.
         self.fitted = None
@@ -1263,19 +1272,61 @@ def upstream_tls_context(path):
 
 class _Deadline:
     """Shuts down the upstream socket at one total deadline, covering connect,
-    TLS, headers and a slowly dripped body."""
-    def __init__(self, seconds):
+    TLS, headers and a slowly dripped body.
+
+    With ``stall`` (seconds, issue #1857), it also shuts the socket down when
+    no response headers arrived within that many seconds (``stalled``).
+    ``headers`` disarms it; the two decide under one lock, so exactly one of
+    them wins."""
+    def __init__(self, seconds, stall=None):
         self.expired = threading.Event()
+        self.stalled = threading.Event()
+        self.answered = False
         self.sockets = []
         self.lock = threading.Lock()
         self.timer = threading.Timer(seconds, self.fire)
         self.timer.daemon = True
+        self.stall_timer = None
+        if stall is not None:
+            self.stall_timer = threading.Timer(stall, self.fire_stall)
+            self.stall_timer.daemon = True
 
     def track(self, sock):
         with self.lock:
             self.sockets.append(sock)
-            if self.expired.is_set():
+            if self.expired.is_set() or self.stalled.is_set():
                 self._close(sock)
+
+    def start(self):
+        self.timer.start()
+        if self.stall_timer is not None:
+            self.stall_timer.start()
+
+    def cancel(self):
+        self.timer.cancel()
+        if self.stall_timer is not None:
+            self.stall_timer.cancel()
+
+    def fire_stall(self):
+        """The stall cap passed: disconnects unless the headers came first
+        or the total deadline already fired."""
+        with self.lock:
+            if self.answered or self.expired.is_set():
+                return
+            self.stalled.set()
+            for sock in self.sockets:
+                self._close(sock)
+
+    def headers(self):
+        """The response headers arrived: disarms the stall cap. False when
+        the cap fired first (the attempt is then a stall)."""
+        with self.lock:
+            if self.stalled.is_set():
+                return False
+            self.answered = True
+        if self.stall_timer is not None:
+            self.stall_timer.cancel()
+        return True
 
     @staticmethod
     def _close(sock):
@@ -1413,7 +1464,16 @@ def size_refusal(failure, sent):
     return isinstance(head, bytes) and SIZE_REFUSAL.search(head) is not None
 
 
-def _exchange(url, payload, headers, seconds, read, context=None, seen=None):
+def _stall_error(seconds):
+    """The failure of a post abandoned by its stall cap (issue #1857): a
+    transient failure without an HTTP status (``upstream_policy``'s
+    ``stall`` class), carrying the cap for the call's event."""
+    error = RuntimeError(STALL_FAILURE)
+    error.stall_seconds = seconds
+    return error
+
+
+def _exchange(url, payload, headers, seconds, read, context=None, seen=None, stall=None):
     """POST once with no proxy and no redirects, then ``read(response,
     deadline)`` when the answer's status is in ``COMPLETION_STATUSES`` (200,
     or 202 from providers that answer a complete completion with it; issue
@@ -1428,18 +1488,24 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None):
     ``payload`` is the encoded body (``fit_payload``) or a value to encode; a
     body over ``MAX_UPSTREAM_REQUEST_BYTES`` is never sent. ``context`` is the
     installation's private CA context (``upstream_tls_context``), or ``None``
-    for the system trust store."""
+    for the system trust store. ``stall`` (seconds, below ``seconds``; issue
+    #1857) abandons the post as a stall (``_stall_error``) when no response
+    headers arrived within it; an HTTP error status that did arrive is
+    reported as that status, and the total deadline keeps precedence."""
     if seen is not None:
         seen.upstream_status, seen.upstream_streamed, seen.upstream_events = None, False, 0
     raw = payload if isinstance(payload, bytes) else encode_payload(payload)
     if len(raw) > MAX_UPSTREAM_REQUEST_BYTES:
         raise UpstreamRequestTooLarge()
     call = urllib.request.Request(url, data=raw, method="POST", headers=dict(headers, **{"Content-Type": "application/json"}))
-    deadline = _Deadline(seconds)
+    stall = stall if type(stall) in (int, float) and 0 < stall < seconds else None
+    deadline = _Deadline(seconds, stall)
     opener = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}), _HTTP(deadline), _HTTPS(deadline, context))
-    deadline.timer.start()
+    deadline.start()
     try:
         with opener.open(call, timeout=seconds) as response:
+            if not deadline.headers():
+                raise _stall_error(stall)
             if type(response.status) is not int or response.status not in COMPLETION_STATUSES:
                 refused = RuntimeError("upstream status")
                 refused.upstream_status = response.status if type(response.status) is int else 0
@@ -1478,9 +1544,11 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None):
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, http.client.HTTPException, AttributeError):
         if deadline.expired.is_set():
             raise RuntimeError("completion deadline exceeded") from None
+        if deadline.stalled.is_set():
+            raise _stall_error(stall) from None
         raise RuntimeError("completion backend failed") from None
     finally:
-        deadline.timer.cancel()
+        deadline.cancel()
     if deadline.expired.is_set():
         raise RuntimeError("completion deadline exceeded")
     return result
@@ -1704,9 +1772,15 @@ def _read_completion(response, deadline, rewrite=None, seen=None):
 
 def post_completion(url, payload, headers, seconds, rewrite=None, context=None, seen=None):
     """POST once and return the answer in the non-streaming shape, streamed
-    and guarded when the upstream streams (see ``_exchange``)."""
+    and guarded when the upstream streams (see ``_exchange``). The request
+    asks for a stream, so its response headers come before the answer: a
+    caller's stall admission (``seen.stall``, issue #1857) may cap the time
+    to them, and only here."""
+    admitted = getattr(seen, "stall", None)
+    stall = admitted(time.monotonic()) if admitted is not None else None
     answer = _exchange(url, payload, headers, seconds,
-                       lambda response, deadline: _read_completion(response, deadline, rewrite, seen), context, seen)
+                       lambda response, deadline: _read_completion(response, deadline, rewrite, seen), context, seen,
+                       stall)
     if seen is not None:
         seen.upstream_streamed = isinstance(answer, _Stream)
     return answer.answer() if isinstance(answer, _Stream) else answer
@@ -1775,9 +1849,12 @@ class Adapter:
             call.compacted = len(call.compacted_holders)
             raise
 
-    def complete(self, request, seconds=None, probe=False):
+    def complete(self, request, seconds=None, probe=False, stall=None):
         """``probe`` is used only by the startup benchmark, whose prefill and
         generation probes are truncated on purpose; SCC traffic never is.
+        ``stall`` is the gateway's stall admission (issue #1857,
+        ``upstream_policy.stall_admitted`` bound to the call), applied to the
+        streamed posts of this attempt only.
 
         When the guard refuses an answer (``RewriteGuard``: a rewrite or a
         copy, one retry per call for both together), the same
@@ -1794,6 +1871,7 @@ class Adapter:
         messages, tools, names, tokens = validate_request(request)
         validate_parameters(request, names)
         call = _Call(time.monotonic() + (seconds or self.seconds))
+        call.stall = stall
         guard = None
         # Inert when write_file is not offered (a narrowed review gateway).
         if self.rewrite_guard and not probe and WRITE_TOOL in names:
@@ -1885,6 +1963,25 @@ class Adapter:
 
     truncation_ok = False
     _call = None
+    # The answers this adapter's upstream gave, by shape (issue #1857): how
+    # many were SSE streams, and whether any was not (``streams_reliably``).
+    streamed_answers = 0
+    unstreamed_answer = False
+
+    def record_shape(self, streamed):
+        """Keeps the shape of one accepted answer."""
+        if streamed:
+            self.streamed_answers = min(self.streamed_answers + 1, STREAM_EVIDENCE)
+        else:
+            self.unstreamed_answer = True
+
+    @property
+    def streams_reliably(self):
+        """Whether every answer so far, and at least ``STREAM_EVIDENCE`` of
+        them, was an SSE stream: only then do the response headers mean the
+        answer is starting, and a stall cap may apply (issue #1857). One
+        buffered answer turns it off for the life of the process."""
+        return self.streamed_answers >= STREAM_EVIDENCE and not self.unstreamed_answer
     # Whether ``backend`` keeps to the ``seconds`` it is given. An adapter
     # that does not could overrun the call's deadline on a rewrite retry, so
     # its refused rewrites are passed through instead of retried.
@@ -1961,6 +2058,7 @@ class OpenAIAdapter(Adapter):
                     call.degenerate_retries += 1
                     continue
                 raise
+            self.record_shape(call.upstream_streamed)
             completion = self.parse(answer, messages, names)
             if call.upstream_status == ACCEPTED_STATUS:
                 reason = answer["choices"][0].get("finish_reason")
