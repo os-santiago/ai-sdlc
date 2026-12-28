@@ -52,7 +52,7 @@ class RealWorkflowTests(unittest.TestCase):
         self.assertEqual(lost, ['tools/test_kind_nodes_install.py'])
 
     def test_a_part_under_a_condition_is_reported(self):
-        step = "      - name: Run the installer unit tests, shard 1/4\n"
+        step = "      - name: Run the installer unit tests, shard 1/6\n"
         for condition in ("        if: github.event_name == 'push'\n", "        if: matrix.shard == 'unit'\n"):
             with self.subTest(condition=condition):
                 messages = [message for _, message in self.findings(self.mutate(step, step + condition))]
@@ -71,9 +71,10 @@ class RealWorkflowTests(unittest.TestCase):
     def test_a_file_discovered_twice_is_reported(self):
         line = "          python3 -m unittest discover -s tools -p test_install.py -v\n"
         found = self.findings(self.mutate(line, line + line.replace('test_install.py', "'test_install_r*.py'")))
-        files = ['tools/test_install_read_retry.py', 'tools/test_install_repository_connect.py',
-                 'tools/test_install_repository_disconnect.py',
-                 'tools/test_install_repository_drain.py', 'tools/test_install_repository_rotate.py',
+        files = ['tools/test_install_read_retry.py', 'tools/test_install_repository_allowlist.py',
+                 'tools/test_install_repository_connect.py', 'tools/test_install_repository_disconnect.py',
+                 'tools/test_install_repository_drain.py', 'tools/test_install_repository_restore.py',
+                 'tools/test_install_repository_rotate.py', 'tools/test_install_repository_set_home.py',
                  'tools/test_install_rotation.py']
         twice = [(path, message) for path, message in found if message.startswith('runs 2 times in %s' % WORKFLOW)]
         self.assertEqual(sorted(path for path, _ in twice), files)
@@ -107,7 +108,7 @@ class ShardTests(unittest.TestCase):
         text = self.mutate('            test_install_config \\\n', '')
         self.assertEqual(self.findings(text), [
             ('tools/test_install_config.py', 'matches tools/test_install_*.py but no shard job of %s runs it (add it '
-             'to one of installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4)' % WORKFLOW),
+             'to one of installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4, installer-unit-5, installer-unit-6)' % WORKFLOW),
             ('tools/test_install_config.py', 'matches tools/test_*install*.py but no part of %s runs it' % WORKFLOW)])
 
     def test_a_module_in_two_shards_is_reported(self):
@@ -124,7 +125,7 @@ class ShardTests(unittest.TestCase):
         found = self.findings(text)
         self.assertIn(('tools/test_install_config.py', 'runs outside the shard jobs, in installer-static'), found)
         self.assertIn(('tools/test_install_config.py', 'matches tools/test_install_*.py but no shard job of %s runs '
-                       'it (add it to one of installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4)' % WORKFLOW), found)
+                       'it (add it to one of installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4, installer-unit-5, installer-unit-6)' % WORKFLOW), found)
 
     def test_a_shard_without_modules_is_reported(self):
         text = self.mutate('          python3 -m unittest test_install_repository_rotate -v\n', '          true\n')
@@ -135,19 +136,21 @@ class ShardTests(unittest.TestCase):
         for needs in ('[installer-unit-1, installer-unit-2]', '[installer-unit-1, installer-unit-2, installer-unit-3, '
                       'installer-static]'):
             with self.subTest(needs=needs):
-                text = self.mutate('needs: [installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4]', 'needs: ' + needs)
+                text = self.mutate('needs: [installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4, installer-unit-5, '
+                                   'installer-unit-6]', 'needs: ' + needs)
                 self.assertTrue([m for _, m in self.findings(text) if m.startswith('aggregate job installer-unit '
                                                                                   'must need exactly')])
 
     def test_the_aggregate_must_run_always(self):
         for condition in ('', "    if: success()\n", "    if: ${{ always() && github.event_name == 'push' }}\n"):
             with self.subTest(condition=condition):
-                needs = '    needs: [installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4]\n'
+                needs = ('    needs: [installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4, installer-unit-5, '
+                         'installer-unit-6]\n')
                 text = self.mutate(needs + '    if: always()\n', needs + condition)
                 self.assertTrue([m for _, m in self.findings(text) if 'must run if: always()' in m])
 
     def test_the_aggregate_script_and_env_are_pinned(self):
-        for old, new in (("          SHARDS: '4'\n", "          SHARDS: '3'\n"),
+        for old, new in (("          SHARDS: '6'\n", "          SHARDS: '5'\n"),
                          ('            test "$result" = success\n', '            test "$result" = success || true\n'),
                          ("join(needs.*.result, ' ')", 'needs.installer-unit-1.result'),
                          ('          test "$count" -eq "$SHARDS"\n', '')):
@@ -166,9 +169,9 @@ class ShardTests(unittest.TestCase):
                 self.assertNotEqual(run(results), 0)
 
     def test_a_shard_test_step_that_can_hide_a_failure_is_reported(self):
-        step = '      - name: Run the installer unit tests, shard 1/4\n'
+        step = '      - name: Run the installer unit tests, shard 1/6\n'
         line = '          python3 -m unittest test_install_repository_rotate -v\n'
-        job = '    name: installer-unit (shard 1/4)\n'
+        job = '    name: installer-unit (shard 1/6)\n'
         for old, new, expected in (
                 (step, step + '        continue-on-error: true\n', 'must not use continue-on-error'),
                 (job, job + '    continue-on-error: true\n', 'must not use continue-on-error'),
@@ -199,8 +202,8 @@ class ShardTests(unittest.TestCase):
     def execution_findings(self, old, new, count=1):
         return [m for _, m in self.findings(self.mutate(old, new, count))]
 
-    SHARD_STEP = '      - name: Run the installer unit tests, shard 1/4\n'
-    SHARD_JOB = '    name: installer-unit (shard 1/4)\n'
+    SHARD_STEP = '      - name: Run the installer unit tests, shard 1/6\n'
+    SHARD_JOB = '    name: installer-unit (shard 1/6)\n'
     AGGREGATE_STEP = '      - name: Require every installer unit shard\n'
     AGGREGATE_JOB = '  installer-unit:\n    runs-on: ubuntu-latest\n'
     PERMISSIONS = 'permissions:\n  contents: read\n'

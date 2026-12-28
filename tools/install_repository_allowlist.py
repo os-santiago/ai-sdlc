@@ -159,7 +159,12 @@ def plan(adapter, action, target=None, manifest_path=None, grant_delivery=False,
         # A running or interrupted repository connect to it (#1757 S7c):
         # the store would refuse its record as revoked mid-way; finish,
         # roll back or clear it first.
-        marker = rotation.connect_marker(rotation.read_resource(adapter, 'configmap', rotation.AUTHORITY) or {})
+        authority = rotation.read_resource(adapter, 'configmap', rotation.AUTHORITY) or {}
+        # Not while a set-home holds the installation (#1757 S8b, N4): its
+        # record re-reads the allowlist entry of the new home.
+        import install_repository_home
+        install_repository_home.refuse_home_plan(adapter, resource=authority)
+        marker = rotation.connect_marker(authority)
         intent = rotation.read_intent(adapter.state)
         if (marker is not None and marker[1].lower() == target) or (
                 intent is not None and rotation.connecting(intent) and intent['plan']['target'].lower() == target):
