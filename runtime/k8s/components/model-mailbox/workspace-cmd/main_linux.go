@@ -25,7 +25,7 @@ import (
 )
 
 func run(args []string, input io.Reader, output io.Writer, uidPath, parent string) error {
-	if len(args) == 0 || (args[0] != "import" && args[0] != "export" && args[0] != "review" && args[0] != "trace" && args[0] != "no-change-trace" && args[0] != "engine-telemetry" && args[0] != "ready" && args[0] != "hold") {
+	if len(args) == 0 || (args[0] != "import" && args[0] != "export" && args[0] != "review" && args[0] != "trace" && args[0] != "no-change-trace" && args[0] != "exploration-trace" && args[0] != "engine-telemetry" && args[0] != "ready" && args[0] != "hold") {
 		return workspacebundle.ErrInvalid
 	}
 	flags := flag.NewFlagSet("workspace-transfer", flag.ContinueOnError)
@@ -96,19 +96,23 @@ func run(args []string, input io.Reader, output io.Writer, uidPath, parent strin
 		_, e = output.Write(raw)
 		return e
 	}
-	if args[0] == "trace" || args[0] == "no-change-trace" {
+	if args[0] == "trace" || args[0] == "no-change-trace" || args[0] == "exploration-trace" {
 		// The generation's content-free step trace (steptrace): only
 		// enumerated classes and size buckets leave the pod, never a path,
 		// argument, result or model text from the audit log. The no-change
 		// form (issue #1331) adds only the count of writes SCC refused by
-		// its access policy or phase.
+		// its access policy or phase; the exploration form (issue #1845)
+		// only the count of repeated identical reads.
 		trace, e := steptrace.ReadAudit(parent)
 		if e != nil {
 			return workspacebundle.ErrInvalid
 		}
 		encode := trace.Encode
-		if args[0] == "no-change-trace" {
+		switch args[0] {
+		case "no-change-trace":
 			encode = trace.EncodeNoChange
+		case "exploration-trace":
+			encode = trace.EncodeExploration
 		}
 		encoded, e := encode()
 		if e != nil {

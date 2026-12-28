@@ -123,3 +123,59 @@ func TestNoChangeTraceExportBindsTerminationAndFixedHelper(t *testing.T) {
 		t.Fatal("nil session traced")
 	}
 }
+
+// The exploration trace helper (issue #1845) runs only after the original
+// worker exited, with its fixed command, and only the steptrace exploration
+// form is accepted.
+func TestExplorationTraceExportBindsTerminationAndFixedHelper(t *testing.T) {
+	for _, kind := range []string{"valid", "still-running", "plain-trace", "no-change-form", "too-many-repeats", "content", "oversized", "helper-exit"} {
+		t.Run(kind, func(t *testing.T) {
+			b, pod, _ := workspaceBinding(t)
+			session, calls := workspaceSession(t, b, pod, func(p *core.Pod, n int32) {
+				if n >= 2 && kind != "still-running" {
+					p.Status.ContainerStatuses[0].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 25}}
+				}
+			}, func(r *http.Request, conn *websocket.Conn) {
+				expected := []string{"/workspace-transfer", "exploration-trace", "--pod-uid", b.PodUID, "--source-sha", strings.Repeat("a", 40)}
+				if !reflect.DeepEqual(r.URL.Query()["command"], expected) || r.URL.Query().Get("stdin") != "" {
+					t.Error("unbound exploration trace helper")
+				}
+				out := []byte("2:rk12rk12~1")
+				switch kind {
+				case "plain-trace":
+					out = []byte("2:rk12rk12")
+				case "no-change-form":
+					out = []byte("2:rk12rk12;0")
+				case "too-many-repeats":
+					out = []byte("2:rk12rk12~3")
+				case "content":
+					out = []byte("2:rk12rk12~abcdefabcdef")
+				case "oversized":
+					out = []byte("64:" + strings.Repeat("rk00", 64) + "~1" + strings.Repeat("0", 10))
+				case "helper-exit":
+					conn.WriteMessage(websocket.BinaryMessage, append([]byte{3}, []byte(`{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"1"}]}}`)...))
+					return
+				}
+				workspaceReply(conn, out, true)
+			})
+			trace, err := session.ExportExplorationTrace(context.Background())
+			if (kind == "valid") != (err == nil) {
+				t.Fatalf("unexpected exploration trace result %v", err)
+			}
+			if kind == "valid" && (trace.Total != 2 || len(trace.Steps) != 2 || trace.RepeatReads != 1) {
+				t.Fatal("exploration trace changed", trace)
+			}
+			expected := int32(1)
+			if kind == "still-running" {
+				expected = 0
+			}
+			if calls.Load() != expected {
+				t.Fatal("live writer traced or transport retried", calls.Load())
+			}
+		})
+	}
+	var session *Session
+	if _, err := session.ExportExplorationTrace(context.Background()); err == nil {
+		t.Fatal("nil session traced")
+	}
+}

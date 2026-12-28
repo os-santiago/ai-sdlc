@@ -40,6 +40,13 @@ type workerFailure struct {
 	// stage names a worker exit with a known meaning; empty is the generic
 	// worker-exit stage.
 	stage string
+	// exploration marks a step-budget or livelock run that left no change
+	// and whose trace is exploration-only (steptrace.Counts.Exploration,
+	// issue #1845); rereads is its repeated identical read count, -1 when
+	// it could not be read. For the log line only: the stage stays
+	// worker-exit and nothing decides on either.
+	exploration bool
+	rereads     int
 	// scc is the launcher's untrusted record of SCC's original termination
 	// (zero when absent), for the operator log only.
 	scc executor.SCCTermination
@@ -217,6 +224,14 @@ func (e modelRequestStop) Unwrap() error { return e.stop }
 // packages' tests (the worker's log line); it grants and decides nothing.
 func ModelRequestStopForTest(stage string, sequence uint64, held, windowLeft time.Duration) error {
 	return modelRequestStop{stop: ControllerError{stage}, sequence: sequence, held: held, windowLeft: windowLeft}
+}
+
+// ExplorationStopForTest is an unchanged step-budget or livelock stop named
+// exploration-budget (issue #1845) with its trace attribute and repeated read
+// count (-1 unknown), for other packages' tests (the worker's log line); it
+// grants and decides nothing.
+func ExplorationStopForTest(code int32, trace string, rereads int) error {
+	return workerFailure{code: code, recorded: true, trace: trace, exploration: true, rereads: rereads}
 }
 
 // WorkerExitStopForTest is a generic worker-exit stop with the launcher's SCC
@@ -520,6 +535,13 @@ func (e sessionEnd) Trace(ctx context.Context) (steptrace.Trace, bool) {
 	return trace, err == nil
 }
 
+// ExplorationTrace reads the exploration form of the generation's step trace
+// (steptrace.DecodeExploration): false when it could not be read.
+func (e sessionEnd) ExplorationTrace(ctx context.Context) (steptrace.Trace, bool) {
+	trace, err := e.session.ExportExplorationTrace(ctx)
+	return trace, err == nil
+}
+
 // NoChangeTrace reads the no-change form of the generation's step trace
 // (steptrace.DecodeNoChange): false when it could not be read.
 func (e sessionEnd) NoChangeTrace(ctx context.Context) (steptrace.Trace, bool) {
@@ -751,7 +773,11 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	if (ended == candidate.StepBudgetExitCode || ended == candidate.LivelockExitCode || ended == candidate.UnbuiltFinalEditExitCode) && l.Unchanged(exported) {
 		failure := workerFailure{code: ended, recorded: true}
 		if trace != nil {
-			failure.trace = steptrace.Record{Trace: *trace, TestFiles: 0}.Counts().Attribute()
+			counts := steptrace.Record{Trace: *trace, TestFiles: 0}.Counts()
+			failure.trace = counts.Attribute()
+			if ended != candidate.UnbuiltFinalEditExitCode && counts.Exploration() {
+				failure.exploration, failure.rereads = true, explorationRereads(ctx, end, reserve)
+			}
 		}
 		return record, failure
 	}
@@ -774,6 +800,47 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		return store.CandidateRecord{}, failure
 	}
 	return record, nil
+}
+
+// explorationTracer is a generation end that can read the exploration form
+// of its step trace (sessionEnd.ExplorationTrace, issue #1845).
+type explorationTracer interface {
+	ExplorationTrace(context.Context) (steptrace.Trace, bool)
+}
+
+// explorationRereads is the repeated identical read count of an
+// exploration-only generation, read through the exploration helper within
+// reserve, or -1 when it cannot be read (no room, an earlier helper, an
+// invalid answer). Best effort and for the log line only.
+func explorationRereads(ctx context.Context, end generationEnd, reserve time.Time) int {
+	tracer, ok := end.(explorationTracer)
+	if !ok || time.Until(reserve) <= time.Second {
+		return -1
+	}
+	ctx, cancel := context.WithDeadline(ctx, reserve)
+	defer cancel()
+	trace, ok := tracer.ExplorationTrace(ctx)
+	if !ok {
+		return -1
+	}
+	return trace.RepeatReads
+}
+
+// ExplorationBudgetStop is the name the worker log gives a step-budget or
+// livelock run that left no change after an exploration-only trace (issue
+// #1845): the generation spent its budget reading. The stage stays
+// worker-exit.
+const ExplorationBudgetStop = "exploration-budget"
+
+// GenerationExplorationDiagnostic reports an exploration-budget stop (issue
+// #1845) and its repeated identical read count (-1 when unknown). ok is false
+// for every other stop.
+func GenerationExplorationDiagnostic(err error) (rereads int, ok bool) {
+	var failed workerFailure
+	if !errors.As(err, &failed) || !failed.exploration {
+		return 0, false
+	}
+	return failed.rereads, true
 }
 
 // captureFailure is a refused candidate capture: its enumerated reason
