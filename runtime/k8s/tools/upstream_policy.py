@@ -556,7 +556,7 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
         wait = max(wait, min(soft, soft_room(wait), window - spent))
     slept = time.monotonic()
     if attempts is not None:
-        attempts.begin_wait(slept)
+        attempts.begin_wait(slept, error)
     interrupted = False
     try:
         if sleep is not None:
@@ -622,24 +622,21 @@ class Attempts:
         # watch, ``waited_until``) see ``waited`` and ``waiting_since`` change
         # together, so a finished wait is never counted twice or not at all.
         self._lock = threading.Lock()
-        # The failure whose retry is being waited for (``hold``), until the
-        # retry is made (``commit``) or refused (``release``): a reader on
-        # another thread (``snapshot``) counts it, so a call abandoned during
-        # its first wait still reports the 429 it was waiting out.
+        # The failure whose retry wait was admitted (``begin_wait``), until
+        # the retry is made (``commit``) or refused (``release``): a reader
+        # on another thread (``snapshot``) counts it, so a call abandoned
+        # during its first wait still reports the 429 it was waiting out. A
+        # failure refused before any wait is never held (CodeRabbit on #1851).
         self.pending = None
         self.last_chance = False
         self.paced = False
         self.stop = None
 
-    def hold(self, error):
-        """Marks ``error`` as the failure whose retry is being decided."""
+    def commit(self, error):
+        """``error``'s retry is made: it joins ``failures`` and nothing is
+        held any more."""
         with self._lock:
-            self.pending = error
-
-    def commit(self):
-        """The held failure's retry is made: it joins ``failures``."""
-        with self._lock:
-            self.failures.append(self.pending)
+            self.failures.append(error)
             self.pending = None
 
     def release(self):
@@ -656,10 +653,13 @@ class Attempts:
             waited, since = self.waited, self.waiting_since
         return failures, waited + (max(0.0, now - since) if since is not None else 0.0)
 
-    def begin_wait(self, now):
-        """Marks a wait in progress from ``now``."""
+    def begin_wait(self, now, error=None):
+        """Marks a wait in progress from ``now``, admitted for the retry of
+        ``error`` (held until ``commit`` or ``release``)."""
         with self._lock:
             self.waiting_since = now
+            if error is not None:
+                self.pending = error
 
     def end_wait(self, seconds):
         """Adds a finished wait of ``seconds`` (also to ``paced_waited`` when
@@ -742,7 +742,6 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
                 except AttributeError:
                     pass
                 raise cause from error
-            attempts.hold(error)
             retry = wait_for_retry(error, attempts.retries, deadline, honors_deadline, min_seconds, is_transient,
                                    pause, attempts, window, last_chance, paced, cancelled, sleep)
             if retry is not None:
@@ -762,7 +761,7 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
                 except AttributeError:
                     pass
                 raise
-            attempts.commit()
+            attempts.commit(error)
             budget = retried_budget
             continue
         attempts.seconds = time.monotonic() - attempt

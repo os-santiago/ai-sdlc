@@ -768,11 +768,37 @@ class PacedRetryPolicyTests(unittest.TestCase):
         upstream_policy.call_with_retries(call, 300, paced=True, sleep=sleep, window=60, attempts=attempts)
         self.assertEqual([failures for failures, _ in seen], [[first], [first, second]])
         self.assertEqual((attempts.failures, attempts.pending), ([first, second], None))
+        # CodeRabbit on #1851: a failure refused before any wait (a 401) is
+        # never held, so a reader in between sees no retry.
         refused = upstream_policy.Attempts()
-        with self.assertRaises(RuntimeError):
-            upstream_policy.call_with_retries(lambda budget: (_ for _ in ()).throw(self.busy(401)), 300, paced=True,
-                                              sleep=self.sleep, window=60, attempts=refused)
+        reads = []
+        real_wait = upstream_policy.wait_for_retry
+
+        def reading(*args, **kwargs):
+            reads.append(refused.snapshot(self.now[0]))
+            result = real_wait(*args, **kwargs)
+            reads.append(refused.snapshot(self.now[0]))
+            return result
+        with unittest.mock.patch.object(upstream_policy, "wait_for_retry", reading):
+            with self.assertRaises(RuntimeError):
+                upstream_policy.call_with_retries(lambda budget: (_ for _ in ()).throw(self.busy(401)), 300, paced=True,
+                                                  sleep=self.sleep, window=60, attempts=refused)
+        self.assertEqual(reads, [([], 0.0), ([], 0.0)])
         self.assertEqual((refused.failures, refused.pending), ([], None))
+        # A retry refused after its wait (the budget left is under the
+        # minimum) is released, never counted as made.
+        late = upstream_policy.Attempts()
+        steps = [(260, self.busy())]
+
+        def call(budget):
+            spent, error = steps.pop(0) if steps else (budget, RuntimeError("completion deadline exceeded"))
+            self.now[0] += spent
+            raise error
+        self.now[0] = 100.0
+        with self.assertRaises(RuntimeError):
+            upstream_policy.call_with_retries(call, 300, paced=True, window=60, attempts=late,
+                                              sleep=lambda seconds: self.sleep(seconds + 20))
+        self.assertEqual((late.failures, late.pending), ([], None))
 
     def test_paced_wait_material_bounds(self):
         material = upstream_policy.paced_wait_material
