@@ -813,6 +813,14 @@ of `uncertain`.
 Never retried: `deadline`, `truncated`, `degenerate`, `oversized`, `invalid`,
 `upstream-status`, `unavailable`, `other`, a request the gateway refuses, and
 any other upstream status, including `400`, `401`, `403`, `404` and `500`.
+
+A `truncated` answer, one cut at its token limit (issue #1846), is answered
+to the broker with HTTP 502 and `X-AI-SDLC-Model-Failure: answer-truncated`,
+never with upstream text. The broker then hands the engine a bounded,
+content-free truncated turn (at most two per generation), and stops the
+generation as `model-answer-truncated` only after that. See
+[truncated model answers](executor-failure-diagnostics.md#truncated-model-answers).
+Review calls keep the generic `model-provider`.
 These are deterministic, or a policy decision a retry would not change.
 
 The retry is the same logical call. The broker sends one request, receives one

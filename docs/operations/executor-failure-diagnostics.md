@@ -464,7 +464,8 @@ deadline, or a backend failure after the gateway's own
 3. **The observation is retained** in `execution_failures` (code 27), with
    the model call stop it followed (`model_stop`, migration 0091, issue
    #1634): `provider-rate-limited`, `provider`, `provider-request-too-large`,
-   `gateway` (migration 0096, issue #1747) or `deadline`. It decides nothing; the flow console and `/api/factory`
+   `gateway` (migration 0096, issue #1747), `answer-truncated` (migration
+   0107, issue #1846) or `deadline`. It decides nothing; the flow console and `/api/factory`
    show the stop as `model-<stop>` (for example
    `model-provider-rate-limited`) instead of `worker-exit-27`, and a
    `generation-stopped` [stop comment](admission-feedback.md#stop-feedback)
@@ -527,6 +528,43 @@ the gateway logs as `"outcome": "abandoned"`
 #1747 both read `model-provider` although the provider never saw the call:
 a stop at 22:00:48Z had no `model-call` event of any outcome and no request
 at the model endpoint.
+
+### Truncated model answers
+
+A model answer the upstream cut at its token limit (`finish_reason:
+"length"`, or Anthropic's `max_tokens`; issue #1846) is never retried by the
+gateway, because the same request would be cut again. The gateway answers it
+with HTTP 502 and `X-AI-SDLC-Model-Failure: answer-truncated`, and its
+`model-call` event stays `"outcome": "failed", "reason": "truncated"`.
+
+- **Within the budget.** While the generation's allocation has handed fewer
+  than two truncated turns (`modelbroker.MaxTruncatedTurns`), the broker does
+  not stop the generation. It completes the call with a fixed, content-free
+  *truncated turn*: an empty assistant message with `"finish_reason":
+  "length"` and no tool call, so no partial answer ever reaches the engine.
+  The broker hands it to SCC as an ordinary answer, and SCC answers again,
+  ideally in smaller steps. The turn spends one of the allocation's model
+  calls like any other, and the next request is the next sequence. The
+  worker's mailbox logs it:
+
+  ```text
+  model response truncated turn sequence=28
+  ```
+
+- **Past the budget.** The next truncation stops the generation as
+  `model-answer-truncated` instead of `model-provider`. That stop is followed
+  exactly like `model-provider`: the worker is stopped and its workspace is
+  exported and captured.
+
+The budget is counted in the ledger by the turn's fixed digest, so a
+controller restart does not reset it. A count the broker cannot read stops
+the generation as `model-answer-truncated`.
+
+The generator's answer token limit stays the profile's `maxTokens`: 4096 by
+default, and up to 8192 with `generationAnswerTokens` and the
+`--model-upstream` option. A model that keeps writing whole files past it
+will not converge. Prefer smaller issues or a model that makes incremental
+edits.
 
 Every other outcome stops as the model call did before #1054, with its
 `model-provider` or `model-deadline` stop and its request diagnostics: the

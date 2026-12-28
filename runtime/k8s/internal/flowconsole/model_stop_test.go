@@ -27,6 +27,7 @@ func TestFactoryNamesTheModelProviderStop(t *testing.T) {
 		"too-large":     {candidate.ModelFailureExitCode, "provider-request-too-large", "model-provider-request-too-large"},
 		"deadline":      {candidate.ModelFailureExitCode, "deadline", "model-deadline"},
 		"gateway":       {candidate.ModelFailureExitCode, "gateway", "model-gateway"},
+		"truncated":     {candidate.ModelFailureExitCode, "answer-truncated", "model-answer-truncated"},
 		"older journal": {candidate.ModelFailureExitCode, "", "worker-exit-27"},
 		"unknown value": {candidate.ModelFailureExitCode, "provider-exploded", "worker-exit-27"},
 		"other exit":    {22, "provider-rate-limited", "worker-exit-22"},

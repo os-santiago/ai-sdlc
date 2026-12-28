@@ -9,11 +9,12 @@ import (
 )
 
 // Issue #1747: the model call stops a model-failure observation may name are
-// exactly those the newest model_stop check admits (migration 0096), and a
-// review never names the generation-only gateway stop, which its reasons
+// exactly those the newest model_stop check admits (migration 0096, widened
+// by 0107 for answer-truncated, issue #1846), and a review never names the
+// generation-only gateway or answer-truncated stops, which its reasons
 // (migration 0093) do not admit.
 func TestModelStopsMatchTheirCheckAndReviewReasons(t *testing.T) {
-	raw, err := os.ReadFile("migrations/0096_model_stop_gateway.sql")
+	raw, err := os.ReadFile("migrations/0107_model_stop_answer_truncated.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,10 +29,10 @@ func TestModelStopsMatchTheirCheckAndReviewReasons(t *testing.T) {
 	slices.Sort(admitted)
 	stops := slices.Clone(ModelStops)
 	slices.Sort(stops)
-	if !slices.Equal(admitted, stops) || !slices.Contains(ModelStops, "gateway") {
+	if !slices.Equal(admitted, stops) || !slices.Contains(ModelStops, "gateway") || !slices.Contains(ModelStops, "answer-truncated") {
 		t.Fatalf("check %q, ModelStops %q", admitted, stops)
 	}
-	if ReviewModelStopReason("gateway") != "" || ReviewModelStopReason("other") != "" {
+	if ReviewModelStopReason("gateway") != "" || ReviewModelStopReason("answer-truncated") != "" || ReviewModelStopReason("other") != "" {
 		t.Fatal("review named a stop its reasons do not admit")
 	}
 	for _, stop := range []string{"provider", "provider-request-too-large", "provider-rate-limited", "deadline"} {

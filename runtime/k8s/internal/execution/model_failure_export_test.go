@@ -207,6 +207,8 @@ func TestModelFailureKeepsTheModelCallStopWithItsObservation(t *testing.T) {
 		{"deadline", "model-deadline", "deadline", false},
 		// Issue #1747: a call the provider never saw (migration 0096).
 		{"gateway", "model-gateway", "gateway", false},
+		// Issue #1846: answers cut past the truncated turns (migration 0107).
+		{"answer-truncated", "model-answer-truncated", "answer-truncated", false},
 		{"grant-predates-column", "model-provider-rate-limited", "", true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
