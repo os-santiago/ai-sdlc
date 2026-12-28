@@ -115,3 +115,38 @@ func TestVerifierQuotaCoversThreeConcurrentRuns(t *testing.T) {
 		t.Fatal("a manifest without verification needs no quota")
 	}
 }
+
+// A refused manifest names the field and its bound, so the installer can show
+// the operator why (issue #1839), and never quotes a manifest string value.
+func TestProjectInstallationCompilerNamesTheRefusedField(t *testing.T) {
+	m, err := authority.Bootstrap("example/service", "ai-sdlc-production")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verification := map[string]any{"image": "registry.example/go@sha256:" + strings.Repeat("a", 64), "command": []string{"go", "test", "./..."},
+		"timeoutSeconds": 1200, "cpu": "2", "memory": "2Gi", "ephemeralStorage": "1Gi", "network": "none",
+		"result": map[string]any{"exitCode": true}, "repeat": 1, "testGlobs": []string{"**/*_test.go"}}
+	manifest := map[string]any{"version": project.ManifestVersion, "repository": "example/service", "baseBranch": "main",
+		"verification": verification,
+		"publication":  map[string]any{"allow": []string{"**/*.go"}, "maxChangedFiles": 5, "maxChangedBytes": 65536, "maxFileBytes": 32768},
+		"merge":        map[string]any{"rulesetID": 1, "required": []any{map[string]any{"context": "ci", "appID": 1}}, "strictChecks": true, "resolveThreads": true, "humanApprovals": 0}}
+	compile := func() error {
+		raw, _ := json.Marshal(map[string]any{"policy": m.Policy, "manifest": manifest})
+		return compileProjectInstallation(bytes.NewReader(raw), &bytes.Buffer{})
+	}
+	if err := compile(); err == nil || err.Error() != "invalid project manifest: verification.timeoutSeconds 1200 is outside 30..600" {
+		t.Fatal("timeout refusal not named", err)
+	}
+	verification["timeoutSeconds"] = 600
+	secret := "ghp_" + strings.Repeat("S", 36)
+	verification["env"] = map[string]string{"API_TOKEN": secret + "\x01"}
+	if err := compile(); err == nil || !strings.Contains(err.Error(), "verification.env.API_TOKEN holds a control or format character") ||
+		strings.Contains(err.Error(), secret) {
+		t.Fatal("env refusal not named, or the value echoed", err)
+	}
+	delete(verification, "env")
+	manifest["repository"] = "example/other"
+	if err := compile(); err == nil || err.Error() != "project manifest does not match the installation repository" {
+		t.Fatal("repository mismatch message changed", err)
+	}
+}
