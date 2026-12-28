@@ -77,3 +77,23 @@ func TestDeriveExpiryReadsTheBoundManifestTools(t *testing.T) {
 		t.Fatal("short window refused for a repository without CI tools", got, ok)
 	}
 }
+
+// Issue #1852: a child's window carries the bound manifest's verification
+// budget (its longest run's deadline), so its verification runs get the same
+// room as an original attempt's.
+func TestDeriveExpiryCarriesTheVerificationBudget(t *testing.T) {
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	now := time.UnixMilli(1_800_000_000_000)
+	profile := executor.Profile{Version: executor.ProfileVersion, MaxSeconds: 600, CallSeconds: 300}
+	m := project.Manifest{Version: project.ManifestVersion, Repository: "fixture/product", BaseBranch: "main",
+		Verification: &project.Verification{Image: "registry.example/go@sha256:" + strings.Repeat("a", 64), Command: []string{"go", "test", "./..."},
+			TimeoutSeconds: 600, CPU: "2", Memory: "1Gi", EphemeralStorage: "1Gi", Network: "none", Result: project.Result{ExitCode: true},
+			Repeat: 2, TestGlobs: []string{"**/*_test.go"}}}
+	project.SetInstalled(&m)
+	far := now.Add(2 * time.Hour).UnixMilli()
+	got, ok := deriveExpiry(now, far, profile, m.Repository, m.Digest())
+	want := now.Add(execution.CommandWindow(600, 0, m.Verification.LongestRunSeconds())).UnixMilli()
+	if !ok || got != want || m.Verification.LongestRunSeconds() != 1800 || time.UnixMilli(got).Sub(now) != 52*time.Minute+20*time.Second {
+		t.Fatal("child window without the verification budget", time.UnixMilli(got).Sub(now), ok)
+	}
+}

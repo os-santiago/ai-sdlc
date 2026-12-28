@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 )
 
 // Issue #1852: runs still going when the command's window is about to end
@@ -62,8 +64,8 @@ func TestWindowStopIsAnInfrastructureStop(t *testing.T) {
 		t.Fatal("stage lost after a failed cleanup", got)
 	}
 	// The stop leaves room to clean up (30 s) and record the stop (3 s)
-	// while the request is live.
-	if verificationWindowStopMargin < 34*time.Second || verificationWindowStopMargin > 2*time.Minute {
+	// while the request is live, plus a poll tick and clock skew.
+	if verificationWindowStopMargin != 60*time.Second {
 		t.Fatal("margin", verificationWindowStopMargin)
 	}
 }
@@ -176,5 +178,69 @@ func TestRunLoopWiresTheWindow(t *testing.T) {
 	})
 	if !window || !bound || !contextStop {
 		t.Fatal("run loop window wiring", window, bound, contextStop)
+	}
+}
+
+// Every evidence wait in the runs' loop is bounded by the window, and a
+// no-wait limit stays no-wait; a step that failed at or after the window's
+// end names the window, before it its own stage.
+func TestLoopStepsAreBoundedByTheWindow(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	window := now.Add(time.Minute)
+	if got := windowBound(time.Time{}, window); !got.Equal(window) {
+		t.Fatal("claim-bound wait not cut at the window", got)
+	}
+	if got := windowBound(now, window); !got.Equal(now) {
+		t.Fatal("no-wait limit widened", got)
+	}
+	if got := windowBound(now.Add(time.Hour), window); !got.Equal(window) {
+		t.Fatal("later limit not cut at the window", got)
+	}
+	if stage, err := windowOr(now, window, "runs-renew"); stage != "runs-renew" || DiagnosticStage(err) != "runs-renew" {
+		t.Fatal("step before the window", stage, err)
+	}
+	for _, at := range []time.Time{window, window.Add(time.Second)} {
+		if stage, err := windowOr(at, window, "candidate-import-fence"); stage != verificationWindowStage || DiagnosticStage(err) != "verification-window" {
+			t.Fatal("step at the window", stage, err)
+		}
+	}
+}
+
+// What the window guarantees the runs (the auditor's boundary, issue
+// #1852): the verification command lives at most verification.MaxCommandAge
+// from the handoff, the runs stop verificationWindowStopMargin before it,
+// and the pods start only after the source fetch, the dependency cache and
+// overlay and the creates (prep). The candidate pod's worst-case deadline
+// (project.RunOverheadSeconds of pulls, import wait and margin, plus
+// repeat x timeoutSeconds) therefore fits only when it is at most
+// MaxCommandAge - margin - prep: repeat x timeoutSeconds <= 1,140 s - prep
+// without services or analysis. 600 x 2 (1,200 s of test time, a 1,800 s
+// deadline) is NOT guaranteed: it fits only when the pulls and import wait
+// actually take less than their 540 s allowance, by at least prep + the
+// 60 s pod margin it does not use. Budgets above that stop as
+// verification-window, a named infrastructure stop.
+func TestVerificationLifetimeBoundsTheGuaranteedTestTime(t *testing.T) {
+	runsAt := func(prep int) int {
+		return int((verification.MaxCommandAge-verificationWindowStopMargin)/time.Second) - prep
+	}
+	guaranteedTestSeconds := func(prep int) int { return runsAt(prep) - project.RunOverheadSeconds }
+	if runsAt(0) != 1740 || guaranteedTestSeconds(0) != 1140 || guaranteedTestSeconds(120) != 1020 {
+		t.Fatal("guaranteed bound", runsAt(0), guaranteedTestSeconds(0))
+	}
+	for _, c := range []struct {
+		timeout, repeat int
+		fits            bool
+	}{{600, 1, true}, {570, 2, true}, {300, 3, true}, {380, 3, true}, {600, 2, false}, {400, 3, false}, {600, 3, false}} {
+		v := project.Verification{TimeoutSeconds: c.timeout, Repeat: c.repeat}
+		deadline := repositorytests.DeadlineSeconds(repositorytests.RunCandidate, v)
+		if (deadline <= runsAt(0)) != c.fits {
+			t.Fatal("guaranteed fit", c.timeout, c.repeat, deadline)
+		}
+	}
+	// 600 x 2 needs its pulls and import wait to use at most this much of
+	// their allowance, with no preparation at all.
+	v := project.Verification{TimeoutSeconds: 600, Repeat: 2}
+	if slack := runsAt(0) - v.Repeat*v.TimeoutSeconds - repositorytests.MarginSeconds; slack != 480 {
+		t.Fatal("600 x 2 pull and import allowance", slack)
 	}
 }

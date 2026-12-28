@@ -141,6 +141,31 @@ func runsBound(now, deadline, window time.Time) (string, error) {
 	return "", nil
 }
 
+// windowBound is a fence limit for the runs' loop: limit (zero means the
+// claim's own bound), and never past the window's end.
+func windowBound(limit, window time.Time) time.Time {
+	if limit.IsZero() || window.Before(limit) {
+		return window
+	}
+	return limit
+}
+
+// windowOr is the stop of a loop step that failed at now: verification-window
+// once the window has ended (its wait was bounded by it), else the step's own
+// stage.
+//
+// Known limit: the window is checked between steps, and every wait is
+// bounded by it, but a status read or an import already in flight at the
+// window's end is bounded only by its own timeout and the command's expiry;
+// one that outlives the margin stops under its own stage, recorded as a
+// plain uncertain stop.
+func windowOr(now, window time.Time, stage string) (string, error) {
+	if !now.Before(window) {
+		return verificationWindowStage, windowStop()
+	}
+	return stage, ControllerError{stage}
+}
+
 // runsContextStop names the end of the runs' wait on its context: ctx is the
 // run-phase context, bounded by the command's expiry, and parent the
 // caller's. When ctx's own deadline ended it and the caller had not, the
@@ -575,14 +600,20 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 			return time.Time{}
 		}
+		// windowLimit bounds every evidence wait in this loop by the window
+		// as well (issue #1852): a renewal's or an import's fence never
+		// waits past it, and a step that failed at or after it names the
+		// window (windowOr) instead of its own stage.
+		windowLimit := func() time.Time { return windowBound(noWaitUntilImported(), window) }
 		for len(finished) < len(testRuns) {
 			if next, e := runsBound(time.Now(), deadline, window); e != nil {
 				stage = next
 				return proof, e
 			}
-			if renewBy(noWaitUntilImported()) != nil {
-				stage = "runs-renew"
-				return proof, ControllerError{stage}
+			if renewBy(windowLimit()) != nil {
+				next, e := windowOr(time.Now(), window, "runs-renew")
+				stage = next
+				return proof, e
 			}
 			for _, run := range repositorytests.RunNames() {
 				kind := repositorytests.LedgerKind(run)
@@ -604,18 +635,27 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 					// fresh evidence used part of the claim (it never
 					// renews it), and the renewal repeats the fence.
 					// No evidence wait before an import (noWaitUntilImported).
-					limit := noWaitUntilImported()
+					limit := windowLimit()
 					if renewBy(limit) != nil {
-						stage += "-import-renew"
-						return proof, ControllerError{stage}
+						next, e := windowOr(time.Now(), window, stage+"-import-renew")
+						stage = next
+						return proof, e
 					}
 					if fenceBy(limit) != nil {
-						stage += "-import-fence"
-						return proof, ControllerError{stage}
+						next, e := windowOr(time.Now(), window, stage+"-import-fence")
+						stage = next
+						return proof, e
 					}
 					if renewBy(limit) != nil {
-						stage += "-import-renew"
-						return proof, ControllerError{stage}
+						next, e := windowOr(time.Now(), window, stage+"-import-renew")
+						stage = next
+						return proof, e
+					}
+					// An import is the loop's longest step: start one only
+					// inside the window.
+					if next, e := runsBound(time.Now(), deadline, window); e != nil {
+						stage = next
+						return proof, e
 					}
 					if e := testRuns[kind].Import(ctx, pods[kind]); e != nil {
 						stage = testsStage(stage, e)

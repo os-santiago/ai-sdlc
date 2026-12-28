@@ -187,7 +187,8 @@ func TestAwaitFreshProofWithAPastLimitDoesNotWait(t *testing.T) {
 // Between creating the test pods and importing every run, a ready runner may
 // be waiting only repositorytests.ReadySeconds for its import marker, so no
 // fence or renewal in that window may wait for fresh evidence: the runs loop
-// renews and fences only through noWaitUntilImported, and test pods are
+// renews and fences only through noWaitUntilImported (bounded by the
+// verification window), and test pods are
 // created with a no-wait fence.
 func TestNoEvidenceWaitWhileRunsAwaitTheirImport(t *testing.T) {
 	src, err := os.ReadFile("controller.go")
@@ -206,7 +207,9 @@ func TestNoEvidenceWaitWhileRunsAwaitTheirImport(t *testing.T) {
 			t.Fatalf("the runs loop calls %s, which may wait past a runner's marker wait", banned)
 		}
 	}
-	for _, want := range []string{"renewBy(noWaitUntilImported())", "limit := noWaitUntilImported()", "fenceBy(limit)"} {
+	// windowLimit is noWaitUntilImported bounded by the window (issue #1852,
+	// windowBound keeps a no-wait limit).
+	for _, want := range []string{"windowLimit := func() time.Time { return windowBound(noWaitUntilImported(), window) }", "renewBy(windowLimit())", "limit := windowLimit()", "fenceBy(limit)"} {
 		if !strings.Contains(loop, want) {
 			t.Fatalf("the runs loop lost %q", want)
 		}

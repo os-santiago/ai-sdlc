@@ -551,14 +551,25 @@ start and completion times) before relying on the margin. A run the
 runner's timeout kills stops the verification as `verification-timeout`, an
 infrastructure stop that spends no repair
 ([verification repair](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
-The whole budget has to fit the verification's window. Since issue #1852
-the execution command's window adds the candidate run pod's deadline (600 s
-of pulls, import wait and margin, plus `repeat` x `timeoutSeconds`, the
-longest service readiness and the analysis) to the generation lifetime. The
-window is capped at 55 minutes, and the verification command lasts at most
-30 minutes. `timeoutSeconds` 600 with `repeat` 2 (1,800 s) fits at the
-default generation budget. A larger budget, such as `repeat` 3, cannot be
-guaranteed: its runs stop as `verification-window` when the window ends.
+The whole budget has to fit the verification's window. Since issue #1852,
+the execution command's window adds the candidate run pod's deadline to the
+generation lifetime: 600 s of pulls, import wait and margin, plus `repeat` x
+`timeoutSeconds`, the longest service readiness and the analysis. The window
+is capped at 55 minutes, so the execution window no longer cuts the
+verification short. The verification command's own lifetime then binds: at
+most 30 minutes from the hand-off. The runs start only after the source
+fetch, the dependency cache and overlay, and the pod creates (*prep*), and
+they stop 60 seconds before the command expires.
+
+The guaranteed bound is therefore `repeat` x `timeoutSeconds` <= 1,140 s
+minus prep, without services or analysis. For example, 570 x 2 or 380 x 3
+is guaranteed. `timeoutSeconds` 600 with `repeat` 2 is accepted but not
+guaranteed: 1,200 s of tests fit only when the pulls and the import wait
+together take less than about 480 s minus prep, instead of their 540 s
+allowance. That usually holds with cached images, but it is not a guarantee.
+Runs that do not finish in time stop as `verification-window`, a named
+infrastructure stop that spends no repair. Lower `timeoutSeconds` or
+`repeat` when your suite really needs the whole budget.
 Under Kata the packaged application of an `@QuarkusIntegrationTest` can
 take longer to report its start than Quarkus waits by default
 (`quarkus.test.wait-time`, 60 seconds). The test then errors with

@@ -126,6 +126,20 @@ func VerificationSecondsFor(repository, projectSHA256 string) int {
 	return m.Verification.LongestRunSeconds()
 }
 
+// CommandWindowFor is CommandWindow for a repository under the manifest the
+// policy with projectSHA256 binds: its toolchain start (StartSecondsFor) and
+// its verification budget (VerificationSecondsFor). Every signed execution
+// window is minted through it or RepairExpiryFor.
+func CommandWindowFor(repository, projectSHA256 string, maxSeconds int) time.Duration {
+	return CommandWindow(maxSeconds, StartSecondsFor(repository, projectSHA256), VerificationSecondsFor(repository, projectSHA256))
+}
+
+// RepairExpiryFor is RepairExpiry for a repository under the manifest the
+// policy with projectSHA256 binds (see CommandWindowFor).
+func RepairExpiryFor(now time.Time, repository, projectSHA256 string, maxSeconds int) int64 {
+	return RepairExpiry(now, maxSeconds, StartSecondsFor(repository, projectSHA256), VerificationSecondsFor(repository, projectSHA256))
+}
+
 // RepairExpiry is the expiry of a repair child (review or external review)
 // derived at now: the window any generation with this budget and its
 // verification gets (CommandWindow), at most MaxRepairWindow. A child runs in its own window

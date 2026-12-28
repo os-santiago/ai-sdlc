@@ -1607,10 +1607,18 @@ import wait and margin, plus the longest service readiness, `repeat` x
 `timeoutSeconds` and the analysis, at most 1,800 s), to the execution
 command's window, which is capped at 55 minutes. The verification command
 gets what is left of that window at the hand-off, at most 30 minutes. The
-stop therefore means the generation and hand-off used more of the window
-than the budget assumes, or the budget is larger than the 30-minute
-verification command lifetime (for example `timeoutSeconds` 600 with
-`repeat` 3). Lower `timeoutSeconds` or `repeat`, or retry. The stop is not
+runs start after the source fetch, the dependency cache and overlay, and the
+pod creates, so only `repeat` x `timeoutSeconds` <= 1,140 s minus that
+preparation is guaranteed. 600 x 2 fits only when the image pulls and the
+import wait are fast
+([budget](project-manifest-installation.md)). The stop therefore means the
+runs, with their pulls, needed more than the remaining window: a large
+budget (600 x 2 with slow pulls, or 600 x 3), a slow preparation, or a
+generation and hand-off that used more of the execution window than the
+budget assumes. The window is checked between the runs' steps and bounds
+every evidence wait in them. A status read or an import that is already in
+flight when the window ends can still outlive the margin; it then stops
+under its own stage, as a plain uncertain stop. Lower `timeoutSeconds` or `repeat`, or retry. The stop is not
 a refusal and is not repaired. Before #1852 the same stop read
 `runs-context`, which still names a verifier shutdown during the runs.
 `already-satisfied` (issue #1100) means the candidate changed only test

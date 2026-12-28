@@ -4,34 +4,42 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"testing"
 )
 
-// Issue #1852: every signed execution window this package mints carries the
-// bound manifest's verification budget (execution.VerificationSecondsFor),
-// so the verification runs fit the window the command hands them.
+// Issue #1852: every signed execution window this package mints goes
+// through execution.CommandWindowFor with the command's repository and the
+// policy's project digest, so it carries that manifest's verification budget (the
+// helper's own tests in internal/execution assert the value it adds).
 func TestExecutionWindowCarriesTheVerificationBudget(t *testing.T) {
 	for _, name := range []string{"signed.go"} {
 		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		windows, budgeted := 0, 0
+		windows, bound := 0, 0
 		ast.Inspect(file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
-			if !ok || !executionCall(call, "CommandWindow") {
+			if !ok {
+				return true
+			}
+			for _, other := range []string{"CommandWindow", "RepairExpiry", "CommandLifetime"} {
+				if executionCall(call, other) {
+					t.Fatal(name, "window minted without the bound manifest", other)
+				}
+			}
+			if !executionCall(call, "CommandWindowFor") {
 				return true
 			}
 			windows++
-			if len(call.Args) > 0 {
-				if last, ok := call.Args[len(call.Args)-1].(*ast.CallExpr); ok && executionCall(last, "VerificationSecondsFor") {
-					budgeted++
-				}
+			if len(call.Args) > 1 && types.ExprString(call.Args[0]) == "snapshot.Repository" && types.ExprString(call.Args[1]) == "policy.ProjectSHA256" {
+				bound++
 			}
 			return true
 		})
-		if windows == 0 || budgeted != windows {
-			t.Fatal(name, "window without the verification budget", windows, budgeted)
+		if windows == 0 || bound != windows {
+			t.Fatal(name, "window without the repository's bound manifest", windows, bound)
 		}
 	}
 }

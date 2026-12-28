@@ -9,6 +9,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 )
 
 // Issue #1852: the command window adds the verification runs' budget to the
@@ -44,12 +45,15 @@ func TestCommandWindowAddsTheVerificationBudget(t *testing.T) {
 	}
 }
 
-// The window that hands the verification its runs: what the generation
-// leaves of the window after its lifecycle claim and handoff room is at
-// least the candidate run pod's deadline the verifier enforces
-// (repositorytests.DeadlineSeconds), for every manifest budget up to the
-// verification command lifetime, at the default generation budget.
-func TestCommandWindowFitsTheCandidateRunDeadline(t *testing.T) {
+// The execution window never cuts the verification command below its own
+// cap: what the generation leaves of the window after its lifecycle claim
+// and handoff room is at least min(candidate run deadline,
+// verification.MaxCommandAge), for every manifest budget, at the default
+// generation budget. The verification command's own lifetime
+// (verification.MaxCommandAge, from the handoff) then binds; what that
+// guarantees the runs is tested in internal/verificationflow
+// (TestVerificationLifetimeBoundsTheGuaranteedTestTime).
+func TestCommandWindowLeavesTheVerificationCommandItsLifetime(t *testing.T) {
 	for _, timeout := range []int{project.MinVerificationTimeoutSeconds, 300, project.MaxVerificationTimeoutSeconds} {
 		for repeat := 1; repeat <= project.MaxVerificationRepeat; repeat++ {
 			v := project.Verification{TimeoutSeconds: timeout, Repeat: repeat}
@@ -57,15 +61,44 @@ func TestCommandWindowFitsTheCandidateRunDeadline(t *testing.T) {
 			if deadline != v.LongestRunSeconds() {
 				t.Fatal("the window must reserve the candidate pod deadline", timeout, repeat)
 			}
-			if deadline > project.MaxVerificationSeconds {
-				continue // beyond the verification command lifetime: a named verification-window stop
-			}
 			window := CommandWindow(600, 0, deadline)
 			rest := window - time.Duration(600+store.ClaimOverheadSeconds+HandoffSeconds)*time.Second
-			if rest < time.Duration(deadline)*time.Second {
-				t.Fatal("runs do not fit", timeout, repeat, rest)
+			if want := min(time.Duration(deadline)*time.Second, verification.MaxCommandAge); rest < want {
+				t.Fatal("window cuts the verification command", timeout, repeat, rest, want)
 			}
 		}
+	}
+}
+
+// CommandWindowFor and RepairExpiryFor add exactly the bound manifest's
+// longest run deadline (and its toolchain start) to the generation lifetime.
+func TestWindowForAddsTheBoundManifestBudget(t *testing.T) {
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	now := time.UnixMilli(1_800_000_000_000)
+	m := project.Manifest{Version: project.ManifestVersion, Repository: "example/service", BaseBranch: "main",
+		Verification: &project.Verification{Image: "registry.example/go@sha256:" + strings.Repeat("a", 64), Command: []string{"go", "test", "./..."},
+			TimeoutSeconds: 300, CPU: "2", Memory: "1Gi", EphemeralStorage: "1Gi", Network: "none", Result: project.Result{ExitCode: true},
+			Repeat: 2, TestGlobs: []string{"**/*_test.go"}}}
+	project.SetInstalled(&m)
+	budget := m.Verification.LongestRunSeconds() // 600 + 2 x 300
+	if budget != 1200 {
+		t.Fatal("fixture budget", budget)
+	}
+	want := CommandLifetime(600, 0) + 1200*time.Second
+	if got := CommandWindowFor(m.Repository, m.Digest(), 600); got != want {
+		t.Fatal("command window", got, want)
+	}
+	if got := time.UnixMilli(RepairExpiryFor(now, m.Repository, m.Digest(), 600)).Sub(now); got != want {
+		t.Fatal("repair window", got, want)
+	}
+	// Another policy's digest binds no manifest: the generation lifetime only.
+	if got := CommandWindowFor(m.Repository, strings.Repeat("b", 64), 600); got != CommandLifetime(600, 0) {
+		t.Fatal("unbound window", got)
+	}
+	m.Generation = &project.Generation{Toolchain: &project.Toolchain{Root: "/usr/local/go", Path: []string{"bin"}}}
+	project.SetInstalled(&m)
+	if got := CommandWindowFor(m.Repository, m.Digest(), 600); got != CommandLifetime(600, executor.ToolchainStartSeconds)+1200*time.Second {
+		t.Fatal("window with a toolchain", got)
 	}
 }
 

@@ -321,7 +321,7 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 	// (execution.RepairExpiry) with the parent's unused calls and bytes;
 	// deriving still requires the original, the refused verification and
 	// this signed command to be valid now and after every wait below.
-	child.ExpiresAt = execution.RepairExpiry(time.Now(), in.Runtime.Profile.MaxSeconds, execution.StartSecondsFor(c.Repository, in.Policy.ProjectSHA256), execution.VerificationSecondsFor(c.Repository, in.Policy.ProjectSHA256))
+	child.ExpiresAt = execution.RepairExpiryFor(time.Now(), c.Repository, in.Policy.ProjectSHA256, in.Runtime.Profile.MaxSeconds)
 	allowance.ExpiresAt = time.UnixMilli(child.ExpiresAt)
 	payload, _ := json.Marshal(child)
 	if e = store.InsertVerificationRepairReservation(ctx, tx, c.WorkItemID, c.Reference.VerificationID, c.Reference.FailureSHA256, original.ID(), parent.Record.AllocationID,
