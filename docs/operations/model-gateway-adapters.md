@@ -756,6 +756,28 @@ instead of the window:
   had more than half of the budget timed out on its own, because the model
   was slow or hung, so it stays a `deadline` (`model-provider`). The same
   holds after a connection failure, or with no `429` before it.
+- **Paced waits share the deadline with the answer (issue #1849).** An
+  attempt after a `429` that runs into the deadline with more than half the
+  budget left is still answered like a final `429` (`upstream-rate-limited`,
+  so the stop reads `model-provider-rate-limited`) only when the paced waits
+  caused it. Paced waits are those taken from the call's first `429` on. A
+  wait after an earlier unpaced `502` does not count. Two conditions must
+  both hold:
+  - the waits are material: at least 10 % of the budget
+    (`PACED_WAIT_MATERIAL_SHARE`) and never under 30 s;
+  - the gateway's slowest recent answer (the answering attempt of its last
+    16 successful calls, once it has at least 5) did not fit the attempt's
+    budget, but would have fit it with the waits given back.
+
+  The failure before the deadline must also be an HTTP failure, not a
+  connection failure. The event keeps `reason: deadline` and the answer's own
+  `upstreamStatus` (200 or 202), and names the stop
+  `"retryStop": "deadline-after-pacing"`. A deadline on a budget longer than
+  every recent answer is a hung or unusually slow model, so it stays
+  `model-provider` / `deadline`. The same holds before the gateway has any
+  history, and for a short wait such as one 2 s wait after an early `429`.
+  This rule only names a failure: no retry is ever refused for it, because
+  `model-provider-rate-limited` stops the generation.
 - **Cancellation.** When the broker disconnects (its own deadline or a
   cancellation), the wait in progress ends at once and no further attempt is
   sent upstream. The call's one event is `abandoned`, as before.
@@ -845,6 +867,7 @@ last failure was transient but was not retried also names why, as
 | `budget-exhausted` | An unpaced call: the next wait would leave less than the minimum. |
 | `window-exhausted` | An unpaced call, or a connection failure in a paced call: the retry window is spent. |
 | `retry-cap` | `TRANSIENT_RETRIES` attempts were spent. |
+| `deadline-after-pacing` | A paced call's last attempt ran into the deadline, with more than half the budget left when it started, because of its paced waits. The waits were at least 10 % of the budget and at least 30 s, and the slowest recent answer did not fit the attempt's budget but would have fit it with the waits given back (issue #1849). The event's `reason` stays `deadline`. |
 | `cancelled` | The caller disconnected during the call. The gateway logs that call as `outcome: abandoned` before it ends the wait, so this value does not appear on a gateway `model-call` event. It is recorded on the call's attempts and is accepted by the event for any other caller of the policy. |
 
 The examples:
@@ -854,6 +877,7 @@ The examples:
 {"event": "model-call", "outcome": "ok", "seconds": 49.6, "budgetSeconds": 250, "promptTokens": 9180, "completionTokens": 104, "estimated": false, "retried": 4, "retriedReason": "backend", "retryWaitSeconds": 37.9}
 {"event": "model-call", "outcome": "failed", "seconds": 68.0, "budgetSeconds": 250, "reason": "backend", "retried": 5, "retriedReason": "backend", "retryWaitSeconds": 67.4, "retryStop": "window-exhausted"}
 {"event": "model-call", "outcome": "failed", "seconds": 281.6, "budgetSeconds": 300, "reason": "backend", "retried": 11, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 247.5, "upstreamStatus": 429, "retryStop": "budget-exhausted-while-paced"}
+{"event": "model-call", "outcome": "failed", "seconds": 300.0, "budgetSeconds": 300, "reason": "deadline", "retried": 5, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 67.0, "upstreamStatus": 200, "retryStop": "deadline-after-pacing"}
 ```
 
 ## Upstream request limits
@@ -1281,9 +1305,12 @@ the allowlist (absent otherwise).
 
 A call attempted again after a transient upstream failure carries
 `"retried": N` (the retries spent, at most `TRANSIENT_RETRIES`), `"retriedReason"` and
-`"retryWaitSeconds"`, on success and on failure (see
-[Transient upstream failures](#transient-upstream-failures)); all are absent
-otherwise. A wait that overran and left too little budget for its retry is
+`"retryWaitSeconds"`, on every outcome of a forwarded call: `ok`, `failed`,
+and `abandoned` (issue #1849: there they count the retries made, including
+the one the call was waiting for, and the
+waits so far, including a wait in progress). See
+[Transient upstream failures](#transient-upstream-failures). All are absent
+otherwise, so a failed call without them made one attempt and never waited. A wait that overran and left too little budget for its retry is
 still spent, so it is counted in `"retryWaitSeconds"`, which can then appear
 without `"retried"`. When the first attempt was answered with an HTTP error, the event
 also carries its status as `"retriedStatus"` (for example 429 or 503).
