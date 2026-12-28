@@ -97,6 +97,41 @@ func (db *DB) RecordExecutionFailureModelStop(ctx context.Context, l Lifecycle, 
 	return db.recordExecutionFailure(ctx, l, podUID, containerID, code, `INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,model_stop) VALUES($1,$2,$3,$4,$5) ON CONFLICT(request_id) DO NOTHING`, stop)
 }
 
+// SyntaxLocation is the operator-only diagnostic of a syntax-invalid exit
+// (candidate.SyntaxInvalidExitCode, issue #1831): the first unparseable
+// changed file's repository path (project.CleanPath, at most
+// MaxSyntaxPathBytes) and its 1-based line (0 when the parser named none).
+// It comes from the launcher's untrusted termination record: it grants and
+// decides nothing, and only names the file for the operator.
+type SyntaxLocation struct {
+	Path string
+	Line int
+}
+
+// MaxSyntaxPathBytes bounds SyntaxLocation.Path (migration 0106's check).
+const MaxSyntaxPathBytes = 512
+
+// MaxSyntaxLine bounds SyntaxLocation.Line (migration 0106's check).
+const MaxSyntaxLine = 10_000_000
+
+// Valid reports a location the store keeps.
+func (s SyntaxLocation) Valid() bool {
+	return len(s.Path) <= MaxSyntaxPathBytes && project.CleanPath(s.Path) == nil && s.Line >= 0 && s.Line <= MaxSyntaxLine
+}
+
+// RecordExecutionFailureSyntax is RecordExecutionFailure that also keeps the
+// location of the first unparseable changed file
+// (execution_failures.syntax_path and syntax_line, migration 0106), only for
+// the launcher's syntax-invalid exit. Like the no-change diagnostic it grants
+// and decides nothing; the observation is the same durable marker either
+// way. A repeated observation keeps the row first written.
+func (db *DB) RecordExecutionFailureSyntax(ctx context.Context, l Lifecycle, podUID, containerID string, code int32, location SyntaxLocation) error {
+	if code != candidate.SyntaxInvalidExitCode || !location.Valid() {
+		return ErrExecution
+	}
+	return db.recordExecutionFailure(ctx, l, podUID, containerID, code, `INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,syntax_path,syntax_line) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(request_id) DO NOTHING`, location.Path, location.Line)
+}
+
 // recordExecutionFailure runs one observation insert (request, pod,
 // container and code first, then its optional diagnostic values) under the
 // lifecycle's current start-ready claim, and checks the row kept matches.

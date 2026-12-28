@@ -122,6 +122,12 @@ func candidateStopped(e error) string {
 	if cause, counts, ok := execution.NoChangeDiagnostic(e); ok {
 		line += " noChange=" + cause + " noChangeCounts=" + counts
 	}
+	// A generation-syntax stop names the first unparseable changed file and
+	// its line, from the launcher's termination record (#1831): a clean
+	// repository path and an integer, never source text or a parser message.
+	if path, syntaxLine, ok := execution.GenerationSyntaxDiagnostic(e); ok {
+		line += " syntaxFile=" + path + " syntaxLine=" + strconv.Itoa(syntaxLine)
+	}
 	// A worker exit names SCC's original termination, which the launcher's
 	// code can collapse to 1 or 124 (#1030): a bounded label and a flag.
 	if scc, ok := execution.SCCTerminationDiagnostic(e); ok {

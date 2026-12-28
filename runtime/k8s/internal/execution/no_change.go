@@ -72,9 +72,19 @@ func noChangeDiagnostic(ctx context.Context, db *store.DB, l *Lifecycle, end gen
 // a failed model call. A diagnostic the store refuses (for example a role
 // provisioned before its column grant) never costs the observation: it is
 // recorded without one, exactly as before. The diagnosed insert gets
-// noChangeDiagnosedInsert, so both inserts fit noChangeRecordReserve.
-func recordFailure(ctx context.Context, db *store.DB, l *Lifecycle, podUID, containerID string, code int32, noChange *nochange.Diagnostic, modelStop string) bool {
-	if noChange != nil {
+// noChangeDiagnosedInsert, so both inserts fit noChangeRecordReserve. A
+// syntax-invalid exit (candidate.SyntaxInvalidExitCode, issue #1831) keeps
+// the location of its first unparseable file (syntax, from the launcher's
+// untrusted termination record; nil when it carries none) the same way.
+func recordFailure(ctx context.Context, db *store.DB, l *Lifecycle, podUID, containerID string, code int32, noChange *nochange.Diagnostic, modelStop string, syntax *store.SyntaxLocation) bool {
+	if syntax != nil && code == candidate.SyntaxInvalidExitCode {
+		insertCtx, cancel := context.WithTimeout(ctx, noChangeDiagnosedInsert)
+		err := db.RecordExecutionFailureSyntax(insertCtx, l.durable, podUID, containerID, code, *syntax)
+		cancel()
+		if err == nil {
+			return true
+		}
+	} else if noChange != nil {
 		if counts := noChange.Counts.Attribute(); counts != "" {
 			insertCtx, cancel := context.WithTimeout(ctx, noChangeDiagnosedInsert)
 			err := db.RecordExecutionFailureDiagnosed(insertCtx, l.durable, podUID, containerID, code, store.NoChangeDiagnostic{Cause: noChange.Cause, Counts: counts})

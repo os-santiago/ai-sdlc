@@ -31,6 +31,11 @@ import (
 // the rules in place, so removing an ignored .gitignore does not change what
 // is removed. Every removal goes through an os.Root on the repository and
 // never follows a link; a link the rules ignore is removed as a link.
+//
+// Since issue #1831 the launcher aligns the export in every mode, with or
+// without generator tools: the syntax gate lists the candidate with the same
+// ignore rules, so an ignored new file (a virtualenv, a type checker's cache)
+// is neither parsed by the gate nor exported unparsed.
 
 // pruneBound bounds the listing and the removals. They run after the
 // generation, inside the command's own deadline.
@@ -112,8 +117,8 @@ func exportedLauncherExit(code int) bool {
 	return code == 0 || candidate.ExportedExitCode(int32(code)) || code == ModelFailureExitCode
 }
 
-// alignExport prunes the ignored files of a generation with generator tools
-// before an exported exit (pruneIgnored), against the baseline commit
+// alignExport prunes the ignored files of a generation (with or without
+// generator tools) before an exported exit (pruneIgnored), against the baseline commit
 // baseline. A clean exit whose prune failed is labeled unbuilt-final-edit
 // (exit 28), as the build check labels a candidate it cannot read: the
 // export may then still hold a file no tool run saw. Every other exit code

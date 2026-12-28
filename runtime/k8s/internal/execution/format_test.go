@@ -9,6 +9,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidateformat"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -117,21 +118,33 @@ func TestFormattedCandidateIsCapturedAsTheFormattedTree(t *testing.T) {
 	}
 }
 
-// A formatter that fails, or whose output touches a file the generation left
-// alone, leaves the candidate exactly as generated, with the reason.
+// A formatter that times out, or whose output touches a file the generation
+// left alone, leaves the candidate exactly as generated, with the reason.
 func TestFormatterFailureOrDisallowedChangeKeepsTheCandidate(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fake *fakeFormatter
 		want string
 	}{
-		"failure":        {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 1, Removed: []string{}, Changes: []candidateformat.Change{}}}, "failed/formatter-exit"},
+		// A timeout is the platform's, not the candidate's: it keeps today's
+		// fail-safe path (the positive twin of the format-failed refusal).
+		"timeout":        {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 124, TimedOut: true, Removed: []string{}, Changes: []candidateformat.Change{}}}, "failed/formatter-timeout"},
 		"untouched file": {&fakeFormatter{result: formattedResult(candidateformat.Change{Path: formatSourcePath, Data: []byte(formattedJava)}, candidateformat.Change{Path: "src/main/java/Other.java", Data: []byte("class Other { }\n")})}, "refused/untouched-path"},
 		"harness file":   {&fakeFormatter{result: formattedResult(candidateformat.Change{Path: "src/pom.xml", Data: []byte("<project></project>\n")})}, "refused/untouched-path"},
 		"pod failure":    {&fakeFormatter{err: errors.New("transport")}, "skipped/infrastructure"},
-		"no cache":       {&fakeFormatter{err: errFormatDependencies}, "skipped/dependencies-unavailable"},
-		"installation":   {nil, "skipped/installation"},
+		// A formatter that did not decide (issue #1831 audits): the runner's
+		// own observation (a signal, a program not found) or a shell
+		// wrapper's conventions (137, 126, 127). None is a verdict on the
+		// candidate, so the capture is not refused.
+		"formatter killed":           {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 125, Cause: candidateformat.CauseSignal, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/infrastructure"},
+		"formatter not found":        {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 127, Cause: candidateformat.CauseUnavailable, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/formatter-unavailable"},
+		"formatter cannot execute":   {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 126, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/formatter-unavailable"},
+		"formatter signal via shell": {&fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: 137, Removed: []string{}, Changes: []candidateformat.Change{}}}, "skipped/infrastructure"},
+		"no cache":                   {&fakeFormatter{err: errFormatDependencies}, "skipped/dependencies-unavailable"},
+		"installation":               {nil, "skipped/installation"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			outcome, reason, _ := strings.Cut(tc.want, "/")
+			before, _ := metrics.Default.Sample("ai_sdlc_candidate_format_total", outcome, reason)
 			f, raw, format, err, state := captureWithFormatter(t, tc.fake)
 			if err != nil {
 				t.Fatal("capture", err)
@@ -146,7 +159,33 @@ func TestFormatterFailureOrDisallowedChangeKeepsTheCandidate(t *testing.T) {
 			if e != nil || evidence.OutputTreeSHA256 != exportedTree || !strings.Contains(state, " format="+tc.want+" ") {
 				t.Fatal("evidence", format, state, e)
 			}
+			// The outcome is counted, so an operator sees a formatter
+			// that cannot run across captures (issue #1831).
+			if after, _ := metrics.Default.Sample("ai_sdlc_candidate_format_total", outcome, reason); after != before+1 {
+				t.Fatal("format outcome not counted", before, after)
+			}
 		})
+	}
+}
+
+// Issue #1831: a formatter that exits nonzero refused the candidate's tree
+// (ruff format refuses an unparseable file with exit 2). The candidate is not
+// handed to verification unformatted and unnoticed: the capture is refused
+// as format-failed, no candidate row is written and the request stops with
+// that reason.
+func TestFormatterExitRefusesTheCapture(t *testing.T) {
+	// 125 and 200 exited by the formatter itself are verdicts too.
+	for _, code := range []int{1, 2, 123, 124, 125, 200} {
+		fake := &fakeFormatter{result: candidateformat.Result{Version: candidateformat.ResultVersion, ExitCode: code, Removed: []string{}, Changes: []candidateformat.Change{}}}
+		f, _, _, err, _ := captureWithFormatter(t, fake)
+		if DiagnosticStage(err) != "capture-format-failed" || len(fake.requests) != 1 {
+			t.Fatal(code, err, DiagnosticStage(err))
+		}
+		var candidates int
+		var reason string
+		if e := f.Admin.Pool.QueryRow(`SELECT (SELECT count(*) FROM execution_candidates), (SELECT stop_reason FROM execution_requests)`).Scan(&candidates, &reason); e != nil || candidates != 0 || reason != "capture-format-failed" {
+			t.Fatal(code, candidates, reason, e)
+		}
 	}
 }
 

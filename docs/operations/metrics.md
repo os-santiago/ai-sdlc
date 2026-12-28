@@ -67,6 +67,7 @@ credentials or error text.
 | `ai_sdlc_intake_authorization_unavailable_issues` | gauge | none | Issues whose authorization was unavailable in at least 5 scans in a row (see [intake authorization](#intake-authorization)) |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
 | `ai_sdlc_ci_failure_repair_steps_total` | counter | `state` | Each CI-failure repair decision for a failed required check (release manager; see below) |
+| `ai_sdlc_candidate_format_total` | counter | `outcome`, `reason` | Each format step outcome at candidate capture (worker; see [candidate format](#candidate-format)) |
 
 ### Queue depth
 
@@ -188,6 +189,23 @@ instead of doing the work.
 
 ```promql
 increase(ai_sdlc_already_satisfied_reviews_total{outcome="disagreed"}[1d])
+```
+
+### Candidate format
+
+`ai_sdlc_candidate_format_total{outcome,reason}` counts each format step
+outcome at capture, for a manifest with a
+[formatter](project-manifest-installation.md) (issue #1831). The outcome and
+reason are the capture line's `format=<outcome>/<reason>` (`none` when an
+outcome has no reason). The format evidence is not stored, so this counter is
+where a formatter that cannot run on any candidate shows over time:
+`skipped/formatter-unavailable` (the formatter is not on the reviewed `PATH`
+or cannot execute) and `skipped/infrastructure` (the format pod failed or the
+formatter was killed by a signal). Either leaves candidates unformatted;
+`failed/formatter-exit` counts captures refused as `capture-format-failed`.
+
+```promql
+increase(ai_sdlc_candidate_format_total{outcome="skipped",reason=~"formatter-unavailable|infrastructure"}[1d]) > 0
 ```
 
 ### Model calls
@@ -538,6 +556,7 @@ Expected series per component:
 | `ai_sdlc_intake_authorization_unavailable_issues` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
 | `ai_sdlc_ci_failure_repair_steps_total` | 6 | 1 (`disabled`) unless the feature is enabled (release manager only) |
+| `ai_sdlc_candidate_format_total` | 105 | Fewer than 4, and none without a formatter (worker only) |
 
 Counters reset when a process starts: use `rate()` and `increase()`. A
 labelled series appears only at its first increment, with no earlier zero

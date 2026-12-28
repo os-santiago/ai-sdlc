@@ -8,6 +8,7 @@
 package flowconsole
 
 import (
+	pathpkg "path"
 	"slices"
 	"sort"
 	"strconv"
@@ -650,7 +651,7 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 				attrs("changes", changes, "modelCalls", modelCalls, "exitCode", exitCode, "trace", traceAttribute(r.Trace), "generationEnded", generationEnded(r.ExitCode)), key)
 		case r.State == "stopped":
 			diagnostic, kind := r.StopReason, flowevent.KindStoppedSafely
-			noChange, noChangeCounts := "", ""
+			noChange, noChangeCounts, syntaxFile, syntaxLine := "", "", "", ""
 			if refusal, ok := candidate.CaptureRefusalOf(r.StopReason); ok {
 				// A refused capture names its reason, even after a
 				// step-budget exit (whose code is also observed). A repair
@@ -688,10 +689,17 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 				if *r.ExitCode == candidate.ModelFailureExitCode && slices.Contains(store.ModelStops, r.ModelStop) {
 					diagnostic = "model-" + r.ModelStop
 				}
+				// The launcher's syntax gate refused the candidate (issue
+				// #1831): it never reached verification. The stop names the
+				// first unparseable file and its line when the row has them.
+				if *r.ExitCode == candidate.SyntaxInvalidExitCode {
+					diagnostic, kind = candidate.GenerationSyntaxStage, flowevent.KindFailed
+					syntaxFile, syntaxLine = syntaxAttributes(r.SyntaxPath, r.SyntaxLine)
+				}
 			}
 			d.emit(l, "execution", "stop", kind, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
 				attrs("reason", r.StopReason, "phase", r.Phase, "exitCode", exitCode, "modelCalls", strconv.Itoa(len(calls[r.ID])),
-					"noChange", noChange, "noChangeCounts", noChangeCounts), key)
+					"noChange", noChange, "noChangeCounts", noChangeCounts, "syntaxFile", syntaxFile, "syntaxLine", syntaxLine), key)
 		case r.State == "claimed" && r.ClaimUntil != nil && r.ClaimUntil.Before(d.now):
 			d.emit(l, "execution", "lease", flowevent.KindBlocked, "lease-lapsed", *r.ClaimUntil, 0, 0, attrs("phase", r.Phase), key)
 		}
@@ -711,6 +719,32 @@ func generationEnded(code *int) string {
 		return ""
 	}
 	return candidate.GenerationEnded(int32(*code))
+}
+
+// syntaxAttributes are a stored syntax gate location's event attributes
+// (issue #1831): the file's base name, only when it is a flow-event value
+// (the value pattern admits no "/", so the directory is left to the worker
+// log line and the database row), prefixed "file:" when only its first
+// character is refused (a name starting with "_" or "."), and the line,
+// only when it is positive.
+// Both are omitted for a row without a location or with an invalid one.
+func syntaxAttributes(path string, line int) (file, lineAttribute string) {
+	location := store.SyntaxLocation{Path: path, Line: line}
+	if path == "" || !location.Valid() {
+		return "", ""
+	}
+	// A base name the value pattern refuses only for its first character
+	// (__init__.py, .eslintrc.json) is shown as "file:<name>".
+	switch base := pathpkg.Base(path); {
+	case flowevent.IsValue(base):
+		file = base
+	case flowevent.IsValue("file:" + base):
+		file = "file:" + base
+	}
+	if line > 0 {
+		lineAttribute = strconv.Itoa(line)
+	}
+	return file, lineAttribute
 }
 
 // noChangeAttributes are a stored no-change diagnostic's event attributes
