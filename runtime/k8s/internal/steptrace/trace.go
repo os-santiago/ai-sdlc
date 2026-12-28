@@ -176,16 +176,29 @@ type auditEvent struct {
 	Success    *bool           `json:"success"`
 	ResultSize *int            `json:"result_bytes"`
 	Args       *struct {
-		Bytes  *int    `json:"bytes"`
-		SHA256 *string `json:"sha256"`
+		Bytes *int `json:"bytes"`
+		// SHA256 is decoded on its own (optionalString): a mistyped value
+		// only drops the digest, never the step.
+		SHA256 json.RawMessage `json:"sha256"`
 	} `json:"args_digest"`
 	// Phase and Error only decide whether a failed write was refused
 	// (refusedResult); neither is kept.
 	Phase string `json:"phase"`
 	Error string `json:"error"`
-	// Guard and Action are read only from a "guard" event (GuardStop).
-	Guard  string `json:"guard"`
-	Action string `json:"action"`
+	// Guard and Action are read only from a "guard" event (GuardStop), and
+	// decoded on their own so a mistyped value never drops another step.
+	Guard  json.RawMessage `json:"guard"`
+	Action json.RawMessage `json:"action"`
+}
+
+// optionalString decodes an optional metadata field; anything other than
+// a JSON string reads as empty.
+func optionalString(raw json.RawMessage) string {
+	var s string
+	if len(raw) == 0 || json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	return s
 }
 
 // accessDenied is the fixed prefix of SCC's path policy refusals
@@ -256,7 +269,7 @@ func (t *Trace) add(line []byte, pending map[string][]call, seen map[string]bool
 	}
 	// SCC's guard event names no tool (src/core/agent/audit.ts guard()).
 	if e.Type == "guard" {
-		if e.Guard == "exploration" && e.Action == "stop" {
+		if optionalString(e.Guard) == "exploration" && optionalString(e.Action) == "stop" {
 			t.GuardStop = true
 		}
 		return
@@ -271,8 +284,10 @@ func (t *Trace) add(line []byte, pending map[string][]call, seen map[string]bool
 		if e.Args != nil && e.Args.Bytes != nil {
 			c.size = *e.Args.Bytes
 		}
-		if e.Args != nil && e.Args.SHA256 != nil && digestPattern.MatchString(*e.Args.SHA256) {
-			c.digest = *e.Args.SHA256
+		if e.Args != nil {
+			if digest := optionalString(e.Args.SHA256); digestPattern.MatchString(digest) {
+				c.digest = digest
+			}
 		}
 		// Bounded: a forged log cannot grow the queue without results.
 		if queue, ok := pending[key]; (ok || len(pending) < MaxSteps*4) && len(queue) < MaxSteps*4 {

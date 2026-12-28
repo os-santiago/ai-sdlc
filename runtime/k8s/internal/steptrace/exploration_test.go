@@ -196,3 +196,24 @@ func TestParsePairsDigestsByIteration(t *testing.T) {
 		t.Fatal("iteration key", trace.RepeatReads, err)
 	}
 }
+
+func TestMistypedOptionalMetadataKeepsTheStep(t *testing.T) {
+	// The merge base kept these steps; a mistyped digest, guard or action
+	// must not drop them (it only drops the digest or the guard signal).
+	log := `{"type":"tool_call","iteration":1,"name":"read_file","args_digest":{"bytes":30,"sha256":123}}
+{"type":"tool_result","iteration":1,"name":"read_file","success":true,"result_bytes":900}
+{"type":"tool_call","iteration":2,"name":"read_file","args_digest":{"bytes":30}}
+{"type":"tool_result","iteration":2,"name":"read_file","success":true,"result_bytes":900,"guard":123,"action":[1]}
+{"type":"guard","guard":"exploration","action":7}
+`
+	trace, err := Parse(strings.NewReader(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := trace.Encode(); err != nil || got != "2:rk11rk11" {
+		t.Fatalf("Encode = %q, %v; want 2:rk11rk11", got, err)
+	}
+	if trace.RepeatReads != 0 || trace.GuardStop {
+		t.Fatalf("RepeatReads=%d GuardStop=%v, want 0 false", trace.RepeatReads, trace.GuardStop)
+	}
+}

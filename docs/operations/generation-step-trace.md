@@ -183,8 +183,10 @@ candidate reconciliation stopped safely: worker-exit ... workerExitCode=25 ... t
   for example after SCC's context compaction cut their earlier results.
 - The count and the guard flag are read through the `exploration-trace`
   helper only for such a stop, within the trace's own reserve. If it cannot be read, for example from
-  a helper of an earlier release during a rolling upgrade, the line keeps
-  `noProgress=exploration-budget` without `rereads`.
+  a helper of an earlier release during a rolling upgrade, an exit 25 line
+  keeps `noProgress=exploration-budget` without `rereads`; an exit 23 line
+  carries no `noProgress` field, because only the helper can confirm the
+  guard's stop event.
 - SCC releases with the exploration guard (os-santiago/sc-agent-cli#661), when
   `SC_EXPLORATION_TURNS` is set, stop such a run early. They steer it once and
   then exit 23 with `[SC_EXPLORATION_BUDGET]` (see the operator-only stderr
