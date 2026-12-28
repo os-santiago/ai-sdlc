@@ -147,7 +147,8 @@ func TestRunWithMailboxFenceWaitsForFreshEvidence(t *testing.T) {
 		if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
 			return true
 		}
-		// fence is fenceBy without an extra limit; fenceBy holds the wait.
+		// fence is fenceBy without an extra limit; fenceBy waits through
+		// fenceWait.
 		if id, ok := assign.Lhs[0].(*ast.Ident); !ok || id.Name != "fenceBy" {
 			return true
 		}
@@ -163,9 +164,24 @@ func TestRunWithMailboxFenceWaitsForFreshEvidence(t *testing.T) {
 			}
 			return true
 		})
-		found = calls["awaitFreshProof"] && calls["CurrentProof"] && calls["CheckVerificationClaim"]
+		found = calls["fenceWait"] && calls["CurrentProof"] && calls["CheckVerificationClaim"]
 		return false
 	})
+	// fenceWait holds the bounded wait itself.
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "fenceWait" {
+			waits := false
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "awaitFreshProof" {
+						waits = true
+					}
+				}
+				return true
+			})
+			found = found && waits
+		}
+	}
 	if !found {
 		t.Fatal("the verification fence does not wait for fresh evidence through awaitFreshProof")
 	}
@@ -213,6 +229,22 @@ func TestNoEvidenceWaitWhileRunsAwaitTheirImport(t *testing.T) {
 		if !strings.Contains(loop, want) {
 			t.Fatalf("the runs loop lost %q", want)
 		}
+	}
+	// Each loop step's refusal reaches windowOr, which names the window only
+	// for the window's own refusal of an evidence wait, and fenceBy passes
+	// that refusal on (issue #1852 review).
+	for want, n := range map[string]int{
+		`windowOr(renewed, window, "runs-renew")`:          1,
+		`windowOr(renewed, window, stage+"-import-renew")`: 2,
+		`windowOr(fenced, window, stage+"-import-fence")`:  1,
+		"windowOr(": 4,
+	} {
+		if got := strings.Count(loop, want); got != n {
+			t.Fatalf("the runs loop has %d of %q, want %d", got, want, n)
+		}
+	}
+	if !strings.Contains(text, "var limited fenceLimitReached\n\t\tif errors.As(e, &limited) {\n\t\t\treturn limited\n\t\t}\n\t\tif e != nil || current != c") {
+		t.Fatal("fenceBy drops the limit refusal")
 	}
 	if !strings.Contains(text, `createFence := func() error { return fenceBy(time.Now()) }`) {
 		t.Fatal("creates must use a no-wait fence")

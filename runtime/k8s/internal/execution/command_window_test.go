@@ -97,8 +97,55 @@ func TestWindowForAddsTheBoundManifestBudget(t *testing.T) {
 	}
 	m.Generation = &project.Generation{Toolchain: &project.Toolchain{Root: "/usr/local/go", Path: []string{"bin"}}}
 	project.SetInstalled(&m)
-	if got := CommandWindowFor(m.Repository, m.Digest(), 600); got != CommandLifetime(600, executor.ToolchainStartSeconds)+1200*time.Second {
+	withToolchain := CommandLifetime(600, executor.ToolchainStartSeconds) + 1200*time.Second
+	if got := CommandWindowFor(m.Repository, m.Digest(), 600); got != withToolchain {
 		t.Fatal("window with a toolchain", got)
+	}
+	if got := time.UnixMilli(RepairExpiryFor(now, m.Repository, m.Digest(), 600)).Sub(now); got != withToolchain {
+		t.Fatal("repair window with a toolchain", got, withToolchain)
+	}
+}
+
+// What the execution window leaves the verification command at the handoff
+// (docs/operations/project-manifest-installation.md): remaining =
+// min(verification.MaxCommandAge, expiry - handoff). The handoff comes at
+// the earliest at the end of the lifecycle claim (maxSeconds +
+// store.ClaimOverheadSeconds + start) when nothing was queued and the
+// generation used its whole budget, and at the latest the window plans for at
+// the end of the generation lifetime (CommandLifetime: HandoffSeconds more
+// for queueing, preparation and the handoff). Once MaxCommandWindow caps the
+// window, a late handoff leaves less than the verification command's 1,800 s.
+func TestCappedWindowLeavesLessAtALateHandoff(t *testing.T) {
+	remaining := func(maxSeconds, start, verify int, handoff time.Duration) time.Duration {
+		return min(verification.MaxCommandAge, CommandWindow(maxSeconds, start, verify)-handoff)
+	}
+	claimEnd := func(maxSeconds, start int) time.Duration {
+		return time.Duration(maxSeconds+store.ClaimOverheadSeconds+start) * time.Second
+	}
+	sec := func(n int) time.Duration { return time.Duration(n) * time.Second }
+	for _, tc := range []struct {
+		name                      string
+		maxSeconds, start         int
+		atClaimEnd, atLifetimeEnd time.Duration
+	}{
+		// 1,340 s lifetime + 1,800 s = 3,140 s, under the cap: the whole
+		// verification lifetime even at the planned latest handoff.
+		{"default budget", 600, 0, sec(1800), sec(1800)},
+		// 1,520 s + 1,800 s is capped at 3,300 s.
+		{"default budget with a toolchain", 600, executor.ToolchainStartSeconds, sec(1800), sec(1780)},
+		// The worst case: 1,800 s budget and a toolchain. The claim ends at
+		// 2,240 s (1,060 s left), the lifetime at 2,720 s (580 s left).
+		{"longest generation", executor.MaxGenerationSeconds, executor.ToolchainStartSeconds, sec(1060), sec(580)},
+	} {
+		if got := remaining(tc.maxSeconds, tc.start, 1800, claimEnd(tc.maxSeconds, tc.start)); got != tc.atClaimEnd {
+			t.Fatal(tc.name, "at the claim end", got)
+		}
+		if got := remaining(tc.maxSeconds, tc.start, 1800, CommandLifetime(tc.maxSeconds, tc.start)); got != tc.atLifetimeEnd {
+			t.Fatal(tc.name, "at the lifetime end", got)
+		}
+	}
+	if claimEnd(executor.MaxGenerationSeconds, executor.ToolchainStartSeconds) != sec(2240) {
+		t.Fatal("worst-case handoff")
 	}
 }
 

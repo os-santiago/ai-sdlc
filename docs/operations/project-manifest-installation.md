@@ -555,18 +555,49 @@ The whole budget has to fit the verification's window. Since issue #1852,
 the execution command's window adds the candidate run pod's deadline to the
 generation lifetime: 600 s of pulls, import wait and margin, plus `repeat` x
 `timeoutSeconds`, the longest service readiness and the analysis. The window
-is capped at 55 minutes, so the execution window no longer cuts the
-verification short. The verification command's own lifetime then binds: at
-most 30 minutes from the hand-off. The runs start only after the source
-fetch, the dependency cache and overlay, and the pod creates (*prep*), and
-they stop 60 seconds before the command expires.
+is capped at 55 minutes (3,300 s). The verification command inherits what
+is left of that window at the hand-off, at most 30 minutes (1,800 s). The
+runs start only after the source fetch, the dependency cache and overlay,
+and the pod creates (*prep*), and they stop 60 seconds before the
+verification command expires. The time the runs get is therefore:
 
-The guaranteed bound is therefore `repeat` x `timeoutSeconds` <= 1,140 s
-minus prep, without services or analysis. For example, 570 x 2 or 380 x 3
-is guaranteed. `timeoutSeconds` 600 with `repeat` 2 is accepted but not
-guaranteed: 1,200 s of tests fit only when the pulls and the import wait
-together take less than about 480 s minus prep, instead of their 540 s
-allowance. That usually holds with cached images, but it is not a guarantee.
+```text
+remaining = min(1800, commandExpiry - handoff)
+runs      = remaining - 60 - prep
+```
+
+The candidate run fits when its deadline (600 s plus `repeat` x
+`timeoutSeconds` plus services and analysis) is at most `runs`.
+
+When the hand-off still leaves the whole 1,800 s, the guaranteed bound is
+`repeat` x `timeoutSeconds` <= 1,140 s minus prep, without services or
+analysis. For example, 570 x 2 or 380 x 3 is guaranteed. `timeoutSeconds`
+600 with `repeat` 2 is accepted but not guaranteed: 1,200 s of tests fit
+only when the pulls and the import wait together take less than about
+480 s minus prep, instead of their 540 s allowance. That usually holds with
+cached images, but it is not a guarantee.
+
+The hand-off leaves the whole 1,800 s only when the 55-minute cap does not
+cut the window first. The generation lifetime is the generation budget plus
+260 s of claim overhead, the toolchain start (180 s when the manifest
+declares a generation toolchain) and 480 s for queueing, preparation and the
+hand-off. With the largest verification budget (1,800 s), at the default
+600 s generation budget without a toolchain, the window is 3,140 s, and even
+a hand-off at the end of the generation lifetime (1,340 s) leaves 1,800 s.
+With a toolchain the cap cuts 20 s: a hand-off at the end of the generation
+lifetime leaves 1,780 s. A smaller verification budget shortens the window
+by the same amount, so a hand-off at the end of the generation lifetime
+leaves exactly the candidate run's deadline, which the stop margin and prep
+then cut: such a run fits only when the hand-off came at least 60 s plus
+prep before the end of the generation lifetime. The worst case is the
+1,800 s generation budget with a toolchain. A generation that uses its whole
+budget hands off at the earliest at 2,240 s, which leaves 1,060 s (1,000 s
+after the stop margin, so at most 400 s of tests minus prep). A hand-off
+that also uses the 480 s allowance comes at 2,720 s and leaves only 580 s,
+less than the 600 s of pulls, import wait and margin, so no verification
+can finish. With large generation budgets, keep the suite small, or lower
+the generation budget.
+
 Runs that do not finish in time stop as `verification-window`, a named
 infrastructure stop that spends no repair. Lower `timeoutSeconds` or
 `repeat` when your suite really needs the whole budget.

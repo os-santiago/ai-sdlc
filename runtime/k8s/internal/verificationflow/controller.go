@@ -129,14 +129,18 @@ func windowStop() error { return DecisionError{Reason: repositorytests.Verificat
 
 // runsBound is the stop, with its stage, of the runs' wait at now, or none:
 // runs-deadline once the longest run pod's deadline (the manifest's run
-// budget) has passed, else verification-window from the window's end on
-// (the command's expiry less verificationWindowStopMargin).
+// budget) has passed, verification-window from the window's end on (the
+// command's expiry less verificationWindowStopMargin). When a poll finds both
+// limits past, the one that expired first names the stop: the window only
+// when it ended strictly before the deadline, so runs-deadline keeps
+// precedence when the deadline came first or at the same instant.
 func runsBound(now, deadline, window time.Time) (string, error) {
+	deadlinePast, windowPast := now.After(deadline), !now.Before(window)
 	switch {
-	case now.After(deadline):
-		return "runs-deadline", ControllerError{"runs-deadline"}
-	case !now.Before(window):
+	case windowPast && (!deadlinePast || window.Before(deadline)):
 		return verificationWindowStage, windowStop()
+	case deadlinePast:
+		return "runs-deadline", ControllerError{"runs-deadline"}
 	}
 	return "", nil
 }
@@ -150,20 +154,55 @@ func windowBound(limit, window time.Time) time.Time {
 	return limit
 }
 
-// windowOr is the stop of a loop step that failed at now: verification-window
-// once the window has ended (its wait was bounded by it), else the step's own
-// stage.
+// windowOr is the stop of a loop step (a renewal or a fence) that failed with
+// e: verification-window when the window itself refused the step's evidence
+// wait (fenceWait's fenceLimitReached at the window, its reserve included),
+// else the step's own stage. A refusal at the claim's bound, at a no-wait
+// limit before the window, a failed renewal, a changed proof or a lost claim
+// keeps the step's own stage, also after the window has ended.
 //
 // Known limit: the window is checked between steps, and every wait is
 // bounded by it, but a status read or an import already in flight at the
 // window's end is bounded only by its own timeout and the command's expiry;
 // one that outlives the margin stops under its own stage, recorded as a
 // plain uncertain stop.
-func windowOr(now, window time.Time, stage string) (string, error) {
-	if !now.Before(window) {
+func windowOr(e error, window time.Time, stage string) (string, error) {
+	var limited fenceLimitReached
+	if errors.As(e, &limited) && limited.at.Equal(window) {
 		return verificationWindowStage, windowStop()
 	}
 	return stage, ControllerError{stage}
+}
+
+// fenceLimitReached is a fence's refusal when the caller's limit, not the
+// claim's bound, ended its evidence wait (evidenceWaitLimited): at is that
+// limit. windowBound never returns a limit past the window, so a refusal at
+// the window is the window's (windowOr).
+type fenceLimitReached struct{ at time.Time }
+
+func (e fenceLimitReached) Error() string { return "verification evidence wait reached its limit" }
+
+// fenceWait is a fence's evidence wait (awaitFreshProof) bounded by limit as
+// well as by claimUntil: a zero limit is the claim's own bound. A stale
+// refusal that the limit ended, because less than evidenceClaimReserve and
+// one evidenceRetry pause was left before it, is fenceLimitReached; one that
+// the claim's bound ended stays the stale refusal, as does every other
+// result.
+func fenceWait(ctx context.Context, limit time.Time, claimUntil func() time.Time, check func() (verification.Command, error)) (verification.Command, error) {
+	byLimit := false
+	until := func() time.Time {
+		bound := claimUntil()
+		byLimit = !limit.IsZero() && limit.Before(bound)
+		if byLimit {
+			return limit
+		}
+		return bound
+	}
+	current, e := awaitFreshProof(ctx, until, check)
+	if byLimit && errors.As(e, new(evidenceWaitLimited)) {
+		return current, fenceLimitReached{at: limit}
+	}
+	return current, e
 }
 
 // runsContextStop names the end of the runs' wait on its context: ctx is the
@@ -386,17 +425,17 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 	// the claim's own bound; a limit at or before now means no wait at all
 	// (the old immediate stop), used while a ready runner may be waiting for
 	// its import marker.
+	// A refusal its limit caused is fenceLimitReached (fenceWait), so the
+	// runs' loop can tell the window's refusal from any other.
 	fenceBy := func(limit time.Time) error {
-		until := func() time.Time {
-			if !limit.IsZero() && limit.Before(claim.Until) {
-				return limit
-			}
-			return claim.Until
-		}
-		current, e := awaitFreshProof(ctx, until, func() (verification.Command, error) {
+		current, e := fenceWait(ctx, limit, func() time.Time { return claim.Until }, func() (verification.Command, error) {
 			current, _, _, e := CurrentProof(ctx, db, load, id)
 			return current, e
 		})
+		var limited fenceLimitReached
+		if errors.As(e, &limited) {
+			return limited
+		}
 		if e != nil || current != c || db.CheckVerificationClaim(ctx, claim) != nil {
 			return verification.ErrVerification
 		}
@@ -602,7 +641,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		}
 		// windowLimit bounds every evidence wait in this loop by the window
 		// as well (issue #1852): a renewal's or an import's fence never
-		// waits past it, and a step that failed at or after it names the
+		// waits past it, and a step whose wait the window refused names the
 		// window (windowOr) instead of its own stage.
 		windowLimit := func() time.Time { return windowBound(noWaitUntilImported(), window) }
 		for len(finished) < len(testRuns) {
@@ -610,8 +649,8 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 				stage = next
 				return proof, e
 			}
-			if renewBy(windowLimit()) != nil {
-				next, e := windowOr(time.Now(), window, "runs-renew")
+			if renewed := renewBy(windowLimit()); renewed != nil {
+				next, e := windowOr(renewed, window, "runs-renew")
 				stage = next
 				return proof, e
 			}
@@ -636,18 +675,18 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 					// renews it), and the renewal repeats the fence.
 					// No evidence wait before an import (noWaitUntilImported).
 					limit := windowLimit()
-					if renewBy(limit) != nil {
-						next, e := windowOr(time.Now(), window, stage+"-import-renew")
+					if renewed := renewBy(limit); renewed != nil {
+						next, e := windowOr(renewed, window, stage+"-import-renew")
 						stage = next
 						return proof, e
 					}
-					if fenceBy(limit) != nil {
-						next, e := windowOr(time.Now(), window, stage+"-import-fence")
+					if fenced := fenceBy(limit); fenced != nil {
+						next, e := windowOr(fenced, window, stage+"-import-fence")
 						stage = next
 						return proof, e
 					}
-					if renewBy(limit) != nil {
-						next, e := windowOr(time.Now(), window, stage+"-import-renew")
+					if renewed := renewBy(limit); renewed != nil {
+						next, e := windowOr(renewed, window, stage+"-import-renew")
 						stage = next
 						return proof, e
 					}

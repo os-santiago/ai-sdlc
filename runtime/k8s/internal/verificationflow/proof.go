@@ -158,12 +158,23 @@ var evidenceRetry = 3 * time.Second
 // check that follows it and the caller's renewal.
 const evidenceClaimReserve = 15 * time.Second
 
+// evidenceWaitLimited is awaitFreshProof's stale refusal when claimUntil (less
+// evidenceClaimReserve), not the refusal's own bound or the context, ended
+// the wait: too little time was left before claimUntil for another pause and
+// check. It unwraps to the stale refusal, so every caller that refuses a
+// stale proof still refuses it; fenceWait reads it to tell which limit
+// refused the wait.
+type evidenceWaitLimited struct{ error }
+
+func (e evidenceWaitLimited) Unwrap() error { return e.error }
+
 // awaitFreshProof calls check until it returns anything other than a
 // stale-evidence refusal (evidenceStale), and returns that result. While the
 // refusal is stale it checks again every evidenceRetry, until the refusal's
 // own bound (at most intake.MaxEvidenceRefreshWait), evidenceClaimReserve
 // before claimUntil, or the end of ctx, whichever comes first; it then
-// returns the stale refusal. Every check is a complete proof, so a changed
+// returns the stale refusal, wrapped in evidenceWaitLimited when the bound
+// before claimUntil came first (a tie goes to the refusal's own bound). Every check is a complete proof, so a changed
 // snapshot, policy or receipt during the wait ends it at once by its own
 // refusal. It never renews the claim: claimUntil is read before each pause,
 // so only a renewal made elsewhere could move it.
@@ -183,6 +194,9 @@ func awaitFreshProof(ctx context.Context, claimUntil func() time.Time, check fun
 			limit = end
 		}
 		if !time.Now().Add(evidenceRetry).Before(limit) {
+			if limit.Before(waitUntil) {
+				return c, evidenceWaitLimited{err}
+			}
 			return c, err
 		}
 		timer := time.NewTimer(evidenceRetry)
