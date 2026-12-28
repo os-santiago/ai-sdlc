@@ -569,7 +569,7 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
         wait = max(wait, min(soft, soft_room(wait), window - spent))
     slept = time.monotonic()
     if attempts is not None:
-        attempts.waiting_since = slept
+        attempts.begin_wait(slept)
     interrupted = False
     try:
         if sleep is not None:
@@ -582,8 +582,7 @@ def wait_for_retry(error, retry, deadline, honors_deadline=True, min_seconds=TRA
     finally:
         woke = time.monotonic()
         if attempts is not None:
-            attempts.waited += max(0.0, woke - slept)
-            attempts.waiting_since = None
+            attempts.end_wait(max(0.0, woke - slept))
     if interrupted:
         stop(STOP_CANCELLED)
         return None, max(0.0, woke - slept)
@@ -631,14 +630,39 @@ class Attempts:
 
     def __init__(self):
         self.failures, self.waited, self.seconds, self.waiting_since = [], 0.0, 0.0, None
+        # The waits spent while the call was paced (issue #1849): only these
+        # count toward ``paced_wait_material``, never a wait after an unpaced
+        # 502 or a connection failure before the first 429.
+        self.paced_waited = 0.0
+        # A wait's end and a reader on another thread (the gateway's caller
+        # watch, ``waited_until``) see ``waited`` and ``waiting_since`` change
+        # together, so a finished wait is never counted twice or not at all.
+        self._lock = threading.Lock()
         self.last_chance = False
         self.paced = False
         self.stop = None
 
+    def begin_wait(self, now):
+        """Marks a wait in progress from ``now``."""
+        with self._lock:
+            self.waiting_since = now
+
+    def end_wait(self, seconds):
+        """Adds a finished wait of ``seconds`` (also to ``paced_waited`` when
+        the call is paced) and clears the wait in progress, atomically."""
+        with self._lock:
+            self.waited += seconds
+            if self.paced:
+                self.paced_waited += seconds
+            self.waiting_since = None
+
     def waited_until(self, now):
-        """``waited`` plus the part of a wait in progress elapsed by ``now``."""
-        since = self.waiting_since
-        return self.waited + (max(0.0, now - since) if since is not None else 0.0)
+        """``waited`` plus the part of a wait in progress elapsed by ``now``,
+        read under the same lock as ``end_wait``."""
+        with self._lock:
+            waited, since = self.waited, self.waiting_since
+        return waited + (max(0.0, now - since) if since is not None else 0.0)
+
 
     @property
     def retries(self):
@@ -713,7 +737,7 @@ def call_with_retries(call, seconds, honors_deadline=True, min_seconds=TRANSIENT
             if retry is None or budget is None:
                 if (attempts.failures and attempts.paced and failure_class(error) == "deadline"
                         and getattr(attempts.failures[-1], "upstream_status", None) is not None
-                        and paced_wait_material(attempts.waited, seconds)):
+                        and paced_wait_material(attempts.paced_waited, seconds)):
                     # Issue #1849: the waits, not the model alone, took the
                     # time this answer needed. Only after an HTTP failure,
                     # like the rule above: a connection failure is never a

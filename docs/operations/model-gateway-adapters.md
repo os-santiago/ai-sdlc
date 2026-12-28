@@ -759,8 +759,9 @@ instead of the window:
 - **Paced waits share the deadline with the answer (issue #1849).** An
   attempt after a `429` that runs into the deadline with more than half the
   budget left is still answered like a final `429` (`upstream-rate-limited`,
-  so the stop reads `model-provider-rate-limited`) when the waits between
-  the call's attempts took a material part of its budget: at least 10 %
+  so the stop reads `model-provider-rate-limited`) when the paced waits
+  (those taken from the call's first `429` on; a wait after an earlier
+  unpaced `502` does not count) took a material part of its budget: at least 10 %
   of it (`PACED_WAIT_MATERIAL_SHARE`) and never under 30 s. On a 300 s call
   that means 30 s of waiting. The failure before the deadline must be an HTTP
   failure, not a connection failure. Its event keeps `reason: deadline` and the

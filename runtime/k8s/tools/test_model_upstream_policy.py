@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import time
+import threading
 import unittest
 import unittest.mock
 
@@ -661,6 +662,40 @@ class PacedRetryPolicyTests(unittest.TestCase):
                 upstream_policy.call_with_retries(call, 300, paced=True, sleep=self.sleep, window=60)
             self.assertIs(failed.exception, last)
             self.assertIsNone(failed.exception.attempts.stop)
+
+    def test_only_waits_while_paced_count_toward_the_deadline_name(self):
+        """CodeRabbit on #1851: a 502 with Retry-After 30 before any 429
+        waits 30 s unpaced; the 429 after it waits 5 s paced. Only those 5 s
+        count, so the deadline stays the model's own."""
+        raised = self.deadline_after(self.busy(502, after=30), self.busy())
+        self.assertEqual(self.waits, [30, 5])
+        self.assertEqual((raised.attempts.waited, raised.attempts.paced_waited), (35, 5))
+        self.assertEqual((upstream_policy.failure_class(raised), raised.attempts.stop), ("deadline", None))
+        # The 429's own wait counts from the first 429 on.
+        raised = self.deadline_after(self.busy(after=30))
+        self.assertEqual(raised.attempts.paced_waited, 30)
+
+    def test_a_finished_wait_is_read_once_across_threads(self):
+        """CodeRabbit on #1851: ``end_wait`` adds the wait and clears the
+        wait in progress under the lock ``waited_until`` reads with, so a
+        reader never counts a finished wait twice or not at all."""
+        attempts = upstream_policy.Attempts()
+        attempts.begin_wait(100.0)
+        self.assertEqual(attempts.waited_until(130.0), 30)
+        attempts.end_wait(30.0)
+        self.assertEqual((attempts.waited_until(130.0), attempts.waiting_since), (30, None))
+        # A reader blocked by an end_wait in progress sees its result.
+        attempts.begin_wait(130.0)
+        seen = []
+        with attempts._lock:
+            reader = threading.Thread(target=lambda: seen.append(attempts.waited_until(160.0)))
+            reader.start()
+            reader.join(0.2)
+            self.assertTrue(reader.is_alive(), "waited_until does not take the wait lock")
+            attempts.waited += 30.0
+            attempts.waiting_since = None
+        reader.join(5)
+        self.assertEqual(seen, [60])
 
     def test_paced_wait_material_bounds(self):
         material = upstream_policy.paced_wait_material

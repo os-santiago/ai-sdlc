@@ -1752,6 +1752,30 @@ class TransientRetryTests(unittest.TestCase):
                          [("abandoned", 1, "backend", 429, 2)])
         self.assertEqual(len(self.attempts), 2)
 
+    def test_a_call_abandoned_before_its_answer_never_feeds_the_history(self):
+        """CodeRabbit on #1851: the caller leaves, then the upstream answers.
+        The call's one event is ``abandoned`` and its duration is no answer
+        latency."""
+        import contextlib, io
+        real = self.real
+
+        def complete(request, budget=None, probe=False):
+            threading.Event().wait(1.5)  # the caller leaves meanwhile
+            self.now[0] += 100
+            return real(request, budget, probe)
+        self.adapter.complete = complete
+        out = io.StringIO()
+        request = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(REQUEST).encode(),
+                                         headers={"Authorization": "Bearer " + TOKEN, model_gateway.CALL_SECONDS_HEADER: "250"})
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(OSError):
+                urllib.request.urlopen(request, timeout=0.5)
+            self.assertTrue(self.server.model_slot.acquire(timeout=10))
+            self.server.model_slot.release()
+        events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+        self.assertEqual([e["outcome"] for e in events], ["abandoned"])
+        self.assertEqual(list(self.server.answers._samples), [])
+
     def test_an_unpaced_502_keeps_the_retry_window(self):
         """A 502 with no 429 before it is not pacing: the 60 s window bounds
         it as before (#1634), with no rate-limit header."""

@@ -475,21 +475,23 @@ class GatewayHandler(Handler):
                 if failure_class(error) == "truncated":
                     raise AnswerTruncated() from error
                 raise
-            event.emit(lambda: log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens,
-                                        estimated=completion.estimated,
-                                        recounted=getattr(completion, "edit_patches_recounted", 0),
-                                        degenerate_retries=_retries(failures, completion, "degenerate_retries"), withheld=withheld,
-                                        rewrite_retries=_retries(failures, completion, "rewrite_retries"),
-                                        rewrite_passed=getattr(completion, "rewrite_passed", 0),
-                                        copy_retries=_retries(failures, completion, "copy_retries"),
-                                        copy_passed=getattr(completion, "copy_passed", 0),
-                                        delete_retries=_retries(failures, completion, "delete_retries"),
-                                        delete_passed=getattr(completion, "delete_passed", 0),
-                                        upstream_status=getattr(completion, "upstream_status", None),
-                                        **self._retried(failures, waited), **_sizes(failures, completion)))
+            logged = event.emit(lambda: log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens,
+                                                 estimated=completion.estimated,
+                                                 recounted=getattr(completion, "edit_patches_recounted", 0),
+                                                 degenerate_retries=_retries(failures, completion, "degenerate_retries"), withheld=withheld,
+                                                 rewrite_retries=_retries(failures, completion, "rewrite_retries"),
+                                                 rewrite_passed=getattr(completion, "rewrite_passed", 0),
+                                                 copy_retries=_retries(failures, completion, "copy_retries"),
+                                                 copy_passed=getattr(completion, "copy_passed", 0),
+                                                 delete_retries=_retries(failures, completion, "delete_retries"),
+                                                 delete_passed=getattr(completion, "delete_passed", 0),
+                                                 upstream_status=getattr(completion, "upstream_status", None),
+                                                 **self._retried(failures, waited), **_sizes(failures, completion)))
             # Only the answering attempt of a successful call is an answer
-            # latency (issue #1849): never a wait or a failed attempt.
-            self.server.answers.record(attempts.seconds)
+            # latency (issue #1849): never a wait, a failed attempt or a
+            # call already logged abandoned (its caller left).
+            if logged:
+                self.server.answers.record(attempts.seconds)
             return completion.message
         finally:
             finished.set()
