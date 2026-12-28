@@ -126,8 +126,8 @@ func NewRestrictedServer(store *Store, id Identity, wait time.Duration, limits R
 	return server, nil
 }
 func (limits RequestLimits) Validate(raw []byte) error {
-	if ValidateRequest(raw) != nil {
-		return errors.New("invalid bounded model request")
+	if err := ValidateRequest(raw); err != nil {
+		return err // names its rule (RefusalRule)
 	}
 	fields, err := objectFields(raw)
 	if err != nil {
@@ -211,12 +211,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if compacted > 0 {
 		log.Printf("model request compacted toolResults=%d bytes=%d compactedBytes=%d", compacted, received, len(body))
 	}
-	if s.limits != nil && s.limits.Validate(body) != nil {
-		log.Print("reviewed model request rejected")
-		failure(w, 400, "reviewed_profile_rejected")
-		return
+	// A refusal log names only its rule and counts, never the request.
+	if s.limits != nil {
+		if err := s.limits.Validate(body); err != nil {
+			log.Printf("reviewed model request rejected reason=%s bytes=%d messages=%d", refusalLogRule(err), len(body), messageCount(body))
+			failure(w, 400, "reviewed_profile_rejected")
+			return
+		}
 	}
-	if ValidateRequest(body) != nil {
+	if err := ValidateRequest(body); err != nil {
+		log.Printf("model request refused reason=%s bytes=%d messages=%d", refusalLogRule(err), len(body), messageCount(body))
 		failure(w, 400, "invalid_chat_request")
 		return
 	}
@@ -328,6 +332,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// refusalLogRule is a refusal's rule for a log line: its RefusalRule, or
+// "profile" for a request outside the reviewed model or max_tokens.
+func refusalLogRule(err error) string {
+	if rule := RefusalRule(err); rule != "" {
+		return rule
+	}
+	return "profile"
+}
+
+// messageCount is how many messages a chat request carries, for a refusal
+// log line only: -1 when its messages member is not a readable array.
+func messageCount(raw []byte) int {
+	fields, err := objectFields(raw)
+	if err != nil {
+		return -1
+	}
+	var messages []json.RawMessage
+	if json.Unmarshal(fields["messages"], &messages) != nil || messages == nil {
+		return -1 // missing, null or not an array; [] is a readable zero
+	}
+	return len(messages)
 }
 
 // writeKeepalive sends one insignificant JSON whitespace byte and flushes it,

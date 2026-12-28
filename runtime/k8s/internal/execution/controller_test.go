@@ -232,8 +232,18 @@ func TestReadStopNamesTheBoundedReadStep(t *testing.T) {
 			t.Fatalf("%s: %q", stage, got)
 		}
 	}
-	if DiagnosticStage(ControllerError{"execution-read-sensitive"}) != "unknown" {
-		t.Fatal("unbounded read step")
+	// Issue #1842: the envelope rule that refused the request is named.
+	for _, rule := range modelmailbox.Rules {
+		for _, prefix := range []string{"execution-read-envelope-", "execution-tool-read-envelope-"} {
+			if got := DiagnosticStage(ControllerError{prefix + rule}); got != prefix+rule {
+				t.Fatalf("%s%s: %q", prefix, rule, got)
+			}
+		}
+	}
+	for _, stage := range []string{"execution-read-sensitive", "execution-read-envelope-sensitive", "execution-tool-read-envelope-"} {
+		if DiagnosticStage(ControllerError{stage}) != "unknown" {
+			t.Fatalf("unbounded read step %s", stage)
+		}
 	}
 	for _, stage := range []string{"execution-tool-read", "execution-tool-read-helper-transport-exec", "execution-tool-read-helper-exit-124", "execution-tool-read-envelope", "execution-tool-read-before-observation"} {
 		if got := DiagnosticStage(ControllerError{stage}); got != stage {
