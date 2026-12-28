@@ -26,6 +26,7 @@ func (s *Session) ReadToolRequest(ctx context.Context) (modelmailbox.Envelope, e
 	if err := s.requestWorkerActive(ctx); err != nil {
 		return modelmailbox.Envelope{}, readFailure("before-observation", err)
 	}
+	started := time.Now()
 	raw, code, err := s.exchangeFixed(ctx, helperOperation{
 		command:     []string{"/model-mailbox", "read-tool", "--attempt", s.identity.Attempt, "--pod-uid", s.identity.PodUID},
 		outputLimit: toolReadOutputLimit, frames: 4096, timeout: 15 * time.Second,
@@ -40,8 +41,11 @@ func (s *Session) ReadToolRequest(ctx context.Context) (modelmailbox.Envelope, e
 		return modelmailbox.Envelope{}, readFailure("helper-exit-"+strconv.Itoa(code), ErrTransport)
 	}
 	e, err := modelmailbox.DecodeWithin(raw, toolReadOutputLimit)
-	if err != nil || e.Validate(s.identity, "tool-request") != nil {
-		return modelmailbox.Envelope{}, readFailure("envelope", ErrTransport)
+	if err == nil {
+		err = e.Validate(s.identity, "tool-request")
+	}
+	if err != nil {
+		return modelmailbox.Envelope{}, envelopeFailure(err, e, started)
 	}
 	return e, nil
 }

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -294,6 +295,7 @@ func (s *Session) ReadRequest(ctx context.Context) (modelmailbox.Envelope, error
 	if err := s.requestWorkerActive(ctx); err != nil {
 		return modelmailbox.Envelope{}, readFailure("before-observation", err)
 	}
+	readStarted := time.Now()
 	raw, code, err := s.readExchange(ctx)
 	if err != nil {
 		return modelmailbox.Envelope{}, readFailure(transportStep(err), err)
@@ -307,8 +309,11 @@ func (s *Session) ReadRequest(ctx context.Context) (modelmailbox.Envelope, error
 			return e, readFailure("helper-exit-"+strconv.Itoa(code), ErrTransport)
 		}
 		e, err = modelmailbox.Decode(raw)
-		if err != nil || e.Validate(s.identity, "request") != nil {
-			return modelmailbox.Envelope{}, readFailure("envelope", ErrTransport)
+		if err == nil {
+			err = e.Validate(s.identity, "request")
+		}
+		if err != nil {
+			return modelmailbox.Envelope{}, envelopeFailure(err, e, readStarted)
 		}
 	}
 	if err = s.requestWorkerActive(ctx); err != nil {
@@ -421,8 +426,9 @@ func transportStep(err error) string {
 // the original error (ErrWorkerExited, ErrTransport, ErrPermission), so every
 // caller decides exactly as before; the step only refines the stop diagnostic.
 type readError struct {
-	step  string
-	cause error
+	step   string
+	cause  error
+	expiry *expiryObservation // envelope-expired only
 }
 
 func (e readError) Error() string    { return "mailbox read failed at " + e.step }
@@ -473,6 +479,44 @@ func (podUnavailable) Unwrap() error { return ErrTransport }
 
 var errPodUnavailable error = podUnavailable{}
 
+// envelopeFailure is the read failure of an envelope the helper printed but
+// Decode or Validate refused: step envelope-<rule> (bare envelope for an
+// unnamed refusal). The read helper already ran the same checks on the pod's
+// clock and exits 1 on any refusal, so only a time-dependent rule (the
+// window) or a helper built from other rules can refuse here. An expired
+// window also keeps how long it had passed and how long the read took, by
+// the controller's clock alone (see ExpiryObservation).
+func envelopeFailure(err error, e modelmailbox.Envelope, started time.Time) error {
+	rule := modelmailbox.RefusalRule(err)
+	failure := readError{step: "envelope", cause: ErrTransport}
+	if rule != "" {
+		failure.step += "-" + rule
+	}
+	if rule == modelmailbox.RuleExpired {
+		now := time.Now()
+		failure.expiry = &expiryObservation{passed: now.Sub(time.UnixMilli(e.ExpiresAt)), read: now.Sub(started)}
+	}
+	return failure
+}
+
+// expiryObservation times an expired envelope on the controller's clock:
+// passed is how long before the refusal its window ended, read how long the
+// read (all its attempts) took up to the refusal.
+type expiryObservation struct{ passed, read time.Duration }
+
+// ExpiryObservation reports, for an envelope-expired read, how long before
+// the refusal the window ended and how long the read took. The helper
+// accepted the envelope on the pod's clock during the read, so a window that
+// ended before the read started (passed > read) proves the pod clock behind
+// the controller's by at least passed-read; otherwise the window ended while
+// the read was in flight. ok is false for every other failure.
+func (e readError) ExpiryObservation() (passed, read time.Duration, ok bool) {
+	if e.expiry == nil {
+		return 0, 0, false
+	}
+	return e.expiry.passed, e.expiry.read, true
+}
+
 func readFailure(step string, err error) error {
 	if errors.Is(err, ErrWorkerExited) {
 		// An observed exit is not a read failure; callers handle it.
@@ -481,7 +525,7 @@ func readFailure(step string, err error) error {
 	return readError{step: step, cause: err}
 }
 
-var readSteps = regexp.MustCompile(`^(before-observation|helper-transport(-(exec|relay|deadline|expired|upgrade))?|envelope|after-observation|helper-exit-([1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5]))$`)
+var readSteps = regexp.MustCompile(`^(before-observation|helper-transport(-(exec|relay|deadline|expired|upgrade))?|envelope(-(` + strings.Join(modelmailbox.Rules, "|") + `))?|after-observation|helper-exit-([1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5]))$`)
 
 // ReadStep returns the failed mailbox read step, or "" for any other error.
 func ReadStep(err error) string {
