@@ -359,7 +359,10 @@ func TestModelReadStreakRespectsTheAnswerDeadline(t *testing.T) {
 type expiredRead struct {
 	fakeReadError
 	passed, read time.Duration
+	behind       bool
 }
+
+func (e expiredRead) WindowEndedBeforeRead() bool { return e.behind }
 
 func (e expiredRead) ExpiryObservation() (time.Duration, time.Duration, bool) {
 	return e.passed, e.read, true
@@ -374,15 +377,15 @@ func TestExpiredRequestStopNamesTheWindowAndTheClock(t *testing.T) {
 		err  error
 		want string
 	}{
-		"pod clock behind": {expiredRead{fakeReadError{"envelope-expired", false}, 95 * time.Second, 300 * time.Millisecond},
+		"pod clock behind": {expiredRead{fakeReadError{"envelope-expired", false}, 95 * time.Second, 300 * time.Millisecond, true},
 			"generator model read stopping: step=envelope-expired transient=false consecutive=1 windowPassedMs=95000 readMs=300 podClock=behind"},
-		"aged during read": {expiredRead{fakeReadError{"envelope-expired", false}, 200 * time.Millisecond, 1500 * time.Millisecond},
+		"aged during read": {expiredRead{fakeReadError{"envelope-expired", false}, 200 * time.Millisecond, 1500 * time.Millisecond, false},
 			"generator model read stopping: step=envelope-expired transient=false consecutive=1 windowPassedMs=200 readMs=1500 podClock=window-ended-during-read"},
-		"equal is not behind": {expiredRead{fakeReadError{"envelope-expired", false}, time.Second, time.Second},
-			"windowPassedMs=1000 readMs=1000 podClock=window-ended-during-read"},
+		"verdict from the wall-clock instants, not the durations": {expiredRead{fakeReadError{"envelope-expired", false}, 2200 * time.Millisecond, 400 * time.Millisecond, false},
+			"windowPassedMs=2200 readMs=400 podClock=window-ended-during-read"},
 		"other rule has no timing": {fakeReadError{"envelope-messages", false},
 			"generator model read stopping: step=envelope-messages transient=false consecutive=1"},
-		"timing on another step is ignored": {expiredRead{fakeReadError{"envelope-identity", false}, time.Minute, time.Second},
+		"timing on another step is ignored": {expiredRead{fakeReadError{"envelope-identity", false}, time.Minute, time.Second, true},
 			"generator model read stopping: step=envelope-identity transient=false consecutive=1"},
 	} {
 		t.Run(name, func(t *testing.T) {

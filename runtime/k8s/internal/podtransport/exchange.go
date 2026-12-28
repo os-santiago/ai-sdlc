@@ -494,7 +494,11 @@ func envelopeFailure(err error, e modelmailbox.Envelope, started time.Time) erro
 	}
 	if rule == modelmailbox.RuleExpired {
 		now := readNow()
-		failure.expiry = &expiryObservation{passed: now.Sub(time.UnixMilli(e.ExpiresAt)), read: now.Sub(started)}
+		// The verdict compares two wall-clock instants (ExpiresAt carries no
+		// monotonic reading), so a wall-clock step during the read cannot
+		// turn a window that ended in flight into one that ended before it.
+		ended := time.UnixMilli(e.ExpiresAt)
+		failure.expiry = &expiryObservation{passed: now.Sub(ended), read: now.Sub(started), endedBeforeRead: ended.Before(started.Round(0))}
 	}
 	return failure
 }
@@ -506,14 +510,26 @@ var readNow = time.Now
 // expiryObservation times an expired envelope on the controller's clock:
 // passed is how long before the refusal its window ended, read how long the
 // read (all its attempts) took up to the refusal.
-type expiryObservation struct{ passed, read time.Duration }
+type expiryObservation struct {
+	passed, read    time.Duration
+	endedBeforeRead bool
+}
+
+// WindowEndedBeforeRead reports, for an envelope-expired read, whether its
+// window ended (on the controller's wall clock) before the read started. The
+// helper accepted the envelope on the pod's clock during the read, so true
+// proves the pod clock behind the controller's. false does not prove the
+// cause: the request aged in the mailbox, or the pod clock is behind by less
+// than the read took.
+func (e readError) WindowEndedBeforeRead() bool { return e.expiry != nil && e.expiry.endedBeforeRead }
 
 // ExpiryObservation reports, for an envelope-expired read, how long before
 // the refusal the window ended and how long the read took. The helper
 // accepted the envelope on the pod's clock during the read, so a window that
 // ended before the read started (passed > read) proves the pod clock behind
-// the controller's by at least passed-read; otherwise the window ended while
-// the read was in flight. ok is false for every other failure.
+// the controller's (see WindowEndedBeforeRead, which decides that on wall-clock
+// instants alone); otherwise the window ended while the read was in flight.
+// ok is false for every other failure.
 func (e readError) ExpiryObservation() (passed, read time.Duration, ok bool) {
 	if e.expiry == nil {
 		return 0, 0, false

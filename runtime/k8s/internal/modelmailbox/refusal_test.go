@@ -68,8 +68,10 @@ func TestEnvelopeRefusalNamesEachRule(t *testing.T) {
 		"response-empty":       {"response", func(e *Envelope) { e.Kind, e.Payload = "response", nil }, RuleResponse},
 		"response-status":      {"response", func(e *Envelope) { e.Kind, e.Status, e.Payload = "response", 302, []byte(`{}`) }, RuleStatus},
 		"tool-response-status": {"tool-response", func(e *Envelope) { e.Kind, e.Status, e.Payload = "tool-response", 401, []byte(`{}`) }, RuleStatus},
-		"tool-response-size":   {"tool-response", func(e *Envelope) { e.Kind, e.Status, e.Payload = "tool-response", 200, []byte(`"` + strings.Repeat("x", MaxToolResponseBytes) + `"`) }, RuleResponse},
-		"unsupported-kind":     {"other", func(e *Envelope) { e.Kind = "other" }, RuleVersion},
+		"tool-response-size": {"tool-response", func(e *Envelope) {
+			e.Kind, e.Status, e.Payload = "tool-response", 200, []byte(`"`+strings.Repeat("x", MaxToolResponseBytes)+`"`)
+		}, RuleResponse},
+		"unsupported-kind": {"other", func(e *Envelope) { e.Kind = "other" }, RuleVersion},
 	}
 	named := map[string]bool{}
 	for name, tc := range cases {
@@ -148,8 +150,12 @@ func TestEveryRefusalNamesARule(t *testing.T) {
 		func(e *Envelope) { e.Attempt = []string{testIdentity.Attempt, "other", ""}[r.Intn(3)] },
 		func(e *Envelope) { e.Sequence = uint64(r.Intn(MaxRequests + 3)) },
 		func(e *Envelope) { e.Status = []int{0, 0, 200, -1}[r.Intn(4)] },
-		func(e *Envelope) { e.ExpiresAt = time.Now().Add(time.Duration(r.Intn(120)-60) * time.Second).UnixMilli() },
-		func(e *Envelope) { e.RequestSHA256 = []string{e.RequestSHA256, strings.Repeat("0", 64), "x"}[r.Intn(3)] },
+		func(e *Envelope) {
+			e.ExpiresAt = time.Now().Add(time.Duration(r.Intn(120)-60) * time.Second).UnixMilli()
+		},
+		func(e *Envelope) {
+			e.RequestSHA256 = []string{e.RequestSHA256, strings.Repeat("0", 64), "x"}[r.Intn(3)]
+		},
 		func(e *Envelope) {
 			withPayload(e, []string{string(e.Payload), `{"model":"m","messages":[{}]}`, `{"tool":"a","target":"b"}`, `{}`, `[]`, `{"model":"m","messages":[{}],"stream":false}`}[r.Intn(6)])
 		},

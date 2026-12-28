@@ -88,7 +88,7 @@ func TestRestrictedRefusalLogNamesTheRuleOrProfile(t *testing.T) {
 }
 
 func TestMessageCountIsBounded(t *testing.T) {
-	for body, want := range map[string]int{`{"messages":[{},{}]}`: 2, `{"messages":"x"}`: -1, `[]`: -1, `{}`: -1, `{"messages":[]}`: 0} {
+	for body, want := range map[string]int{`{"messages":[{},{}]}`: 2, `{"messages":"x"}`: -1, `[]`: -1, `{}`: -1, `{"messages":[]}`: 0, `{"messages":null}`: -1} {
 		if got := messageCount([]byte(body)); got != want {
 			t.Fatalf("%s: %d, want %d", body, got, want)
 		}

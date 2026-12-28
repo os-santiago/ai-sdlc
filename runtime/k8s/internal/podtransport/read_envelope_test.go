@@ -166,6 +166,37 @@ func TestExpiredReadTimesTheWholeExchange(t *testing.T) {
 	}
 }
 
+// The verdict compares the window's end with the read's start as wall-clock
+// instants: a window that ended after the read started is never "behind",
+// however the durations compare, and one that ended before it always is.
+func TestExpiredReadVerdictUsesWallClockInstants(t *testing.T) {
+	for name, tc := range map[string]struct {
+		startAgo, endedAgo time.Duration
+		behind             bool
+	}{
+		"ended during the read": {10 * time.Second, time.Second, false},
+		"ended before the read": {time.Second, 10 * time.Second, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var elapsed atomic.Int64
+			base := time.Now().Add(-tc.startAgo)
+			previous := readNow
+			readNow = func() time.Time { return base.Add(time.Duration(elapsed.Load())) }
+			t.Cleanup(func() { readNow = previous })
+			expires := time.Now().Add(-tc.endedAgo).UnixMilli()
+			err := readPrintedWhile(t, false, func() { elapsed.Add(int64(20 * time.Second)) },
+				printed(func(e *modelmailbox.Envelope) { e.ExpiresAt = expires }))
+			var verdict interface{ WindowEndedBeforeRead() bool }
+			if !errors.As(err, &verdict) || verdict.WindowEndedBeforeRead() != tc.behind {
+				t.Fatalf("%v: want behind=%v", err, tc.behind)
+			}
+		})
+	}
+	if (readError{step: "envelope-identity"}).WindowEndedBeforeRead() {
+		t.Fatal("a read without expiry timing claimed a verdict")
+	}
+}
+
 func TestToolReadNamesTheEnvelopeRule(t *testing.T) {
 	tool := func(change func(*modelmailbox.Envelope)) func(attempt, pod string) []byte {
 		return printed(func(e *modelmailbox.Envelope) {

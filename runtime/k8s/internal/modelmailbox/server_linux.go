@@ -351,8 +351,8 @@ func messageCount(raw []byte) int {
 		return -1
 	}
 	var messages []json.RawMessage
-	if json.Unmarshal(fields["messages"], &messages) != nil {
-		return -1
+	if json.Unmarshal(fields["messages"], &messages) != nil || messages == nil {
+		return -1 // missing, null or not an array; [] is a readable zero
 	}
 	return len(messages)
 }

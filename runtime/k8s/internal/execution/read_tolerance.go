@@ -102,14 +102,17 @@ func (t *readTolerance) tolerate(err error, started time.Time) bool {
 // expiryDetail is the stop line's timing of an envelope-expired read (issue
 // #1842), or "" for any other failure: how long before the refusal the
 // request's window ended and how long the read took, both by the
-// controller's clock, and which of the two causes they prove. The read
-// helper accepted the request on the pod's clock during the read, so a
-// window that ended before the read started proves the pod clock behind
-// (podClock=behind); otherwise the window ended while the read was in flight
-// (podClock=window-ended-during-read), a request that aged in the mailbox.
+// controller's clock, and where the window ended. The read helper accepted
+// the request on the pod's clock during the read, so a window that ended
+// before the read started proves the pod clock behind (podClock=behind).
+// Otherwise the window ended while the read was in flight
+// (podClock=window-ended-during-read), which does not prove the cause: the
+// request aged in the mailbox, or the pod clock is behind by less than the
+// read took.
 func expiryDetail(err error) string {
 	var expired interface {
 		ExpiryObservation() (passed, read time.Duration, ok bool)
+		WindowEndedBeforeRead() bool
 	}
 	if readStep(err) != "envelope-"+modelmailbox.RuleExpired || !errors.As(err, &expired) {
 		return ""
@@ -119,7 +122,7 @@ func expiryDetail(err error) string {
 		return ""
 	}
 	clock := "window-ended-during-read"
-	if passed > read {
+	if expired.WindowEndedBeforeRead() {
 		clock = "behind"
 	}
 	return fmt.Sprintf(" windowPassedMs=%d readMs=%d podClock=%s", passed.Milliseconds(), read.Milliseconds(), clock)
