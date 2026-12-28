@@ -195,6 +195,12 @@ func TestRefusalsFormatNoManifestString(t *testing.T) {
 						t.Errorf("%s: %s is assigned a value that may hold manifest content", fset.Position(x.Pos()), id.Name)
 					}
 				}
+			case *ast.ValueSpec:
+				for i, id := range x.Names {
+					if fieldNames[id.Name] && isString(id) && i < len(x.Values) && !allowedField(x.Values[i]) {
+						t.Errorf("%s: %s is initialized with a value that may hold manifest content", fset.Position(x.Pos()), id.Name)
+					}
+				}
 			case *ast.CompositeLit:
 				if tv := info.Types[x]; tv.Type != nil && strings.HasSuffix(tv.Type.String(), ".FieldError") && name != "manifest_errors.go" {
 					t.Errorf("%s: FieldError built outside manifest_errors.go", fset.Position(x.Pos()))

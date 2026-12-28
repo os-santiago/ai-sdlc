@@ -96,7 +96,7 @@ def refusal_reason(stderr):
         match = _REFUSAL.fullmatch(line)
         if match:
             reason = match.group(1)
-            return reason if len(reason) <= REFUSAL_LIMIT else reason[:REFUSAL_LIMIT] + '...'
+            return reason if len(reason) <= REFUSAL_LIMIT else reason[:REFUSAL_LIMIT - 3] + '...'
     return None
 
 

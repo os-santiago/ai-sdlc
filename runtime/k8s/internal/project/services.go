@@ -163,7 +163,7 @@ func expandable(value string) bool { return strings.ContainsRune(value, '$') }
 func (s Service) validate(field string) error {
 	switch {
 	case !serviceName.MatchString(s.Name):
-		return invalid(field+".name", "must be a lowercase DNS label of at most 15 characters")
+		return invalid(field+".name", "must start with a lowercase letter and be a DNS label of at most 15 characters")
 	case !pinnedImage.MatchString(s.Image) || len(s.Image) > 512:
 		return invalid(field+".image", "must be a reference of at most 512 bytes pinned by @sha256 digest")
 	case s.User < 1 || s.User > maxServiceID:
